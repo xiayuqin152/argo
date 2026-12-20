@@ -9,6 +9,7 @@ import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { toastError, registerDialog, menuOpen } from './ui.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
 import { renderFileMarkdown } from './file-markdown.js';
 import { openSystem } from './link-actions.js';
 import { LINK_KINDS, LINK_KIND_LABELS, LINK_MAX, NOTE_MAX, TITLE_MAX, linkKindLabel, cleanLinkDraft, normalizeDetails, createLinkFactsCache } from './workspace-notes-model.js';
@@ -20,6 +21,7 @@ let pop = null;   // the one open popover
 let st = null;    // its state
 let nodes = null; // its stable nodes
 let wsDialog = null;
+let wsIme = null, unbindWsIme = null;
 let outside = null, onKey = null;
 // The internal adapter (MR link state and the existing MR detail), injected
 // by main.js the way the overview receives its MR source: core files never
@@ -80,6 +82,9 @@ export function closeWorkspaceDetails(restoreFocus = true) {
   // A save repaints the sidebar row; the captured button may be gone. The
   // row's own menu button is the same entry the popover came from.
   const back = keep || (st?.wsId ? document.querySelector(`.t-row[data-id$="${CSS.escape(st.wsId)}"] .row-more`) : null);
+  unbindWsIme?.();
+  unbindWsIme = null;
+  wsIme = null;
   pop.remove();
   pop = null;
   document.removeEventListener('mousedown', outside, true);
@@ -146,13 +151,22 @@ function build() {
   nodes.links = h('section.ws-details-section.ws-links-section',
     h('div.ws-details-head', h('h3', '链接'), h('span.fill'), nodes.addToggle), nodes.linkList, nodes.linksEmpty, nodes.addForm);
 
+  wsIme = createImeGuard();
+  const hasNativeEvents = typeof document?.body?.addEventListener === 'function';
   pop = h('div.ws-details-pop', { 'data-native-overlay': true,
     role: 'dialog', 'aria-label': `工作区详情：${st.name}`, tabindex: '-1',
     oncontextmenu: (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); },
+    ...(!hasNativeEvents ? {
+      oncompositionstart: () => wsIme?.start(),
+      oncompositionend: () => wsIme?.end(),
+      onkeyup: (e) => wsIme?.onKeyUp(e),
+      onfocusout: () => wsIme?.reset(),
+    } : {}),
   },
     h('div.ws-details-top', nodes.title, nodes.close),
     h('div.ws-details-body', nodes.conflict, nodes.lineage, nodes.statusSection, nodes.notes, nodes.links));
   (document.getElementById('overlays') || document.body).append(pop);
+  unbindWsIme = typeof pop.addEventListener === 'function' ? bindImeGuard(pop, wsIme) : null;
   wsDialog = typeof registerDialog === 'function' ? registerDialog({
     close: () => closeWorkspaceDetails(false),
     onShortcut: (id) => { if (id === 'closeTab') closeWorkspaceDetails(true); },
@@ -165,16 +179,19 @@ function build() {
   };
   onKey = (e) => {
     if (!pop) return;
-    if (st?.editing && e.target === nodes.textarea && e.key === 'Enter' && (e.ctrlKey || e.metaKey)
-        && !e.isComposing && e.keyCode !== 229) {
+    // A menu or dialog opened from here owns its own keyboard and IME events.
+    const nestedOpen = (wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || !!document.querySelector('.menu') || !!document.querySelector('.dialog');
+    if (nestedOpen) return;
+    if (pop.contains(e.target) && wsIme?.ownsKeyDown(e)) {
+      return;
+    }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (st?.editing && e.target === nodes.textarea && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault(); e.stopPropagation();
       void saveNotes();
       return;
     }
     if (e.key === 'Escape' && !e.defaultPrevented) {
-      if (e.isComposing || e.keyCode === 229) return;
-      // A menu or dialog opened from here owns its own Escape.
-      if ((wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || document.querySelector('.menu') || document.querySelector('.dialog')) return;
       e.preventDefault(); e.stopPropagation();
       if (st?.editing) cancelEdit();
       else closeWorkspaceDetails(true);

@@ -441,6 +441,272 @@ func taskPeer(peer peercred.Process) error {
 	return nil
 }
 
+type peerRestriction struct {
+	level       string
+	from        string
+	wrapperOnly bool
+}
+
+func isWrapperLifecycleOp(op string) bool {
+	switch op {
+	case "await-viewer", "viewer-started", "release-agent", "release-agent-safe", "detach-agent":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
+	if err := taskPeer(peer); err != nil {
+		return peerRestriction{}, err
+	}
+	type agentTermSnapshot struct {
+		id         string
+		run        string
+		alive      bool
+		pid        int
+		start      string
+		ownerPID   int
+		ownerStart string
+	}
+	s.mu.Lock()
+	rawTerms := make([]*terminal, 0, len(s.terms))
+	for _, t := range s.terms {
+		if !t.removing {
+			rawTerms = append(rawTerms, t)
+		}
+	}
+	s.mu.Unlock()
+	agentTerms := make([]agentTermSnapshot, 0, len(rawTerms))
+	for _, t := range rawTerms {
+		t.mu.Lock()
+		if len(t.meta.Agent) != 0 || t.agentOwnerPID > 0 {
+			run, _ := agentIdentityFromMeta(t.meta.Agent)
+			agentTerms = append(agentTerms, agentTermSnapshot{
+				id:         t.meta.ID,
+				run:        run,
+				alive:      t.meta.Alive,
+				pid:        t.meta.PID,
+				start:      t.shellStart,
+				ownerPID:   t.agentOwnerPID,
+				ownerStart: t.agentOwnerStart,
+			})
+		}
+		t.mu.Unlock()
+	}
+
+	isOwnWrapper := false
+	var matchedRuns []string
+	addRun := func(r string) {
+		if r != "" && !slices.Contains(matchedRuns, r) {
+			matchedRuns = append(matchedRuns, r)
+		}
+	}
+	for _, lt := range agentTerms {
+		if !lt.alive {
+			continue
+		}
+		if lt.ownerPID > 0 {
+			if peer.PID == lt.ownerPID && lt.ownerStart != "" && peer.Start == lt.ownerStart {
+				isOwnWrapper = true
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+				continue
+			}
+			if isDescendantOf(peer.PID, lt.ownerPID, lt.ownerStart) {
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+			}
+			continue
+		}
+		if lt.pid > 1 {
+			if peer.PID == lt.pid && lt.start != "" && peer.Start == lt.start {
+				isOwnWrapper = true
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+				continue
+			}
+			if isDescendantOf(peer.PID, lt.pid, lt.start) {
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+			}
+		}
+	}
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != inheritedPtydScope &&
+		(strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) {
+		for _, lt := range agentTerms {
+			if userscope.IsTerminalUnit(unit, lt.id) {
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+			}
+		}
+	}
+
+	limit, from := "", ""
+	// Skip PeerIdentityReadOnly for an in-process test client dialing the same
+	// PID (ptydtest runs ptyd inside the server test process, where tests bind
+	// os.Getpid() to mock runs while still using ptyd for test setup/cleanup).
+	// In production ptyd is always a standalone daemon, so peer.PID != os.Getpid().
+	if peer.PID != os.Getpid() {
+		// For a live terminal's own `argo _agent` wrapper, ptyd already verified
+		// its exact (PID, Start, run) binding above. Its runtime.json is
+		// legitimately absent during startup (await-viewer/viewer-started) and
+		// legitimately marked Exited during teardown (release-agent/detach-agent),
+		// which would trip AgentRunFromPeerReadOnly's live-runtime check on
+		// peer.PID itself. Inspect peer's parent chain for any enclosing run while
+		// checking the wrapper's own manifest directly via matchedRuns below.
+		lookupPID := peer.PID
+		if isOwnWrapper {
+			lookupPID = 0
+			if st, ok := procid.StatMeta(peer.PID); ok && st.PPID > 1 {
+				lookupPID = st.PPID
+			}
+		}
+		if lookupPID > 1 && lookupPID != os.Getpid() {
+			peerID, err := providers.PeerIdentityReadOnly(lookupPID, "", "")
+			if err != nil {
+				return peerRestriction{}, err
+			}
+			if peerID.Limit != "" && peerID.Limit != providers.AutonomyFull {
+				limit, from = peerID.Limit, peerID.From
+			}
+		}
+	}
+	for _, run := range matchedRuns {
+		m, mErr := store.ManifestReadOnly(run)
+		if mErr != nil {
+			return peerRestriction{}, mErr
+		}
+		if m.Autonomy == "" || m.Autonomy == providers.AutonomyFull {
+			continue
+		}
+		if !providers.ValidAutonomy(m.Autonomy) {
+			return peerRestriction{}, fmt.Errorf("Agent %s 自主级别无效：%q", run, m.Autonomy)
+		}
+		if limit == "" {
+			limit, from = m.Autonomy, run
+		} else if combined := providers.StricterAutonomy(limit, m.Autonomy); combined != limit {
+			limit, from = combined, run
+		}
+	}
+	if !peer.Alive() {
+		return peerRestriction{}, errors.New("发起连接的进程已退出或无法核实，ptyd 拒绝连接")
+	}
+	if limit != "" && limit != providers.AutonomyFull {
+		if isOwnWrapper {
+			return peerRestriction{level: limit, from: from, wrapperOnly: true}, nil
+		}
+		return peerRestriction{}, fmt.Errorf("Agent %s（自主级别 %s）不能直接连接 ptyd 操作终端", from, limit)
+	}
+	return peerRestriction{}, nil
+}
+
+func (s *Server) isScopeAgentOwnedTerminal(unit string) bool {
+	s.mu.Lock()
+	terms := make([]*terminal, 0, len(s.terms))
+	for _, t := range s.terms {
+		if !t.removing {
+			terms = append(terms, t)
+		}
+	}
+	s.mu.Unlock()
+	for _, t := range terms {
+		if !userscope.IsTerminalUnit(unit, t.meta.ID) {
+			continue
+		}
+		t.mu.Lock()
+		isAgent := len(t.meta.Agent) != 0 || t.agentOwnerPID > 0
+		t.mu.Unlock()
+		if isAgent {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	type termProc struct {
+		pid   int
+		start string
+	}
+	s.mu.Lock()
+	procs := make([]termProc, 0, len(s.terms))
+	for _, t := range s.terms {
+		t.mu.Lock()
+		if t.meta.Alive && (len(t.meta.Agent) != 0 || t.agentOwnerPID > 0) {
+			if t.meta.PID > 1 {
+				procs = append(procs, termProc{pid: t.meta.PID, start: t.shellStart})
+			}
+			if t.agentOwnerPID > 1 {
+				procs = append(procs, termProc{pid: t.agentOwnerPID, start: t.agentOwnerStart})
+			}
+		}
+		t.mu.Unlock()
+	}
+	s.mu.Unlock()
+	for _, tp := range procs {
+		if pid == tp.pid {
+			if tp.start == "" || procid.Start(pid) == tp.start {
+				return true
+			}
+			continue
+		}
+		if isDescendantOf(pid, tp.pid, tp.start) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，拒绝 detach-shutdown")
+	}
+	peerTask := providers.ResolveTaskPeer(peer.PID, "", true)
+	if peerTask.CapErr != nil {
+		return peerTask.CapErr
+	}
+	if peerTask.CallerErr != nil {
+		return peerTask.CallerErr
+	}
+	if peerTask.HasCaller || peerTask.CapLevel != "" {
+		return errors.New("后台任务不能执行 detach-shutdown")
+	}
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && unit != inheritedPtydScope {
+		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+			return errors.New("任务 scope 内的进程不能执行 detach-shutdown")
+		}
+		if (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && s.isScopeAgentOwnedTerminal(unit) {
+			return errors.New("受管 Agent 终端 scope 内的进程不能执行 detach-shutdown")
+		}
+	}
+	if peerRun, err := providers.AgentRunFromPeerReadOnly(peer.PID); err != nil {
+		return err
+	} else if peerRun != "" {
+		return errors.New("受管 Agent 不能执行 detach-shutdown")
+	}
+	if s.isPeerInLiveAgentTerminal(peer.PID) {
+		return errors.New("受管 Agent 终端进程树内的进程不能执行 detach-shutdown")
+	}
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，拒绝 detach-shutdown")
+	}
+	return nil
+}
+
 func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 	defer conn.Close()
 	var hello Request
@@ -453,10 +719,11 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		WriteJSON(conn, Response{Error: fmt.Sprintf("protocol version %d required", Version), Version: Version})
 		return
 	}
-	// Freeze the caller's task capability before accepting any ptyd
-	// operation, including raw attach input (BG492-02). Never judge an
+	// Freeze the caller's task and interactive Agent capability before accepting
+	// any ptyd operation, including raw attach input (BG492-02). Never judge an
 	// exited peer as an unrestricted user (BG492-01).
-	if err := taskPeer(peer); err != nil {
+	restriction, err := s.peerGate(peer)
+	if err != nil {
 		WriteJSON(conn, errResponse(err))
 		return
 	}
@@ -473,6 +740,12 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		if err := readJSON(r, &req); err != nil {
 			return
 		}
+		if restriction.wrapperOnly && !isWrapperLifecycleOp(req.Op) {
+			if err := WriteJSON(conn, errResponse(fmt.Errorf("Agent %s（自主级别 %s）的包装进程仅允许自生命周期操作，拒绝 %s", restriction.from, restriction.level, req.Op))); err != nil {
+				return
+			}
+			continue
+		}
 		switch req.Op {
 		case "attach":
 			s.attach(conn, req)
@@ -484,6 +757,10 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 			s.subscribe(conn)
 			return
 		case "detach-shutdown":
+			if err := s.checkDetachShutdownPeer(peer); err != nil {
+				WriteJSON(conn, errResponse(err))
+				return
+			}
 			if err := s.flushPersist(); err != nil {
 				WriteJSON(conn, errResponse(err))
 				return

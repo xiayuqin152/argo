@@ -15,11 +15,11 @@ import { h, icon, isMac, bus, debounce } from './util.js';
 import { app, saveSettings, DEFAULT_SETTINGS } from './state.js';
 import { inNativeShell, shellHas, shellUpgradeToast, SHELL_CAP, post, previewNotificationSound, sendTestNotification, canOpenInApp } from './bridge.js';
 import { api } from './api.js';
-import { toast, dialogOpen, toastError } from './ui.js';
+import { toast, dialogOpen, menuOpen, toastError } from './ui.js';
 import { editHealRulesDialog } from './heal.js';
 import { quickCommandSettings } from './quickcommands.js';
 import { notifyOutSettings } from './notifyout.js';
-import { isImeOwned } from './ime.js';
+import { isImeOwned, createImeGuard, bindImeGuard } from './ime.js';
 import { sourceOf, hostState, hostFieldVersion, restoreHostSettings, writeHost, readHost, syncHost } from './host-settings.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
 import { networkSettings } from './network-settings.js';
@@ -711,17 +711,23 @@ function buildPage({ quiet = false } = {}) {
   const runSearch = debounce(applySearch, 60);
   const cancelSearch = () => runSearch.cancel();
   const flushSearch = () => { runSearch.cancel(); applySearch(); };
+  const queryIme = createImeGuard();
+  const unbindQueryIme = bindImeGuard(query, queryIme);
   query.addEventListener('input', (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || queryIme.composing) return;
     if (!query.value) { flushSearch(); return; }
     runSearch();
   });
   query.addEventListener('compositionend', flushSearch);
   query.addEventListener('keydown', (e) => {
-    if (isImeOwned(e)) return;
+    if (queryIme.ownsKeyDown(e)) {
+      if (e.key === 'Escape') e.stopPropagation();
+      return;
+    }
     if (e.key === 'Escape' && query.value) {
       // The first Esc clears the query; the next one leaves the page.
       e.preventDefault();
+      e.stopPropagation();
       clearSearch();
     } else if (e.key === 'Enter' && query.value.trim()) {
       e.preventDefault();
@@ -749,7 +755,7 @@ function buildPage({ quiet = false } = {}) {
   const shell = h('div.settings-page', { role: 'region', 'aria-label': '设置' }, head,
     h('div.settings-body', nav, h('div.settings-content-wrap', status, content, configTransferFooter())));
   shell.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || dialogOpen()) return;
+    if (e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || queryIme.composing || dialogOpen() || (typeof menuOpen === 'function' && menuOpen())) return;
     e.preventDefault();
     if (query.value) { clearSearch(); query.focus(); }
     else closeSettings();
@@ -773,6 +779,7 @@ function buildPage({ quiet = false } = {}) {
   const dispose = () => {
     aboutDispose?.();
     aboutDispose = null;
+    unbindQueryIme?.();
     mo.disconnect();
     narrow?.removeEventListener('change', orient);
     search.dispose();

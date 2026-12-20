@@ -835,7 +835,37 @@ function saveImages(id, list, hostID) {
   renderImages(id, hostID);
 }
 // Parking/rebinding preserves the owner; removing a host destroys its scope.
-bus.on('hosts-removed', ids => { for (const hostID of ids) imageOwners.bound(hostID).clear(); });
+bus.on('hosts-removed', (ids = []) => {
+  let prunedImages = false;
+  for (const hostID of ids) {
+    if (!hostID) continue;
+    imageOwners.bound(hostID).clear();
+    const own = composers.bound(hostID);
+    for (const c of own.values()) {
+      c.keepDraft?.cancel?.();
+      c.unmask?.();
+      c.el?.remove?.();
+    }
+    own.clear();
+    const panePrefix = `${hostID}\0`;
+    for (const k of [...discussPanes.keys()]) {
+      if (k.startsWith(panePrefix)) discussPanes.delete(k);
+    }
+    const ident = hostIdentity(hostID);
+    if (ident) {
+      if (draftBox.key === M.draftKey(ident)) draftBox = { key: undefined, map: new Map() };
+      if (discussStore.key === M.discussKey(ident)) discussStore = { key: undefined, set: new Set() };
+    }
+    const imgPrefix = resourceKey(hostID, 'terminal', '');
+    for (const k of [...imageStore.keys()]) {
+      if (k.startsWith(imgPrefix)) {
+        M.setImages(imageStore, imageStorage, k, []);
+        prunedImages = true;
+      }
+    }
+  }
+  if (prunedImages) bus.emit('composer-draft');
+});
 let imageSeq = 0;
 async function imageChip(file, text, name) {
   const url = URL.createObjectURL(file);
@@ -887,7 +917,7 @@ function renderImages(id, hostID = activeHostID()) {
   if (!box) return;
   const list = imagesOf(id, hostID);
   let group = box.querySelector(':scope > .dq-images');
-  if (!list.length) { if (group) { group.remove(); paneOf(id, hostID)?.refit?.(); } return; }
+  if (!list.length) { if (group) { group.remove(); paneOf(id, hostID)?.refit?.(); } c?.syncGhost?.(); return; }
   if (!group) {
     group = h('div.dq-images', { role: 'group', 'aria-label': '附图' });
     box.insertBefore(group, box.querySelector(':scope > .ac-chip:not(.ac-pin)') || c.ta);
@@ -900,6 +930,7 @@ function renderImages(id, hostID = activeHostID()) {
       img.thumb ? h('span.dq-zoom', { 'aria-hidden': 'true' }, h('img', { src: img.thumb, alt: '' })) : null,
       h('button.icon-btn.ac-clear', { type: 'button', title: '去掉这张图，保留问题草稿', 'aria-label': `去掉附图 ${img.name}`, onclick: () => { saveImages(id, imagesOf(id, hostID).filter((x) => x.id !== img.id), hostID); c.ta.focus(); } }, icon('x')));
   }));
+  c?.syncGhost?.();
   paneOf(id, hostID)?.refit?.();
 }
 const legacyImageCount = () => [...M.loadImages(sessionStore).values()].reduce((n, list) => n + list.length, 0);
@@ -1086,7 +1117,7 @@ function closeComposer(termId, { refocus = true, hostID } = {}) {
 }
 // TerminalPane.dispose keeps a temporary unload's composer for same-id rebind.
 // A permanent close preserves its draft before dropping the last owner.
-bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
+bus.on('terminal-disposed', ({ hostID, id, closed = false, dropDraft = false } = {}) => {
   if (!hostID) return;
   if (typeof discussPanes !== 'undefined') discussPanes.delete(`${hostID}\0${id}`);
   if (closed) imageOwners.bound(hostID).delete(id);
@@ -1094,11 +1125,13 @@ bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
   if (!c) return;
   if (closed) {
     c.keepDraft.cancel();
-    try { c.saveClosedDraft(); }
-    catch (e) {
-      c.unmask?.();
-      toastError('终端已关闭，草稿未保存；请勿刷新页面：', e);
-      return; // Keep the only remaining text if persistence failed.
+    if (!dropDraft) {
+      try { c.saveClosedDraft(); }
+      catch (e) {
+        c.unmask?.();
+        toastError('终端已关闭，草稿未保存；请勿刷新页面：', e);
+        return; // Keep the only remaining text if persistence failed.
+      }
     }
   }
   c.unmask?.();
@@ -1116,7 +1149,7 @@ function composer(p, compact) {
   const run = p.agent.run;
   const engine = p.agent.engine;
   const ws = p.ws;
-  const draftKey = M.draftKey(hostIdentity());
+  const draftKey = M.draftKey(hostIdentity(hostID));
   const draftOwner = { terminal: id, hostID, run, ws, key: draftKey };
   // Closing/rebinding replaces the view, not an in-flight message. Keep its
   // lock, exact payload and receipt on the existing owner until permanent close.
@@ -1132,11 +1165,15 @@ function composer(p, compact) {
   const lb = h('ul.dq-complete', { role: 'listbox', id: `dq-lb-${id}`, hidden: true, 'aria-label': '文件补全' });
   // One bordered box: the reference chip sits on the first line, the close
   // button in its top-right corner, and the textarea fills the rest.
+  let basePlaceholder = wakeupPlaceholder(app.agents.get(run)) || M.composerPlaceholder(app.agents.get(run)?.state, p.agent?.engine || engine, title && title !== cli ? title : cli, isMac);
   const ta = h('textarea.dq-input', {
-    rows: '1', placeholder: wakeupPlaceholder(app.agents.get(run)) || M.composerPlaceholder(app.agents.get(run)?.state, p.agent?.engine || engine, title && title !== cli ? title : cli, isMac),
+    rows: '1', placeholder: basePlaceholder,
     title: `发给 ${target}`,
     'aria-label': `给 ${target} 的消息`, 'aria-autocomplete': 'list', 'aria-controls': lb.id, 'aria-expanded': 'false', spellcheck: 'false',
   });
+  const ghostTextEl = h('span.dq-ghost-text');
+  const ghostBadgeEl = h('kbd.dq-ghost-badge', '→ / Tab');
+  const ghostOverlay = h('div.dq-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, ghostTextEl, ghostBadgeEl);
   // The last sent message stays visible until the next send (or a manual
   // collapse): time, its first lines, whether it carried a reference, and the
   // real delivery state.
@@ -1189,8 +1226,9 @@ function composer(p, compact) {
   // FT89-02: a pasted `claude --resume <id>` / `codex resume <id>` in a
   // fresh Agent offers to continue that session instead.
   const resume = resumePasteBar({ pane: p, ta, sendAsIs: () => send('auto'), draftInsert });
+  const boxMain = h('div.dq-box-main', ta, ghostOverlay);
   const el = h('div.dq-composer' + (compact ? '.dq-compact' : ''), { onmousedown: (e) => e.stopPropagation() }, lb, last, answerTo, resume.el,
-    h('div.dq-box', h('div.dq-box-main', ta), row, closeBtn));
+    h('div.dq-box', boxMain, row, closeBtn));
   let legacyHint = null;
   function refreshLegacy(count = legacyImageCount()) {
     if (!count) { legacyHint?.remove(); legacyHint = null; return; }
@@ -1300,6 +1338,79 @@ function composer(p, compact) {
     }
   }
   const steerKey = isMac ? '⌘⇧Enter' : 'Ctrl+Shift+Enter';
+  let ghostSuggestion = '', ghostStintKey = '', ghostConsumedKey = '', ghostProbe = null, ghostTimer = 0, ghostUnsupported = false;
+  function cancelGhostProbe(clear = false) {
+    ghostProbe?.abort();
+    ghostProbe = null;
+    if (ghostTimer) { clearTimeout(ghostTimer); ghostTimer = 0; }
+    if (clear) { ghostSuggestion = ''; ghostStintKey = ''; ghostConsumedKey = ''; }
+  }
+  function isGhostVisible(card = app.agents.get(run)) {
+    return !!(
+      el.isConnected !== false && agentActive() && ghostSuggestion && ghostStintKey && ghostConsumedKey !== ghostStintKey
+      && !state.sending && !ime?.composing && lb.hidden
+      && !ta.value.length && !imagesOf(id, hostID).length && !boxMain.querySelector('.ac-chip, .dq-images')
+      && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error' && !card?.compacting && !card?.ask
+    );
+  }
+  function syncGhost(card = app.agents.get(run)) {
+    const show = isGhostVisible(card);
+    const text = show ? ghostSuggestion : '';
+    if (ghostTextEl.textContent !== text) ghostTextEl.textContent = text;
+    if (ghostOverlay.hidden !== !show) ghostOverlay.hidden = !show;
+    const wantPh = show ? '' : basePlaceholder;
+    if (ta.placeholder !== wantPh) ta.placeholder = wantPh;
+  }
+  function syncGhostProbe(card = app.agents.get(run)) {
+    const curEngine = p.agent?.engine || engine;
+    const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);
+    const eligible = el.isConnected !== false && agentActive() && !ghostUnsupported && !state.sending
+      && (typeof document === 'undefined' || !document.hidden)
+      && typeof hostApi?.terminalSuggestion === 'function'
+      && (curEngine === 'claude' || curEngine === 'codex')
+      && hasHistory && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error' && !card?.compacting && !card?.ask;
+    if (!eligible) {
+      cancelGhostProbe(card?.state === 'working' || card?.state === 'waiting' || !agentActive());
+      return;
+    }
+    const stintKey = `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+    if (stintKey === ghostStintKey) return;
+    cancelGhostProbe(false);
+    ghostStintKey = stintKey;
+    ghostSuggestion = '';
+    const delays = [180, 1100, 2500, 4600];
+    let attempt = 0;
+    const probe = () => {
+      ghostTimer = 0;
+      if (!el.isConnected || !agentActive() || ghostUnsupported || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion) return;
+      const ctl = ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+      Promise.resolve(hostApi.terminalSuggestion(id, ctl.signal)).then((res) => {
+        if (ghostProbe !== ctl) return;
+        ghostProbe = null;
+        if (!el.isConnected || !agentActive() || ghostStintKey !== stintKey) return;
+        const text = typeof res?.suggestion === 'string' ? res.suggestion.replace(/\s+/g, ' ').trim() : '';
+        if (text) { ghostSuggestion = text; syncGhost(); return; }
+        if (attempt < delays.length) ghostTimer = setTimeout(probe, delays[attempt++]);
+      }, (err) => {
+        if (ghostProbe === ctl) ghostProbe = null;
+        if (err?.status === 404) ghostUnsupported = true;
+      });
+    };
+    ghostTimer = setTimeout(probe, delays[attempt++]);
+  }
+  function acceptGhost() {
+    if (!isGhostVisible()) return false;
+    const text = ghostSuggestion;
+    ghostConsumedKey = ghostStintKey;
+    cancelGhostProbe(false);
+    ta.value = text;
+    ta.setSelectionRange?.(text.length, text.length);
+    afterEdit();
+    resumeTyped();
+    syncGhost();
+    ta.focus();
+    return true;
+  }
   function sync() {
     const card = app.agents.get(run);
     const ans = M.answerTarget(card);
@@ -1313,7 +1424,9 @@ function composer(p, compact) {
     }
     // FT99-02: a wake-up the Agent waits for is said first (it never blocks a message).
     const ph = wakeupPlaceholder(card) || M.composerPlaceholder(card?.state, p.agent?.engine || engine, title && title !== cli ? title : cli, isMac);
-    if (ta.placeholder !== ph) ta.placeholder = ph;
+    basePlaceholder = ph;
+    syncGhostProbe(card);
+    syncGhost(card);
     const c = coldSend(card);
     const showCold = !!c && coldUsed.get(run) !== c.key;
     if (cold.hidden !== !showCold) cold.hidden = !showCold;
@@ -1873,9 +1986,11 @@ function composer(p, compact) {
     if (notice.textContent === slashNote) { notice.textContent = text; notice.dataset.kind = ''; }
     slashNote = text;
   }
-  function afterEdit() { grow(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); }
-  ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); });
-  ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } });
+  function afterEdit() { grow(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); syncGhost(); }
+  ta.addEventListener('compositionstart', () => syncGhost());
+  ta.addEventListener('compositionend', () => syncGhost());
+  ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); syncGhost(); });
+  ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } syncGhost(); });
   ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
   ta.addEventListener('keydown', (e) => {
     // The IME owns its candidate keys: no completion pick, send, close or
@@ -1889,6 +2004,11 @@ function composer(p, compact) {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideList(); return; }
     }
     if (addons.some((x) => x.keydown?.(e))) { e.stopPropagation(); return; }
+    if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.defaultPrevented && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && acceptGhost()) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const k = M.composerKey(e, { isMac });
     if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id, { hostID }); }
     else if (k === 'send' || k === 'queue') { e.preventDefault(); e.stopPropagation(); send(k === 'queue' ? 'queue' : 'auto'); }
@@ -1970,11 +2090,12 @@ function composer(p, compact) {
     notice.textContent = `恢复了 ${whenText(at)} 没发的草稿`;
     notice.dataset.kind = '';
   }
+  const offGhostContext = bus.on('context', () => { queueMicrotask(() => syncGhost()); });
   const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, unmask: () => { hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

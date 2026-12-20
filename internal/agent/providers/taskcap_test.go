@@ -149,11 +149,10 @@ func TestTaskCLIGetsItsIdentity(t *testing.T) {
 	}
 	dir := taskTestEnvironment(t)
 	envLog := filepath.Join(dir, "env.log")
-	t.Setenv("ENV_LOG", envLog)
 	// The starter's terminal is not the task's: LOOM_TERMINAL_ID is not
 	// inherited (the control socket would refuse it, BG9-01).
 	t.Setenv("LOOM_TERMINAL_ID", "starter-terminal")
-	taskTestScript(t, filepath.Join(dir, "claude"), `env | grep -E '^LOOM_(TASK|TERMINAL)_ID=' > "$ENV_LOG"
+	taskTestScript(t, filepath.Join(dir, "claude"), `env | grep -E '^LOOM_(TASK|TERMINAL)_ID=' > "`+envLog+`"
 cat >/dev/null`)
 	binary, err := os.Executable()
 	if err != nil {

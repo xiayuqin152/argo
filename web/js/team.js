@@ -454,6 +454,10 @@ export function ledgerDispatchForm(p, items, hostApi, handlers) {
     repair.disabled = draft.pending;
     cancel.disabled = draft.pending || !!draft.receipt?.associated;
     cancel.textContent = draft.receipt ? '关闭' : '取消编辑';
+    if (draft.element) {
+      if (draft.receipt) draft.element.dataset.draft = 'off';
+      else delete draft.element.dataset.draft;
+    }
   };
   const send = async () => {
     if (draft.pending || draft.receipt) return;
@@ -597,7 +601,7 @@ export async function openLedger(p) {
         assignmentButtons.set(button, it.assignment.family);
         row.append(button);
       } else if (['open', 'doing'].includes(it.status)) {
-        const pick = h('input', { type: 'checkbox', checked: selected.has(it.id), 'aria-label': `选择台账 ${it.id}`,
+        const pick = h('input', { type: 'checkbox', checked: selected.has(it.id), 'aria-label': `选择台账 ${it.id}`, dataset: { draft: 'off' },
           onchange: () => { if (pick.checked) selected.add(it.id); else selected.delete(it.id); assign.disabled = selected.size === 0; } });
         row.querySelector('.ledger-line').prepend(pick);
       }
@@ -991,8 +995,9 @@ async function bulkResumeDialog(pane, a, target) {
     && ['failed', 'crashed'].includes(m.task.state)).map(m => [m.task.id, m])).values()];
   const area = h('textarea.text.code', { id: 'bulk-resume-text', rows: '8', 'aria-label': '共同的原会话续跑提示' }, RESUME_TEXT);
   const err = h('div.error-text', { role: 'alert' });
+  let bodyEl = null;
   const rows = candidates.map((member, i) => {
-    const check = h('input', { type: 'checkbox', id: 'bulk-resume-' + i, disabled: true, onchange: () => sync() });
+    const check = h('input', { type: 'checkbox', id: 'bulk-resume-' + i, disabled: true, dataset: { draft: 'off' }, onchange: () => sync() });
     const meta = h('div'), state = h('p', { role: 'status' }, '正在读取原执行详情…'), actions = h('div.tc-acts');
     return { id: member.task.id, check, meta, state, actions, problem: '', record: null,
       el: h('section', h('label', { for: 'bulk-resume-' + i }, check, member.name || member.task.id), h('p', member.task.id), meta, state, actions) };
@@ -1005,6 +1010,10 @@ async function bulkResumeDialog(pane, a, target) {
       submitButton.disabled = busy || !left;
     }
     area.readOnly = !!frozen;
+    if (bodyEl) {
+      if (frozen && !left) bodyEl.dataset.draft = 'off';
+      else delete bodyEl.dataset.draft;
+    }
   }
   function paint(row) {
     const c = row.record?.task, sent = taskSends.get(taskSendKey({ id: row.id }, scope));
@@ -1084,10 +1093,11 @@ async function bulkResumeDialog(pane, a, target) {
   }
   try {
     if (!current()) return;
+    bodyEl = h('div', h('p.hint', '仅当前宿主、工作区和Lead团队；默认全不选。勾选并确认后逐项重读、串行发送；关闭永久取消尚未发送项，已发请求仍可能受理。'),
+      h('p.hint', '沿用每项原session、profile、模型、角色、权限与工作树；非零自动续跑预算会按原send语义续期。额度是否恢复由你判断。'),
+      ...rows.map(r => r.el), !rows.length ? h('p', '当前团队没有最新失败或崩溃执行') : null, area, err);
     await modal({ title: '选择失败成员续跑', center: true,
-      body: h('div', h('p.hint', '仅当前宿主、工作区和Lead团队；默认全不选。勾选并确认后逐项重读、串行发送；关闭永久取消尚未发送项，已发请求仍可能受理。'),
-        h('p.hint', '沿用每项原session、profile、模型、角色、权限与工作树；非零自动续跑预算会按原send语义续期。额度是否恢复由你判断。'),
-        ...rows.map(r => r.el), !rows.length ? h('p', '当前团队没有最新失败或崩溃执行') : null, area, err),
+      body: bodyEl,
       buttons: [{ label: '关闭', value: null }, { label: '续跑选中0项', primary: true, onClick: () => {
         // Deliberately not a Modal background job: closing cancels the unsent
         // suffix immediately; an already sent request keeps only its receipt.

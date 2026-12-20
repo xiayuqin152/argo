@@ -1507,7 +1507,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	}
 	// The scope probe (systemd-run calls, once per process) before the start
 	// clock: it is the host's, not this task's startup (StartTimeout).
-	scopeProbe()
+	scopeProbeForCaller(drainCaller)
 	now := time.Now().UTC()
 	var review *reviewDelivery
 	if send != nil {
@@ -1952,16 +1952,20 @@ func spawnTaskRunnerLockedWithCaller(t TaskMeta, caller drainCallerScope) (TaskM
 	if err != nil {
 		return t, err
 	}
+	executable, err = resolveExecutableForCaller(executable, caller)
+	if err != nil {
+		return t, err
+	}
 	log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return t, err
 	}
 	defer log.Close()
 	runner := exec.Command(executable, "task", "_run", t.ID)
-	runner.Env = detachedTaskRunnerEnvForCaller(os.Environ(), caller)
+	runner.Env = detachedTaskRunnerEnvForTarget(os.Environ(), caller, t)
 	// Out of the caller's scope: a runner a worker's loomd started must not
-	// count as that worker (D75).
-	inScope(runner, runnerScopeUnit(t.ID))
+	// count as that worker (D75). Resolve systemd-run without trusting caller PATH.
+	inScopeForCaller(runner, runnerScopeUnit(t.ID), caller)
 	runner.Dir = t.Workdir
 	runner.Stdout, runner.Stderr = log, log
 	runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -2238,8 +2242,14 @@ func RunTask(id string) error {
 	defer lock.Close()
 	defer func() {
 		// runner.log: a queue that cannot drain must not fail silently.
-		if err := drainAfterRun(); err != nil {
-			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
+		var drainErr error
+		if isRestrictedOrTeamTask(verified) {
+			drainErr = drainQueueAfterRunner(verified)
+		} else {
+			drainErr = drainAfterRun()
+		}
+		if drainErr != nil {
+			fmt.Fprintln(os.Stderr, "argo task: drain queue:", drainErr)
 		}
 	}()
 	runnerMismatch := false

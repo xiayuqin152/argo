@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"loom/internal/hostenv"
+	"loom/internal/paths"
 )
 
 // Admission of Argo checks (FT115-01). A default check is usually the
@@ -161,63 +163,219 @@ func stripEnvKey(environ []string, name string) []string {
 	return out
 }
 
-// dangerousRunnerEnvKeys are execution-hijack environment variables stripped
-// when a restricted/team-scoped task or interactive Agent caller spawns a task
-// runner (either directly or while draining its own in-scope queued tasks).
-var dangerousRunnerEnvKeys = map[string]bool{
-	"BASH_ENV":              true,
-	"ENV":                   true,
-	"LD_PRELOAD":            true,
-	"LD_LIBRARY_PATH":       true,
-	"DYLD_INSERT_LIBRARIES": true,
-	"DYLD_LIBRARY_PATH":     true,
-	"NODE_OPTIONS":          true,
-	"PYTHONSTARTUP":         true,
-	"PERL5OPT":              true,
-	"RUBYOPT":               true,
-	"GIT_SSH_COMMAND":       true,
-	"GIT_EXEC_PATH":         true,
-	"LOOM_CLI_PATH":         true,
+func safeSystemPath() string {
+	if runtime.GOOS == "darwin" {
+		return "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	}
+	return "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 }
 
-func stripDangerousRunnerEnv(environ []string) []string {
-	out := make([]string, 0, len(environ))
-	for _, entry := range environ {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && dangerousRunnerEnvKeys[key] {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return out
-}
-
-func detachedTaskRunnerEnvForCaller(environ []string, caller drainCallerScope) []string {
-	env := detachedTaskRunnerEnv(environ)
-	if !caller.restricted {
-		return env
-	}
-	env = stripDangerousRunnerEnv(env)
-	if caller.hasEnclosingEnv {
-		env = stripEnvKey(env, "XDG_CONFIG_HOME")
-		if caller.enclosingConfig != "" {
-			env = append(env, "XDG_CONFIG_HOME="+caller.enclosingConfig)
-		}
-		if caller.enclosingHome != "" {
-			env = stripEnvKey(env, "HOME")
-			env = append(env, "HOME="+caller.enclosingHome)
-		}
-		if caller.enclosingPath != "" {
-			env = stripEnvKey(env, "PATH")
-			env = append(env, "PATH="+caller.enclosingPath)
+func allowlistedRunnerEnv(environ []string) []string {
+	keys := enclosingWakerKeys()
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if val := lookupEnvValue(environ, key); val != "" {
+			env = append(env, key+"="+val)
 		}
 	}
 	return env
 }
 
+func isPrivateOwnedDir(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return false
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return false
+	}
+	return true
+}
+
+// fallbackRestrictedRunnerEnv builds a minimal safe environment when a
+// restricted caller has no live enclosing wrapper/runner ancestor (e.g. a
+// reparented restricted task whose runner already exited). It pins PATH to a
+// safe system path, only forwards XDG dirs matching the verified state layout,
+// and never forwards arbitrary attacker-controlled ambient variables.
+func fallbackRestrictedRunnerEnv(environ []string) []string {
+	env := make([]string, 0, 20)
+	emitted := make(map[string]bool, 20)
+	emit := func(key, val string) {
+		if val == "" || emitted[key] {
+			return
+		}
+		emitted[key] = true
+		env = append(env, key+"="+val)
+	}
+
+	home := lookupEnvValue(environ, "HOME")
+	if home != "" && filepath.IsAbs(home) {
+		emit("HOME", home)
+	} else {
+		home = ""
+	}
+	for _, key := range []string{
+		"USER",
+		"LOGNAME",
+		"LANG",
+		"LC_ALL",
+		"LC_CTYPE",
+		"LC_MESSAGES",
+		"LC_COLLATE",
+		"LC_NUMERIC",
+		"LC_TIME",
+		"LC_MONETARY",
+		"TZ",
+		"TERM",
+		"ARGO_GO_TEST_OWNER",
+		"ARGO_GO_TEST_SCOPE",
+	} {
+		emit(key, lookupEnvValue(environ, key))
+	}
+	if tmp := lookupEnvValue(environ, "TMPDIR"); tmp != "" && filepath.IsAbs(tmp) {
+		emit("TMPDIR", tmp)
+	}
+	emit("PATH", safeSystemPath())
+
+	canonHome := ""
+	if home != "" {
+		canonHome = canonicalPath(home)
+	}
+	verifiedStateDir, stateErr := paths.StateDir()
+	canonVerifiedState := ""
+	stateBase := ""
+	stateParent := ""
+	if stateErr == nil && verifiedStateDir != "" {
+		canonVerifiedState = canonicalPath(verifiedStateDir)
+		stateBase = filepath.Dir(canonVerifiedState)
+		stateParent = filepath.Dir(stateBase)
+		if v := lookupEnvValue(environ, "XDG_STATE_HOME"); v != "" && filepath.IsAbs(v) && canonicalPath(filepath.Join(v, "loom")) == canonVerifiedState {
+			emit("XDG_STATE_HOME", v)
+		} else if os.Getenv("XDG_STATE_HOME") != "" {
+			if base := filepath.Dir(verifiedStateDir); filepath.IsAbs(base) {
+				emit("XDG_STATE_HOME", base)
+			}
+		}
+	}
+
+	trustedStateRoot := ""
+	if stateParent != "" && filepath.Base(stateBase) == "state" &&
+		stateParent != "/" && stateParent != canonicalPath(os.TempDir()) &&
+		(canonHome == "" || stateParent != canonicalPath(filepath.Join(canonHome, ".local"))) &&
+		isPrivateOwnedDir(stateParent) {
+		trustedStateRoot = stateParent
+	}
+
+	matchesLayout := func(val string, homeSubs, rootSubs []string) bool {
+		if val == "" || !filepath.IsAbs(val) {
+			return false
+		}
+		canon := canonicalPath(val)
+		if canonHome != "" {
+			for _, sub := range homeSubs {
+				if canon == canonicalPath(filepath.Join(canonHome, sub)) {
+					return true
+				}
+			}
+		}
+		if trustedStateRoot != "" {
+			for _, sub := range rootSubs {
+				if canon == canonicalPath(filepath.Join(trustedStateRoot, sub)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	configHomeSubs := []string{".config"}
+	cacheHomeSubs := []string{".cache"}
+	dataHomeSubs := []string{filepath.Join(".local", "share")}
+	if runtime.GOOS == "darwin" {
+		configHomeSubs = append(configHomeSubs, filepath.Join("Library", "Application Support"))
+		cacheHomeSubs = append(cacheHomeSubs, filepath.Join("Library", "Caches"))
+		dataHomeSubs = append(dataHomeSubs, filepath.Join("Library", "Application Support"))
+	}
+	if v := lookupEnvValue(environ, "XDG_CONFIG_HOME"); matchesLayout(v, configHomeSubs, []string{"config"}) {
+		emit("XDG_CONFIG_HOME", v)
+	}
+	if v := lookupEnvValue(environ, "XDG_CACHE_HOME"); matchesLayout(v, cacheHomeSubs, []string{"cache"}) {
+		emit("XDG_CACHE_HOME", v)
+	}
+	if v := lookupEnvValue(environ, "XDG_DATA_HOME"); matchesLayout(v, dataHomeSubs, []string{"share", "data"}) {
+		emit("XDG_DATA_HOME", v)
+	}
+	if v := lookupEnvValue(environ, "XDG_RUNTIME_DIR"); v != "" && filepath.IsAbs(v) {
+		canon := canonicalPath(v)
+		defaultRuntime := canonicalPath(fmt.Sprintf("/run/user/%d", os.Getuid()))
+		if (canon == defaultRuntime && isPrivateOwnedDir(canon)) ||
+			(trustedStateRoot != "" && (canon == canonicalPath(filepath.Join(trustedStateRoot, "run")) || canon == canonicalPath(filepath.Join(trustedStateRoot, "runtime")))) {
+			emit("XDG_RUNTIME_DIR", v)
+		}
+	}
+
+	for _, key := range extraEnclosingWakerEnvKeys {
+		emit(key, lookupEnvValue(environ, key))
+	}
+	if testFallbackRunnerEnvHook != nil {
+		return testFallbackRunnerEnvHook(environ, env)
+	}
+	return env
+}
+
+// testFallbackRunnerEnvHook is nil in production. Package tests install a hook
+// so testisolate's private PATH/XDG fixture directories stay valid for
+// TestTaskRunnerProcess without relaxing production fallbackRestrictedRunnerEnv.
+var testFallbackRunnerEnvHook func(environ []string, env []string) []string
+
+func shouldSanitizeRunnerDrainTarget(source *TaskMeta, target TaskMeta) bool {
+	if source == nil {
+		return false
+	}
+	if target.Autonomy == AutonomyFull || target.Autonomy == "" || !ValidAutonomy(target.Autonomy) {
+		return true
+	}
+	if source.Autonomy == "" || !ValidAutonomy(source.Autonomy) || !autonomyWithin(target.Autonomy, source.Autonomy) {
+		return true
+	}
+	if target.Run != source.Run || target.Team != source.Team {
+		return true
+	}
+	return false
+}
+
+func detachedTaskRunnerEnvForTarget(environ []string, caller drainCallerScope, target TaskMeta) []string {
+	if !caller.restricted {
+		env := detachedTaskRunnerEnv(environ)
+		if shouldSanitizeRunnerDrainTarget(caller.runnerSource, target) {
+			return allowlistedRunnerEnv(env)
+		}
+		return env
+	}
+	return detachedTaskRunnerEnvForCaller(environ, caller)
+}
+
+func detachedTaskRunnerEnvForCaller(environ []string, caller drainCallerScope) []string {
+	if !caller.restricted {
+		env := detachedTaskRunnerEnv(environ)
+		if caller.runnerSource != nil {
+			return allowlistedRunnerEnv(env)
+		}
+		return env
+	}
+	if caller.hasEnclosingEnv {
+		return detachedWakerEnvForCaller(environ, caller)
+	}
+	return fallbackRestrictedRunnerEnv(environ)
+}
+
 // enclosingWakerEnvKeys is the strict allowlist of environment variables copied
 // via procid.Env from the verified enclosing wrapper/runner process when a
-// restricted caller starts an offline reparented global `task _drain` waker.
+// restricted caller starts a detached task runner (`task _run`, `task _check`)
+// or an offline reparented global `task _drain` waker.
 // Never forward arbitrary keys from a restricted caller's os.Environ().
 var enclosingWakerEnvKeys = []string{
 	"HOME",
@@ -232,6 +390,7 @@ var enclosingWakerEnvKeys = []string{
 	"XDG_RUNTIME_DIR",
 	"DBUS_SESSION_BUS_ADDRESS",
 	"TMPDIR",
+	"TERM",
 	"LANG",
 	"LC_ALL",
 	"LC_CTYPE",
@@ -311,24 +470,39 @@ func detachedTaskRunnerEnv(environ []string) []string {
 	return env
 }
 
+func isRestrictedOrTeamTask(t TaskMeta) bool {
+	return t.Autonomy != AutonomyFull || t.Run != "" || t.Team != ""
+}
+
 // drainQueueFromCheck triggers queue draining outside the checking runner's
 // process tree: on hosts without systemd user scopes, the check runner's PID
 // stays indexed for PID-ancestry autonomy/L3 checks while the check runs, so
 // spawning unrelated queued task runners directly as children of this runner
 // would falsely cap or mark them ambiguous.
 func drainQueueFromCheck() error {
+	return drainQueueFromCheckFor("")
+}
+
+func drainQueueFromCheckFor(sourceID string) error {
 	tasks, err := ListTasks()
 	if err != nil {
 		return err
 	}
 	var queued *TaskMeta
+	var sourceTask *TaskMeta
 	for i := range tasks {
-		if tasks[i].Status == TaskQueued && !tasks[i].Ended() {
+		if sourceID != "" && tasks[i].ID == sourceID {
+			sourceTask = &tasks[i]
+		}
+		if queued == nil && tasks[i].Status == TaskQueued && !tasks[i].Ended() {
 			queued = &tasks[i]
-			break
 		}
 	}
 	if queued == nil {
+		return nil
+	}
+	restrictedSource := sourceTask == nil || isRestrictedOrTeamTask(*sourceTask)
+	if restrictedSource && wakeDaemonQueue(context.Background()) {
 		return nil
 	}
 	dir, err := TasksDir()
@@ -350,7 +524,11 @@ func drainQueueFromCheck() error {
 	logPath := filepath.Join(dir, ".drain.log")
 	sh := exec.Command("/bin/sh", "-c", `(exec 0</dev/null 1>>"$2" 2>&1; IFS= read -r _ <&3 || true; exec 3<&-; exec "$1" task _drain --once) &`, "argo-check-drain", executable, logPath)
 	sh.Dir = dir
-	sh.Env = hostenv.StripHC(stripTaskCallerEnv(os.Environ()))
+	if restrictedSource {
+		sh.Env = allowlistedRunnerEnv(detachedTaskRunnerEnv(os.Environ()))
+	} else {
+		sh.Env = detachedTaskRunnerEnv(os.Environ())
+	}
 	sh.ExtraFiles = []*os.File{r}
 	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	runErr := sh.Run()
@@ -368,16 +546,20 @@ func waitCheckSlot(id string) (time.Time, error) {
 	drain := func() {
 		if !drained {
 			drained = true
-			if err := drainQueueFromCheck(); err != nil {
+			if err := drainQueueFromCheckFor(id); err != nil {
 				fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
 			}
 		}
 	}
 	for {
+		caller, err := resolveDrainCaller()
+		if err != nil {
+			return time.Time{}, err
+		}
 		var started, wake time.Time
 		var message string
-		err := withQueueLock(func() (err error) {
-			started, message, wake, err = admitCheckLocked(id)
+		err = withQueueLock(func() (err error) {
+			started, message, wake, err = admitCheckLockedWithCaller(id, caller)
 			return err
 		})
 		if errors.Is(err, errCheckCancelled) {
@@ -409,7 +591,11 @@ func waitCheckSlot(id string) (time.Time, error) {
 // check may start now (recorded on the task), else why not and when to look
 // again.
 func admitCheckLocked(id string) (started time.Time, message string, wake time.Time, err error) {
-	limits, err := LoadTaskLimits()
+	return admitCheckLockedWithCaller(id, drainCallerScope{})
+}
+
+func admitCheckLockedWithCaller(id string, caller drainCallerScope) (started time.Time, message string, wake time.Time, err error) {
+	limits, err := loadTaskLimitsForCaller(caller)
 	if err != nil {
 		return time.Time{}, "", time.Time{}, err
 	}

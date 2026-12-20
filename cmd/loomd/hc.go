@@ -219,14 +219,49 @@ func requireOperatorCLIWithTargets(action string, requireDaemon bool, hint strin
 		return err
 	}
 	if requireDaemon {
-		dialPath, _, ok, err := resolveExistingControlSocket(stateDir)
-		if err != nil {
-			return err
+		primaryDirs := make([]string, 0, 2)
+		for _, tp := range targetPaths {
+			if strings.TrimSpace(tp) != "" {
+				if resolved := resolvePathParentDir(tp); resolved != "" {
+					primaryDirs = append(primaryDirs, resolved)
+				}
+				break
+			}
 		}
-		if !ok {
+		primaryDirs = append(primaryDirs, stateDir)
+		seen := make(map[string]bool)
+		primaryVerified := false
+		for _, dir := range primaryDirs {
+			dialPath, canonicalSock, ok, err := resolveExistingControlSocket(dir)
+			if err != nil {
+				return err
+			}
+			if !ok || seen[canonicalSock] {
+				continue
+			}
+			seen[canonicalSock] = true
+			if err := callOperatorSocket(dialPath, action, true, hint); err != nil {
+				return err
+			}
+			primaryVerified = true
+		}
+		for _, dir := range operatorCandidateStateDirs(stateDir, targetPaths...) {
+			dialPath, canonicalSock, ok, err := resolveExistingControlSocket(dir)
+			if err != nil {
+				return err
+			}
+			if !ok || seen[canonicalSock] {
+				continue
+			}
+			seen[canonicalSock] = true
+			if err := callOperatorSocket(dialPath, action, false, hint); err != nil {
+				return err
+			}
+		}
+		if !primaryVerified {
 			return fmt.Errorf("当前 Argo 控制服务未运行，无法校验 %s 权限（请先启动 Argo）", action)
 		}
-		return callOperatorSocket(dialPath, action, true, hint)
+		return nil
 	}
 	seen := make(map[string]bool)
 	for _, dir := range operatorCandidateStateDirs(stateDir, targetPaths...) {
