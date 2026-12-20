@@ -19,6 +19,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
+	"loom/internal/binname"
 	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/worktreesetup"
@@ -1630,6 +1631,34 @@ func isOrphanedChain(ancestors []procid.Info) bool {
 	return false
 }
 
+// isOrphanedTermScopeChain reports whether ancestors is orphaned inside termUnit
+// (an argo-term-*/loom-term-* scope), matching checkOrphanedSelfTaskCgroup:
+// find the highest-index ancestor in termUnit and treat it as orphaned whenever
+// its PPID <= 1 or its parent is systemd --user, regardless of intermediate
+// non-shell wrappers such as python3 or timeout.
+func isOrphanedTermScopeChain(ancestors []procid.Info, termUnit string) bool {
+	if len(ancestors) == 0 {
+		return true
+	}
+	topIdx := -1
+	for i, a := range ancestors {
+		if cgroupTermUnit(a.PID) == termUnit {
+			topIdx = i
+		}
+	}
+	if topIdx < 0 {
+		return isOrphanedChain(ancestors)
+	}
+	top := ancestors[topIdx]
+	if top.PPID <= 1 {
+		return true
+	}
+	if topIdx+1 < len(ancestors) && isSystemdUserManager(ancestors[topIdx+1]) {
+		return true
+	}
+	return false
+}
+
 // IsOrphanedParent reports whether parent is init (PID <= 1), a systemd --user
 // subreaper, a shell reparented directly under systemd --user, or an unreadable
 // parent chain (fail-closed, matching isOrphanedChain).
@@ -1798,6 +1827,25 @@ func parseTermManifestAgentRun(raw json.RawMessage, label, termID string) (strin
 	return run, true, nil
 }
 
+func isLivePTYDProcess(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	info, ok := procid.Stat(pid)
+	if !ok || info.UID != uint32(os.Getuid()) || procid.Zombie(pid) {
+		return false
+	}
+	exe := procid.Executable(pid)
+	if exe == "" || !binname.IsPath(exe) {
+		return false
+	}
+	argv := info.Argv
+	if len(argv) == 0 {
+		argv = procid.Args(pid)
+	}
+	return len(argv) == 2 && argv[1] == "ptyd"
+}
+
 // readTermScopeManifest inspects <state>/ptyd-v1-terminals.json for termID to
 // recover any live Agent or released EndedAgent bound to an argo-term-*/
 // loom-term-* scope (even after _agent has exited or exec'd /bin/sh), and to
@@ -1848,7 +1896,7 @@ func readTermScopeManifest(termID string) (termScopeManifestInfo, error) {
 		if hasEnded {
 			info.runs = appendUniqueStr(info.runs, endedRun)
 		}
-		if !hasAgent && !hasEnded && doc.PID > 0 && taskProcessAlive(doc.PID) {
+		if !hasAgent && !hasEnded && doc.PID > 0 && isLivePTYDProcess(doc.PID) {
 			info.livePlainUser = true
 		}
 		return info, nil
@@ -2043,9 +2091,15 @@ func agentRunsFromPeer(peer int, readOnly bool) ([]string, error) {
 		return nil, failed
 	}
 	if len(matchedByRun) == 0 {
-		if inTermScope && isOrphanedChain(ancestors) && !termManifest.livePlainUser &&
+		if inTermScope && isOrphanedTermScopeChain(ancestors, termUnit) &&
 			(len(ancestors) == 0 || !isVerifiedOwnTaskRunner(peer, ancestors[0])) {
-			return nil, fmt.Errorf("孤立终端进程（%s）无法核验所属终端与权限", termUnit)
+			// When peer == os.Getpid() is orphaned inside a terminal scope, no
+			// enclosing ancestor exists to verify XDG_STATE_HOME against, so a
+			// caller-forged XDG_STATE_HOME/ptyd-v1-terminals.json must never grant
+			// livePlainUser=true; fail closed when no verified run was recovered.
+			if peer == os.Getpid() || !termManifest.livePlainUser {
+				return nil, fmt.Errorf("孤立终端进程（%s）无法核验所属终端与权限", termUnit)
+			}
 		}
 		return nil, nil
 	}
@@ -2090,6 +2144,9 @@ func VerifyAgentRunCaller(peer int, targetRun, claimedTask string) error {
 		return fmt.Errorf("无法确认 caller 进程 %d 的身份", peer)
 	}
 	if isOrphanedChain(ancestors) {
+		return fmt.Errorf("孤儿进程不能向 Agent %s 写入事件", targetRun)
+	}
+	if termUnit := cgroupTermUnit(peer); termUnit != "" && isOrphanedTermScopeChain(ancestors, termUnit) {
 		return fmt.Errorf("孤儿进程不能向 Agent %s 写入事件", targetRun)
 	}
 	if peer == os.Getpid() {

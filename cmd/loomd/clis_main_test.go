@@ -12,6 +12,9 @@ import (
 // Keep the package default HOME/XDG private through shared-build cleanup too.
 func TestMain(m *testing.M) {
 	providers.IgnoreOuterTermScopeForTest()
+	if unit := providers.IgnoredOuterTermScope(); unit != "" && os.Getenv("ARGO_GO_TEST_OUTER_TERM_SCOPE") == "" {
+		_ = os.Setenv("ARGO_GO_TEST_OUTER_TERM_SCOPE", unit)
+	}
 	// The doctor's login-shell snapshot ends with `<this binary> _env`
 	// (loginenv); answer it as loomd does instead of running the tests.
 	if len(os.Args) > 1 && os.Args[1] == "_env" {

@@ -16,6 +16,9 @@ import (
 // its parent's context.
 func TestMain(m *testing.M) {
 	providers.IgnoreOuterTermScopeForTest()
+	if unit := providers.IgnoredOuterTermScope(); unit != "" && os.Getenv("ARGO_GO_TEST_OUTER_TERM_SCOPE") == "" {
+		_ = os.Setenv("ARGO_GO_TEST_OUTER_TERM_SCOPE", unit)
+	}
 	if outerUnit, _, err := userscope.Members(os.Getpid()); err == nil && outerUnit != "" {
 		origScopeMembers := scopeMembers
 		scopeMembers = func(pid int) (string, []int, error) {

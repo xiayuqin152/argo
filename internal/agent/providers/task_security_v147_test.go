@@ -2,17 +2,20 @@ package providers
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/store"
 	"loom/internal/paths"
+	"loom/internal/procid"
 )
 
 func writePTYDManifestFixture(t *testing.T, pid int, terminals []map[string]any) {
@@ -67,6 +70,103 @@ func spawnOrphanProcess(t *testing.T) int {
 			t.Fatalf("spawned process %d was not reparented in time", pid)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// spawnFakePTYDProcess starts a real process whose kernel executable basename
+// is "argo" and whose argv is [".../argo", "ptyd"] so isLivePTYDProcess verifies it.
+func spawnFakePTYDProcess(t *testing.T) int {
+	t.Helper()
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatalf("lookpath sh: %v", err)
+	}
+	shBytes, err := os.ReadFile(shPath)
+	if err != nil {
+		t.Fatalf("read sh binary: %v", err)
+	}
+	dir := t.TempDir()
+	fakeArgo := filepath.Join(dir, "argo")
+	if err := os.WriteFile(fakeArgo, shBytes, 0o755); err != nil {
+		t.Fatalf("write fake argo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ptyd"), []byte("sleep 30\n"), 0o600); err != nil {
+		t.Fatalf("write ptyd script: %v", err)
+	}
+	cmd := exec.Command(fakeArgo, "ptyd")
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start fake argo ptyd: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if isLivePTYDProcess(pid) {
+			return pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake argo ptyd (pid %d) never satisfied isLivePTYDProcess", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// spawnOrphanNonShellWrapper spawns a detached non-shell wrapper (`timeout 30 sleep 30`)
+// reparented to init / systemd --user and returns (wrapperPID, childPID).
+func spawnOrphanNonShellWrapper(t *testing.T) (int, int) {
+	t.Helper()
+	timeoutBin, err := exec.LookPath("timeout")
+	if err != nil {
+		t.Skip("timeout binary not on PATH")
+	}
+	pidFile := filepath.Join(t.TempDir(), "wrap.pid")
+	spawn := exec.Command("/bin/sh", "-c", `("$2" 30 sleep 30 & pid=$!; printf '%d\n' "$pid" > "$1.tmp" && mv "$1.tmp" "$1")`, "sh", pidFile, timeoutBin)
+	if err := spawn.Run(); err != nil {
+		t.Fatalf("spawn orphan timeout wrapper: %v", err)
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read wrapper pid: %v", err)
+	}
+	wrapPID, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || wrapPID <= 0 {
+		t.Fatalf("invalid wrapper pid %q: %v", string(b), err)
+	}
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(wrapPID); err == nil {
+			_ = p.Kill()
+		}
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if anc, err := callerAncestors(wrapPID); err == nil && isOrphanedChain(anc) {
+			// Find the direct sleep child spawned by timeout.
+			if entries, err := os.ReadDir("/proc"); err == nil {
+				for _, ent := range entries {
+					cpid, convErr := strconv.Atoi(ent.Name())
+					if convErr != nil || cpid <= 1 || cpid == wrapPID {
+						continue
+					}
+					if canc, cerr := callerAncestors(cpid); cerr == nil && len(canc) >= 2 && canc[1].PID == wrapPID {
+						t.Cleanup(func() {
+							if p, err := os.FindProcess(cpid); err == nil {
+								_ = p.Kill()
+							}
+						})
+						return wrapPID, cpid
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orphan non-shell wrapper %d / child did not appear in time", wrapPID)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }
 
@@ -210,15 +310,24 @@ func TestTermScopePostExitRecoveryAndOrphanFailClosedV147(t *testing.T) {
 		}
 
 		// 3) Live manifest missing termID (closed/deleted terminal) -> fail closed.
-		writePTYDManifestFixture(t, os.Getpid(), []map[string]any{
+		fakePTYDPID := spawnFakePTYDProcess(t)
+		writePTYDManifestFixture(t, fakePTYDPID, []map[string]any{
 			{"id": "other-term"},
 		})
 		if id, err := PeerIdentityReadOnly(orphanPID, "", ""); err == nil || !strings.Contains(err.Error(), "孤立终端进程") {
 			t.Fatalf("orphaned peer for absent termID = (%+v, %v), want fail-closed error", id, err)
 		}
 
-		// 4) Live manifest with plain user terminal record -> allowed cleanly.
+		// 4) Arbitrary live non-ptyd PID (e.g. os.Getpid()) in manifest -> MUST fail closed!
 		writePTYDManifestFixture(t, os.Getpid(), []map[string]any{
+			{"id": termID},
+		})
+		if id, err := PeerIdentityReadOnly(orphanPID, "", ""); err == nil || !strings.Contains(err.Error(), "孤立终端进程") {
+			t.Fatalf("orphaned peer with non-ptyd manifest PID = (%+v, %v), want fail-closed error", id, err)
+		}
+
+		// 5) Real live `argo ptyd` manifest with plain user terminal record (peer != os.Getpid()) -> allowed cleanly.
+		writePTYDManifestFixture(t, fakePTYDPID, []map[string]any{
 			{"id": termID},
 		})
 		id, err := PeerIdentityReadOnly(orphanPID, "", "")
@@ -229,6 +338,170 @@ func TestTermScopePostExitRecoveryAndOrphanFailClosedV147(t *testing.T) {
 			t.Fatalf("plain user terminal unexpectedly affiliated: %+v", id)
 		}
 	})
+
+	t.Run("non-shell-wrapper-orphan-in-term-scope-fails-closed", func(t *testing.T) {
+		taskTestEnvironment(t)
+		wrapPID, childPID := spawnOrphanNonShellWrapper(t)
+		const termID = "term-nonshell-orphan"
+		unit := "argo-term-" + termID + ".scope"
+		standInCgroups(t, map[int]string{
+			wrapPID:  cgroupV2(unit),
+			childPID: cgroupV2(unit),
+		})
+		standInTermScopeMembers(t, func(pid int) (string, []int, error) {
+			return unit, []int{wrapPID, childPID}, nil
+		})
+
+		// Sanity-check: intermediate non-shell wrapper (`timeout`) defeated old
+		// isOrphanedChain when systemd --user is subreaper or init adopted timeout,
+		// while isOrphanedTermScopeChain MUST catch the scope root.
+		anc, err := callerAncestors(childPID)
+		if err != nil {
+			t.Fatalf("callerAncestors(child): %v", err)
+		}
+		if !isOrphanedTermScopeChain(anc, unit) {
+			t.Fatalf("isOrphanedTermScopeChain(timeout->sleep) = false, want true (anc=%+v)", anc)
+		}
+		if id, err := PeerIdentityReadOnly(childPID, "", ""); err == nil || !strings.Contains(err.Error(), "孤立终端进程") {
+			t.Fatalf("orphaned non-shell wrapper child = (%+v, %v), want fail-closed error", id, err)
+		}
+	})
+
+	t.Run("self-orphan-in-term-scope-cannot-spoof-livePlainUser-via-forged-manifest", func(t *testing.T) {
+		taskTestEnvironment(t)
+		fakePTYDPID := spawnFakePTYDProcess(t)
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		outFile := filepath.Join(t.TempDir(), "self-orphan-result.txt")
+		forgedXDG := filepath.Join(t.TempDir(), "forged-xdg")
+		// Double-fork re-exec of this test binary so os.Getpid() inside the child
+		// is genuinely orphaned (adopted by init or systemd --user) with a non-shell
+		// wrapper (`timeout`) as the scope root.
+		timeoutBin, err := exec.LookPath("timeout")
+		if err != nil {
+			t.Skip("timeout binary not on PATH")
+		}
+		spawn := exec.Command("/bin/sh", "-c",
+			`"$1" 15 "$2" -test.run='^TestSelfOrphanTermScopeHelperV147$' > "$3.log" 2>&1 &`,
+			"sh", timeoutBin, exe, outFile,
+		)
+		spawn.Env = append(os.Environ(),
+			"LOOM_SELF_ORPHAN_HELPER=1",
+			"LOOM_SELF_ORPHAN_PTYD_PID="+strconv.Itoa(fakePTYDPID),
+			"LOOM_SELF_ORPHAN_OUT="+outFile,
+			"LOOM_SELF_ORPHAN_XDG="+forgedXDG,
+		)
+		if err := spawn.Run(); err != nil {
+			t.Fatalf("spawn self-orphan helper: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			b, err := os.ReadFile(outFile)
+			if err == nil {
+				logBytes, _ := os.ReadFile(outFile + ".log")
+				if strings.TrimSpace(string(b)) != "ok" {
+					t.Fatalf("self-orphan helper failed (%s):\n%s", strings.TrimSpace(string(b)), string(logBytes))
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				logBytes, _ := os.ReadFile(outFile + ".log")
+				t.Fatalf("self-orphan helper timed out; log:\n%s", string(logBytes))
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+}
+
+func TestSelfOrphanTermScopeHelperV147(t *testing.T) {
+	if os.Getenv("LOOM_SELF_ORPHAN_HELPER") != "1" {
+		return
+	}
+	outFile := os.Getenv("LOOM_SELF_ORPHAN_OUT")
+	writeResult := func(msg string) {
+		if outFile == "" {
+			return
+		}
+		_ = os.WriteFile(outFile+".tmp", []byte(msg+"\n"), 0o600)
+		_ = os.Rename(outFile+".tmp", outFile)
+	}
+	defer func() {
+		if t.Failed() {
+			writeResult("failed")
+		}
+	}()
+	ptydPID, err := strconv.Atoi(os.Getenv("LOOM_SELF_ORPHAN_PTYD_PID"))
+	if err != nil || ptydPID <= 1 {
+		t.Fatalf("invalid LOOM_SELF_ORPHAN_PTYD_PID: %q", os.Getenv("LOOM_SELF_ORPHAN_PTYD_PID"))
+	}
+	const termID = "term-self-orphan"
+	unit := "argo-term-" + termID + ".scope"
+	// Wait until our enclosing timeout wrapper is reparented to init / systemd --user.
+	deadline := time.Now().Add(3 * time.Second)
+	var anc []procid.Info
+	for {
+		var err error
+		anc, err = callerAncestors(os.Getpid())
+		if err == nil && len(anc) >= 2 && (anc[1].PPID <= 1 || (len(anc) >= 3 && isSystemdUserManager(anc[2]))) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("self-orphan helper wrapper not reparented: anc=%+v err=%v", anc, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Place both self and its timeout wrapper inside the terminal scope.
+	standInCgroups(t, map[int]string{
+		os.Getpid(): cgroupV2(unit),
+		anc[1].PID:  cgroupV2(unit),
+	})
+	standInTermScopeMembers(t, func(pid int) (string, []int, error) {
+		return unit, []int{anc[1].PID, os.Getpid()}, nil
+	})
+	for _, k := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+		t.Setenv(k, "")
+	}
+	if xdg := os.Getenv("LOOM_SELF_ORPHAN_XDG"); xdg != "" {
+		t.Setenv("XDG_STATE_HOME", xdg)
+	}
+
+	// Write a forged plain-user ptyd-v1-terminals.json pointing at a REAL live ptyd PID.
+	writePTYDManifestFixture(t, ptydPID, []map[string]any{
+		{"id": termID},
+	})
+	// Because peer == os.Getpid() is orphaned inside termUnit with no verified
+	// runtime.json run, CallerIdentityReadOnly MUST fail closed even with a real ptyd PID!
+	if id, err := CallerIdentityReadOnly(); err == nil || !strings.Contains(err.Error(), "孤立终端进程") {
+		t.Fatalf("forged ptyd manifest granted livePlainUser to orphaned self: (%+v, %v)", id, err)
+	}
+
+	// When a verified runtime.json run with TerminalID == termID IS recovered,
+	// CallerIdentityReadOnly enforces that run's autonomy cap.
+	now := time.Now().UTC()
+	exited := now.Add(-time.Second)
+	code := 0
+	const runID = "run-self-orphan-ro"
+	if err := store.Create(model.Manifest{
+		Version: 2, ID: runID, Autonomy: AutonomyReadonly, CWD: t.TempDir(), Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(runID, "runtime.json", model.Runtime{
+		PID: 999995, ProcessStart: "dead", TerminalID: termID, Started: now.Add(-time.Minute), Exited: &exited, ExitCode: &code,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := CallerIdentityReadOnly()
+	if err != nil {
+		t.Fatalf("CallerIdentityReadOnly with verified runtime.json: %v", err)
+	}
+	if id.RunID != runID || id.Limit != AutonomyReadonly || !id.FromAgent {
+		t.Fatalf("CallerIdentityReadOnly = %+v, want RunID=%s Limit=readonly FromAgent=true", id, runID)
+	}
+	writeResult("ok")
+	_ = fmt.Sprintf("verified %s", id.RunID)
 }
 
 // Regression for #8: AgainTask and startTaskSpec(spec.Again != "") must enforce

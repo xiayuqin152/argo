@@ -522,7 +522,7 @@ func agentCommand(args []string) error {
 	}
 	terminalID := os.Getenv("LOOM_TERMINAL_ID")
 	rtTerminalID := strings.TrimSpace(terminalID)
-	if rtTerminalID == "" && os.Getenv("ARGO_GO_TEST_OWNER") == "" {
+	if rtTerminalID == "" && !operatorTestIsolated() {
 		rtTerminalID = providers.PeerTerminalScopeID(os.Getpid())
 	}
 	var m model.Manifest

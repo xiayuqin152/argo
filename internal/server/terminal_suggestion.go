@@ -8,6 +8,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/configfile"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
@@ -107,7 +108,7 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}
-		if v.Status == model.Active || v.Status == model.Waiting || v.Compacting || len(v.Asks) > 0 {
+		if v.State != state.Done || v.Compacting || len(v.Asks) > 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}

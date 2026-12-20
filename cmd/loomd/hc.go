@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"testing"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -316,18 +317,24 @@ func resolvePathParentDir(p string) string {
 }
 
 var (
-	operatorGOOS      = runtime.GOOS
-	operatorLookupUID = user.LookupId
+	operatorGOOS       = runtime.GOOS
+	operatorLookupUID  = user.LookupId
+	testBinaryIsolated = false
+	// operatorAncestorBoundary is nil in production builds; test builds and
+	// argo_test_bin binaries install a boundary check so ancestor env walking
+	// stops at the test harness boundary instead of inspecting the host shell.
+	operatorAncestorBoundary func(pid int, start string) bool
 )
 
 func operatorTestIsolated() bool {
-	return os.Getenv("ARGO_GO_TEST_OWNER") != "" ||
-		os.Getenv("ARGO_GO_TEST_SCOPE") != "" ||
-		os.Getenv("LOOM_TEST_HOME") != "" ||
-		os.Getenv("LOOM_TEST_ISOLATED_CHILD") == "1"
+	return testing.Testing() || testBinaryIsolated
 }
 
 func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string {
+	return operatorCandidateStateDirsMode(stateDir, operatorTestIsolated(), targetPaths...)
+}
+
+func operatorCandidateStateDirsMode(stateDir string, isolated bool, targetPaths ...string) []string {
 	dirs := make([]string, 0, 8+len(targetPaths)*2)
 	seen := make(map[string]bool)
 	add := func(dir string) {
@@ -448,10 +455,6 @@ func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string
 
 	// Walk non-boundary ancestor processes to recover the real state directory
 	// even if a caller forged both HOME and XDG_STATE_HOME in its own env.
-	testOwner := os.Getenv("ARGO_GO_TEST_OWNER")
-	testScope := os.Getenv("ARGO_GO_TEST_SCOPE")
-	testHome := os.Getenv("LOOM_TEST_HOME")
-	inTest := operatorTestIsolated()
 	uid := uint32(os.Getuid())
 	pid := os.Getppid()
 	for n := 0; pid > 1 && n < 64; n++ {
@@ -459,28 +462,20 @@ func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string
 		if !ok || info.UID != uid {
 			break
 		}
+		if isolated {
+			if operatorAncestorBoundary == nil || !operatorAncestorBoundary(pid, info.Start) {
+				break
+			}
+		}
 		env, ok := procid.Env(pid, info.Start,
 			"XDG_STATE_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-			"ARGO_GO_TEST_OWNER", "ARGO_GO_TEST_SCOPE", "LOOM_TEST_HOME",
 		)
 		if !ok {
-			if inTest || info.PPID <= 1 || info.PPID == pid {
+			if isolated || info.PPID <= 1 || info.PPID == pid {
 				break
 			}
 			pid = info.PPID
 			continue
-		}
-		if testOwner != "" && env["ARGO_GO_TEST_OWNER"] != testOwner {
-			break
-		}
-		if testScope != "" && env["ARGO_GO_TEST_SCOPE"] != testScope {
-			break
-		}
-		if testHome != "" && env["LOOM_TEST_HOME"] != testHome {
-			break
-		}
-		if inTest && testOwner == "" && testScope == "" && testHome == "" {
-			break
 		}
 		if xdg := strings.TrimSpace(env["XDG_STATE_HOME"]); xdg != "" && filepath.IsAbs(xdg) {
 			add(filepath.Join(xdg, "loom"))
@@ -499,7 +494,7 @@ func operatorCandidateStateDirs(stateDir string, targetPaths ...string) []string
 		pid = info.PPID
 	}
 
-	if !inTest {
+	if !isolated {
 		if u, err := operatorLookupUID(strconv.Itoa(os.Getuid())); err == nil && u != nil && u.HomeDir != "" && filepath.IsAbs(u.HomeDir) {
 			addHome(u.HomeDir)
 		}

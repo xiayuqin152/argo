@@ -180,6 +180,27 @@ func IgnoreOuterTermScopeForTest() {
 	})
 }
 
+// IgnoredOuterTermScope returns the outer argo-term-*/loom-term-* systemd scope
+// unit ignored by IgnoreOuterTermScopeForTest / IgnoreOuterTermScopeUnitForTest.
+func IgnoredOuterTermScope() string {
+	termScopeMembersMu.RLock()
+	defer termScopeMembersMu.RUnlock()
+	return ignoredOuterTermScope
+}
+
+// IgnoreOuterTermScopeUnitForTest ignores an explicit inherited test-runner
+// argo-term-*/loom-term-* scope unit in -tags=argo_test_bin subprocesses so
+// test binaries stay isolated from the host Argo terminal running `go test`
+// without affecting any test-created scopes.
+func IgnoreOuterTermScopeUnitForTest(unit string) {
+	if !isTerminalScopeUnit(unit) {
+		return
+	}
+	termScopeMembersMu.Lock()
+	ignoredOuterTermScope = unit
+	termScopeMembersMu.Unlock()
+}
+
 func rawCgroupTermUnit(pid int) string {
 	b, err := procCgroup(pid)
 	if err != nil {

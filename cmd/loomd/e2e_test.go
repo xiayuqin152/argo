@@ -105,7 +105,7 @@ func newE2E(t *testing.T, buildFlags ...string) *e2e {
 			t.Fatalf("link shared argo: %v", err)
 		}
 	} else {
-		buildArgs := append([]string{"build"}, buildFlags...)
+		buildArgs := append([]string{"build", "-tags=argo_test_bin"}, buildFlags...)
 		buildArgs = append(buildArgs, "-o", e.bin, ".")
 		build := exec.Command(goTool(t), buildArgs...)
 		if out, err := build.CombinedOutput(); err != nil {
@@ -287,7 +287,7 @@ func ensureSharedBuild() error {
 		}
 		sharedBinDir = dir
 		sharedBinPath = filepath.Join(dir, "argo")
-		out, err := exec.Command("go", "build", "-o", sharedBinPath, ".").CombinedOutput()
+		out, err := exec.Command("go", "build", "-tags=argo_test_bin", "-o", sharedBinPath, ".").CombinedOutput()
 		if err != nil {
 			sharedBinErr = fmt.Errorf("build: %v %s", err, out)
 			return
@@ -307,7 +307,7 @@ var buildNext = sync.OnceValues(func() (string, error) {
 	}
 	nextBuildDir = dir
 	next := filepath.Join(dir, "argo-linux")
-	build := exec.Command("go", "build", "-ldflags", "-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit=0123456789ab -X loom/internal/server.buildText=90", "-o", next, ".")
+	build := exec.Command("go", "build", "-tags=argo_test_bin", "-ldflags", "-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit=0123456789ab -X loom/internal/server.buildText=90", "-o", next, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build update: %s, %w", out, err)
 	}
@@ -836,7 +836,7 @@ func TestVersionJSON(t *testing.T) {
 		t.Skip("builds the binary")
 	}
 	bin := filepath.Join(t.TempDir(), "argo")
-	build := exec.Command(goTool(t), "build", "-ldflags", "-X loom/internal/server.Version=1.2.3 -X loom/internal/server.Commit=abc1234 -X loom/internal/server.buildText=1264", "-o", bin, ".")
+	build := exec.Command(goTool(t), "build", "-tags=argo_test_bin", "-ldflags", "-X loom/internal/server.Version=1.2.3 -X loom/internal/server.Commit=abc1234 -X loom/internal/server.buildText=1264", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}

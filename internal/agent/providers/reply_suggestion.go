@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"loom/internal/agent/model"
+	"loom/internal/redact"
 )
 
 const (
@@ -39,10 +40,12 @@ const (
 	replySuggestionUserTail          = 400
 	replySuggestionMinRunes          = 2
 	replySuggestionMaxRunes          = 80
-	defaultAnthropicSuggestionModel  = "claude-haiku-4-5"
-	defaultOpenAISuggestionModel     = "gpt-4o-mini"
-	officialAnthropicMessagesBaseURL = "https://api.anthropic.com"
-	officialOpenAIBaseURL            = "https://api.openai.com/v1"
+	defaultAnthropicSuggestionModel      = "claude-haiku-4-5"
+	defaultOpenAISuggestionModel         = "gpt-4o-mini"
+	officialAnthropicMessagesBaseURL     = "https://api.anthropic.com"
+	officialAnthropicMessagesEndpointURL = "https://api.anthropic.com/v1/messages"
+	officialOpenAIBaseURL                = "https://api.openai.com/v1"
+	officialOpenAIChatEndpointURL        = "https://api.openai.com/v1/chat/completions"
 )
 
 const replySuggestionSystemPrompt = `Predict one concise next message the user is most likely to type to the coding assistant after the final assistant reply.
@@ -231,23 +234,64 @@ func readClaudeSettingsForSuggestion(home string) (map[string]string, string) {
 	return env, strings.TrimSpace(raw.Model)
 }
 
-func buildAnthropicMessagesURL(raw string) (string, bool) {
-	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+func parseNormalizedSuggestionURL(raw string) (*url.URL, string, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", false
+		return nil, "", false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return nil, "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return nil, "", false
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	hostPort := host
+	if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	}
+	if port != "" {
+		hostPort += ":" + port
+	}
+	return u, scheme + "://" + hostPort, true
+}
+
+func buildAnthropicMessagesURL(raw string) (string, bool) {
+	u, origin, ok := parseNormalizedSuggestionURL(raw)
+	if !ok {
 		return "", false
 	}
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	var finalPath string
 	switch {
-	case strings.HasSuffix(u.Path, "/v1/messages"):
-		return raw, true
-	case strings.HasSuffix(u.Path, "/v1"):
-		return raw + "/messages", true
+	case strings.HasSuffix(trimmedPath, "/v1/messages"):
+		finalPath = trimmedPath
+	case strings.HasSuffix(trimmedPath, "/v1"):
+		finalPath = trimmedPath + "/messages"
 	default:
-		return raw + "/v1/messages", true
+		finalPath = trimmedPath + "/v1/messages"
 	}
+	out := origin + finalPath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out, true
+}
+
+func anthropicSourceTarget(get func(string) string) (string, bool) {
+	if baseURL := strings.TrimSpace(get("ANTHROPIC_BASE_URL")); baseURL != "" {
+		return buildAnthropicMessagesURL(baseURL)
+	}
+	if strings.TrimSpace(get("ANTHROPIC_API_KEY")) != "" {
+		return officialAnthropicMessagesEndpointURL, true
+	}
+	return "", false
 }
 
 func buildAnthropicEndpoint(get func(string) string, topModel string) (SuggestionEndpoint, bool) {
@@ -282,6 +326,25 @@ func buildAnthropicEndpoint(get func(string) string, topModel string) (Suggestio
 		APIKey:    apiKey,
 		AuthToken: authToken,
 	}, true
+}
+
+// mergeAnthropicSources combines primary over secondary ONLY when both sources
+// explicitly target the exact same normalized Messages endpoint (or both target
+// the official Anthropic origin). This guarantees credentials from one source
+// are never sent to a different source's base_url.
+func mergeAnthropicSources(primary, secondary func(string) string, topModel string) (SuggestionEndpoint, bool) {
+	pTarget, pOK := anthropicSourceTarget(primary)
+	sTarget, sOK := anthropicSourceTarget(secondary)
+	if !pOK || !sOK || pTarget != sTarget {
+		return SuggestionEndpoint{}, false
+	}
+	merged := func(k string) string {
+		if v := strings.TrimSpace(primary(k)); v != "" {
+			return v
+		}
+		return strings.TrimSpace(secondary(k))
+	}
+	return buildAnthropicEndpoint(merged, topModel)
 }
 
 func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
@@ -322,41 +385,21 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 
 	// 1. Wrapper script environment (highest priority for wrapper-configured profiles).
 	if len(wrapperEnv) > 0 {
-		if ep, ok := buildAnthropicEndpoint(func(k string) string { return wrapperEnv[k] }, firstTopModel); ok {
+		wrapGet := func(k string) string { return wrapperEnv[k] }
+		if ep, ok := buildAnthropicEndpoint(wrapGet, firstTopModel); ok {
 			return ep, true
 		}
-		// Merge wrapper env over its matching settings.json when the wrapper
-		// supplies part of the configuration (e.g. only base URL or only token),
-		// unless the wrapper explicitly points to a different ANTHROPIC_BASE_URL.
 		for _, hs := range loaded {
 			if len(hs.env) == 0 {
 				continue
 			}
-			wBase := strings.TrimSpace(wrapperEnv["ANTHROPIC_BASE_URL"])
-			sBase := strings.TrimSpace(hs.env["ANTHROPIC_BASE_URL"])
-			if wBase != "" && sBase != "" && strings.TrimRight(wBase, "/") != strings.TrimRight(sBase, "/") {
-				continue
-			}
-			merged := func(k string) string {
-				if v := strings.TrimSpace(wrapperEnv[k]); v != "" {
-					return v
-				}
-				return strings.TrimSpace(hs.env[k])
-			}
-			if ep, ok := buildAnthropicEndpoint(merged, firstNonEmpty(hs.topModel, firstTopModel)); ok {
+			settingsGet := func(k string) string { return hs.env[k] }
+			if ep, ok := mergeAnthropicSources(wrapGet, settingsGet, firstNonEmpty(hs.topModel, firstTopModel)); ok {
 				return ep, true
 			}
 		}
-		if wrapperEnv["ANTHROPIC_BASE_URL"] != "" {
-			merged := func(k string) string {
-				if v := strings.TrimSpace(wrapperEnv[k]); v != "" {
-					return v
-				}
-				return strings.TrimSpace(os.Getenv(k))
-			}
-			if ep, ok := buildAnthropicEndpoint(merged, firstTopModel); ok {
-				return ep, true
-			}
+		if ep, ok := mergeAnthropicSources(wrapGet, os.Getenv, firstTopModel); ok {
+			return ep, true
 		}
 	}
 
@@ -365,20 +408,12 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		if len(hs.env) == 0 {
 			continue
 		}
-		if ep, ok := buildAnthropicEndpoint(func(k string) string { return hs.env[k] }, hs.topModel); ok {
+		settingsGet := func(k string) string { return hs.env[k] }
+		if ep, ok := buildAnthropicEndpoint(settingsGet, hs.topModel); ok {
 			return ep, true
 		}
-		// settings.json may declare ANTHROPIC_BASE_URL while relying on process env for credentials.
-		if hs.env["ANTHROPIC_BASE_URL"] != "" {
-			merged := func(k string) string {
-				if v := strings.TrimSpace(hs.env[k]); v != "" {
-					return v
-				}
-				return strings.TrimSpace(os.Getenv(k))
-			}
-			if ep, ok := buildAnthropicEndpoint(merged, hs.topModel); ok {
-				return ep, true
-			}
+		if ep, ok := mergeAnthropicSources(settingsGet, os.Getenv, hs.topModel); ok {
+			return ep, true
 		}
 	}
 
@@ -430,23 +465,85 @@ func readCodexAuthForSuggestion(home string) map[string]string {
 }
 
 func buildOpenAIChatURL(raw string) (string, bool) {
-	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
-	if raw == "" {
-		return "", false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	u, origin, ok := parseNormalizedSuggestionURL(raw)
+	if !ok {
 		return "", false
 	}
 	trimmedPath := strings.TrimRight(u.Path, "/")
+	var finalPath string
 	switch {
 	case strings.HasSuffix(trimmedPath, "/chat/completions"):
-		return raw, true
+		finalPath = trimmedPath
 	case trimmedPath == "":
-		return raw + "/v1/chat/completions", true
+		finalPath = "/v1/chat/completions"
 	default:
-		return raw + "/chat/completions", true
+		finalPath = trimmedPath + "/chat/completions"
 	}
+	out := origin + finalPath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out, true
+}
+
+func openAISourceTarget(get func(string) string) (string, bool) {
+	if baseURL := strings.TrimSpace(get("OPENAI_BASE_URL")); baseURL != "" {
+		return buildOpenAIChatURL(baseURL)
+	}
+	if strings.TrimSpace(get("OPENAI_API_KEY")) != "" {
+		return officialOpenAIChatEndpointURL, true
+	}
+	return "", false
+}
+
+func openAISourceAllowsCustomEnvKey(get func(string) string, targetURL string) bool {
+	rawBase := strings.TrimSpace(get("OPENAI_BASE_URL"))
+	if rawBase == "" {
+		return true
+	}
+	srcTarget, ok := buildOpenAIChatURL(rawBase)
+	return ok && srcTarget == targetURL
+}
+
+func buildOpenAIEndpoint(get func(string) string, modelOverride string) (SuggestionEndpoint, bool) {
+	apiKey := strings.TrimSpace(get("OPENAI_API_KEY"))
+	if apiKey == "" {
+		return SuggestionEndpoint{}, false
+	}
+	baseURL := strings.TrimSpace(get("OPENAI_BASE_URL"))
+	if baseURL == "" {
+		baseURL = officialOpenAIBaseURL
+	}
+	endpointURL, ok := buildOpenAIChatURL(baseURL)
+	if !ok {
+		return SuggestionEndpoint{}, false
+	}
+	modelName := firstNonEmpty(
+		strings.TrimSpace(modelOverride),
+		strings.TrimSpace(get("OPENAI_MODEL")),
+		defaultOpenAISuggestionModel,
+	)
+	return SuggestionEndpoint{
+		Kind:   "openai",
+		URL:    endpointURL,
+		Model:  modelName,
+		APIKey: apiKey,
+	}, true
+}
+
+func mergeOpenAISources(primary, secondary func(string) string, modelOverride string) (SuggestionEndpoint, bool) {
+	pTarget, pOK := openAISourceTarget(primary)
+	sTarget, sOK := openAISourceTarget(secondary)
+	if !pOK || !sOK || pTarget != sTarget {
+		return SuggestionEndpoint{}, false
+	}
+	merged := func(k string) string {
+		if v := strings.TrimSpace(primary(k)); v != "" {
+			return v
+		}
+		return strings.TrimSpace(secondary(k))
+	}
+	return buildOpenAIEndpoint(merged, modelOverride)
 }
 
 func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (SuggestionEndpoint, bool) {
@@ -455,68 +552,93 @@ func resolveOpenAIFromCodexHome(home string, wrapperEnv map[string]string) (Sugg
 	if !hasCfg && len(authVars) == 0 {
 		return SuggestionEndpoint{}, false
 	}
-	lookup := func(key string) string {
-		if wrapperEnv != nil {
-			if v := strings.TrimSpace(wrapperEnv[key]); v != "" {
-				return v
-			}
+	wrapGet := func(k string) string {
+		if wrapperEnv == nil {
+			return ""
 		}
-		if authVars != nil {
-			if v := strings.TrimSpace(authVars[key]); v != "" {
-				return v
-			}
+		return wrapperEnv[k]
+	}
+	wrapperMatchesHome := true
+	if wrapperEnv != nil {
+		if wh := strings.TrimSpace(wrapperEnv["CODEX_HOME"]); wh != "" {
+			whHomes := appendUniqueHome(nil, wh)
+			wrapperMatchesHome = len(whHomes) == 1 && whHomes[0] == home
 		}
-		return strings.TrimSpace(os.Getenv(key))
 	}
 
-	var baseURL, apiKey string
 	modelName := strings.TrimSpace(cfg.Model)
 	providerID := strings.TrimSpace(cfg.ModelProvider)
 
 	if providerID != "" {
 		if prov, ok := cfg.ModelProviders[providerID]; ok {
-			baseURL = strings.TrimSpace(prov.BaseURL)
-			if envKey := strings.TrimSpace(prov.EnvKey); envKey != "" {
-				apiKey = lookup(envKey)
+			baseURL := strings.TrimSpace(prov.BaseURL)
+			if baseURL == "" {
+				if !strings.EqualFold(providerID, "openai") {
+					return SuggestionEndpoint{}, false
+				}
+				baseURL = officialOpenAIBaseURL
+			}
+			endpointURL, ok := buildOpenAIChatURL(baseURL)
+			if !ok {
+				return SuggestionEndpoint{}, false
+			}
+			isOfficial := endpointURL == officialOpenAIChatEndpointURL
+			envKey := strings.TrimSpace(prov.EnvKey)
+			var apiKey string
+			if envKey != "" && envKey != "OPENAI_API_KEY" {
+				// Provider-specific custom env_key declared in config.toml.
+				if wrapperMatchesHome && wrapperEnv != nil && openAISourceAllowsCustomEnvKey(wrapGet, endpointURL) {
+					apiKey = strings.TrimSpace(wrapperEnv[envKey])
+				}
+				if apiKey == "" && authVars != nil {
+					apiKey = strings.TrimSpace(authVars[envKey])
+				}
+				if apiKey == "" && openAISourceAllowsCustomEnvKey(os.Getenv, endpointURL) {
+					apiKey = strings.TrimSpace(os.Getenv(envKey))
+				}
 			} else {
-				apiKey = lookup("OPENAI_API_KEY")
+				// Standard OPENAI_API_KEY requires strict origin affinity so official or
+				// other-origin keys never leak to a custom config.toml base_url.
+				if wrapperMatchesHome && wrapperEnv != nil {
+					if wt, wok := openAISourceTarget(wrapGet); wok && wt == endpointURL {
+						apiKey = strings.TrimSpace(wrapperEnv["OPENAI_API_KEY"])
+					}
+				}
+				if apiKey == "" && isOfficial && authVars != nil {
+					apiKey = strings.TrimSpace(authVars["OPENAI_API_KEY"])
+				}
+				if apiKey == "" {
+					if et, eok := openAISourceTarget(os.Getenv); eok && et == endpointURL {
+						apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+					}
+				}
 			}
-			if baseURL == "" && strings.EqualFold(providerID, "openai") && apiKey != "" {
-				baseURL = officialOpenAIBaseURL
+			if apiKey == "" {
+				return SuggestionEndpoint{}, false
 			}
-		} else if strings.EqualFold(providerID, "openai") {
-			baseURL = lookup("OPENAI_BASE_URL")
-			apiKey = lookup("OPENAI_API_KEY")
-			if baseURL == "" && apiKey != "" {
-				baseURL = officialOpenAIBaseURL
-			}
-		} else {
-			return SuggestionEndpoint{}, false
+			return SuggestionEndpoint{
+				Kind:   "openai",
+				URL:    endpointURL,
+				Model:  firstNonEmpty(modelName, defaultOpenAISuggestionModel),
+				APIKey: apiKey,
+			}, true
 		}
-	} else {
-		baseURL = lookup("OPENAI_BASE_URL")
-		apiKey = lookup("OPENAI_API_KEY")
-		if baseURL == "" && apiKey != "" {
-			baseURL = officialOpenAIBaseURL
+		if !strings.EqualFold(providerID, "openai") {
+			return SuggestionEndpoint{}, false
 		}
 	}
 
-	if apiKey == "" || baseURL == "" {
-		return SuggestionEndpoint{}, false
+	// No custom config.toml provider: auth.json holds an official OpenAI API key
+	// and must only target the official OpenAI origin.
+	if apiKey := strings.TrimSpace(authVars["OPENAI_API_KEY"]); apiKey != "" {
+		return SuggestionEndpoint{
+			Kind:   "openai",
+			URL:    officialOpenAIChatEndpointURL,
+			Model:  firstNonEmpty(modelName, defaultOpenAISuggestionModel),
+			APIKey: apiKey,
+		}, true
 	}
-	endpointURL, ok := buildOpenAIChatURL(baseURL)
-	if !ok {
-		return SuggestionEndpoint{}, false
-	}
-	if modelName == "" {
-		modelName = firstNonEmpty(lookup("OPENAI_MODEL"), defaultOpenAISuggestionModel)
-	}
-	return SuggestionEndpoint{
-		Kind:   "openai",
-		URL:    endpointURL,
-		Model:  modelName,
-		APIKey: apiKey,
-	}, true
+	return SuggestionEndpoint{}, false
 }
 
 func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
@@ -541,40 +663,26 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 		homes = appendUniqueHome(homes, defHome)
 	}
 
+	// 1. Wrapper script environment (strictly self-contained or exact-origin match).
+	if len(wrapperEnv) > 0 {
+		wrapGet := func(k string) string { return wrapperEnv[k] }
+		if ep, ok := buildOpenAIEndpoint(wrapGet, ""); ok {
+			return ep, true
+		}
+		if ep, ok := mergeOpenAISources(wrapGet, os.Getenv, ""); ok {
+			return ep, true
+		}
+	}
+
+	// 2. Candidate Codex homes (config.toml / auth.json) with strict origin affinity.
 	for _, h := range homes {
 		if ep, ok := resolveOpenAIFromCodexHome(h, wrapperEnv); ok {
 			return ep, true
 		}
 	}
 
-	// Process / wrapper environment fallback when no Codex home files supply a gateway.
-	lookup := func(key string) string {
-		if wrapperEnv != nil {
-			if v := strings.TrimSpace(wrapperEnv[key]); v != "" {
-				return v
-			}
-		}
-		return strings.TrimSpace(os.Getenv(key))
-	}
-	apiKey := lookup("OPENAI_API_KEY")
-	if apiKey == "" {
-		return SuggestionEndpoint{}, false
-	}
-	baseURL := lookup("OPENAI_BASE_URL")
-	if baseURL == "" {
-		baseURL = officialOpenAIBaseURL
-	}
-	endpointURL, ok := buildOpenAIChatURL(baseURL)
-	if !ok {
-		return SuggestionEndpoint{}, false
-	}
-	modelName := firstNonEmpty(lookup("OPENAI_MODEL"), defaultOpenAISuggestionModel)
-	return SuggestionEndpoint{
-		Kind:   "openai",
-		URL:    endpointURL,
-		Model:  modelName,
-		APIKey: apiKey,
-	}, true
+	// 3. Process environment (strictly self-contained).
+	return buildOpenAIEndpoint(os.Getenv, "")
 }
 
 var suggestionSecretPatterns = []*regexp.Regexp{
@@ -588,10 +696,13 @@ func redactSuggestionSecrets(s string) string {
 	for _, re := range suggestionSecretPatterns {
 		s = re.ReplaceAllString(s, "[REDACTED]")
 	}
-	return s
+	return redact.Text(s)
 }
 
 func containsSuggestionSecret(s string) bool {
+	if redact.Contains(s) {
+		return true
+	}
 	for _, re := range suggestionSecretPatterns {
 		if re.MatchString(s) {
 			return true
@@ -867,14 +978,29 @@ type Predictor struct {
 	sf      singleflight.Group
 }
 
+func noSuggestionRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // NewPredictor returns a Predictor backed by client (or a default 5s HTTP client
-// when client is nil).
+// when client is nil). Redirects are disabled so credentials are never forwarded
+// to another origin.
 func NewPredictor(client *http.Client) *Predictor {
+	var c *http.Client
 	if client == nil {
-		client = &http.Client{Timeout: replySuggestionTimeout}
+		c = &http.Client{
+			Timeout:       replySuggestionTimeout,
+			CheckRedirect: noSuggestionRedirect,
+		}
+	} else {
+		copied := *client
+		if copied.CheckRedirect == nil {
+			copied.CheckRedirect = noSuggestionRedirect
+		}
+		c = &copied
 	}
 	return &Predictor{
-		client:   client,
+		client:   c,
 		timeout:  replySuggestionTimeout,
 		cacheCap: replySuggestionCacheCap,
 		cacheTTL: replySuggestionCacheTTL,
@@ -961,6 +1087,7 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 		p.mu.Lock()
 		if p.flights[key] == fc {
 			delete(p.flights, key)
+			p.sf.Forget(key)
 		}
 		if cacheable {
 			p.cachePutLocked(key, val, p.now())

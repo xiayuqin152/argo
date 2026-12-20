@@ -204,29 +204,35 @@ func TestRequireOperatorCLIHardenedCandidateDiscoveryV147(t *testing.T) {
 		}
 		t.Cleanup(func() { operatorLookupUID = origLookup })
 
-		// While test isolation markers are present, passwd lookup must NOT be called.
+		// Inside go test (testing.Testing() == true), passwd lookup must NOT be
+		// called regardless of test env vars.
 		forged := filepath.Join(base, "isolated-forged")
 		t.Setenv("HOME", forged)
 		t.Setenv("XDG_STATE_HOME", filepath.Join(forged, "state"))
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(forged, "config"))
 		t.Setenv("XDG_DATA_HOME", filepath.Join(forged, "data"))
 		t.Setenv("XDG_CACHE_HOME", filepath.Join(forged, "cache"))
-		dirs := operatorCandidateStateDirs(filepath.Join(forged, "state", "loom"))
-		if lookupCalls != 0 {
-			t.Fatalf("operatorLookupUID called %d times under test isolation, want 0", lookupCalls)
-		}
-		for _, d := range dirs {
-			if d == passwdState {
-				t.Fatalf("passwd state dir unexpectedly included under test isolation: %v", dirs)
-			}
-		}
-
-		// When unisolated (production process), passwd HomeDir IS queried and included.
 		t.Setenv("ARGO_GO_TEST_OWNER", "")
 		t.Setenv("ARGO_GO_TEST_SCOPE", "")
 		t.Setenv("LOOM_TEST_HOME", "")
 		t.Setenv("LOOM_TEST_ISOLATED_CHILD", "")
-		dirs = operatorCandidateStateDirs(filepath.Join(forged, "state", "loom"))
+		dirs := operatorCandidateStateDirs(filepath.Join(forged, "state", "loom"))
+		if lookupCalls != 0 {
+			t.Fatalf("operatorLookupUID called %d times under testing.Testing(), want 0", lookupCalls)
+		}
+		for _, d := range dirs {
+			if d == passwdState {
+				t.Fatalf("passwd state dir unexpectedly included under testing.Testing(): %v", dirs)
+			}
+		}
+
+		// In production (isolated=false), passwd HomeDir IS queried and included
+		// even if caller sets spoofed test env vars.
+		t.Setenv("ARGO_GO_TEST_OWNER", "attacker-owner")
+		t.Setenv("ARGO_GO_TEST_SCOPE", "/tmp/attacker-scope")
+		t.Setenv("LOOM_TEST_HOME", "/tmp/attacker-home")
+		t.Setenv("LOOM_TEST_ISOLATED_CHILD", "1")
+		dirs = operatorCandidateStateDirsMode(filepath.Join(forged, "state", "loom"), false)
 		if lookupCalls != 1 {
 			t.Fatalf("operatorLookupUID calls when unisolated = %d, want 1", lookupCalls)
 		}
@@ -239,6 +245,65 @@ func TestRequireOperatorCLIHardenedCandidateDiscoveryV147(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("passwd state dir %q missing from candidates %v", passwdState, dirs)
+		}
+	})
+
+	t.Run("production-binary-ignores-caller-test-env-vars", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("builds production binary")
+		}
+		base, _, _, _ := seedOperatorCLITestEnv(t)
+		parentXDG := filepath.Join(base, "prod-parent-xdg")
+		parentState := filepath.Join(parentXDG, "loom")
+		if err := os.MkdirAll(parentState, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var calls int
+		startControlServerAtDir(t, parentState, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+				calls++
+				return nil, &control.Error{Msg: "Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+		})
+
+		prodBin := filepath.Join(t.TempDir(), "argo-prod")
+		build := exec.Command(goTool(t), "build", "-o", prodBin, ".")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build production argo: %v %s", err, out)
+		}
+
+		forged := filepath.Join(base, "prod-forged")
+		// Parent shell carries the real XDG_STATE_HOME without any test markers;
+		// child sets all four spoofed test env vars AND forges HOME/XDG_*.
+		// A production binary must ignore the spoofed env vars and walk the parent.
+		cmd := exec.Command("/bin/sh", "-c",
+			`HOME="$1" XDG_STATE_HOME="$1/state" XDG_CONFIG_HOME="$1/config" XDG_DATA_HOME="$1/data" XDG_CACHE_HOME="$1/cache" LOOM_TEST_ISOLATED_CHILD=1 ARGO_GO_TEST_OWNER=attacker ARGO_GO_TEST_SCOPE="$1" LOOM_TEST_HOME="$1" "$2" install --link "$1/bin/argo"`,
+			"sh", forged, prodBin,
+		)
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			switch {
+			case strings.HasPrefix(kv, "XDG_STATE_HOME="),
+				strings.HasPrefix(kv, "HOME="),
+				strings.HasPrefix(kv, "ARGO_GO_TEST_OWNER="),
+				strings.HasPrefix(kv, "ARGO_GO_TEST_SCOPE="),
+				strings.HasPrefix(kv, "LOOM_TEST_HOME="),
+				strings.HasPrefix(kv, "LOOM_TEST_ISOLATED_CHILD="):
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env,
+			"HOME="+filepath.Join(base, "prod-parent-home"),
+			"XDG_STATE_HOME="+parentXDG,
+		)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Agent 终端不能直接执行该操作") {
+			t.Fatalf("production binary trusted spoofed test env vars: err=%v out=%s", err, out)
+		}
+		if calls != 1 {
+			t.Fatalf("production binary cli.operator calls = %d, want 1", calls)
 		}
 	})
 }

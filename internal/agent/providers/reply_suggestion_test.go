@@ -162,9 +162,19 @@ env_key = "CUSTOM_CODEX_KEY"
 			t.Fatalf("codex auth.json default = (%v, %+v)", ok, ep)
 		}
 
+		// Custom OPENAI_BASE_URL in env without its own key must NOT pull
+		// auth.json's official key to the custom host.
 		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:9002")
 		ep, ok = ResolveSuggestionEndpoint("codex", "", codexDir)
-		if !ok || ep.URL != "http://127.0.0.1:9002/v1/chat/completions" {
+		if !ok || ep.URL != "https://api.openai.com/v1/chat/completions" || ep.APIKey != "sk-openai-auth-123456" {
+			t.Fatalf("auth.json official key leaked to env OPENAI_BASE_URL: (%v, %+v)", ok, ep)
+		}
+
+		// When env supplies BOTH bare-host OPENAI_BASE_URL and OPENAI_API_KEY (with no auth.json),
+		// bare host expands to /v1/chat/completions.
+		t.Setenv("OPENAI_API_KEY", "sk-openai-local-123456")
+		ep, ok = ResolveSuggestionEndpoint("codex", "", t.TempDir())
+		if !ok || ep.URL != "http://127.0.0.1:9002/v1/chat/completions" || ep.APIKey != "sk-openai-local-123456" {
 			t.Fatalf("bare host OPENAI_BASE_URL = (%v, %+v)", ok, ep)
 		}
 	})
@@ -591,6 +601,269 @@ func TestPredictorAnthropicOpenAISingleflightCacheAndCancel(t *testing.T) {
 		_ = pred.Suggest(context.Background(), makeReq(128))
 		if calls.Load() != 131 {
 			t.Fatalf("expired entry 128 should miss cache, calls = %d", calls.Load())
+		}
+	})
+}
+
+func TestReplySuggestionHardeningV147(t *testing.T) {
+	t.Run("cross-origin credential non-mixing for anthropic and openai", func(t *testing.T) {
+		// 1) Anthropic settings.json custom base_url (no key) must NOT pull official os.Getenv ANTHROPIC_API_KEY.
+		clearSuggestionEnv(t)
+		claudeDir := filepath.Join(t.TempDir(), "claude-custom")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8881"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-official-only-999999")
+		ep, ok := ResolveSuggestionEndpoint("claude", "", claudeDir)
+		if !ok || ep.URL != "https://api.anthropic.com/v1/messages" || ep.APIKey != "sk-ant-official-only-999999" {
+			t.Fatalf("official env key must not be sent to custom settings.json base_url: (%v, %+v)", ok, ep)
+		}
+
+		// 2) Wrapper custom ANTHROPIC_BASE_URL (no key) must NOT steal settings.json official key or other gateway's token,
+		//    and wrapper bare ANTHROPIC_AUTH_TOKEN must NOT merge onto a custom settings.json base_url.
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		cfgDir := filepath.Join(home, ".config", "loom")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrapURLOnly := filepath.Join(binDir, "wrap-url-only")
+		if err := os.WriteFile(wrapURLOnly, []byte("#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8882\"\nexec claude \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrapTokOnly := filepath.Join(binDir, "wrap-tok-only")
+		if err := os.WriteFile(wrapTokOnly, []byte("#!/bin/sh\nexport ANTHROPIC_AUTH_TOKEN=\"tok-wrap-secret-123456\"\nexec claude \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrapCodex := filepath.Join(binDir, "wrap-codex")
+		if err := os.WriteFile(wrapCodex, []byte("#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:8883/v1\"\nexport OPENAI_API_KEY=\"sk-wrap-codex-123456\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wrapCodexURLOnly := filepath.Join(binDir, "wrap-codex-url")
+		if err := os.WriteFile(wrapCodexURLOnly, []byte("#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:8884/v1\"\nexec codex \"$@\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfgJSON := fmt.Sprintf(`{"version":1,"profiles":[
+			{"name":"WrapURL","command":%q,"engine":"claude"},
+			{"name":"WrapTok","command":%q,"engine":"claude"},
+			{"name":"WrapCodex","command":%q,"engine":"codex"},
+			{"name":"WrapCodexURL","command":%q,"engine":"codex"}
+		]}`, wrapURLOnly, wrapTokOnly, wrapCodex, wrapCodexURLOnly)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cfgJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profileClearConfiguredCache(filepath.Join(cfgDir, "config.json"))
+
+		claudeHome2 := filepath.Join(t.TempDir(), "claude-h2")
+		if err := os.MkdirAll(claudeHome2, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// settings.json targets a DIFFERENT gateway -> must not mix with WrapURL.
+		if err := os.WriteFile(filepath.Join(claudeHome2, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8899","ANTHROPIC_AUTH_TOKEN":"tok-other-gw-123456"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "WrapURL", claudeHome2)
+		if !ok || ep.URL != "http://127.0.0.1:8899/v1/messages" || ep.AuthToken != "tok-other-gw-123456" {
+			t.Fatalf("WrapURL stole other gateway token: (%v, %+v)", ok, ep)
+		}
+
+		// settings.json has custom base_url with no key, WrapTok has bare token with no base_url -> must return false.
+		if err := os.WriteFile(filepath.Join(claudeHome2, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8899"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ep, ok = ResolveSuggestionEndpoint("claude", "WrapTok", claudeHome2); ok {
+			t.Fatalf("bare wrapper auth token leaked to custom settings.json base_url: %+v", ep)
+		}
+
+		// Exact same normalized base_url between wrapper and settings.json IS allowed.
+		if err := os.WriteFile(filepath.Join(claudeHome2, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"HTTP://127.0.0.1:8882/","ANTHROPIC_AUTH_TOKEN":"tok-same-gw-123456"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "WrapURL", claudeHome2)
+		if !ok || ep.URL != "http://127.0.0.1:8882/v1/messages" || ep.AuthToken != "tok-same-gw-123456" {
+			t.Fatalf("matching normalized base_url should merge: (%v, %+v)", ok, ep)
+		}
+
+		// 3) Codex config.toml custom base_url without custom env_key must NOT pull
+		//    auth.json official key, os.Getenv official key, or different-origin wrapper key.
+		codexHome := filepath.Join(t.TempDir(), "codex-custom")
+		if err := os.MkdirAll(codexHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tomlBody := `
+model = "codex-custom"
+model_provider = "gw"
+
+[model_providers.gw]
+base_url = "http://127.0.0.1:9111/v1"
+`
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(tomlBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-official-999999"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ep, ok = ResolveSuggestionEndpoint("codex", "", codexHome); ok {
+			t.Fatalf("auth.json official key leaked to custom config.toml base_url: %+v", ep)
+		}
+		// Wrapper targeting http://127.0.0.1:8883/v1 must keep its key on 8883, never 9111.
+		ep, ok = ResolveSuggestionEndpoint("codex", "WrapCodex", codexHome)
+		if !ok || ep.URL != "http://127.0.0.1:8883/v1/chat/completions" || ep.APIKey != "sk-wrap-codex-123456" {
+			t.Fatalf("WrapCodex key leaked to config.toml base_url: (%v, %+v)", ok, ep)
+		}
+		// os.Getenv official OPENAI_API_KEY must NOT leak to WrapCodexURL (8884) or config.toml (9111).
+		t.Setenv("OPENAI_API_KEY", "sk-env-official-888888")
+		ep, ok = ResolveSuggestionEndpoint("codex", "WrapCodexURL", codexHome)
+		if !ok || ep.URL != "https://api.openai.com/v1/chat/completions" || ep.APIKey != "sk-env-official-888888" {
+			t.Fatalf("os.Getenv official key leaked to custom base_url: (%v, %+v)", ok, ep)
+		}
+	})
+
+	t.Run("internal redact covers PEM userpass URL password token JWT and high entropy", func(t *testing.T) {
+		pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n-----END RSA PRIVATE KEY-----"
+		jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+		highEntropy := "K9mP2xQ7vL4nR8wT1yB6zC3dF5gH0j"
+		turns := []SuggestionTurn{
+			{
+				Role: "user",
+				Text: strings.Join([]string{
+					pem,
+					"remote https://alice:SuperSecret99@git.example.com/org/repo.git",
+					"password=MySecretPass123",
+					"token: AbcDef9876543210XyZ",
+					"jwt " + jwt,
+					"raw " + highEntropy,
+				}, "\n"),
+			},
+			{Role: "assistant", Text: "Cleaned up the config. Ready to run tests?"},
+		}
+		excerpt := BuildSuggestionExcerpt(turns)
+		for _, secret := range []string{
+			"MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn",
+			"SuperSecret99",
+			"MySecretPass123",
+			"AbcDef9876543210XyZ",
+			jwt,
+			highEntropy,
+		} {
+			if strings.Contains(excerpt, secret) {
+				t.Fatalf("BuildSuggestionExcerpt leaked secret %q in:\n%s", secret, excerpt)
+			}
+		}
+
+		for _, bad := range []string{
+			"Use password=MySecretPass123 to login",
+			"Set token: AbcDef9876543210XyZ",
+			"Clone https://alice:SuperSecret99@git.example.com/repo",
+			"Verify " + jwt,
+			"Check " + highEntropy,
+			"-----BEGIN PRIVATE KEY----- MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn -----END PRIVATE KEY-----",
+		} {
+			if got := SanitizeReplySuggestion(bad); got != "" {
+				t.Fatalf("SanitizeReplySuggestion(%q) = %q, want empty", bad, got)
+			}
+		}
+	})
+
+	t.Run("307 redirect is refused without leaking credentials or mutating caller client", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Should never follow"}]}`))
+		}))
+		defer targetSrv.Close()
+
+		var originHits atomic.Int32
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originHits.Add(1)
+			http.Redirect(w, r, targetSrv.URL+"/v1/messages", http.StatusTemporaryRedirect)
+		}))
+		defer originSrv.Close()
+
+		t.Setenv("ANTHROPIC_BASE_URL", originSrv.URL)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-redirect-secret-123456")
+
+		callerClient := originSrv.Client()
+		if callerClient.CheckRedirect != nil {
+			t.Fatal("expected httptest client CheckRedirect == nil")
+		}
+		pred := NewPredictor(callerClient)
+		if callerClient.CheckRedirect != nil {
+			t.Fatal("NewPredictor mutated caller *http.Client")
+		}
+
+		got := pred.Suggest(context.Background(), SuggestionRequest{
+			CacheKey: "redirect-test",
+			Engine:   "claude",
+			Turns:    []SuggestionTurn{{Role: "assistant", Text: "Ready?"}},
+		})
+		if got != "" {
+			t.Fatalf("307 redirect returned %q, want empty", got)
+		}
+		if originHits.Load() != 1 {
+			t.Fatalf("origin hits = %d, want 1", originHits.Load())
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target received %d requests (credentials leaked!), want 0", targetHits.Load())
+		}
+	})
+
+	t.Run("concurrent Suggest cache-miss safety forgets singleflight under lock", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			time.Sleep(2 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Run unit tests now"}]}`))
+		}))
+		defer srv.Close()
+
+		t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-sf-race-123456")
+
+		pred := NewPredictor(srv.Client())
+		// Disable caching so every flight completion forces a cache miss for
+		// immediately arriving waiters — directly stressing the flights/sf Forget lockstep.
+		pred.cacheCap = 0
+
+		req := SuggestionRequest{
+			CacheKey: "same-key-stress",
+			Engine:   "claude",
+			Turns:    []SuggestionTurn{{Role: "assistant", Text: "Run tests?"}},
+		}
+
+		var wg sync.WaitGroup
+		for range 12 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 15 {
+					if got := pred.Suggest(context.Background(), req); got != "Run unit tests now" {
+						t.Errorf("Suggest = %q, want %q", got, "Run unit tests now")
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		pred.mu.Lock()
+		leaked := len(pred.flights)
+		pred.mu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("leaked %d entries in pred.flights after concurrent cache-miss Suggest", leaked)
+		}
+		if calls.Load() == 0 {
+			t.Fatal("expected at least one upstream call")
 		}
 	})
 }

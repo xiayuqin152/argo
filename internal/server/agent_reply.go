@@ -736,15 +736,33 @@ func (s *Server) writeUnlessWaiting(ctx context.Context, run, terminal string, i
 	return s.agents.withFreshHookLock(ctx, run, func(e *agentRun) error {
 		// A key on a permission dialog answers nothing until the dialog left
 		// the screen (BG86-01).
+		now := time.Now()
 		answeredAt := s.agents.permissionAnsweredAt(terminal, inputAt, false) // under e.mu: never wait
 		open := s.agents.permissionDialogOpen(ctx, e, terminal, answeredAt, 0)
 		snap := answeredPermissions(e.snap, answeredAt, open)
+		if e.manifest.Profile.Engine == "claude" && terminal != "" && s.PTY != nil && hasStaleIdlePermissionCandidate(snap, answeredAt, now) {
+			if info, err := s.PTY.GetContext(ctx, terminal); err == nil && hasStaleIdlePermissionAsk(snap, &info, answeredAt, now) {
+				sc, serr := s.screenContext(ctx, terminal)
+				idleClean := serr == nil && claudeIdlePermissionScreenClean(sc)
+				e.dialog = dialogCheck{
+					terminal:  terminal,
+					inputAt:   answeredAt,
+					outputAt:  info.OutputAt,
+					at:        now,
+					open:      serr != nil || providers.ClaudePermissionShown(sc.Lines),
+					idleClean: idleClean,
+				}
+				if idleClean {
+					snap = clearStaleIdlePermissionAsks(snap, info.OutputAt, now)
+				}
+			}
+		}
 		if e.manifest.Profile.Engine == "claude" && terminal != "" && hasWaitingAsk(snap) && hasStaleIdlePromptAsk(snap) {
 			if s.agents.idlePromptCleanLocked(ctx, e, terminal, snap.IdlePromptAt, 0) {
 				snap = clearIdlePromptAsks(snap, snap.IdlePromptAt)
 			}
 		}
-		if state.Of(snap, e.track.ResetAt, time.Now()).State == state.Waiting {
+		if state.Of(snap, e.track.ResetAt, now).State == state.Waiting {
 			return waiting
 		}
 		if err := ctx.Err(); err != nil {

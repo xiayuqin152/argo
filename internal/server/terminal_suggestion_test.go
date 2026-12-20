@@ -545,8 +545,8 @@ func TestTerminalSuggestionTier2CodexOpenAIAndClaudeFallback(t *testing.T) {
 			`{"type":"response_item","timestamp":"2026-12-20T12:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Updated the handler. Should I run tests now?"}]}}`+"\n"+
 			`{"type":"event_msg","timestamp":"2026-12-20T12:00:03Z","payload":{"type":"task_complete"}}`+"\n",
 	)
-	write(t, filepath.Join(codexHome, "config.toml"), "model = \"gpt-5-mini\"\nmodel_provider = \"gw\"\n\n[model_providers.gw]\nbase_url = \""+openaiSrv.URL+"/v1\"\n")
-	write(t, filepath.Join(codexHome, "auth.json"), `{"OPENAI_API_KEY":"sk-codex-tier2-123456"}`)
+	write(t, filepath.Join(codexHome, "config.toml"), "model = \"gpt-5-mini\"\nmodel_provider = \"gw\"\n\n[model_providers.gw]\nbase_url = \""+openaiSrv.URL+"/v1\"\nenv_key = \"CODEX_GW_KEY\"\n")
+	t.Setenv("CODEX_GW_KEY", "sk-codex-tier2-123456")
 
 	m := model.Manifest{
 		ID:            store.NewID(),
@@ -598,7 +598,8 @@ func TestTerminalSuggestionTier2CodexOpenAIAndClaudeFallback(t *testing.T) {
 		t.Fatalf("calls = (openai=%d, anthropic=%d), want (1, 0)", openaiCalls.Load(), anthropicCalls.Load())
 	}
 
-	// 2. OAuth-only Codex (no OPENAI_API_KEY) falls back to host ~/.claude/settings.json!
+	// 2. OAuth-only Codex (no gateway key) falls back to host ~/.claude/settings.json!
+	t.Setenv("CODEX_GW_KEY", "")
 	write(t, filepath.Join(codexHome, "auth.json"), `{"OPENAI_API_KEY":null,"tokens":{"access_token":"oauth-only"}}`)
 	write(t, filepath.Join(os.Getenv("HOME"), ".claude", "settings.json"),
 		`{"env":{"ANTHROPIC_BASE_URL":"`+anthropicSrv.URL+`","ANTHROPIC_AUTH_TOKEN":"tok-claude-fb-123456","ANTHROPIC_DEFAULT_HAIKU_MODEL":"haiku-fb"}}`,

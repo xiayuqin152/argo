@@ -1482,6 +1482,9 @@ retry:
 			snap = clearIdlePromptAsks(snap, snap.IdlePromptAt)
 		}
 	}
+	if len(snap.Agents) > 0 {
+		v.Status = snap.Agents[0].Status
+	}
 	raw := state.Of(snap, e.track.ResetAt, now)
 	v.View, v.evidenceAt = e.track.Update(raw, now), raw.At
 	v.View = handedView(v.View, v.HandedTo)
@@ -1707,6 +1710,19 @@ func hasPermissionAsk(s model.Snapshot) bool {
 // stalePermissionIdleGrace prevents clearing a brand-new PermissionRequest while
 // Claude Code's TUI is still rendering its permission dialog on screen.
 const stalePermissionIdleGrace = 3 * time.Second
+
+func hasStaleIdlePermissionCandidate(s model.Snapshot, answeredAt, now time.Time) bool {
+	for i := range s.Agents {
+		a := &s.Agents[i]
+		if a.Status.Ended() {
+			continue
+		}
+		if a.Ask != nil && a.Ask.Kind == "permission" && !answeredAt.After(a.Ask.At) && now.Sub(a.Ask.At) >= stalePermissionIdleGrace {
+			return true
+		}
+	}
+	return false
+}
 
 func hasStaleIdlePermissionAsk(s model.Snapshot, info *ptyd.Info, answeredAt, now time.Time) bool {
 	if info == nil || !info.Alive || info.OutputAt.IsZero() {

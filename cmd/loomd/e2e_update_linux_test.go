@@ -354,7 +354,7 @@ func TestE2EHTTPUpdateKeepsTerminalAndPrivateLink(t *testing.T) {
 	e := newE2E(t, "-ldflags", "-X loom/internal/corerelease.releasesURL="+releaseSrv.URL)
 
 	nextBin := filepath.Join(t.TempDir(), "argo-v1.0.90")
-	build := exec.Command(goTool(t), "build", "-ldflags",
+	build := exec.Command(goTool(t), "build", "-tags=argo_test_bin", "-ldflags",
 		"-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit="+nextCommit[:12]+
 			" -X loom/internal/server.buildText=90 -X loom/internal/corerelease.releasesURL="+releaseSrv.URL,
 		"-o", nextBin, ".")
