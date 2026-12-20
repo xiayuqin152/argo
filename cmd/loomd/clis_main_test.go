@@ -16,6 +16,9 @@ func TestMain(m *testing.M) {
 		loginenv.Dump(os.Stdout)
 		os.Exit(0)
 	}
+	if os.Getenv("ARGO_TEST_V141_CLI_CHILD") != "" {
+		os.Exit(testisolate.Helper(m.Run))
+	}
 	os.Exit(testisolate.Main(func() int { return runTests(m) }))
 }
 

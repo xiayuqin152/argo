@@ -139,6 +139,60 @@ func stripEnvKey(environ []string, name string) []string {
 	return out
 }
 
+// dangerousRunnerEnvKeys are execution-hijack environment variables stripped
+// when a restricted/team-scoped task or interactive Agent caller spawns a task
+// runner (either directly or while draining its own in-scope queued tasks).
+var dangerousRunnerEnvKeys = map[string]bool{
+	"BASH_ENV":              true,
+	"ENV":                   true,
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"DYLD_LIBRARY_PATH":     true,
+	"NODE_OPTIONS":          true,
+	"PYTHONSTARTUP":         true,
+	"PERL5OPT":              true,
+	"RUBYOPT":               true,
+	"GIT_SSH_COMMAND":       true,
+	"GIT_EXEC_PATH":         true,
+	"LOOM_CLI_PATH":         true,
+}
+
+func stripDangerousRunnerEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && dangerousRunnerEnvKeys[key] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func detachedTaskRunnerEnvForCaller(environ []string, caller drainCallerScope) []string {
+	env := detachedTaskRunnerEnv(environ)
+	if !caller.restricted {
+		return env
+	}
+	env = stripDangerousRunnerEnv(env)
+	if caller.hasEnclosingEnv {
+		env = stripEnvKey(env, "XDG_CONFIG_HOME")
+		if caller.enclosingConfig != "" {
+			env = append(env, "XDG_CONFIG_HOME="+caller.enclosingConfig)
+		}
+		if caller.enclosingHome != "" {
+			env = stripEnvKey(env, "HOME")
+			env = append(env, "HOME="+caller.enclosingHome)
+		}
+		if caller.enclosingPath != "" {
+			env = stripEnvKey(env, "PATH")
+			env = append(env, "PATH="+caller.enclosingPath)
+		}
+	}
+	return env
+}
+
 // detachedTaskRunnerEnv prepares the environment for a trusted detached Argo
 // helper (`task _run`, `task _check`, `task _mutate`, `task _drain`). It strips
 // inherited HC_* pane variables and caller LOOM_* identity variables while
@@ -191,16 +245,24 @@ func drainQueueFromCheck() error {
 	if err != nil {
 		return err
 	}
-	// A short-lived shell forks `task _drain --once` in the background and exits
-	// immediately, reparenting the single-shot drain (and any task runners it
-	// starts) outside this check runner's ancestry without contending on
-	// .drain.lock with an already-sleeping queue waker.
+	// A short-lived shell forks a detached subshell and exits immediately; the
+	// pipe EOF wait guarantees sh has been reaped and the grandchild has been
+	// reparented outside this check runner's PID ancestry before execing
+	// `task _drain --once`, without contending on .drain.lock.
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
 	logPath := filepath.Join(dir, ".drain.log")
-	sh := exec.Command("/bin/sh", "-c", `"$1" task _drain --once </dev/null >>"$2" 2>&1 &`, "argo-check-drain", executable, logPath)
+	sh := exec.Command("/bin/sh", "-c", `(exec 0</dev/null 1>>"$2" 2>&1; IFS= read -r _ <&3 || true; exec 3<&-; exec "$1" task _drain --once) &`, "argo-check-drain", executable, logPath)
 	sh.Dir = dir
 	sh.Env = hostenv.StripHC(stripTaskCallerEnv(os.Environ()))
+	sh.ExtraFiles = []*os.File{r}
 	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return sh.Run()
+	runErr := sh.Run()
+	_ = r.Close()
+	_ = w.Close()
+	return runErr
 }
 
 // waitCheckSlot blocks until id's check is admitted and returns its start.

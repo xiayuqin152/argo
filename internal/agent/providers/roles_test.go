@@ -511,7 +511,18 @@ func TestStartingTaskCrashesAfterTimeout(t *testing.T) {
 	if err != nil || done.Status != TaskCrashed || done.ErrorCode != "cli_start_timeout" || !strings.Contains(done.Error, "没有启动") || !taskProcessAlive(meta.RunnerPID) {
 		t.Fatalf("stuck start: %+v %v", done, err)
 	}
-	// A late runner sees the end and does not start the CLI.
+	// An unassigned caller is rejected; the genuine late runner sees the end and
+	// does not start the CLI.
+	if err := RunTask(meta.ID); err == nil {
+		t.Fatal("unassigned caller accepted on timed-out task")
+	}
+	if _, err := updateTask(meta.ID, func(cur *TaskMeta) bool {
+		cur.RunnerPID = os.Getpid()
+		cur.RunnerStart = ProcessStart(os.Getpid())
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := RunTask(meta.ID); err != nil {
 		t.Fatal(err)
 	}

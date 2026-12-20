@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"loom/internal/hostres"
+	"loom/internal/procid"
 )
 
 // v1.25 item 3: background tasks share a global concurrency limit (default
@@ -457,11 +458,26 @@ func taskQueueCloneLimits(l TaskLimits) TaskLimits {
 
 // LoadTaskLimits reads the "tasks" section; a missing section is the default.
 func LoadTaskLimits() (TaskLimits, error) {
-	out := defaultTaskLimits()
 	path, err := ConfigPath()
 	if err != nil {
-		return out, err
+		return defaultTaskLimits(), err
 	}
+	return loadTaskLimitsFromPath(path)
+}
+
+func loadTaskLimitsForCaller(caller drainCallerScope) (TaskLimits, error) {
+	if !caller.restricted || !caller.hasEnclosingEnv {
+		return LoadTaskLimits()
+	}
+	path, err := configPathFromEnv(caller.enclosingConfig, caller.enclosingHome)
+	if err != nil {
+		return defaultTaskLimits(), err
+	}
+	return loadTaskLimitsFromPath(path)
+}
+
+func loadTaskLimitsFromPath(path string) (TaskLimits, error) {
+	out := defaultTaskLimits()
 	info, statErr := os.Stat(path)
 	if errors.Is(statErr, os.ErrNotExist) {
 		taskLimitsCache.Lock()
@@ -700,46 +716,228 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 	return active
 }
 
+// drainCallerScope captures the calling process's verified task/Agent boundary
+// resolved before acquiring .queue.lock (keeping lock hierarchy intact).
+// Unaffiliated operators, loomd serve, finishing runners, and queue wakers
+// have restricted=false and drain the full queue with their own environment.
+// Restricted/team-scoped background tasks and interactive Agents may only
+// admit/spawn in-scope queued tasks (within autonomy cap and team), never
+// spawn the host-wide .drain.lock waker, and have dangerous hijack env vars
+// stripped plus enclosing XDG_CONFIG_HOME/HOME/PATH restored from procid.Env.
+type drainCallerScope struct {
+	restricted      bool
+	capLevel        string
+	team            taskTeamAuth
+	taskID          string
+	taskFamilyID    string
+	hasTaskTeam     bool
+	taskTeam        string
+	hasEnclosingEnv bool
+	enclosingConfig string
+	enclosingHome   string
+	enclosingPath   string
+}
+
+func isTrustedActiveEndedRunnerSelf(self int) (bool, error) {
+	if os.Getenv(envTaskID) != "" || os.Getenv("LOOM_RUN_ID") != "" {
+		return false, nil
+	}
+	if cgroupTask(self) != "" {
+		return false, nil
+	}
+	peerRuns, err := agentRunsFromPeer(self, true)
+	if err != nil {
+		return false, err
+	}
+	if len(peerRuns) > 0 {
+		return false, nil
+	}
+	owners, err := verifiedTaskCapOwners(self)
+	if err != nil {
+		return false, err
+	}
+	if len(owners) == 0 {
+		return false, nil
+	}
+	selfStart := ProcessStart(self)
+	for _, o := range owners {
+		if o.pid != self || !o.entry.ended {
+			return false, nil
+		}
+		isCheckRunner := o.entry.checkActive && o.entry.runnerPID == self && (selfStart == "" || o.entry.runnerStart == selfStart)
+		isMutRunner := o.entry.mutationActive && o.entry.mutationRunnerPID == self && (selfStart == "" || o.entry.mutationRunnerStart == selfStart)
+		if !isCheckRunner && !isMutRunner {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func resolveDrainCaller() (drainCallerScope, error) {
+	id, err := CallerIdentityReadOnly()
+	if err != nil {
+		return drainCallerScope{}, err
+	}
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return drainCallerScope{}, err
+	}
+	restricted := teamAuth.scoped || id.TaskID != "" || id.RunID != "" || (id.Limit != "" && id.Limit != AutonomyFull)
+	if !restricted {
+		return drainCallerScope{}, nil
+	}
+	// A trusted ended-task check/mutation runner itself (os.Getpid() == RunnerPID,
+	// outside any argo-task-* scope and with no LOOM_* caller vars or enclosing
+	// Agent run) may drain the full queue; its child check/mutation commands have
+	// pid != RunnerPID (plus argo-task-* cgroup and LOOM_TASK_ID) and remain capped.
+	if trusted, terr := isTrustedActiveEndedRunnerSelf(os.Getpid()); terr != nil {
+		return drainCallerScope{}, terr
+	} else if trusted {
+		return drainCallerScope{}, nil
+	}
+	scope := drainCallerScope{
+		restricted: true,
+		capLevel:   id.Limit,
+		team:       teamAuth,
+		taskID:     id.TaskID,
+	}
+	if id.TaskID != "" {
+		if t, rerr := ReadTaskReadOnly(id.TaskID); rerr == nil {
+			scope.hasTaskTeam = true
+			scope.taskTeam = t.Team
+			scope.taskFamilyID = firstNonEmpty(t.TaskID, t.ID)
+			if !scope.team.scoped {
+				scope.team = taskTeamAuth{run: t.Run, scoped: true}
+			}
+		} else if !errors.Is(rerr, os.ErrNotExist) {
+			return drainCallerScope{}, rerr
+		}
+	} else if id.RunID != "" && !scope.team.scoped {
+		scope.team = taskTeamAuth{run: id.RunID, scoped: true}
+	}
+
+	self := os.Getpid()
+	ancestors := collectPeerAncestors(self)
+	for _, a := range ancestors {
+		if a.pid == self {
+			continue
+		}
+		if a.wrapperRun == "" && a.runnerID == "" {
+			continue
+		}
+		env, ok := procid.Env(a.pid, a.start, "XDG_CONFIG_HOME", "HOME", "PATH")
+		if !ok {
+			return drainCallerScope{}, fmt.Errorf("无法读取上层进程 %d 的配置环境", a.pid)
+		}
+		scope.hasEnclosingEnv = true
+		scope.enclosingConfig = env["XDG_CONFIG_HOME"]
+		scope.enclosingHome = env["HOME"]
+		scope.enclosingPath = env["PATH"]
+		break
+	}
+	if !scope.hasEnclosingEnv {
+		if owners, _, lerr := taskCapIdx.lookup(self, true); lerr == nil {
+			for _, o := range owners {
+				if o.pid == self {
+					continue
+				}
+				start := ProcessStart(o.pid)
+				if start == "" {
+					continue
+				}
+				if env, ok := procid.Env(o.pid, start, "XDG_CONFIG_HOME", "HOME", "PATH"); ok {
+					scope.hasEnclosingEnv = true
+					scope.enclosingConfig = env["XDG_CONFIG_HOME"]
+					scope.enclosingHome = env["HOME"]
+					scope.enclosingPath = env["PATH"]
+					break
+				}
+			}
+		}
+	}
+	return scope, nil
+}
+
+func (c *drainCallerScope) canDrainTask(t TaskMeta) bool {
+	if c == nil || !c.restricted {
+		return true
+	}
+	if c.capLevel != "" && c.capLevel != AutonomyFull {
+		if t.Autonomy == "" || !ValidAutonomy(t.Autonomy) || !autonomyWithin(t.Autonomy, c.capLevel) {
+			return false
+		}
+	}
+	if err := c.team.authorizeRun("task", t.ID, t.Run); err != nil {
+		return false
+	}
+	if c.hasTaskTeam && t.Run == "" && t.Team != c.taskTeam {
+		return false
+	}
+	if c.taskID != "" && t.Run == "" && c.taskTeam == "" {
+		if t.ID != c.taskID &&
+			(t.ParentTaskID == nil || *t.ParentTaskID != c.taskID) &&
+			(c.taskFamilyID == "" || t.TaskID != c.taskFamilyID) {
+			return false
+		}
+	}
+	return true
+}
+
 // DrainQueue starts queued tasks in creation order while a slot is free.
 // It is safe to call from any loomd process and from a finishing runner.
 // When the load, a CPU/memory sample or a backoff holds a task back it makes
 // sure a queue waker is running.
 func DrainQueue() error {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
 	return withQueueLock(func() error {
-		held, _, err := drainQueueLocked(context.Background())
-		return wakeQueueLocked(held, err)
+		held, _, err := drainQueueLockedWithCaller(context.Background(), caller)
+		return wakeQueueLockedWithCaller(held, err, caller)
 	})
 }
 
 // A waiter can still observe results while another process owns the queue.
 func tryDrainQueue(ctx context.Context) (bool, error) {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return false, err
+	}
 	f, ok, err := tryQueueFile(".queue.lock")
 	if err != nil || !ok {
 		return false, err
 	}
 	defer f.Close()
-	held, _, err := drainQueueLocked(ctx)
+	held, _, err := drainQueueLockedWithCaller(ctx, caller)
 	if waitInterrupted(ctx, err) {
 		// A partial drain may already have queued work for a timed retry.
 		// A failure starting its waker is distinct from the interruption.
-		return false, wakeQueueLocked(timeHeldRecorded(), nil)
+		return false, wakeQueueLockedWithCaller(timeHeldRecorded(), nil, caller)
 	}
-	return true, wakeQueueLocked(held, err)
+	return true, wakeQueueLockedWithCaller(held, err, caller)
 }
 
 func wakeQueueLocked(held *TaskMeta, err error) error {
+	return wakeQueueLockedWithCaller(held, err, drainCallerScope{})
+}
+
+func wakeQueueLockedWithCaller(held *TaskMeta, err error, caller drainCallerScope) error {
+	if caller.restricted {
+		return err
+	}
 	if err != nil {
 		// A failed drain still leaves a waker for a task that only time
 		// releases; it retries the drain (TA-1).
 		if recorded := timeHeldRecorded(); recorded != nil {
-			return errors.Join(err, ensureQueueWaker(*recorded))
+			return errors.Join(err, ensureQueueWakerUnlocked(*recorded))
 		}
 		return err
 	}
 	if held == nil {
 		return nil
 	}
-	return ensureQueueWaker(*held)
+	return ensureQueueWakerUnlocked(*held)
 }
 
 // A stop writer may exit before reaching the direct parent. Follow only
@@ -762,18 +960,26 @@ func automaticAncestorCancelled(t TaskMeta, byID map[string]TaskMeta) bool {
 // CPU/memory sample or an automatic continuation's backoff), if any, and
 // when to look again.
 func drainQueueLocked(ctx context.Context) (*TaskMeta, time.Time, error) {
+	return drainQueueLockedWithCaller(ctx, drainCallerScope{})
+}
+
+func drainQueueLockedWithCaller(ctx context.Context, caller drainCallerScope) (*TaskMeta, time.Time, error) {
 	tasks, err := ListTasks()
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return drainTasksLocked(ctx, tasks)
+	return drainTasksLockedWithCaller(ctx, tasks, caller)
 }
 
 func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Time, error) {
+	return drainTasksLockedWithCaller(ctx, tasks, drainCallerScope{})
+}
+
+func drainTasksLockedWithCaller(ctx context.Context, tasks []TaskMeta, caller drainCallerScope) (*TaskMeta, time.Time, error) {
 	var queued []TaskMeta
 	prerequisites := map[string]bool{}
 	for _, t := range tasks {
-		if t.Status == TaskQueued && !t.Ended() {
+		if t.Status == TaskQueued && !t.Ended() && caller.canDrainTask(t) {
 			queued = append(queued, t)
 			for _, id := range t.After {
 				prerequisites[id] = true
@@ -801,7 +1007,7 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 	}
 	// Only a queue needs the limits: a runner finishing on a machine whose
 	// config cannot be read must not block on it.
-	limits, err := LoadTaskLimits()
+	limits, err := loadTaskLimitsForCaller(caller)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -897,7 +1103,7 @@ func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Ti
 			}
 			continue
 		}
-		started, err := claimAndSpawn(ctx, t)
+		started, err := claimAndSpawnWithCaller(ctx, t, caller)
 		if err != nil {
 			return nil, time.Time{}, err
 		}
@@ -971,6 +1177,17 @@ func tryQueueFile(name string) (*os.File, bool, error) {
 // will see it. Two wakers started back to back settle on one: the second
 // cannot take the lock and exits.
 func ensureQueueWaker(t TaskMeta) error {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	if caller.restricted {
+		return nil
+	}
+	return ensureQueueWakerUnlocked(t)
+}
+
+func ensureQueueWakerUnlocked(t TaskMeta) error {
 	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
@@ -1010,6 +1227,13 @@ func ensureQueueWaker(t TaskMeta) error {
 // while a task is still recorded as waiting for time (TA-1). Only one runs
 // per tasks directory.
 func RunQueueWaker() error {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	if caller.restricted {
+		return errors.New("后台任务或 Agent 不能直接启动全局排队调度器")
+	}
 	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
@@ -1067,6 +1291,10 @@ func timeHeldRecorded() *TaskMeta {
 // claimAndSpawn marks a queued task pending and starts its runner. It runs
 // under the queue lock, so two processes cannot claim the same task.
 func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
+	return claimAndSpawnWithCaller(ctx, t, drainCallerScope{})
+}
+
+func claimAndSpawnWithCaller(ctx context.Context, t TaskMeta, caller drainCallerScope) (TaskMeta, error) {
 	if err := ctx.Err(); err != nil {
 		return t, err
 	}
@@ -1099,7 +1327,7 @@ func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	if launchErr == nil {
 		now := time.Now().UTC()
 		cur.Status, cur.Dispatched = TaskStarting, &now
-		started, err := spawnTaskRunnerLocked(cur)
+		started, err := spawnTaskRunnerLockedWithCaller(cur, caller)
 		if err == nil {
 			return started, nil
 		}

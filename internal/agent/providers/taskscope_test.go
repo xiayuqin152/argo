@@ -70,13 +70,18 @@ func TestTaskFoundByItsScope(t *testing.T) {
 		{"1.0.9 runner", cgroupV2("loom-runner-t-ro-1.scope"), ""},
 		{"runner scope", cgroupV2(runnerScopeUnit("t-ro")), ""},
 		{"own systemd-run scope", cgroupV1("run-u80019.scope"), ""},
-		{"unknown task", cgroupV2(taskScopeUnit("t-gone", "r1")), ""},
 	} {
 		standInCgroups(t, map[int]string{orphan.Process.Pid: c.file})
 		level, from, err := TaskCapOf(orphan.Process.Pid, "")
 		if err != nil || level != c.want || c.want != "" && from != "t-ro" {
 			t.Errorf("%s: %q %q %v", c.name, level, from, err)
 		}
+	}
+	// An argo-task-* scope with no matching record in TasksDir must fail closed
+	// (e.g. a task overriding XDG_STATE_HOME to an empty directory).
+	standInCgroups(t, map[int]string{orphan.Process.Pid: cgroupV2(taskScopeUnit("t-gone", "r1"))})
+	if level, from, err := TaskCapOf(orphan.Process.Pid, ""); err == nil {
+		t.Errorf("unknown task scope must fail closed, got (%q, %q, nil)", level, from)
 	}
 	standInCgroups(t, map[int]string{os.Getpid(): cgroupV1(taskScopeUnit("t-ro", "r0"))})
 	_, err := StartTaskSpec(TaskSpec{CLI: "dscc", Autonomy: AutonomyFull, Name: "up", Workdir: t.TempDir(), Prompt: "x"}, "/bin/false")

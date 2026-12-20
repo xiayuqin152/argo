@@ -408,7 +408,7 @@ func RunTaskMutation(id string) error {
 		return err
 	}
 	m := t.Mutation
-	if m == nil || m.State != MutationRunning || m.RunnerPID != os.Getpid() {
+	if m == nil || m.State != MutationRunning || !matchesCurrentRunner(m.RunnerPID, m.RunnerStart) {
 		return fmt.Errorf("task %s has no mutation check for this process", id)
 	}
 	defer removeTaskMutationMarkerIfOwned(id, m.RunnerPID, m.RunnerStart)

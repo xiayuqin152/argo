@@ -293,11 +293,17 @@ func taskCommand(args []string) error {
 		}
 		return providers.RunTaskMutation(args[1])
 	case "_drain":
+		once := false
 		if len(args) == 2 && args[1] == "--once" {
-			return providers.DrainQueue()
-		}
-		if len(args) != 1 {
+			once = true
+		} else if len(args) != 1 {
 			return usageError(errors.New("usage: argo task _drain [--once]"))
+		}
+		if err := checkTaskDrainCaller(); err != nil {
+			return err
+		}
+		if once {
+			return providers.DrainQueue()
 		}
 		return providers.RunQueueWaker()
 	case "wait":
@@ -341,6 +347,34 @@ func taskCommand(args []string) error {
 		return taskStop(args[1:])
 	}
 	return suggestSubcommandError("task", args[0], nativeSubcommandNames("task"))
+}
+
+func checkTaskDrainCaller() error {
+	const action = "argo task _drain"
+	const hint = "后台任务队列调度仅允许本地队列执行器或用户交互终端执行"
+	if scope := providers.PeerTaskScope(os.Getpid()); strings.HasPrefix(scope, "argo-runner-") || strings.HasPrefix(scope, "loom-runner-") {
+		// Trusted runner/waker scopes (`argo-runner-drain-*.scope` and check
+		// runner scopes) fail closed on daemon `cli.operator`, so check only
+		// local read-only task/Agent identity here.
+		id, err := providers.CallerIdentityReadOnly()
+		if err != nil {
+			return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
+		}
+		if id.Limit != "" && id.Limit != providers.AutonomyFull {
+			if id.FromAgent {
+				return fmt.Errorf("Agent %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+			}
+			return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+		}
+		if id.TaskID != "" {
+			return operatorRefusal(fmt.Sprintf("后台任务 %s 不能直接执行 %s", id.TaskID, action), hint)
+		}
+		if id.RunID != "" {
+			return operatorRefusal(fmt.Sprintf("Agent %s 不能直接执行 %s", id.RunID, action), hint)
+		}
+		return nil
+	}
+	return requireOperatorCLI(action, false, hint)
 }
 
 func taskStatus(args []string) error {

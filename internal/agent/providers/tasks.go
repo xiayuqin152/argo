@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -850,18 +851,23 @@ func ListTasksLenient() ([]TaskMeta, error) {
 // queue leaves the snapshot safe to return. Otherwise read the resulting
 // state after unlocking, keeping drain and listing errors separate.
 func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		tasks, listErr = ListTasksLenient()
+		return tasks, err, listErr
+	}
 	var queueEmpty bool
 	drainErr = withQueueLock(func() error {
 		snapshot, _, err := scanTaskRecords(false, taskScanStrict)
 		if err != nil {
-			return wakeQueueLocked(nil, err)
+			return wakeQueueLockedWithCaller(nil, err, caller)
 		}
 		for i := range snapshot {
-			if snapshot[i].Status == TaskQueued {
+			if snapshot[i].Status == TaskQueued && !snapshot[i].Ended() && caller.canDrainTask(snapshot[i]) {
 				// Match ListTasks' input order for the scheduler's stable sort.
 				sortTasksNewest(snapshot)
-				held, _, err := drainTasksLocked(context.Background(), snapshot)
-				return wakeQueueLocked(held, err)
+				held, _, err := drainTasksLockedWithCaller(context.Background(), snapshot, caller)
+				return wakeQueueLockedWithCaller(held, err, caller)
 			}
 		}
 		tasks, queueEmpty = snapshot, true
@@ -1341,7 +1347,11 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 			return TaskMeta{}, err
 		}
 	}
-	limits, err := LoadTaskLimits()
+	drainCaller, err := resolveDrainCaller()
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	limits, err := loadTaskLimitsForCaller(drainCaller)
 	if err != nil {
 		return TaskMeta{}, err
 	}
@@ -1684,7 +1694,7 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 			return err
 		}
 		persisted = true
-		if t, err = spawnTaskRunner(t); err != nil {
+		if t, err = spawnTaskRunnerWithCaller(t, drainCaller); err != nil {
 			return err
 		}
 		cancelSupersededChecks(superseded)
@@ -1747,7 +1757,10 @@ func recordTaskSpecParent(next *TaskMeta, tasks []TaskMeta, spec TaskSpec) error
 // another process starts this round. StartTaskSpec refreshes the task listing
 // under the queue lock before recording it.
 func recordTaskParent(next *TaskMeta, tasks []TaskMeta, continuation string) error {
-	owners := taskProcessOwners(os.Getpid(), tasks)
+	owners, err := taskProcessOwnersChecked(os.Getpid(), tasks)
+	if err != nil {
+		return err
+	}
 	if err := checkTaskDelegation(owners); err != nil {
 		return err
 	}
@@ -1896,6 +1909,10 @@ func checkAddDirs(p model.Profile, dirs []string) ([]string, error) {
 // spawnTaskRunner starts `loomd task _run <id>` detached and publishes its
 // PID before the runner can acquire the task lock.
 func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
+	return spawnTaskRunnerWithCaller(t, drainCallerScope{})
+}
+
+func spawnTaskRunnerWithCaller(t TaskMeta, caller drainCallerScope) (TaskMeta, error) {
 	err := withTaskLock(t.ID, func() error {
 		cur, err := ReadTask(t.ID)
 		if err != nil {
@@ -1904,13 +1921,17 @@ func spawnTaskRunner(t TaskMeta) (TaskMeta, error) {
 		if cur.Ended() || cur.Status == TaskQueued {
 			return nil
 		}
-		t, err = spawnTaskRunnerLocked(cur)
+		t, err = spawnTaskRunnerLockedWithCaller(cur, caller)
 		return err
 	})
 	return t, err
 }
 
 func spawnTaskRunnerLocked(t TaskMeta) (TaskMeta, error) {
+	return spawnTaskRunnerLockedWithCaller(t, drainCallerScope{})
+}
+
+func spawnTaskRunnerLockedWithCaller(t TaskMeta, caller drainCallerScope) (TaskMeta, error) {
 	dir, err := taskDir(t.ID)
 	if err != nil {
 		return t, err
@@ -1925,7 +1946,7 @@ func spawnTaskRunnerLocked(t TaskMeta) (TaskMeta, error) {
 	}
 	defer log.Close()
 	runner := exec.Command(executable, "task", "_run", t.ID)
-	runner.Env = detachedTaskRunnerEnv(os.Environ())
+	runner.Env = detachedTaskRunnerEnvForCaller(os.Environ(), caller)
 	// Out of the caller's scope: a runner a worker's loomd started must not
 	// count as that worker (D75).
 	inScope(runner, runnerScopeUnit(t.ID))
@@ -2143,6 +2164,24 @@ func taskArgs(p model.Profile, t TaskMeta, output string) ([]string, error) {
 // slow it down.
 var drainAfterRun = DrainQueue
 
+// matchesCurrentRunner verifies that the recorded runner identity belongs to
+// this exact live process (PID + kernel start token on Linux/Darwin), preventing
+// unauthorized foreign callers or PID-reuse collisions from hijacking internal
+// runner entrypoints (`task _run`, `task _check`, `task _mutate`).
+func matchesCurrentRunner(pid int, start string) bool {
+	if pid != os.Getpid() {
+		return false
+	}
+	curStart := ProcessStart(os.Getpid())
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		return curStart != "" && start == curStart
+	}
+	if curStart != "" {
+		return start == curStart
+	}
+	return start != "exited"
+}
+
 // RunTask is the runner: it runs the task's CLI headless with the prompt
 // and the completion requirements on stdin and records how it ended.
 func RunTask(id string) error {
@@ -2155,6 +2194,31 @@ func RunTask(id string) error {
 	if initial.ProtocolVersion != TaskProtocolVersion {
 		return errors.New("unsupported historical task protocol; original files are retained")
 	}
+	// Synchronize with spawnTaskRunnerLocked/claimAndSpawn (which hold
+	// withTaskLock across runner.Start and writeTask) and reject unassigned
+	// callers BEFORE acquiring runner.lock or registering defer drainAfterRun.
+	// Release withTaskLock before acquiring taskRunnerLock to preserve the global
+	// runner.lock -> meta.lock ordering.
+	var verified TaskMeta
+	if err := withTaskLock(id, func() error {
+		cur, err := ReadTask(id)
+		if err != nil {
+			return err
+		}
+		if cur.ProtocolVersion != TaskProtocolVersion {
+			return errors.New("unsupported historical task protocol; original files are retained")
+		}
+		if !matchesCurrentRunner(cur.RunnerPID, cur.RunnerStart) {
+			return fmt.Errorf("task %s is not assigned to runner process %d", id, os.Getpid())
+		}
+		verified = cur
+		return nil
+	}); err != nil {
+		return err
+	}
+	if verified.Ended() || verified.Status == TaskQueued {
+		return nil
+	}
 	lock, err := taskRunnerLock(id)
 	if err != nil {
 		return err
@@ -2166,8 +2230,13 @@ func RunTask(id string) error {
 			fmt.Fprintln(os.Stderr, "argo task: drain queue:", err)
 		}
 	}()
+	runnerMismatch := false
 	ownerBusy := false
 	t, err := updateTask(id, func(t *TaskMeta) bool {
+		if t.ProtocolVersion != TaskProtocolVersion || !matchesCurrentRunner(t.RunnerPID, t.RunnerStart) {
+			runnerMismatch = true
+			return false
+		}
 		if t.Ended() || t.Status == TaskQueued {
 			return false
 		}
@@ -2175,15 +2244,17 @@ func RunTask(id string) error {
 			ownerBusy = true
 			return false
 		}
-		t.RunnerPID = os.Getpid()
-		t.RunnerStart = ProcessStart(t.RunnerPID)
 		if t.StopRequested {
 			t.cancelBeforeLaunch()
+			return true
 		}
-		return true
+		return false
 	})
 	if err != nil {
 		return err
+	}
+	if runnerMismatch {
+		return fmt.Errorf("task %s is not assigned to runner process %d", id, os.Getpid())
 	}
 	if ownerBusy {
 		return fmt.Errorf("runner_busy: task %s still has a process owner", id)
