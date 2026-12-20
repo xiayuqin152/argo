@@ -2090,11 +2090,12 @@ function composer(p, compact) {
     notice.textContent = `恢复了 ${whenText(at)} 没发的草稿`;
     notice.dataset.kind = '';
   }
+  const offGhostContext = bus.on('context', () => { queueMicrotask(() => syncGhost()); });
   const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

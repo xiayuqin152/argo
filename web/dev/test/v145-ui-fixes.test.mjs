@@ -265,6 +265,6 @@ test('Round 33 Web fixes (#6-#9) and DECSET 1004 FocusOut suppression contracts'
   assert.match(readCSS('app.css'), /#overlays:has\(\.bw-history-popover,\s*\.rmd-menu\)\s*\.disk-bar\s*\{\s*z-index:\s*840;\s*\}/);
   assert.match(readJS('team.js'), /'aria-label':\s*`选择台账 \$\{it\.id\}`,\s*dataset:\s*\{\s*draft:\s*'off'\s*\}/);
   assert.match(readJS('settings.js'), /const queryIme = createImeGuard\(\);\s*const unbindQueryIme = bindImeGuard\(query,\s*queryIme\);/);
-  assert.match(readJS('workspace-notes.js'), /wsIme = createImeGuard\(\);\s*unbindWsIme = bindImeGuard\(pop,\s*wsIme\);/);
-  assert.match(readJS('workspace-notes.js'), /else if\s*\(st\?\.adding\)\s*toggleAdd\(\);/);
+  assert.match(readJS('workspace-notes.js'), /wsIme = createImeGuard\(\);/);
+  assert.match(readJS('workspace-notes.js'), /if\s*\(pop\.contains\(e\.target\)\s*&&\s*wsIme\?\.ownsKeyDown\(e\)\)/);
 });

@@ -151,15 +151,22 @@ function build() {
   nodes.links = h('section.ws-details-section.ws-links-section',
     h('div.ws-details-head', h('h3', '链接'), h('span.fill'), nodes.addToggle), nodes.linkList, nodes.linksEmpty, nodes.addForm);
 
+  wsIme = createImeGuard();
+  const hasNativeEvents = typeof document?.body?.addEventListener === 'function';
   pop = h('div.ws-details-pop', { 'data-native-overlay': true,
     role: 'dialog', 'aria-label': `工作区详情：${st.name}`, tabindex: '-1',
     oncontextmenu: (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); },
+    ...(!hasNativeEvents ? {
+      oncompositionstart: () => wsIme?.start(),
+      oncompositionend: () => wsIme?.end(),
+      onkeyup: (e) => wsIme?.onKeyUp(e),
+      onfocusout: () => wsIme?.reset(),
+    } : {}),
   },
     h('div.ws-details-top', nodes.title, nodes.close),
     h('div.ws-details-body', nodes.conflict, nodes.lineage, nodes.statusSection, nodes.notes, nodes.links));
   (document.getElementById('overlays') || document.body).append(pop);
-  wsIme = createImeGuard();
-  unbindWsIme = bindImeGuard(pop, wsIme);
+  unbindWsIme = typeof pop.addEventListener === 'function' ? bindImeGuard(pop, wsIme) : null;
   wsDialog = typeof registerDialog === 'function' ? registerDialog({
     close: () => closeWorkspaceDetails(false),
     onShortcut: (id) => { if (id === 'closeTab') closeWorkspaceDetails(true); },
@@ -172,21 +179,21 @@ function build() {
   };
   onKey = (e) => {
     if (!pop) return;
-    if (wsIme?.ownsKeyDown(e)) {
-      if (e.key === 'Escape') e.stopPropagation();
+    // A menu or dialog opened from here owns its own keyboard and IME events.
+    const nestedOpen = (wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || !!document.querySelector('.menu') || !!document.querySelector('.dialog');
+    if (nestedOpen) return;
+    if (pop.contains(e.target) && wsIme?.ownsKeyDown(e)) {
       return;
     }
+    if (e.isComposing || e.keyCode === 229) return;
     if (st?.editing && e.target === nodes.textarea && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault(); e.stopPropagation();
       void saveNotes();
       return;
     }
     if (e.key === 'Escape' && !e.defaultPrevented) {
-      // A menu or dialog opened from here owns its own Escape.
-      if ((wsDialog && !wsDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || document.querySelector('.menu') || document.querySelector('.dialog')) return;
       e.preventDefault(); e.stopPropagation();
       if (st?.editing) cancelEdit();
-      else if (st?.adding) toggleAdd();
       else closeWorkspaceDetails(true);
       return;
     }
