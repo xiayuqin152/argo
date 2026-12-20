@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createFixture } from './multihost-fixture.mjs';
-import { fakeCLI, loomdBinary, shotsDir } from './e2e-args.mjs';
+import { fakeCLI, hookRelayShell, loomdBinary, sendAgentHookSync, shotsDir } from './e2e-args.mjs';
 
 const binary = loomdBinary(process.argv.slice(2));
 const out = shotsDir(process.argv.slice(2), '/tmp/loom-statusbar-agents');
@@ -46,6 +46,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"%s"}' "$sid" | "$LOOMD" hook
+${hookRelayShell(binary)}
 : > "$XDG_STATE_HOME/loom/sessions/$LOOM_RUN_ID/fixture-ready"
 echo 'private managed Agent ready'
 while IFS= read -r line; do :; done
@@ -63,11 +64,8 @@ done
 
 function hook(host, term, name, extra = {}) {
   const manifest = JSON.parse(fs.readFileSync(path.join(host.env.XDG_STATE_HOME, 'loom/sessions', term.agent.run, 'manifest.json'), 'utf8'));
-  execFileSync(binary, ['hook'], {
-    env: { ...host.env, LOOM_RUN_ID: term.agent.run, LOOM_LAUNCH_ID: manifest.launch_id },
-    input: J({ hook_event_name: name, session_id: manifest.root_session_id, ...extra }),
-    stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000,
-  });
+  const res = sendAgentHookSync(host.env.XDG_STATE_HOME, term.agent.run, { hook_event_name: name, session_id: manifest.root_session_id, ...extra }, 10000);
+  if (res.status !== 0) throw new Error(`hook ${name} failed: ${res.stderr}`);
 }
 
 async function screenshot(name) {

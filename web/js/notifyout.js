@@ -348,7 +348,7 @@ export function notifyOutSettings() {
     // FT14-01: what this target would receive, rendered by loomd from the
     // unsaved choices. The last text stays until the new one arrives, so a
     // toggle never shows an empty or loading box.
-    const previewEvent = h('select.text', { 'aria-label': '预览事件' });
+    const previewEvent = h('select.text', { 'aria-label': '预览事件', dataset: { draft: 'off' } });
     const previewText = h('pre.nw-preview', { 'aria-live': 'polite', 'aria-label': '发出去的内容' }, '');
     // Not .error-text: that one belongs to the save result below.
     const previewErr = h('div.nw-preview-err', { role: 'alert' });

@@ -27,7 +27,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { freePort } from './cdp.mjs';
-import { chromePath, disposeAll, loomdBinary, opt, recordOwned, runMarker, shotsDir, stopOwned, trackTestEnv } from './e2e-args.mjs';
+import { chromePath, disposeAll, HOOK_RELAY_SCRIPT, loomdBinary, opt, recordOwned, runMarker, sendAgentHookSync, shotsDir, stopOwned, trackTestEnv } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { safePath } from './safe-path.mjs';
 import { startupDiagnosticsSource, startupSnapshot } from './startup-diagnostics.mjs';
@@ -55,10 +55,11 @@ async function until(fn, label, ms = 30000) {
 // prints which CLI it is, and ends its turn (Stop hook from the observer
 // plugin's hooks.json, as Claude Code would) when it reads Esc.
 const FAKE_CLI = `#!/usr/bin/env node
-const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const fs = require('fs'), path = require('path'), { spawn, spawnSync } = require('child_process');
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 if (args[0] === 'agents') { console.log('[]'); process.exit(0); }
+spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(HOOK_RELAY_SCRIPT)}, ${JSON.stringify(binary)}], { stdio: 'ignore' }).unref();
 const val = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : ''; };
 const sid = val('--resume') || val('--session-id');
 const log = (o) => fs.appendFileSync(path.join(process.env.HOME, 'swcc.log'), JSON.stringify(o) + '\\n');
@@ -146,9 +147,8 @@ async function scenario(engine) {
       return agents[key];
     };
     const hookOf = (a) => (event, extra = {}) => {
-      const r = spawnSync(binary, ['hook'], { env: { ...env, LOOM_RUN_ID: a.run, LOOM_LAUNCH_ID: a.manifest.launch_id },
-        input: JSON.stringify({ hook_event_name: event, session_id: a.sid, ...extra }), encoding: 'utf8', timeout: 15000 });
-      assert.equal(r.status, 0, `loomd hook ${event}: ${r.stderr}`);
+      const r = sendAgentHookSync(env.XDG_STATE_HOME, a.run, { hook_event_name: event, session_id: a.sid, ...extra }, 15000);
+      assert.equal(r.status, 0, `hook ${event}: ${r.stderr}`);
     };
     const transcript = async (a, dir) => {
       const file = path.join(dir, 'projects', 'p', a.sid + '.jsonl');

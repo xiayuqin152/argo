@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { freePort, connectPage, CHROME, killStarted, processStart } from './cdp.mjs';
-import { loomdBinary, trackTestEnv, shotsDir } from './e2e-args.mjs';
+import { hookRelayShell, loomdBinary, sendAgentHookSync, trackTestEnv, shotsDir } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { provideRipgrep, safePath } from './safe-path.mjs';
 
@@ -45,8 +45,10 @@ for (const d of [root, path.join(claudeHome, 'projects', '-argo-session-search-p
 
 // A fake Agent CLI: the resume flow must start an Agent terminal without a
 // real model. It ignores the native arguments and stays alive like a CLI.
+const bin = loomdBinary(argv, base);
 fs.writeFileSync(path.join(BIN, 'fakeclaude'), `#!/bin/sh
 trap 'exit 0' TERM INT HUP
+${hookRelayShell(bin)}
 echo "FAKE-SESSION-READY $*"
 while :; do sleep 1; done
 `, { mode: 0o755 });
@@ -58,6 +60,7 @@ fs.writeFileSync(path.join(BIN, 'fakecodex2'), fs.readFileSync(path.join(BIN, 'f
 // owns has no default CLI, whatever else the PATH holds (cli_gaps 缺口 1).
 fs.writeFileSync(path.join(BIN, 'fakeclaude2'), `#!/bin/sh
 trap 'exit 0' TERM INT HUP
+${hookRelayShell(bin)}
 echo "FAKE2-SESSION-READY $*"
 while :; do sleep 1; done
 `, { mode: 0o755 });
@@ -137,8 +140,6 @@ fs.utimesSync(claudeFile, old, old);
 fs.utimesSync(programFile, old, old);
 fs.utimesSync(path.join(claudeHome, 'projects', '-argo-session-search-project', autoSid + '.jsonl'), old, old);
 fs.utimesSync(path.join(codexHome, 'sessions', '2026', '11', '02', 'rollout-' + cid + '.jsonl'), old, old);
-
-const bin = loomdBinary(argv, base);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const port = await freePort();
@@ -411,8 +412,8 @@ try {
     return (await barState(busy.id))?.kind === 'found';
   }, 'free for the second Agent', 20000);
   const bm = JSON.parse(fs.readFileSync(path.join(env.XDG_STATE_HOME, 'loom', 'sessions', busy.agent.run, 'manifest.json'), 'utf8'));
-  execFileSync(bin, ['hook'], { env: { ...env, LOOM_RUN_ID: bm.id, LOOM_LAUNCH_ID: bm.launch_id },
-    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: bm.root_session_id }) });
+  const bHook = sendAgentHookSync(env.XDG_STATE_HOME, bm.id, { hook_event_name: 'UserPromptSubmit', session_id: bm.root_session_id }, 15000);
+  if (bHook.status !== 0) throw new Error('hook UserPromptSubmit failed: ' + bHook.stderr);
   await until(async () => (await api('GET', '/api/agents/' + bm.id)).state === 'working', 'the second Agent is working');
   const before4 = new Set((await api('GET', '/api/terminals')).map((t) => t.id));
   await knownCli(busy.id);

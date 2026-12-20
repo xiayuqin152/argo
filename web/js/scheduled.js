@@ -638,7 +638,7 @@ export function scheduledSection(box) {
     if (!panelVisible(box) || !hostFocused(hostID)) return;
     await modal({
       title: '定时回放演示',
-      body: h('div.sched-demo-pick', h('div.sched-row', h('div.lbl', '工作区'), h('div.sched-ctrl', wsSel)), note, rows,
+      body: h('div.sched-demo-pick', { dataset: { draft: 'off' } }, h('div.sched-row', h('div.lbl', '工作区'), h('div.sched-ctrl', wsSel)), note, rows,
         h('p.hint', '用 Shell 方式在后台终端里运行 argo browser replay，任一步失败即退出码非 0；默认「只在失败时」通知。')),
       buttons: [{ label: '取消', value: null }],
       init: (ctl) => { close = () => ctl.close(null); },

@@ -29,7 +29,7 @@ import path from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { runMarker, trackTestEnv, loomdBinary, shotsDir } from './e2e-args.mjs';
+import { hookRelayShell, runMarker, sendAgentHookSync, trackTestEnv, loomdBinary, shotsDir } from './e2e-args.mjs';
 import { safePath } from './safe-path.mjs';
 
 const args = process.argv.slice(2);
@@ -68,6 +68,7 @@ done
 // logged with its run id; loomd's "agents --json" probe gets nothing.
 fs.writeFileSync(`${runtime}/bin/quick-claude`, `#!/bin/sh
 [ "$1" = agents ] && exit 0
+${hookRelayShell(binary)}
 printf '> '
 while IFS= read -r line; do
   printf 'GOT@%s:%s\\n' "\${LOOM_RUN_ID:-}" "$line" >> "$QUICK_AGENT_LOG"
@@ -432,7 +433,7 @@ try {
   const got = (run, text) => readAgentLog().split('\n').filter((l) => l.startsWith(`GOT@${run}:`) && l.includes(text)).length;
   const hook = (run, name, extra = {}) => {
     const m = JSON.parse(fs.readFileSync(`${env.XDG_STATE_HOME}/loom/sessions/${run}/manifest.json`, 'utf8'));
-    const r = spawnSync(binary, ['hook'], { env: { ...env, LOOM_RUN_ID: run, LOOM_LAUNCH_ID: m.launch_id }, input: JSON.stringify({ hook_event_name: name, session_id: m.root_session_id, ...extra }), encoding: 'utf8', timeout: 10000 });
+    const r = sendAgentHookSync(env.XDG_STATE_HOME, run, { hook_event_name: name, session_id: m.root_session_id, ...extra }, 10000);
     assert.equal(r.status, 0, r.stderr);
   };
   const stateOf = async (run) => (await api('GET', `/api/agents/${run}/queue`)).state;

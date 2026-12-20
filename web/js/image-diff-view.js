@@ -97,7 +97,7 @@ export function createImageDiff(opts = {}) {
     modeGroup.append(b);
   }
   const stage = h('div', { class: 'imgdiff-stage' });
-  const root = h('div', { class: 'imgdiff', dataset: { mode: state.mode } },
+  const root = h('div', { class: 'imgdiff', dataset: { mode: state.mode, draft: 'off' } },
     h('div', { class: 'imgdiff-bar' }, modeGroup,
       h('div', { class: 'imgdiff-zoom' },
         h('button', { type: 'button', class: 'imgdiff-zoom-btn', 'aria-label': '缩小', title: '缩小', onclick: () => zoomBy(1 / ZOOM_STEP) }, '−'),

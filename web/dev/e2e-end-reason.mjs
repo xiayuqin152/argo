@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { loomdBinary, recordOwned, shotsDir, stopOwned, trackTestEnv, disposeAll, finishResources } from './e2e-args.mjs';
+import { hookRelayShell, loomdBinary, recordOwned, sendAgentHookSync, shotsDir, stopOwned, trackTestEnv, disposeAll, finishResources } from './e2e-args.mjs';
 import { processIdentity, signalIdentity } from './test-resources.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { safePath } from './safe-path.mjs';
@@ -48,7 +48,7 @@ const port = await freePort();
 const BASE = `http://127.0.0.1:${port}`;
 
 fs.writeFileSync(path.join(BIN, 'exitcc'), '#!/bin/sh\necho EXITING\nsleep 0.3\nexit 3\n', { mode: 0o755 });
-fs.writeFileSync(path.join(BIN, 'sleepcc'), '#!/bin/sh\necho SLEEP-READY\nexec sleep 600\n', { mode: 0o755 });
+fs.writeFileSync(path.join(BIN, 'sleepcc'), `#!/bin/sh\n${hookRelayShell(loomd)}\necho SLEEP-READY\nexec sleep 600\n`, { mode: 0o755 });
 // UD-09: exits 0 at once until $HOME/fork-ok exists; then stays up.
 fs.writeFileSync(path.join(BIN, 'diecc'), '#!/bin/sh\necho DIE-START\n[ -e "$HOME/fork-ok" ] || exit 0\nexec cat > /dev/null\n', { mode: 0o755 });
 // FT47-04: SIGKILLs itself on its first launch, sleeps on the next.
@@ -298,11 +298,10 @@ try {
   const transcript = path.join(HOME, '.claude', 'projects', 'p', manifest.root_session_id + '.jsonl');
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), uuid: 'u1', message: { role: 'user', content: '改一下登录' } }) + '\n');
-  // A Claude hook of run m, through the real `loomd hook`.
+  // A Claude hook of run m, through the real hook relay inside its CLI tree.
   const hookOf = (m) => (event, extra = {}) => {
-    const r = spawnSync(loomd, ['hook'], { env: { ...env, LOOM_RUN_ID: m.id, LOOM_LAUNCH_ID: m.launch_id },
-      input: JSON.stringify({ hook_event_name: event, session_id: m.root_session_id, ...extra }), encoding: 'utf8', timeout: 10000 });
-    if (r.status !== 0) throw new Error(`argo hook ${event}: ${r.stderr}`);
+    const r = sendAgentHookSync(env.XDG_STATE_HOME, m.id, { hook_event_name: event, session_id: m.root_session_id, ...extra }, 10000);
+    if (r.status !== 0) throw new Error(`hook ${event}: ${r.stderr}`);
   };
   const hook = hookOf(manifest);
   hook('SessionStart', { source: 'startup', transcript_path: transcript });

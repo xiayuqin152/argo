@@ -1804,7 +1804,7 @@ button.sb-item:hover { background: color-mix(in oklab, var(--accent) 50%, transp
 .ws-sparse { flex: none; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 0 5px; height: 18px; display: inline-flex; align-items: center; border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--status-warn) 14%, transparent); color: var(--muted-foreground); font-size: var(--fs-sm); }
-.ws-details-pop { position: fixed; z-index: 890; width: min(460px, calc(100vw - 16px)); max-height: min(72vh, 620px); overflow-y: auto;
+.ws-details-pop { position: fixed; z-index: 1000; width: min(460px, calc(100vw - 16px)); max-height: min(72vh, 620px); overflow-y: auto;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-floating);
   padding: 10px 12px 12px; font-size: var(--fs-md); }
 .ws-details-pop:has(~ .backdrop), .ws-details-pop:has(~ .usage-backdrop), .ws-details-pop:has(~ .monitor-backdrop) { z-index: 850; }
@@ -2251,7 +2251,7 @@ button.toast-open:focus-visible { outline: 2px solid var(--ring); outline-offset
   display: flex; align-items: center; gap: 10px; max-width: min(760px, calc(100vw - 32px)); padding: 8px 8px 8px 12px;
   background: var(--popover); border: 1px solid color-mix(in srgb, var(--status-bad) 50%, var(--border)); border-radius: var(--radius-md); box-shadow: var(--shadow-floating); font-size: var(--fs-md); }
 .disk-bar + .disk-bar { top: 64px; }
-.disk-bar:has(~ .backdrop), .disk-bar:has(~ .usage-backdrop), .disk-bar:has(~ .monitor-backdrop) { z-index: 850; }
+.disk-bar:has(~ .backdrop), .disk-bar:has(~ .usage-backdrop), .disk-bar:has(~ .monitor-backdrop), body:has(#activity-timeline:not([hidden])) .disk-bar { z-index: 850; }
 .disk-bar > svg { width: 15px; height: 15px; flex: none; color: var(--status-bad); }
 .disk-bar .txt { flex: 1; min-width: 0; }
 .disk-bar .nm { color: var(--foreground); font-weight: 500; }
