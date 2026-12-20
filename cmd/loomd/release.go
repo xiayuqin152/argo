@@ -86,7 +86,7 @@ func rgCommand(args []string, stdout io.Writer) error {
 		if f.NArg() > 0 {
 			return usage
 		}
-		if err := requireOperatorCLI("argo rg install", false, "安装本机 rg 工具属于 write-global，仅允许用户交互终端直接执行"); err != nil {
+		if err := requireOperatorCLI("argo rg install", false, "安装本地 rg 工具属于 write-global，仅允许用户交互终端直接执行"); err != nil {
 			return err
 		}
 		ctx, cancel := interruptible()
@@ -114,7 +114,7 @@ func installCommand(args []string, stdout io.Writer) error {
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo install [--link PATH] [--confirm-terminals CODE] [--json]"))
 	}
-	if err := requireOperatorCLI("argo install", false, "安装或切换本机 Argo 二进制属于全局主机操作，仅允许用户交互终端直接执行"); err != nil {
+	if err := requireOperatorCLI("argo install", false, "安装或切换本地 Argo 二进制属于全局主机操作，仅允许用户交互终端直接执行"); err != nil {
 		return err
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {

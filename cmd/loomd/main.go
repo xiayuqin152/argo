@@ -357,7 +357,7 @@ func tokenCommand(args []string) error {
 		return usageError(errors.New("usage: argo token [--token-file FILE] [--revoke-sessions]"))
 	}
 	action := "argo token"
-	hint := "读取或生成本机 Argo 根令牌属于高权限操作，仅允许用户交互终端直接执行"
+	hint := "读取或生成本地 Argo 根令牌属于高权限操作，仅允许用户交互终端直接执行"
 	if *revoke {
 		action = "argo token --revoke-sessions"
 		hint = "撤销全部浏览器会话属于破坏性安全操作，仅允许用户交互终端直接执行"
