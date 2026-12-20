@@ -200,7 +200,10 @@ export class MarkdownDocument {
           return this.remember(a, 'paragraph', {}, this.inline(a.children));
         }
         case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
-        case 'blockquote': return this.remember(a, 'blockquote', {}, blocks());
+        case 'blockquote': {
+          const content = blocks();
+          return content.some((n) => this._hasSourceBlock.has(n)) ? raw() : this.remember(a, 'blockquote', {}, content);
+        }
         case 'list': {
           const leadPrefix = a.position.start.column > 1
             ? this.source.slice(a.position.start.offset - (a.position.start.column - 1), a.position.start.offset)

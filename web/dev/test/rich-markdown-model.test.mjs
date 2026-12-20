@@ -303,14 +303,20 @@ test('Markdown round trips and local editing', async (t) => {
     const serializedHeading = emptyHeadingModel.serialize(filledHeadingDoc);
     assert.equal(serializedHeading, '## Section Title\n\nParagraph\n');
 
-    // Container-prefixed multi-line code blocks, tables, math blocks, and blockquoted lists remain intact source_blocks so quote/list prefixes are never dropped.
+    // Container-prefixed multi-line code blocks, tables, math blocks, and blockquoted lists collapse the enclosing blockquote into a source_block so edits never double `> > `.
     for (const src of [
       '> ```js\n> const a = 1;\n> ```\n',
       '> | A | B |\n> | - | - |\n> | 1 | 2 |\n',
       '> - quoted a\n> - quoted b\n',
     ]) {
       const m = parseRichMarkdown(src);
+      assert.equal(m.doc.firstChild.type.name, 'source_block');
       assert.equal(m.serialize(), src);
     }
+    const bqWithFollowing = '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter\n';
+    const bqModel = parseRichMarkdown(bqWithFollowing);
+    assert.equal(bqModel.doc.firstChild.type.name, 'source_block');
+    const editedAfter = bqModel.serialize(replaceText(bqModel, 'After', 'After edited'));
+    assert.equal(editedAfter, '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter edited\n');
   });
 });

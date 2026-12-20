@@ -118,10 +118,7 @@ const SVG_URL_ATTRS = new Set([
 
 function decodeCssEscapes(raw) {
   let out = String(raw || '');
-  // Iterate escape decoding + comment removal to a fixpoint so multi-encoded
-  // `\5c 6f` or escaped comment delimiters `\2f \2a ... \2a \2f` never survive
-  // or synthesize new escapes across repeated sanitization passes.
-  for (let pass = 0; pass < 8; pass++) {
+  for (;;) {
     const next = out
       .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
       .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\r\f ])?|\\([^\n\r\f0-9a-fA-F])/g, (_, hex, ch) => {
@@ -131,23 +128,29 @@ function decodeCssEscapes(raw) {
           return String.fromCodePoint(cp);
         }
         return ch || ' ';
-      });
+      })
+      .replace(/\\/g, ' ')
+      .replace(/[\x00-\x1f\x7f]/g, ' ');
     if (next === out) break;
     out = next;
   }
-  return out
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-    .replace(/\\/g, '')
-    .replace(/[\x00-\x1f\x7f]/g, ' ');
+  return out.replace(/\/\*|\*\//g, ' ');
 }
 
 function cleanSvgStyleDeclarations(css) {
-  return decodeCssEscapes(css)
-    .replace(/@[A-Za-z_-][^{;]*(?:\{[^}]*\}|;|$)/g, '')
-    .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/javascript\s*:/gi, '')
-    .replace(/(?:url|image-set|-webkit-image-set)\s*\(\s*(?!['"]?#[A-Za-z0-9_.:-]+['"]?\s*\))[^)]*\)/gi, 'none')
-    .replace(/position\s*:\s*(?:fixed|sticky)\b/gi, 'position: static');
+  let out = decodeCssEscapes(css);
+  for (;;) {
+    const next = decodeCssEscapes(out)
+      .replace(/@[A-Za-z_-][^{;]*(?:\{[^}]*\}|;|$)/g, ' ')
+      .replace(/expression\s*\([^)]*\)/gi, ' ')
+      .replace(/javascript\s*:/gi, ' ')
+      .replace(/(?:url|image-set|-webkit-image-set)\s*\(\s*(?!['"]?#[A-Za-z0-9_.:-]+['"]?\s*\))[^)]*\)/gi, 'none')
+      .replace(/position\s*:\s*(?:fixed|sticky)\b/gi, 'position: static')
+      .replace(/\/\*|\*\//g, ' ');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 function findUnquotedChar(str, target, from = 0) {
@@ -190,10 +193,15 @@ function splitTopLevelCssRules(css) {
     }
     if (c === '"' || c === "'") { quote = c; continue; }
     if (c === '{') depth++;
-    else if (c === '}' && depth > 0) {
-      depth--;
-      if (depth === 0) {
-        if (!badString) rules.push(css.slice(start, i + 1));
+    else if (c === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0) {
+          if (!badString) rules.push(css.slice(start, i + 1));
+          badString = false;
+          start = i + 1;
+        }
+      } else {
         badString = false;
         start = i + 1;
       }
@@ -225,15 +233,59 @@ function splitUnquotedCommaList(sel) {
   return parts;
 }
 
+function skipRootCompoundQualifiers(s, from) {
+  let i = from;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '.' || c === '#') {
+      const m = /^[.#][A-Za-z_-][\w-]*/.exec(s.slice(i));
+      if (!m) break;
+      i += m[0].length;
+    } else if (c === '[') {
+      let quote = '';
+      i++;
+      while (i < s.length) {
+        const ch = s[i++];
+        if (quote) { if (ch === quote) quote = ''; }
+        else if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === ']') break;
+      }
+    } else if (c === ':') {
+      const m = /^::?[A-Za-z_-][\w-]*/.exec(s.slice(i));
+      if (!m) break;
+      i += m[0].length;
+      if (s[i] === '(') {
+        let depth = 1, quote = '';
+        i++;
+        while (i < s.length && depth > 0) {
+          const ch = s[i++];
+          if (quote) { if (ch === quote) quote = ''; }
+          else if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+        }
+      }
+    } else break;
+  }
+  return i;
+}
+
 function isSafeSvgSelectorPart(part, rootId) {
   const s = part.trim();
   if (!s || hasUnterminatedCssString(s) || /:has\s*\(/i.test(s)) return false;
+  if (findUnquotedChar(s, '{') >= 0 || findUnquotedChar(s, '}') >= 0 || findUnquotedChar(s, ';') >= 0) return false;
   if (/(?:^|[\s>+~,])(?:html|body|:root)\b/i.test(s)) return false;
   if (!rootId) return true;
   if (!s.startsWith(`#${rootId}`)) return false;
-  const next = s.slice(rootId.length + 1);
-  // Allow only descendant/child/class/attribute/pseudo selectors inside #<rootId>, never + or ~ sibling escapes.
-  return !next || /^[\s.[:>]/.test(next);
+  const afterId = rootId.length + 1;
+  if (afterId < s.length && !/^[\s.[:>+~]/.test(s[afterId])) return false;
+  let i = skipRootCompoundQualifiers(s, afterId);
+  const hadSpace = i < s.length && /\s/.test(s[i]);
+  while (i < s.length && /\s/.test(s[i])) i++;
+  if (i >= s.length) return true;
+  // Never allow + or ~ sibling combinators directly off #<rootId> (they escape outside the <svg>).
+  if (s[i] === '+' || s[i] === '~') return false;
+  return hadSpace || s[i] === '>';
 }
 
 function cleanSvgStyleText(css, rootId = '') {
@@ -247,6 +299,7 @@ function cleanSvgStyleText(css, rootId = '') {
     const sel = rule.slice(0, brace).trim();
     const body = rule.slice(brace + 1, -1);
     if (!sel || sel.startsWith('@') || /:has\s*\(/i.test(sel)) continue;
+    if (findUnquotedChar(sel, '}') >= 0 || findUnquotedChar(sel, ';') >= 0) continue;
     if (hasUnterminatedCssString(body) || findUnquotedChar(body, '{') >= 0 || findUnquotedChar(body, '}') >= 0) continue;
     const parts = splitUnquotedCommaList(sel).map((p) => p.trim()).filter(Boolean);
     if (!parts.length || !parts.every((p) => isSafeSvgSelectorPart(p, rootId))) continue;
