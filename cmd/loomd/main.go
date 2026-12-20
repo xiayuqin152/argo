@@ -19,7 +19,6 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
-	"loom/internal/agent/usage"
 	"loom/internal/auth"
 	"loom/internal/binname"
 	"loom/internal/control"
@@ -267,7 +266,7 @@ func run(args []string) error {
 		if len(args) != 1 {
 			return usageError(errors.New("usage: argo statusline"))
 		}
-		return usage.Receive(os.Stdin, os.Stdout)
+		return statuslineCommand(os.Stdin, os.Stdout)
 	case "ptyd":
 		hostenv.Scrub()
 		hostenv.ScrubDaemonHC()
@@ -473,21 +472,75 @@ func ttyHungUp(fd int) bool {
 	return errno == syscall.EIO
 }
 
+func checkAgentCommandCaller(parent int) error {
+	if parent <= 1 || providers.IsOrphanedParent(parent) {
+		return errors.New("argo _agent 不能在孤儿进程上下文中启动")
+	}
+	if scope := providers.PeerTaskScope(os.Getpid()); scope != "" {
+		return fmt.Errorf("后台任务 %s 不能启动 argo _agent", scope)
+	}
+	peerTask := providers.ResolveTaskPeer(os.Getpid(), "", true)
+	if peerTask.CallerErr != nil {
+		return fmt.Errorf("无法确认 argo _agent 调用者任务身份：%w", peerTask.CallerErr)
+	}
+	if peerTask.HasCaller {
+		return fmt.Errorf("后台任务 %s 不能启动 argo _agent", peerTask.CallerID)
+	}
+	parentID, err := providers.PeerIdentityReadOnly(parent, "", "")
+	if err != nil {
+		return fmt.Errorf("无法确认 argo _agent 调用者身份：%w", err)
+	}
+	if parentID.TaskID != "" {
+		return fmt.Errorf("后台任务 %s 不能启动 argo _agent", parentID.TaskID)
+	}
+	if parentID.RunID != "" {
+		return fmt.Errorf("Agent %s 不能嵌套启动 argo _agent", parentID.RunID)
+	}
+	return nil
+}
+
 // agentCommand runs an agent CLI inside its terminal and records its
 // process and exit in the run's runtime.json, which the team parser reads.
 //
-//	loomd _agent <run> -- <command> [args…]
+//	argo _agent <run> -- <command> [args…]
 func agentCommand(args []string) error {
 	run, argv, viewerLaunch, err := parseAgentCommand(args)
 	if err != nil {
 		return usageError(err)
 	}
-	m, err := store.Manifest(run)
+	parent := os.Getppid() // holder/ptyd parent that started this wrapper on the terminal
+	if err := checkAgentCommandCaller(parent); err != nil {
+		return err
+	}
+	dir, err := store.Dir(run)
 	if err != nil {
 		return err
 	}
-	rt := model.Runtime{LaunchID: m.LaunchID, PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now().UTC()}
-	if err := store.Write(run, "runtime.json", rt); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err != nil {
+		return err
+	}
+	var m model.Manifest
+	var rt model.Runtime
+	if err := store.WithRunLock(run, func() error {
+		var err error
+		m, err = store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		var prev model.Runtime
+		if err := store.Read(run, "runtime.json", &prev); err == nil {
+			if prev.Exited == nil && prev.PID > 0 && prev.ProcessStart != "" && providers.ProcessStart(prev.PID) == prev.ProcessStart {
+				return fmt.Errorf("Agent %s 已有存活的包装进程（PID %d），拒绝重复启动", run, prev.PID)
+			}
+			if prev.LaunchID == m.LaunchID {
+				return fmt.Errorf("Agent %s 的当前启动批次已运行过，拒绝重放启动", run)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("读取 Agent %s 的 runtime.json 失败：%w", run, err)
+		}
+		rt = model.Runtime{LaunchID: m.LaunchID, PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid()), Started: time.Now().UTC()}
+		return store.Write(run, "runtime.json", rt)
+	}); err != nil {
 		return err
 	}
 	terminalID := os.Getenv("LOOM_TERMINAL_ID")
@@ -529,7 +582,6 @@ func agentCommand(args []string) error {
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGPIPE)
 	defer signal.Stop(signals)
-	parent := os.Getppid() // holder/ptyd parent that started this wrapper on the terminal
 	nativeStarted := false
 	startChild := func() error {
 		// Promote atomically before exec when fd 0 is our controlling TTY so
@@ -600,7 +652,17 @@ func agentCommand(args []string) error {
 		rt.EndMemory = hostres.ReadEndMemory()
 	}
 	rt.EndReason = wrapperEndReason(hungUp, ttyGone || os.Getppid() != parent, killedBy, rt.EndMemory)
-	if err := store.Write(run, "runtime.json", rt); err != nil {
+	if err := store.WithRunLock(run, func() error {
+		var cur model.Runtime
+		if err := store.Read(run, "runtime.json", &cur); err == nil {
+			if cur.PID != rt.PID || cur.ProcessStart != rt.ProcessStart || cur.LaunchID != rt.LaunchID {
+				return nil
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return store.Write(run, "runtime.json", rt)
+	}); err != nil {
 		return err
 	}
 	// A CLI can exit zero in response to a hangup. Keep that launch's

@@ -1389,6 +1389,9 @@ func (h *agentHub) poll(ctx context.Context) {
 				h.s.ends.observePTYD(pid, alive, time.Now())
 			}
 			unmanaged.observeWith(ctx, h, list, time.Now(), polled, &procScan)
+			if ctx.Err() == nil {
+				h.pollPasses.Add(1)
+			}
 		}
 		// LoadEvery and the unmanaged scan throttle can both equal PollEvery.
 		// A fixed ticker can land just before they expire and lose a whole

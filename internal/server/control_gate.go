@@ -16,6 +16,7 @@ import (
 	"loom/internal/control"
 	"loom/internal/paths"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
 	"loom/internal/supervise"
 	"loom/internal/userscope"
 	"loom/internal/workspace"
@@ -66,6 +67,27 @@ func isTaskMethodAllowed(method string) bool {
 	taskMethodsMu.RLock()
 	defer taskMethodsMu.RUnlock()
 	return taskMethods[method]
+}
+
+// isTaskRequestAllowed reports whether req is permitted for a restricted
+// (below full autonomy) background task or interactive Agent. review.open is
+// allowed only in read-only mode (fetch: false / omitted, or empty params
+// which review/ctl.go rejects with CodeUsage before openMR); fetch: true or
+// unparseable non-empty params fail closed so restricted callers cannot run
+// unsandboxed git fetch through serve.
+func isTaskRequestAllowed(req *control.Request) bool {
+	if req == nil || !isTaskMethodAllowed(req.Method) {
+		return false
+	}
+	if req.Method == "review.open" && len(req.Params) > 0 {
+		var p struct {
+			Fetch bool `json:"fetch"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Fetch {
+			return false
+		}
+	}
+	return true
 }
 
 // maxGateAncestors bounds the parent walk; real chains are a few levels deep.
@@ -132,6 +154,23 @@ type cliScopeIdentity struct {
 	agent, user   bool
 }
 
+// ptydNoSpawnClient returns a read-only, non-spawning ptyd.Client for
+// ControlGate lookups so gate checks never acquire s.PTY's spawnMu/observation
+// locks or auto-spawn ptyd (which would AB-BA deadlock when a freshly spawned
+// `argo ptyd` calls `cli.operator` while serve holds spawnMu).
+func (s *Server) ptydNoSpawnClient() *ptyd.Client {
+	if s.PTY == nil {
+		return nil
+	}
+	if s.PTY.Spawn == nil {
+		return s.PTY
+	}
+	if s.PTY.Socket != "" {
+		return &ptyd.Client{Socket: s.PTY.Socket}
+	}
+	return nil
+}
+
 // cliScopeIdentity identifies an Agent even after its process is reparented.
 // A scope with missing/stale metadata is not evidence of a user terminal:
 // fail closed as Agent. A live plain-terminal record is a user only while
@@ -150,10 +189,11 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 	if !strings.HasPrefix(unit, "argo-term-") && !strings.HasPrefix(unit, "loom-term-") {
 		return cliScopeIdentity{}, nil
 	}
-	if s.PTY == nil {
+	client := s.ptydNoSpawnClient()
+	if client == nil {
 		return cliScopeIdentity{agent: true}, nil
 	}
-	terms, err := s.PTY.List()
+	terms, err := client.List()
 	if err != nil {
 		return cliScopeIdentity{agent: true}, nil
 	}
@@ -174,11 +214,15 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 // is shared with terminal.unmanaged; an Agent in a plain terminal is still an
 // Agent. Caller environment variables cannot turn it into a user.
 func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
-	if s.PTY == nil {
+	client := s.ptydNoSpawnClient()
+	if client == nil {
 		return cliScopeIdentity{}, nil
 	}
-	terms, err := s.PTY.List()
+	terms, err := client.List()
 	if err != nil {
+		if errors.Is(err, ptyd.ErrUnavailable) {
+			return cliScopeIdentity{}, nil
+		}
 		return cliScopeIdentity{}, err
 	}
 	ancestors := processAncestorDistances(peer)
@@ -310,7 +354,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	var err error
 	if needCaller {
 		level, from, err = peerTask.CapLevel, peerTask.CapFrom, peerTask.CapErr
-	} else if !isTaskMethodAllowed(req.Method) {
+	} else if !isTaskRequestAllowed(req) {
 		peerTask = providers.ResolveTaskPeer(peer, claimedTask, readOnlyCap)
 		level, from, err = peerTask.CapLevel, peerTask.CapFrom, peerTask.CapErr
 		if err == nil && peerTask.CallerErr != nil {
@@ -344,7 +388,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		}
 	}
 	interactiveCap := false
-	if !isTaskMethodAllowed(req.Method) {
+	if !isTaskRequestAllowed(req) {
 		if interactiveRun == "" {
 			if !recoverPeer {
 				scope, _ = s.cliScopeIdentity(peer)
@@ -408,7 +452,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 			}
 		}
 	}
-	if level != "" && level != providers.AutonomyFull && !isTaskMethodAllowed(req.Method) && !(promoteAttach && interactiveCap && !ownedTask && req.Task == "") {
+	if level != "" && level != providers.AutonomyFull && !isTaskRequestAllowed(req) && !(promoteAttach && interactiveCap && !ownedTask && req.Task == "") {
 		if interactiveCap {
 			return &control.Error{Msg: fmt.Sprintf("Agent %s（自主级别 %s）不能调用 %s：受限自主级别只能用 argo ui 显示内容、做只读的 review/扩展/index 查询", from, level, req.Method), Code: control.CodeFailed}
 		}
@@ -716,9 +760,10 @@ func (s *Server) runOwns(run string, ancestors map[int]bool) bool {
 
 // terminalOwns reports whether terminal's live process is among ancestors.
 func (s *Server) terminalOwns(terminal string, ancestors map[int]bool) bool {
-	if s.PTY == nil {
+	client := s.ptydNoSpawnClient()
+	if client == nil {
 		return false
 	}
-	info, err := s.PTY.Get(terminal)
+	info, err := client.Get(terminal)
 	return err == nil && info.Alive && info.PID > 0 && ancestors[info.PID]
 }

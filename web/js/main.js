@@ -268,7 +268,7 @@ function syncCenterReveal() {
   const hidden = !!(mainEl.classList?.contains?.('settings-active'));
   const revealed = centerHidden && !hidden;
   centerHidden = hidden;
-  if (revealed) term.revealVisibleChats?.();
+  if (revealed && (typeof overview === 'undefined' || !overview.overviewOpen())) term.revealVisibleChats?.();
 }
 let refitRaf = 0;
 let resizeLayoutRaf = 0;
@@ -1221,6 +1221,7 @@ function closeSettingsForNavigation() {
 }
 bus.on('reveal-center', closeSettingsForNavigation);
 bus.on('settings-visibility', (open) => {
+  if (open && typeof overview !== 'undefined' && overview.overviewOpen()) overview.closeOverview({ restore: false });
   mainEl.classList.toggle('settings-active', !!open);
   settingsEl.hidden = !open;
   if (open) { if (typeof syncCenterReveal === 'function') syncCenterReveal(); }
@@ -1228,7 +1229,8 @@ bus.on('settings-visibility', (open) => {
 });
 bus.on('overview-visibility', (open) => {
   if (open) dismissPanel();
-  else term.revealVisibleChats?.();
+  if (open && settings.settingsOpen()) settings.closeSettings({ focus: false });
+  else if (!open && !settings.settingsOpen()) term.revealVisibleChats?.();
 });
 settings.initSettings(settingsEl);
 // UX-C03 「回到上一个终端」: one key jumps between the two terminals focused

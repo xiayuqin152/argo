@@ -577,3 +577,57 @@ func TestRunChainCommandCapsOutputAtMaxChainOutput(t *testing.T) {
 		t.Fatalf("Receive output len=%d, want %d", out.Len(), maxChainOutput)
 	}
 }
+
+func TestReceiveGatesChainOnVerifiedRunLaunchAndSession(t *testing.T) {
+	m := newRun(t, "chain-gate-run")
+	marker := filepath.Join(t.TempDir(), "chain-ran")
+	chainCmd := fmt.Sprintf("printf 'ran\\n' >> %s; printf 'chained-output\\n'", shellQuote(marker))
+	if err := store.Write(m.ID, chainFile, statusLine{Type: "command", Command: chainCmd}); err != nil {
+		t.Fatal(err)
+	}
+	validJSON := `{"session_id":"root-session","context_window":{"context_window_size":1000,"current_usage":{"input_tokens":100}}}`
+
+	cases := []struct {
+		name        string
+		verifiedRun string
+		launchID    string
+		payload     string
+	}{
+		{"empty verifiedRun", "", m.LaunchID, validJSON},
+		{"mismatched launch", m.ID, "launch-stale", validJSON},
+		{"empty launch when manifest has launch", m.ID, "", validJSON},
+		{"mismatched session", m.ID, m.LaunchID, `{"session_id":"other-session","context_window":{"context_window_size":1000,"current_usage":{"input_tokens":200}}}`},
+		{"malformed JSON", m.ID, m.LaunchID, `{broken`},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		if err := ReceiveForRun(tc.verifiedRun, tc.launchID, strings.NewReader(tc.payload), &out); err != nil {
+			t.Fatalf("%s: unexpected error %v", tc.name, err)
+		}
+		if !strings.HasPrefix(out.String(), "Argo") {
+			t.Fatalf("%s: fallback line = %q, want Argo prefix", tc.name, out.String())
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("%s: chained statusLine executed unexpectedly", tc.name)
+		}
+		if _, err := os.Stat(filepath.Join(mustDir(t, m.ID), StatusFile)); !os.IsNotExist(err) {
+			t.Fatalf("%s: statusline.json was written unexpectedly", tc.name)
+		}
+	}
+
+	// Verified run + matching launch + matching session records status and runs chain.
+	var out bytes.Buffer
+	if err := ReceiveForRun(m.ID, m.LaunchID, strings.NewReader(validJSON), &out); err != nil {
+		t.Fatalf("valid call: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "chained-output" {
+		t.Fatalf("valid call output = %q, want chained-output", out.String())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("valid call did not run chain: %v", err)
+	}
+	var st Status
+	if err := store.Read(m.ID, StatusFile, &st); err != nil || st.Context != 100 {
+		t.Fatalf("valid call status = %+v %v", st, err)
+	}
+}

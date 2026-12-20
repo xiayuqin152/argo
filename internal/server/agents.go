@@ -225,7 +225,8 @@ type agentHub struct {
 	// changes or a run with changes leaves the hub, letting team views reuse
 	// cached overlaps in O(1).
 	filesGen        atomic.Uint64
-	overlapComputes atomic.Int64 // test instrumentation
+	overlapComputes atomic.Int64  // test instrumentation
+	pollPasses      atomic.Uint64 // test instrumentation
 }
 
 func newAgentHub(s *Server) *agentHub {

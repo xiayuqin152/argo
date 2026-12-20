@@ -72,7 +72,7 @@ hostScope = loadOverviewHostScope(filterStore);
 if (hostScope !== HOST_SCOPE_ALL && filters.hosts.length) filters = sanitizeFilters({ ...filters, hosts: [] });
 let clock = 0, launching = false;
 const ime = createImeGuard();
-const visible = () => open && !document.hidden;
+const visible = () => open && !document.hidden && !document.getElementById?.('main')?.classList?.contains?.('settings-active');
 const scheduledUpdates = [];
 
 export function initOverview({ host, pick, pickWorkspace, mr } = {}) {

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"loom/internal/auth"
 	"loom/internal/control"
 	"loom/internal/gateway"
+	"loom/internal/ptyd"
 	"loom/internal/supervise"
 	"loom/internal/tailtransport"
 	"loom/internal/testisolate"
@@ -1533,5 +1535,355 @@ func TestPairAndTailcatEnforceOperatorAndAutonomyBoundary(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestServeSuperviseAndPTYDEnforceOperatorAndAutonomyBoundary(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base, writeTaskMeta, writeInteractiveRun, removeRun := seedOperatorCLITestEnv(t)
+
+	// Point XDG_STATE_HOME through a symlink so any premature pinStateHome() call
+	// before requireOperatorCLI is caught by checking that XDG_STATE_HOME stays
+	// equal to the symlink path on refusal.
+	realState := os.Getenv("XDG_STATE_HOME")
+	stateAlias := filepath.Join(base, "state-alias")
+	if err := os.Symlink(realState, stateAlias); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", stateAlias)
+
+	stateLoom := filepath.Join(realState, "loom")
+	evilToken := filepath.Join(base, "attacker-token")
+	defaultToken := filepath.Join(stateLoom, "token")
+	pidPath := filepath.Join(stateLoom, "loomd.pid")
+	launchLockPath := filepath.Join(stateLoom, "loomd.launch.lock")
+	loomdLogPath := filepath.Join(stateLoom, "loomd.log")
+	ptydLogPath := filepath.Join(stateLoom, "ptyd.log")
+	ptydSockPath := filepath.Join(stateLoom, ptyd.SocketName)
+	supDir := filepath.Join(stateLoom, "supervise")
+
+	const serveHint = "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行"
+	const superviseHint = "启动本地 Argo 看护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"
+	const ptydHint = "启动本地 ptyd 终端守护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"
+
+	hintFor := func(action string) string {
+		switch action {
+		case "argo serve":
+			return serveHint
+		case "argo _supervise":
+			return superviseHint
+		case "argo ptyd":
+			return ptydHint
+		default:
+			return ""
+		}
+	}
+
+	assertNoSideEffects := func(t *testing.T) {
+		t.Helper()
+		if got := os.Getenv("XDG_STATE_HOME"); got != stateAlias {
+			t.Fatalf("refused daemon CLI called pinStateHome(): XDG_STATE_HOME=%q, want %q", got, stateAlias)
+		}
+		for _, p := range []string{evilToken, defaultToken, pidPath, launchLockPath, loomdLogPath, ptydLogPath, ptydSockPath, supDir} {
+			if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("refused daemon CLI created %s: %v", p, statErr)
+			}
+		}
+	}
+
+	assertAllRefused := func(t *testing.T, wantPrefix func(action string) string) {
+		t.Helper()
+		t.Setenv("TERM_PROGRAM", "launcher-term")
+		t.Setenv("HC_TERMINAL_ID", "launcher-hc")
+		t.Setenv(supervise.EnvSupervised, "99999")
+		t.Setenv(supervise.EnvStageUpdate, "99999")
+
+		// 1. argo serve (foreground & --daemon, direct & top-level run)
+		for _, serveArgs := range [][]string{
+			{"--local", "--port", "3430", "--token-file", evilToken},
+			{"--daemon", "--local", "--port", "3430", "--token-file", evilToken},
+		} {
+			err := serveCommand(serveArgs)
+			if err == nil || !strings.Contains(err.Error(), wantPrefix("argo serve")) {
+				t.Fatalf("serveCommand(%v): got %v, want %q", serveArgs, err, wantPrefix("argo serve"))
+			}
+			if code := commandExitCode(err); code != control.CodeFailed {
+				t.Fatalf("serveCommand(%v) exit = %d, want 1 (err=%v)", serveArgs, code, err)
+			}
+			err = run(append([]string{"serve"}, serveArgs...))
+			if err == nil || !strings.Contains(err.Error(), wantPrefix("argo serve")) {
+				t.Fatalf("run(serve %v): got %v, want %q", serveArgs, err, wantPrefix("argo serve"))
+			}
+			if code := commandExitCode(err); code != control.CodeFailed {
+				t.Fatalf("run(serve %v) exit = %d, want 1 (err=%v)", serveArgs, code, err)
+			}
+		}
+		// Refused serve must not scrub launcher environment.
+		for _, kv := range [][2]string{
+			{"TERM_PROGRAM", "launcher-term"},
+			{"HC_TERMINAL_ID", "launcher-hc"},
+			{supervise.EnvSupervised, "99999"},
+			{supervise.EnvStageUpdate, "99999"},
+		} {
+			if got := os.Getenv(kv[0]); got != kv[1] {
+				t.Fatalf("refused serve mutated %s=%q, want %q", kv[0], got, kv[1])
+			}
+		}
+
+		// 2. argo _supervise (direct & top-level run)
+		supArgs := []string{"--port", "3430", "--token-file", evilToken, "--local"}
+		err := superviseCommand(supArgs)
+		if err == nil || !strings.Contains(err.Error(), wantPrefix("argo _supervise")) {
+			t.Fatalf("superviseCommand: got %v, want %q", err, wantPrefix("argo _supervise"))
+		}
+		if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("superviseCommand exit = %d, want 1 (err=%v)", code, err)
+		}
+		err = run(append([]string{"_supervise"}, supArgs...))
+		if err == nil || !strings.Contains(err.Error(), wantPrefix("argo _supervise")) {
+			t.Fatalf("run(_supervise): got %v, want %q", err, wantPrefix("argo _supervise"))
+		}
+		if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("run(_supervise) exit = %d, want 1 (err=%v)", code, err)
+		}
+
+		// 3. argo ptyd (direct & top-level run)
+		var out bytes.Buffer
+		err = ptydCLICommand(nil, &out)
+		if err == nil || !strings.Contains(err.Error(), wantPrefix("argo ptyd")) {
+			t.Fatalf("ptydCLICommand(nil): got %v, want %q", err, wantPrefix("argo ptyd"))
+		}
+		if code := commandExitCode(err); code != control.CodeFailed || out.Len() != 0 {
+			t.Fatalf("ptydCLICommand(nil) exit=%d stdout=%q (err=%v)", code, out.String(), err)
+		}
+		err = run([]string{"ptyd"})
+		if err == nil || !strings.Contains(err.Error(), wantPrefix("argo ptyd")) {
+			t.Fatalf("run(ptyd): got %v, want %q", err, wantPrefix("argo ptyd"))
+		}
+		if code := commandExitCode(err); code != control.CodeFailed {
+			t.Fatalf("run(ptyd) exit = %d, want 1 (err=%v)", code, err)
+		}
+
+		assertNoSideEffects(t)
+	}
+
+	// Case A: Restricted background tasks (readonly, workspace, workspace-shell).
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-task-"+level, func(t *testing.T) {
+			id := "daemon-task-" + level
+			writeTaskMeta(id, level)
+			t.Setenv("LOOM_TASK_ID", id)
+			assertAllRefused(t, func(action string) string {
+				return "后台任务 " + id + "（自主级别 " + level + "）无权执行 " + action
+			})
+
+			// Help exits 0 and bad usage exits 2 BEFORE auth, with zero state creation.
+			for _, helpArgs := range [][]string{
+				{"serve", "--help"},
+				{"serve", "--daemon", "--help"},
+				{"_supervise", "--help"},
+				{"_supervise", "-h"},
+				{"ptyd", "help"},
+				{"ptyd", "--help"},
+				{"ptyd", "-h"},
+			} {
+				err := run(helpArgs)
+				if !errors.Is(err, flag.ErrHelp) {
+					t.Fatalf("help %v under restricted task: got %v, want flag.ErrHelp", helpArgs, err)
+				}
+				if code := commandExitCode(err); code != 0 {
+					t.Fatalf("help %v exit %d, want 0", helpArgs, code)
+				}
+			}
+			for _, badArgs := range [][]string{
+				{"serve", "--port", "0"},
+				{"serve", "--port", "70000"},
+				{"serve", "--no-such-flag"},
+				{"serve", "extra"},
+				{"_supervise"},
+				{"_supervise", "--port", "3430"},
+				{"_supervise", "--no-such-flag"},
+				{"_supervise", "--token-file", evilToken, "extra"},
+				{"ptyd", "extra"},
+			} {
+				err := run(badArgs)
+				if code := commandExitCode(err); code != control.CodeUsage {
+					t.Fatalf("bad usage %v under restricted task: exit %d (err=%v), want 2", badArgs, code, err)
+				}
+			}
+			assertNoSideEffects(t)
+		})
+	}
+
+	// Case B: Restricted interactive Agents.
+	for _, level := range []string{providers.AutonomyReadonly, providers.AutonomyWorkspace, providers.AutonomyShell} {
+		t.Run("restricted-agent-"+level, func(t *testing.T) {
+			runID := "daemon-agent-" + level
+			writeInteractiveRun(runID, level, os.Getpid())
+			t.Cleanup(func() { removeRun(runID) })
+			assertAllRefused(t, func(action string) string {
+				return "Agent " + runID + "（自主级别 " + level + "）无权执行 " + action
+			})
+		})
+	}
+
+	// Case C: Full-autonomy interactive Agent & full-autonomy background task.
+	t.Run("full-agent-and-full-task-refused", func(t *testing.T) {
+		writeInteractiveRun("daemon-agent-full", providers.AutonomyFull, os.Getpid())
+		t.Cleanup(func() { removeRun("daemon-agent-full") })
+		assertAllRefused(t, func(action string) string {
+			return "Agent daemon-agent-full 不能直接执行 " + action + "；" + hintFor(action)
+		})
+		removeRun("daemon-agent-full")
+
+		writeTaskMeta("daemon-task-full", providers.AutonomyFull)
+		t.Setenv("LOOM_TASK_ID", "daemon-task-full")
+		assertAllRefused(t, func(action string) string {
+			return "后台任务 daemon-task-full 不能直接执行 " + action + "；" + hintFor(action)
+		})
+	})
+
+	// Case D: Live daemon ControlGate cli.operator refusal.
+	t.Run("daemon-controlgate-refused", func(t *testing.T) {
+		var seenActions []string
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, req control.Request) (any, error) {
+				var p struct {
+					Action string `json:"action"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				seenActions = append(seenActions, p.Action)
+				return nil, &control.Error{Msg: "Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+		})
+		assertAllRefused(t, func(action string) string {
+			return "Agent 终端不能直接执行该操作；" + hintFor(action)
+		})
+		seen := map[string]bool{}
+		for _, a := range seenActions {
+			seen[a] = true
+		}
+		for _, want := range []string{"argo serve", "argo _supervise", "argo ptyd"} {
+			if !seen[want] {
+				t.Fatalf("cli.operator did not receive action %q (seen=%v)", want, seenActions)
+			}
+		}
+	})
+
+	// Case E: Claiming corrupt task fails closed (BG55-02).
+	t.Run("corrupt-claimed-task-fails-closed", func(t *testing.T) {
+		t.Setenv("LOOM_TASK_ID", "unrelated-corrupt")
+		assertAllRefused(t, func(action string) string {
+			return "无法校验任务权限（" + action + "）"
+		})
+	})
+
+	// Case F: Legacy pre-v1.0.136 daemon fallback blocks external/reparented Agents.
+	t.Run("legacy-pre-v1.0.136-fallback", func(t *testing.T) {
+		startMockControlServer(t, func(srv *control.Server) {
+			srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+				return map[string]any{"run": "", "terminal": "", "task": "", "external": map[string]any{"session": "tmux-ext"}}, nil
+			})
+		})
+		assertAllRefused(t, func(action string) string {
+			return "外部托管 Agent 会话不能直接执行 " + action + "；" + hintFor(action)
+		})
+	})
+
+	// Case G: Absent XDG_STATE_HOME stays untouched on help/usage, and unaffiliated
+	// operators pass auth offline, against modern cli.operator, and against legacy
+	// cli.context (even with unrelated-corrupt task present for BG55-02).
+	t.Run("unaffiliated-operator-passes-auth", func(t *testing.T) {
+		absentState := filepath.Join(base, "absent-daemon-state")
+		t.Setenv("XDG_STATE_HOME", absentState)
+		for _, helpArgs := range [][]string{
+			{"serve", "--help"},
+			{"_supervise", "--help"},
+			{"ptyd", "--help"},
+		} {
+			if err := run(helpArgs); !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("absent-state help %v = %v, want flag.ErrHelp", helpArgs, err)
+			}
+		}
+		for _, badArgs := range [][]string{
+			{"serve", "--port", "0"},
+			{"_supervise"},
+			{"ptyd", "extra"},
+		} {
+			if code := commandExitCode(run(badArgs)); code != control.CodeUsage {
+				t.Fatalf("absent-state bad usage %v exit = %d, want 2", badArgs, code)
+			}
+		}
+		if _, statErr := os.Stat(absentState); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("help/usage created absent XDG_STATE_HOME: %v", statErr)
+		}
+
+		// Restore seeded state (with unrelated-corrupt task present) and pre-hold
+		// serve PID lock, supervise lock, and a live ptyd server so passing auth
+		// returns immediately without spawning background daemons.
+		t.Setenv("XDG_STATE_HOME", realState)
+		validToken := filepath.Join(base, "human-token")
+		if _, err := auth.LoadToken(validToken); err != nil {
+			t.Fatal(err)
+		}
+		pidLock, err := lockPID(defaultPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pidLock.Close() })
+		supLock, err := supervise.Lock(supDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = supLock.Close() })
+		ptydSock, err := ptyd.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := ptyd.NewServer()
+		if err := ps.Listen(ptydSock); err != nil {
+			t.Fatal(err)
+		}
+		go ps.Serve()
+		t.Cleanup(func() { ps.Close() })
+
+		verifyPassesAuth := func(t *testing.T) {
+			t.Helper()
+			if err := serveCommand([]string{"--port", strconv.Itoa(defaultPort), "--token-file", validToken}); err == nil || !strings.Contains(err.Error(), "已在运行") {
+				t.Fatalf("human serveCommand = %v, want already-running after passing auth", err)
+			}
+			if err := superviseCommand([]string{"--port", strconv.Itoa(defaultPort), "--token-file", validToken}); err == nil || strings.Contains(err.Error(), "无权执行") || strings.Contains(err.Error(), "不能直接执行") {
+				t.Fatalf("human superviseCommand = %v, want supervise.Lock conflict after passing auth", err)
+			}
+			var out bytes.Buffer
+			if err := ptydCLICommand(nil, &out); err != nil {
+				t.Fatalf("human ptydCLICommand(nil) with live ptyd = %v, want nil (ErrRunning)", err)
+			}
+		}
+
+		t.Run("offline", verifyPassesAuth)
+		t.Run("modern-cli-operator", func(t *testing.T) {
+			var opCalls int
+			startMockControlServer(t, func(srv *control.Server) {
+				srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+					opCalls++
+					return map[string]any{"operator": true}, nil
+				})
+			})
+			verifyPassesAuth(t)
+			if opCalls != 3 {
+				t.Fatalf("cli.operator calls = %d, want 3 (serve, _supervise, ptyd)", opCalls)
+			}
+		})
+		t.Run("legacy-cli-context", func(t *testing.T) {
+			startMockControlServer(t, func(srv *control.Server) {
+				srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+					return map[string]any{"run": "", "terminal": "", "task": ""}, nil
+				})
+			})
+			verifyPassesAuth(t)
+		})
 	})
 }

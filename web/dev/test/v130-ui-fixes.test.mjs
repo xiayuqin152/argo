@@ -119,7 +119,8 @@ test('Specs #3 & #8: ports.js, agentplan.js, and workspace-notes.js registerDial
   assert.match(planSrc, /planDialog\s*=\s*registerDialog\(/);
   assert.match(planSrc, /bus\.on\('host',\s*\(\)\s*=>\s*close\(false\)\)/);
   assert.match(planSrc, /isImeOwned\(e\)\s*\|\|\s*menuOpen\(\)/);
-  assert.match(planCss, /\.plan-pop\s*\{\s*position:\s*fixed;\s*z-index:\s*850;/);
+  assert.match(planCss, /\.plan-pop\s*\{\s*position:\s*fixed;\s*z-index:\s*1000;/);
+  assert.match(planCss, /\.plan-pop:has\(~\s*\.backdrop\)[^{]*\{\s*z-index:\s*850;\s*\}/);
 
   assert.match(wnSrc, /wsDialog\s*=.*registerDialog\(/);
   assert.match(appCss, /\.ws-details-pop:has\(~\s*\.backdrop\)[^{]*\{\s*z-index:\s*850;\s*\}/);

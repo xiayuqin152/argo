@@ -224,13 +224,12 @@ func Parse(b []byte, now time.Time) (Status, error) {
 // errForeign is a statusLine of another session than the run's own.
 var errForeign = errors.New("statusLine belongs to another session")
 
-// record stores st for the run in LOOM_RUN_ID when it belongs to the run's
-// launch and session, and only when it differs from what is stored, so an
-// unchanged status line does not touch the run's revision. The snapshot is
-// replaced atomically but not synced: the next status line overwrites it, and
-// this process has to finish in well under 10 ms.
-func record(st Status) error {
-	id := os.Getenv("LOOM_RUN_ID")
+// recordForRun stores st for id when it belongs to the run's launch and
+// session, and only when it differs from what is stored, so an unchanged
+// status line does not touch the run's revision. The snapshot is replaced
+// atomically but not synced: the next status line overwrites it, and this
+// process has to finish in well under 10 ms.
+func recordForRun(id, launchID string, st Status) error {
 	if id == "" {
 		return errors.New("LOOM_RUN_ID is missing")
 	}
@@ -238,7 +237,7 @@ func record(st Status) error {
 	if err != nil {
 		return err
 	}
-	if m.LaunchID != "" && os.Getenv("LOOM_LAUNCH_ID") != m.LaunchID {
+	if m.LaunchID != "" && launchID != m.LaunchID {
 		return errForeign // a late status line of an earlier launch
 	}
 	if !st.MatchesSession(store.CurrentSession(m)) {
@@ -256,22 +255,35 @@ func record(st Status) error {
 	return store.WriteCache(id, StatusFile, st)
 }
 
-// Receive is `loomd statusline`: Claude Code runs it as the session's
+// Receive is `argo statusline`: Claude Code runs it as the session's
 // statusLine command. It records the input for the run and prints one line:
-// the user's own statusLine output when they configured one, else Loom's.
+// the user's own statusLine output when they configured one, else Argo's.
 // A status line must never break the CLI, so it always succeeds.
 func Receive(in io.Reader, out io.Writer) error {
+	return ReceiveForRun(os.Getenv("LOOM_RUN_ID"), os.Getenv("LOOM_LAUNCH_ID"), in, out)
+}
+
+// ReceiveForRun is Receive for an already caller-verified run ID. When
+// verifiedRun is empty or the payload does not match the run's active launch
+// and session, neither statusline.json nor the chained statusLine command runs,
+// while the fallback status line is still printed and nil is returned.
+func ReceiveForRun(verifiedRun, launchID string, in io.Reader, out io.Writer) error {
 	b, _ := io.ReadAll(io.LimitReader(in, maxInput+1))
 	if len(b) > maxInput {
 		b = nil
 	}
 	st, err := Parse(b, time.Now())
-	if err == nil {
-		_ = record(st)
+	chainAllowed := false
+	if err == nil && verifiedRun != "" {
+		if recErr := recordForRun(verifiedRun, launchID, st); recErr == nil {
+			chainAllowed = true
+		}
 	}
-	if text, ok := runChain(os.Getenv("LOOM_RUN_ID"), b); ok {
-		_, _ = io.WriteString(out, text)
-		return nil
+	if chainAllowed {
+		if text, ok := runChain(verifiedRun, b); ok {
+			_, _ = io.WriteString(out, text)
+			return nil
+		}
 	}
 	_, _ = fmt.Fprintln(out, Line(st))
 	return nil

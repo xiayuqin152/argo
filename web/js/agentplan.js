@@ -56,6 +56,8 @@ function toggle(anchor, key, resolve, keyboard) {
   show(anchor, key, resolve, true, keyboard);
 }
 
+const resolveFallback = (fb) => (typeof fb === 'function' ? fb() : fb);
+
 // The keyboard way in: prefer the first visible chip among `keys`. When a
 // narrow tab hides every chip, use that chip's own visible tab/row so the
 // popover stays with the same run instead of depending on the sidebar.
@@ -63,27 +65,28 @@ export function openPlan(keys, resolve, { fallbackAnchor = null } = {}) {
   const chips = keys.map((k) => document.querySelector(`.plan-chip[data-plan-key="${CSS.escape(k)}"]`)).filter(Boolean);
   for (const chip of chips) {
     if (chip.offsetParent === null) continue;
-    show(chip, chip.dataset.planKey, resolve, true, true);
+    show(chip, chip.dataset.planKey, resolve, true, true, fallbackAnchor);
     return !!pop;
   }
   for (const chip of chips) {
     const anchor = chip.closest('.tab, .t-row');
     if (!anchor || anchor.offsetParent === null) continue;
-    show(anchor, chip.dataset.planKey, resolve, true, true);
+    show(anchor, chip.dataset.planKey, resolve, true, true, fallbackAnchor);
     return !!pop;
   }
-  if (fallbackAnchor && fallbackAnchor.isConnected && fallbackAnchor.offsetParent !== null) {
-    show(fallbackAnchor, keys[0] || 'floating', resolve, true, true);
+  const fb = resolveFallback(fallbackAnchor);
+  if (fb && fb.isConnected && fb.offsetParent !== null) {
+    show(fb, keys[0] || 'floating', resolve, true, true, fallbackAnchor);
     return !!pop;
   }
   return false;
 }
 
-function show(anchor, key, resolve, pinned, keyboard = false) {
+function show(anchor, key, resolve, pinned, keyboard = false, fallbackAnchor = null) {
   const back = keyboard && !pop?.contains(document.activeElement) ? document.activeElement : open?.back || null;
-  if (open?.key === key) { open.pinned ||= pinned; open.anchor = anchor; if (keyboard) { open.back = back; open.backTarget = captureFocusTarget(back); } syncPlanDialog(); fill(); if (keyboard) pop?.focus(); return; }
+  if (open?.key === key) { open.pinned ||= pinned; open.anchor = anchor; if (fallbackAnchor) open.fallbackAnchor = fallbackAnchor; if (keyboard) { open.back = back; open.backTarget = captureFocusTarget(back); } syncPlanDialog(); fill(); if (keyboard) pop?.focus(); return; }
   close();
-  open = { key, resolve, pinned, anchor, back: keyboard ? back : null, backTarget: keyboard ? captureFocusTarget(back) : null };
+  open = { key, resolve, pinned, anchor, fallbackAnchor, back: keyboard ? back : null, backTarget: keyboard ? captureFocusTarget(back) : null };
   pop = h('div.plan-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '计划进度', tabindex: '-1',
     onpointerenter: () => clearTimeout(leaveTimer), onpointerleave: (e) => { if (e.pointerType === 'mouse') leaveSoon(); } });
   (document.getElementById?.('overlays') || document.body).append(pop);
@@ -119,9 +122,11 @@ function fill() {
   const p = planOf({ plan: open.resolve() });
   const chip = document.querySelector(`.plan-chip[data-plan-key="${CSS.escape(open.key)}"]`);
   const owner = chip?.closest('.tab, .t-row');
+  const fb = resolveFallback(open.fallbackAnchor);
   const anchor = chip && chip.offsetParent !== null ? chip
     : owner && owner.offsetParent !== null ? owner
-      : open.anchor?.isConnected && open.anchor.offsetParent !== null ? open.anchor : null;
+      : open.anchor?.isConnected && open.anchor.offsetParent !== null ? open.anchor
+        : fb && fb.isConnected && fb.offsetParent !== null ? fb : null;
   // A hover popover whose chip was rebuilt under a pointer that has since left
   // gets no leave event: it closes here.
   if (!p || !anchor || (!open.pinned && !anchor.matches(':hover') && !pop.matches(':hover'))) { close(); return; }
