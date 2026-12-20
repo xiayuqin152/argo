@@ -3953,7 +3953,7 @@ export class AgentChat {
     this.renderModel(card);
     this.renderRun(card);
     this.updateDeliveryControls(card);
-    const waiting = card?.state === 'waiting';
+    const waiting = card?.state === 'waiting' && (!this.isDead() || card.ask?.kind !== 'permission');
     const ask = waiting ? card.ask : null;
     this.syncScreenDialogProbe(card, ask);
     const screenMenu = waiting && !this.isDead() ? this.screenDialog : null;
@@ -5517,6 +5517,13 @@ export class AgentChat {
       }
     }
   }
+  normalizeApprovalItem(item) {
+    if (!item || item.status !== 'pending') return item;
+    const now = Date.now();
+    const expMs = item.expiresAt ? Date.parse(item.expiresAt)
+      : item.createdAt ? Date.parse(item.createdAt) + 30 * 60 * 1000 : NaN;
+    return Number.isFinite(expMs) && expMs <= now ? { ...item, status: 'expired' } : item;
+  }
   async loadApprovals() {
     this.approvalItems ||= new Map();
     this.approvalsLoading = true;
@@ -5527,7 +5534,7 @@ export class AgentChat {
       const response = await this.api.agentApprovals();
       if (!this.sameSession(context) || request < (this.approvalAppliedSeq || 0) || (this.approvalGlobalSnapshot || 0) > snapshot) return;
       this.approvalAppliedSeq = request;
-      const pending = new Map((response.items || []).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
+      const pending = new Map((response.items || []).map((it) => this.normalizeApprovalItem(it)).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
       const versions = this.approvalVersions || new Map();
       for (const [id, item] of this.approvalItems) if (item.status === 'pending' && (versions.get(id) || 0) <= seq && !pending.has(id)) this.approvalItems.delete(id);
       for (const [id, item] of pending) if ((versions.get(id) || 0) <= seq) this.approvalItems.set(id, item);
@@ -5557,8 +5564,9 @@ export class AgentChat {
     }
     this.approvalContext = context;
     this.approvalCards ||= new Map();
-    const items = [...(this.approvalItems?.values() || [])].filter((it) => it.workspace === context.ws
-      && (it.run ? it.run === context.run : !context.run && it.terminal === this.p.id));
+    const items = [...(this.approvalItems?.values() || [])].map((it) => this.normalizeApprovalItem(it)).filter((it) => it.workspace === context.ws
+      && (it.run ? it.run === context.run : !context.run && it.terminal === this.p.id)
+      && (it.status !== 'expired' || this.approvalCards.has(it.id)));
     const ids = new Set(items.map((it) => it.id));
     for (const id of this.approvalCards.keys()) if (!ids.has(id)) this.approvalCards.delete(id);
     const nodes = items.map((it) => {

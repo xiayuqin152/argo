@@ -41,3 +41,33 @@ test('Spec #4: ui.js honors data-local-escape for TeamReportSearch and board.js 
   assert.match(trsSrc, /h\('div\.session-reports',\s*\{\s*dataset:\s*\{\s*draft:\s*'off'\s*\}\s*\}/);
   assert.match(boardSrc, /h\('div\.race-body',\s*\{\s*dataset:\s*\{\s*draft:\s*'off'\s*\}\s*\}/);
 });
+
+test('Spec #5: agent-approvals.js and agent-chat.js expire stale pending approvals on reload instead of re-spawning allow/deny cards', async () => {
+  const { approvalHarness, pending, flush } = await import('./approval-harness.mjs');
+  const staleCreated = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const staleItem = pending('ap-stale', { createdAt: staleCreated });
+  const freshCreated = new Date(Date.now() - 60 * 1000).toISOString();
+  const freshItem = pending('ap-fresh', { createdAt: freshCreated });
+
+  const h = approvalHarness([staleItem, freshItem]);
+  const chat = h.chat();
+  h.page.sock().up();
+  h.page.frame('agent-approvals', '', staleItem);
+  h.page.frame('agent-approvals', '', freshItem);
+  await flush();
+
+  // Only the fresh pending item spawns a persistent warning toast or inline chat card;
+  // the 1-hour-old expired item does NOT pop up!
+  assert.equal(h.pendingCards().length, 1);
+  assert.equal(h.pendingCards()[0].body.dataset.approval, 'ap-fresh');
+  assert.equal(chat.approvals.children.length, 1);
+  assert.equal(chat.approvals.children[0].dataset.approval, 'ap-fresh');
+
+  // When a live pending card transitions to status: 'expired', it shows '已过期' and retires in 5s:
+  h.page.frame('agent-approvals', '', { ...freshItem, status: 'expired' });
+  await flush();
+  assert.equal(h.pendingCards().length, 0);
+  assert.equal(chat.approvals.children[0].dataset.status, 'expired');
+  assert.equal(h.toasts[0].timeout, 5000);
+});
+

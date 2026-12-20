@@ -6,6 +6,15 @@ import { activeClient, clientFor } from './host-client.js';
 import { subscribeFeed, unsubscribeFeed } from './events.js';
 import { toast, toastError } from './ui.js';
 
+const APPROVAL_TTL_MS = 30 * 60 * 1000;
+function normalizeApproval(item) {
+  if (!item || item.status !== 'pending') return item;
+  const now = Date.now();
+  const expMs = item.expiresAt ? Date.parse(item.expiresAt)
+    : item.createdAt ? Date.parse(item.createdAt) + APPROVAL_TTL_MS : NaN;
+  return Number.isFinite(expMs) && expMs <= now ? { ...item, status: 'expired' } : item;
+}
+
 const cards = new Map();
 const states = new Map(); // hostID -> pending cache and snapshot/event ordering
 const keyOf = (hostID, item) => `${hostID}:${item.id}`;
@@ -92,7 +101,7 @@ export function agentApprovalCard(hostID, item, valid) {
     body.setAttribute('aria-busy', String(!!decision.busy));
     status.textContent = decision.busy && next.status === 'pending'
       ? decision.reading ? '正在核实状态…' : '正在提交决定…'
-      : decision.uncertain ? '状态待核实' : { pending: '待确认', approved: '已确认 · 执行中', executed: '已执行', rejected: '已拒绝', failed: '执行失败' }[next.status];
+      : decision.uncertain ? '状态待核实' : { pending: '待确认', approved: '已确认 · 执行中', executed: '已执行', rejected: '已拒绝', failed: '执行失败', expired: '已过期' }[next.status];
     error.textContent = decision.error || (next.status === 'failed' ? next.error || next.result?.error || `HTTP ${next.httpStatus}` : '');
     error.hidden = !error.textContent;
     feedback.textContent = next.feedbackError || ''; feedback.hidden = !next.feedbackError;
@@ -105,6 +114,7 @@ export function agentApprovalCard(hostID, item, valid) {
 }
 
 function show(client, item, live = false, snapshot = 0) {
+  item = normalizeApproval(item);
   const hostID = client.hostID, key = keyOf(hostID, item), state = stateOf(hostID);
   let decision = state.decisions.get(item.id);
   if (!decision && item.status !== 'pending') { decision = { item }; state.decisions.set(item.id, decision); }
@@ -130,7 +140,7 @@ function show(client, item, live = false, snapshot = 0) {
     // Successful decisions stay in the conversation. A notification can
     // retire once the user has finished reading it. Keep errors actionable.
     if (item.feedbackError) shown._restart(60 * 60 * 1000);
-    else if (item.status !== old && (item.status === 'executed' || item.status === 'rejected')) shown._restart(5000);
+    else if (item.status !== old && (item.status === 'executed' || item.status === 'rejected' || item.status === 'expired')) shown._restart(5000);
     return;
   }
   cards.delete(key);
@@ -160,7 +170,7 @@ async function refresh(client) {
     const response = await apiFor(client).agentApprovals();
     if (request < state.applied) return;
     state.applied = request;
-    const pending = new Map((response.items || []).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
+    const pending = new Map((response.items || []).map(normalizeApproval).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
     const missing = new Map([...state.items].filter(([id]) => !pending.has(id)));
     for (const [id, decision] of state.decisions) if (decision.item.status === 'approved' || decision.uncertain) missing.set(id, decision.item);
     await Promise.all([...missing].map(async ([id, item]) => {
