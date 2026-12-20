@@ -495,7 +495,8 @@ func ClaudeInputBoxEmpty(lines []string) bool {
 
 // ClaudeInputBoxEmptyWithDim is ClaudeInputBoxEmpty that also recognises faint/dim
 // ghost prompt suggestions (including wrapped ghost text on narrow PTYs) recorded
-// in dimRows.
+// in dimRows, as well as Claude Code's built-in idle and queued-message composer
+// placeholders even when dimRows is nil or empty.
 func ClaudeInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
 	prompt, end, ok := claudeInputBoxBounds(lines)
 	if !ok {
@@ -505,27 +506,120 @@ func ClaudeInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
 	if !found {
 		return false
 	}
-	trimmed := strings.TrimSpace(afterPrompt)
+	sideBordered := hasLeadingBoxEdge(lines[prompt])
+	trimmed := claudeBoxRowText(afterPrompt, sideBordered, false)
 	promptDim := slices.Contains(dimRows, prompt)
-	if trimmed != "" && !promptDim {
-		return false
-	}
 	if end == prompt+1 {
-		return true
+		return trimmed == "" || promptDim || isClaudeEmptyPlaceholder(trimmed)
 	}
-	// Multi-row box is empty only when wrapped dim ghost text occupies extra rows;
-	// a multi-line blank Shift+Enter draft has no dim rows and stays non-empty.
+	// Multi-row box: first check the wrapped dim ghost-text case. A multi-line
+	// blank Shift+Enter draft has no dim rows and stays non-empty; a dim first
+	// line followed by non-dim user text also stays non-empty.
+	allDimOK := trimmed == "" || promptDim
 	anyDim := promptDim
+	hasBlankCont := false
+	hasNonDimCont := false
 	for i := prompt + 1; i < end; i++ {
+		row := claudeBoxRowText(lines[i], sideBordered, true)
 		if slices.Contains(dimRows, i) {
 			anyDim = true
 			continue
 		}
-		if strings.TrimSpace(lines[i]) != "" {
+		if row == "" {
+			hasBlankCont = true
+			continue
+		}
+		allDimOK = false
+		hasNonDimCont = true
+	}
+	if allDimOK && anyDim {
+		return true
+	}
+	// Built-in placeholder wrapped across multiple rows when dimRows is nil/empty
+	// or cell 0 uses non-faint attributes (e.g. focused reverse-video cursor on
+	// an older ptyd). Reject empty line 1, dim line 1 + non-dim continuation,
+	// blank continuation rows (Shift+Enter), or extra trailing user lines.
+	if trimmed == "" || (promptDim && hasNonDimCont) || hasBlankCont {
+		return false
+	}
+	return isClaudeJoinedPlaceholderRows(lines, prompt, end, trimmed, sideBordered)
+}
+
+func hasLeadingBoxEdge(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "│") || strings.HasPrefix(trimmed, "┃")
+}
+
+func claudeBoxRowText(s string, sideBordered, stripLeading bool) string {
+	if sideBordered {
+		return stripSuggestionRowBorders(s, stripLeading)
+	}
+	return strings.TrimSpace(s)
+}
+
+func isClosedTryPlaceholder(trimmed string) bool {
+	for _, pair := range [4][2]string{
+		{`try "`, `"`},
+		{"try “", "”"},
+		{"try '", "'"},
+		{"try ‘", "’"},
+	} {
+		if hasPrefixFoldASCII(trimmed, pair[0]) {
+			return strings.Contains(trimmed[len(pair[0]):], pair[1])
+		}
+	}
+	return false
+}
+
+func isCompleteClaudePlaceholder(trimmed string) bool {
+	if isClosedTryPlaceholder(trimmed) {
+		return true
+	}
+	return equalFoldASCII(trimmed, "press up to edit queued messages") ||
+		equalFoldASCII(trimmed, "press up to edit queued messages, enter to send them now") ||
+		equalFoldASCII(trimmed, "press up to select a queued message, then enter to edit it") ||
+		equalFoldASCII(trimmed, "press up to select a queued message to edit, or enter to send them now") ||
+		equalFoldASCII(trimmed, "press enter to edit the selected message") ||
+		equalFoldASCII(trimmed, "taking your message back") ||
+		equalFoldASCII(trimmed, "taking your message back...") ||
+		equalFoldASCII(trimmed, "taking your message back…")
+}
+
+func hasPrefixOrIsPrefixFoldASCII(s, lowerPrefix string) bool {
+	n := min(len(s), len(lowerPrefix))
+	for i := 0; i < n; i++ {
+		if toLowerASCII(s[i]) != lowerPrefix[i] {
 			return false
 		}
 	}
-	return anyDim
+	return n > 0
+}
+
+func mayStartClaudePlaceholder(trimmed string) bool {
+	return hasPrefixOrIsPrefixFoldASCII(trimmed, "press ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "taking ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "try ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "message @")
+}
+
+func isClaudeJoinedPlaceholderRows(lines []string, prompt, end int, trimmed string, sideBordered bool) bool {
+	if !mayStartClaudePlaceholder(trimmed) {
+		return false
+	}
+	var b strings.Builder
+	b.WriteString(trimmed)
+	for i := prompt + 1; i < end; i++ {
+		row := claudeBoxRowText(lines[i], sideBordered, true)
+		if row == "" {
+			continue
+		}
+		if isCompleteClaudePlaceholder(b.String()) {
+			return false
+		}
+		b.WriteByte(' ')
+		b.WriteString(row)
+	}
+	return isClaudeEmptyPlaceholder(b.String())
 }
 
 func codexInputBoxBounds(lines []string) (prompt, end int, ok bool) {
@@ -719,6 +813,24 @@ func equalFoldASCII(s, lower string) bool {
 
 func isCodexEmptyPlaceholder(trimmed string) bool {
 	return equalFoldASCII(trimmed, "ask codex to do anything") || equalFoldASCII(trimmed, "ask codex anything")
+}
+
+func isClaudeEmptyPlaceholder(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if hasPrefixFoldASCII(trimmed, "press up to edit queued messages") ||
+		hasPrefixFoldASCII(trimmed, "press up to select a queued message") ||
+		hasPrefixFoldASCII(trimmed, "press enter to edit the selected message") ||
+		hasPrefixFoldASCII(trimmed, "taking your message back") ||
+		hasPrefixFoldASCII(trimmed, `try "`) ||
+		hasPrefixFoldASCII(trimmed, "try “") ||
+		hasPrefixFoldASCII(trimmed, "try '") ||
+		hasPrefixFoldASCII(trimmed, "try ‘") {
+		return true
+	}
+	return hasPrefixFoldASCII(trimmed, "message @") &&
+		(strings.HasSuffix(trimmed, "…") || strings.HasSuffix(trimmed, "..."))
 }
 
 func hasPrefixFoldASCII(s, lowerPrefix string) bool {
@@ -1419,7 +1531,9 @@ func lineVisualWidth(line string) int {
 // terminal soft-wrap continuation of lines[i-1] (e.g. a long single-line paste
 // wrapping at column 0 in a raw/hosted terminal without gutter indentation).
 func isSoftWrappedDraftRow(engine, prevLine, line, row, trimmedPrompt string) bool {
-	if trimmedPrompt == "" || (engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt)) {
+	if trimmedPrompt == "" ||
+		(engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt)) ||
+		(engine == "claude" && isClaudeEmptyPlaceholder(trimmedPrompt)) {
 		return false
 	}
 	if isClaudeTranscriptRow(line, row) || strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ") {
@@ -1450,7 +1564,8 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 		return false
 	}
 	_, afterPrompt, _ := strings.Cut(lines[prompt], markerStr)
-	trimmedPrompt := strings.TrimSpace(afterPrompt)
+	sideBordered := engine == "claude" && hasLeadingBoxEdge(lines[prompt])
+	trimmedPrompt := claudeBoxRowText(afterPrompt, sideBordered, false)
 	if y == prompt {
 		col := promptVisualCol(marker, lines[prompt])
 		if x <= col+2 {
@@ -1465,6 +1580,19 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 		if engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt) {
 			return false
 		}
+		if engine == "claude" {
+			if _, end, ok := claudeInputBoxBounds(lines); ok {
+				if end == prompt+1 {
+					if isClaudeEmptyPlaceholder(trimmedPrompt) {
+						return false
+					}
+				} else if ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+					return false
+				}
+			} else if isClaudeEmptyPlaceholder(trimmedPrompt) {
+				return false
+			}
+		}
 		return true
 	}
 	// Continuation rows: indented (or soft-wrapped) non-border/non-footer text,
@@ -1472,10 +1600,11 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 	if y-prompt > 10 {
 		return false
 	}
-	allDim := slices.Contains(dimRows, prompt) || trimmedPrompt == ""
+	promptDim := slices.Contains(dimRows, prompt)
+	allDim := promptDim || trimmedPrompt == ""
 	for i := prompt + 1; i <= y; i++ {
 		line := lines[i]
-		row := strings.TrimSpace(line)
+		row := claudeBoxRowText(line, sideBordered, true)
 		if row == "" || isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
 			isCodexFooterRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) ||
 			isSelectionChoiceRow(line) ||
@@ -1490,6 +1619,15 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 	if allDim {
 		return false
 	}
+	if engine == "claude" {
+		if _, _, ok := claudeInputBoxBounds(lines); ok {
+			if ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+				return false
+			}
+		} else if trimmedPrompt != "" && !promptDim && isClaudeJoinedPlaceholderRows(lines, prompt, y+1, trimmedPrompt, sideBordered) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1501,6 +1639,8 @@ var staticPromptPlaceholderPrefixes = []string{
 	`try '`,
 	`try ‘`,
 	"press up to edit queued messages",
+	"press up to select a queued message",
+	"press enter to edit the selected message",
 	"press enter to edit",
 	"taking your message back",
 	"message @",
@@ -1685,7 +1825,7 @@ func collapseSuggestionWhitespace(s string) string {
 }
 
 func isStaticPromptPlaceholder(text string) bool {
-	if isCodexEmptyPlaceholder(text) {
+	if isCodexEmptyPlaceholder(text) || isClaudeEmptyPlaceholder(text) {
 		return true
 	}
 	for _, prefix := range staticPromptPlaceholderPrefixes {
