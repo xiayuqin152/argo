@@ -38,6 +38,8 @@ import { questionAnswered } from './agent-seen.js';
 import { toast, contextMenu } from './ui.js';
 import { permissionMark } from './panehead-model.js';
 import { messageQuote, messageComment, commentPreviewParts, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
+import { resolveEffortBadge } from './chat-composer-status-model.js';
+import { createContextRingControl } from './chat-composer-status.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
@@ -586,6 +588,8 @@ export class AgentChat {
     }, icon('tune'), this.effortLabel, icon('chevronDown'));
     this.accessLabel = h('span');
     this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
+    this.contextRingCtl = typeof createContextRingControl === 'function' ? createContextRingControl({ onActivate: () => this.showUsageCard() }) : null;
+    this.contextRing = this.contextRingCtl?.el || null;
     this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
@@ -595,7 +599,7 @@ export class AgentChat {
     } }, '插话');
     this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
     this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.inputWrap,
-      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.modelBtn, this.effortBtn, this.access,
+      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.access, ...(this.contextRing ? [this.contextRing] : []), this.modelBtn, this.effortBtn,
         this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
     this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
@@ -1276,6 +1280,11 @@ export class AgentChat {
         } },
       { label: '会话状态', icon: 'signal', onClick: () => this.showStatusCard() },
       { label: '用量详情', icon: 'chart', onClick: () => this.showUsageCard() },
+      typeof this.navigation?.toggleFocusReading === 'function' && {
+        label: this.navigation.focusReading ? '退出专注阅读' : '专注阅读',
+        icon: 'eye',
+        onClick: () => this.navigation.toggleFocusReading(),
+      },
       !this.interruptSendBtn.hidden && { label: '打断并发送', disabled: this.interruptSendBtn.disabled,
         onClick: () => this.interruptSendBtn.click() },
       !this.interjectBtn.hidden && { label: this.interjectBtn.textContent, disabled: this.interjectBtn.disabled,
@@ -1310,6 +1319,7 @@ export class AgentChat {
     const canSend = ready && !this.uploading && hasPayload;
     const decision = this.currentSendDecision(card);
     this.syncStopControl();
+    this.contextRingCtl?.update(card?.usage || null);
     if (this.sessionMode) {
       const hint = card?.state === 'working'
         ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
@@ -4198,10 +4208,15 @@ export class AgentChat {
     const model = observed || (selected ? `预选 ${selected}` : '选择模型');
     (this.modelLabel || this.modelBtn).textContent = model;
     if (this.effortBtn) {
-      this.effortBtn.hidden = !effort;
-      this.effortLabel.textContent = EFFORT_LABELS[effort] || effort;
-      this.effortBtn.title = `当前推理强度 · ${effort}`;
-      this.effortBtn.setAttribute('aria-label', `推理强度 · ${this.effortLabel.textContent}`);
+      const badge = typeof resolveEffortBadge === 'function' ? resolveEffortBadge(effort, this.currentEngine()) : (effort ? { label: EFFORT_LABELS[effort] || effort, tone: effort === 'xhigh' || effort === 'max' ? 'ultra' : 'standard', title: `当前推理强度 · ${effort}`, ariaLabel: `推理强度 · ${EFFORT_LABELS[effort] || effort}` } : null);
+      this.effortBtn.hidden = !badge;
+      this.effortLabel.textContent = badge ? badge.label : '';
+      this.effortBtn.title = badge ? badge.title : '';
+      this.effortBtn.setAttribute('aria-label', badge ? badge.ariaLabel : '推理强度');
+      if (this.effortBtn.dataset) {
+        if (badge?.tone) this.effortBtn.dataset.tone = badge.tone;
+        else delete this.effortBtn.dataset.tone;
+      }
       const access = permission && permissionMark(card, true);
       this.access.hidden = !access;
       this.accessLabel.textContent = access?.text || '';
