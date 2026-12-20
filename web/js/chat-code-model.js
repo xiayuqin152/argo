@@ -118,7 +118,7 @@ const SVG_URL_ATTRS = new Set([
 
 function decodeCssEscapes(raw) {
   let out = String(raw || '');
-  for (;;) {
+  for (let pass = 0; pass < 16; pass++) {
     const next = out
       .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
       .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\r\f ])?|\\([^\n\r\f0-9a-fA-F])/g, (_, hex, ch) => {
@@ -129,12 +129,11 @@ function decodeCssEscapes(raw) {
         }
         return ch || ' ';
       })
-      .replace(/\\/g, ' ')
       .replace(/[\x00-\x1f\x7f]/g, ' ');
     if (next === out) break;
     out = next;
   }
-  return out.replace(/\/\*|\*\//g, ' ');
+  return out.replace(/\\/g, ' ').replace(/\/\*|\*\//g, ' ');
 }
 
 function cleanSvgStyleDeclarations(css) {
