@@ -27,6 +27,7 @@ func TestMain(m *testing.M) {
 		"LOOM_TEST_TOOLS",
 		"LOOM_TEST_CLIS",
 		"LOOM_TEST_TASK_RETRY_BASE",
+		"TEST_HC_ENV_DIR",
 	}
 	testFallbackRunnerEnvHook = func(environ []string, env []string) []string {
 		if lookupEnvValue(environ, "LOOM_TASK_TEST_RUNNER") != "1" {
@@ -52,8 +53,13 @@ func TestMain(m *testing.M) {
 				env = append(env, key+"="+val)
 			}
 		}
+		canonTmp := canonicalPath(os.TempDir())
+		if lookupEnvValue(env, "TEST_HC_ENV_DIR") == "" {
+			if val := lookupEnvValue(environ, "TEST_HC_ENV_DIR"); inRoot(canonTmp, val) {
+				env = append(env, "TEST_HC_ENV_DIR="+val)
+			}
+		}
 		if rawPath := lookupEnvValue(environ, "PATH"); rawPath != "" {
-			canonTmp := canonicalPath(os.TempDir())
 			parts := filepath.SplitList(rawPath)
 			allPrivate := len(parts) > 0
 			for _, d := range parts {
