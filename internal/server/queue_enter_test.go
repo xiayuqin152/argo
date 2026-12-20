@@ -40,10 +40,9 @@ func TestQueueEnterKeyboard(t *testing.T) {
 				box = "before after"
 			}
 			rule := strings.Repeat("─", 40)
-			stubScreen(t, idleScreen, nil)
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				return ptyd.Screen{Lines: []string{rule, "❯ " + box, rule}, CursorY: 1, CursorX: 2 + len(box), Keyboard: keys}, nil
-			}
+			}))
 			old := queueWriteAgentInput
 			t.Cleanup(func() { queueWriteAgentInput = old })
 			var writes []string
@@ -126,7 +125,7 @@ func TestNoHookEnterKeyboard(t *testing.T) {
 			dest := target{info: term, engine: "other", prompt: "gemini", name: "Gemini CLI"}
 			sc := newGeminiScreens(t, "1-empty").read()
 			sc.Keyboard.ID = "one"
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return sc, nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return sc, nil }))
 			old := queueWriteAgentInput
 			t.Cleanup(func() { queueWriteAgentInput = old })
 			var writes []string
@@ -210,8 +209,7 @@ func TestQueueLegacyEnterAfterReplacement(t *testing.T) {
 				return ptyd.Screen{Lines: []string{rule, "❯ " + text, rule}, CursorX: 2 + len(text), CursorY: 1}
 			}
 			screen := box("")
-			stubScreen(t, screen, nil)
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen, nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen, nil }))
 			var writes []string
 			old := queueWriteAgentInput
 			t.Cleanup(func() { queueWriteAgentInput = old })

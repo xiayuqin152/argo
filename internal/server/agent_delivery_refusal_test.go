@@ -856,11 +856,10 @@ func TestAgentInterruptPreWriteRefusalsTerminalExitedAndCancel(t *testing.T) {
 
 		var armed, canceled atomic.Bool
 		var writes atomic.Int32
-		stubScreen(t, busyScreen, nil)
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			armed.Store(true)
 			return busyScreen, nil
-		}
+		}))
 		s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
 			if armed.Load() && canceled.CompareAndSwap(false, true) {
 				cancel()
@@ -1347,13 +1346,12 @@ func TestInterruptTerminalRefusalsTerminalExitedUncertainAndCancel(t *testing.T)
 			var failOnce atomic.Bool
 			failOnce.Store(true)
 			var writes atomic.Int32
-			stubScreen(t, busyScreen, nil)
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				if writes.Load() > 0 {
 					return idleScreen, nil
 				}
 				return busyScreen, nil
-			}
+			}))
 			s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
 				return &ptyd.Response{OK: true, Version: ptyd.Version}
 			}, func(req ptyd.Request) ptyd.Response {
@@ -1835,12 +1833,12 @@ func TestTerminalCancelDialogAndInterruptIdempotentViaHandler(t *testing.T) {
 		ptyCalls = &atomic.Int32{}
 		writes = &atomic.Int32{}
 
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			if active.Load() {
 				return rc.activeScreen, nil
 			}
 			return idleScreen, nil
-		}
+		}))
 		e.s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
 			return &ptyd.Response{OK: true, Version: ptyd.Version}
 		}, func(req ptyd.Request) ptyd.Response {

@@ -81,7 +81,7 @@ func TestResumeWithQueueNoEnterClearsDeliveryUnknown(t *testing.T) {
 	}
 
 	// Subsequent queue delivery must NOT be deadlocked by unknownDeliveryHold.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil })
 	notificationHook(t, m, "UserPromptSubmit", nil)
 	notificationHook(t, m, "Stop", nil)
 	waitCard(t, e, m.WorkspaceID, m.ID, func(c agentCard) bool { return c.State == state.Done })
@@ -227,9 +227,7 @@ func TestClaimResumeDrainGuardsAndNoHookTargetFields(t *testing.T) {
 	for _, flag := range []string{"switchingModel", "starting"} {
 		t.Run("skip-drain-"+flag, func(t *testing.T) {
 			e, _, m, card := queuedResumeFixture(t)
-			oldScreen := resumeScreen
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
-			t.Cleanup(func() { resumeScreen = oldScreen })
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }))
 
 			q, err := e.s.queue.get(m.ID)
 			if err != nil {
@@ -739,12 +737,10 @@ func TestTeamWithInfoZeroRedundantPTYIPCs(t *testing.T) {
 	})
 
 	var resumeScreenCalls atomic.Int32
-	oldScreen := resumeScreen
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		resumeScreenCalls.Add(1)
 		return ptyd.Screen{Lines: []string{" > "}, CursorX: 3, CursorY: 0}, nil
-	}
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	}))
 
 	// 5 consecutive GET /api/agents calls over exited, interrupted, and idle engine="other" agents.
 	for i := 0; i < 5; i++ {

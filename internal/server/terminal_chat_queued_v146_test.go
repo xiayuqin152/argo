@@ -45,14 +45,12 @@ func TestUnmanagedChatFollowUpWhileClaudeShowsQueuedPlaceholder(t *testing.T) {
 	target := chatPage.Identity
 
 	rule := strings.Repeat("─", 56)
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
 
 	// Simulate a working Claude Code screen whose input box displays the built-in
 	// queued-message placeholder with DimRows: nil (older ptyd / non-faint attrs),
 	// echoes pasted images + text as a draft, and immediately repaints the queued
 	// placeholder once Enter (\r) is received.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		raw, _ := os.ReadFile(rawLog)
 		cur := string(raw)
 		if idx := strings.LastIndex(cur, "\r"); idx >= 0 {
@@ -112,7 +110,7 @@ func TestUnmanagedChatFollowUpWhileClaudeShowsQueuedPlaceholder(t *testing.T) {
 			CursorHidden: false,
 			DimRows:      nil,
 		}, nil
-	}
+	}))
 
 	// 1. Follow-up text message with target + source:"chat" succeeds and sends exactly one Enter.
 	w1 := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
@@ -158,6 +156,7 @@ func TestWriteTerminalPartsCapturesPreTextScreenAfterImageWaitTimeout(t *testing
 		return
 	}
 	timing := fastTiming()
+	timing.PollEvery = time.Hour
 	timing.ImagePasteGap = time.Millisecond
 	timing.ImagePasteSettle = 15 * time.Millisecond
 	e := newEnvWith(t, timing)
@@ -181,69 +180,79 @@ func TestWriteTerminalPartsCapturesPreTextScreenAfterImageWaitTimeout(t *testing
 	}
 	e.api(http.MethodGet, "/api/terminals/"+term.ID+"/chat", nil, &chatPage)
 
-	rule := strings.Repeat("─", 56)
-	oldScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	initInfo, err := e.s.PTY.Get(term.ID)
+	if err != nil {
+		t.Fatalf("get terminal before input: %v", err)
+	}
 
+	rule := strings.Repeat("─", 56)
 	img := "/tmp/slow-chip.png"
-	const textDelay = 55 * time.Millisecond
 	var (
 		mu             sync.Mutex
-		textSeenAt     time.Time
+		lastInputAt    = initInfo.InputAt
+		writes         int
+		textPolls      int
 		enterAt        time.Time
 		textRenderedAt time.Time
 	)
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-		raw, _ := os.ReadFile(rawLog)
-		cur := string(raw)
-		if strings.Contains(cur, "\r") {
-			mu.Lock()
-			if enterAt.IsZero() {
-				enterAt = time.Now()
-			}
-			mu.Unlock()
+	// Track each PTY write synchronously via ptyd's InputAt stamp rather than
+	// polling `cat > rawLog`, which can lag past ImagePasteSettle under heavy
+	// CPU load.
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
+		info, err := s.PTY.Get(id)
+		if err != nil {
+			return ptyd.Screen{}, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if id == term.ID && info.InputAt.After(lastInputAt) {
+			lastInputAt = info.InputAt
+			writes++
+		}
+		switch writes {
+		case 0:
 			return ptyd.Screen{
 				Lines:   []string{rule, "❯ Press up to edit queued messages", rule},
 				CursorX: 0, CursorY: 0, CursorHidden: true,
 			}, nil
-		}
-		if strings.Contains(cur, "follow up message") {
-			mu.Lock()
-			if textSeenAt.IsZero() {
-				textSeenAt = time.Now()
-			}
-			elapsed := time.Since(textSeenAt)
-			if elapsed >= textDelay && textRenderedAt.IsZero() {
-				textRenderedAt = time.Now()
-			}
-			mu.Unlock()
-			if elapsed < textDelay {
-				// Text was written to the PTY, but the TUI has only rendered the raw
-				// image path so far (matching preTextLines captured before text write).
+		case 1:
+			// Image paste reached the PTY; intentionally render the raw image path
+			// instead of an [Image #1] chip so waitImagePaste times out and returns
+			// an empty ptyd.Screen{}, forcing writeTerminalParts to snapshot
+			// preTextLines before writing the text part.
+			return ptyd.Screen{
+				Lines:   []string{rule, "❯ " + img, rule},
+				CursorX: utf8.RuneCountInString("❯ " + img), CursorY: 1,
+			}, nil
+		case 2:
+			// Text part reached the PTY; keep rendering only the raw image path for
+			// the first 2 screenContext polls (matching preTextLines), then render
+			// the text on the 3rd poll (~30ms << pasteRenderWait=200ms).
+			textPolls++
+			if textPolls <= 2 {
 				return ptyd.Screen{
 					Lines:   []string{rule, "❯ " + img, rule},
 					CursorX: utf8.RuneCountInString("❯ " + img), CursorY: 1,
 				}, nil
+			}
+			if textRenderedAt.IsZero() {
+				textRenderedAt = time.Now()
 			}
 			line := "❯ " + img + " follow up message"
 			return ptyd.Screen{
 				Lines:   []string{rule, line, rule},
 				CursorX: utf8.RuneCountInString(line), CursorY: 1,
 			}, nil
-		}
-		if strings.Contains(cur, img) {
-			// Intentionally do NOT render an [Image #1] chip so waitImagePaste times
-			// out and returns an empty ptyd.Screen{}.
+		default:
+			if enterAt.IsZero() {
+				enterAt = time.Now()
+			}
 			return ptyd.Screen{
-				Lines:   []string{rule, "❯ " + img, rule},
-				CursorX: utf8.RuneCountInString("❯ " + img), CursorY: 1,
+				Lines:   []string{rule, "❯ Press up to edit queued messages", rule},
+				CursorX: 0, CursorY: 0, CursorHidden: true,
 			}, nil
 		}
-		return ptyd.Screen{
-			Lines:   []string{rule, "❯ Press up to edit queued messages", rule},
-			CursorX: 0, CursorY: 0, CursorHidden: true,
-		}, nil
-	}
+	}))
 
 	w := e.do(http.MethodPost, "/api/terminals/"+term.ID+"/input", map[string]any{
 		"data":   pasteStart + "follow up message" + pasteEnd,

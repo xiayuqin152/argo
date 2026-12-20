@@ -260,9 +260,7 @@ func checkOpeningPromptQueueRecovery(t *testing.T, awaitViewer bool) {
 		return true, nil
 	})
 	var screen ptyd.Screen
-	old := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen, nil }
-	t.Cleanup(func() { resumeScreen = old })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen, nil }))
 	res, err := s.Deliver(m.ID, "second prompt", DeliverOptions{Submit: true, Source: "chat", User: true})
 	if err != nil || res.Delivered || res.Queue.Pending != 2 || len(delivered) != 0 {
 		t.Fatalf("follow-up before readiness: %+v, %v, handoffs: %q", res, err, delivered)

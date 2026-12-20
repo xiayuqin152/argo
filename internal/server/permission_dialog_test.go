@@ -20,7 +20,7 @@ import (
 func screenAfterPaste(t *testing.T, before, after ptyd.Screen) func() {
 	t.Helper()
 	var pasted atomic.Bool
-	oldScreen, write := resumeScreen, queueWriteAgentInput
+	write := queueWriteAgentInput
 	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
 		err := write(s, ctx, info, data, user, check)
 		if err == nil && strings.HasPrefix(string(data), pasteStart) {
@@ -28,13 +28,13 @@ func screenAfterPaste(t *testing.T, before, after ptyd.Screen) func() {
 		}
 		return err
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(func() { queueWriteAgentInput = write })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if pasted.Load() {
 			return after, nil
 		}
 		return before, nil
-	}
-	t.Cleanup(func() { resumeScreen, queueWriteAgentInput = oldScreen, write })
+	}))
 	return func() { pasted.Store(false) }
 }
 
@@ -47,9 +47,7 @@ var (
 // showScreen makes resumeScreen return screen for the rest of the test.
 func showScreen(t *testing.T, screen ptyd.Screen) {
 	t.Helper()
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen, nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen, nil }))
 }
 
 // BG86-01 / BG1-03: an arrow key on Claude's permission dialog answers
@@ -63,17 +61,15 @@ func TestPermissionKeysAnswerOnlyWhenTheDialogIsGone(t *testing.T) {
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	term, m := notificationAgent(t, e, ws, a)
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var current atomic.Value
 	current.Store(permissionScreen)
 	var unreadable atomic.Bool
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if unreadable.Load() {
 			return ptyd.Screen{}, errors.New("ptyd without screen")
 		}
 		return current.Load().(ptyd.Screen), nil
-	}
+	}))
 	permissionQuestion(t, m, "p1")
 	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.Ask != nil && c.Ask.Kind == "permission" })
 	if err := e.s.PTY.Input(term.ID, []byte("\x1b[B")); err != nil {

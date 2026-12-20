@@ -96,8 +96,8 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Session != nil })
 	info, _ := e.s.PTY.Get(term.ID)
 	u := e.s.unmanagedOf(info)
-	originalScreen, originalInput := resumeScreen, interruptInput
-	defer func() { resumeScreen, interruptInput = originalScreen, originalInput }()
+	originalInput := interruptInput
+	defer func() { interruptInput = originalInput }()
 	var writes int
 	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte, check func() error) error {
 		if err := check(); err != nil {
@@ -112,24 +112,24 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	post := func(target terminalAgentIdentity) int {
 		return e.do("POST", "/api/terminals/"+term.ID+"/interrupt", map[string]any{"target": target}, bearer).Code
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return busyScreen, nil }
+	defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return busyScreen, nil })()
 	stale := u.identity
 	stale.Session = "another-session"
 	if post(stale) != http.StatusConflict || writes != 0 {
 		t.Fatal("stale target received interrupt")
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
-	}
+	})
 	if post(u.identity) != http.StatusOK || writes != 0 {
 		t.Fatal("Esc sent to idle prompt")
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if writes > 0 {
 			return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
 		}
 		return busyScreen, nil
-	}
+	})
 	if post(u.identity) != http.StatusOK || writes != 1 {
 		t.Fatal("working native target not interrupted")
 	}
@@ -147,14 +147,13 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 	ws := e.workspace(root)
 	term, m := notificationAgent(t, e, ws, root)
 	expected := managedOrigin(m)
-	original := resumeScreen
 	before, err := e.s.PTY.Get(term.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var switchOnce sync.Once
 	// Switch only after the paste, during the guard for Enter.
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	defer swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(before.InputAt) {
 			switchOnce.Do(func() {
 				if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-native"}); err != nil {
@@ -163,8 +162,7 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 			})
 		}
 		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
-	}
-	defer func() { resumeScreen = original }()
+	})()
 	data := "CHAT-PASTE"
 	err = e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected})
 	if err == nil {
@@ -180,9 +178,9 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: expected.Session}); err != nil {
 		t.Fatal(err)
 	}
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ unsent-user-draft"}, CursorY: 0, CursorX: 19}, nil
-	}
+	})
 	data = "DO-NOT-APPEND"
 	if err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected}); err == nil {
 		t.Fatal("terminal draft guard was bypassed")
@@ -617,13 +615,11 @@ func TestTerminalChatStructuredConflictCodes(t *testing.T) {
 func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 	rule := strings.Repeat("─", 40)
 	s := new(Server)
-	orig := resumeScreen
-	t.Cleanup(func() { resumeScreen = orig })
 
 	// 1. Claude parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{rule, "❯ ", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
-	}
+	}))
 	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err != nil {
 		t.Fatalf("Claude empty parked box rejected for allowParkedEmptyBox: %v", err)
 	}
@@ -634,9 +630,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 
 	// 2. Claude parked cursor with NON-EMPTY box: allowed for paste-only (allowMultiLineDraft)
 	// and Stage 2 Enter, but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{rule, "❯ existing draft", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err == nil {
 		t.Fatal("submit=true Stage 1 accepted non-empty parked box")
 	}
@@ -649,9 +645,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 
 	// 3. Codex parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox),
 	// rejected for automatic (both flags false).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err != nil {
 		t.Fatalf("Codex empty parked box rejected for allowParkedEmptyBox: %v", err)
 	}
@@ -662,9 +658,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 	// 4. Codex borderless open NON-EMPTY box: allowed for paste-only Stage 1 and Stage 2 Enter
 	// (matching Claude parity so a paste into a parked Codex box is not stranded without Enter),
 	// but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› draft text", "  second line", "gpt-5.4 high · 95% left · ~/repo"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, true, false); err != nil {
 		t.Fatalf("Codex paste-only rejected borderless open box: %v", err)
 	}
@@ -675,9 +671,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Codex Stage 2 Enter rejected open Codex box: %v", err)
 	}
 	// Stage 2 Enter still rejects a parked Codex screen when no open input box exists.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"• Working...", "  running checks"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err == nil {
 		t.Fatal("Codex Stage 2 Enter accepted screen without open box")
 	}

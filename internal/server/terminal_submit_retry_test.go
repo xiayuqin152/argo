@@ -347,9 +347,7 @@ func TestSubmitEnterRetryAbortsOnKeyboardChangeOrDialog(t *testing.T) {
 			stubQueueTerminals(t, map[string]ptyd.Info{m.ID: term})
 
 			cur := emptyBox(0)
-			oldScreen := resumeScreen
-			t.Cleanup(func() { resumeScreen = oldScreen })
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return cur, nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return cur, nil }))
 
 			oldWrite := queueWriteAgentInput
 			t.Cleanup(func() { queueWriteAgentInput = oldWrite })

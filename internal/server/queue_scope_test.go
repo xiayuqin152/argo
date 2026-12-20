@@ -759,7 +759,7 @@ func TestQueuePauseAfterUncertainInterrupt(t *testing.T) {
 	<-writes
 	(&codexAgent{e: &env{t: t}, transcript: m.Transcript}).working()
 	s.agents.refreshRev(m.ID)
-	idle, input := resumeScreen, interruptInput
+	idle, input := currentResumeScreen(), interruptInput
 	t.Cleanup(func() { interruptInput = input })
 	stubScreen(t, busyScreen, nil)
 	keys := 0
@@ -777,7 +777,7 @@ func TestQueuePauseAfterUncertainInterrupt(t *testing.T) {
 			t.Fatalf("lost Esc ack: HTTP %d keys=%d held=%v", w.Code, keys, q.heldNow())
 		}
 	}
-	resumeScreen = idle
+	swapResumeScreen(idle)
 	if err := store.AppendAutoInput(m.ID, model.AutoInput{At: q.doc.HeldAt.Add(-time.Second), Text: "continue", Reason: model.AutoErrorResume}); err != nil {
 		t.Fatal(err)
 	}

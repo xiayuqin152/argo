@@ -465,16 +465,16 @@ func TestTerminalWakeLifecycle(t *testing.T) {
 			wakeCommand(t, e, term.ID, "done")
 			waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.State == "done" })
 			// A visible user draft keeps the exact persisted origin pending.
-			oldScreen := resumeScreen
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-				mark := "› "
-				if engine == "claude" {
-					mark = "❯ "
-				}
-				return ptyd.Screen{Lines: []string{"处理完成。", mark + "user draft"}, CursorX: 12, CursorY: 1}, nil
-			}
-			reopened.deliverDue(at)
-			resumeScreen = oldScreen
+			func() {
+				defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+					mark := "› "
+					if engine == "claude" {
+						mark = "❯ "
+					}
+					return ptyd.Screen{Lines: []string{"处理完成。", mark + "user draft"}, CursorX: 12, CursorY: 1}, nil
+				})()
+				reopened.deliverDue(at)
+			}()
 			if v := reopened.list(term.ID); v[0].Status != "pending" || v[0].Reason == "" {
 				t.Fatalf("draft must hold delivery: %+v", v)
 			}

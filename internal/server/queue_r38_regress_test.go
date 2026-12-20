@@ -365,11 +365,9 @@ func TestInterruptSerializesWithLockSubmit(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	origScreen := resumeScreen
 	origWait := interruptWait
 	interruptWait = 250 * time.Millisecond
 	t.Cleanup(func() {
-		resumeScreen = origScreen
 		interruptWait = origWait
 	})
 
@@ -380,7 +378,7 @@ func TestInterruptSerializesWithLockSubmit(t *testing.T) {
 		CursorX: 2,
 		CursorY: 2,
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return workingScreen, nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return workingScreen, nil }))
 
 	e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, KnownEnterDelay: time.Millisecond})
 	fakeAgent(t, e)

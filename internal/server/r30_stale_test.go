@@ -33,12 +33,10 @@ func TestR30RepaintRecoversPromptlessScreenAndGuardsPostPaste(t *testing.T) {
 	var term terminalView
 	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": root, "command": []string{"/bin/sh", "-c", "sleep 60"}}, &term)
 
-	origScreen := resumeScreen
 	origRepaint := repaintTerminal
 	origSettle := repaintSettleMax
 	origCooldown := repaintCooldown
 	t.Cleanup(func() {
-		resumeScreen = origScreen
 		repaintTerminal = origRepaint
 		repaintSettleMax = origSettle
 		repaintCooldown = origCooldown
@@ -59,12 +57,12 @@ func TestR30RepaintRecoversPromptlessScreenAndGuardsPostPaste(t *testing.T) {
 		repainted.Store(true)
 		return nil
 	}
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 		if repainted.Load() {
 			return repairedClaude, nil
 		}
 		return blankScreen, nil
-	}
+	}))
 	if err := e.s.screenTakesInputFor(term.ID, "claude", errAgentWaiting, false, true); err != nil {
 		t.Fatalf("Stage 1 failed to recover after repaint: %v", err)
 	}
@@ -98,12 +96,12 @@ func TestR30RepaintRecoversPromptlessScreenAndGuardsPostPaste(t *testing.T) {
 		t.Fatal(err)
 	}
 	tgt := target{engine: "claude", info: info}
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 		if repainted.Load() {
 			return repairedClaude, nil
 		}
 		return promptlessDialog, nil
-	}
+	})
 	repainted.Store(false)
 	repaintCalls.Store(0)
 	if perm, dialog := e.s.queue.screenDialogBlock(tgt, true, false); perm || !dialog || repaintCalls.Load() != 0 {
@@ -117,12 +115,12 @@ func TestR30RepaintRecoversPromptlessScreenAndGuardsPostPaste(t *testing.T) {
 	staleDraft := ptyd.Screen{Lines: []string{rule, "❯ stale", rule}, CursorX: 9, CursorY: 1}
 	repainted.Store(false)
 	repaintCalls.Store(0)
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 		if repainted.Load() {
 			return repairedClaude, nil
 		}
 		return staleDraft, nil
-	}
+	})
 	if hold := e.s.queue.draftHold(tgt); hold != "" || repaintCalls.Load() != 1 {
 		t.Fatalf("draftHold after repaint = (%q, calls=%d), want empty hold and 1 repaint", hold, repaintCalls.Load())
 	}
@@ -131,9 +129,9 @@ func TestR30RepaintRecoversPromptlessScreenAndGuardsPostPaste(t *testing.T) {
 	repaintCooldown = 10 * time.Millisecond
 	realDraft := ptyd.Screen{Lines: []string{rule, "❯ real user typing", rule}, CursorX: 20, CursorY: 1}
 	repaintCalls.Store(0)
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 		return realDraft, nil
-	}
+	})
 	time.Sleep(15 * time.Millisecond)
 	if hold := e.s.queue.draftHold(tgt); hold == "" || repaintCalls.Load() != 1 {
 		t.Fatalf("first draftHold on real draft = (%q, calls=%d), want hold and 1 repaint", hold, repaintCalls.Load())
@@ -154,11 +152,9 @@ func TestR30WaitChatDraftDimAndVisibleEmptyCaret(t *testing.T) {
 	term, m := notificationAgent(t, e, ws, root)
 	expected := managedOrigin(m)
 
-	origScreen := resumeScreen
 	origRepaint := repaintTerminal
 	origSettle := repaintSettleMax
 	t.Cleanup(func() {
-		resumeScreen = origScreen
 		repaintTerminal = origRepaint
 		repaintSettleMax = origSettle
 	})
@@ -168,20 +164,20 @@ func TestR30WaitChatDraftDimAndVisibleEmptyCaret(t *testing.T) {
 	rule := strings.Repeat("─", 40)
 
 	// 1. Visible cursor at empty prompt caret (x=2) with dim ghost text on OLD ptyd (DimRows == nil) passes.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{
 			Lines:        []string{rule, "❯ Try \"fix lint errors\"", rule, "  status"},
 			CursorX:      2,
 			CursorY:      1,
 			CursorHidden: false,
 		}, nil
-	}
+	}))
 	if err := e.s.waitChatDraft(term.ID, expected); err != nil {
 		t.Fatalf("visible empty caret with ghost suggestion rejected: %v", err)
 	}
 
 	// 2. Hidden cursor with wrapped dim ghost suggestion (DimRows populated) passes.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{
 			Lines:        []string{rule, "❯ Try \"fix lint errors in", "  internal/server\"", rule, "  status"},
 			CursorX:      0,
@@ -189,20 +185,20 @@ func TestR30WaitChatDraftDimAndVisibleEmptyCaret(t *testing.T) {
 			CursorHidden: true,
 			DimRows:      []int{1, 2},
 		}, nil
-	}
+	})
 	if err := e.s.waitChatDraft(term.ID, expected); err != nil {
 		t.Fatalf("hidden cursor with wrapped dim ghost rejected: %v", err)
 	}
 
 	// 3. Real user draft with hidden cursor still refuses after deadline.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{
 			Lines:        []string{rule, "❯ my real unsent draft", rule, "  status"},
 			CursorX:      0,
 			CursorY:      0,
 			CursorHidden: true,
 		}, nil
-	}
+	})
 	if err := e.s.waitChatDraft(term.ID, expected); err == nil {
 		t.Fatal("real draft with hidden cursor was not rejected")
 	}

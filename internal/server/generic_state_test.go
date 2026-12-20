@@ -305,16 +305,13 @@ func TestSettleManualWorkflowsScreenEvidence(t *testing.T) {
 		CursorY: 2,
 	}
 
-	prev := resumeScreen
-	defer func() { resumeScreen = prev }()
-
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return bannerScreen, nil }
+	defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return bannerScreen, nil })()
 	kept := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, termSignals{}, now)
 	if kept.Workflows[0].Status != model.WorkflowRunning || kept.Agents[1].Status != model.Active {
 		t.Fatalf("workflow with visible footer banner must stay running, got %+v / %+v", kept.Workflows[0], kept.Agents[1])
 	}
 
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil })
 	settled := new(Server).settleManualWorkflows(context.Background(), snap, sess, info, termSignals{}, now)
 	if settled.Workflows[0].Status != model.WorkflowStopped || settled.Agents[1].Status != model.Stopped {
 		t.Fatalf("orphaned workflow with idle prompt and no banner must settle, got %+v / %+v", settled.Workflows[0], settled.Agents[1])
@@ -397,9 +394,7 @@ func TestManualInputStateDoneScreenOverrides(t *testing.T) {
 		{"earlier response lines above status band never override Done", now, assistantProseFarAboveScreen, state.Done},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prev := resumeScreen
-			defer func() { resumeScreen = prev }()
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }
+			defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil })()
 			got, _ := new(Server).manualInputState(context.Background(), "claude", ptyd.Info{ID: "t1", InputAt: old, OutputAt: tc.outputAt}, done, nil, true)
 			if got.State != tc.want {
 				t.Fatalf("got %+v, want %s", got, tc.want)
@@ -814,9 +809,7 @@ func TestManualTerminalStateUX16(t *testing.T) {
 			CursorX: 2,
 			CursorY: 2,
 		}
-		prev := resumeScreen
-		defer func() { resumeScreen = prev }()
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil }
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return idleScreen, nil })()
 
 		// Fresh secondaryWorking (< 10m) prevents settling.
 		freshWork := termSignals{ok: true}

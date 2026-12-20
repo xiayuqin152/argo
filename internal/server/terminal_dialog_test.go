@@ -48,8 +48,8 @@ func TestTerminalDialogReadAndAnswer(t *testing.T) {
 		CursorX: 1,
 		CursorY: 3,
 	}
-	origScreen, origInput := resumeScreen, interruptInput
-	defer func() { resumeScreen, interruptInput = origScreen, origInput }()
+	origInput := interruptInput
+	defer func() { interruptInput = origInput }()
 
 	var written []string
 	interruptInput = func(_ *Server, _ context.Context, got ptyd.Info, data []byte, check func() error) error {
@@ -64,7 +64,7 @@ func TestTerminalDialogReadAndAnswer(t *testing.T) {
 		written = append(written, string(data))
 		return nil
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return dialogScreen, nil }
+	defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return dialogScreen, nil })()
 
 	var view struct {
 		Open bool `json:"open"`

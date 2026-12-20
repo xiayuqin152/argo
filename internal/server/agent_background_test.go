@@ -122,11 +122,11 @@ func TestTerminalUnmanagedBackgroundNames(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origBind, origEnrich, origScreen := unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen
+	origBind, origEnrich := unmanagedBindManualSession, unmanagedEnrichManualSession
 	t.Cleanup(func() {
-		unmanagedBindManualSession, unmanagedEnrichManualSession, resumeScreen = origBind, origEnrich, origScreen
+		unmanagedBindManualSession, unmanagedEnrichManualSession = origBind, origEnrich
 	})
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, nil }))
 	unmanagedBindManualSession = func(*Server, context.Context, string, []providers.ForegroundProcess, string) (providers.ManualSession, bool, bool) {
 		return providers.ManualSession{
 			Engine:     "claude",

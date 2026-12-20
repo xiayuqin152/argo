@@ -179,17 +179,17 @@ func TestConditionalWakeLifecycle(t *testing.T) {
 				return
 			}
 			if mode == "draft" {
-				saved := resumeScreen
-				resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-					sc, err := s.PTY.Screen(id)
-					if id == source.ID {
-						sc.Lines[sc.CursorY] += "user draft"
-						sc.CursorX += 10
-					}
-					return sc, err
-				}
-				e.s.wakes.deliverDue(time.Now())
-				resumeScreen = saved
+				func() {
+					defer swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
+						sc, err := s.PTY.Screen(id)
+						if id == source.ID {
+							sc.Lines[sc.CursorY] += "user draft"
+							sc.CursorX += 10
+						}
+						return sc, err
+					})()
+					e.s.wakes.deliverDue(time.Now())
+				}()
 				if e.s.wakes.list(source.ID)[0].Status != "pending" {
 					t.Fatal("draft was overwritten / result discarded")
 				}

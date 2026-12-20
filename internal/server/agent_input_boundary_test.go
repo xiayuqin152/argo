@@ -56,9 +56,7 @@ func TestTerminalSubmitRefusesInterveningKey(t *testing.T) {
 					after.Lines[after.CursorY] = " > original"
 				}
 				// Read both frames from the fake daemon, including for the CLI fixtures.
-				old := resumeScreen
-				t.Cleanup(func() { resumeScreen = old })
-				resumeScreen = nil
+				t.Cleanup(swapResumeScreen(nil))
 				var mu sync.Mutex
 				var got string
 				keys := ptyd.KeyboardState{ID: "terminal-generation"}
@@ -144,13 +142,12 @@ func TestGuardedInputDialogDuringHello(t *testing.T) {
 				}
 				return ptyd.Response{OK: true}
 			})
-			stubScreen(t, promptScreen, nil)
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				if dialog.Load() {
 					return permissionScreen, nil
 				}
 				return promptScreen, nil
-			}
+			}))
 			mux := http.NewServeMux()
 			mux.HandleFunc("POST /{id}", s.inputTerminal)
 			w := boundaryRequest(mux, "POST", "/"+term.ID, map[string]any{"data": paste, "submit": true}, "")

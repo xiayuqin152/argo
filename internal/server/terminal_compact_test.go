@@ -190,9 +190,7 @@ func TestTerminalCompactNow(t *testing.T) {
 					}
 					sc.Lines[sc.CursorY] += "用户草稿"
 					sc.CursorX += 8
-					saved := resumeScreen
-					resumeScreen = func(*Server, string) (ptyd.Screen, error) { return sc, nil }
-					defer func() { resumeScreen = saved }()
+					defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return sc, nil })()
 					wantHeld = compactDraftHeld
 				case "dialog":
 					wakeCommand(t, e, term.ID, "permission")
@@ -249,10 +247,8 @@ func TestTerminalCompactRechecksBeforePaste(t *testing.T) {
 		for _, mode := range []string{"draft", "working"} {
 			t.Run(engine+"/"+mode, func(t *testing.T) {
 				e, term, log := compactFixture(t, engine, 230000)
-				saved := resumeScreen
-				defer func() { resumeScreen = saved }()
 				first := true
-				resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+				defer swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 					sc, err := s.PTY.Screen(id)
 					if first {
 						first = false
@@ -269,7 +265,7 @@ func TestTerminalCompactRechecksBeforePaste(t *testing.T) {
 						sc.CursorX += 8
 					}
 					return sc, err
-				}
+				})()
 				code, body := postCompact(e, term.ID)
 				want := compactDraftHeld
 				if mode == "working" {
@@ -390,12 +386,10 @@ func TestTerminalCompactGuardWording(t *testing.T) {
 		return
 	}
 	e, term, log := compactFixture(t, "codex", 230000)
-	saved := resumeScreen
-	defer func() { resumeScreen = saved }()
 	first := 0
 	// Both empty-composer checks pass, then a dialog opens immediately before
 	// the paste (the screen the shared guard reads last).
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	restore := swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		sc, err := s.PTY.Screen(id)
 		first++
 		if first <= 2 {
@@ -403,7 +397,8 @@ func TestTerminalCompactGuardWording(t *testing.T) {
 		}
 		sc.Lines = append(sc.Lines, "Do you want to proceed?")
 		return sc, err
-	}
+	})
+	defer restore()
 	code, body := postCompact(e, term.ID)
 	if code != http.StatusConflict || body["code"] != "dialog" || strings.Contains(body["error"], "常用命令") || !strings.Contains(body["error"], "没有发送压缩命令") {
 		t.Fatalf("dialog at the paste: %d %v", code, body)
@@ -412,7 +407,7 @@ func TestTerminalCompactGuardWording(t *testing.T) {
 
 	// Nothing was pasted, so the refusal leaves no pending receipt: after the
 	// dialog goes away the user's explicit retry may proceed once.
-	resumeScreen = saved
+	restore()
 	if code, body := postCompact(e, term.ID); code != http.StatusOK {
 		t.Fatalf("retry after pre-paste refusal: %d %v", code, body)
 	}
