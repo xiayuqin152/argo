@@ -75,6 +75,7 @@ test('delegates-panel routes cross-host/cross-workspace show-delegates via open-
   let currentFocused = { id: 't-other', hostID: 'host-a', ws: 'ws-a' };
   const stubMap = {
     './util.js': { h, bus, icon: () => h('svg') },
+    './ime.js': await import('../../js/ime.js'),
     './state.js': { app },
     './api.js': { apiFor: () => ({}) },
     './caps.js': { CAP: {}, hasCap: () => true },
