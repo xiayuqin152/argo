@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { seed } from './seed.mjs';
 import { freePort } from './cdp.mjs';
 import { safePath } from './safe-path.mjs';
-import { loomdBinary, trackTestEnv, recordOwned, stopOwned, disposeAll } from './e2e-args.mjs';
+import { loomdBinary, trackTestEnv, recordOwned, stopOwned, disposeAll, HOOK_RELAY_SCRIPT, sendAgentHookSync } from './e2e-args.mjs';
 import { registerProcess } from './test-resources.mjs';
 
 export async function startExtRuntime(argv) {
@@ -29,10 +29,13 @@ export async function startExtRuntime(argv) {
   for (const dir of [env.XDG_RUNTIME_DIR, env.LOOM_CLI_PATH, path.join(env.XDG_CONFIG_HOME, 'loom')]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // The detector and any terminal may only find our stand-ins.
   for (const name of ['claude', 'codex', 'gemini', 'agy', 'traex']) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  trackTestEnv(env, { root: home });
+  const loomd = loomdBinary(argv, bin);
   fs.writeFileSync(path.join(bin, 'fakeagent'), `#!/usr/bin/python3
-import os, sys, tty
+import os, subprocess, sys, tty
 if '--version' in sys.argv:
     print('fakeagent 1.0'); sys.exit(0)
+subprocess.Popen([${JSON.stringify(process.execPath)}, ${JSON.stringify(HOOK_RELAY_SCRIPT)}, ${JSON.stringify(loomd)}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 tty.setraw(0)
 file = os.path.join(os.environ['HOME'], 'agent-input-' + os.environ['LOOM_RUN_ID'])
 with open(file, 'wb', buffering=0) as out:
@@ -43,8 +46,6 @@ with open(file, 'wb', buffering=0) as out:
         out.write(data)
 `, { mode: 0o755 });
   fs.writeFileSync(path.join(env.XDG_CONFIG_HOME, 'loom/config.json'), JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, profiles: [{ name: 'FakeAgent', command: 'fakeagent', engine: 'claude' }] }), { mode: 0o600 });
-  trackTestEnv(env, { root: home });
-  const loomd = loomdBinary(argv, bin);
   let proc, closed = false;
   const run = (...args) => spawnSync(loomd, args, { env, encoding: 'utf8', timeout: 15000 });
   const close = async () => {
@@ -107,7 +108,7 @@ with open(file, 'wb', buffering=0) as out:
       agentHook: (agent, name, extra = {}) => {
         const id = agent.agent.run;
         const manifest = JSON.parse(fs.readFileSync(path.join(env.XDG_STATE_HOME, 'loom/sessions', id, 'manifest.json'), 'utf8'));
-        const result = spawnSync(loomd, ['hook'], { env: { ...env, LOOM_RUN_ID: id, LOOM_LAUNCH_ID: manifest.launch_id }, input: JSON.stringify({ hook_event_name: name, session_id: manifest.root_session_id, ...extra }), encoding: 'utf8', timeout: 10000 });
+        const result = sendAgentHookSync(env.XDG_STATE_HOME, id, { hook_event_name: name, session_id: manifest.root_session_id, ...extra }, 10000);
         if (result.status !== 0) throw new Error('假 Agent hook 失败：' + result.stderr);
       },
     };

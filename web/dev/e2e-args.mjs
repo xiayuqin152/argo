@@ -168,3 +168,44 @@ export function fakeCLI(loomd, script) {
     `LOOMD=${quoted}\n[ -x "$LOOMD" ] || { echo "fake CLI：Argo 不可执行：$LOOMD" >&2; exit 97; }\n` +
     script.slice(nl + 1);
 }
+
+export const HOOK_RELAY_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'hook-relay.mjs');
+
+function shSingleQuote(s) {
+  return "'" + String(s).replaceAll("'", "'\\''") + "'";
+}
+
+export function hookRelayShell(loomd) {
+  if (!loomd || !path.isAbsolute(loomd)) throw new Error('hookRelayShell 需要 Argo 的绝对路径，收到：' + loomd);
+  return `${shSingleQuote(process.execPath)} ${shSingleQuote(HOOK_RELAY_SCRIPT)} ${shSingleQuote(loomd)} </dev/null >/dev/null 2>&1 &`;
+}
+
+let hookRelaySeq = 0;
+const hookSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+export function sendAgentHookSync(stateHome, runID, payload, timeoutMs = 15000) {
+  const relayDir = path.join(stateHome, 'loom', '.e2e-hooks', runID);
+  fs.mkdirSync(relayDir, { recursive: true, mode: 0o700 });
+  const id = `${String(++hookRelaySeq).padStart(6, '0')}-${Math.random().toString(16).slice(2, 10)}`;
+  const tmpFile = path.join(relayDir, `req-${id}.tmp`);
+  const reqFile = path.join(relayDir, `req-${id}.json`);
+  const resFile = path.join(relayDir, `res-${id}.json`);
+  const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  fs.writeFileSync(tmpFile, JSON.stringify({ input }), { mode: 0o600 });
+  fs.renameSync(tmpFile, reqFile);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(resFile)) {
+      try {
+        const out = JSON.parse(fs.readFileSync(resFile, 'utf8'));
+        try { fs.unlinkSync(resFile); } catch { /* ignore */ }
+        return out;
+      } catch {
+        // Retry if rename was observed mid-flight.
+      }
+    }
+    Atomics.wait(hookSleepBuf, 0, 0, 15);
+  }
+  try { fs.unlinkSync(reqFile); } catch { /* ignore */ }
+  return { status: 124, stdout: '', stderr: `e2e-hook-relay timeout for run ${runID}` };
+}

@@ -560,6 +560,12 @@ func Call(ctx context.Context, method string, params, out any) error {
 	return CallStream(ctx, method, params, out, nil)
 }
 
+// CallAt sends one request to the control socket at socketPath without
+// resolving paths.StateDir or creating directories/socket aliases.
+func CallAt(ctx context.Context, socketPath, method string, params, out any) error {
+	return callStreamAt(ctx, socketPath, method, params, out, nil, true)
+}
+
 // CallWithoutClaims sends one request without attaching ambient LOOM_RUN_ID,
 // LOOM_TERMINAL_ID, or LOOM_TASK_ID environment variables. Daemon-internal
 // callers authorized solely by kernel peer identity (such as supervise.Report)
@@ -585,17 +591,21 @@ func CallStreamContext(ctx context.Context, method string, params, out any, chun
 	return callStreamContext(ctx, method, params, out, chunk, true)
 }
 
+func callStreamAt(ctx context.Context, socketPath, method string, params, out any, chunk func(context.Context, Chunk) error, includeClaims bool) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return dialError(err)
+	}
+	return callStreamWithClaims(ctx, conn, method, params, out, chunk, includeClaims)
+}
+
 func callStreamContext(ctx context.Context, method string, params, out any, chunk func(context.Context, Chunk) error, includeClaims bool) error {
 	path, err := SocketPath()
 	if err != nil {
 		return err
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", path)
-	if err != nil {
-		return dialError(err)
-	}
-	return callStreamWithClaims(ctx, conn, method, params, out, chunk, includeClaims)
+	return callStreamAt(ctx, path, method, params, out, chunk, includeClaims)
 }
 
 func callStream(ctx context.Context, conn net.Conn, method string, params, out any, chunk func(context.Context, Chunk) error) error {

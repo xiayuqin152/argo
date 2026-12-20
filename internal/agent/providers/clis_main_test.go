@@ -12,6 +12,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	IgnoreOuterTermScopeForTest()
 	if len(os.Args) > 1 && os.Args[1] == taskGroupAnchorArg {
 		if dir := os.Getenv("LOOM_TEST_OWNER_ANCHOR_WAIT"); dir != "" {
 			if err := os.WriteFile(dir+"/anchor-ready", nil, 0600); err != nil {

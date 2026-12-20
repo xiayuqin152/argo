@@ -124,7 +124,7 @@ func serveCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := requireOperatorCLI("argo serve", false, "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行"); err != nil {
+	if err := requireOperatorCLIWithTargets("argo serve", false, "启动本地 Argo 服务属于高权限运维操作，仅允许用户交互终端直接执行", o.tokenFile); err != nil {
 		return err
 	}
 	o, err = resolveServeOptions(o)

@@ -361,7 +361,7 @@ func tokenCommand(args []string) error {
 		action = "argo token --revoke-sessions"
 		hint = "撤销全部浏览器会话属于破坏性安全操作，仅允许用户交互终端直接执行"
 	}
-	if err := requireOperatorCLI(action, false, hint); err != nil {
+	if err := requireOperatorCLIWithTargets(action, false, hint, *file); err != nil {
 		return err
 	}
 	path := *file

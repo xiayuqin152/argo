@@ -4,12 +4,14 @@ import (
 	"os"
 	"testing"
 
+	"loom/internal/agent/providers"
 	"loom/internal/loginenv"
 	"loom/internal/testisolate"
 )
 
 // Keep the package default HOME/XDG private through shared-build cleanup too.
 func TestMain(m *testing.M) {
+	providers.IgnoreOuterTermScopeForTest()
 	// The doctor's login-shell snapshot ends with `<this binary> _env`
 	// (loginenv); answer it as loomd does instead of running the tests.
 	if len(os.Args) > 1 && os.Args[1] == "_env" {

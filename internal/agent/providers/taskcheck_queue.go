@@ -215,28 +215,74 @@ func detachedTaskRunnerEnvForCaller(environ []string, caller drainCallerScope) [
 	return env
 }
 
-// detachedWakerEnvForCaller prepares a sanitized environment for an offline
-// queue waker started on behalf of a restricted caller's own in-scope
-// time-held task. In addition to detachedTaskRunnerEnvForCaller, it restores
-// authoritative herdr-core wiring from the enclosing wrapper/runner so a
-// worker whose own ARGO_HC_SOCKET was stripped neither starves nor poisons
-// later AutonomyFull tasks drained by the host waker.
+// enclosingWakerEnvKeys is the strict allowlist of environment variables copied
+// via procid.Env from the verified enclosing wrapper/runner process when a
+// restricted caller starts an offline reparented global `task _drain` waker.
+// Never forward arbitrary keys from a restricted caller's os.Environ().
+var enclosingWakerEnvKeys = []string{
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PATH",
+	"XDG_STATE_HOME",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_RUNTIME_DIR",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"TMPDIR",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"LC_MESSAGES",
+	"LC_COLLATE",
+	"LC_NUMERIC",
+	"LC_TIME",
+	"LC_MONETARY",
+	"TZ",
+	"ARGO_HC_SOCKET",
+	"ARGO_HERDR_CORE_SEED",
+	"ARGO_HERDR_CORE_BIN",
+	"ARGO_HC_DISABLED",
+	"ARGO_GO_TEST_OWNER",
+	"ARGO_GO_TEST_SCOPE",
+}
+
+// extraEnclosingWakerEnvKeys is populated only by package tests to allow test
+// harness keys from the enclosing ancestor without embedding test-switch names
+// in production code.
+var extraEnclosingWakerEnvKeys []string
+
+func enclosingWakerKeys() []string {
+	if len(extraEnclosingWakerEnvKeys) == 0 {
+		return enclosingWakerEnvKeys
+	}
+	keys := make([]string, 0, len(enclosingWakerEnvKeys)+len(extraEnclosingWakerEnvKeys))
+	keys = append(keys, enclosingWakerEnvKeys...)
+	keys = append(keys, extraEnclosingWakerEnvKeys...)
+	return keys
+}
+
+// detachedWakerEnvForCaller builds a strictly allowlisted environment for an
+// offline queue waker started on behalf of a restricted caller's own in-scope
+// time-held task. Every emitted variable comes solely from the verified
+// enclosing wrapper/runner process's environment (procid.Env) and is emitted
+// only when present and non-empty, preventing a restricted caller's ambient
+// os.Environ() from poisoning unrelated AutonomyFull tasks drained later.
 func detachedWakerEnvForCaller(environ []string, caller drainCallerScope) []string {
-	env := detachedTaskRunnerEnvForCaller(environ, caller)
-	if !caller.restricted || !caller.hasEnclosingEnv {
-		return env
+	if !caller.restricted {
+		return detachedTaskRunnerEnv(environ)
 	}
-	env = stripEnvKey(env, "ARGO_HC_SOCKET")
-	if caller.enclosingHCSocket != "" {
-		env = append(env, "ARGO_HC_SOCKET="+caller.enclosingHCSocket)
+	if !caller.hasEnclosingEnv {
+		return []string{}
 	}
-	env = stripEnvKey(env, "ARGO_HERDR_CORE_SEED")
-	if caller.enclosingHCSeed != "" {
-		env = append(env, "ARGO_HERDR_CORE_SEED="+caller.enclosingHCSeed)
-	}
-	env = stripEnvKey(env, "ARGO_HC_DISABLED")
-	if caller.enclosingHCDisabled != "" {
-		env = append(env, "ARGO_HC_DISABLED="+caller.enclosingHCDisabled)
+	keys := enclosingWakerKeys()
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if val := caller.enclosingEnv[key]; val != "" {
+			env = append(env, key+"="+val)
+		}
 	}
 	return env
 }

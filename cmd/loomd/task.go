@@ -352,7 +352,7 @@ func taskCommand(args []string) error {
 func checkTaskDrainCaller() error {
 	const action = "argo task _drain"
 	const hint = "后台任务队列调度仅允许本地队列执行器或用户交互终端执行"
-	if scope := providers.PeerTaskScope(os.Getpid()); strings.HasPrefix(scope, "argo-runner-") || strings.HasPrefix(scope, "loom-runner-") {
+	if scope := peerTaskScope(os.Getpid()); strings.HasPrefix(scope, "argo-runner-") || strings.HasPrefix(scope, "loom-runner-") {
 		// Trusted runner/waker scopes (`argo-runner-drain-*.scope` and check
 		// runner scopes) fail closed on daemon `cli.operator`, so check only
 		// local read-only task/Agent identity here.

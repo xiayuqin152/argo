@@ -27,7 +27,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { freePort } from './cdp.mjs';
-import { chromePath, disposeAll, loomdBinary, opt, recordOwned, runMarker, shotsDir, stopOwned, trackTestEnv } from './e2e-args.mjs';
+import { chromePath, disposeAll, HOOK_RELAY_SCRIPT, loomdBinary, opt, recordOwned, runMarker, sendAgentHookSync, shotsDir, stopOwned, trackTestEnv } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { safePath } from './safe-path.mjs';
 import { startupDiagnosticsSource, startupSnapshot } from './startup-diagnostics.mjs';
@@ -55,10 +55,11 @@ async function until(fn, label, ms = 30000) {
 // prints which CLI it is, and ends its turn (Stop hook from the observer
 // plugin's hooks.json, as Claude Code would) when it reads Esc.
 const FAKE_CLI = `#!/usr/bin/env node
-const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const fs = require('fs'), path = require('path'), { spawn, spawnSync } = require('child_process');
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 if (args[0] === 'agents') { console.log('[]'); process.exit(0); }
+spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(HOOK_RELAY_SCRIPT)}, ${JSON.stringify(binary)}], { stdio: 'ignore' }).unref();
 const val = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : ''; };
 const sid = val('--resume') || val('--session-id');
 const log = (o) => fs.appendFileSync(path.join(process.env.HOME, 'swcc.log'), JSON.stringify(o) + '\\n');
@@ -146,9 +147,8 @@ async function scenario(engine) {
       return agents[key];
     };
     const hookOf = (a) => (event, extra = {}) => {
-      const r = spawnSync(binary, ['hook'], { env: { ...env, LOOM_RUN_ID: a.run, LOOM_LAUNCH_ID: a.manifest.launch_id },
-        input: JSON.stringify({ hook_event_name: event, session_id: a.sid, ...extra }), encoding: 'utf8', timeout: 15000 });
-      assert.equal(r.status, 0, `loomd hook ${event}: ${r.stderr}`);
+      const r = sendAgentHookSync(env.XDG_STATE_HOME, a.run, { hook_event_name: event, session_id: a.sid, ...extra }, 15000);
+      assert.equal(r.status, 0, `hook ${event}: ${r.stderr}`);
     };
     const transcript = async (a, dir) => {
       const file = path.join(dir, 'projects', 'p', a.sid + '.jsonl');
@@ -264,7 +264,7 @@ async function scenario(engine) {
     assert.deepEqual([by(working), by(waiting)].map((r) => [r.checked, r.disabled, r.sub]), [['false', null, '正在运行 · Swap A'], ['false', null, '在等你回答 · Swap A']], 'busy ones start unticked, still choosable');
     assert.deepEqual([by(fresh), by(far)].map((r) => [r.checked, r.disabled, r.sub]), [['false', 'true', '不能换 · Swap A'], ['false', 'true', '不能换 · Swap Far']], 'the ones that cannot continue are greyed');
     assert.match(by(fresh).title, /还没有可以续接的原生会话/);
-    assert.match(by(far).title, /Swap B 的会话目录（.*）和这个 Agent 的（.*\.claude-far）不同，换过去找不到原会话/);
+    assert.match(by(far).title, /Swap B 的会话目录（.*）和这个(?: Agent|会话)的（.*\.claude-far）不同，(?:换过去|恢复或分叉后)找不到原会话/);
     assert.match(by(working).title, /正在运行这一轮：重启前要确认/);
     assert.equal(await row('restart').textContent().then((t) => t.replace(/\s+/g, '')), '重启所选（2）');
     await noDialog();
@@ -360,7 +360,7 @@ async function scenario(engine) {
     assert.equal(await row('restart').getAttribute('aria-disabled'), 'true');
     assert.equal((await row('restart').textContent()).trim(), '重启所选');
     const farTitles = (await menu.locator('[role="menuitemcheckbox"]').evaluateAll((els) => els.map((e) => e.title))).join('\n');
-    assert.match(farTitles, /Swap Far 的会话目录（.*\.claude-far）和这个 Agent 的（.*\.claude）不同，换过去找不到原会话/);
+    assert.match(farTitles, /Swap Far 的会话目录（.*\.claude-far）和这个(?: Agent|会话)的（.*\.claude）不同，(?:换过去|恢复或分叉后)找不到原会话/);
     await shot('07-far-refused');
     await row('later').click();
     await menu.waitFor({ state: 'hidden' });

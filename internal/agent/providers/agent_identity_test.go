@@ -184,9 +184,13 @@ func TestVerifyAgentRunCaller(t *testing.T) {
 	}
 	taskTestEnvironment(t)
 
-	// Unaffiliated caller (test harness) is allowed.
+	// Unaffiliated caller (test harness) is allowed only when runtime.json does not exist.
 	if err := VerifyAgentRunCaller(os.Getpid(), "run-a", ""); err != nil {
-		t.Fatalf("unaffiliated caller rejected: %v", err)
+		t.Fatalf("unaffiliated caller rejected without runtime.json: %v", err)
+	}
+	// Empty targetRun always fails closed even when no _agent wrapper is in ancestry.
+	if err := VerifyAgentRunCaller(os.Getpid(), "", ""); err == nil {
+		t.Fatal("empty targetRun accepted without wrapper")
 	}
 	// Claimed LOOM_TASK_ID is always rejected.
 	if err := VerifyAgentRunCaller(os.Getpid(), "run-a", "task-1"); err == nil {
@@ -197,7 +201,7 @@ func TestVerifyAgentRunCaller(t *testing.T) {
 		t.Fatal("PID 1 accepted")
 	}
 
-	// Matching live wrapper is allowed; foreign wrapper is rejected.
+	// Matching live wrapper is allowed; foreign wrapper and external non-_agent caller are rejected.
 	rtA := callerFixtureProcess(t, "_agent", "run-a", "--")
 	callerFixtureRun(t, "run-a", rtA)
 	if err := VerifyAgentRunCaller(rtA.PID, "run-a", ""); err != nil {
@@ -205,6 +209,38 @@ func TestVerifyAgentRunCaller(t *testing.T) {
 	}
 	if err := VerifyAgentRunCaller(rtA.PID, "run-b", ""); err == nil {
 		t.Fatal("foreign wrapper accepted for run-b")
+	}
+	if err := VerifyAgentRunCaller(os.Getpid(), "run-a", ""); err == nil {
+		t.Fatal("external non-_agent caller accepted against live runtime.json")
+	}
+
+	// Synthetic non-wrapper ancestor matching live runtime.json is still allowed.
+	selfRT := model.Runtime{PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid()), Started: time.Now()}
+	callerFixtureRun(t, "run-self-rt", selfRT)
+	if err := VerifyAgentRunCaller(os.Getpid(), "run-self-rt", ""); err != nil {
+		t.Fatalf("synthetic self runtime.json ancestor rejected: %v", err)
+	}
+
+	// Exited, zero-PID, and corrupt runtime.json fail closed for non-_agent callers too.
+	exitedNonWrapper := selfRT
+	exitedAt := time.Now()
+	exitedNonWrapper.Exited = &exitedAt
+	callerFixtureRun(t, "run-exited-rt", exitedNonWrapper)
+	if err := VerifyAgentRunCaller(os.Getpid(), "run-exited-rt", ""); err == nil {
+		t.Fatal("exited runtime.json accepted for non-_agent caller")
+	}
+	callerFixtureRun(t, "run-zero-rt", model.Runtime{})
+	if err := VerifyAgentRunCaller(os.Getpid(), "run-zero-rt", ""); err == nil {
+		t.Fatal("zero-PID runtime.json accepted for non-_agent caller")
+	}
+	callerFixtureRun(t, "run-corrupt-rt", selfRT)
+	if dir, err := store.Dir("run-corrupt-rt"); err == nil {
+		if err := os.WriteFile(filepath.Join(dir, "runtime.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := VerifyAgentRunCaller(os.Getpid(), "run-corrupt-rt", ""); err == nil {
+		t.Fatal("corrupt runtime.json accepted for non-_agent caller")
 	}
 
 	// Matching wrapper with exited/mismatched runtime is rejected.
@@ -281,9 +317,13 @@ func TestVerifyAgentRunCaller(t *testing.T) {
 		}
 	})
 	// Wait briefly for the intermediate subshell to exit so orphanPID is reparented.
+	// Target a run without runtime.json so this genuinely exercises isOrphanedChain.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if err := VerifyAgentRunCaller(orphanPID, "run-a", ""); err != nil {
+		if err := VerifyAgentRunCaller(orphanPID, "run-orphan-no-rt", ""); err != nil {
+			if !strings.Contains(err.Error(), "孤儿进程") {
+				t.Fatalf("expected orphan error for reparented process, got: %v", err)
+			}
 			break
 		}
 		if time.Now().After(deadline) {

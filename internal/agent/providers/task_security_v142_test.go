@@ -34,6 +34,16 @@ func TestV142ChildHelper(t *testing.T) {
 			t.Fatalf("DrainQueue failed: %v", err)
 		}
 	case "start-time-held-and-keep-alive":
+		origExtra := extraEnclosingWakerEnvKeys
+		extraEnclosingWakerEnvKeys = []string{
+			"LOOM_TASK_TEST_RUNNER",
+			"TASK_TEST_EXECUTABLE",
+			"LOOM_TASK_TEST_LOAD",
+			"LOOM_TEST_HOME",
+			"LOOM_TEST_TOOLS",
+			"LOOM_TEST_CLIS",
+		}
+		t.Cleanup(func() { extraEnclosingWakerEnvKeys = origExtra })
 		runner := os.Getenv("ARGO_TEST_V142_RUNNER")
 		workdir := os.Getenv("ARGO_TEST_V142_WORKDIR")
 		outIDFile := os.Getenv("ARGO_TEST_V142_TASK_ID_FILE")
@@ -250,27 +260,52 @@ env > "`+wakerEnvLog+`"
 			}, "p")
 
 			ancestorEnv := map[string]string{
+				"SHELL":                "/bin/sh",
 				"ARGO_HC_SOCKET":       "/tmp/auth-hc.sock",
 				"ARGO_HERDR_CORE_SEED": "/tmp/auth-hc-seed",
+				"ARGO_HERDR_CORE_BIN":  "/tmp/auth-hc-bin",
 				"ARGO_HC_DISABLED":     "\x00UNSET",
+				"CLAUDE_CONFIG_DIR":    "/tmp/ancestor-claude-must-not-leak",
+				"HTTPS_PROXY":          "http://127.0.0.1:8888",
+				"GIT_CONFIG_COUNT":     "1",
+				"GIT_CONFIG_KEY_0":     "core.fsmonitor",
+				"GIT_CONFIG_VALUE_0":   "/tmp/ancestor-pwn.sh",
 			}
 			childEnv := map[string]string{
-				"ARGO_TEST_V142_LOAD":   loadFile,
-				"XDG_CONFIG_HOME":       evilCfgBase,
-				"PATH":                  evilBin + string(os.PathListSeparator) + authPath,
-				"BASH_ENV":              "/tmp/evil-bash-env.sh",
-				"ENV":                   "/tmp/evil-sh-env.sh",
-				"LD_PRELOAD":            "/tmp/evil.so",
-				"LD_LIBRARY_PATH":       "/tmp/evil-lib",
-				"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
-				"NODE_OPTIONS":          "--require=/tmp/evil.js",
-				"PYTHONSTARTUP":         "/tmp/evil.py",
-				"PERL5OPT":              "-Mevil",
-				"RUBYOPT":               "-revil",
-				"GIT_SSH_COMMAND":       "evil-ssh",
-				"GIT_EXEC_PATH":         "/tmp/evil-git",
-				"LOOM_CLI_PATH":         evilBin,
-				"HC_TERMINAL_ID":        "pane-leaked",
+				"ARGO_TEST_V142_LOAD":      loadFile,
+				"XDG_CONFIG_HOME":          evilCfgBase,
+				"XDG_DATA_HOME":            "/tmp/evil-data",
+				"XDG_CACHE_HOME":           "/tmp/evil-cache",
+				"XDG_RUNTIME_DIR":          "/tmp/evil-runtime",
+				"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/evil-dbus",
+				"SHELL":                    "/tmp/evil-shell",
+				"PATH":                     evilBin + string(os.PathListSeparator) + authPath,
+				"BASH_ENV":                 "/tmp/evil-bash-env.sh",
+				"ENV":                      "/tmp/evil-sh-env.sh",
+				"LD_PRELOAD":               "/tmp/evil.so",
+				"LD_LIBRARY_PATH":          "/tmp/evil-lib",
+				"DYLD_INSERT_LIBRARIES":    "/tmp/evil.dylib",
+				"NODE_OPTIONS":             "--require=/tmp/evil.js",
+				"PYTHONSTARTUP":            "/tmp/evil.py",
+				"PYTHONPATH":               "/tmp/evil-pypath",
+				"PERL5OPT":                 "-Mevil",
+				"RUBYOPT":                  "-revil",
+				"GIT_SSH_COMMAND":          "evil-ssh",
+				"GIT_EXEC_PATH":            "/tmp/evil-git",
+				"GIT_CONFIG_COUNT":         "1",
+				"GIT_CONFIG_KEY_0":         "core.fsmonitor",
+				"GIT_CONFIG_VALUE_0":       "/tmp/pwn.sh",
+				"GIT_CONFIG_GLOBAL":        "/tmp/evil-gitconfig",
+				"CLAUDE_CONFIG_DIR":        "/tmp/attacker-claude",
+				"CODEX_HOME":               "/tmp/attacker-codex",
+				"HTTPS_PROXY":              "http://127.0.0.1:9999",
+				"ANTHROPIC_BASE_URL":       "http://127.0.0.1:9999",
+				"OPENAI_BASE_URL":          "http://127.0.0.1:9999",
+				"ZDOTDIR":                  "/tmp/evil-zdotdir",
+				"GOFLAGS":                  "-mod=evil",
+				"LOOM_CLI_PATH":            evilBin,
+				"ARGO_HERDR_CORE_BIN":      "/tmp/evil-hc-bin",
+				"HC_TERMINAL_ID":           "pane-leaked",
 			}
 			if tc.worker {
 				// Simulate a non-full worker whose own ARGO_HC_SOCKET was stripped
@@ -337,13 +372,18 @@ env > "`+wakerEnvLog+`"
 			gotEnv := envFileMap(t, wakerEnvLog)
 			for _, forbidden := range []string{
 				"BASH_ENV", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
-				"NODE_OPTIONS", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
-				"GIT_SSH_COMMAND", "GIT_EXEC_PATH", "LOOM_CLI_PATH",
-				"HC_TERMINAL_ID", "LOOM_TASK_ID", "LOOM_RUN_ID", "ARGO_HC_DISABLED",
+				"NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT",
+				"GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0",
+				"GIT_CONFIG_VALUE_0", "GIT_CONFIG_GLOBAL", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+				"HTTPS_PROXY", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ZDOTDIR", "GOFLAGS",
+				"LOOM_CLI_PATH", "HC_TERMINAL_ID", "LOOM_TASK_ID", "LOOM_RUN_ID", "ARGO_HC_DISABLED",
 			} {
 				if v, ok := gotEnv[forbidden]; ok && v != "" {
 					t.Fatalf("offline waker leaked %s=%q", forbidden, v)
 				}
+			}
+			if gotEnv["XDG_STATE_HOME"] != os.Getenv("XDG_STATE_HOME") {
+				t.Fatalf("waker XDG_STATE_HOME = %q, want %q", gotEnv["XDG_STATE_HOME"], os.Getenv("XDG_STATE_HOME"))
 			}
 			if gotEnv["XDG_CONFIG_HOME"] != authConfigHome {
 				t.Fatalf("waker XDG_CONFIG_HOME = %q, want %q", gotEnv["XDG_CONFIG_HOME"], authConfigHome)
@@ -351,11 +391,18 @@ env > "`+wakerEnvLog+`"
 			if gotEnv["HOME"] != authHome {
 				t.Fatalf("waker HOME = %q, want %q", gotEnv["HOME"], authHome)
 			}
+			if gotEnv["SHELL"] != "/bin/sh" {
+				t.Fatalf("waker SHELL = %q, want /bin/sh", gotEnv["SHELL"])
+			}
+			if gotEnv["XDG_DATA_HOME"] == "/tmp/evil-data" || gotEnv["XDG_CACHE_HOME"] == "/tmp/evil-cache" ||
+				gotEnv["XDG_RUNTIME_DIR"] == "/tmp/evil-runtime" || gotEnv["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/tmp/evil-dbus" {
+				t.Fatalf("waker leaked poisoned XDG/DBus vars: %+v", gotEnv)
+			}
 			if gotEnv["PATH"] != authPath || strings.Contains(gotEnv["PATH"], evilBin) {
 				t.Fatalf("waker PATH = %q, want %q", gotEnv["PATH"], authPath)
 			}
-			if gotEnv["ARGO_HC_SOCKET"] != "/tmp/auth-hc.sock" || gotEnv["ARGO_HERDR_CORE_SEED"] != "/tmp/auth-hc-seed" {
-				t.Fatalf("waker lost authoritative herdr-core env: socket=%q seed=%q", gotEnv["ARGO_HC_SOCKET"], gotEnv["ARGO_HERDR_CORE_SEED"])
+			if gotEnv["ARGO_HC_SOCKET"] != "/tmp/auth-hc.sock" || gotEnv["ARGO_HERDR_CORE_SEED"] != "/tmp/auth-hc-seed" || gotEnv["ARGO_HERDR_CORE_BIN"] != "/tmp/auth-hc-bin" {
+				t.Fatalf("waker lost authoritative herdr-core env: socket=%q seed=%q bin=%q", gotEnv["ARGO_HC_SOCKET"], gotEnv["ARGO_HERDR_CORE_SEED"], gotEnv["ARGO_HERDR_CORE_BIN"])
 			}
 		})
 	}
