@@ -57,6 +57,9 @@ func (a *agentMeta) matchesExit(info ptyd.Info, m model.Manifest) bool {
 func (s *Server) agentTerminalEnded(info ptyd.Info, userClosed bool) {
 	m := listedAgent(info)
 	if m == nil {
+		if userClosed && s.approvals != nil && info.ID != "" {
+			s.approvals.expireForTerminal("", info.ID, "原终端已关闭，审批已过期")
+		}
 		return
 	}
 	defer s.agents.lockRun(m.Run)()
@@ -66,6 +69,9 @@ func (s *Server) agentTerminalEnded(info ptyd.Info, userClosed bool) {
 	if m.Launch != "" || len(info.EndedAgent) != 0 {
 		current, err := store.Manifest(m.Run)
 		if err != nil || !m.matchesExit(info, current) {
+			if userClosed && s.approvals != nil && info.ID != "" {
+				s.approvals.expireForTerminal("", info.ID, "原终端已关闭，审批已过期")
+			}
 			return
 		}
 	}
@@ -79,11 +85,21 @@ func (s *Server) agentTerminalEnded(info ptyd.Info, userClosed bool) {
 			return
 		}
 		if meta != nil && meta.Run == m.Run && current.ID != info.ID && current.Created.After(info.Created) {
+			if userClosed && s.approvals != nil && info.ID != "" {
+				s.approvals.expireForTerminal("", info.ID, "原终端已关闭，审批已过期")
+			}
 			return
 		}
 	}
 	if userClosed && agentOf(info) != nil && info.Alive {
 		s.ends.userClosed(m.Run, time.Now())
+	}
+	if s.approvals != nil {
+		reason := "原 Agent 会话已结束，审批已过期"
+		if userClosed {
+			reason = "原终端已关闭，审批已过期"
+		}
+		s.approvals.expireForTerminal(m.Run, info.ID, reason)
 	}
 	if s.StopAgentIDE != nil {
 		s.StopAgentIDE(m.Run)

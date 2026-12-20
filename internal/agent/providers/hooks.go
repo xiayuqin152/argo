@@ -1437,6 +1437,15 @@ func (h *hookLog) appendEvent(e HookEvent) {
 	h.appendCompact(e)
 }
 
+func (h *hookLog) hasTailWorkerPerm() bool {
+	for _, ev := range h.tail {
+		if ev.Event == "Notification" && ev.NotificationType == "worker_permission_prompt" {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *hookLog) appendCompact(e HookEvent) {
 	k := e.AgentID
 	ready := k == "" || h.sealedSubagents[k] || (h.fold[k] != nil && h.fold[k].subagentStarted)
@@ -1504,7 +1513,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		}
 
 	case "UserPromptSubmit":
-		if ready {
+		if ready && (k == "" || !h.hasTailWorkerPerm()) {
 			f := h.agentFold(k)
 			out := h.tail[:0]
 			for i := 0; i < len(h.tail); i++ {
@@ -1608,7 +1617,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		}
 
 	case "Stop", "SubagentStop":
-		if ready {
+		if ready && (k == "" || !h.hasTailWorkerPerm()) {
 			lastActIdx := -1
 			hasFailureAfterAct := false
 			for i := 0; i < len(h.tail); i++ {
@@ -1774,11 +1783,21 @@ func (h *hookLog) readRotated(path string, visit func([]byte) error) {
 	}
 }
 
+const (
+	// workerPermPreToolWindow and workerPermMaxPreTools bound how long a
+	// worker_permission_prompt (which carries no worker tool_use_id) stays exempt
+	// from subsequent lead PreToolUse events so a dismissed worker prompt cannot
+	// remain stuck across later tool/turn transitions.
+	workerPermPreToolWindow = 30 * time.Second
+	workerPermMaxPreTools   = 2
+)
+
 type hookAsk struct {
-	ask        *model.Ask
-	tool       string
-	callID     string
-	workerPerm bool
+	ask             *model.Ask
+	tool            string
+	callID          string
+	workerPerm      bool
+	workerPermSkips int
 }
 
 // readHooks applies the run's hook events to s; log keeps them between polls
@@ -1936,6 +1955,27 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		}
 	}
 
+	clearSubagentHookAsksBefore := func(m map[string][]hookAsk, at time.Time) {
+		for k := range m {
+			if k == "" {
+				continue
+			}
+			if sub := lookupAgent(k); sub != nil && sub.OwnsRunner() {
+				continue
+			}
+			clearHookAsksBefore(m, k, at)
+		}
+	}
+	hasActiveNonRunnerSubagent := func() bool {
+		for i := 1; i < len(s.Agents); i++ {
+			a := &s.Agents[i]
+			if !a.OwnsRunner() && a.Status == model.Active {
+				return true
+			}
+		}
+		return false
+	}
+
 	replayTail := func(events []HookEvent) {
 		for _, e := range events {
 			root := &s.Agents[0]
@@ -1951,6 +1991,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "UserPromptSubmit":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				if target == nil {
 					continue
 				}
@@ -1959,7 +2003,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
 			case "PreToolUse":
 				// Clear older hook-originated asks/perms only; preserve active parallel
-				// sibling calls confirmed still open in the transcript and worker_permission_prompt.
+				// sibling calls confirmed still open in the transcript and bounded worker_permission_prompt.
 				clearHookAsksForPreToolUse(asks, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
 				clearHookAsksForPreToolUse(perms, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
 				if target == nil {
@@ -1995,6 +2039,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "SessionStart":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" && sessionStartSources[e.Source] {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				clearSyncAsk(target, e.Received)
 				if target != nil && clearsCompactingSessionStart(e.Source) {
 					target.Compacting = false
@@ -2054,9 +2102,17 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				}
 				clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
 				clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
+				if e.AgentID == "" && (e.Tool == "Agent" || e.Tool == "Task") && !hasOpenSubagentTool(target) {
+					clearWorkerPermBefore(asks, "", e.Received)
+					clearWorkerPermBefore(perms, "", e.Received)
+				}
 			case "Stop":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				// A new turn passes through 运行中 (prompt or tool), so a failure
 				// still current is this turn's: Stop must not hide it.
 				if target != nil {
@@ -2070,6 +2126,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "StopFailure":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				// The turn ended on an API error. Only model-service kinds that
 				// may clear up on their own are 「上游出错」 and eligible for
 				// automatic continuation; authentication, billing and request
@@ -2147,7 +2207,13 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 						// A permission notification follows its PermissionRequest
 						// seconds later without saying what it is for; it only opens a
 						// request no hook described (older Claude Code).
-						callID, tool := matchOpenCall(target, "")
+						// worker_permission_prompt belongs to a subagent tool call, not
+						// the lead's own open Agent/Task call, so never bind it to the
+						// lead's long-lived open call.
+						callID, tool := "", ""
+						if !workerPerm {
+							callID, tool = matchOpenCall(target, "")
+						}
 						if e.ToolUseID != "" {
 							callID = e.ToolUseID
 						}
@@ -2239,6 +2305,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 					// A member's turn stop; a parent's completed tool result
 					// confirms completion of its assignment.
 					model.SetAgentStatus(a, model.Done, e.Received)
+					if !hasActiveNonRunnerSubagent() {
+						clearWorkerPermBefore(asks, "", e.Received)
+						clearWorkerPermBefore(perms, "", e.Received)
+					}
 				}
 			}
 		}
@@ -2364,7 +2434,12 @@ func clearHookAsksForPreToolUse(m map[string][]hookAsk, key, toolUseID string, a
 	}
 	out := list[:0]
 	for _, p := range list {
-		if p.ask.At.After(at) || p.workerPerm || (p.callID != "" && p.callID != toolUseID && open[p.callID]) {
+		if p.ask.At.After(at) || (p.callID != "" && p.callID != toolUseID && open[p.callID]) {
+			out = append(out, p)
+			continue
+		}
+		if p.workerPerm && p.workerPermSkips < workerPermMaxPreTools && at.Sub(p.ask.At) <= workerPermPreToolWindow {
+			p.workerPermSkips++
 			out = append(out, p)
 		}
 	}
@@ -2373,6 +2448,37 @@ func clearHookAsksForPreToolUse(m map[string][]hookAsk, key, toolUseID string, a
 	} else {
 		m[key] = out
 	}
+}
+
+func clearWorkerPermBefore(m map[string][]hookAsk, key string, at time.Time) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	out := list[:0]
+	for _, p := range list {
+		if p.workerPerm && !p.ask.At.After(at) {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = out
+	}
+}
+
+func hasOpenSubagentTool(a *model.Agent) bool {
+	if a == nil {
+		return false
+	}
+	for _, tc := range a.Open {
+		if tc.Name == "Agent" || tc.Name == "Task" {
+			return true
+		}
+	}
+	return false
 }
 
 func clearHookAsksForTool(m map[string][]hookAsk, key, tool, callID string, at time.Time) {

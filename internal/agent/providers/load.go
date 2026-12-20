@@ -583,6 +583,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	for i := range s.Agents {
 		if s.Agents[i].Status.Ended() {
 			s.Agents[i].Ask = nil
+			s.Agents[i].Permission = nil
 			s.Agents[i].Compacting = false
 			s.Agents[i].CompactingAt = time.Time{}
 		}
@@ -623,6 +624,9 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 		if a.Ask != nil && a.Ask.At.Before(launched) {
 			a.Ask = nil
 		}
+		if a.Permission != nil && a.Permission.At.Before(launched) {
+			a.Permission = nil
+		}
 	}
 	var settledWF map[string]bool
 	for i := range s.Workflows {
@@ -647,7 +651,7 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 			a := &s.Agents[i]
 			if settledWF[a.Workflow] && !a.Status.Ended() {
 				a.Status, a.StatusAt = model.Stopped, launched
-				a.Open, a.Compacting, a.CompactingAt, a.Ask = nil, false, time.Time{}, nil
+				a.Open, a.Compacting, a.CompactingAt, a.Ask, a.Permission = nil, false, time.Time{}, nil, nil
 			}
 		}
 	}

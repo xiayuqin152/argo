@@ -150,10 +150,12 @@ type workingChildCheck struct {
 const workingChildCacheTTL = 2 * time.Second
 
 type dialogCheck struct {
-	terminal string
-	inputAt  time.Time
-	at       time.Time
-	open     bool
+	terminal  string
+	inputAt   time.Time
+	outputAt  time.Time
+	at        time.Time
+	open      bool
+	idleClean bool
 }
 
 // pendingRead returns the channel to wait on, or nil if already loaded.
@@ -1143,14 +1145,22 @@ retry:
 	if !needInfoFetch && info != nil {
 		if needPerm {
 			permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
-			if !permAnsweredAt.IsZero() && manifest.Profile.Engine == "claude" {
-				for _, a := range snap.Agents {
-					if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
-						c := e.dialog
-						if !(c.terminal == terminal && c.inputAt.Equal(permAnsweredAt) && time.Since(c.at) < dialogCheckAge) {
-							needPermScreen = true
+			if manifest.Profile.Engine == "claude" {
+				if !permAnsweredAt.IsZero() {
+					for _, a := range snap.Agents {
+						if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
+							c := e.dialog
+							if !(c.terminal == terminal && c.inputAt.Equal(permAnsweredAt) && time.Since(c.at) < dialogCheckAge) {
+								needPermScreen = true
+							}
+							break
 						}
-						break
+					}
+				}
+				if !needPermScreen && hasStaleIdlePermissionAsk(snap, info, permAnsweredAt, probeNow) {
+					c := e.dialog
+					if !(c.terminal == terminal && c.outputAt.Equal(info.OutputAt) && time.Since(c.at) < dialogCheckAge) {
+						needPermScreen = true
 					}
 				}
 			}
@@ -1232,13 +1242,20 @@ retry:
 		if info != nil {
 			if needInfoFetch && needPerm {
 				permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
-				if !permAnsweredAt.IsZero() && manifest.Profile.Engine == "claude" {
-					for _, a := range snap.Agents {
-						if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
-							if !(curDialog.terminal == terminal && curDialog.inputAt.Equal(permAnsweredAt) && time.Since(curDialog.at) < dialogCheckAge) {
-								needPermScreen = true
+				if manifest.Profile.Engine == "claude" {
+					if !permAnsweredAt.IsZero() {
+						for _, a := range snap.Agents {
+							if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
+								if !(curDialog.terminal == terminal && curDialog.inputAt.Equal(permAnsweredAt) && time.Since(curDialog.at) < dialogCheckAge) {
+									needPermScreen = true
+								}
+								break
 							}
-							break
+						}
+					}
+					if !needPermScreen && hasStaleIdlePermissionAsk(snap, info, permAnsweredAt, probeNow) {
+						if !(curDialog.terminal == terminal && curDialog.outputAt.Equal(info.OutputAt) && time.Since(curDialog.at) < dialogCheckAge) {
+							needPermScreen = true
 						}
 					}
 				}
@@ -1284,11 +1301,17 @@ retry:
 		var permResult *dialogCheck
 		if needPermScreen {
 			screen, serr := h.s.screenContext(ctx, terminal)
+			var outAt time.Time
+			if info != nil {
+				outAt = info.OutputAt
+			}
 			permResult = &dialogCheck{
-				terminal: terminal,
-				inputAt:  permAnsweredAt,
-				at:       time.Now(),
-				open:     serr != nil || providers.ClaudePermissionShown(screen.Lines),
+				terminal:  terminal,
+				inputAt:   permAnsweredAt,
+				outputAt:  outAt,
+				at:        time.Now(),
+				open:      serr != nil || providers.ClaudePermissionShown(screen.Lines),
+				idleClean: serr == nil && claudeIdlePermissionScreenClean(screen),
 			}
 		}
 		if len(missedAsks) > 0 && info != nil {
@@ -1420,6 +1443,7 @@ retry:
 	v.Budget = h.s.budgetProgress(manifest.Budget, v.Usage, time.Now())
 	v.Checkout = h.checkout.list(run)
 	v.Terminal = terminal
+	now := time.Now()
 	if needPerm && info != nil {
 		answeredAt := h.permissionAnsweredAt(terminal, info.InputAt, false) // under e.mu: never wait
 		open := false
@@ -1440,8 +1464,12 @@ retry:
 			}
 		}
 		snap = answeredPermissions(snap, answeredAt, open)
+		if manifest.Profile.Engine == "claude" && hasStaleIdlePermissionAsk(snap, info, answeredAt, now) {
+			if e.dialog.terminal == terminal && e.dialog.outputAt.Equal(info.OutputAt) && time.Since(e.dialog.at) < dialogCheckAge && e.dialog.idleClean {
+				snap = clearStaleIdlePermissionAsks(snap, info.OutputAt, now)
+			}
+		}
 	}
-	now := time.Now()
 	if earliest, ok := managedStaleWorkflowCandidate(manifest, snap, now); ok && terminal != "" && info != nil && info.Alive {
 		sw := e.staleWorkflow
 		if sw.terminal == terminal && sw.pid == info.PID && sw.outputAt.Equal(info.OutputAt) && sw.earliestStarted.Equal(earliest) && time.Since(sw.at) < workingChildCacheTTL {
@@ -1674,6 +1702,72 @@ func hasPermissionAsk(s model.Snapshot) bool {
 		}
 	}
 	return false
+}
+
+// stalePermissionIdleGrace prevents clearing a brand-new PermissionRequest while
+// Claude Code's TUI is still rendering its permission dialog on screen.
+const stalePermissionIdleGrace = 3 * time.Second
+
+func hasStaleIdlePermissionAsk(s model.Snapshot, info *ptyd.Info, answeredAt, now time.Time) bool {
+	if info == nil || !info.Alive || info.OutputAt.IsZero() {
+		return false
+	}
+	for i := range s.Agents {
+		a := &s.Agents[i]
+		if a.Status.Ended() {
+			continue
+		}
+		if a.Ask != nil && a.Ask.Kind == "permission" && !answeredAt.After(a.Ask.At) && info.OutputAt.After(a.Ask.At) && now.Sub(a.Ask.At) >= stalePermissionIdleGrace {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeIdlePermissionScreenClean(sc ptyd.Screen) bool {
+	if providers.ClaudePermissionShown(sc.Lines) || providers.DialogShown("claude", sc.Lines) {
+		return false
+	}
+	if providers.ComposerIdle("claude", sc.Lines, sc.CursorX, sc.CursorY) {
+		return true
+	}
+	return providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows) &&
+		!providers.ComposerBusy("claude", sc.Lines) &&
+		!providers.ComposerRunning("claude", sc.Lines, sc.CursorY)
+}
+
+func clearStaleIdlePermissionAsks(s model.Snapshot, outputAt, now time.Time) model.Snapshot {
+	if outputAt.IsZero() || len(s.Agents) == 0 {
+		return s
+	}
+	var agents []model.Agent
+	for i := range s.Agents {
+		a := s.Agents[i]
+		if a.Status.Ended() {
+			continue
+		}
+		clearAsk := a.Ask != nil && a.Ask.Kind == "permission" && outputAt.After(a.Ask.At) && now.Sub(a.Ask.At) >= stalePermissionIdleGrace
+		clearPerm := a.Permission != nil && a.Permission.Kind == "permission" && outputAt.After(a.Permission.At) && now.Sub(a.Permission.At) >= stalePermissionIdleGrace
+		if !clearAsk && !clearPerm {
+			continue
+		}
+		if agents == nil {
+			agents = slices.Clone(s.Agents)
+		}
+		if clearAsk {
+			agents[i].Ask = nil
+		}
+		if clearPerm {
+			agents[i].Permission = nil
+		}
+		if clearAsk && len(agents[i].Open) == 0 {
+			model.SetAgentStatus(&agents[i], model.Done, outputAt)
+		}
+	}
+	if agents != nil {
+		s.Agents = agents
+	}
+	return s
 }
 
 func hasWaitingAsk(s model.Snapshot) bool {
