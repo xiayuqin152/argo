@@ -216,10 +216,19 @@ func (s *Server) cliScopeIdentity(peer int) (cliScopeIdentity, error) {
 		if !userscope.IsTerminalUnit(unit, term.ID) {
 			continue
 		}
-		if len(term.Agent) == 0 && s.unmanagedOf(term) == nil {
+		if term.Alive && len(term.Agent) == 0 && s.unmanagedOf(term) == nil {
 			return cliScopeIdentity{terminal: term.ID, user: true}, nil
 		}
-		return cliScopeIdentity{run: AgentRunOf(term), terminal: term.ID, agent: true}, nil
+		run := AgentRunOf(term)
+		if run == "" && !term.Alive {
+			if ended := endedAgentOf(term); ended != nil {
+				run = ended.Run
+			}
+		}
+		if !term.Alive {
+			return cliScopeIdentity{run: run, agent: true}, nil
+		}
+		return cliScopeIdentity{run: run, terminal: term.ID, agent: true}, nil
 	}
 	return cliScopeIdentity{agent: true}, nil
 }
@@ -263,8 +272,12 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 		}
 		return &control.Error{Msg: "supervise.report 仅允许当前 serve 的看护进程调用", Code: control.CodeFailed}
 	}
-	if req.Method == "cli.operator" {
+	if req.Method == "cli.operator" || req.Method == "supervise.update" {
 		return s.controlGateOperator(peer, req)
+	}
+	if req.Method == "task.wake-queue" && req.Run == "" && req.Terminal == "" && req.Task == "" && providers.IsTrustedTaskRunnerPeer(peer) && s.externalPeer(peer) == nil {
+		req.TaskUnowned = true
+		return nil
 	}
 	scope := cliScopeIdentity{}
 	cli := req.Method == "cli.request" || req.Method == "cli.context"

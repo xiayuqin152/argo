@@ -1516,6 +1516,71 @@ func taskRunnerArgv(argv []string) (string, bool) {
 	return "", false
 }
 
+func taskQueueRunnerArgv(argv []string) (string, bool) {
+	if len(argv) == 4 && argv[1] == "task" && (argv[2] == "_run" || argv[2] == "_check") && argv[3] != "" {
+		return argv[3], true
+	}
+	return "", false
+}
+
+// IsTrustedTaskRunnerPeer reports whether peer itself (not a descendant) is a
+// verified live `task _run <id>` or `task _check <id>` runner matching task
+// <id>'s recorded RunnerPID/RunnerStart in this state directory, outside any
+// task worker cgroup and enclosing interactive Agent wrapper, and carrying no
+// LOOM_TASK_ID or LOOM_RUN_ID caller identity variables.
+//
+// ControlGate uses this strictly for `task.wake-queue` so finishing runners in
+// `argo-runner-*` scopes and check-waiting runners (`waitCheckSlot`) can wake
+// the daemon's clean queue waker without opening any other control method.
+func IsTrustedTaskRunnerPeer(peer int) bool {
+	if peer <= 1 {
+		return false
+	}
+	info, ok := procid.Stat(peer)
+	if !ok || info.Zombie || info.Start == "" || info.UID != uint32(os.Getuid()) {
+		return false
+	}
+	taskID, ok := taskQueueRunnerArgv(info.Argv)
+	if !ok || !validTaskDirID(taskID) {
+		return false
+	}
+	if cgroupTask(peer) != "" {
+		return false
+	}
+	env, ok := procid.Env(peer, info.Start, envTaskID, "LOOM_RUN_ID")
+	if !ok || env[envTaskID] != "" || env["LOOM_RUN_ID"] != "" {
+		return false
+	}
+	ancestors, err := callerAncestors(peer)
+	if err != nil {
+		return false
+	}
+	for _, a := range ancestors {
+		if cgroupTask(a.PID) != "" {
+			return false
+		}
+		if _, isWrapper := agentWrapperRun(a.Argv); isWrapper {
+			return false
+		}
+		if a.PID != peer {
+			if _, isOtherRunner := taskRunnerArgv(a.Argv); isOtherRunner {
+				return false
+			}
+		}
+	}
+	if peerRuns, err := agentRunsFromPeer(peer, true); err != nil || len(peerRuns) > 0 {
+		return false
+	}
+	meta, err := ReadTaskReadOnly(taskID)
+	if err != nil {
+		return false
+	}
+	if meta.ID != taskID || meta.RunnerPID != peer || meta.RunnerStart == "" || meta.RunnerStart != info.Start {
+		return false
+	}
+	return procid.Start(peer) == info.Start
+}
+
 func isSystemdUserManager(info procid.Info) bool {
 	if info.PPID > 1 || len(info.Argv) < 2 {
 		return false

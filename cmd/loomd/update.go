@@ -104,8 +104,8 @@ func updateArgo(ctx context.Context, binary, link string, check bool) (updateRes
 	if runtime.GOOS != "linux" {
 		return result, errors.New("argo update 仅支持 Linux")
 	}
-	if !check {
-		if err := requireFullTaskAutonomy("argo update"); err != nil {
+	if !check || binary != "" {
+		if err := requireOperatorCLIWithTargets("argo update", false, "更新本地 Argo 并重启服务属于破坏性运维操作，仅允许用户交互终端直接执行（用户也可在设置 › 关于中更新，或经 POST /api/runtime/argo/update 触发）", link, binary); err != nil {
 			return result, err
 		}
 	}

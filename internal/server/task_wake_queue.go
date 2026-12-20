@@ -12,7 +12,10 @@ import (
 // RegisterTaskWakeQueueControl adds task.wake-queue to the control socket so
 // restricted/team-scoped Agents and background tasks can request a clean host
 // queue waker for their own in-scope time-held queued tasks without inheriting
-// caller environment variables or restricted PID ancestry.
+// caller environment variables or restricted PID ancestry, and verified
+// finishing/check-waiting task runners (`task _run` / `task _check`) can wake
+// the daemon's clean global queue waker/drainer for slot-waiting and unrelated
+// queued tasks.
 func (s *Server) RegisterTaskWakeQueueControl(c *control.Server) {
 	c.Handle("task.wake-queue", func(ctx context.Context, req control.Request) (any, error) {
 		trimmed := bytes.TrimSpace(req.Params)

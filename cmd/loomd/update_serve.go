@@ -175,8 +175,9 @@ func sameFile(a, b string) bool {
 
 const updateMethod = "supervise.update"
 
-// Registered only on the same-uid control socket. ControlGate applies the
-// same caller and task restrictions as for other privileged local methods.
+// Registered only on the same-uid control socket. ControlGate routes
+// supervise.update through controlGateOperator so Agents and background tasks
+// are rejected.
 func updateHandler(parent supervisorInfo, updating *atomic.Bool, upgraded chan<- struct{}) control.Handler {
 	return func(ctx context.Context, req control.Request) (any, error) {
 		var r updateRequest

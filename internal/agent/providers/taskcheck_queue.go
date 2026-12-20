@@ -494,7 +494,7 @@ func drainQueueFromCheckFor(sourceID string) error {
 		if sourceID != "" && tasks[i].ID == sourceID {
 			sourceTask = &tasks[i]
 		}
-		if queued == nil && tasks[i].Status == TaskQueued && !tasks[i].Ended() {
+		if queued == nil && tasks[i].Status == TaskQueued && !tasks[i].Ended() && (tasks[i].BlockedReason == "" || tasks[i].StopRequested) {
 			queued = &tasks[i]
 		}
 	}
