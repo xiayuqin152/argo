@@ -279,5 +279,44 @@ test('Markdown round trips and local editing', async (t) => {
     const reparsedSlash = parseRichMarkdown(editedSlash);
     assert.equal(reparsedSlash.doc.firstChild.child(1).childCount, 2, `pipe inserted after literal backslash must stay 2 columns: ${editedSlash}`);
     assert.equal(reparsedSlash.doc.firstChild.child(1).child(0).textContent, 'a\\|b');
+
+    // Typing into empty GFM table cells (`| |` or `||`) or empty ATX headings (`## `) preserves valid syntax without eating characters or adding columns.
+    const emptyTblSrc = '| A | B |\n| --- | --- |\n|  |  |\n';
+    const emptyTblModel = parseRichMarkdown(emptyTblSrc);
+    const tblNode = emptyTblModel.doc.firstChild;
+    const dataRow = tblNode.child(1);
+    const filledCell0 = dataRow.child(0).type.create(dataRow.child(0).attrs, richSchema.node('paragraph', null, richSchema.text('hello')));
+    const filledCell1 = dataRow.child(1).type.create(dataRow.child(1).attrs, richSchema.node('paragraph', null, richSchema.text('world')));
+    const filledRow = dataRow.copy(Fragment.fromArray([filledCell0, filledCell1]));
+    const filledDoc = emptyTblModel.doc.copy(Fragment.from(tblNode.copy(Fragment.fromArray([tblNode.child(0), filledRow]))));
+    const serializedTbl = emptyTblModel.serialize(filledDoc);
+    const reparsedTbl = parseRichMarkdown(serializedTbl);
+    assert.equal(reparsedTbl.doc.firstChild.child(1).childCount, 2, `empty cells filled must stay 2 columns: ${serializedTbl}`);
+    assert.equal(reparsedTbl.doc.firstChild.child(1).child(0).textContent, 'hello');
+    assert.equal(reparsedTbl.doc.firstChild.child(1).child(1).textContent, 'world');
+
+    const emptyHeadingSrc = '## \n\nParagraph\n';
+    const emptyHeadingModel = parseRichMarkdown(emptyHeadingSrc);
+    const h0 = emptyHeadingModel.doc.firstChild;
+    const filledHeading = h0.type.create(h0.attrs, richSchema.text('Section Title'));
+    const filledHeadingDoc = emptyHeadingModel.doc.copy(Fragment.fromArray([filledHeading, emptyHeadingModel.doc.lastChild]));
+    const serializedHeading = emptyHeadingModel.serialize(filledHeadingDoc);
+    assert.equal(serializedHeading, '## Section Title\n\nParagraph\n');
+
+    // Container-prefixed multi-line code blocks, tables, math blocks, and blockquoted lists collapse the enclosing blockquote into a source_block so edits never double `> > `.
+    for (const src of [
+      '> ```js\n> const a = 1;\n> ```\n',
+      '> | A | B |\n> | - | - |\n> | 1 | 2 |\n',
+      '> - quoted a\n> - quoted b\n',
+    ]) {
+      const m = parseRichMarkdown(src);
+      assert.equal(m.doc.firstChild.type.name, 'source_block');
+      assert.equal(m.serialize(), src);
+    }
+    const bqWithFollowing = '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter\n';
+    const bqModel = parseRichMarkdown(bqWithFollowing);
+    assert.equal(bqModel.doc.firstChild.type.name, 'source_block');
+    const editedAfter = bqModel.serialize(replaceText(bqModel, 'After', 'After edited'));
+    assert.equal(editedAfter, '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter edited\n');
   });
 });

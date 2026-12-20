@@ -121,10 +121,11 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	}
 }
 
-// Regression: when argo serve --daemon was originally started from a shell
-// carrying an outer Argo's LOOM_TERMINAL_ID / LOOM_RUN_ID / LOOM_TASK_ID,
-// spawnStackRestart must strip those caller identity variables so the
-// daemon-spawned `argo _restart-stack` helper passes `cli.operator`.
+// Regression: when argo serve --daemon is started from a shell carrying an
+// outer Argo's LOOM_TERMINAL_ID / LOOM_RUN_ID / LOOM_TASK_ID, spawnSupervisor
+// and runServeOptions must strip those caller identity variables immediately
+// so neither the supervisor/serve nor a subsequent daemon-spawned
+// `argo _restart-stack` helper carries stale caller claims into `cli.operator`.
 func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
 	t.Parallel()
 	e := newE2E(t)
@@ -136,6 +137,22 @@ func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
 	)
 	e.startDaemon()
 	e.env = cleanEnv
+
+	assertCleanCallerEnv := func(label string, pid int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+		if err != nil {
+			return
+		}
+		for _, kv := range strings.Split(string(raw), "\x00") {
+			key, _, _ := strings.Cut(kv, "=")
+			if key == "LOOM_TERMINAL_ID" || key == "LOOM_RUN_ID" || key == "LOOM_TASK_ID" {
+				t.Fatalf("%s pid %d still inherited stripped env %q", label, pid, kv)
+			}
+		}
+	}
+	assertCleanCallerEnv("initial supervisor", e.supervisorPID())
+	assertCleanCallerEnv("initial serve", e.servePID())
 
 	out, err := e.loomd("token")
 	if err != nil {
@@ -161,14 +178,7 @@ func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
 	if got := e.components(); got["serve"] != 1 || got["supervise"] != 0 {
 		t.Fatalf("after in-place upgrade: %v", got)
 	}
-	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(e.servePID()), "environ")); err == nil {
-		envStr := string(raw)
-		for _, want := range []string{"LOOM_TERMINAL_ID=outer-terminal\x00", "LOOM_RUN_ID=outer-run\x00", "LOOM_TASK_ID=outer-task\x00"} {
-			if !strings.Contains(envStr, want) {
-				t.Fatalf("serve pid %d did not inherit %q before stack restart", e.servePID(), strings.TrimSuffix(want, "\x00"))
-			}
-		}
-	}
+	assertCleanCallerEnv("restarted serve before stack restart", e.servePID())
 
 	sup := e.supervisorPID()
 	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusAccepted {
@@ -180,14 +190,8 @@ func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
 	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 {
 		t.Fatalf("after stack restart with inherited outer LOOM_* env: %v", got)
 	}
-	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(e.servePID()), "environ")); err == nil {
-		for _, kv := range strings.Split(string(raw), "\x00") {
-			key, _, _ := strings.Cut(kv, "=")
-			if key == "LOOM_TERMINAL_ID" || key == "LOOM_RUN_ID" || key == "LOOM_TASK_ID" {
-				t.Fatalf("restarted serve still inherited stripped env %q", kv)
-			}
-		}
-	}
+	assertCleanCallerEnv("restarted supervisor", e.supervisorPID())
+	assertCleanCallerEnv("restarted serve", e.servePID())
 	var health struct {
 		Warnings []struct {
 			Component string `json:"component"`

@@ -872,6 +872,7 @@ func TestMakeInstallReplacesByRename(t *testing.T) {
 	cmd := exec.Command("make", "-C", "../..", "install", "INSTALL_DIR="+dir, "GO="+goTool(t))
 	// The versioned copy goes to $XDG_DATA_HOME/loom/bin, never the real home.
 	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+data)
+	runOutsideInheritedTermScopeForTest(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("make install: %v %s", err, out)
 	}

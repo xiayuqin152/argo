@@ -187,8 +187,10 @@ func (s *Service) serveView(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(s.View())
 }
 
-// Notify shows an alert event on the Mac through serve's ui.notify; the
-// event id dedupes it, so a retry after a lost reply shows it once.
+// Notify shows an alert event on the Mac through serve's ui.notify without
+// attaching ambient LOOM_* caller claims that the supervisor may have inherited
+// from the launching shell; the event id dedupes it, so a retry after a lost
+// reply shows it once.
 func Notify(ctx context.Context, e Event) error {
 	title := map[string]string{
 		KindCrash:    "argo serve 已自动重启",
@@ -203,7 +205,7 @@ func Notify(ctx context.Context, e Event) error {
 	if r := []rune(body); len(r) > 300 { // ui.notify takes ≤2000 bytes
 		body = string(r[:300]) + "…"
 	}
-	return control.Call(ctx, "ui.notify", map[string]string{"title": title, "body": body, "id": e.ID}, nil)
+	return control.CallWithoutClaims(ctx, "ui.notify", map[string]string{"title": title, "body": body, "id": e.ID}, nil)
 }
 
 // Report sends the status to serve without attaching ambient LOOM_* caller

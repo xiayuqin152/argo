@@ -298,6 +298,7 @@ func TestRequireOperatorCLIHardenedCandidateDiscoveryV147(t *testing.T) {
 			"XDG_STATE_HOME="+parentXDG,
 		)
 		cmd.Env = env
+		runOutsideInheritedTermScopeForTest(cmd)
 		out, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "Agent 终端不能直接执行该操作") {
 			t.Fatalf("production binary trusted spoofed test env vars: err=%v out=%s", err, out)

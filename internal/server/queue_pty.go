@@ -1145,6 +1145,11 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		}
 	}
 	hasText := strings.TrimSpace(it.Text) != ""
+	if len(it.Images) > 0 && it.Text != "" && len(preTextLines) == 0 && (t.engine == "claude" || t.engine == "codex") {
+		if snap, serr := h.s.screenContext(ctx, termID); serr == nil {
+			preTextLines = snap.Lines
+		}
+	}
 	if it.Text != "" {
 		if err = paste(bracketedPaste(it.Text)); err != nil {
 			if pasted {
@@ -1399,7 +1404,7 @@ func (s *Server) waitImagePaste(ctx context.Context, termID, engine string, befo
 			return n, screen, nil
 		}
 		if !time.Now().Before(deadline) {
-			return beforeCount + 1, ptyd.Screen{}, nil
+			return beforeCount + 1, screen, nil
 		}
 		wait := 25 * time.Millisecond
 		if rem := time.Until(deadline); rem < wait {

@@ -2,31 +2,9 @@ import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationS
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
 import { bus, h } from './util.js';
 import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
-import { clientFor, pageHostID } from './host-client.js';
-import { ensureMediaKey, mediaURL, retryImageWithMediaKey } from './page-key.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
+import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
 
-let mermaidPromise, renderQueue = Promise.resolve(), diagramID = 0;
-function mermaidLibrary() {
-  if (!mermaidPromise) {
-    const load = (async () => {
-      await ensureMediaKey();
-      return await new Promise((resolve, reject) => {
-        const libraryURL = mediaURL(clientFor(pageHostID()).path('/api/files/mermaid.js'));
-        const script = h('script', {
-          src: libraryURL,
-          onload: () => globalThis.mermaid ? resolve(globalThis.mermaid) : (script.remove(), reject(new Error('Mermaid 发行包加载失败'))),
-          onerror: () => { script.remove(); reject(new Error('Mermaid 发行包加载失败')); },
-        });
-        document.head.append(script);
-      });
-    })().catch((err) => {
-      if (mermaidPromise === load) mermaidPromise = null;
-      throw err;
-    });
-    mermaidPromise = load;
-  }
-  return mermaidPromise;
-}
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
 function mathPreview(el, text, displayMode) {
   // KaTeX only emits MathML; trust is disabled, no document HTML is accepted.
@@ -47,15 +25,16 @@ function codeView(initial) {
     clearTimeout(timer); const current = ++generation, text = node.textContent;
     if (math) mathPreview(preview, text, true);
     if (mermaid) timer = setTimeout(() => {
-      renderQueue = renderQueue.catch(() => {}).then(async () => {
-        if (destroyed || current !== generation) return;
-        try {
-          const library = await mermaidLibrary();
-          library.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: darkTheme() ? 'dark' : 'default',
-            secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges'] });
-          const { svg } = await library.render(`argo-markdown-${++diagramID}`, text);
-          if (!destroyed && current === generation) { preview.innerHTML = svg; preview.dataset.rendered = 'true'; }
-        } catch (e) { if (!destroyed && current === generation) { preview.textContent = `Mermaid 渲染失败：${e.message}`; delete preview.dataset.rendered; } }
+      void renderMermaidSVG(text, darkTheme() ? 'dark' : 'default').then((svg) => {
+        if (!destroyed && current === generation) {
+          if (!mountNamespacedMermaidSVG(preview, svg)) throw new Error('图表 SVG 校验未通过');
+          preview.dataset.rendered = 'true';
+        }
+      }).catch((e) => {
+        if (!destroyed && current === generation) {
+          preview.textContent = `Mermaid 渲染失败：${e?.message || e}`;
+          delete preview.dataset.rendered;
+        }
       });
     }, 200);
   };

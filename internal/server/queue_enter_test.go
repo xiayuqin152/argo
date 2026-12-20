@@ -252,3 +252,109 @@ func TestQueueLegacyEnterAfterReplacement(t *testing.T) {
 		})
 	}
 }
+
+// Regression for server-queue-pty-omits-post-image-pretextlines-fallback:
+// When waitImagePaste expires without rendering an [Image #1] chip (or returns
+// an empty screen after a transient screenContext error), writePTY must still
+// have preTextLines populated before pasting text so waitPasteRendered waits
+// for the delayed text echo instead of firing Enter on the image path alone.
+func TestQueueWritePTYPostImagePreTextLinesFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		failImageScreen bool
+	}{
+		{"wait-image-deadline-preserves-screen", false},
+		{"wait-image-screen-error-triggers-fallback-snapshot", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, m, term := managedInputFixture(t)
+			s.timing.ImagePasteGap = time.Millisecond
+			s.timing.ImagePasteSettle = 15 * time.Millisecond
+			notificationHook(t, m, "UserPromptSubmit", nil)
+			notificationHook(t, m, "Stop", nil)
+			stubQueueTerminals(t, map[string]ptyd.Info{m.ID: term})
+
+			rule := strings.Repeat("─", 40)
+			img := "/tmp/slow-chip.png"
+			keys := ptyd.KeyboardState{ID: "kb-1"}
+			writes := 0
+			imageScreenCalls := 0
+			textPolls := 0
+			textRendered := false
+			enterBeforeText := false
+
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+				switch writes {
+				case 0:
+					return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1, Keyboard: keys}, nil
+				case 1:
+					imageScreenCalls++
+					if tc.failImageScreen && imageScreenCalls == 1 {
+						// First read inside waitImagePaste fails, returning empty screen so
+						// writePTY's preTextLines fallback snapshot must run before text paste.
+						return ptyd.Screen{}, errors.New("transient screen read error")
+					}
+					// Raw image path shown without [Image #1] chip so waitImagePaste
+					// expires on deadline (when !failImageScreen) or supplies the
+					// fallback preTextLines snapshot (when failImageScreen).
+					return ptyd.Screen{
+						Lines:    []string{rule, "❯ " + img, rule},
+						CursorX:  2 + len(img),
+						CursorY:  1,
+						Keyboard: keys,
+					}, nil
+				case 2:
+					textPolls++
+					if textPolls <= 2 {
+						return ptyd.Screen{
+							Lines:    []string{rule, "❯ " + img, rule},
+							CursorX:  2 + len(img),
+							CursorY:  1,
+							Keyboard: keys,
+						}, nil
+					}
+					textRendered = true
+					line := "❯ " + img + " follow up"
+					return ptyd.Screen{
+						Lines:    []string{rule, line, rule},
+						CursorX:  len(line),
+						CursorY:  1,
+						Keyboard: keys,
+					}, nil
+				default:
+					return ptyd.Screen{Lines: []string{rule, "❯ ", rule}, CursorX: 2, CursorY: 1, Keyboard: keys}, nil
+				}
+			}))
+
+			oldWrite := queueWriteAgentInput
+			t.Cleanup(func() { queueWriteAgentInput = oldWrite })
+			var gotWrites []string
+			queueWriteAgentInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, _ bool, check func() error) error {
+				if err := check(); err != nil {
+					return markNotSent(err)
+				}
+				if string(data) == "\r" && !textRendered {
+					enterBeforeText = true
+				}
+				gotWrites = append(gotWrites, string(data))
+				writes++
+				return nil
+			}
+
+			res, err := s.Deliver(m.ID, "follow up", DeliverOptions{When: "now", User: true, Submit: true, Images: []string{img}})
+			if err != nil || !res.Delivered {
+				t.Fatalf("Deliver = (%+v, %v), want Delivered=true", res, err)
+			}
+			want := []string{string(bracketedPaste(img + " ")), string(bracketedPaste("follow up")), "\r"}
+			if !slices.Equal(gotWrites, want) {
+				t.Fatalf("writes = %q, want %q", gotWrites, want)
+			}
+			if !textRendered {
+				t.Fatalf("waitPasteRendered returned before delayed text rendered (textPolls=%d)", textPolls)
+			}
+			if enterBeforeText {
+				t.Fatal("Enter fired before delayed text rendered after image paste")
+			}
+		})
+	}
+}

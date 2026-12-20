@@ -7,13 +7,18 @@ import (
 
 	"loom/internal/agent/providers"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
+	"loom/internal/server"
 )
 
 func init() {
 	testBinaryIsolated = true
 	operatorAncestorBoundary = testBoundaryAllowsAncestor
+	providers.SetTermScopeTestIsolatedForTest(testBoundaryAllowsAncestor)
 	if unit := os.Getenv("ARGO_GO_TEST_OUTER_TERM_SCOPE"); unit != "" {
 		providers.IgnoreOuterTermScopeUnitForTest(unit)
+		ptyd.IgnoreOuterScopeUnitForTest(unit)
+		server.IgnoreOuterScopeUnitForTest(unit)
 	}
 }
 

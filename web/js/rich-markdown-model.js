@@ -144,8 +144,18 @@ export class MarkdownDocument {
     this.records.set(id, r);
     if (['paragraph', 'heading', 'table_header', 'table_cell'].includes(type)) {
       const first = ast.children?.[0], last = ast.children?.at(-1);
-      r.inlineStart = first ? first.position.start.offset : r.start + this.source.slice(r.start, r.end).search(/\S|$/);
-      r.inlineEnd = last ? last.position.end.offset : r.inlineStart;
+      if (first) {
+        r.inlineStart = first.position.start.offset;
+        r.inlineEnd = last.position.end.offset;
+      } else if (type === 'table_header' || type === 'table_cell') {
+        const rawCell = this.source.slice(r.start, r.end);
+        const leadPipe = /^[ \t]*\|[ \t]?/.exec(rawCell);
+        r.inlineStart = r.start + (leadPipe ? leadPipe[0].length : rawCell.search(/\S|$/));
+        r.inlineEnd = r.inlineStart;
+      } else {
+        r.inlineStart = r.start + this.source.slice(r.start, r.end).search(/\S|$/);
+        r.inlineEnd = r.inlineStart;
+      }
       r.inlineSpans = [];
       const walk = (nodes, at = 0) => {
         for (const n of nodes) {
@@ -190,8 +200,15 @@ export class MarkdownDocument {
           return this.remember(a, 'paragraph', {}, this.inline(a.children));
         }
         case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
-        case 'blockquote': return this.remember(a, 'blockquote', {}, blocks());
+        case 'blockquote': {
+          const content = blocks();
+          return content.some((n) => this._hasSourceBlock.has(n)) ? raw() : this.remember(a, 'blockquote', {}, content);
+        }
         case 'list': {
+          const leadPrefix = a.position.start.column > 1
+            ? this.source.slice(a.position.start.offset - (a.position.start.column - 1), a.position.start.offset)
+            : '';
+          if (leadPrefix.includes('>')) return raw();
           const content = blocks();
           const unsupported = content.some((n) => this._hasSourceBlock.has(n));
           return unsupported ? raw() : this.remember(a, a.ordered ? 'ordered_list' : 'bullet_list', a.ordered ? { order: a.start || 1 } : {}, content);
@@ -202,16 +219,22 @@ export class MarkdownDocument {
           return this.remember(a, 'list_item', { checked: a.checked ?? null }, content);
         }
         case 'code': {
-          // Indented code, info-string metadata and open fences remain source
-          // blocks: editing them as ordinary code would discard their syntax.
+          // Indented code, container-prefixed multi-line fences, info-string
+          // metadata and open fences remain source blocks so editing preserves
+          // container continuation prefixes and syntax.
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const source = this.source.slice(a.position.start.offset, a.position.end.offset);
           const fence = /^( {0,3})(`{3,}|~{3,})[^\r\n]*\r?\n/.exec(source);
           if (!fence || a.meta || !new RegExp(`(?:^|\\n) {0,3}${fence[2][0]}{${fence[2].length},}[ \\t]*$`).test(source)) return raw();
           return this.remember(a, 'code_block', { language: a.lang || '' }, a.value ? richSchema.text(a.value) : null);
         }
-        case 'math': return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        case 'math': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
+          return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        }
         case 'thematicBreak': return this.remember(a, 'horizontal_rule');
         case 'table': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const width = a.children[0].children.length;
           if (a.children.some((r) => r.children.length !== width)) return raw();
           const rows = a.children.map((row, i) => this.remember(row, 'table_row', {}, row.children.map((cell, j) => {
@@ -301,6 +324,9 @@ export class MarkdownDocument {
       return prefix + children(row).map((cell) => {
         const cr = this.records.get(cell.attrs.origin);
         if (!cr || !columns.has(cell.attrs.origin)) return ' ' + print({ type: 'tableCell', children: phrasing(cell.firstChild) }) + ' ';
+        if (!cr.node.content.eq(cell.content) && !cr.ast.children?.length) {
+          return ' ' + print({ type: 'tableCell', children: phrasing(cell.firstChild) }) + ' ';
+        }
         const value = cr.node.content.eq(cell.content) ? this.source.slice(cr.start, cr.end) : this.patchInline(cell, cr);
         const column = columns.get(cell.attrs.origin), oldRow = cellRows.get(cell.attrs.origin);
         let body = value;
@@ -313,6 +339,7 @@ export class MarkdownDocument {
     return rowText(rows[0]) + match[1] + rule + (rows.length > 1 ? (match[3] || this.eol) + rows.slice(1).map(rowText).join(this.eol) : '');
   }
   patchInline(node, r) {
+    if (node.type.name === 'heading' && !r.ast.children?.length) return this.canonical(node);
     const inline = node.isTextblock ? node : node.firstChild;
     const previous = r.node.isTextblock ? r.node : r.node.firstChild;
     const start = previous.content.findDiffStart(inline.content);

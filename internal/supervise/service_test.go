@@ -137,6 +137,51 @@ func TestReportOmitsAmbientClaimsAndChecksSocketPeer(t *testing.T) {
 	}
 }
 
+// Notify must not attach inherited outer LOOM_* caller claims that ControlGate
+// would reject as mismatched run/terminal/task identity.
+func TestNotifyOmitsAmbientClaims(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	srv := control.NewServer()
+	var seen control.Request
+	var gotParams map[string]string
+	srv.SetGate(func(_ int, req *control.Request) error {
+		seen = *req
+		if req.Run != "" || req.Terminal != "" || req.Task != "" {
+			return &control.Error{Msg: "unexpected ambient caller claim", Code: control.CodeUsage}
+		}
+		return nil
+	})
+	srv.Handle("ui.notify", func(_ context.Context, req control.Request) (any, error) {
+		if err := json.Unmarshal(req.Params, &gotParams); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+	})
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	t.Setenv("LOOM_RUN_ID", "outer-run")
+	t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+	t.Setenv("LOOM_TASK_ID", "outer-task")
+
+	if err := Notify(context.Background(), Event{ID: "ev-crash-1", Kind: KindCrash, Message: "serve crashed"}); err != nil {
+		t.Fatalf("Notify with inherited LOOM_* env failed: %v", err)
+	}
+	if seen.Method != "ui.notify" || seen.Run != "" || seen.Terminal != "" || seen.Task != "" {
+		t.Fatalf("Notify attached ambient caller claims: %+v", seen)
+	}
+	if gotParams["id"] != "ev-crash-1" || gotParams["body"] != "serve crashed" || gotParams["title"] != "argo serve 已自动重启" {
+		t.Fatalf("Notify params = %+v", gotParams)
+	}
+}
+
 // Without a report the view falls back to the recorded events.
 func TestViewReadsRecordedEvents(t *testing.T) {
 	sup := newRecordingSupervisor(t)

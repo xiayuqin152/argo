@@ -388,6 +388,7 @@ func TestTermScopePostExitRecoveryAndOrphanFailClosedV147(t *testing.T) {
 			"sh", timeoutBin, exe, outFile,
 		)
 		spawn.Env = append(os.Environ(),
+			"ARGO_TASK_SEND_PROBE=1",
 			"LOOM_SELF_ORPHAN_HELPER=1",
 			"LOOM_SELF_ORPHAN_PTYD_PID="+strconv.Itoa(fakePTYDPID),
 			"LOOM_SELF_ORPHAN_OUT="+outFile,
@@ -463,6 +464,7 @@ func TestSelfOrphanTermScopeHelperV147(t *testing.T) {
 	for _, k := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
 		t.Setenv(k, "")
 	}
+	origXDG := os.Getenv("XDG_STATE_HOME")
 	if xdg := os.Getenv("LOOM_SELF_ORPHAN_XDG"); xdg != "" {
 		t.Setenv("XDG_STATE_HOME", xdg)
 	}
@@ -477,22 +479,38 @@ func TestSelfOrphanTermScopeHelperV147(t *testing.T) {
 		t.Fatalf("forged ptyd manifest granted livePlainUser to orphaned self: (%+v, %v)", id, err)
 	}
 
-	// When a verified runtime.json run with TerminalID == termID IS recovered,
-	// CallerIdentityReadOnly enforces that run's autonomy cap.
+	// Planting a decoy AutonomyFull runtime.json inside the forged XDG_STATE_HOME
+	// must NOT bypass the orphaned-terminal fail-closed gate.
 	now := time.Now().UTC()
 	exited := now.Add(-time.Second)
 	code := 0
-	const runID = "run-self-orphan-ro"
 	if err := store.Create(model.Manifest{
+		Version: 2, ID: "run-decoy-orphan-full", Autonomy: AutonomyFull, CWD: t.TempDir(), Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write("run-decoy-orphan-full", "runtime.json", model.Runtime{
+		PID: os.Getpid(), ProcessStart: procid.Start(os.Getpid()), TerminalID: termID, Started: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := CallerIdentityReadOnly(); err == nil || !strings.Contains(err.Error(), "孤立终端进程") {
+		t.Fatalf("forged decoy AutonomyFull runtime.json bypassed orphaned self fail-closed gate: (%+v, %v)", id, err)
+	}
+
+	// When a verified runtime.json run with TerminalID == termID IS recovered
+	// from the authoritative state dir owned by ptydPID, CallerIdentityReadOnly
+	// enforces that run's autonomy cap even while XDG_STATE_HOME stays forged.
+	const runID = "run-self-orphan-ro"
+	origState := filepath.Join(origXDG, "loom")
+	writeSessionFixtureAt(t, origState, model.Manifest{
 		Version: 2, ID: runID, Autonomy: AutonomyReadonly, CWD: t.TempDir(), Created: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Write(runID, "runtime.json", model.Runtime{
+	}, model.Runtime{
 		PID: 999995, ProcessStart: "dead", TerminalID: termID, Started: now.Add(-time.Minute), Exited: &exited, ExitCode: &code,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
+	writePTYDManifestAt(t, origState, ptydPID, []map[string]any{
+		{"id": termID, "endedAgent": map[string]any{"run": runID, "engine": "claude"}},
+	})
 	id, err := CallerIdentityReadOnly()
 	if err != nil {
 		t.Fatalf("CallerIdentityReadOnly with verified runtime.json: %v", err)

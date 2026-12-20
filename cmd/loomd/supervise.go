@@ -33,16 +33,21 @@ type supervisorInfo struct {
 	stageUpdates bool
 }
 
+func peekSupervisedBy() supervisorInfo {
+	v := os.Getenv(supervise.EnvSupervised)
+	stage := os.Getenv(supervise.EnvStageUpdate)
+	pid, _ := strconv.Atoi(v)
+	return supervisorInfo{pid: pid, stageUpdates: pid > 0 && stage == v}
+}
+
 // Consume the parent's handover protocol before starting ptyd or terminals.
 // Older supervisors, including those already using the argo link, expect
 // serve to publish the new installation itself.
 func supervisedBy() supervisorInfo {
-	v := os.Getenv(supervise.EnvSupervised)
-	stage := os.Getenv(supervise.EnvStageUpdate)
+	info := peekSupervisedBy()
 	os.Unsetenv(supervise.EnvSupervised)
 	os.Unsetenv(supervise.EnvStageUpdate)
-	pid, _ := strconv.Atoi(v)
-	return supervisorInfo{pid: pid, stageUpdates: pid > 0 && stage == v}
+	return info
 }
 
 // loomdLog is loomd.log's rotation (10 MiB × 3); serve and its supervisor

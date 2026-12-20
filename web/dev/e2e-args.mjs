@@ -105,7 +105,7 @@ function buildLoomd(cwd, binary) {
   const env = buildEnvironment();
   const go = fs.existsSync('/usr/local/go/bin/go') ? '/usr/local/go/bin/go' : 'go';
   try {
-    execFileSync(go, ['build', '-o', binary, './cmd/loomd'], {
+    execFileSync(go, ['build', '-tags=argo_test_bin', '-o', binary, './cmd/loomd'], {
       cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       env,
     });

@@ -98,11 +98,14 @@ test('BUG-02: destroyed RichMarkdownEditor ignores late promptDialog confirmatio
   assert.equal(slashRan, false, 'destroy() cancels pending slashTimer');
 });
 
-test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
-  const fnStart = source.indexOf('let mermaidPromise');
-  const fnEnd = source.indexOf('const darkTheme =', fnStart);
+test('F06: shared loadMermaidLibrary awaits ensureMediaKey before creating script, cleans failed script, and retries after error', async () => {
+  assert.match(source, /import \{ mediaURL, retryImageWithMediaKey \} from '\.\/page-key\.js'/);
+  assert.match(source, /import \{ renderMermaidSVG, mountNamespacedMermaidSVG \} from '\.\/chat-mermaid\.js'/);
+  const mermaidSrc = fs.readFileSync(new URL('../../js/chat-mermaid.js', import.meta.url), 'utf8');
+  const fnStart = mermaidSrc.indexOf('let mermaidLoadPromise = null;');
+  const fnEnd = mermaidSrc.indexOf('let zoomModalSeq =', fnStart);
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
-  const snippet = source.slice(fnStart, fnEnd);
+  const snippet = mermaidSrc.slice(fnStart, fnEnd).replace('export function loadMermaidLibrary()', 'function loadMermaidLibrary()');
 
   let currentMedia = '';
   let ensureCalls = 0;
@@ -133,19 +136,19 @@ test('F06: mermaidLibrary awaits ensureMediaKey before creating script, cleans f
       },
     }),
   });
-  const mermaidLibrary = vm.runInContext(`${snippet}\nmermaidLibrary;`, ctx);
+  const mermaidLibrary = vm.runInContext(`${snippet}\nloadMermaidLibrary;`, ctx);
 
-  // First attempt: ensureMediaKey resolves false -> script loads without ?mk= -> onerror removes script and clears mermaidPromise.
+  // First attempt: ensureMediaKey resolves false -> script loads without ?mk= -> onerror removes script and clears mermaidLoadPromise.
   const first = mermaidLibrary();
   await new Promise((r) => setImmediate(r));
   assert.equal(ensureCalls, 1);
   assert.equal(scripts.length, 1);
   assert.equal(scripts[0].src, '/api/files/mermaid.js');
   scripts[0].onerror();
-  await assert.rejects(first, /Mermaid 发行包加载失败/);
+  await assert.rejects(first, /Mermaid 组件加载失败/);
   assert.equal(scripts[0].removed, true, 'failed script element removed from head');
 
-  // Second attempt: mermaidPromise was cleared on rejection -> retries ensureMediaKey(), gets ?mk=, and resolves globalThis.mermaid.
+  // Second attempt: mermaidLoadPromise was cleared on rejection -> retries ensureMediaKey(), gets ?mk=, and resolves globalThis.mermaid.
   const second = mermaidLibrary();
   await new Promise((r) => setImmediate(r));
   assert.equal(ensureCalls, 2);

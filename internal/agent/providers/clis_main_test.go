@@ -9,12 +9,35 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/procid"
 	"loom/internal/testisolate"
 	"loom/internal/worktrees/protection"
 )
 
 func TestMain(m *testing.M) {
 	IgnoreOuterTermScopeForTest()
+	termScopeAncestorBoundary = func(pid int, start string) bool {
+		testOwner := os.Getenv("ARGO_GO_TEST_OWNER")
+		testScope := os.Getenv("ARGO_GO_TEST_SCOPE")
+		testHome := os.Getenv("LOOM_TEST_HOME")
+		if testOwner == "" && testScope == "" && testHome == "" {
+			return false
+		}
+		env, ok := procid.Env(pid, start, "ARGO_GO_TEST_OWNER", "ARGO_GO_TEST_SCOPE", "LOOM_TEST_HOME")
+		if !ok {
+			return false
+		}
+		if testOwner != "" && env["ARGO_GO_TEST_OWNER"] != testOwner {
+			return false
+		}
+		if testScope != "" && env["ARGO_GO_TEST_SCOPE"] != testScope {
+			return false
+		}
+		if testHome != "" && env["LOOM_TEST_HOME"] != testHome {
+			return false
+		}
+		return true
+	}
 	extraEnclosingWakerEnvKeys = []string{
 		"LOOM_TASK_TEST_RUNNER",
 		"TASK_TEST_EXECUTABLE",

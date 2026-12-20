@@ -2,6 +2,7 @@ package ptyd
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,5 +79,37 @@ func TestSpawnDaemonStripsLoomCallerEnv(t *testing.T) {
 				t.Fatalf("SpawnDaemon leaked caller identity env %q", line)
 			}
 		}
+	}
+}
+
+func TestSpawnDaemonCallsLeaveTerminalScope(t *testing.T) {
+	dir := t.TempDir()
+	doneOut := filepath.Join(dir, "done")
+	logPath := filepath.Join(dir, "ptyd.log")
+	fakeExe := filepath.Join(dir, "fake-argo")
+	if err := os.WriteFile(fakeExe, []byte("#!/bin/sh\n: > '"+doneOut+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := spawnLeaveTermScope
+	t.Cleanup(func() { spawnLeaveTermScope = orig })
+	var gotRole string
+	var gotArgs []string
+	spawnLeaveTermScope = func(cmd *exec.Cmd, role string) (string, string) {
+		gotRole = role
+		gotArgs = append([]string(nil), cmd.Args...)
+		return "", ""
+	}
+	if err := SpawnDaemon(fakeExe, logPath); err != nil {
+		t.Fatalf("SpawnDaemon: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(doneOut); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotRole != "ptyd" || len(gotArgs) != 2 || gotArgs[1] != "ptyd" {
+		t.Fatalf("spawnLeaveTermScope called with role=%q args=%v, want role=\"ptyd\" args=[..., \"ptyd\"]", gotRole, gotArgs)
 	}
 }
