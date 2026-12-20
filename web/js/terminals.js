@@ -1179,6 +1179,7 @@ class TerminalPane {
       // post-turn prompt suggestions.
       if (d === '\x1b[O' && (typeof document === 'undefined' || !document.hidden)
         && (this.chat?.active || this.el?.querySelector?.('.dq-composer') || (typeof document !== 'undefined' && this.el?.contains?.(document.activeElement)))) {
+        if (this.focusOutSent) this.restoreTerminalFocusReport();
         return;
       }
       if (d === '\x1b[O') this.focusOutSent = true;
@@ -1444,7 +1445,9 @@ class TerminalPane {
   }
   restoreTerminalFocusReport() {
     if (!this.focusOutSent || !this.info?.alive) return;
-    if (!this.term?._core?.coreService?.decPrivateModes?.sendFocus) {
+    // Wait until the xterm instance exists and replay has completed before clearing focusOutSent.
+    if (!this.term || this.syncing) return;
+    if (!this.term._core?.coreService?.decPrivateModes?.sendFocus) {
       this.focusOutSent = false;
       return;
     }

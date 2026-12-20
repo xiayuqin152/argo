@@ -188,7 +188,7 @@ test('Delivery quick-composer syncs on open, syncs on code-context-rendered, and
   const deliverySrc = readJS('delivery.js');
   const codeCtxSrc = readJS('code-context.js');
   const termsSrc = readJS('terminals.js');
-  assert.match(deliverySrc, /renderImages\(termId\);\s*renderCodeContexts\(\);\s*c\.sync\(\);/);
+  assert.match(deliverySrc, /renderImages\(termId\);\s*renderCodeContexts\(\);[\s\S]{0,120}c\.sync\(\);/);
   assert.match(deliverySrc, /bus\.on\('code-context-rendered'/);
   assert.match(deliverySrc, /onmousedown:\s*\(e\)\s*=>\s*e\.preventDefault\?\.\(\),\s*onclick:\s*\(\)\s*=>\s*toggleComposer/);
   assert.match(codeCtxSrc, /bus\.emit\('code-context-rendered',\s*\{\s*hostID:\s*p\.hostID,\s*id:\s*p\.id\s*\}\)/);

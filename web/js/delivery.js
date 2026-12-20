@@ -1047,7 +1047,13 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
   const own = hostID && typeof composers.bound === 'function' ? composers.bound(hostID) : composers;
   const have = own.get(termId);
   if (have && document.contains(have.el) && open !== true) { closeComposer(termId, hostID ? { hostID } : undefined); return true; }
-  if (have && document.contains(have.el)) { if (focus) have.ta.focus(); return true; }
+  if (have && document.contains(have.el)) {
+    if (focus) {
+      if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
+      have.ta.focus();
+    }
+    return true;
+  }
   if (hostID && typeof activeHostID === 'function' && hostID !== activeHostID()) {
     toast('请切到该终端所属主机再打开消息输入框', 'warn');
     return false;
@@ -1080,6 +1086,7 @@ export function toggleComposer(termId, open, { focus = true, compact = true, hos
   }
   renderImages(termId);
   renderCodeContexts();
+  if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
   c.sync();
   p.refit?.();
   c.grow();
@@ -1367,6 +1374,15 @@ function composer(p, compact) {
     const wantPh = show ? '' : basePlaceholder;
     if (ta.placeholder !== wantPh) ta.placeholder = wantPh;
   }
+  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+  function consumeGhostForCurrentStint() {
+    const card = app.agents.get(run);
+    const curStint = ghostStintKey || currentGhostStintKey(card);
+    if (curStint) ghostConsumedKey = curStint;
+    ghostSuggestion = '';
+    cancelGhostProbe(false);
+    syncGhost(card);
+  }
   function syncGhostProbe(card = app.agents.get(run)) {
     const curEngine = p.agent?.engine || engine;
     const hasHistory = !!(card?.state === 'done' || card?.state === 'seen' || card?.state === 'unread-done' || card?.lastReply || card?.reply);
@@ -1379,7 +1395,7 @@ function composer(p, compact) {
       cancelGhostProbe(card?.state === 'working' || card?.state === 'waiting' || !agentActive());
       return;
     }
-    const stintKey = `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+    const stintKey = currentGhostStintKey(card);
     if (stintKey === ghostStintKey) return;
     cancelGhostProbe(false);
     ghostStintKey = stintKey;
@@ -1389,7 +1405,7 @@ function composer(p, compact) {
     let attempt = 0;
     const probe = () => {
       ghostTimer = 0;
-      if (!el.isConnected || !agentActive() || ghostUnsupported || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
+      if (!el.isConnected || !agentActive() || ghostUnsupported || state.sending || ghostStintKey !== stintKey || ghostConsumedKey === stintKey || ghostSuggestion
         || (typeof document !== 'undefined' && document.hidden)) {
         if (!ghostSuggestion && ghostConsumedKey !== stintKey && ghostProbeDoneKey !== stintKey) ghostStintKey = '';
         return;
@@ -2013,7 +2029,11 @@ function composer(p, compact) {
   ta.addEventListener('compositionstart', () => syncGhost());
   ta.addEventListener('compositionend', () => syncGhost());
   ta.addEventListener('input', (e) => { grow(e); if (notice.textContent) notice.textContent = ''; if (notice.dataset.kind) notice.dataset.kind = ''; slashNote = ''; lookup(); keepDraft(); noteSlash(); if (!richStill()) hideRich(); resumeTyped(); syncGhost(); });
-  ta.addEventListener('focus', () => { if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } syncGhost(); });
+  ta.addEventListener('focus', () => {
+    if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; }
+    if (typeof document === 'undefined' || !document.hidden) p.restoreTerminalFocusReport?.();
+    syncGhost();
+  });
   ta.addEventListener('blur', () => { if (blurTimer) clearTimeout(blurTimer); blurTimer = setTimeout(() => { blurTimer = 0; hideList(); }, 100); });
   ta.addEventListener('keydown', (e) => {
     // The IME owns its candidate keys: no completion pick, send, close or
@@ -2119,7 +2139,10 @@ function composer(p, compact) {
   });
   const onGhostVis = () => {
     if (typeof document !== 'undefined' && document.hidden) cancelGhostProbe(false);
-    else sync();
+    else {
+      if (el.isConnected && agentActive()) p.restoreTerminalFocusReport?.();
+      sync();
+    }
   };
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onGhostVis);
   const view = { busy(busy) { el.setAttribute('aria-busy', String(busy)); sendBtn.disabled = busy; queueBtn.disabled = busy; laterBtn.disabled = busy; sync(); }, last: renderLast };

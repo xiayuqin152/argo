@@ -667,6 +667,7 @@ export class AgentChat {
     this.input.addEventListener('pointerdown', () => { this.draftCaret = null; });
     this.input.addEventListener('focus', () => {
       this.p.markSeen();
+      if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
@@ -914,8 +915,11 @@ export class AgentChat {
     this.onVisibility = () => {
       if (document.hidden) { this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
-        if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
-          this.pinToBottomAfterLayout({ immediate: true });
+        if (this.active && this.visible) {
+          this.p.restoreTerminalFocusReport?.();
+          if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+            this.pinToBottomAfterLayout({ immediate: true });
+          }
         }
         this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
@@ -4423,7 +4427,12 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    const curGhostStint = this.ghostStintKey || (this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '');
+    // Receipts can be dismissed or capped while the native boundary read is
+    // pending. Model switching and ghost-suggestion suppression must see the
+    // actual in-flight delivery BEFORE renderAttachments() -> updateComposer() runs.
+    const sending = this.sending ||= new Set();
+    sending.add(pending);
+    const curGhostStint = this.ghostStintKey || this.computeGhostStintKey(card);
     if (curGhostStint) this.ghostConsumedKey = curGhostStint;
     this.ghostSuggestion = '';
     this.cancelGhostProbe({ clearState: false });
@@ -4435,10 +4444,6 @@ export class AgentChat {
     let result, dispatched = false;
     let boundarySessionChanged = false;
     let boundaryDead = false;
-    // Receipts can be dismissed or capped while the native boundary read is
-    // pending. Model switching must still see the actual in-flight delivery.
-    const sending = this.sending ||= new Set();
-    sending.add(pending);
     try {
       // A clean quote names a location on disk. Reject a stale range
       // before submitting it, including after a draft or file was reopened.
@@ -6757,6 +6762,9 @@ export class AgentChat {
       this.ghostStintKey = '';
     }
   }
+  computeGhostStintKey(card = this.currentCard()) {
+    return this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '';
+  }
   syncGhostSuggestionProbe(card = this.currentCard()) {
     const engine = this.currentEngine();
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
@@ -6776,7 +6784,7 @@ export class AgentChat {
       this.cancelGhostProbe({ clearState: card?.state === 'working' || card?.state === 'waiting' || this.isDead() || !this.identity && !this.unboundWritable });
       return;
     }
-    const stintKey = `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}`;
+    const stintKey = this.computeGhostStintKey(card);
     if (stintKey === this.ghostStintKey) return;
     this.cancelGhostProbe({ clearState: false });
     this.ghostStintKey = stintKey;
@@ -6789,7 +6797,7 @@ export class AgentChat {
       this.ghostRetryTimer = null;
       if (this.disposed || !this.active || this.ghostUnsupported || this.ghostStintKey !== stintKey
         || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
-        || (typeof document !== 'undefined' && document.hidden)) {
+        || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
         if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
         return;
       }
