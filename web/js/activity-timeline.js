@@ -10,8 +10,8 @@ import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { contextOf } from './contexts.js';
 import { modal, toast, registerDialog, menuOpen } from './ui.js';
-import { isImeOwned } from './ime.js';
-import { captureFocusTarget, restoreFocus } from './focus.js';
+import { isImeOwned, createImeGuard, bindImeGuard } from './ime.js';
+import { focusableElements, captureFocusTarget, restoreFocus } from './focus.js';
 import { beginNavigation } from './navigation.js';
 import { openFileView } from './file-view.js';
 import {
@@ -22,6 +22,7 @@ import {
 const PAGE_SIZE = 200; // 一次渲染的最大行数，超出本地分页，避免长列表卡顿
 let overlay = null, headEl = null, listEl = null, moreLocalBtn = null, moreRemoteBtn = null, summaryEl = null;
 let wsSelEl = null, runSelEl = null, customEl = null, clearBtn = null;
+let searchEl = null, searchIme = null, onSearchDebounced = null, searchJustEndedComposing = false;
 const chipEls = new Map();
 let open = false, loading = false, loadSeq = 0, abortCtl = null, dialog = null;
 let openTargetSeq = 0, sourcesSeq = 0, sourcesAbortCtl = null, sourcesInFlight = false;
@@ -189,11 +190,23 @@ function customInputs() {
 }
 
 function buildChrome() {
+  onSearchDebounced = debounce((val) => { state.q = val; scheduleReload(); }, 200);
+  searchIme = typeof createImeGuard === 'function' ? createImeGuard() : null;
   const q = h('input.at-search', {
     type: 'search', placeholder: '关键字：摘要、路径、Agent 名', 'aria-label': '按关键字过滤活动',
     value: state.q, spellcheck: 'false',
-    oninput: debounce((e) => { state.q = e.target.value; scheduleReload(); }, 200),
+    oninput: (e) => {
+      if (e?.isComposing || searchIme?.composing) return;
+      onSearchDebounced(e.target.value);
+    },
   });
+  if (searchIme && typeof bindImeGuard === 'function') bindImeGuard(q, searchIme);
+  q.addEventListener?.('compositionend', () => {
+    searchJustEndedComposing = true;
+    Promise.resolve().then(() => { searchJustEndedComposing = false; });
+    onSearchDebounced(q.value);
+  });
+  searchEl = q;
   // 选项在每次 render 时按已加载事件刷新（打开瞬间 items 还是空的）。
   wsSelEl = h('select.at-select', { 'aria-label': '按工作区过滤',
     onchange: (e) => { state.ws = e.target.value; state.run = ''; scheduleReload(); } });
@@ -284,9 +297,29 @@ function syncSelects() {
 const scheduleReload = debounce(() => { if (!open) return; shown = PAGE_SIZE; load(); }, 120);
 
 function onKey(e) {
-  if (!open || !dialog?.isTop() || menuOpen() || e.defaultPrevented || e.key !== 'Escape' || isImeOwned(e)) return;
-  e.preventDefault(); e.stopPropagation();
-  closeTimeline();
+  if (!open || !dialog?.isTop() || menuOpen() || e.defaultPrevented) return;
+  if (searchIme?.ownsKeyDown?.(e) || isImeOwned(e)) return;
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    if (searchJustEndedComposing) { searchJustEndedComposing = false; return; }
+    if (searchEl && (document.activeElement === searchEl || e.target === searchEl) && (searchEl.value || state.q)) {
+      onSearchDebounced?.cancel?.();
+      scheduleReload.cancel?.();
+      searchEl.value = '';
+      state.q = '';
+      scheduleReload();
+      return;
+    }
+    closeTimeline();
+    return;
+  }
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const focusables = typeof focusableElements === 'function' ? focusableElements(overlay) : [];
+    if (!focusables.length) { e.preventDefault(); e.stopPropagation(); overlay.focus(); return; }
+    const i = focusables.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) { e.preventDefault(); e.stopPropagation(); focusables[focusables.length - 1].focus(); }
+    else if (!e.shiftKey && (i < 0 || i >= focusables.length - 1)) { e.preventDefault(); e.stopPropagation(); focusables[0].focus(); }
+  }
 }
 
 function workspaceMap() {
@@ -433,6 +466,9 @@ export function closeTimeline({ restore = true } = {}) {
   sourcesInFlight = false;
   abortCtl?.abort();
   abortCtl = null;
+  onSearchDebounced?.cancel?.();
+  searchIme?.reset?.();
+  searchJustEndedComposing = false;
   document.removeEventListener('keydown', onKey, true);
   dialog?.remove();
   dialog = null;

@@ -9,7 +9,7 @@ test('Spec #1 & #2: compact drawers z-index/Settings shade guard, ui.js cross-ho
   const appCss = readCSS('app.css');
   assert.match(appCss, /#main\.compact-panels :is\(#sidebar, #files\)\s*\{\s*position:\s*absolute;\s*top:\s*0;\s*bottom:\s*0;\s*z-index:\s*20;/);
   assert.match(appCss, /\.panel-shade:not\(\[hidden\]\)\s*\{\s*position:\s*absolute;\s*inset:\s*0;\s*z-index:\s*19;/);
-  assert.match(readCSS('activity-timeline.css'), /#activity-timeline\s*\{\s*position:\s*absolute;\s*inset:\s*0;\s*z-index:\s*25;/);
+  assert.match(readCSS('activity-timeline.css'), /#activity-timeline\s*\{\s*position:\s*fixed;\s*inset:\s*0;\s*z-index:\s*860;/);
   assert.match(readJS('overview.js'), /\.panel-shade:not\(\[hidden\]\)/);
 
   const mainSrc = readJS('main.js');

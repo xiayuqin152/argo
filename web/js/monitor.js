@@ -13,7 +13,7 @@ import { activeHostID, pageHostID, hostDirectory, sameHostID } from './host-clie
 import { register } from './commands.js';
 import { registerDialog, menuOpen } from './ui.js';
 import { isImeOwned } from './ime.js';
-import { FOCUSABLE, captureFocusTarget, restoreFocus } from './focus.js';
+import { FOCUSABLE, focusableElements, captureFocusTarget, restoreFocus } from './focus.js';
 import { createChart } from './chart.js';
 import { subscribeHostMetrics } from './hostmetrics.js';
 import { hostResources } from './hostres.js';
@@ -315,7 +315,7 @@ export function openMonitor(tabId = 'machine') {
       },
     }, t.label)))
     : null;
-  const box = h('section.monitor-panel', { role: 'dialog', 'aria-modal': 'false', 'aria-label': '监控', tabindex: '-1' },
+  const box = h('section.monitor-panel', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '监控', tabindex: '-1' },
     h('header.monitor-head', h('h2', '监控'), hostTitle, tabBar, h('span.monitor-fill'), hostSel, closeBtn),
     body);
   const dialog = registerDialog({
@@ -336,7 +336,14 @@ export function openMonitor(tabId = 'machine') {
   const offResources = bus.on('hostres', refreshChoices);
   const onKey = (e) => {
     if (!dialog.isTop() || menuOpen() || isImeOwned(e)) return;
-    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); closeMonitor(); }
+    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); closeMonitor(); return; }
+    if (e.key === 'Tab' && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const items = focusableElements(root);
+      if (!items.length) { e.preventDefault(); e.stopPropagation(); box.focus(); return; }
+      const i = items.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); e.stopPropagation(); items[items.length - 1].focus(); }
+      else if (!e.shiftKey && (i < 0 || i >= items.length - 1)) { e.preventDefault(); e.stopPropagation(); items[0].focus(); }
+    }
   };
   const prev = document.activeElement;
   document.addEventListener('keydown', onKey, true);

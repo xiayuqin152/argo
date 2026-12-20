@@ -137,15 +137,26 @@ export async function openForkDialog(run = currentRun(), { mode = '', target = n
 // The fork runs; only the mark on its source failed (FT34-04).
 async function retryHandOff(run, to, error, hostID = activeHostID()) {
   const hostApi = apiFor(hostID);
-  for (let msg = error; ;) {
-    const again = await modal({ title: '原 Agent 未能标为已交接', center: true, body: h('p', msg), buttons: [{ label: '不用了', value: false }, { label: '重试', primary: true, value: true }] });
-    if (!again || !to) return;
-    try {
-      await hostApi.markHanded(run, to);
-      if (activeHostID() === hostID) bus.emit('agents-changed');
-      toast('原 Agent 已标为已交接');
-      return;
-    } catch (e) { msg = '未能标为已交接：' + e.message; }
+  const originHost = activeHostID();
+  let hostSwitched = false;
+  const offHost = typeof bus?.on === 'function' ? bus.on('host', () => { hostSwitched = true; }) : null;
+  try {
+    for (let msg = error; ;) {
+      if (hostSwitched || activeHostID() !== originHost) return;
+      const again = await modal({ title: '原 Agent 未能标为已交接', center: true, body: h('p', msg), buttons: [{ label: '不用了', value: false }, { label: '重试', primary: true, value: true }] });
+      if (!again || !to || hostSwitched || activeHostID() !== originHost) return;
+      try {
+        await hostApi.markHanded(run, to);
+        if (activeHostID() === hostID) bus.emit('agents-changed');
+        toast('原 Agent 已标为已交接');
+        return;
+      } catch (e) {
+        msg = '未能标为已交接：' + e.message;
+        if (hostSwitched || activeHostID() !== originHost) { toast(msg, 'err'); return; }
+      }
+    }
+  } finally {
+    offHost?.();
   }
 }
 

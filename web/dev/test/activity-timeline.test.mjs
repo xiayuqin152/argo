@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createDOM } from './support/overlay-dom.mjs';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import * as model from '../../js/activity-timeline-model.js';
 
 const source = fs.readFileSync(new URL('../../js/activity-timeline.js', import.meta.url), 'utf8');
@@ -104,7 +105,8 @@ function createHarness() {
   let navSeq = 0;
 
   const context = {
-    document, window, Node, AbortController, Date, Set, Map,
+    document, window, Node, AbortController, Date, Set, Map, Promise,
+    getComputedStyle: dom.getComputedStyle,
     h,
     icon: (name) => h('span.i', name),
     bus,
@@ -126,6 +128,10 @@ function createHarness() {
     },
     menuOpen: () => isMenuOpen,
     isImeOwned: (e) => !!(e && (e.isComposing || e.keyCode === 229)),
+    createImeGuard,
+    bindImeGuard,
+    focusableElements: (root) => [...(root?.querySelectorAll?.('a[href], button, input, select, textarea, [tabindex]') || [])]
+      .filter((el) => !el.disabled && !el.hidden && (el.offsetParent === undefined || el.offsetParent !== null) && (el.getAttribute('tabindex') === null || el.tabIndex >= 0)),
     captureFocusTarget: (el) => (el ? { tag: el.tagName } : null),
     restoreFocus: (el, target) => { restoredCalls.push([el, target]); el?.focus?.(); },
     openFileView: (arg) => ({ arg }),
