@@ -339,18 +339,27 @@ func resolveExistingControlSocket(dir string) (dialPath, canonicalSock string, o
 		return "", "", false, statErr
 	}
 	canonicalSock = canonicalStatePath(rawSock)
-	dialPath, err = paths.ResolveSocketPath(rawSock)
-	if err != nil {
-		return "", "", false, err
+	if len(rawSock) <= paths.SocketPathLimit() {
+		dialPath, err = paths.ResolveSocketPath(rawSock)
+		if err != nil {
+			return "", "", false, err
+		}
+		return dialPath, canonicalSock, true, nil
 	}
-	if dialPath != rawSock {
-		if _, statErr := os.Stat(dialPath); errors.Is(statErr, os.ErrNotExist) {
-			if alt, altErr := paths.ResolveSocketPath(canonicalSock); altErr == nil {
-				if _, altStat := os.Stat(alt); altStat == nil {
-					dialPath = alt
-				}
+	if len(canonicalSock) <= paths.SocketPathLimit() {
+		if alt, altErr := paths.ResolveSocketPath(canonicalSock); altErr == nil && alt == canonicalSock {
+			if _, altStat := os.Stat(alt); altStat == nil {
+				return alt, canonicalSock, true, nil
 			}
 		}
+	}
+	// os.Stat(rawSock) == nil already proved canonicalSock and its parent dir
+	// exist on disk, so EnsureSocketPath only ensures the short temp alias
+	// symlink to that existing canonical directory without creating any absent
+	// candidate state directory.
+	dialPath, err = paths.EnsureSocketPath(canonicalSock)
+	if err != nil {
+		return "", "", false, err
 	}
 	return dialPath, canonicalSock, true, nil
 }

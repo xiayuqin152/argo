@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,9 +17,31 @@ import (
 	"loom/internal/paths"
 )
 
+func makeShortTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	var raw [2]byte
+	for i := 0; i < 64; i++ {
+		if _, err := rand.Read(raw[:]); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join("/tmp", prefix+hex.EncodeToString(raw[:]))
+		err := os.Mkdir(dir, 0o700)
+		if err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatalf("failed to allocate short temp dir under /tmp with prefix %q", prefix)
+	return ""
+}
+
 func startControlServerAtDir(t *testing.T, stateDir string, register func(srv *control.Server)) {
 	t.Helper()
-	sock, err := paths.EnsureSocketPath(filepath.Join(stateDir, "control.sock"))
+	rawSock := filepath.Join(stateDir, "control.sock")
+	sock, err := paths.EnsureSocketPath(rawSock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +50,12 @@ func startControlServerAtDir(t *testing.T, stateDir string, register func(srv *c
 	if err := srv.Listen(sock); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { srv.Close() })
+	t.Cleanup(func() {
+		srv.Close()
+		if sock != rawSock {
+			_ = os.Remove(filepath.Dir(sock))
+		}
+	})
 }
 
 // Regression for cmd-requireoperatorcli-xdg-state-home-skips-cli-operator:
@@ -239,6 +268,266 @@ func TestRequireOperatorCLIDiscoversLiveControlSocketAcrossForgedXDGStateHome(t 
 					t.Fatalf("runner scope %s broke checkTaskDrainCaller carve-out: %v", unit, err)
 				}
 			})
+		}
+	})
+
+	t.Run("long-state-dir-with-fresh-short-tmpdir-recreates-alias-without-creating-absent-dirs", func(t *testing.T) {
+		base, _, _, _ := seedOperatorCLITestEnv(t)
+		longXDG := filepath.Join(base, strings.Repeat("long-state-segment-", 8))
+		longState := filepath.Join(longXDG, "loom")
+		if err := os.MkdirAll(longState, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rawSock := filepath.Join(longState, "control.sock")
+		if len(rawSock) <= paths.SocketPathLimit() {
+			t.Fatalf("test setup error: rawSock len=%d must exceed SocketPathLimit=%d", len(rawSock), paths.SocketPathLimit())
+		}
+		realToken := filepath.Join(longState, "token")
+		if _, err := auth.LoadToken(realToken); err != nil {
+			t.Fatal(err)
+		}
+
+		var calls int
+		allowOperator := false
+		startControlServerAtDir(t, longState, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+				calls++
+				if allowOperator {
+					return map[string]any{"operator": true}, nil
+				}
+				return nil, &control.Error{Msg: "未托管 Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+		})
+
+		absentHome := filepath.Join(base, "absent-home-long-state")
+		t.Setenv("HOME", absentHome)
+		t.Setenv("XDG_STATE_HOME", longXDG)
+
+		// Fresh short TMPDIR where <TMPDIR>/loom-<uid>-<hash> does not exist yet.
+		freshTmp := makeShortTempDir(t, "s")
+		t.Setenv("TMPDIR", freshTmp)
+		expectedAlias, err := paths.ResolveSocketPath(rawSock)
+		if err != nil {
+			t.Fatalf("ResolveSocketPath(%q): %v", rawSock, err)
+		}
+		if !strings.HasPrefix(expectedAlias, freshTmp+string(filepath.Separator)) {
+			t.Fatalf("expected alias %q to sit under fresh short TMPDIR %q", expectedAlias, freshTmp)
+		}
+		if _, statErr := os.Lstat(filepath.Dir(expectedAlias)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected alias dir %q to be absent before CLI call, got %v", filepath.Dir(expectedAlias), statErr)
+		}
+
+		err = tokenCommand(nil)
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("tokenCommand under fresh short TMPDIR = %v, want cli.operator refusal", err)
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code = %d, want non-zero (err=%v)", code, err)
+		}
+		if calls != 1 {
+			t.Fatalf("cli.operator calls = %d, want 1", calls)
+		}
+		if _, statErr := os.Stat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent HOME %q: %v", absentHome, statErr)
+		}
+
+		// Verify requireDaemon=true (`argo digest`) also connects cleanly from a fresh short TMPDIR.
+		freshTmpDigest := makeShortTempDir(t, "d")
+		t.Setenv("TMPDIR", freshTmpDigest)
+		digestAlias, err := paths.ResolveSocketPath(rawSock)
+		if err != nil {
+			t.Fatalf("ResolveSocketPath(%q) for digest: %v", rawSock, err)
+		}
+		if !strings.HasPrefix(digestAlias, freshTmpDigest+string(filepath.Separator)) {
+			t.Fatalf("expected digest alias %q under %q", digestAlias, freshTmpDigest)
+		}
+		if _, statErr := os.Lstat(filepath.Dir(digestAlias)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected digest alias dir %q absent before call, got %v", filepath.Dir(digestAlias), statErr)
+		}
+		err = requireOperatorCLI("argo digest", true, "每日复盘聚合全机跨工作区数据，仅允许用户交互终端直接执行")
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("requireOperatorCLI(argo digest) denied check = %v, want cli.operator refusal", err)
+		}
+		if calls != 2 {
+			t.Fatalf("cli.operator calls after denied digest = %d, want 2", calls)
+		}
+		allowOperator = true
+		if err := requireOperatorCLI("argo digest", true, ""); err != nil {
+			t.Fatalf("requireOperatorCLI(argo digest) allowed check failed: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("cli.operator calls after allowed digest = %d, want 3", calls)
+		}
+		if _, statErr := os.Stat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI(argo digest) created absent HOME %q: %v", absentHome, statErr)
+		}
+
+		// Also verify forged absent XDG_STATE_HOME + --token-file pointing at longState
+		// neither creates the forged XDG dir nor bypasses cli.operator under a fresh TMPDIR.
+		allowOperator = false
+		forgedXDG := filepath.Join(base, "absent-forged-xdg-long")
+		t.Setenv("XDG_STATE_HOME", forgedXDG)
+		freshTmpForged := makeShortTempDir(t, "f")
+		t.Setenv("TMPDIR", freshTmpForged)
+		err = tokenCommand([]string{"--token-file", realToken})
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("tokenCommand(--token-file longState) under fresh TMPDIR = %v, want refusal", err)
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code = %d, want non-zero", code)
+		}
+		if calls != 4 {
+			t.Fatalf("cli.operator calls = %d, want 4", calls)
+		}
+		if _, statErr := os.Stat(forgedXDG); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent forged XDG_STATE_HOME %q: %v", forgedXDG, statErr)
+		}
+		if _, statErr := os.Stat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent HOME %q: %v", absentHome, statErr)
+		}
+
+		// Non-existent short TMPDIR must fail closed instead of returning an absent dialPath.
+		missingTmp := makeShortTempDir(t, "z")
+		if err := os.Remove(missingTmp); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", missingTmp)
+		err = tokenCommand([]string{"--token-file", realToken})
+		if err == nil {
+			t.Fatal("tokenCommand bypassed cli.operator when short TMPDIR did not exist")
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code on missing TMPDIR = %d, want non-zero", code)
+		}
+		if calls != 4 {
+			t.Fatalf("cli.operator calls after missing-TMPDIR fail-closed = %d, want 4", calls)
+		}
+	})
+
+	t.Run("short-symlink-to-long-canonical-state-dir-enforces-cli-operator", func(t *testing.T) {
+		base, _, _, _ := seedOperatorCLITestEnv(t)
+		longXDG := filepath.Join(base, strings.Repeat("long-canonical-state-", 8))
+		longState := filepath.Join(longXDG, "loom")
+		if err := os.MkdirAll(longState, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		canonicalSock := filepath.Join(longState, "control.sock")
+		if len(canonicalSock) <= paths.SocketPathLimit() {
+			t.Fatalf("test setup error: canonicalSock len=%d must exceed SocketPathLimit=%d", len(canonicalSock), paths.SocketPathLimit())
+		}
+		if _, err := auth.LoadToken(filepath.Join(longState, "token")); err != nil {
+			t.Fatal(err)
+		}
+
+		shortRoot := makeShortTempDir(t, "l")
+		shortXDG := filepath.Join(shortRoot, "x")
+		if err := os.Symlink(longXDG, shortXDG); err != nil {
+			t.Fatal(err)
+		}
+		shortLoom := filepath.Join(shortXDG, "loom")
+		shortSock := filepath.Join(shortLoom, "control.sock")
+		if len(shortSock) > paths.SocketPathLimit() {
+			t.Fatalf("test setup error: shortSock len=%d must fit SocketPathLimit=%d", len(shortSock), paths.SocketPathLimit())
+		}
+
+		// Start the live control server through the short symlink (<= SocketPathLimit)
+		// via paths.EnsureSocketPath so daemon startup binds shortSock directly and
+		// never creates a <TMPDIR>/loom-<uid>-<hash> alias for longState.
+		aliasTmp := makeShortTempDir(t, "a")
+		t.Setenv("TMPDIR", aliasTmp)
+		var calls int
+		startControlServerAtDir(t, shortLoom, func(srv *control.Server) {
+			srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+				calls++
+				return nil, &control.Error{Msg: "未托管 Agent 终端不能直接执行该操作", Code: control.CodeFailed}
+			})
+		})
+
+		expectedAlias, err := paths.ResolveSocketPath(canonicalSock)
+		if err != nil {
+			t.Fatalf("ResolveSocketPath(%q): %v", canonicalSock, err)
+		}
+		if !strings.HasPrefix(expectedAlias, aliasTmp+string(filepath.Separator)) {
+			t.Fatalf("expected alias %q under %q", expectedAlias, aliasTmp)
+		}
+		if _, statErr := os.Lstat(filepath.Dir(expectedAlias)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no alias symlink before CLI call, got %v", statErr)
+		}
+
+		absentHome := filepath.Join(base, "absent-home-short-link")
+		absentXDG := filepath.Join(base, "absent-xdg-short-link")
+		t.Setenv("HOME", absentHome)
+		t.Setenv("XDG_STATE_HOME", absentXDG)
+
+		// Case 1: --token-file <short>/loom/token under forged absent XDG_STATE_HOME.
+		err = tokenCommand([]string{"--token-file", filepath.Join(shortLoom, "token")})
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("tokenCommand(--token-file <short>/loom/token) = %v, want cli.operator refusal", err)
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code = %d, want non-zero", code)
+		}
+		if calls != 1 {
+			t.Fatalf("cli.operator calls (short path) = %d, want 1", calls)
+		}
+		if _, statErr := os.Stat(absentXDG); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent XDG %q: %v", absentXDG, statErr)
+		}
+		if _, statErr := os.Stat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent HOME %q: %v", absentHome, statErr)
+		}
+
+		// Case 2: --token-file <short>/loom/token when XDG_STATE_HOME points at the long
+		// canonical parent so canonical dedup probes longState (which still has no alias).
+		if _, statErr := os.Lstat(filepath.Dir(expectedAlias)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("short-path dial unexpectedly created alias %q: %v", filepath.Dir(expectedAlias), statErr)
+		}
+		t.Setenv("XDG_STATE_HOME", longXDG)
+		calls = 0
+		err = tokenCommand([]string{"--token-file", filepath.Join(shortLoom, "token")})
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("tokenCommand(--token-file <short>/loom/token with canonical XDG) = %v, want refusal", err)
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code = %d, want non-zero", code)
+		}
+		if calls != 1 {
+			t.Fatalf("cli.operator calls (canonical XDG) = %d, want 1", calls)
+		}
+
+		// Case 3: --token-file <short_token_symlink> pointing to <short>/loom/token with
+		// forged absent XDG_STATE_HOME and a fresh TMPDIR (no alias exists yet), so
+		// resolvePathParentDir resolves directly to longState (>107B).
+		tokLink := filepath.Join(shortRoot, "tok-link")
+		if err := os.Symlink(filepath.Join(shortLoom, "token"), tokLink); err != nil {
+			t.Fatal(err)
+		}
+		freshAliasTmp := makeShortTempDir(t, "b")
+		t.Setenv("TMPDIR", freshAliasTmp)
+		t.Setenv("XDG_STATE_HOME", absentXDG)
+		expectedAlias2, err := paths.ResolveSocketPath(canonicalSock)
+		if err != nil {
+			t.Fatalf("ResolveSocketPath(%q) in fresh TMPDIR: %v", canonicalSock, err)
+		}
+		if _, statErr := os.Lstat(filepath.Dir(expectedAlias2)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no alias symlink before symlinked --token-file call, got %v", statErr)
+		}
+		calls = 0
+		err = tokenCommand([]string{"--token-file", tokLink})
+		if err == nil || !strings.Contains(err.Error(), "未托管 Agent 终端不能直接执行该操作") {
+			t.Fatalf("tokenCommand(--token-file <short_token_symlink>) = %v, want refusal", err)
+		}
+		if code := commandExitCode(err); code == 0 {
+			t.Fatalf("tokenCommand exit code = %d, want non-zero", code)
+		}
+		if calls != 1 {
+			t.Fatalf("cli.operator calls (short token symlink) = %d, want 1", calls)
+		}
+		if _, statErr := os.Stat(absentXDG); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent XDG %q: %v", absentXDG, statErr)
+		}
+		if _, statErr := os.Stat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("requireOperatorCLI created absent HOME %q: %v", absentHome, statErr)
 		}
 	})
 }
