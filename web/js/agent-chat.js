@@ -567,7 +567,10 @@ export class AgentChat {
     this.ghostUnsupported = false;
     this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
     this.ghostTextEl = h('span.chat-ghost-text');
-    this.ghostBadgeEl = h('kbd.chat-ghost-badge', '→ / Tab');
+    this.ghostBadgeEl = h('kbd.chat-ghost-badge', {
+      onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
+      onclick: (e) => { e.preventDefault?.(); e.stopPropagation?.(); this.acceptGhostSuggestion(); },
+    }, 'Tab');
     this.ghostOverlay = h('div.chat-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, this.ghostTextEl, this.ghostBadgeEl);
     this.inputWrap = h('div.chat-input-wrap', this.input, this.ghostOverlay);
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
@@ -652,6 +655,12 @@ export class AgentChat {
         && !this.editingComment && this.navigation.panel.hidden) {
         e.preventDefault();
         this.stopBtn.click();
+        return;
+      }
+      if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented
+        && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
+        && !this.editingComment && this.navigation.panel.hidden && this.dismissGhostSuggestion()) {
+        e.preventDefault();
         return;
       }
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -6802,6 +6811,7 @@ export class AgentChat {
     const show = this.isGhostVisible(card);
     const text = show ? this.ghostSuggestion : '';
     if (this.ghostTextEl.textContent !== text) this.ghostTextEl.textContent = text;
+    if (this.ghostBadgeEl) this.ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
     if (this.ghostOverlay.hidden !== !show) this.ghostOverlay.hidden = !show;
     const baseHint = this.basePlaceholder || '描述目标，或输入 / 使用命令…';
     const wantPlaceholder = show ? '' : baseHint;
@@ -7042,6 +7052,14 @@ export class AgentChat {
     } else {
       runProbe();
     }
+  }
+  dismissGhostSuggestion() {
+    if (!this.isGhostVisible()) return false;
+    this.ghostConsumedKey = this.ghostStintKey;
+    this.ghostSuggestion = '';
+    this.cancelGhostProbe({ clearState: false });
+    this.syncGhostOverlay();
+    return true;
   }
   acceptGhostSuggestion() {
     if (!this.isGhostVisible()) return false;

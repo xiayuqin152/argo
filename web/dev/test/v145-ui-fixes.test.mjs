@@ -196,6 +196,35 @@ test('Post-turn ghost suggestion: probes idle turn, hides during IME/typing, res
   const rightEv = f.chat.input.event('keydown', { key: 'ArrowRight' });
   assert.equal(rightEv.defaultPrevented, true);
   assert.equal(f.chat.input.value, '继续部署到测试环境');
+
+  // Next turn: Escape dismisses ghost suggestion for the current turn without filling;
+  // and on a subsequent turn, clicking the Tab badge fills the suggestion into composer.
+  f.chat.input.value = '';
+  f.card.state = 'working';
+  f.chat.updateComposer();
+  f.card.state = 'done';
+  f.card.stateStartedAt = '2026-12-20T10:08:00Z';
+  f.setSuggestion('检查日志输出');
+  f.chat.updateComposer();
+  await f.flushTimer();
+  assert.equal(f.chat.ghostOverlay.hidden, false);
+  assert.match(f.chat.ghostBadgeEl.title, /检查日志输出/);
+  const escEv = f.chat.input.event('keydown', { key: 'Escape' });
+  assert.equal(escEv.defaultPrevented, true);
+  assert.equal(f.chat.ghostOverlay.hidden, true);
+  assert.equal(f.chat.input.value, '');
+
+  f.card.state = 'working';
+  f.chat.updateComposer();
+  f.card.state = 'done';
+  f.card.stateStartedAt = '2026-12-20T10:12:00Z';
+  f.setSuggestion('运行回归用例并核对结果');
+  f.chat.updateComposer();
+  await f.flushTimer();
+  assert.equal(f.chat.ghostOverlay.hidden, false);
+  f.chat.ghostBadgeEl.event('click');
+  assert.equal(f.chat.input.value, '运行回归用例并核对结果');
+  assert.equal(f.chat.ghostOverlay.hidden, true);
 });
 
 test('trackFields dynamically respects [data-draft="off"] toggled on receipt containers', () => {

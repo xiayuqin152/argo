@@ -1183,7 +1183,10 @@ function composer(p, compact) {
     'aria-label': `给 ${target} 的消息`, 'aria-autocomplete': 'list', 'aria-controls': lb.id, 'aria-expanded': 'false', spellcheck: 'false',
   });
   const ghostTextEl = h('span.dq-ghost-text');
-  const ghostBadgeEl = h('kbd.dq-ghost-badge', '→ / Tab');
+  const ghostBadgeEl = h('kbd.dq-ghost-badge', {
+    onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
+    onclick: (e) => { e.preventDefault?.(); e.stopPropagation?.(); acceptGhost(); },
+  }, 'Tab');
   const ghostOverlay = h('div.dq-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, ghostTextEl, ghostBadgeEl);
   // The last sent message stays visible until the next send (or a manual
   // collapse): time, its first lines, whether it carried a reference, and the
@@ -1372,11 +1375,12 @@ function composer(p, compact) {
     const show = isGhostVisible(card);
     const text = show ? ghostSuggestion : '';
     if (ghostTextEl.textContent !== text) ghostTextEl.textContent = text;
+    ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
     if (ghostOverlay.hidden !== !show) ghostOverlay.hidden = !show;
     const wantPh = show ? '' : basePlaceholder;
     if (ta.placeholder !== wantPh) ta.placeholder = wantPh;
   }
-  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
+  const currentGhostStintKey = (card = app.agents.get(run)) => `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}|${String(card?.lastReply || card?.reply || '').slice(-48)}`;
   function consumeGhostForCurrentStint() {
     const card = app.agents.get(run);
     const curStint = ghostStintKey || currentGhostStintKey(card);
@@ -1434,13 +1438,13 @@ function composer(p, compact) {
     };
     ghostTimer = setTimeout(probe, delays[attempt++]);
   }
-  function consumeGhostForCurrentStint() {
-    const card = app.agents.get(run);
-    const curStint = ghostStintKey || `${id}|${run}|${card?.stateStartedAt || card?.stateAt || ''}`;
-    if (curStint) ghostConsumedKey = curStint;
+  function dismissGhost() {
+    if (!isGhostVisible()) return false;
+    ghostConsumedKey = ghostStintKey;
     ghostSuggestion = '';
     cancelGhostProbe(false);
-    syncGhost(card);
+    syncGhost();
+    return true;
   }
   function acceptGhost() {
     if (!isGhostVisible()) return false;
@@ -2060,7 +2064,7 @@ function composer(p, compact) {
       return;
     }
     const k = M.composerKey(e, { isMac });
-    if (k === 'close') { e.preventDefault(); e.stopPropagation(); closeComposer(id, { hostID }); }
+    if (k === 'close') { e.preventDefault(); e.stopPropagation(); if (!dismissGhost()) closeComposer(id, { hostID }); }
     else if (k === 'send' || k === 'queue') { e.preventDefault(); e.stopPropagation(); send(k === 'queue' ? 'queue' : 'auto'); }
     else if (k === 'steer') { e.preventDefault(); e.stopPropagation(); interject(); }
     else if (k === 'newline') e.stopPropagation();
