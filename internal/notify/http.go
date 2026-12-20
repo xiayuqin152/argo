@@ -225,14 +225,22 @@ func (s *Service) SetTargets(publicURL *string, reqs []TargetRequest) (TargetsVi
 	}
 	// Runs last: a removed, disabled or re-pointed target drops its warning.
 	defer s.healthChanged(true)
+	var dones []<-chan struct{}
+	// Registered before Unlock so dropped workers finish and sources start after
+	// the lock is free.
+	defer func() {
+		waitWorkers(dones)
+		s.ensureSources()
+	}()
 	s.mu.Lock()
-	// Registered before Unlock so the sources start after the lock is free.
-	defer s.ensureSources()
 	defer s.mu.Unlock()
-	return s.setTargetsLocked(publicURL, reqs)
+	var v TargetsView
+	var err error
+	v, dones, err = s.setTargetsLocked(publicURL, reqs)
+	return v, err
 }
 
-func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (TargetsView, error) {
+func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (TargetsView, []<-chan struct{}, error) {
 	existing := map[string]Target{}
 	for _, t := range s.cfg.Targets {
 		existing[t.ID] = t
@@ -242,7 +250,7 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 	if publicURL != nil {
 		base := strings.TrimSpace(*publicURL)
 		if err := validPublicURL(base); err != nil {
-			return TargetsView{}, badRequest{err}
+			return TargetsView{}, nil, badRequest{err}
 		}
 		next.PublicURL = strings.TrimRight(base, "/")
 	}
@@ -250,42 +258,42 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 	for i, req := range reqs {
 		name := strings.TrimSpace(req.Name)
 		if name == "" {
-			return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标缺少名称", i+1)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标缺少名称", i+1)}
 		}
 		if len([]rune(name)) > maxName {
-			return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标的名称过长（上限 %d 字符）", i+1, maxName)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标的名称过长（上限 %d 字符）", i+1, maxName)}
 		}
 		if req.Kind != KindLark && req.Kind != KindJSON {
-			return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标的类型必须是 lark 或 json", i+1)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标的类型必须是 lark 或 json", i+1)}
 		}
 		rawURL := strings.TrimSpace(req.URL)
 		if err := validTargetURL(rawURL); err != nil {
-			return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标：%w", i+1, err)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标：%w", i+1, err)}
 		}
 		old, isOld := existing[req.ID]
 		id := req.ID
 		if id == "" {
 			id = newID()
 			if id == "" {
-				return TargetsView{}, errors.New("无法生成目标 id")
+				return TargetsView{}, nil, errors.New("无法生成目标 id")
 			}
 		} else if !validID(id) {
-			return TargetsView{}, badRequest{fmt.Errorf("目标 id %q 无效", id)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("目标 id %q 无效", id)}
 		}
 		if seen[id] {
-			return TargetsView{}, badRequest{fmt.Errorf("目标 id %q 重复", id)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("目标 id %q 重复", id)}
 		}
 		if foreign[id] {
-			return TargetsView{}, badRequest{fmt.Errorf("目标 id %q 属于更新版本的 Argo 写入的目标，换一个 id", id)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("目标 id %q 属于更新版本的 Argo 写入的目标，换一个 id", id)}
 		}
 		seen[id] = true
 		if isPush(old) {
-			return TargetsView{}, badRequest{errors.New("手机通知由设备注册接口管理")}
+			return TargetsView{}, nil, badRequest{errors.New("手机通知由设备注册接口管理")}
 		}
 		events := req.Events
 		if events == nil {
 			if !isOld {
-				return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标没有选择事件", i+1)}
+				return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标没有选择事件", i+1)}
 			}
 			events = old.Events
 		}
@@ -298,7 +306,7 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 			}
 		}
 		if err := validateEvents(events, newer...); err != nil {
-			return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标：%w", i+1, err)}
+			return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标：%w", i+1, err)}
 		}
 		t := Target{ID: id, Name: name, Kind: req.Kind, URL: rawURL, Events: append([]string{}, events...)}
 		for _, e := range newer {
@@ -311,7 +319,7 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 		}
 		if req.Secret != nil {
 			if len(*req.Secret) > maxSecret {
-				return TargetsView{}, badRequest{fmt.Errorf("第 %d 个目标的密文过长（上限 %d 字节）", i+1, maxSecret)}
+				return TargetsView{}, nil, badRequest{fmt.Errorf("第 %d 个目标的密文过长（上限 %d 字节）", i+1, maxSecret)}
 			}
 			t.Secret = *req.Secret
 		} else if isOld {
@@ -344,10 +352,10 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 		}
 	}
 	if err := s.flushOutbox(); err != nil {
-		return TargetsView{}, err
+		return TargetsView{}, nil, err
 	}
 	if err := writeConfig(s.opts.ConfigFile, next); err != nil {
-		return TargetsView{}, err
+		return TargetsView{}, nil, err
 	}
 	prev := s.cfg.Targets
 	s.cfg = next
@@ -390,18 +398,21 @@ func (s *Service) setTargetsLocked(publicURL *string, reqs []TargetRequest) (Tar
 			s.removed[t.ID] = removedTarget{t: t, index: i, until: now.Add(schedule.UndoWindow)}
 		}
 	}
-	if err := s.droppedTargetsLocked(keep); err != nil {
+	dones, err := s.droppedTargetsLocked(keep)
+	if err != nil {
 		persistErrors = append(persistErrors, err)
 	}
 	v := s.viewLocked()
-	return v, errors.Join(persistErrors...)
+	return v, dones, errors.Join(persistErrors...)
 }
 
 // droppedTargetsLocked stops the workers of removed targets and forgets
 // their records and last result. The removed target id may be reused by a
 // later target, and a host must never replay an old message to a new
-// destination that merely occupies the same id. The caller holds s.mu.
-func (s *Service) droppedTargetsLocked(keep map[string]bool) error {
+// destination that merely occupies the same id. The caller holds s.mu and
+// must wait on the returned done channels only after releasing s.mu (and never
+// from inside a stopped worker goroutine).
+func (s *Service) droppedTargetsLocked(keep map[string]bool) ([]<-chan struct{}, error) {
 	foreign := s.cfg.foreignIDs()
 	drop := false
 	var err error
@@ -425,16 +436,19 @@ func (s *Service) droppedTargetsLocked(keep map[string]bool) error {
 		err = s.persistOutboxLocked()
 	}
 	s.outboxMu.Unlock()
+	var dones []<-chan struct{}
 	for id := range s.runtime {
 		if !keep[id] {
-			s.stopWorkerLocked(id)
+			if done := s.stopWorkerLocked(id); done != nil {
+				dones = append(dones, done)
+			}
 			delete(s.runtime, id)
 		}
 	}
 	if err != nil {
 		s.wakeAllTargetsLocked()
 	}
-	return err
+	return dones, err
 }
 
 // removedTarget is one target a PUT dropped, kept for 撤销 until until.
@@ -550,8 +564,12 @@ func (s *Service) ExportTargetOptions() []TargetOptions {
 // the same lock as SetTargets. A target this host does not have is an error:
 // it cannot be created without its address.
 func (s *Service) ImportTargetOptions(in []TargetOptions) error {
+	var dones []<-chan struct{}
+	defer func() {
+		waitWorkers(dones)
+		s.ensureSources()
+	}()
 	s.mu.Lock()
-	defer s.ensureSources()
 	defer s.mu.Unlock()
 	reqs := make([]TargetRequest, 0, len(s.cfg.Targets))
 	for _, t := range s.cfg.Targets {
@@ -573,7 +591,8 @@ func (s *Service) ImportTargetOptions(in []TargetOptions) error {
 		reqs[i].Events = o.Events
 		reqs[i].IncludeBody, reqs[i].OnlyWhenAway, reqs[i].Enabled = &o.IncludeBody, &o.OnlyWhenAway, &o.Enabled
 	}
-	_, err := s.setTargetsLocked(nil, reqs)
+	var err error
+	_, dones, err = s.setTargetsLocked(nil, reqs)
 	return err
 }
 

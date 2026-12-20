@@ -164,10 +164,12 @@ type targetRuntime struct {
 	fails   int
 	failKey string
 	// stop ends this target's one long-lived delivery worker; wake asks it
-	// to re-read the outbox (a new record, a manual retry, a config change).
+	// to re-read the outbox (a new record, a manual retry, a config change);
+	// done closes when that worker goroutine exits.
 	// They are guarded by Service.mu, not mu.
 	stop chan struct{}
 	wake chan struct{}
+	done chan struct{}
 }
 
 // AgentSource reports states and their notification evidence from the Agent
@@ -388,9 +390,11 @@ func (s *Service) Close() {
 	s.once.Do(func() {
 		s.cancel()
 		s.mu.Lock()
-		for id, rt := range s.runtime {
-			s.stopWorkerLocked(id)
-			rt.stop = nil
+		dones := make([]<-chan struct{}, 0, len(s.runtime))
+		for id := range s.runtime {
+			if done := s.stopWorkerLocked(id); done != nil {
+				dones = append(dones, done)
+			}
 		}
 		s.mu.Unlock()
 		s.sourceMu.Lock()
@@ -402,6 +406,7 @@ func (s *Service) Close() {
 				stop()
 			}
 		}
+		waitWorkers(dones)
 		s.workers.Wait()
 		if s.opts.APNS != nil {
 			s.opts.APNS.http.CloseIdleConnections()

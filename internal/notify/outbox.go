@@ -633,7 +633,9 @@ func (s *Service) wakeAllTargetsLocked() {
 
 // startWorkerLocked starts the target's single delivery worker. The caller
 // holds s.mu. One worker per target keeps its messages ordered; there is
-// never one goroutine per message.
+// never one goroutine per message. Each worker instance gets fresh
+// stop/wake/done channels so a stopping worker cannot race with a replacement
+// worker started for the same target ID.
 func (s *Service) startWorkerLocked(id string) {
 	rt := s.runtime[id]
 	if rt == nil || rt.stop != nil || s.ctx.Err() != nil {
@@ -641,23 +643,42 @@ func (s *Service) startWorkerLocked(id string) {
 	}
 	stop := make(chan struct{})
 	wake := make(chan struct{}, 1)
-	rt.stop, rt.wake = stop, wake
+	done := make(chan struct{})
+	rt.stop, rt.wake, rt.done = stop, wake, done
 	s.workers.Add(1)
 	go func() {
+		defer close(done)
 		defer s.workers.Done()
-		s.runTarget(id, stop, wake)
+		s.runTarget(id, rt, stop, wake)
 	}()
 }
 
-func (s *Service) stopWorkerLocked(id string) {
+// stopWorkerLocked signals the target's active delivery worker to stop and
+// clears its channels so a replacement worker starts with fresh stop/wake/done
+// handles. It returns a channel that closes when that worker exits (or nil if
+// no worker was running). Callers must release s.mu before waiting on the
+// returned channel because the worker acquires s.mu in nextDelivery,
+// deliverRecord, and forgetInvalidPush.
+func (s *Service) stopWorkerLocked(id string) <-chan struct{} {
 	rt := s.runtime[id]
-	if rt != nil && rt.stop != nil {
-		close(rt.stop)
-		rt.stop, rt.wake = nil, nil
+	if rt == nil || rt.stop == nil {
+		return nil
+	}
+	stop, done := rt.stop, rt.done
+	rt.stop, rt.wake, rt.done = nil, nil, nil
+	close(stop)
+	return done
+}
+
+func waitWorkers(dones []<-chan struct{}) {
+	for _, done := range dones {
+		if done != nil {
+			<-done
+		}
 	}
 }
 
-func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{}) {
+func (s *Service) runTarget(id string, rt *targetRuntime, stop <-chan struct{}, wake <-chan struct{}) {
 	timer := time.NewTimer(time.Hour)
 	if !timer.Stop() {
 		<-timer.C
@@ -671,7 +692,7 @@ func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{
 			return
 		default:
 		}
-		rec, wait, _ := s.nextDelivery(id)
+		rec, wait, _ := s.nextDeliveryForWorker(id, rt, stop)
 		if rec == "" {
 			if wait <= 0 {
 				select {
@@ -705,7 +726,14 @@ func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{
 			}
 			continue
 		}
-		if err := s.deliverRecord(id, rec); err != nil {
+		if err := s.deliverRecordForWorker(id, rec, rt, stop); err != nil {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
+			}
 			// A failed pre-attempt write leaves the record due. Avoid a busy
 			// loop while storage is unavailable; the next poll flushes it.
 			timer.Reset(s.opts.OutboxPoll)
@@ -725,7 +753,23 @@ func (s *Service) runTarget(id string, stop <-chan struct{}, wake <-chan struct{
 // An empty id with positive wait sleeps up to OutboxPoll (for a delayed retry,
 // an unexpired pending record on a disabled target, or a failed dirty flush).
 func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, active bool) {
+	return s.nextDeliveryForWorker(id, nil, nil)
+}
+
+func (s *Service) nextDeliveryForWorker(id string, expectedRT *targetRuntime, stop <-chan struct{}) (rec string, wait time.Duration, active bool) {
 	s.mu.RLock()
+	if stop != nil {
+		select {
+		case <-stop:
+			s.mu.RUnlock()
+			return "", 0, false
+		default:
+		}
+		if rt := s.runtime[id]; rt == nil || rt != expectedRT || rt.stop != stop {
+			s.mu.RUnlock()
+			return "", 0, false
+		}
+	}
 	var t Target
 	found := false
 	for _, candidate := range s.cfg.Targets {
@@ -741,6 +785,13 @@ func (s *Service) nextDelivery(id string) (rec string, wait time.Duration, activ
 	now := s.now()
 	s.outboxMu.Lock()
 	defer s.outboxMu.Unlock()
+	if stop != nil {
+		select {
+		case <-stop:
+			return "", 0, false
+		default:
+		}
+	}
 	if s.outboxReadOnly {
 		return "", 0, t.Enabled
 	}
@@ -804,8 +855,20 @@ func (s *Service) findRecordLocked(target, id string) *OutboxRecord {
 // through nextAttempt). It holds the target mutex for the whole attempt so
 // messages of one target stay ordered and the rate budget is exact, then
 // outboxMu for the record updates.
-func (s *Service) deliverRecord(id, recID string) (resultErr error) {
+func (s *Service) deliverRecord(id, recID string) error {
+	return s.deliverRecordForWorker(id, recID, nil, nil)
+}
+
+func (s *Service) deliverRecordForWorker(id, recID string, expectedRT *targetRuntime, stop <-chan struct{}) (resultErr error) {
 	s.mu.RLock()
+	if stop != nil {
+		select {
+		case <-stop:
+			s.mu.RUnlock()
+			return nil
+		default:
+		}
+	}
 	var target Target
 	found := false
 	for _, t := range s.cfg.Targets {
@@ -815,7 +878,7 @@ func (s *Service) deliverRecord(id, recID string) (resultErr error) {
 		}
 	}
 	rt := s.runtime[id]
-	if !found || !target.Enabled || rt == nil {
+	if !found || !target.Enabled || rt == nil || (stop != nil && (rt != expectedRT || rt.stop != stop)) {
 		s.mu.RUnlock()
 		return nil
 	}
@@ -833,6 +896,14 @@ func (s *Service) deliverRecord(id, recID string) (resultErr error) {
 	now := s.now()
 	rt.prune(now, s.opts.RateWindow)
 	s.outboxMu.Lock()
+	if stop != nil {
+		select {
+		case <-stop:
+			s.outboxMu.Unlock()
+			return nil
+		default:
+		}
+	}
 	rec := s.findRecordLocked(id, recID)
 	if rec == nil || rec.Status != outboxPending {
 		s.outboxMu.Unlock()
