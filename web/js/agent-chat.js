@@ -6654,11 +6654,17 @@ export class AgentChat {
     if (restoreFocus && !this.disposed) this.focus();
   }
   dismissInlineCard() {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     this.inlineCardHost.hidden = true;
     this.inlineCardHost.replaceChildren();
   }
   showInlineCard(kind, title, rows, actions = []) {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     const closeBtn = h('button.icon-btn.chat-inline-card-close', {
       type: 'button', 'aria-label': '关闭卡片', title: '关闭',
@@ -6772,8 +6778,13 @@ export class AgentChat {
       && (!this.p?.hostID || this.p.hostID !== activeHostID() || typeof hasCap !== 'function' || hasCap(CAP.terminalDialog));
     if (!canProbeDialog) return;
     const context = this.sessionContext();
-    Promise.resolve(this.api.terminalDialog(this.p.id)).then((res) => {
-      if (this.disposed || !this.sameSession(context)) return;
+    const ctl = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+    this.inlineDialogProbe = ctl;
+    const probeToken = this.inlineDialogToken;
+    Promise.resolve(this.api.terminalDialog(this.p.id, ctl.signal)).then((res) => {
+      if (this.inlineDialogProbe !== ctl) return;
+      this.inlineDialogProbe = null;
+      if (this.disposed || this.inlineDialogToken !== probeToken || this.inlineCardHost?.hidden || !this.sameSession(context)) return;
       const menu = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
       if (!menu) return;
       const acts = h('div.chat-inline-acts');
@@ -6801,8 +6812,10 @@ export class AgentChat {
               this.notice.textContent = `已选择「${label}」`;
               this.refreshTerminalCardAfterDialog(context);
               this.poll();
+              if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') clearTimeout(this.inlineDialogPollTimer);
               if (typeof setTimeout === 'function') {
-                setTimeout(() => {
+                this.inlineDialogPollTimer = setTimeout(() => {
+                  this.inlineDialogPollTimer = 0;
                   if (!this.disposed && this.sameSession(context)) {
                     bus.emit('agents-changed');
                     this.poll();
@@ -6829,7 +6842,9 @@ export class AgentChat {
         acts,
       ];
       this.showInlineCard('terminal-dialog', '终端确认选项', bodyNodes);
-    }, () => {});
+    }, () => {
+      if (this.inlineDialogProbe === ctl) this.inlineDialogProbe = null;
+    });
   }
   async cancelTerminalDialog() {
     if (this.disposed || typeof this.api?.cancelTerminalDialog !== 'function') {
@@ -7147,6 +7162,8 @@ export class AgentChat {
     if (!saveDraft) this.dropDraft = true;
     this.cancelGhostProbe({ clearState: true });
     this.dialogProbe?.abort(); this.dialogProbe = null;
+    this.inlineDialogProbe?.abort?.(); this.inlineDialogProbe = null;
+    if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') { clearTimeout(this.inlineDialogPollTimer); this.inlineDialogPollTimer = 0; }
     if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
     if (this.localQueueTimer) { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
