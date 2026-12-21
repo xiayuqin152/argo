@@ -380,3 +380,43 @@ test('Unmanaged working Claude session on legacy remote host queues follow-up me
   assert.match(failedItem.failed, /消息没有发送/);
   assert.doesNotMatch(failedItem.failed, /常用命令没有发送/);
 });
+
+test('showTerminalDialogCard probes /dialog even when card.state is done and renders clickable Yes/No options for unhooked /model dialogs', async () => {
+  const f = createChatFixture();
+  const answered = [];
+  f.chat.api = {
+    ...f.chat.api,
+    switchModel: async () => ({ switched: false, message: 'PreModelSwitch hook 需要确认，请在终端中完成模型切换' }),
+    terminalDialog: async () => ({
+      open: true,
+      engine: 'claude',
+      menu: {
+        prompt: 'Switch model?',
+        detail: 'A PreModelSwitch hook asked you to confirm',
+        options: ['Yes, switch to claude-sonnet-5-5', 'No, go back'],
+        highlighted: 0,
+        fingerprint: 'fp-model-1',
+      },
+    }),
+    answerTerminalDialog: async (id, body) => {
+      answered.push({ id, body });
+      return { sent: true };
+    },
+  };
+  await f.chat.switchClaudeModelInPlace('claude-sonnet-5-5', f.card);
+  await new Promise((r) => setImmediate(r));
+  const findButtons = (node, out = []) => {
+    if (!node) return out;
+    if (String(node.selector || '').startsWith('button') && node.dataset?.askRole === 'opt') out.push(node);
+    for (const c of node.children || []) findButtons(c, out);
+    return out;
+  };
+  const optBtns = findButtons(f.chat.inlineCardHost);
+  assert.equal(optBtns.length, 2, 'renders both Yes and No buttons inside ChatUI inline card');
+  assert.equal(optBtns[0].children[0], 'Yes, switch to claude-sonnet-5-5');
+  await optBtns[0].onclick();
+  assert.equal(answered.length, 1);
+  assert.equal(answered[0].body.fingerprint, 'fp-model-1');
+  assert.equal(answered[0].body.index, 0);
+  assert.equal(f.chat.inlineCardHost.hidden, true, 'dismisses inline dialog card once answered');
+});

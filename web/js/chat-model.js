@@ -387,7 +387,12 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
         });
       }
     } catch (err) {
-      if (chat.sameSession(context)) chat.failedModelSwitch = { context, agent: agent || cardNow, model: picked };
+      if (chat.sameSession(context)) {
+        chat.failedModelSwitch = { context, agent: agent || cardNow, model: picked };
+        if (err?.code === 'dialog' || err?.code === 'dialog_enter') {
+          chat.showTerminalDialogCard?.({ message: err.message || '终端当前存在待确认对话框，请在下方选择或取消。' });
+        }
+      }
       throw err;
     }
     if (!current()) return;
@@ -395,6 +400,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
       chat.notice.textContent = res.message
         ? `模型未切换：${res.message}`
         : `未能确认切换到 ${picked}，请检查终端输出`;
+      if (isClaude) chat.showTerminalDialogCard?.({ message: res.message || `请在下方确认或取消切换到 ${picked}` });
       return;
     }
     if (chat.failedModelSwitch?.context.identity === context.identity) chat.failedModelSwitch = null;
