@@ -1752,6 +1752,12 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 		}
 	}
 	if promptBelowIdx >= 0 {
+		if lastChoiceIdx < 0 {
+			if claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank) {
+				return ModelSwitchPromptConsent
+			}
+			return ModelSwitchPromptNone
+		}
 		if !activeHidesPromptComposerBox(lines, lastChoiceIdx, promptBelowIdx) {
 			return ModelSwitchPromptNone
 		}
@@ -1776,7 +1782,7 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 		hasYNPrompt = true
 		hasConfirmFooter = true
 	}
-	if hasCredits && lastChoiceIdx >= 0 {
+	if hasCredits && (lastChoiceIdx >= 0 || claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank)) {
 		return ModelSwitchPromptConsent
 	}
 	if hasHookAsk && (hasYes || hasNo) {

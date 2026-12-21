@@ -311,6 +311,10 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 			break
 		}
 		norm := normalizeDialogLine(lines[i])
+		if isBoxBorder(lines[i]) || isTopBoxBorder(lines[i]) || isInterruptBanner(trimmed) ||
+			isModelSwitchReceipt(norm) || isClaudeTranscriptRow(lines[i], trimmed) {
+			break
+		}
 		if !isDialogFooterContinuation(norm) {
 			if footerStart < 0 && footerLimit == lastNonBlank && isClaudeBottomStatusRow(trimmed) {
 				continue
