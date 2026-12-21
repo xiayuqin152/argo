@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"loom/internal/agent/store"
+	"loom/internal/control"
 	"loom/internal/hostres"
+	"loom/internal/paths"
+	"loom/internal/procid"
 )
 
 // v1.25 item 3: background tasks share a global concurrency limit (default
@@ -63,7 +68,7 @@ const (
 	DefaultUpstreamErrors   = 5
 	DefaultUpstreamSessions = 3
 	DefaultUpstreamHold     = 10 * time.Minute
-	// taskStartupGrace keeps a just-created task counted while its runner is
+	// taskStartupGrace keeps a just-dispatched task counted while its runner is
 	// being spawned (the runner publishes its PID under the task lock).
 	taskStartupGrace = 2 * time.Second
 )
@@ -147,8 +152,8 @@ type TaskUsage struct {
 }
 
 // readTaskUsage is replaced by tests.
-var readTaskUsage = func() (TaskUsage, error) {
-	u, err := hostres.ReadUsage()
+var readTaskUsage = func(ctx context.Context) (TaskUsage, error) {
+	u, err := hostres.ReadUsageContext(ctx)
 	if err != nil {
 		return TaskUsage{}, err
 	}
@@ -276,6 +281,9 @@ type admission struct {
 }
 
 func (a *admission) upstreamStatus() (UpstreamGate, error) {
+	if !a.limits.Upstream {
+		return UpstreamGate{Allowed: true, Mode: UpstreamOpen, Limit: a.limits.Total}, nil
+	}
 	if !a.upstreamRead {
 		a.upstreamRead = true
 		gate, err := upstreamGate()
@@ -291,7 +299,7 @@ func (a *admission) upstreamStatus() (UpstreamGate, error) {
 	return *a.upstream, nil
 }
 
-func (a *admission) hold(active []TaskMeta, t TaskMeta) (reason, message string, err error) {
+func (a *admission) hold(ctx context.Context, active []TaskMeta, t TaskMeta) (reason, message string, err error) {
 	if t.NotBefore != nil && time.Now().Before(*t.NotBefore) {
 		return QueueBackoff, fmt.Sprintf("上游中断，%s 后自动续跑（第 %d/%d 次）", t.NotBefore.Local().Format("15:04:05"), t.AutoRound, t.AutoLimit), nil
 	}
@@ -305,14 +313,14 @@ func (a *admission) hold(active []TaskMeta, t TaskMeta) (reason, message string,
 	if gate.Mode == UpstreamRecovery && len(active) >= gate.Limit {
 		return QueueUpstream, gate.Reason, nil
 	}
-	return a.gate()
+	return a.gate(ctx)
 }
 
 // gate is the machine-wide part of admission, shared by tasks and checks:
 // the load (when tasks.maxLoad is on), then the sampled CPU and memory, then
 // the spacing after the last admission (a load that is still low may not
 // show it yet).
-func (a *admission) gate() (reason, message string, err error) {
+func (a *admission) gate(ctx context.Context) (reason, message string, err error) {
 	upstream, err := a.upstreamStatus()
 	if err != nil {
 		return "", "", err
@@ -334,8 +342,11 @@ func (a *admission) gate() (reason, message string, err error) {
 	}
 	if a.limits.MaxCPU > 0 || a.limits.MaxMem > 0 {
 		if !a.usageRead {
+			usage, uerr := readTaskUsage(ctx)
+			if err := ctx.Err(); err != nil {
+				return "", "", err
+			}
 			a.usageRead = true
-			usage, uerr := readTaskUsage()
 			if uerr != nil {
 				a.usageErr = uerr
 			} else {
@@ -453,11 +464,26 @@ func taskQueueCloneLimits(l TaskLimits) TaskLimits {
 
 // LoadTaskLimits reads the "tasks" section; a missing section is the default.
 func LoadTaskLimits() (TaskLimits, error) {
-	out := defaultTaskLimits()
 	path, err := ConfigPath()
 	if err != nil {
-		return out, err
+		return defaultTaskLimits(), err
 	}
+	return loadTaskLimitsFromPath(path)
+}
+
+func loadTaskLimitsForCaller(caller drainCallerScope) (TaskLimits, error) {
+	if !caller.restricted || !caller.hasEnclosingEnv {
+		return LoadTaskLimits()
+	}
+	path, err := configPathFromEnv(caller.enclosingConfig, caller.enclosingHome)
+	if err != nil {
+		return defaultTaskLimits(), err
+	}
+	return loadTaskLimitsFromPath(path)
+}
+
+func loadTaskLimitsFromPath(path string) (TaskLimits, error) {
+	out := defaultTaskLimits()
 	info, statErr := os.Stat(path)
 	if errors.Is(statErr, os.ErrNotExist) {
 		taskLimitsCache.Lock()
@@ -631,6 +657,14 @@ func parseTaskLimits(path string, raw json.RawMessage) (TaskLimits, error) {
 // lock in the tasks directory and returns its release. Closing the file drops
 // the flock; the caller must keep it only for the critical section.
 func lockQueue() (release func(), err error) {
+	f, err := flockQueue(".queue.lock", syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+func flockQueue(name string, mode int) (*os.File, error) {
 	dir, err := TasksDir()
 	if err != nil {
 		return nil, err
@@ -638,12 +672,12 @@ func lockQueue() (release func(), err error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, ".queue.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), mode)
 		if !errors.Is(err, syscall.EINTR) {
 			break
 		}
@@ -652,7 +686,7 @@ func lockQueue() (release func(), err error) {
 		f.Close()
 		return nil, err
 	}
-	return func() { f.Close() }, nil
+	return f, nil
 }
 
 // withQueueLock runs fn under lockQueue.
@@ -675,7 +709,7 @@ func taskActive(t TaskMeta, now time.Time) bool {
 	if taskOwnerAlive(t) {
 		return true
 	}
-	return now.Sub(t.Created) < taskStartupGrace
+	return now.Sub(taskStartupTime(t)) < taskStartupGrace
 }
 
 func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
@@ -688,26 +722,404 @@ func activeTasks(tasks []TaskMeta, now time.Time) []TaskMeta {
 	return active
 }
 
+// drainCallerScope captures the calling process's verified task/Agent boundary
+// resolved before acquiring .queue.lock (keeping lock hierarchy intact).
+// Unaffiliated operators, loomd serve, finishing runners, and queue wakers
+// have restricted=false and drain the full queue with their own environment.
+// Restricted/team-scoped background tasks and interactive Agents may only
+// admit/spawn in-scope queued tasks (within autonomy cap and team), wake the
+// host queue waker ONLY for their own in-scope time-held queued tasks (via
+// loomd serve's task.wake-queue RPC when live, or a sanitized reparented
+// runner-scoped waker when offline with a verified enclosing env), and have
+// dangerous hijack env vars stripped plus enclosing XDG_CONFIG_HOME/HOME/PATH
+// restored from procid.Env.
+type drainCallerScope struct {
+	restricted      bool
+	runnerSource    *TaskMeta
+	kernelVerified  bool
+	capLevel        string
+	team            taskTeamAuth
+	taskID          string
+	taskFamilyID    string
+	hasTaskTeam     bool
+	taskTeam        string
+	hasEnclosingEnv bool
+	enclosingEnv    map[string]string
+	enclosingConfig string
+	enclosingHome   string
+	enclosingPath   string
+}
+
+func isTrustedActiveEndedRunnerSelf(self int) (bool, error) {
+	if os.Getenv(envTaskID) != "" || os.Getenv("LOOM_RUN_ID") != "" {
+		return false, nil
+	}
+	if cgroupTask(self) != "" {
+		return false, nil
+	}
+	peerRuns, err := agentRunsFromPeer(self, true)
+	if err != nil {
+		return false, err
+	}
+	if len(peerRuns) > 0 {
+		return false, nil
+	}
+	owners, err := verifiedTaskCapOwners(self)
+	if err != nil {
+		return false, err
+	}
+	if len(owners) == 0 {
+		return false, nil
+	}
+	selfStart := ProcessStart(self)
+	for _, o := range owners {
+		if o.pid != self || !o.entry.ended {
+			return false, nil
+		}
+		isCheckRunner := o.entry.checkActive && o.entry.runnerPID == self && (selfStart == "" || o.entry.runnerStart == selfStart)
+		isMutRunner := o.entry.mutationActive && o.entry.mutationRunnerPID == self && (selfStart == "" || o.entry.mutationRunnerStart == selfStart)
+		if !isCheckRunner && !isMutRunner {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func resolveDrainCaller() (drainCallerScope, error) {
+	id, err := CallerIdentityReadOnly()
+	if err != nil {
+		return drainCallerScope{}, err
+	}
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return drainCallerScope{}, err
+	}
+	restricted := teamAuth.scoped || id.TaskID != "" || id.RunID != "" || (id.Limit != "" && id.Limit != AutonomyFull)
+	if !restricted {
+		return drainCallerScope{}, nil
+	}
+	// A trusted ended-task check/mutation runner itself (os.Getpid() == RunnerPID,
+	// outside any argo-task-* scope and with no LOOM_* caller vars or enclosing
+	// Agent run) may drain the full queue; its child check/mutation commands have
+	// pid != RunnerPID (plus argo-task-* cgroup and LOOM_TASK_ID) and remain capped.
+	if trusted, terr := isTrustedActiveEndedRunnerSelf(os.Getpid()); terr != nil {
+		return drainCallerScope{}, terr
+	} else if trusted {
+		return drainCallerScope{}, nil
+	}
+	scope := drainCallerScope{
+		restricted:     true,
+		kernelVerified: teamAuth.scoped,
+		capLevel:       id.Limit,
+		team:           teamAuth,
+		taskID:         id.TaskID,
+	}
+	if id.TaskID != "" {
+		if t, rerr := ReadTaskReadOnly(id.TaskID); rerr == nil {
+			scope.hasTaskTeam = true
+			scope.taskTeam = t.Team
+			scope.taskFamilyID = firstNonEmpty(t.TaskID, t.ID)
+			if !scope.team.scoped {
+				scope.team = taskTeamAuth{run: t.Run, scoped: true}
+			}
+		} else if !errors.Is(rerr, os.ErrNotExist) {
+			return drainCallerScope{}, rerr
+		}
+	} else if id.RunID != "" && !scope.team.scoped {
+		scope.team = taskTeamAuth{run: id.RunID, scoped: true}
+	}
+
+	enclosingKeys := enclosingWakerKeys()
+	applyEnclosingEnv := func(env map[string]string) {
+		scope.hasEnclosingEnv = true
+		scope.enclosingEnv = env
+		scope.enclosingConfig = env["XDG_CONFIG_HOME"]
+		scope.enclosingHome = env["HOME"]
+		scope.enclosingPath = env["PATH"]
+	}
+	self := os.Getpid()
+	ancestors := collectPeerAncestors(self)
+	for _, a := range ancestors {
+		if a.pid == self {
+			continue
+		}
+		if a.wrapperRun == "" && a.runnerID == "" {
+			continue
+		}
+		env, ok := procid.Env(a.pid, a.start, enclosingKeys...)
+		if !ok {
+			return drainCallerScope{}, fmt.Errorf("无法读取上层进程 %d 的配置环境", a.pid)
+		}
+		applyEnclosingEnv(env)
+		break
+	}
+	if !scope.hasEnclosingEnv {
+		if owners, _, lerr := taskCapIdx.lookup(self, true); lerr == nil {
+			for _, o := range owners {
+				if o.pid == self {
+					continue
+				}
+				start := ProcessStart(o.pid)
+				if start == "" {
+					continue
+				}
+				if env, ok := procid.Env(o.pid, start, enclosingKeys...); ok {
+					applyEnclosingEnv(env)
+					break
+				}
+			}
+		}
+	}
+	if !scope.hasEnclosingEnv {
+		if ancInfo, cerr := callerAncestors(self); cerr == nil {
+			ancByPID := make(map[int]int, len(ancInfo))
+			for i, p := range ancInfo {
+				ancByPID[p.PID] = i
+			}
+			scopeCandidates := collectTermScopeCandidates(self, ancByPID)
+			for _, c := range scopeCandidates {
+				if c.wrapperRun == "" {
+					continue
+				}
+				env, ok := procid.Env(c.info.PID, c.info.Start, enclosingKeys...)
+				if !ok {
+					return drainCallerScope{}, fmt.Errorf("无法读取上层进程 %d 的配置环境", c.info.PID)
+				}
+				applyEnclosingEnv(env)
+				break
+			}
+			if !scope.hasEnclosingEnv && id.RunID != "" {
+				if rt, rerr := readWrapperProcessCached(id.RunID); rerr == nil && rt.alive() {
+					for _, c := range scopeCandidates {
+						if c.info.PID == rt.PID && c.info.Start == rt.ProcessStart {
+							if env, ok := procid.Env(c.info.PID, c.info.Start, enclosingKeys...); ok {
+								applyEnclosingEnv(env)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if !scope.hasEnclosingEnv {
+		stateDir, stateErr := paths.StateDir()
+		canonState := ""
+		if stateErr == nil && stateDir != "" {
+			canonState = canonicalPath(stateDir)
+		}
+		tryVerifiedProcessEnv := func(pid int, wantStart string, checkArgv func([]string) bool) bool {
+			if pid <= 1 || pid == self || wantStart == "" || canonState == "" {
+				return false
+			}
+			info, ok := procid.Stat(pid)
+			if !ok || info.Start != wantStart || !checkArgv(info.Argv) {
+				return false
+			}
+			env, ok := procid.Env(pid, wantStart, enclosingKeys...)
+			if !ok {
+				return false
+			}
+			ancState, err := stateDirFromEnv(env)
+			if err != nil || canonicalPath(ancState) != canonState {
+				return false
+			}
+			applyEnclosingEnv(env)
+			return true
+		}
+		if id.TaskID != "" {
+			if t, rerr := ReadTaskReadOnly(id.TaskID); rerr == nil && t.RunnerPID > 1 && t.RunnerStart != "" {
+				tryVerifiedProcessEnv(t.RunnerPID, t.RunnerStart, func(argv []string) bool {
+					rid, ok := taskRunnerArgv(argv)
+					return ok && rid == id.TaskID
+				})
+			}
+		}
+		if !scope.hasEnclosingEnv && id.RunID != "" {
+			if rt, rerr := readWrapperProcessCached(id.RunID); rerr == nil && rt.alive() {
+				tryVerifiedProcessEnv(rt.PID, rt.ProcessStart, func(argv []string) bool {
+					run, ok := agentWrapperRun(argv)
+					return ok && run == id.RunID
+				})
+			}
+		}
+	}
+	return scope, nil
+}
+
+func (c *drainCallerScope) canDrainTask(t TaskMeta) bool {
+	if c == nil || !c.restricted {
+		return true
+	}
+	if c.capLevel != "" && c.capLevel != AutonomyFull {
+		if t.Autonomy == "" || !ValidAutonomy(t.Autonomy) || !autonomyWithin(t.Autonomy, c.capLevel) {
+			return false
+		}
+	}
+	if err := c.team.authorizeRun("task", t.ID, t.Run); err != nil {
+		return false
+	}
+	if c.hasTaskTeam && t.Run == "" && t.Team != c.taskTeam {
+		return false
+	}
+	if c.taskID != "" && t.Run == "" && c.taskTeam == "" {
+		if t.ID != c.taskID &&
+			(t.ParentTaskID == nil || *t.ParentTaskID != c.taskID) &&
+			(c.taskFamilyID == "" || t.TaskID != c.taskFamilyID) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasQueuedTasks() bool {
+	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil {
+		return false
+	}
+	for _, t := range tasks {
+		if t.Status == TaskQueued && !t.Ended() && t.BlockedReason == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// drainQueueAfterRunner drains the queue when a `task _run` or `task _check`
+// finishes. For restricted (below AutonomyFull) or team-scoped tasks, it
+// prefers waking a live daemon first so unrelated AutonomyFull or other-team
+// tasks are spawned under the daemon's clean environment; offline, it forces
+// strict allowlist sanitization of any spawned runner or waker environment.
+func drainQueueAfterRunner(sourceTask TaskMeta) error {
+	if !isRestrictedOrTeamTask(sourceTask) {
+		return DrainQueue()
+	}
+	if hasQueuedTasks() && wakeDaemonQueue(context.Background()) {
+		return nil
+	}
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	if !caller.restricted {
+		src := sourceTask
+		caller.runnerSource = &src
+	}
+	var wakeTarget *TaskMeta
+	drainErr := withQueueLock(func() error {
+		held, _, err := drainQueueLockedWithCaller(context.Background(), caller)
+		if !caller.restricted {
+			return wakeQueueLockedWithCaller(held, err, caller)
+		}
+		wakeTarget = selectWakeTargetLocked(held, err, caller)
+		return err
+	})
+	if wakeTarget != nil {
+		return errors.Join(drainErr, wakeQueueForRestrictedCaller(context.Background(), *wakeTarget, caller))
+	}
+	return drainErr
+}
+
 // DrainQueue starts queued tasks in creation order while a slot is free.
 // It is safe to call from any loomd process and from a finishing runner.
 // When the load, a CPU/memory sample or a backoff holds a task back it makes
 // sure a queue waker is running.
 func DrainQueue() error {
-	return withQueueLock(func() error {
-		held, _, err := drainQueueLocked()
-		if err != nil {
-			// A failed drain still leaves a waker for a task that only time
-			// releases; it retries the drain (TA-1).
-			if recorded := timeHeldRecorded(); recorded != nil {
-				return errors.Join(err, ensureQueueWaker(*recorded))
-			}
-			return err
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	var wakeTarget *TaskMeta
+	drainErr := withQueueLock(func() error {
+		held, _, err := drainQueueLockedWithCaller(context.Background(), caller)
+		if !caller.restricted {
+			return wakeQueueLockedWithCaller(held, err, caller)
 		}
-		if held == nil {
-			return nil
-		}
-		return ensureQueueWaker(*held)
+		wakeTarget = selectWakeTargetLocked(held, err, caller)
+		return err
 	})
+	if wakeTarget != nil {
+		return errors.Join(drainErr, wakeQueueForRestrictedCaller(context.Background(), *wakeTarget, caller))
+	}
+	return drainErr
+}
+
+// A waiter can still observe results while another process owns the queue.
+func tryDrainQueue(ctx context.Context) (bool, error) {
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return false, err
+	}
+	f, ok, err := tryQueueFile(".queue.lock")
+	if err != nil || !ok {
+		return false, err
+	}
+	held, _, err := drainQueueLockedWithCaller(ctx, caller)
+	if waitInterrupted(ctx, err) {
+		// A partial drain may already have queued work for a timed retry.
+		// A failure starting its waker is distinct from the interruption.
+		recorded := timeHeldRecordedForCaller(caller)
+		if !caller.restricted {
+			wakeErr := wakeQueueLockedWithCaller(recorded, nil, caller)
+			f.Close()
+			return false, wakeErr
+		}
+		f.Close()
+		if recorded != nil {
+			return false, wakeQueueForRestrictedCaller(ctx, *recorded, caller)
+		}
+		return false, nil
+	}
+	if !caller.restricted {
+		wakeErr := wakeQueueLockedWithCaller(held, err, caller)
+		f.Close()
+		return true, wakeErr
+	}
+	wakeTarget := selectWakeTargetLocked(held, err, caller)
+	f.Close()
+	if wakeTarget != nil {
+		return true, errors.Join(err, wakeQueueForRestrictedCaller(ctx, *wakeTarget, caller))
+	}
+	return true, err
+}
+
+func selectWakeTargetLocked(held *TaskMeta, err error, caller drainCallerScope) *TaskMeta {
+	if err != nil {
+		return timeHeldRecordedForCaller(caller)
+	}
+	if held != nil && caller.canDrainTask(*held) {
+		return held
+	}
+	return nil
+}
+
+func wakeQueueLocked(held *TaskMeta, err error) error {
+	return wakeQueueLockedWithCaller(held, err, drainCallerScope{})
+}
+
+func wakeQueueLockedWithCaller(held *TaskMeta, err error, caller drainCallerScope) error {
+	if caller.restricted {
+		return err
+	}
+	startWaker := func(target TaskMeta) error {
+		if caller.runnerSource != nil {
+			_, werr := ensureQueueWakerWithExecutable("", target, allowlistedRunnerEnv(detachedTaskRunnerEnv(os.Environ())))
+			return werr
+		}
+		return ensureQueueWakerUnlocked(target)
+	}
+	if err != nil {
+		// A failed drain still leaves a waker for a task that only time
+		// releases; it retries the drain (TA-1).
+		if recorded := timeHeldRecordedForCaller(caller); recorded != nil {
+			return errors.Join(err, startWaker(*recorded))
+		}
+		return err
+	}
+	if held == nil {
+		return nil
+	}
+	return startWaker(*held)
 }
 
 // A stop writer may exit before reaching the direct parent. Follow only
@@ -729,15 +1141,27 @@ func automaticAncestorCancelled(t TaskMeta, byID map[string]TaskMeta) bool {
 // drainQueueLocked returns a task that only time can release (the load, a
 // CPU/memory sample or an automatic continuation's backoff), if any, and
 // when to look again.
-func drainQueueLocked() (*TaskMeta, time.Time, error) {
+func drainQueueLocked(ctx context.Context) (*TaskMeta, time.Time, error) {
+	return drainQueueLockedWithCaller(ctx, drainCallerScope{})
+}
+
+func drainQueueLockedWithCaller(ctx context.Context, caller drainCallerScope) (*TaskMeta, time.Time, error) {
 	tasks, err := ListTasks()
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	return drainTasksLockedWithCaller(ctx, tasks, caller)
+}
+
+func drainTasksLocked(ctx context.Context, tasks []TaskMeta) (*TaskMeta, time.Time, error) {
+	return drainTasksLockedWithCaller(ctx, tasks, drainCallerScope{})
+}
+
+func drainTasksLockedWithCaller(ctx context.Context, tasks []TaskMeta, caller drainCallerScope) (*TaskMeta, time.Time, error) {
 	var queued []TaskMeta
 	prerequisites := map[string]bool{}
 	for _, t := range tasks {
-		if t.Status == TaskQueued && !t.Ended() {
+		if t.Status == TaskQueued && !t.Ended() && caller.canDrainTask(t) {
 			queued = append(queued, t)
 			for _, id := range t.After {
 				prerequisites[id] = true
@@ -754,7 +1178,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		if !prerequisites[t.ID] || t.Ended() || t.Status == TaskQueued {
 			continue
 		}
-		fresh, err := RefreshTask(t.ID)
+		fresh, err := RefreshTaskContext(ctx, t.ID)
 		if err != nil {
 			var incomplete taskCleanupIncompleteError
 			if !errors.As(err, &incomplete) || fresh.Ended() {
@@ -765,7 +1189,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 	}
 	// Only a queue needs the limits: a runner finishing on a machine whose
 	// config cannot be read must not block on it.
-	limits, err := LoadTaskLimits()
+	limits, err := loadTaskLimitsForCaller(caller)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -775,11 +1199,11 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 	now := time.Now()
 	active := activeTasks(tasks, now)
 	byID := make(map[string]TaskMeta, len(tasks))
-	checking := map[string]string{} // directory → task whose Argo check runs there
+	var checking []checkClaim // tasks whose unsettled Argo check holds an overlapping checkout
 	for _, t := range tasks {
 		byID[t.ID] = t
-		if t.Ended() && HasCheck(t) && !CheckSettled(t) {
-			checking[filepath.Clean(t.Workdir)] = t.ID
+		if t.Ended() && !(t.Worktree != nil && t.Worktree.RemovedAt != nil) && HasCheck(t) && !CheckSettled(t) {
+			checking = append(checking, newCheckClaim(t))
 		}
 	}
 	sort.SliceStable(queued, func(i, j int) bool {
@@ -787,19 +1211,21 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		return ri < rj || ri == rj && queued[i].Created.Before(queued[j].Created)
 	})
 	for _, t := range queued {
+		if err := ctx.Err(); err != nil {
+			return nil, time.Time{}, err
+		}
 		if t.StopRequested || automaticAncestorCancelled(t, byID) {
-			if _, err := updateTask(t.ID, func(cur *TaskMeta) bool {
-				if cur.Ended() {
+			updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
+				if cur.Status != TaskQueued {
 					return false
 				}
-				finished := time.Now().UTC()
-				cur.StopRequested = true
-				cur.Status, cur.Finished, cur.PID, cur.RunnerPID = TaskCancelled, &finished, 0, 0
-				cur.QueueReason, cur.QueueMessage = "", ""
+				cur.cancelBeforeLaunch()
 				return true
-			}); err != nil {
+			})
+			if err != nil {
 				return nil, time.Time{}, err
 			}
+			byID[updated.ID] = updated
 			continue
 		}
 		// Dependencies gate a queued task. A terminal prerequisite that is not
@@ -812,7 +1238,7 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		if len(t.After) > 0 {
 			ready, blocked := afterState(t, byID)
 			if blocked != "" {
-				updated, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+				updated, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 					if cur.Ended() || cur.Status != TaskQueued || cur.BlockedReason != "" {
 						return false
 					}
@@ -832,14 +1258,16 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 		}
 		// A check must not share its checkout with a new CLI round (BG55-02);
 		// the check's runner drains the queue when it ends.
-		if id := checking[filepath.Clean(t.Workdir)]; reason == "" && id != "" {
-			reason, message = QueueCheck, "等任务 "+id+" 的 Argo 复核结束"
+		if reason == "" {
+			if id := matchingCheckClaim(checking, t); id != "" {
+				reason, message = QueueCheck, "等任务 "+id+" 的 Argo 复核结束"
+			}
 		}
 		// Every queued task is checked, even after the global limit is
 		// reached, so each one records why it waits. A per-CLI limit may
 		// still let a later task of another CLI start.
 		if reason == "" {
-			if reason, message, err = admit.hold(active, t); err != nil {
+			if reason, message, err = admit.hold(ctx, active, t); err != nil {
 				return nil, time.Time{}, err
 			}
 		}
@@ -852,20 +1280,19 @@ func drainQueueLocked() (*TaskMeta, time.Time, error) {
 					wake = at
 				}
 			}
-			if err := noteQueueReason(t, reason, message); err != nil {
+			if err := noteQueueReason(ctx, t, reason, message); err != nil {
 				return nil, time.Time{}, err
 			}
 			continue
 		}
-		started, err := claimAndSpawn(t)
+		started, err := claimAndSpawnWithCaller(ctx, t, caller)
 		if err != nil {
-			// Record the failure and continue with the next queued task;
-			// one broken launch must not wedge the whole queue.
-			_ = failTask(t, err)
-			continue
+			return nil, time.Time{}, err
 		}
-		active = append(active, started)
-		admit.admitted()
+		if started.Status == TaskStarting {
+			active = append(active, started)
+			admit.admitted()
+		}
 	}
 	return held, wake, nil
 }
@@ -903,11 +1330,11 @@ func pendingAfter(t TaskMeta, byID map[string]TaskMeta) []string {
 
 // noteQueueReason records why a queued task still waits; it writes only
 // when the reason changed.
-func noteQueueReason(t TaskMeta, reason, message string) error {
+func noteQueueReason(ctx context.Context, t TaskMeta, reason, message string) error {
 	if t.QueueReason == reason && t.QueueMessage == message {
 		return nil
 	}
-	_, err := updateTask(t.ID, func(cur *TaskMeta) bool {
+	_, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
 		if cur.Ended() || cur.Status != TaskQueued || cur.QueueReason == reason && cur.QueueMessage == message {
 			return false
 		}
@@ -917,44 +1344,289 @@ func noteQueueReason(t TaskMeta, reason, message string) error {
 	return err
 }
 
-// tryDrainLock takes the queue waker's lock without waiting; ok is false
-// when another waker holds it.
-func tryDrainLock() (f *os.File, ok bool, err error) {
-	dir, err := TasksDir()
-	if err != nil {
-		return nil, false, err
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, false, err
-	}
-	f, err = os.OpenFile(filepath.Join(dir, ".drain.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, false, err
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
+// tryQueueFile returns ok=false on contention without waiting.
+func tryQueueFile(name string) (*os.File, bool, error) {
+	f, err := flockQueue(name, syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		f.Close()
 		return nil, false, nil
 	}
-	if err != nil {
-		f.Close()
-		return nil, false, err
-	}
-	return f, true, nil
+	return f, err == nil, err
 }
 
-// ensureQueueWaker starts `loomd task _drain` (RunQueueWaker) unless one is
-// running. It runs under the queue lock, and a waker decides to exit under
-// the same lock, so a task the load holds back always has a waker that
-// will see it. Two wakers started back to back settle on one: the second
-// cannot take the lock and exits.
+// ensureQueueWaker starts `argo task _drain` (RunQueueWaker) unless one is
+// running. It runs under the queue lock for unrestricted callers, and a waker
+// decides to exit under the same lock, so a task the load holds back always
+// has a waker that will see it. Two wakers started back to back settle on one:
+// the second cannot take the lock and exits.
 func ensureQueueWaker(t TaskMeta) error {
-	f, ok, err := tryDrainLock()
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	if caller.restricted {
+		return wakeQueueForRestrictedCaller(context.Background(), t, caller)
+	}
+	return ensureQueueWakerUnlocked(t)
+}
+
+func ensureQueueWakerUnlocked(t TaskMeta) error {
+	_, err := ensureQueueWakerWithExecutable("", t, detachedTaskRunnerEnv(os.Environ()))
+	return err
+}
+
+func ensureQueueWakerWithExecutable(executable string, t TaskMeta, env []string) (bool, error) {
+	f, ok, err := tryQueueFile(".drain.lock")
+	if err != nil || !ok {
+		return false, err
+	}
+	f.Close() // the waker takes it again
+	dir, err := TasksDir()
+	if err != nil {
+		return false, err
+	}
+	if executable == "" {
+		executable, err = taskExecutable(t)
+		if err != nil {
+			return false, err
+		}
+	}
+	log, err := os.OpenFile(filepath.Join(dir, ".drain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return false, err
+	}
+	defer log.Close()
+	waker := exec.Command(executable, "task", "_drain")
+	waker.Env = env
+	inScope(waker, runnerScopeUnit("drain"))
+	waker.Dir = dir
+	waker.Stdout, waker.Stderr = log, log
+	waker.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := waker.Start(); err != nil {
+		return false, fmt.Errorf("启动排队检查进程失败：%w", err)
+	}
+	go func() { _ = waker.Wait() }() // see spawnTaskRunner
+	return true, nil
+}
+
+func spawnQueueDrainOnceWithExecutable(executable string, env []string) error {
+	dir, err := TasksDir()
+	if err != nil {
+		return err
+	}
+	log, err := os.OpenFile(filepath.Join(dir, ".drain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	drain := exec.Command(executable, "task", "_drain", "--once")
+	drain.Env = env
+	inScope(drain, runnerScopeUnit("drain-once"))
+	drain.Dir = dir
+	drain.Stdout, drain.Stderr = log, log
+	drain.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := drain.Start(); err != nil {
+		return fmt.Errorf("启动单次队列排空进程失败：%w", err)
+	}
+	go func() { _ = drain.Wait() }() // see spawnTaskRunner
+	return nil
+}
+
+func wakeQueueIPCContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	const defaultTimeout = 2 * time.Second
+	const interruptedTimeout = 200 * time.Millisecond
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), defaultTimeout)
+	}
+	if ctx.Err() != nil {
+		return context.WithTimeout(context.Background(), interruptedTimeout)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return context.WithTimeout(context.Background(), interruptedTimeout)
+		}
+		if rem < defaultTimeout {
+			return context.WithTimeout(ctx, rem)
+		}
+	}
+	return context.WithTimeout(ctx, defaultTimeout)
+}
+
+func wakeDaemonQueue(ctx context.Context) bool {
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return false
+	}
+	if _, statErr := os.Lstat(filepath.Join(stateDir, "control.sock")); statErr != nil {
+		return false
+	}
+	ipcCtx, cancel := wakeQueueIPCContext(ctx)
+	defer cancel()
+	var res struct {
+		Woken bool `json:"woken"`
+	}
+	if err := control.CallWithoutClaims(ipcCtx, "task.wake-queue", nil, &res); err != nil {
+		return false
+	}
+	return res.Woken
+}
+
+func tryWakeQueueViaDaemon(ctx context.Context, caller drainCallerScope) (handled bool, err error) {
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return false, nil
+	}
+	if _, statErr := os.Lstat(filepath.Join(stateDir, "control.sock")); statErr != nil {
+		return false, nil
+	}
+	ipcCtx, cancel := wakeQueueIPCContext(ctx)
+	defer cancel()
+	call := control.Call
+	if caller.kernelVerified {
+		call = control.CallWithoutClaims
+	}
+	if err := call(ipcCtx, "task.wake-queue", nil, nil); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			return false, nil
+		}
+		if strings.Contains(err.Error(), "未知方法") {
+			return false, nil
+		}
+		return true, err
+	}
+	return true, nil
+}
+
+// wakeQueueForRestrictedCaller starts a clean queue waker on behalf of a
+// restricted/team-scoped caller whose own in-scope task is time-held. It MUST
+// be called after releasing .queue.lock so the daemon RPC cannot AB-BA
+// deadlock or stall .queue.lock across IPC timeouts. When serve is running, it
+// delegates to task.wake-queue so the waker inherits the daemon's clean env
+// and process ancestry; offline, it requires a verified enclosing wrapper/runner
+// env, sanitizes the environment, wraps in argo-runner-drain-*.scope, and
+// reparents outside the caller's PID ancestry before execing `task _drain`.
+func wakeQueueForRestrictedCaller(ctx context.Context, held TaskMeta, caller drainCallerScope) error {
+	if !caller.canDrainTask(held) {
+		return nil
+	}
+	if handled, err := tryWakeQueueViaDaemon(ctx, caller); handled {
+		return err
+	}
+	if !caller.hasEnclosingEnv {
+		return nil
+	}
+	return ensureQueueWakerReparented(held, caller)
+}
+
+func lookExecutableInPath(name, pathList string) string {
+	for _, dir := range filepath.SplitList(pathList) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate
+	}
+	return ""
+}
+
+func trustedSystemdRun(caller drainCallerScope) string {
+	if !caller.restricted {
+		bin, err := exec.LookPath("systemd-run")
+		if err != nil {
+			return ""
+		}
+		return bin
+	}
+	var pathList string
+	if caller.hasEnclosingEnv {
+		pathList = caller.enclosingPath
+	} else {
+		pathList = safeSystemPath()
+	}
+	if pathList == "" {
+		return ""
+	}
+	return lookExecutableInPath("systemd-run", pathList)
+}
+
+func scopeProbeForCaller(caller drainCallerScope) string {
+	if !caller.restricted {
+		return scopeProbe()
+	}
+	realBin := trustedSystemdRun(caller)
+	if realBin == "" {
+		return "没有 systemd-run"
+	}
+	ambientBin, err := exec.LookPath("systemd-run")
+	if err == nil && canonicalPath(ambientBin) == canonicalPath(realBin) {
+		return scopeProbe()
+	}
+	// Ambient PATH points systemd-run at a different (possibly poisoned) path
+	// or omits it; probe only the trusted binary directly with sanitized env.
+	probe := exec.Command(realBin, "--user", "--scope", "--quiet", "--collect", "--", "true")
+	probe.Env = detachedTaskRunnerEnvForCaller(os.Environ(), caller)
+	if err := probe.Run(); err != nil {
+		return "systemd 用户实例不可用：" + err.Error()
+	}
+	return ""
+}
+
+func resolveExecutableForCaller(executable string, caller drainCallerScope) (string, error) {
+	if filepath.IsAbs(executable) || !caller.restricted {
+		return executable, nil
+	}
+	var pathList string
+	if caller.hasEnclosingEnv {
+		pathList = caller.enclosingPath
+	} else {
+		pathList = safeSystemPath()
+	}
+	if pathList != "" {
+		if resolved := lookExecutableInPath(executable, pathList); resolved != "" {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("找不到可执行文件 %s", executable)
+}
+
+// inScopeForCaller wraps cmd in a systemd user scope without trusting a
+// restricted caller's ambient PATH for systemd-run lookup.
+func inScopeForCaller(cmd *exec.Cmd, unit string, caller drainCallerScope) (string, string) {
+	if !caller.restricted {
+		return inScope(cmd, unit)
+	}
+	if cmd.Err != nil {
+		return "", cmd.Err.Error()
+	}
+	realBin := trustedSystemdRun(caller)
+	if realBin == "" {
+		return "", "没有 systemd-run"
+	}
+	if why := scopeProbeForCaller(caller); why != "" {
+		return "", why
+	}
+	program := cmd.Path
+	if !filepath.IsAbs(program) && cmd.Dir != "" {
+		program = filepath.Join(cmd.Dir, program)
+	}
+	if _, err := exec.LookPath(program); err != nil {
+		return "", err.Error()
+	}
+	args := []string{realBin, "--user", "--scope", "--quiet", "--collect", "--unit=" + unit, "--", cmd.Path}
+	cmd.Args = append(args, cmd.Args[1:]...)
+	cmd.Path = realBin
+	return unit, ""
+}
+
+func ensureQueueWakerReparented(t TaskMeta, caller drainCallerScope) error {
+	if caller.restricted && !caller.hasEnclosingEnv {
+		return nil
+	}
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}
@@ -967,21 +1639,159 @@ func ensureQueueWaker(t TaskMeta) error {
 	if err != nil {
 		return err
 	}
-	log, err := os.OpenFile(filepath.Join(dir, ".drain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if filepath.IsAbs(executable) {
+		if _, err := exec.LookPath(executable); err != nil {
+			return fmt.Errorf("启动排队检查进程失败：%w", err)
+		}
+	} else if caller.hasEnclosingEnv && caller.enclosingPath != "" {
+		resolved := lookExecutableInPath(executable, caller.enclosingPath)
+		if resolved == "" {
+			return fmt.Errorf("启动排队检查进程失败：找不到 %s", executable)
+		}
+		executable = resolved
+	} else if _, err := exec.LookPath(executable); err != nil {
+		return fmt.Errorf("启动排队检查进程失败：%w", err)
+	}
+	logPath := filepath.Join(dir, ".drain.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
 	}
-	defer log.Close()
-	waker := exec.Command(executable, "task", "_drain")
-	inScope(waker, runnerScopeUnit("drain"))
-	waker.Dir = dir
-	waker.Stdout, waker.Stderr = log, log
-	waker.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := waker.Start(); err != nil {
-		return fmt.Errorf("启动排队检查进程失败：%w", err)
+	_ = logFile.Close()
+	// A short-lived shell forks a detached subshell and exits immediately; the
+	// pipe EOF wait guarantees sh has been reaped and the grandchild has been
+	// reparented outside the restricted caller's PID ancestry before execing
+	// `task _drain`, while inScopeForCaller places it in argo-runner-drain-*.scope
+	// on systemd hosts without trusting caller PATH.
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
 	}
-	go func() { _ = waker.Wait() }() // see spawnTaskRunner
+	sh := exec.Command("/bin/sh", "-c", `(exec 0</dev/null 1>>"$2" 2>&1; IFS= read -r _ <&3 || true; exec 3<&-; exec "$1" task _drain) &`, "argo-queue-waker", executable, logPath)
+	sh.Dir = dir
+	sh.Env = detachedWakerEnvForCaller(os.Environ(), caller)
+	sh.ExtraFiles = []*os.File{r}
+	sh.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	inScopeForCaller(sh, runnerScopeUnit("drain"), caller)
+	runErr := sh.Run()
+	_ = r.Close()
+	_ = w.Close()
+	if runErr != nil {
+		return fmt.Errorf("启动排队检查进程失败：%w", runErr)
+	}
 	return nil
+}
+
+// WakeQueueForPeer verifies read-only on disk that the ControlGate-authenticated
+// peer has at least one in-scope time-held queued task, then ensures a queue
+// waker is running using the daemon's own clean environment, process ancestry,
+// and install-resolved executable (ignoring any task-recorded executable path).
+func WakeQueueForPeer(peerTask, peerTaskRun, peerRun string, isAgent bool, executable string) (bool, error) {
+	var scope drainCallerScope
+	if isAgent || peerTask != "" || peerTaskRun != "" || peerRun != "" {
+		if peerTask == "" && peerTaskRun == "" && peerRun == "" {
+			return false, errors.New("Agent 调用方没有可信的任务或团队身份")
+		}
+		scope.restricted = true
+		narrowCap := func(level string) {
+			if !ValidAutonomy(level) {
+				return
+			}
+			if scope.capLevel == "" {
+				scope.capLevel = level
+			} else if combined := stricterAutonomy(scope.capLevel, level); combined != scope.capLevel {
+				scope.capLevel = combined
+			}
+		}
+		if peerTask != "" {
+			callerTask, err := ReadTaskReadOnly(peerTask)
+			if err != nil {
+				return false, err
+			}
+			scope.taskID = callerTask.ID
+			scope.hasTaskTeam = true
+			scope.taskTeam = callerTask.Team
+			scope.taskFamilyID = firstNonEmpty(callerTask.TaskID, callerTask.ID)
+			if callerTask.Autonomy != "" {
+				if !ValidAutonomy(callerTask.Autonomy) {
+					return false, fmt.Errorf("任务 %s 自主级别无效：%q", firstNonEmpty(callerTask.ID, peerTask), callerTask.Autonomy)
+				}
+				narrowCap(callerTask.Autonomy)
+			}
+			run := firstNonEmpty(peerTaskRun, callerTask.Run)
+			scope.team = taskTeamAuth{run: run, scoped: true}
+			if run != "" {
+				m, err := store.ManifestReadOnly(run)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						return false, err
+					}
+				} else if m.Autonomy != "" && m.Autonomy != AutonomyFull {
+					if !ValidAutonomy(m.Autonomy) {
+						return false, fmt.Errorf("Agent %s 自主级别无效：%q", run, m.Autonomy)
+					}
+					narrowCap(m.Autonomy)
+				}
+			}
+		} else {
+			run := firstNonEmpty(peerRun, peerTaskRun)
+			m, err := store.ManifestReadOnly(run)
+			if err != nil {
+				return false, err
+			}
+			scope.team = taskTeamAuth{run: run, scoped: true}
+			if m.Autonomy != "" && m.Autonomy != AutonomyFull {
+				if !ValidAutonomy(m.Autonomy) {
+					return false, fmt.Errorf("Agent %s 自主级别无效：%q", run, m.Autonomy)
+				}
+				narrowCap(m.Autonomy)
+			}
+		}
+	}
+	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	if err != nil {
+		return false, err
+	}
+	var held *TaskMeta
+	for i := range tasks {
+		eligible := isTimeHeldTask(tasks[i])
+		if !scope.restricted {
+			eligible = eligible || (tasks[i].Status == TaskQueued && !tasks[i].Ended() && tasks[i].BlockedReason == "")
+		}
+		if eligible && scope.canDrainTask(tasks[i]) {
+			held = &tasks[i]
+			break
+		}
+	}
+	if held == nil {
+		return false, nil
+	}
+	exe := executable
+	if exe == "" {
+		exe, err = taskExecutable(TaskMeta{})
+		if err != nil {
+			return false, err
+		}
+	}
+	env := detachedTaskRunnerEnv(os.Environ())
+	woken, err := ensureQueueWakerWithExecutable(exe, *held, env)
+	if err != nil {
+		return false, err
+	}
+	if woken {
+		return true, nil
+	}
+	if !scope.restricted {
+		// .drain.lock is already held by a sleeping global waker (up to 30s).
+		// Spawn a detached daemon-env one-shot drain so slot-waiting and
+		// unrelated queued tasks start immediately under the daemon's clean
+		// operator environment without falling back to a stripped runner env.
+		if err := spawnQueueDrainOnceWithExecutable(exe, env); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // RunQueueWaker is `loomd task _drain`: while the load, a CPU/memory sample
@@ -992,7 +1802,14 @@ func ensureQueueWaker(t TaskMeta) error {
 // while a task is still recorded as waiting for time (TA-1). Only one runs
 // per tasks directory.
 func RunQueueWaker() error {
-	f, ok, err := tryDrainLock()
+	caller, err := resolveDrainCaller()
+	if err != nil {
+		return err
+	}
+	if caller.restricted {
+		return errors.New("后台任务或 Agent 不能直接启动全局排队调度器")
+	}
+	f, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		return err
 	}
@@ -1010,7 +1827,7 @@ func RunQueueWaker() error {
 		done := false
 		wake := time.Now().Add(taskLoadRecheck)
 		err := withQueueLock(func() error {
-			held, at, err := drainQueueLocked()
+			held, at, err := drainQueueLocked(context.Background())
 			if err != nil {
 				held = timeHeldRecorded()
 			} else {
@@ -1034,12 +1851,20 @@ func RunQueueWaker() error {
 	}
 }
 
+func isTimeHeldTask(t TaskMeta) bool {
+	return t.Status == TaskQueued && !t.Ended() && (t.QueueReason == QueueAfter || t.QueueReason == QueueLoad || t.QueueReason == QueueBackoff || t.QueueReason == QueueGap || t.QueueReason == QueueCPU || t.QueueReason == QueueMem || t.QueueReason == QueueSample || t.QueueReason == QueueUpstream)
+}
+
 // timeHeldRecorded finds a readable queued task whose recorded reason only
 // time can release; it is what keeps a waker alive when a drain fails.
 func timeHeldRecorded() *TaskMeta {
+	return timeHeldRecordedForCaller(drainCallerScope{})
+}
+
+func timeHeldRecordedForCaller(caller drainCallerScope) *TaskMeta {
 	tasks, _ := ListTasksLenient() // the broken records are the drain's error
 	for i, t := range tasks {
-		if t.Status == TaskQueued && !t.Ended() && (t.QueueReason == QueueAfter || t.QueueReason == QueueLoad || t.QueueReason == QueueBackoff || t.QueueReason == QueueGap || t.QueueReason == QueueCPU || t.QueueReason == QueueMem || t.QueueReason == QueueSample || t.QueueReason == QueueUpstream) {
+		if isTimeHeldTask(t) && caller.canDrainTask(t) {
 			return &tasks[i]
 		}
 	}
@@ -1048,30 +1873,52 @@ func timeHeldRecorded() *TaskMeta {
 
 // claimAndSpawn marks a queued task pending and starts its runner. It runs
 // under the queue lock, so two processes cannot claim the same task.
-func claimAndSpawn(t TaskMeta) (TaskMeta, error) {
-	// Interactive writers may have arrived while this task was queued.
-	if !t.ForceShared && t.Origin != TaskOriginSchedule {
-		if err := checkInteractiveWriters(t); err != nil {
-			return t, err
-		}
+func claimAndSpawn(ctx context.Context, t TaskMeta) (TaskMeta, error) {
+	return claimAndSpawnWithCaller(ctx, t, drainCallerScope{})
+}
+
+func claimAndSpawnWithCaller(ctx context.Context, t TaskMeta, caller drainCallerScope) (TaskMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return t, err
 	}
-	scopeProbe() // before Dispatched starts the StartTimeout clock, as in StartTaskSpec
-	t, err := updateTask(t.ID, func(cur *TaskMeta) bool {
-		if cur.Ended() || cur.Status != TaskQueued {
-			return false
-		}
-		now := time.Now().UTC()
-		cur.Status, cur.Dispatched = TaskStarting, &now
-		cur.QueueReason, cur.QueueMessage = "", ""
-		return true
-	})
+	// Interactive writers or session owners may have arrived while this task was queued.
+	var launchErr error
+	if !t.ForceShared && t.Origin != TaskOriginSchedule {
+		launchErr = checkInteractiveWriters(t)
+	}
+	if launchErr == nil {
+		launchErr = checkTaskSessionOwnership(t)
+	}
+	if launchErr == nil {
+		scopeProbeForCaller(caller) // before Dispatched starts the StartTimeout clock, as in StartTaskSpec
+	}
+	// A waiter may abandon lock acquisition. Once claimed, publish the
+	// dispatch with its runner PID or its failure under the same lock.
+	lock, err := lockTaskFile(ctx, t.ID, syscall.LOCK_EX)
 	if err != nil {
 		return t, err
 	}
-	if t.Status != TaskStarting {
-		return t, nil
+	defer lock.Close()
+	cur, err := ReadTask(t.ID)
+	if err != nil || cur.Status != TaskQueued {
+		return cur, err
 	}
-	return spawnTaskRunner(t)
+	if err := ctx.Err(); err != nil {
+		return cur, err
+	}
+	cur.QueueReason, cur.QueueMessage = "", ""
+	if launchErr == nil {
+		now := time.Now().UTC()
+		cur.Status, cur.Dispatched = TaskStarting, &now
+		started, err := spawnTaskRunnerLockedWithCaller(cur, caller)
+		if err == nil {
+			return started, nil
+		}
+		launchErr = err
+	}
+	// A failed launch does not occupy a slot or wedge later queue items.
+	cur.recordFailure(launchErr)
+	return cur, writeTask(cur)
 }
 
 // afterState decides whether a dependent task may run. reported_done is the

@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"loom/internal/agent/model"
@@ -37,9 +35,9 @@ func externalTurnState(lead model.Agent, status string, at, now time.Time) state
 	return st
 }
 
-// observeReply runs only under the external feed's existing subscription
+// readReply runs only under the external feed's existing subscription
 // gate (or an explicit GET). Quiet files are not read again.
-func (b *externalWatch) observeReply(ctx context.Context, row *sessions.External) {
+func (b *externalWatch) readReply(ctx context.Context, row *sessions.External, prior sessions.ExternalReport) {
 	row.Reply = ""
 	row.ReplyAt = time.Time{}
 	row.TurnState = ""
@@ -54,14 +52,19 @@ func (b *externalWatch) observeReply(ctx context.Context, row *sessions.External
 	}
 	lead, err := b.turns.Snapshot(ctx, providers.ManualSession{Engine: row.Engine, ID: row.ID, Transcript: row.Transcript})
 	if err != nil {
-		rep, _, _ := b.snapshot()
-		for _, known := range rep.Sessions {
-			if known.Engine == row.Engine && known.ID == row.ID && known.Transcript == row.Transcript {
+		for _, known := range prior.Sessions {
+			if row.Live != known.Live || row.Transcript != known.Transcript || !row.SameProcessSource(known) {
+				continue
+			}
+			if !row.Live || externalRegistryState(row.Status) == "" {
 				row.TurnState, row.TurnAt, row.Interrupted = known.TurnState, known.TurnAt, known.Interrupted
 				row.Reply, row.ReplyAt, row.EndedError = known.Reply, known.ReplyAt, known.EndedError
-				row.CacheExpiresAt, row.CacheTokens, row.CacheTTLSeconds = known.CacheExpiresAt, known.CacheTokens, known.CacheTTLSeconds
-				break
+				if known.TurnState == "waiting" {
+					row.WaitingFor = known.WaitingFor
+				}
 			}
+			row.CacheExpiresAt, row.CacheTokens, row.CacheTTLSeconds = known.CacheExpiresAt, known.CacheTokens, known.CacheTTLSeconds
+			break
 		}
 		row.ReadError = "读取本轮回答失败，请打开会话重试"
 		return
@@ -110,6 +113,9 @@ func (b *externalWatch) projectReply(row *sessions.External, lead model.Agent) {
 		row.TurnState = ""
 		return
 	}
+	if lead.AutoContinueHeld {
+		return // a Stop acknowledgement has no owner reply or reply timestamp
+	}
 	if st.State == state.Done && !st.Interrupted {
 		if question := endsAsking(lead); question != "" {
 			row.TurnState = "waiting"
@@ -127,27 +133,9 @@ func (b *externalWatch) projectReply(row *sessions.External, lead model.Agent) {
 	row.Reply, row.ReplyAt = doneReply(lead), answer[len(answer)-1].Time
 }
 
-// sessionAnswer shares the same workspace/external scope as the read-only
-// transcript. Paths come from the native index, never request parameters.
 func (s *Server) sessionAnswer(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	engine := r.URL.Query().Get("engine")
-	if engine != "claude" && engine != "codex" {
-		fail(w, invalid("engine 只能是 claude 或 codex"))
-		return
-	}
-	s.addProfileHomes()
-	sess, ok, err := s.sessions.Lookup(r.Context(), engine, r.PathValue("id"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !ok || (newSessionScope(ws).context(sess.CWD) == "" && r.URL.Query().Get("external") != "1") {
-		writeError(w, http.StatusNotFound, errors.New("没有这个工作区的会话"))
+	sess, _, ok := s.requestedSession(w, r)
+	if !ok {
 		return
 	}
 	v, err := s.nativeAnswer(r.Context(), providers.ManualSession{Engine: sess.Engine, ID: sess.ID, Transcript: sess.Transcript})
@@ -167,28 +155,14 @@ func (s *Server) nativeAnswer(ctx context.Context, ms providers.ManualSession) (
 	if len(answer) == 0 {
 		return v, nil
 	}
-	var ids []string
-	for _, a := range answer {
-		if a.NativeID == "" {
-			return v, errAnswerGone
-		}
-		if !slices.Contains(ids, a.NativeID) {
-			ids = append(ids, a.NativeID)
-		}
-	}
-	texts, err := providers.AnswerTextsTail(ctx, ms.Engine, ms.Transcript, ids)
+	text, ok, err := providers.AnswerText(ctx, ms.Engine, ms.Transcript, answer, providers.NativeTurnBytes)
 	if err != nil {
 		return v, err
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		text, ok := texts[id]
-		if !ok {
-			return v, errAnswerGone
-		}
-		parts = append(parts, text)
+	if !ok {
+		return v, errAnswerGone
 	}
-	v.Text = strings.Join(parts, "\n\n")
+	v.Text = text
 	v.At = answer[0].Time
 	if len(v.Text) > maxAnswerBytes {
 		return answerView{}, errAnswerLarge

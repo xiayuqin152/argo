@@ -95,6 +95,10 @@ func TestModelTierNativeClaudeDefaults(t *testing.T) {
 	if len(tiers) != 3 || tiers[0].Model != "claude-opus-5-5" || tiers[0].Rank != 1 || tiers[1].Model != "claude-sonnet-5-5" || tiers[1].Rank != 2 || tiers[2].Model != "claude-haiku-5-5" || tiers[2].Rank != 3 {
 		t.Fatalf("native model families lost their initial tiers: %+v", tiers)
 	}
+	tiers = DefaultModelTiers([]ProfileInfo{{Profile: model.Profile{Name: "Shell", Command: "claude", Engine: "claude", Alias: true}, Available: true}})
+	if len(tiers) != 1 || tiers[0].Model != "" {
+		t.Fatalf("same-name alias inherited native model assumptions: %+v", tiers)
+	}
 }
 
 func TestTaskModelOverridesNativeSelectors(t *testing.T) {

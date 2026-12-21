@@ -632,24 +632,37 @@ final class BrowserAutomation {
     private func upload(_ r: BrowserRequest, id: String, view: LoomBrowserView, workspace: String) async throws -> Any {
         let files = try BrowserUploadFile.parse(r.args["files"])
         guard let transfer else { throw BrowserError("failed", "本地文件传输连接不可用") }
+        let reservation = try tabs.beginUpload(tab: id)
+        var stagedDir: URL?
+        var handedToWebKit = false
+        var armed: BrowserArmedUpload?
+        defer {
+            if let armed { tabs.disarmUpload(tab: id, armed) }
+            if !handedToWebKit && armed?.outcome != "" {
+                if let dir = stagedDir { tabs.discardStagedUpload(tab: id, dir: dir) }
+            }
+            tabs.endUpload(tab: id, token: reservation)
+        }
         let chooser = tabs.pendingDialog(id).map { $0.kind == "file" } ?? false
         let target = BrowserTarget.from(r)
         guard chooser || target != nil else {
             throw BrowserError.badArgs("页面没有打开的文件选择框；upload 需要 @eN 指向文件输入框或上传按钮")
         }
         if let target, case .point = target { throw BrowserError.badArgs("upload 只接受元素引用（如 @e12）") }
-        let urls = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        let (dir, urls) = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        stagedDir = dir
         try check(view)
         let names = files.map(\.name)
         if chooser {
             try tabs.fulfillChooser(tab: id, urls: urls)
+            handedToWebKit = true
             return ["files": names, "via": "chooser"]
         }
         guard case .ref(let raw)? = target else { throw BrowserError.badArgs("upload 需要元素引用（如 @e12）") }
         let f = frames(view)
         let (t, ref) = try f.route(raw)
-        let armed = tabs.armUpload(tab: id, urls: urls)
-        defer { tabs.disarmUpload(tab: id, armed) }
+        let upload = try tabs.armUpload(tab: id, urls: urls)
+        armed = upload
         let how = try await f.refCall(t, ref: ref, "return __loomAgent.chooseFile(ref, count)", ["ref": ref, "count": urls.count]) as? [String: Any]
         let method = how?["method"] as? String ?? "click"
         if method != "input" {
@@ -657,13 +670,14 @@ final class BrowserAutomation {
             try click(view, p.point, count: 1, right: false)
         }
         let end = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        while armed.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
+        while upload.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
             try await sleep(view, 50_000_000)
         }
-        guard let outcome = armed.outcome else {
+        guard let outcome = upload.outcome else {
             throw BrowserError("failed", "操作 @\(ref) 后页面没有打开文件选择框（@eN 应指向 <input type=file> 或会打开它的按钮）")
         }
         guard outcome.isEmpty else { throw BrowserError.badArgs(outcome) }
+        handedToWebKit = true
         return ["files": names, "via": method]
     }
 
@@ -1956,7 +1970,8 @@ final class BrowserAutomation {
         let caller = r.run.map { "agent:\($0)" } ?? "cli"
         let target = "浏览器截图 \(r.tab ?? "")" + (bytes.map { " \($0) 字节 PNG" } ?? "")
         let error: MacCapError?
-        switch MacCapPolicyEngine.decide(.clipboard, policy: center.policy(tabs.hostID)) {
+        let policy = center.existingPolicy(tabs.hostID) ?? MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
+        switch MacCapPolicyEngine.decide(.clipboard, policy: policy) {
         case .allow: error = nil
         case .deny(let e): error = e
         case .ask: error = MacCapError(.denied, "Mac 能力的「剪贴板」设为每次询问；--copy 只在允许时可用（在 Mac 能力设置里改为允许，或去掉 --copy）")

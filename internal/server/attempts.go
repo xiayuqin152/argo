@@ -4,9 +4,9 @@ package server
 // composer's 「发送」/「重试」, a quick command, an answer — with an
 // `X-Loom-Attempt` id it keeps for that message. When the response was lost
 // on a flaky link the page retries with the same id, and loomd answers with
-// the first outcome instead of typing the message a second time. Only 2xx
-// responses enter this short cache; refused writes can be retried. Queue
-// writes additionally consult their durable per-item binding: a 500 may
+// the first outcome instead of typing the message a second time. Keep 2xx
+// and explicit partial or uncertain writes. Pre-write refusals can retry.
+// Queue writes also consult their durable per-item binding: a 500 may
 // follow input and must not replay it. A request arriving while the first
 // one still runs waits for it. This response cache lives in memory for
 // attemptTTL; queue bindings survive a daemon restart.
@@ -53,8 +53,16 @@ type recorder struct {
 	header       http.Header
 	status       int
 	body         bytes.Buffer
+	keepAttempt  bool // repeating the input could duplicate a partial write
 	queueJSON    any
 	noQueueClone bool
+}
+
+// Preserve a non-2xx receipt only when repeating the request could type twice.
+func keepAttempt(w http.ResponseWriter) {
+	if rec, ok := w.(*recorder); ok {
+		rec.keepAttempt = true
+	}
 }
 
 func (r *recorder) Header() http.Header         { return r.header }
@@ -99,7 +107,7 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 					rec.status = http.StatusOK
 				}
 				c.mu.Lock()
-				if rec.status/100 == 2 {
+				if rec.status/100 == 2 || rec.keepAttempt {
 					o.status, o.header, o.body, o.at = rec.status, rec.header, rec.body.Bytes(), c.now()
 					o.queueJSON = rec.queueJSON
 				} else {
@@ -128,8 +136,8 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			// o.status, o.header, o.body and o.queueJSON are written before
 			// close(o.done) and never mutated afterwards. Check o.status directly
 			// so a cache eviction in c.expire() cannot make a waiter re-execute a
-			// succeeded 2xx leader.
-			if o.status/100 == 2 {
+			// completed write. Only retained outcomes have a nonzero status.
+			if o.status != 0 {
 				if s.replayQueueAttempt(w, r) {
 					return
 				}

@@ -122,6 +122,29 @@ func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) 
 	if s := Load(m); s.Source != realTranscript || !s.Observed {
 		t.Fatalf("Load source=%q observed=%v, want %q", s.Source, s.Observed, realTranscript)
 	}
+	if fork, err := ForkManifest(m); err != nil || fork.ForkSourceID != id || !SameSessionDir(fork.NativeHome, home) {
+		t.Fatalf("worktree fork lost the resumed transcript: source=%q home=%q err=%v", fork.ForkSourceID, fork.NativeHome, err)
+	}
+}
+
+func TestClaudeWorktreeFallbackStaysInBoundHome(t *testing.T) {
+	t.Parallel()
+	a, b := t.TempDir(), t.TempDir()
+	id := "c668592e-6f57-4c3b-8b8d-71daadd499f3"
+	path := func(home, project string) string {
+		return filepath.Join(home, "projects", project, id+".jsonl")
+	}
+	m := model.Manifest{CWD: "/worktree", Profile: model.Profile{Engine: "claude"}, RootSessionID: id, NativeHome: a, Transcript: path(a, "orig")}
+	writeLines(t, m.Transcript, claudePrompt("2026-11-01T10:00:00Z", "other copy"))
+	hook := Binding{SessionID: id, Transcript: path(b, ClaudeProjectPath(m.CWD))}
+	if got := claudeTranscript(m, hook); got != hook.Transcript {
+		t.Errorf("unwritten hook in B read another home: %q", got)
+	}
+	real := path(b, "orig")
+	writeLines(t, real, claudePrompt("2026-11-01T10:00:00Z", "right copy"))
+	if got := claudeTranscript(m, hook); got != real {
+		t.Errorf("worktree lookup left bound home: %q, want %q", got, real)
+	}
 }
 
 func TestClaudeTranscriptPathResolvesSymlinkedCWDDirectly(t *testing.T) {

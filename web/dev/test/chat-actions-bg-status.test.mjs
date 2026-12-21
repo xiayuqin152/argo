@@ -193,8 +193,8 @@ test('Issue 1 CSS: .chat-message-actions hides/shows atomically with WebKit SVG 
   assert.match(quoteRule[1], /height:\s*20px;/);
 
   // Touch devices (@media (hover: none)) reveal both .chat-message-actions and .sv-table-copy + copy SVG.
-  assert.match(css, /@media \(hover: none\) \{[^}]*\.chat-message-actions,\s*\.chat-message \.sv-table-copy \{\s*opacity:\s*1;\s*pointer-events:\s*auto;\s*\}/);
-  assert.match(css, /@media \(hover: none\) \{[\s\S]*?\.agent-chat \.chat-message-actions \.chat-copy > svg\.i \{\s*visibility:\s*visible;\s*\}/);
+  assert.match(css, /@media \(hover: none\) and \(pointer: coarse\) \{[^}]*\.chat-message-actions,\s*\.chat-message \.sv-table-copy \{\s*opacity:\s*1;\s*pointer-events:\s*auto;\s*\}/);
+  assert.match(css, /@media \(hover: none\) and \(pointer: coarse\) \{[\s\S]*?\.agent-chat \.chat-message-actions \.chat-copy > svg\.i \{\s*visibility:\s*visible;\s*\}/);
 
   // Reduced motion disables .chat-message-actions transition, .chat-bg-dot pulse, and .chat-bg-action transition.
   const rmBlock = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));

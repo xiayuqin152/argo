@@ -189,7 +189,7 @@ func failTaskCleanup(id string, cause error) error {
 			return false
 		}
 		now := time.Now().UTC()
-		t.Status, t.Finished, t.AutoPending = TaskFailed, &now, false
+		t.Status, t.Finished, t.RetryAt, t.AutoPending = TaskFailed, &now, nil, false
 		t.setError(cause.Error(), "任务进程回收失败", "task_cleanup_failed")
 		return true
 	})

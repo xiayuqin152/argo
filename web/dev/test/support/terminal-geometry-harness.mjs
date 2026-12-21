@@ -70,7 +70,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
     linkState: () => null, linkUnknown: () => false, updateConn: noop, transportUp: noop,
     setTimeout: setTimer, clearTimeout: clearTimer, queueMicrotask,
     requestAnimationFrame: requestFrame, cancelAnimationFrame: id => frames.delete(id),
-    document: doc, nativeWindowKey: false, resizeGate: gate, termBatch: batch,
+    document: doc, nativeWindowKey: false, terminalFocus: null, windowFocus: 0, resizeGate: gate, termBatch: batch,
     switchTimings, activeHostID: () => 'host-A', app: { wsId: 'ws' },
     TermFlow, orderedInput, splitInput, INPUT_CHUNK, INPUT_MAX, INPUT_HTTP_TIMEOUT_MS,
     AbortController, TextEncoder, TextDecoder, Uint8Array, enc: new TextEncoder(),
@@ -78,7 +78,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
     terminalIoPath: (id, since = null) => `/api/terminals/${encodeURIComponent(id)}/io?flow=1${since === null ? '' : '&since=' + since}`,
     termStat: () => ({ msgs: 0, bytes: 0, writes: 0, writeBytes: 0 }),
     bgPump: noop, bgNoteInput: noop, bgNoteOutput: noop, floating: null,
-    editorBootGate: { open: noop }, count: noop, bus: { emit: noop },
+    firstTerminalPaint: { open: noop }, count: noop, bus: { emit: noop },
     unmanagedSignature: () => '', renderTabs: noop, reconcileBroadcast: noop, tabOf: () => null,
     termCtx: { bound: () => new Map() },
     isFloating: () => false, visiblePane: key => [...panes].some(p => p.key === key && p.host.offsetWidth > 0),
@@ -97,6 +97,7 @@ export function harness({ terminalFactory, source = paneSource, globals = {} } =
   Object.assign(sandbox, vm.runInNewContext(inputSource.replace(/^export /gm, '') + '\n({orderedInput, splitInput})', sandbox));
   const { TerminalPane, initFlow, initResize } = vm.runInNewContext(`${socketClass}\n${paneClass}\n({TerminalPane, initFlow: function() { const term = this.term, scrolledUp = () => false; ${flowInit} }, initResize: function() { ${resizeInit} }})`, sandbox);
   const h = {
+    focus() { sandbox.windowFocus++; },
     wire, made, liveSockets, server, gate, batch, parsers, warnings, doc, timers, frames, switchTimings,
     inputs: () => wire.filter(x => x.kind.endsWith('-input')),
     setDragging: value => { dragging = value; },

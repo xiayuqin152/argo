@@ -119,6 +119,6 @@ final class BrowserScreenshotWiringTests: XCTestCase {
 
         let update = try LoomSource.read("AppUpdateCenter.swift")
         let hosts = try LoomSource.slice(update, from: "private func agentHosts(", to: "private enum WaitingChoice")
-        XCTAssertTrue(hosts.contains("RemoteBundle.main?.manifest.loomd"))
+        XCTAssertTrue(hosts.contains("LocalRuntimeBundle.loadManifest(resources: Bundle.main.resourceURL, arch: arch).manifest.loomd"))
     }
 }

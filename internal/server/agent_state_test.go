@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -123,6 +127,228 @@ func TestCorruptAttentionMarksAreVisibleAndPauseAutoContinue(t *testing.T) {
 	r2, err := e.s.agents.entry(run2)
 	if err != nil || r2.marksErr != nil {
 		t.Fatalf("absent marks: err=%v marksErr=%v", err, r2.marksErr)
+	}
+}
+
+// Regression test: /seen, /reset, manual /resume, PTY exit, and settleAutoResume
+// must never overwrite a corrupt attention.json, must roll back in-memory
+// tracker/waiting marks when saveMarks fails, and must keep auto-continue and
+// automatic error resume paused across reloads.
+func TestCorruptAttentionMarksNeverOverwritten(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: time.Hour})
+	fakeAgent(t, e)
+	bin := filepath.Dir(e.s.Exe)
+	write(t, filepath.Join(bin, "fakecc"), "#!/bin/sh\nprintf 'ready\\n'\nwhile IFS= read -r line; do\n  if [ \"$line\" = \"exit-now\" ]; then\n    exit 0\n  fi\n  printf '%s\\n' \"$line\" >> \"$HOME/agent-input.log\"\ndone\n")
+	if err := os.Chmod(filepath.Join(bin, "fakecc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(e.home, "agent-input.log")
+	a, _ := e.repos()
+	ws := e.workspace(a)
+
+	var term terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": a, "profile": "Fake CC"}, &term)
+	run := term.Agent.Run
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := store.Dir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marksPath := filepath.Join(dir, marksFile)
+	const corruptBody = `{"seen_at":`
+	if err := os.WriteFile(marksPath, []byte(corruptBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.s.agents.forget(map[string]bool{})
+
+	assertCorruptIntact := func(stage string) {
+		t.Helper()
+		b, err := os.ReadFile(marksPath)
+		if err != nil {
+			t.Fatalf("%s: read %s: %v", stage, marksFile, err)
+		}
+		if string(b) != corruptBody {
+			t.Fatalf("%s: %s was overwritten: got %q, want %q", stage, marksFile, string(b), corruptBody)
+		}
+	}
+
+	entry, err := e.s.agents.entry(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.marksErr == nil {
+		t.Fatal("expected marksErr != nil after loading corrupt attention.json")
+	}
+
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": m.RootSessionID, "source": "startup"})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": m.RootSessionID})
+	time.Sleep(5 * time.Millisecond)
+	sendHook(t, map[string]any{"hook_event_name": "PermissionRequest", "session_id": m.RootSessionID, "tool_name": "Bash", "tool_input": map[string]any{"command": "echo hi"}})
+	waitingCard := waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Waiting && c.Unread && c.Ask != nil })
+
+	// 1. POST /api/agents/{run}/seen must fail without overwriting disk and must roll back SeenAt & WaitingSeen.
+	w := e.do(http.MethodPost, "/api/agents/"+run+"/seen", map[string]any{"waitingIDs": []string{waitingCard.Ask.QuestionID}}, bearer)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), marksFile) || !strings.Contains(w.Body.String(), "文件保持原样") {
+		t.Fatalf("/seen on corrupt attention.json = %d %s", w.Code, w.Body.String())
+	}
+	assertCorruptIntact("/seen")
+	entry.mu.Lock()
+	if !entry.track.SeenAt.IsZero() || len(entry.marks.WaitingSeen) != 0 {
+		t.Fatalf("/seen did not roll back in-memory marks: seenAt=%v waitingSeen=%v", entry.track.SeenAt, entry.marks.WaitingSeen)
+	}
+	entry.mu.Unlock()
+	if c := cardOf(t, e, ws, run); !c.Unread || c.State != state.Waiting {
+		t.Fatalf("card changed after failed /seen: %+v", c.View)
+	}
+
+	// 2. POST /api/agents/{run}/reset must fail without overwriting disk and must roll back tracker & WaitingSeen.
+	entry.mu.Lock()
+	entry.marks.WaitingSeen = []string{waitingCard.Ask.QuestionID}
+	prevTrack := entry.track
+	entry.mu.Unlock()
+	w = e.do(http.MethodPost, "/api/agents/"+run+"/reset", nil, bearer)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), marksFile) || !strings.Contains(w.Body.String(), "文件保持原样") {
+		t.Fatalf("/reset on corrupt attention.json = %d %s", w.Code, w.Body.String())
+	}
+	assertCorruptIntact("/reset")
+	entry.mu.Lock()
+	if entry.track != prevTrack || !slices.Equal(entry.marks.WaitingSeen, []string{waitingCard.Ask.QuestionID}) {
+		t.Fatalf("/reset did not roll back in-memory state: track=%+v (want %+v) waitingSeen=%v", entry.track, prevTrack, entry.marks.WaitingSeen)
+	}
+	entry.marks.WaitingSeen = nil
+	entry.mu.Unlock()
+	if c := cardOf(t, e, ws, run); c.State != state.Waiting {
+		t.Fatalf("card flipped after failed /reset: %+v", c.View)
+	}
+
+	// 3. Manual POST /api/agents/{run}/resume {"auto":false} delivers the prompt, reports the write failure, and keeps disk intact.
+	time.Sleep(5 * time.Millisecond)
+	sendHook(t, map[string]any{"hook_event_name": "StopFailure", "session_id": m.RootSessionID, "error": "rate_limit"})
+	errCard := waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Error })
+	var autoRes resumeResult
+	e.api(http.MethodPost, "/api/agents/"+run+"/resume", map[string]any{"auto": true, "error": errCard.ErrorAt}, &autoRes)
+	if autoRes.Sent || autoRes.Reason != "failed" || !strings.Contains(autoRes.Message, marksFile) {
+		t.Fatalf("auto /resume on corrupt attention.json = %+v", autoRes)
+	}
+	assertCorruptIntact("auto /resume")
+
+	var manualRes resumeResult
+	e.api(http.MethodPost, "/api/agents/"+run+"/resume", map[string]any{"auto": false, "error": errCard.ErrorAt}, &manualRes)
+	if !manualRes.Sent || manualRes.Reason != "ok" || !strings.Contains(manualRes.Message, "已发送；续跑状态未能写入") || !strings.Contains(manualRes.Message, marksFile) {
+		t.Fatalf("manual /resume on corrupt attention.json = %+v", manualRes)
+	}
+	if lines := agentInputLog(t, logPath, 1); len(lines) != 1 || !strings.HasPrefix(strings.TrimSpace(lines[0]), "上一轮") {
+		t.Fatalf("manual /resume input = %q", lines)
+	}
+	assertCorruptIntact("manual /resume")
+
+	// 4. PTY exit (ptyExitedContext -> interruptContext) records interruption once in memory and never overwrites disk.
+	time.Sleep(5 * time.Millisecond)
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": m.RootSessionID})
+	if err := e.s.PTY.Input(term.ID, []byte("exit-now\n")); err != nil {
+		t.Fatal(err)
+	}
+	var exitedInfo ptyd.Info
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := e.s.PTY.Get(term.ID)
+		if err == nil && !info.Alive {
+			exitedInfo = info
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("terminal %s never exited: %+v %v", term.ID, info, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := e.s.agents.ptyExitedContext(context.Background(), run, exitedInfo); err != nil {
+		t.Fatalf("ptyExitedContext #1: %v", err)
+	}
+	assertCorruptIntact("ptyExitedContext #1")
+	entry.mu.Lock()
+	if !entry.marks.ExitMarked || entry.marks.ExitLaunch != m.LaunchID {
+		t.Fatalf("exit mark not kept in memory: %+v", entry.marks)
+	}
+	entry.mu.Unlock()
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	b1, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count1 := strings.Count(string(b1), `"loom:interrupted"`)
+	if count1 != 1 {
+		t.Fatalf("expected 1 loom:interrupted event after first ptyExitedContext, got %d in %s", count1, b1)
+	}
+	if err := e.s.agents.ptyExitedContext(context.Background(), run, exitedInfo); err != nil {
+		t.Fatalf("ptyExitedContext #2: %v", err)
+	}
+	assertCorruptIntact("ptyExitedContext #2")
+	b2, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count2 := strings.Count(string(b2), `"loom:interrupted"`); count2 != count1 {
+		t.Fatalf("second ptyExitedContext re-recorded interruption: got %d, want %d", count2, count1)
+	}
+
+	// 5. After cache eviction / restart, loadMarks still sees the intact corrupt file and keeps auto-continue paused.
+	e.s.agents.forget(map[string]bool{})
+	reloaded, err := e.s.agents.entry(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.marksErr == nil {
+		t.Fatal("reloaded run lost marksErr after /seen, /reset, manual /resume, and PTY exit")
+	}
+	assertCorruptIntact("after reload")
+
+	c := e.s.continues
+	_, _ = c.updateSettings(boolPtr(true), nil, nil)
+	plan := &model.Plan{Items: []model.PlanItem{{Text: "next", Status: model.PlanPending}}, Done: 0, Total: 1}
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	writes := stubContinue(t, ptyd.Info{ID: term.ID, Alive: true}, nil, doneView(t0, plan), nil)
+	c.handleDone(ws, run)
+	if len(*writes) != 0 {
+		t.Fatalf("auto-continue bypassed corrupt attention.json after reload and wrote %q", *writes)
+	}
+
+	// 6. Type-corrupt JSON must not partially populate AutoResumeCount or allow settleAutoResume to overwrite disk.
+	runType := "run-type-corrupt-marks"
+	testRun(t, runType)
+	dirType, err := store.Dir(runType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typePath := filepath.Join(dirType, marksFile)
+	const typeCorrupt = `{"seen_at":"not-a-time","auto_resume_count":2}`
+	if err := os.WriteFile(typePath, []byte(typeCorrupt), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.s.agents.forget(map[string]bool{})
+	rt, err := e.s.agents.entry(runType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.marksErr == nil {
+		t.Fatal("expected marksErr != nil for type-corrupt attention.json")
+	}
+	rt.mu.Lock()
+	if rt.marks.AutoResumeCount != 0 {
+		t.Fatalf("loadMarks partially populated AutoResumeCount=%d from type-corrupt JSON", rt.marks.AutoResumeCount)
+	}
+	rt.marks.AutoResumeCount = 2 // even if set in memory, settleAutoResume must not write disk
+	rt.mu.Unlock()
+	e.s.agents.settleAutoResume(runType, state.Done)
+	if got, err := os.ReadFile(typePath); err != nil || string(got) != typeCorrupt {
+		t.Fatalf("settleAutoResume modified type-corrupt %s: got %q err=%v", marksFile, string(got), err)
 	}
 }
 
@@ -409,5 +635,125 @@ func TestClearedReachesTheCard(t *testing.T) {
 	e.api(http.MethodGet, "/api/agents/"+run, nil, &v)
 	if v.Cleared == nil || !v.Cleared.Equal(*c.Cleared) {
 		t.Fatalf("session view cleared = %v, card %v", v.Cleared, c.Cleared)
+	}
+}
+
+func TestAgentHubEntryWithRunLockDoesNotHoldHubMuAcrossDiskIO(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &Server{}
+	h := newAgentHub(s)
+	s.agents = h
+
+	runA, runB := store.NewID(), store.NewID()
+	testRun(t, runA)
+	testRun(t, runB)
+
+	// Warm runB in h.runs and mark it followed.
+	eB, err := h.entry(runB)
+	if err != nil || eB == nil {
+		t.Fatalf("warm entry(runB): e=%v err=%v", eB, err)
+	}
+	h.setFollow(runB, true)
+
+	// Replace runA's attention.json with a FIFO so loadMarks() blocks mid-read.
+	dirA, err := store.Dir(runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dirA, marksFile)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type entryRes struct {
+		e   *agentRun
+		err error
+	}
+	doneA := make(chan entryRes, 1)
+	go func() {
+		e, err := h.entry(runA)
+		doneA <- entryRes{e: e, err: err}
+		close(doneA)
+	}()
+
+	// Opening the FIFO with O_WRONLY|O_NONBLOCK succeeds only once runA's
+	// loadMarks() has opened it for reading; keeping w open holds loadMarks()
+	// blocked in read() deterministically.
+	var writer *os.File
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f, openErr := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if openErr == nil {
+			writer = f
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if writer == nil {
+		t.Fatal("runA entry() never opened attention.json FIFO in loadMarks()")
+	}
+	closed := false
+	closeWriter := func() {
+		if !closed {
+			closed = true
+			_, _ = writer.WriteString("{}\n")
+			_ = writer.Close()
+		}
+	}
+	t.Cleanup(func() {
+		closeWriter()
+		select {
+		case <-doneA:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	// While runA is blocked in loadMarks(), cached h.entry(runB) and h.followed(runB)
+	// must complete immediately without blocking on global h.mu.
+	otherDone := make(chan error, 1)
+	go func() {
+		got, err := h.entry(runB)
+		if err != nil || got != eB {
+			otherDone <- fmt.Errorf("entry(runB) = %v, %v; want %v", got, err, eB)
+			return
+		}
+		if !h.followed(runB) {
+			otherDone <- fmt.Errorf("followed(runB) = false, want true")
+			return
+		}
+		h.setFollow(runB, false)
+		if h.followed(runB) {
+			otherDone <- fmt.Errorf("followed(runB) still true after setFollow(false)")
+			return
+		}
+		otherDone <- nil
+	}()
+	select {
+	case err := <-otherDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("h.entry(runB)/h.followed(runB) blocked on global agentHub.mu during runA disk I/O")
+	}
+
+	// Confirm runA is still blocked until we close the FIFO writer.
+	select {
+	case res := <-doneA:
+		t.Fatalf("runA finished before FIFO closed: %+v", res)
+	default:
+	}
+
+	closeWriter()
+	select {
+	case res := <-doneA:
+		if res.err != nil || res.e == nil || res.e.marksErr != nil {
+			t.Fatalf("runA entry after FIFO unblock = %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runA entry did not finish after FIFO writer closed")
 	}
 }

@@ -5,23 +5,16 @@
 // Uses the git CLI for git facts (like loomd does).
 //
 //   node web/dev/mock.mjs --home /tmp/loom-home [--port 0] [--token HEX] [--fast]
-//        [--vscode-tar /tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz | --vscode-dir <extracted dir>]
-//
-// With --vscode-tar/--vscode-dir it runs a real openvscode-server (Loom's own
-// data dirs under --home, unix socket in a private temp dir) and reverse
-// proxies /vscode/** (HTTP and WebSocket) to it; without, /vscode/ serves a
-// tiny stand-in page. Prints `LOOM_MOCK {"port":..,"token":..,"url":..}` when ready.
+// Prints LOOM_MOCK and the connection details when ready.
 // Mock-only debug routes live under /__mock/ and need auth like everything else.
 import http from 'node:http';
-import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { acceptUpgrade, rejectUpgrade } from './ws.mjs';
-import { createReviewMock } from './mock-review.mjs'; // bridge review/pickedAgent (web/docs/review.md)
 import { createForkMock } from './mock-fork.mjs'; // v1.20 fork an agent
 import { browserHttp, browserFeed } from './mock-browser.mjs'; // v1.8 browser pane: the "browser" feed
 import { serveEvents } from './mock-events.mjs'; // GET /api/events: the window socket
@@ -93,18 +86,16 @@ function cookieToken(req) {
 // only taken with the browser's fetch metadata for this origin (a WebSocket
 // handshake may lack it). Changes and WebSockets also need the page key that
 // the ?t= redirect hands over in its fragment (BG10-01).
-const sessions = new Map(); // session id → {page, editor, media} keys (the editor's/media's are not the page's, SEC-L5)
+const sessions = new Map(); // session id → independent page and media keys
 function sessionId(req, ws) {
   const site = req.headers['sec-fetch-site'];
   if (site === undefined ? !ws : !['same-origin', 'none'].includes(site)) return null;
   const id = cookieToken(req);
   return typeof id === 'string' && sessions.has(id) ? id : null;
 }
-// The editor carries the key in its path instead: /vscode/~<page key>/… (BG27-01).
-const VSCODE_KEYED = /^\/vscode\/~([^/]*)(\/.*)?$/;
 function pageKeyOk(req, url, id, ws) {
-  const key = isVscode(url) ? VSCODE_KEYED.exec(url.pathname)?.[1] : ws ? url.searchParams.get('pk') : req.headers['x-loom-session'];
-  return typeof key === 'string' && key === sessions.get(id)?.[isVscode(url) ? 'editor' : 'page'];
+  const key = ws ? url.searchParams.get('pk') : req.headers['x-loom-session'];
+  return typeof key === 'string' && key === sessions.get(id)?.page;
 }
 function headerHas(value, token) {
   const want = token.toLowerCase();
@@ -149,7 +140,7 @@ function hostOk(req) {
   return ['127.0.0.1', 'localhost', '[::1]'].includes(name);
 }
 // Returns null when allowed, else [status, message].
-function authorize(req, url, { ws = false, strictOrigin = false } = {}) {
+function authorize(req, url, { ws = false } = {}) {
   if (!hostOk(req)) return [403, 'Host 不是本机'];
   const bearer = (req.headers.authorization || '').match(/^Bearer (.+)$/)?.[1];
   const viaBearer = tokenOk(bearer);
@@ -157,8 +148,6 @@ function authorize(req, url, { ws = false, strictOrigin = false } = {}) {
   const keyed = !!session && pageKeyOk(req, url, session, ws);
   const origin = req.headers.origin;
   if (origin !== undefined && origin !== `http://${req.headers.host}`) return [403, 'Origin 不匹配'];
-  if (strictOrigin && origin === undefined) return [403, '缺少 Origin'];
-  if (session && isVscode(url) && !keyed) return [401, '缺少页面密钥'];
   // ?t= is only the token link (SEC-L5): no WebSocket or API request takes it.
   if (ws) return viaBearer || keyed ? null : [401, '需要访问口令'];
   if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) return viaBearer || keyed ? null : [401, session ? '缺少页面密钥' : '需要访问口令'];
@@ -922,219 +911,9 @@ function indexStatus(root) {
   return { root, state: ready ? 'ready' : 'indexing', files: done, symbols: Math.round(s.symbols * k), done, total: s.total, updated: nowIso(), ms: ready ? span : Date.now() - s.t0 };
 }
 
-// ---------- VS Code (v1.5): url, server, reverse proxy ----------
-const VSC_VERSION = 'v1.109.5';
-const VSC_SHA = { x64: 'b433bf4f0227321a7014d8460d10a8f958adc0f45aa79bd889e84e65e8f88363', arm64: '36d9c14036489b63de84ebace837fcacf7e60e669a0dc715802c5443684ea4dc' };
-const REAL_VSCODE = !!(args['vscode-tar'] || args['vscode-dir']);
-const NO_EDITOR = !!args['no-editor'];
-const tmpDirs = [];
-let vsc = null; // {proc, sock, ready}
-const vscodeTargets = new Map(); // "folder:<p>" | "workspace:<file>" -> {ws, context, folders, workspaceFile, window}
-let mockWindowSeq = 0;
-let mockConnectionSeq = 0;
-function vscodeHome() {
-  if (args['vscode-dir']) return fs.realpathSync(args['vscode-dir']);
-  const tar = args['vscode-tar'];
-  const arch = os.arch() === 'arm64' ? 'arm64' : 'x64';
-  const sum = createHash('sha256').update(fs.readFileSync(tar)).digest('hex');
-  if (sum !== VSC_SHA[arch]) throw new Error(`openvscode-server 压缩包 sha256 不符：${sum}`);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-mock-ovs-'));
-  tmpDirs.push(dir);
-  const r = spawnSync('tar', ['xzf', tar, '-C', dir], { stdio: 'inherit' });
-  if (r.status !== 0) throw new Error('解压 openvscode-server 失败');
-  return path.join(dir, `openvscode-server-${VSC_VERSION}-linux-${arch}`);
-}
-const VSC_SETTINGS = { // docs/api.md v1.5 defaults, plus: hide the chat side bar a fresh 1.109 opens
-  'workbench.secondarySideBar.defaultVisibility': 'hidden',
-  'workbench.colorTheme': 'Default Dark Modern', 'telemetry.telemetryLevel': 'off', 'workbench.startupEditor': 'none',
-  'workbench.tips.enabled': false, 'security.workspace.trust.enabled': false, 'editor.fontSize': 13,
-  'editor.fontFamily': 'SF Mono, Menlo, Monaco, monospace', 'git.autofetch': false, 'extensions.autoCheckUpdates': false,
-};
-function ensureVscode() {
-  if (vsc) return vsc.ready;
-  const home = vscodeHome();
-  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-mock-vsc-'));
-  fs.chmodSync(sockDir, 0o700);
-  tmpDirs.push(sockDir);
-  const sock = path.join(sockDir, 'server.sock');
-  const data = path.join(HOME, '.local', 'share', 'loom', 'vscode-data');
-  for (const d of ['server', 'user', 'extensions']) fs.mkdirSync(path.join(data, d), { recursive: true, mode: 0o700 });
-  // Default settings, written once and left alone afterwards. openvscode-server
-  // v1.109.5 reads <user-data-dir>/Machine/settings.json (machine scope) and
-  // <user-data-dir>/User/settings.json (theme and other UI-scope keys only
-  // take effect from the latter), not <user-data-dir>/data/Machine as docs/api.md says.
-  for (const rel of [['user', 'Machine'], ['user', 'User']]) {
-    const f = path.join(data, ...rel, 'settings.json');
-    if (!fs.existsSync(f)) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(VSC_SETTINGS, null, 2)); }
-  }
-  const proc = spawn(path.join(home, 'bin', 'openvscode-server'), [
-    '--socket-path', sock, '--without-connection-token', '--server-base-path', '/vscode',
-    '--server-data-dir', path.join(data, 'server'), '--user-data-dir', path.join(data, 'user'), '--extensions-dir', path.join(data, 'extensions'),
-    '--accept-server-license-terms', '--telemetry-level', 'off',
-    // the trust setting alone races the workbench start for .code-workspace windows (Restricted Mode + trust dialog)
-    '--disable-workspace-trust',
-  ], { env: cleanEnv(), stdio: ['ignore', 'ignore', 'pipe'], detached: true }); // own process group: stop() kills the whole tree
-  proc.stderr.on('data', (d) => { if (args.verbose) process.stderr.write('[vscode] ' + d); });
-  proc.on('exit', (c) => { if (vsc?.proc === proc && !stopping) { console.error('openvscode-server exited', c); vsc = null; } });
-  const ready = (async () => {
-    for (let i = 0; i < 300; i++) {
-      if (fs.existsSync(sock)) {
-        const ok = await new Promise((r) => { const s = net.connect(sock, () => { s.end(); r(true); }); s.on('error', () => r(false)); });
-        if (ok) return;
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    throw new Error('openvscode-server 没有就绪');
-  })();
-  vsc = { proc, sock, ready };
-  return ready;
-}
-// unkeyVscode drops the key segment, like loomd: VS Code runs under
-// /vscode and learns the keyed prefix from X-Forwarded-Prefix.
-function unkeyVscode(req, url) {
-  const m = VSCODE_KEYED.exec(url.pathname);
-  if (!m) return '';
-  url.pathname = '/vscode' + (m[2] || '/');
-  req.url = url.pathname + url.search;
-  return '/vscode/~' + m[1];
-}
-// Never forward Loom's own credentials to VS Code.
-function stripCredentials(cookie) {
-  return (cookie || '').split(';').map((s) => s.trim()).filter((s) => s && !/^loom(_\d+)?=/.test(s)).join('; ');
-}
-function vscodeEntry(url) {
-  if (url.pathname !== '/vscode/' && url.pathname !== '/vscode') return null;
-  const folder = url.searchParams.get('folder');
-  const wsf = url.searchParams.get('workspace');
-  return vscodeTargets.get(folder ? 'folder:' + folder : wsf ? 'workspace:' + wsf : '') || null;
-}
-// The loom-bridge extension of that window says hello a moment after the workbench loads.
-function windowWillOpen(target) {
-  if (!target) return;
-  setTimeout(() => setWindow(target.ws, { window: target.window, context: target.context, workspaceFile: target.workspaceFile || '', folders: target.folders }), REAL_VSCODE ? 2500 : 300);
-}
-async function proxyHttp(req, res, url, prefix) {
-  windowWillOpen(vscodeEntry(url));
-  if (!REAL_VSCODE) {
-    if (url.pathname !== '/vscode/') fail(404, '未找到');
-    const t = vscodeEntry(url);
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><meta charset="utf-8"><title>VS Code (mock)</title><body style="margin:0;background:#1f1f1f;color:#ccc;font:13px sans-serif"><div class="monaco-workbench" style="padding:16px">mock VS Code · ${(t?.folders || []).map((f) => f.replace(/[<>&]/g, '')).join(', ')}</div>`);
-  }
-  await ensureVscode();
-  const headers = { ...req.headers };
-  delete headers.authorization;
-  delete headers['x-forwarded-prefix'];
-  if (prefix) headers['x-forwarded-prefix'] = prefix;
-  const ck = stripCredentials(headers.cookie);
-  if (ck) headers.cookie = ck; else delete headers.cookie;
-  await new Promise((resolve) => {
-    const p = http.request({ socketPath: vsc.sock, method: req.method, path: req.url, headers }, (pr) => {
-      res.writeHead(pr.statusCode, pr.headers);
-      pr.pipe(res);
-      pr.on('end', resolve);
-    });
-    p.on('error', (e) => { if (!res.headersSent) sendJSON(res, 502, { error: 'VS Code 不可用：' + e.message }); else res.end(); resolve(); });
-    req.pipe(p);
-  });
-}
-async function proxyUpgrade(req, socket, head, prefix) {
-  try { await ensureVscode(); } catch (e) { return rejectUpgrade(socket, 502, e.message); }
-  const up = net.connect(vsc.sock);
-  const lines = [`${req.method} ${req.url} HTTP/1.1`];
-  for (let i = 0; i < req.rawHeaders.length; i += 2) {
-    const k = req.rawHeaders[i], v = req.rawHeaders[i + 1];
-    if (/^(authorization|x-forwarded-prefix)$/i.test(k)) continue;
-    if (/^cookie$/i.test(k)) { const c = stripCredentials(v); if (c) lines.push(`${k}: ${c}`); continue; }
-    lines.push(`${k}: ${v}`);
-  }
-  if (prefix) lines.push(`X-Forwarded-Prefix: ${prefix}`);
-  up.on('connect', () => {
-    up.write(lines.join('\r\n') + '\r\n\r\n');
-    if (head?.length) up.write(head);
-    socket.pipe(up); up.pipe(socket);
-  });
-  const kill = () => { socket.destroy(); up.destroy(); };
-  up.on('error', kill); socket.on('error', kill); up.on('close', () => socket.destroy()); socket.on('close', () => up.destroy());
-}
-function vscodeUrl(w, context, roots, frame) {
-  if (typeof context !== 'string' || !context) fail(400, '缺少 context');
-  if (!roots.length) fail(400, '缺少 roots');
-  if (typeof frame !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(frame)) fail(400, 'frame 参数不合法');
-  const names = new Map(viewWorkspace(w).roots.map((r) => [r.path, r.name]));
-  const dir = path.join(STATE, 'vscode', 'workspaces');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = path.join(dir, `${w.id}-${createHash('sha256').update(context + '\0' + frame).digest('hex').slice(0, 20)}.code-workspace`);
-  const folders = roots.map(p => path.resolve(p));
-  fs.writeFileSync(file, JSON.stringify({ folders: roots.map((p, i) => ({ path: folders[i], name: names.get(p) || path.basename(p) })), settings: {} }, null, 2), { mode: 0o600 });
-  const window = `window-${++mockWindowSeq}`;
-  vscodeTargets.set('workspace:' + file, { ws: w.id, context, folders, workspaceFile: file, window });
-  return { url: `/vscode/?workspace=${encodeURIComponent(file)}`, scope: file, folders, ready: vscodeReady, since: mockConnectionSeq };
-}
-let vscodeReady = true; // GET /api/vscode/url's `ready` (N13); POST /__mock/vscode/ready flips it
-let vscodeUrlError = ''; // ERR-#3: POST /__mock/vscode/url-error {error} makes GET /api/vscode/url fail
-// ---------- page <-> loomd bridge (v1.5) ----------
-const bridgeConns = new Map(); // wsId -> Set(conn)
-const windows = new Map();     // wsId -> Map(windowID -> window)
-const editorContexts = new Map(); // [ws, window] -> latest reference actually injected by that native source
-// BG103-02: every status/close the page asked for, and roots whose window
-// says clean on status but still has unsaved changes when asked to close.
-const editorActions = [], closeRefused = new Set();
-const bridgeLog = new Map();   // wsId -> [messages the page sent]
-const windowList = (wsId) => [...(windows.get(wsId) || new Map()).values()];
-const sameFolders = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && [...a].sort().every((p, i) => p === [...b].sort()[i]);
-function pushWindows(wsId) { const online = windowList(wsId).filter((w) => w.online !== false); for (const c of bridgeConns.get(wsId) || []) c.sendJSON({ type: 'windows', windows: online }); }
-function setWindow(wsId, win) {
-  if (!windows.has(wsId)) windows.set(wsId, new Map());
-  const all = windows.get(wsId);
-  let target = win?.window ? all.get(win.window) : [...all.values()].find((x) => x.context === win?.context);
-  if (!win) return;
-  if (!target) {
-    if (!win.window) return;
-    target = { window: win.window, context: win.context, workspaceFile: '', folders: [], online: true, seq: ++mockConnectionSeq };
-    all.set(target.window, target);
-  }
-  if (win.context) target.context = win.context;
-  if (win.workspaceFile) target.workspaceFile = win.workspaceFile;
-  if (Array.isArray(win.folders) && win.folders.length) target.folders = win.folders;
-  if (win.host) target.host = win.host; // loomd's hello host id and connection seq (E-01)
-  if (Number.isInteger(win.seq)) { target.seq = win.seq; mockConnectionSeq = Math.max(mockConnectionSeq, win.seq); }
-  target.online = win.online !== false;
-  pushWindows(wsId);
-}
-function windowFor(wsId, context, window, folders) {
-  for (const win of windows.get(wsId)?.values() || []) {
-    if (win.online === false) continue;
-    if (win.context !== context) continue;
-    if (window && win.window !== window) continue;
-    if (folders && !sameFolders(win.folders, folders)) continue;
-    return win;
-  }
-  return null;
-}
-function bridgeFromPage(w, conn, s) {
-  let m; try { m = JSON.parse(s); } catch { return; }
-  if (review.bridge(w, conn, m)) return;
-  if (m?.type === 'saveAll') { // v1.17: loomd asks every VS Code window of the workspace to save; no reply
-    if (!bridgeLog.has(w.id)) bridgeLog.set(w.id, []);
-    bridgeLog.get(w.id).push({ type: 'saveAll', context: m.context, at: Date.now(), delivered: true });
-    return;
-  }
-  if (m?.type === 'changed' && typeof m.repo === 'string') m.path = m.repo; // v1.10 {type:"changed", context, repo}
-  if (!m || !['open', 'diff', 'reveal', 'changed'].includes(m.type) || typeof m.context !== 'string' || typeof m.path !== 'string') return conn.sendJSON({ type: 'error', error: '消息格式不对' });
-  const entry = { type: m.type, context: m.context, path: m.path, line: m.line, column: m.column, preview: m.preview, markdown: m.markdown, at: Date.now(), delivered: false };
-  if (!bridgeLog.has(w.id)) bridgeLog.set(w.id, []);
-  bridgeLog.get(w.id).push(entry);
-  try { resolveIn(w, m.path); } catch (e) { entry.error = e.message; return conn.sendJSON({ type: 'error', error: e.message }); }
-  if (!windowFor(w.id, m.context, m.window, m.folders)) { entry.error = 'offline'; return conn.sendJSON({ type: 'error', error: '该上下文的 VS Code 还没打开' }); }
-  entry.window = m.window;
-  entry.delivered = true; // loomd would forward it to the extension window here
-}
-
 const uploads = createUploadMock({ home: HOME, sendJSON, fail });
 const forks = createForkMock({ agents, terminals, PROFILES, startAgent, getWs, termInput, viewTerminal, readBody, sendJSON, fail, fast: FAST, bumpAgent });
-const review = createReviewMock({ scopeRoots, bridgeLog, windowOnline: (wsId, ctx, window, folders) => !!windowFor(wsId, ctx, window, folders) });
-const ext = { capabilities: () => [], http: async () => false };
+const sourceCapabilities = args['legacy-files'] ? [] : ['files.source'];
 
 // ---------- HTTP routing ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
@@ -1178,7 +957,7 @@ async function serveStatic(req, res, url) {
     // loomd writes its boot data into the page (docs/api.md 「首屏数据内联」);
     // the same fields the mock's /api/health reports.
     const caps = misc.capabilities();
-    const data = JSON.stringify({ capabilities: caps, host: 'mock-devbox', vscode: !NO_EDITOR, warnings: [] }).replace(/</g, '\\u003c');
+    const data = JSON.stringify({ capabilities: caps, host: args['host-id'] || 'mock-devbox', warnings: [] }).replace(/</g, '\\u003c');
     res.end(fs.readFileSync(real, 'utf8')
       .replace('<!--loom:boot-->', `<script type="application/json" id="loom-boot">${data}</script>`)
       .replace(/<link [^>]*\bdata-cap="([^"]+)"[^>]*>\n?/g, (m, cap) => (caps.includes(cap) ? m : '')));
@@ -1386,9 +1165,6 @@ async function api(req, res, url) {
     const a = agents.get(manualContext[1]), t = a && terminals.get(a.terminal);
     if (!a || a.engine !== 'claude' || a.ws !== b.ws || t?.context !== b.context) fail(404, 'Agent IDE 会话不属于当前上下文');
     try { resolveIn(getWs(b.ws), b.path); } catch { fail(403, '路径不在 Agent 工作区根目录内'); }
-    if (b.source) {
-      if (b.source.ws !== b.ws || !windowFor(b.ws, b.source.context, b.source.window, b.source.folders) || !b.source.folders.some(r => within(fs.realpathSync(b.path), fs.realpathSync(r)))) fail(403, '代码来源不属于当前工作区编辑器');
-    }
     a.manualContext = true;
     return sendJSON(res, 200, { manualContext: true });
   }
@@ -1398,7 +1174,7 @@ async function api(req, res, url) {
   }
   // internal/ext/psm: the switcher's offline service catalog (empty fixture).
   if (p === '/api/ext/example/psm' && m === 'GET') {
-    return sendJSON(res, 200, { enabled: ext.capabilities().includes('ext'), services: [] });
+    return sendJSON(res, 200, { enabled: false, services: [] });
   }
   const followPath = m === 'PUT' ? p.match(/^\/api\/agents\/([\w-]+)\/follow$/) : null;
   if (followPath) {
@@ -1411,7 +1187,8 @@ async function api(req, res, url) {
   if (await misc.api(req, res, url)) return;
   const q = (k) => url.searchParams.get(k);
   let mm;
-  if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, vscode: !NO_EDITOR, capabilities: [...(NO_EDITOR ? [] : ['editor']), 'agents.await-viewer', ...ext.capabilities()] });
+  if (p === '/api/runtime/herdr-core' && m === 'GET') return sendJSON(res, 200, { running: true, version: '0.1.22', owned: true });
+  if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, capabilities: [...sourceCapabilities, 'agents.await-viewer', 'agents.opening-images'] });
   if (p === '/api/agent-approvals' && m === 'GET') return sendJSON(res, 200, { items: [] });
   // 设置 › Agent 的 CLI 环境变量体检（cmd/loomd/doctor_cli_env.go）：mock 主机的设置文件没有问题。
   if (p === '/api/doctor/cli-env' && m === 'GET') return sendJSON(res, 200, { files: [], checked: 0 });
@@ -1482,7 +1259,7 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const selected = resolveDirectory(b.path, '项目目录');
     const project = {id: id(8), name: cleanName(b.name), path: selected, roots: [storedRoot(selected)]};
-    const workspace = {id: id(8), projectId: project.id, name: '默认', updated: nowIso()};
+    const workspace = {id: id(8), projectId: project.id, name: 'default', updated: nowIso()};
     saveWorkspaces([...workspaces, workspace], [...projects, project]);
     return sendJSON(res, 200, {project, workspace: viewWorkspace(workspace)});
   }
@@ -1687,6 +1464,10 @@ async function api(req, res, url) {
   // FT174-02, internal/review loose.go: files a workspace-root run left at
   // its cwd; a delete takes only a listed name (409 otherwise).
   if (p === '/__mock/review/agent-loose' && m === 'POST') { const b = await readBody(req); agentLoose.set(b.run, b.list); return sendJSON(res, 200, {}); }
+  if (p === '/api/review/files' && m === 'GET') {
+    const { real } = resolveIn(getWs(q('ws')), q('repo'));
+    return sendJSON(res, 200, { compare: { repo: real, kind: q('kind') }, files: [] });
+  }
   if (p === '/api/review/agent-loose' && m === 'GET') {
     getWs(q('ws'));
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(q('run') || '')) return sendJSON(res, 400, { error: 'run 不合法' });
@@ -1773,54 +1554,18 @@ async function api(req, res, url) {
     const w = getWs(q('ws'));
     return sendJSON(res, 200, scopeRoots(w, url.searchParams.getAll('roots')).map(indexStatus));
   }
-  if (p === '/api/vscode/url' && m === 'GET') {
-    if (vscodeUrlError) fail(500, vscodeUrlError);
-    const w = getWs(q('ws'));
-    return sendJSON(res, 200, vscodeUrl(w, q('context'), scopeRoots(w, url.searchParams.getAll('roots')), q('frame')));
-  }
-  if (p === '/api/vscode/context' && m === 'POST') {
-    const b = await readBody(req);
-    if (!b || !['selection', 'file'].includes(b.mode) || !b.context || !b.window || !Array.isArray(b.folders) || !b.folders.length || typeof b.path !== 'string' || !path.isAbsolute(b.path)) fail(400, '需要代码上下文、绝对路径、连接和目录');
-    const w = getWs(b.ws), win = windowFor(b.ws, b.context, b.window, b.folders);
-    if (!win) fail(409, '该上下文的 VS Code 还没打开');
-    const { real } = resolveIn(w, b.path);
-    if (!win.folders.some((f) => within(real, fs.realpathSync(f)))) fail(403, '路径不在工作区根目录内');
-    const ref = editorContexts.get(JSON.stringify([b.ws, b.window]));
-    if (!ref || ref.path !== b.path || b.version > 0 && ref.version !== b.version) fail(409, '代码上下文已变化，请重新选择');
-    if (ref.dirty) fail(409, 'Mock 未提供这个编辑器的完整未保存缓冲区');
-    const snapshot = { path: ref.path, mode: b.mode, version: ref.version || 0, dirty: false, language: ref.language || '', text: '' };
-    if (b.mode === 'selection') {
-      if (!ref.text || Buffer.byteLength(ref.text) > 64 * 1024 || ref.text.includes('\0')) fail(409, '编辑器返回的代码上下文无效');
-      for (const field of ['startLine', 'endLine', 'selectionEndLine', 'startCharacter', 'endCharacter']) {
-        if ((ref[field] || 0) !== (b[field] || 0)) fail(409, '选区已变化，请重新选择');
-        snapshot[field] = ref[field] || 0;
-      }
-      snapshot.text = ref.text;
-    }
-    return sendJSON(res, 200, snapshot);
-  }
-  if (p === '/api/vscode/editor' && m === 'POST') {
-    const b = await readBody(req);
-    if (!['status', 'close'].includes(b.action)) fail(400, '需要 status/close 操作');
-    getWs(b.ws);
-    if (!windowFor(b.ws, b.context, b.window, b.folders)) fail(409, '该上下文的 VS Code 还没打开');
-    editorActions.push({ action: b.action, folders: b.folders });
-    if (b.action === 'close' && b.folders.some((f) => closeRefused.has(f))) return sendJSON(res, 200, { dirty: 1, closed: false });
-    const dirty = editorContexts.get(JSON.stringify([b.ws, b.window]))?.dirty ? 1 : 0;
-    return sendJSON(res, 200, { dirty, closed: b.action === 'close' && dirty === 0 });
-  }
-  if (p === '/__mock/editor/close-refuse' && m === 'POST') {
-    const b = await readBody(req);
-    if (typeof b.root !== 'string' || !b.root) fail(400, '需要 root');
-    closeRefused.add(b.root);
-    return sendJSON(res, 200, {});
-  }
-  if (p === '/__mock/editor/actions' && m === 'GET') return sendJSON(res, 200, editorActions);
   if (p === '/api/terminals' && m === 'GET') {
     const wsId = q('ws'), ctx = q('context');
     return sendJSON(res, 200, [...terminals.values()].filter((t) => (!wsId || t.ws === wsId) && (ctx === null || t.context === ctx)).map(viewTerminal));
   }
   if (p === '/api/terminals' && m === 'POST') return sendJSON(res, 200, viewTerminal(startTerminal(await readBody(req))));
+  if ((mm = p.match(/^\/api\/terminals\/([\w-]+)\/(chat|user-turns)$/)) && m === 'GET') {
+    const t = terminals.get(mm[1]);
+    if (!t) fail(404, '终端不存在');
+    const waiting = '正在等待会话记录';
+    if (mm[2] === 'user-turns') return sendJSON(res, 200, { waiting, userTurns: [] });
+    return sendJSON(res, 200, { waiting, items: [], alive: t.alive, run: t.agent?.run });
+  }
   if ((mm = p.match(/^\/api\/terminals\/([\w-]+)$/))) {
     const t = terminals.get(mm[1]);
     if (!t) fail(404, '终端不存在');
@@ -1897,7 +1642,7 @@ async function api(req, res, url) {
   // ---- v1.22 #6: agent message queue (GET/POST/PUT/DELETE) ----
   if ((mm = p.match(/^\/api\/agents\/([\w-]+)\/queue$/))) {
     const run = mm[1], a = agents.get(run);
-    if (!a) fail(404, 'Agent 不存在');
+    if (!a) return sendJSON(res, 404, { error: 'Agent 不存在', notSent: true });
     if (m === 'GET') return sendJSON(res, 200, queueView(run));
     if (m === 'DELETE') {
       // Like loomd (BG76-02): only the ids the page confirmed are withdrawn.
@@ -1919,21 +1664,21 @@ async function api(req, res, url) {
     }
     if (m === 'POST') {
       const b = await readBody(req);
-      if (typeof b.text !== 'string') fail(400, '缺少 text');
+      if (typeof b.text !== 'string') return sendJSON(res, 400, { error: '缺少 text', notSent: true });
       const text = queueClean(b.text);
-      if (!text.trim()) fail(400, '消息内容为空');
-      if (Buffer.byteLength(text) > (256 << 10)) fail(400, '消息超过 256 KiB');
-      if (b.when !== undefined && !['auto', 'queue', 'now'].includes(b.when)) fail(400, 'when 只能 auto、queue 或 now');
+      if (!text.trim()) return sendJSON(res, 400, { error: '消息内容为空', notSent: true });
+      if (Buffer.byteLength(text) > (256 << 10)) return sendJSON(res, 400, { error: '消息超过 256 KiB', notSent: true });
+      if (b.when !== undefined && !['auto', 'queue', 'now'].includes(b.when)) return sendJSON(res, 400, { error: 'when 只能 auto、queue 或 now', notSent: true });
       const when = b.when || 'auto', it = queueItem(text, b.submit, b.source), q = queueItems(run);
       if ((when === 'auto' && !q.length && !queueHold(a)) || when === 'now') {
         // "now" overrides the state holds, never a gone terminal (queue.go:
         // only target.hold refuses a direct write).
         const hold = when === 'now' ? terminalHold(a) : queueHold(a);
-        if (hold) fail(409, hold + '，没有写入');
+        if (hold) return sendJSON(res, 409, { error: hold + '，没有写入', notSent: true });
         pasteInto(terminals.get(a.terminal), it);
         return sendJSON(res, 200, { delivered: true, queue: queueView(run) });
       }
-      if (q.length >= 100) fail(400, '排队消息已满（100 条）');
+      if (q.length >= 100) return sendJSON(res, 400, { error: '排队消息已满（100 条）', notSent: true });
       q.push(it);
       agentQueues.set(run, q);
       bumpAgent(run);
@@ -1995,7 +1740,6 @@ async function api(req, res, url) {
   }
   if (await uploads(req, res, url)) return;
   if (await forks.api(req, res, url)) return;
-  if (await ext.http(req, res, url)) return;
   // ---- mock-only debugging helpers for the e2e driver ----
   if ((mm = p.match(/^\/__mock\/terminals\/([\w-]+)\/input-log$/)) && m === 'GET') {
     const t = terminals.get(mm[1]);
@@ -2030,40 +1774,14 @@ async function api(req, res, url) {
     fs.writeFileSync(file, text, { mode: 0o600 });
     return sendJSON(res, 200, { path: file, bytes: Buffer.byteLength(text), text });
   }
-  if (p === '/__mock/bridge/inject' && m === 'POST') { // loomd → page message, as if an extension sent it
-    const b = await readBody(req);
-    getWs(b.ws);
-    const msg = b.msg || {};
-    // Test helper for loomd → page messages: fill the native window identity
-    // when the e2e driver only names a context. The real extension always
-    // sends window/folders; pickAgent is a bridge request and needs them too.
-    // pickAgent is a bridge request from a real VS Code window, so it always
-    // carries context/window/folders. The e2e driver may leave them out;
-    // resolve them against an online window like the extension would.
-    if (msg.type === 'pickAgent' && typeof msg.context !== 'string') {
-      const win = [...(windows.get(b.ws)?.values() || [])].find((w) => w.online !== false);
-      if (win) msg.context = win.context;
-    }
-    if ((msg.type === 'send' || msg.type === 'selection' || msg.type === 'code_context' || msg.type === 'pickAgent') && (!msg.window || !msg.folders)) {
-      const win = windowFor(b.ws, msg.context);
-      if (win) { msg.window = win.window; msg.folders = win.folders; }
-    }
-    if (['send', 'selection', 'code_context'].includes(msg.type) && windowFor(b.ws, msg.context, msg.window, msg.folders)) {
-      editorContexts.set(JSON.stringify([b.ws, msg.window]), { ...msg, folders: [...msg.folders] });
-    }
-    const conns = [...(bridgeConns.get(b.ws) || [])];
-    for (const c of conns) c.sendJSON(msg);
-    return sendJSON(res, 200, { delivered: conns.length, window: msg.window || null });
-  }
-  if (p === '/__mock/vscode/url-error' && m === 'POST') { vscodeUrlError = String((await readBody(req)).error || ''); return sendJSON(res, 200, { error: vscodeUrlError }); }
-  if (p === '/__mock/vscode/ready' && m === 'POST') { vscodeReady = (await readBody(req)).ready !== false; return sendJSON(res, 200, { ready: vscodeReady }); }
   if (p === '/__mock/events/stats' && m === 'GET') return sendJSON(res, 200, eventStats);
-  if (p === '/__mock/bridge/log' && m === 'GET') return sendJSON(res, 200, { log: bridgeLog.get(q('ws')) || [], windows: windowList(q('ws')) });
-  if (p === '/__mock/bridge/windows' && m === 'POST') { const b = await readBody(req); const current = windowFor(b.ws, b.context, b.window); setWindow(b.ws, { window: b.window || current?.window || `window-${++mockWindowSeq}`, context: b.context, workspaceFile: b.workspaceFile || current?.workspaceFile || '', folders: b.folders || current?.folders || [], online: b.online !== false, host: b.host, seq: b.seq }); return sendJSON(res, 200, { window: b.window || current?.window || null, online: b.online !== false }); }
   if (await browserHttp(req, res, url, { readBody, sendJSON, fail })) return;
   if (await phoneHttp(req, res, url, { readBody, sendJSON, fail })) return;
   // Settings groups that loomd always serves (docs/api.md v1.39, v1.45, v1.46): the
   // page reads them whenever the settings page opens. Empty defaults.
+  if (p === '/api/storage' && m === 'GET') return sendJSON(res, 200, {
+    items: [{ id: 'sessions', path: path.join(HOME, 'sessions'), files: 2, bytes: 15360 }],
+  });
   if (p === '/api/notify/targets' && m === 'GET') return sendJSON(res, 200, { publicUrl: '', targets: [] });
   if (p === '/api/notify/status' && m === 'GET') return sendJSON(res, 200, { present: false, away: false, targets: [] });
   // usertz (US-07): the page's reported zone is the effective one; the
@@ -2201,20 +1919,11 @@ const eventFeeds = {
     try { scope = scopeRoots(w, roots); } catch { return conn.close(4003); }
     for (const r of scope) watchRoot(r, conn);
   },
-  bridge(conn, { ws }) {
-    const w = workspaces.find((x) => x.id === ws);
-    if (!w) return conn.close(4004);
-    if (!bridgeConns.has(w.id)) bridgeConns.set(w.id, new Set());
-    bridgeConns.get(w.id).add(conn);
-    conn.sendJSON({ type: 'windows', windows: windowList(w.id) });
-    conn.on('text', (s) => bridgeFromPage(w, conn, s));
-    conn.on('close', () => bridgeConns.get(w.id)?.delete(conn));
-  },
   browser: browserFeed,
   ui: (conn, params) => misc.uiFeed(conn, params),
 };
 
-const misc = installMisc({ extraCapabilities: () => [...(NO_EDITOR ? [] : ['editor']), 'agents.await-viewer', ...ext.capabilities()], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
+const misc = installMisc({ hostID: args['host-id'] || 'mock-devbox', extraCapabilities: () => [...sourceCapabilities, 'agents.await-viewer', 'agents.opening-images', ...(args['desktop-router'] ? ['desktop.router'] : [])], terminals, agents, getWs, fail, sendJSON, readBody, viewTerminal, agentSummary, agentView, viewWorkspace, workspaces: () => workspaces, saveWorkspaces, projectOf, storedRoot, projects: () => projects,
   createWorktrees, git, gitStatus, termInput, termOut, bumpAgent, pumpQueue, harnessInjected, HOME, CONFIG, PROFILES });
 // v1.22 「续跑」 (internal/server/agent_resume.go claimResume): one write per
 // error identity, the card's resume sentence through the paste path.
@@ -2231,10 +1940,9 @@ const extra = installExtra({ resumeAgent, fail, sendJSON, readBody, HOME, CONFIG
   workspaces: () => workspaces, viewWorkspace, PROFILES, viewTerminal, startAgent, createTerminal, agentView, agentSummary, bumpAgent, resolveIn });
 
 // ---------- server ----------
-const isVscode = (url) => url.pathname === '/vscode' || url.pathname.startsWith('/vscode/');
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://local');
-  if (!isVscode(url)) baseHeaders(res); // /vscode/** keeps VS Code's own headers (v1.5)
+  baseHeaders(res);
   try {
     if (url.pathname === '/' && url.searchParams.has('t') && req.method === 'GET') {
       if (!hostOk(req)) fail(403, 'Host 不是本机');
@@ -2243,29 +1951,23 @@ const server = http.createServer(async (req, res) => {
       const headers = {};
       if (!id) {
         id = randomBytes(32).toString('hex');
-        sessions.set(id, { page: randomBytes(32).toString('hex'), editor: randomBytes(32).toString('hex'), media: randomBytes(32).toString('hex') });
+        sessions.set(id, { page: randomBytes(32).toString('hex'), media: randomBytes(32).toString('hex') });
         headers['Set-Cookie'] = `${cookieName(req)}=${id}; HttpOnly; SameSite=Strict; Path=/`;
       }
       const rest = new URLSearchParams(url.search);
       rest.delete('t');
       const keys = sessions.get(id);
-      headers.Location = '/' + (rest.size ? '?' + rest : '') + '#loom-key=' + keys.page + '&loom-editor=' + keys.editor;
+      headers.Location = '/' + (rest.size ? '?' + rest : '') + '#loom-key=' + keys.page;
       res.writeHead(303, headers);
       return res.end();
     }
     const denied = authorize(req, url);
     if (denied) fail(...denied);
-    if (url.pathname === '/api/auth/editor-key' && req.method === 'POST') { // BG69-02, like loomd's guard
-      const id = sessionId(req, false);
-      if (!id) fail(400, '编辑器密钥只给浏览器会话');
-      return sendJSON(res, 200, { key: sessions.get(id).editor });
-    }
     if (url.pathname === '/api/auth/media-key' && req.method === 'POST') {
       const id = sessionId(req, false);
       if (!id) fail(400, '媒体密钥只给浏览器会话');
       return sendJSON(res, 200, { key: sessions.get(id).media });
     }
-    if (isVscode(url)) return await proxyHttp(req, res, url, unkeyVscode(req, url));
     if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/__mock/')) return await api(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') fail(405, '不支持的方法');
     return await serveStatic(req, res, url);
@@ -2278,13 +1980,8 @@ const server = http.createServer(async (req, res) => {
 });
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://local');
-  const vs = isVscode(url);
-  const denied = authorize(req, url, { ws: true, strictOrigin: vs }); // VS Code upgrades must carry Origin == http://<Host>
+  const denied = authorize(req, url, { ws: true });
   if (denied) return rejectUpgrade(socket, ...denied);
-  if (vs) {
-    if (!REAL_VSCODE) return rejectUpgrade(socket, 404, '未找到');
-    return proxyUpgrade(req, socket, head, unkeyVscode(req, url));
-  }
   const accept = () => {
     const conn = acceptUpgrade(req, socket, head);
     if (conn) wsRoute(req, conn, url);
@@ -2303,21 +2000,11 @@ server.on('upgrade', (req, socket, head) => {
 server.listen(Number(args.port) || 0, '127.0.0.1', () => {
   PORT = server.address().port;
   console.log('LOOM_MOCK ' + JSON.stringify({ port: PORT, token: TOKEN, url: `http://127.0.0.1:${PORT}/?t=${TOKEN}`, home: HOME }));
-  if (REAL_VSCODE && args['vscode-eager']) ensureVscode().catch((e) => console.error(e.message));
 });
-let stopping = false;
 function stop() {
-  if (stopping) return;
-  stopping = true;
   server.close();
   for (const s of watchSubs.values()) s.watcher?.close();
-  const group = (sig) => { try { process.kill(-vsc.proc.pid, sig); } catch { /* gone */ } };
-  if (vsc?.proc) group('SIGTERM');
-  setTimeout(() => {
-    if (vsc?.proc) group('SIGKILL');
-    for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
-    process.exit(0);
-  }, vsc ? 800 : 0);
+  process.exit(0);
 }
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);

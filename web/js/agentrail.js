@@ -80,8 +80,7 @@ export class AgentRail {
     this.loadSeq = 0;
     this.loadTimer = null;
     this.loadCtl = null;
-    this.agentEtag = '';
-    this.agentCached = null;
+    this.etag = '';
     this.shown = [];             // visible turn indices in order
     this.located = new Map();    // nativeId -> found in the buffer at the last look (hover/click)
     this.cap = MAX_TICKS;
@@ -236,8 +235,7 @@ export class AgentRail {
       this.loading = false;
       this.reloadAfterLoad = false;
       this.loadSeq++;
-      this.agentEtag = '';
-      this.agentCached = null;
+      this.etag = '';
       this.turnsRev = '';
       this.turnsStale = true;
       if (this.turns.length || this.turnsLoaded) {
@@ -303,44 +301,34 @@ export class AgentRail {
     const seq = ++this.loadSeq;
     const ctl = new AbortController();
     this.loadCtl = ctl;
-    let d = null;
-    // The run/terminal lives on the host of the terminal this rail belongs to (S9).
+    const hostApi = apiFor(this.pane.hostID || activeHostID());
+    // Opt in on the very first read. The rendered turns are the cache,
+    // so a 304 never needs the full Agent (including all team members).
+    const opts = { signal: ctl.signal, conditional: { etag: this.etag } };
+    let reply, changed = false;
     try {
-      const conditional = this.agentEtag && this.agentCached ? { etag: this.agentEtag, data: this.agentCached } : null;
-      const hostApi = apiFor(this.pane.hostID || activeHostID());
-      const reply = run
-        ? await hostApi.agent(run, { signal: ctl.signal, conditional })
-        : await hostApi.terminalUserTurns(
-          this.pane.id,
-          (this.unmanagedSession || this.pane.info?.unmanaged?.session?.id)
-            ? { session: this.unmanagedSession || this.pane.info?.unmanaged?.session?.id }
-            : {},
-          { signal: ctl.signal, conditional },
-        );
-      if (reply && typeof reply === 'object' && 'notModified' in reply) {
-        if (reply.etag) this.agentEtag = reply.etag;
-        if (!reply.notModified && reply.data) this.agentCached = reply.data;
-        d = reply.notModified ? this.agentCached : reply.data;
-      } else {
-        d = reply;
-      }
+      reply = run
+        ? await hostApi.agent(run, opts)
+        : await hostApi.terminalUserTurns(this.pane.id, this.unmanagedSession ? { session: this.unmanagedSession } : {}, opts);
     } catch (e) {
-      if (e?.status === 409 || e?.code === 'session_changed') {
-        this.agentEtag = '';
-        this.agentCached = null;
-      }
-      /* keep the last honest list; no synthetic entries */
+      changed = e.status === 409 || e.code === 'session_changed';
     }
     if (this.loadCtl === ctl) this.loadCtl = null;
     if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    if (unmanaged && d?.waiting) {
+    const d = reply?.data ?? reply;
+    if (changed || (unmanaged && d?.waiting)) {
+      this.etag = '';
+      this.turnsRev = '';
       if (this.turns.length || this.turnsLoaded) this.clearTurns();
       this.turnsStale = true;
       this.renderTicks();
-    } else if (d && Array.isArray(d.userTurns)) {
+    } else if (reply?.notModified) {
+      if (this.el.dataset.state === 'hidden') this.renderTicks();
+    } else if (Array.isArray(d?.userTurns)) {
+      this.etag = reply.etag || '';
       const next = normalizeUserTurns(d.userTurns);
       if (!sameTurns(this.turns, next)) {
         // The focused and the previewed tick follow their message, not its index.
@@ -903,7 +891,7 @@ export class AgentRail {
     if (!text) return;
     if (this.pane.agent) {
       this.close();
-      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text));
+      import('./delivery.js').then((m) => m.draftInsert(this.pane.id, text, this.pane.hostID));
       return;
     }
     const target = this.unmanagedTarget();

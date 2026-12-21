@@ -6,8 +6,9 @@
 // sidebar row carries the same reminder as a chip; 设置 → 后台任务名额 holds
 // the choice and the sentence (config.json tasks.keepFull / fillText).
 import { h, icon, bus } from './util.js';
-import { api } from './api.js';
-import { app } from './state.js';
+import { apiFor } from './api.js';
+import { activeHostID, HostScopedSet } from './host-client.js';
+import { app, hostFocused } from './state.js';
 import { toast, modal, toastError } from './ui.js';
 import { errorLine } from './error-model.js';
 import { isDeliveryUnknown, nativeLabel, UNKNOWN_DELIVERY_MESSAGE } from './delivery-model.js';
@@ -18,50 +19,59 @@ import { bgCapacity, refreshBgTasks } from './bgtasks.js';
 import { capacityText, fillReminders, limitsForm, limitsBase, limitsEdit, limitsLiveText, limitsSavedText, limitsLdText } from './bgtasks-model.js';
 
 // Page memory: a dismissed or sent reminder stays away until its CLI's
-// running count changes (the key carries the count).
-const dismissed = new Set();
-const sending = new Set();
+// running count changes (the key carries the count), scoped per host.
+const dismissed = new HostScopedSet();
+const sending = new HostScopedSet();
 
-const remindersFor = (a) => fillReminders(bgCapacity(), a, Date.now(), dismissed);
+const remindersFor = (a, hostID = a?.hostID || activeHostID()) => fillReminders(bgCapacity(), a, Date.now(), dismissed.bound(hostID));
 
 async function remind(a, r) {
-  if (sending.has(r.dismissKey)) return;
-  sending.add(r.dismissKey);
-  repaint();
+  const hostID = a?.hostID || (typeof activeHostID === 'function' ? activeHostID() : 'self');
+  const hostApi = typeof apiFor === 'function' ? apiFor(hostID) : api;
+  const hostSending = typeof sending?.bound === 'function' ? sending.bound(hostID) : sending;
+  const hostDismissed = typeof dismissed?.bound === 'function' ? dismissed.bound(hostID) : dismissed;
+  const focused = () => (typeof hostFocused === 'function' ? hostFocused(hostID) : true);
+  if (hostSending.has(r.dismissKey)) return;
+  hostSending.add(r.dismissKey);
+  if (focused()) repaint();
   try {
-    const res = await api.enqueue(a.run, { text: r.message, submit: true, source: 'keep-full', when: 'auto' });
-    dismissed.add(r.dismissKey);
+    const res = await hostApi.enqueue(a.run, { text: r.message, submit: true, source: 'keep-full', when: 'auto' });
+    hostDismissed.add(r.dismissKey);
     toast(res.item?.native ? nativeLabel(res.item) : isDeliveryUnknown(res) ? UNKNOWN_DELIVERY_MESSAGE : res.delivered ? '已提醒 LD：' + r.message : 'LD 正忙，已排队：' + r.message);
   } catch (e) {
-    if (isDeliveryUnknown(e)) { dismissed.add(r.dismissKey); toast(UNKNOWN_DELIVERY_MESSAGE, 'warn'); }
-    else toastError('提醒 LD 失败：', e);
+    if (isDeliveryUnknown(e)) { hostDismissed.add(r.dismissKey); toast(UNKNOWN_DELIVERY_MESSAGE, 'warn'); }
+    else if (focused()) toastError('提醒 LD 失败：', e);
   } finally {
-    sending.delete(r.dismissKey);
-    repaint();
+    hostSending.delete(r.dismissKey);
+    if (focused()) repaint();
   }
 }
 
-function dismiss(r) {
-  dismissed.add(r.dismissKey);
-  repaint();
+function dismiss(r, hostID = activeHostID()) {
+  dismissed.bound(hostID).add(r.dismissKey);
+  if (hostFocused(hostID)) repaint();
 }
 
 // The header element is rebuilt with the team view and repainted in place
 // on every task list or agent change; an unchanged look keeps its nodes, so
 // a focused button stays focused.
 function paint(el) {
+  const hostID = el.dataset.host || activeHostID();
+  if (!hostFocused(hostID)) return;
   const a = app.agents.get(el.dataset.run);
+  const card = a ? (a.hostID ? a : { ...a, hostID }) : null;
   const text = capacityText(bgCapacity());
-  const list = a ? remindersFor(a) : [];
-  const sig = JSON.stringify([text, list.map((r) => [r.text, sending.has(r.dismissKey)])]);
+  const hostSending = sending.bound(hostID);
+  const list = card ? remindersFor(card, hostID) : [];
+  const sig = JSON.stringify([hostID, text, list.map((r) => [r.text, hostSending.has(r.dismissKey)])]);
   if (el.dataset.sig === sig) return;
   el.dataset.sig = sig;
   el.replaceChildren(
-    text ? h('button.count-pill.kf-cap', { type: 'button', title: '后台任务名额（全机，tasks.limits）：点击修改上限、负载门槛和 CPU/内存派活上限', onclick: () => limitsDialog(a) }, text) : '',
+    text ? h('button.count-pill.kf-cap', { type: 'button', title: '后台任务名额（全机，tasks.limits）：点击修改上限、负载门槛和 CPU/内存派活上限', onclick: () => limitsDialog(card, hostID) }, text) : '',
     ...list.map((r) => h('div.kf-bar', { role: 'status' },
       h('span.kf-text', r.text),
-      h('button.btn.sm', { type: 'button', disabled: sending.has(r.dismissKey) || undefined, title: '发给 LD：' + r.message, onclick: () => remind(a, r) }, icon('send'), '提醒 LD 补满'),
-      h('button.icon-btn', { type: 'button', title: '这次空缺不再提醒（运行数变化后再出现）', 'aria-label': `关掉 ${r.key} 的补满提醒`, onclick: () => dismiss(r) }, icon('x')))));
+      h('button.btn.sm', { type: 'button', disabled: hostSending.has(r.dismissKey) || undefined, title: '发给 LD：' + r.message, onclick: () => remind(card, r) }, icon('send'), '提醒 LD 补满'),
+      h('button.icon-btn', { type: 'button', title: '这次空缺不再提醒（运行数变化后再出现）', 'aria-label': `关掉 ${r.key} 的补满提醒`, onclick: () => dismiss(r, hostID) }, icon('x')))));
 }
 
 const paintAll = () => { for (const el of document.querySelectorAll('.keep-full[data-run]')) paint(el); };
@@ -72,16 +82,11 @@ function repaint() {
 }
 
 // ---------- FT176-01: edit the limits where they are shown ----------
-// A dialog, not a panel: every tasks.limits key, the total, the load gate
-// and the CPU/memory dispatch limits admission enforces (FT20-02), saved into
-// config.json's "tasks" (the server backs the file up and writes only these
-// keys). The queue admits with the new values at once. While it is open a
-// live line shows this host's sampled CPU/memory against the typed values
-// and how many queued tasks wait for each reason. 「告诉 LD」 on the saved
-// toast is the only thing that sends anything.
-async function limitsDialog(lead) {
+async function limitsDialog(lead, hostID = lead?.hostID || activeHostID()) {
+  const hostApi = apiFor(hostID);
   let cap;
-  try { cap = await api.taskCapacity(); } catch (e) { toastError('读取后台任务名额失败：', e); return; }
+  try { cap = await hostApi.taskCapacity(); } catch (e) { if (hostFocused(hostID)) toastError('读取后台任务名额失败：', e); return; }
+  if (!hostFocused(hostID)) return;
   let base = limitsBase(cap), form = limitsForm(cap), busy = false;
   const err = h('div.error-text', { role: 'alert' });
   const list = h('div.limits-rows');
@@ -125,22 +130,37 @@ async function limitsDialog(lead) {
   };
   for (const el of [total, load, cpu, mem, upstream, upstreamErrors, upstreamSessions, upstreamHold]) el.addEventListener('input', paintLive);
   fill();
-  let closed = false, polling = false;
+  let closed = false, polling = false, ctl = null;
   const poll = async () => {
-    if (closed || polling || (typeof document !== 'undefined' && document.hidden)) return;
+    if (closed || polling || !hostFocused(hostID) || (typeof document !== 'undefined' && document.hidden)) return;
     polling = true;
     try {
-      const [hr, c] = await Promise.all([api.hostResources(), api.taskCapacity()]);
-      if (closed) return;
+      const [hr, c] = await Promise.all([hostApi.hostResources(), hostApi.taskCapacity()]);
+      if (closed || !hostFocused(hostID)) return;
       usage = { cpu: hr?.cpu?.percent, mem: hr?.memory?.usedPercent };
       liveCap = c;
     } catch { /* keep the last reading; the next tick retries */ }
     finally { polling = false; }
-    if (!closed) paintLive();
+    if (!closed && hostFocused(hostID)) paintLive();
   };
   const onVis = () => { if (!document.hidden) void poll(); };
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
   const timer = setInterval(poll, 5000);
+  const stopPolling = () => {
+    closed = true;
+    clearInterval(timer);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+  };
+  const offHost = bus.on('host', () => {
+    if (!hostFocused(hostID)) {
+      stopPolling();
+      ctl?.close?.(null);
+    }
+  });
+  const dispose = () => {
+    stopPolling();
+    offHost?.();
+  };
   poll();
   const res = await modal({
     title: '后台任务名额', center: true,
@@ -158,12 +178,13 @@ async function limitsDialog(lead) {
       h('div.form-row', h('label', { for: 'limits-upstream-hold' }, '暂缓与恢复时长'), upstreamHold),
       err),
     buttons: [{ label: '取消', value: null }, { label: '保存', primary: true, onClick: async () => {
-      if (busy) return false;
+      if (busy || !hostFocused(hostID)) return false;
       const edit = limitsEdit(base, read());
       if (edit.error) { err.textContent = edit.error; return false; }
       busy = true; err.textContent = '正在保存…';
-      try { return await api.setTaskLimits(base, edit.next); } catch (e) {
+      try { return await hostApi.setTaskLimits(base, edit.next); } catch (e) {
         busy = false;
+        if (!hostFocused(hostID)) return false;
         // Changed since the form opened: show what holds now, ask again.
         if (e.status === 409 && e.body?.current) {
           const c = e.body.current;
@@ -177,40 +198,42 @@ async function limitsDialog(lead) {
         return false;
       }
     } }],
-    init: (ctl) => { ctl.box.classList.add('limits-dialog'); },
-  }).finally(() => {
-    closed = true;
-    clearInterval(timer);
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
-  });
+    init: (c) => { ctl = c; c.box.classList.add('limits-dialog'); },
+    onDispose: dispose,
+  }).finally(stopPolling);
   if (!res) return;
-  refreshBgTasks();
+  if (hostFocused(hostID)) refreshBgTasks();
   const changes = res.changes || [];
-  const tell = lead && changes.length ? { label: '告诉 LD', run: () => tellLead(lead, changes) } : undefined;
+  const tell = lead && changes.length ? { label: '告诉 LD', run: () => tellLead(lead, changes, hostID) } : undefined;
   toast(limitsSavedText(changes), '', tell ? { action: tell } : undefined);
   if (res.drainError) toast('已保存，但队列没能立即按新值准入：' + res.drainError + '（下一个任务结束时会再试）', 'warn');
 }
 
-async function tellLead(a, changes) {
+async function tellLead(a, changes, hostID = a?.hostID || (typeof activeHostID === 'function' ? activeHostID() : 'self')) {
+  const hostApi = typeof apiFor === 'function' ? apiFor(hostID) : api;
   const text = limitsLdText(changes);
   try {
-    const res = await api.enqueue(a.run, { text, submit: true, source: 'limits', when: 'auto' });
+    const res = await hostApi.enqueue(a.run, { text, submit: true, source: 'limits', when: 'auto' });
     toast(res.item?.native ? nativeLabel(res.item) : isDeliveryUnknown(res) ? UNKNOWN_DELIVERY_MESSAGE : res.delivered ? '已告诉 LD' : 'LD 正忙，已排队');
   } catch (e) { if (isDeliveryUnknown(e)) toast(UNKNOWN_DELIVERY_MESSAGE, 'warn'); else toastError('告诉 LD 失败：', e); }
 }
 
 teamHeaderExtras.push((p) => {
-  const el = h('div.keep-full', { dataset: { run: p.agent?.run || '' } });
+  const host = p.hostID || p.agent?.hostID || activeHostID();
+  const el = h('div.keep-full', { dataset: { run: p.agent?.run || '', host } });
   paint(el);
   return el;
 });
 
 addAgentRowExtra((a) => {
   if (!a?.run) return null;
-  const [r] = remindersFor(a);
+  const hostID = a.hostID || activeHostID();
+  if (!hostFocused(hostID)) return null;
+  const [r] = remindersFor(a, hostID);
   if (!r) return null;
+  const card = a.hostID ? a : { ...a, hostID };
   const node = h('button.kf-chip', { type: 'button', tabIndex: -1, title: `${r.text}\n点击提醒 LD 补满：${r.message}`,
-    onclick: (e) => { e.stopPropagation(); remind(a, r); }, onmousedown: (e) => e.stopPropagation() }, `${r.key} 空 ${r.free}`);
+    onclick: (e) => { e.stopPropagation(); remind(card, r); }, onmousedown: (e) => e.stopPropagation() }, `${r.key} 空 ${r.free}`);
   return { node, label: r.text };
 });
 
@@ -220,18 +243,26 @@ bus.on('agents', paintAll);
 
 // ---------- settings ----------
 function keepFullSection() {
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const current = () => box.isConnected && hostFocused(hostID);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'keep-full-h' }, h('h3#keep-full-h', '后台任务名额'),
     h('p.team-note', '上限、负载门槛和 CPU/内存派活上限点团队头部的名额修改（写回 config.json 的 tasks）。勾选「保持满员」后，运行数低于上限、没有排队、且 LD 停在提示符超过 3 分钟时，团队头部和 LD 那一行会出现提醒；只有点「提醒 LD 补满」才会发出下面这句话，不会自动派任务。'));
   const body = h('div', h('div.team-msg', '正在读取…'));
   box.append(body);
   let cap = null, msg = null, saving = false;
   const save = async (keys, text) => {
-    if (saving) return;
+    if (saving || !current()) return;
     saving = true;
-    try { cap = await api.setTaskCapacity({ keepFull: keys, fillText: text }); msg = { text: '已保存', cls: '' }; refreshBgTasks(); }
-    catch (e) { msg = { text: '保存失败：' + errorLine(e), cls: 'err' }; }
-    saving = false;
-    render();
+    try {
+      const next = await hostApi.setTaskCapacity({ keepFull: keys, fillText: text });
+      if (hostFocused(hostID)) refreshBgTasks();
+      if (current()) { cap = next; msg = { text: '已保存', cls: '' }; }
+    } catch (e) {
+      if (current()) msg = { text: '保存失败：' + errorLine(e), cls: 'err' };
+    } finally {
+      saving = false;
+      if (current()) render();
+    }
   };
   function render() {
     const status = msg ? h('div.team-msg' + (msg.cls ? '.' + msg.cls : ''), { role: 'status' }, msg.text) : null;
@@ -250,7 +281,10 @@ function keepFullSection() {
       cap.rows.length ? h('p.team-note', '可用 {cli} {running} {limit} {free}；清空即恢复默认。') : '',
       status || '');
   }
-  api.taskCapacity().then((c) => { cap = c; render(); }, (e) => { msg = { text: '读取失败：' + errorLine(e), cls: 'err' }; render(); });
+  hostApi.taskCapacity().then(
+    (c) => { if (!current()) return; cap = c; render(); },
+    (e) => { if (!current()) return; msg = { text: '读取失败：' + errorLine(e), cls: 'err' }; render(); },
+  );
   return box;
 }
 addSettingsSection('agent', keepFullSection);

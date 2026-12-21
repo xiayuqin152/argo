@@ -9,7 +9,6 @@ import { registerPaneType, addPane, allPanes, revealPane, notePaneFocus, closePa
 import { createPaneCloseButton } from './pane-close.js';
 import { openReview, reviewTargets, draftTextToAgent } from './review.js';
 import { contextRoots, rootKey } from './contexts.js';
-import { hasCap, CAP } from './caps.js';
 import { snapshotLabel, snapshotTurn, comparisonLimit, regressionMessage } from './checkpoint-compare-model.js';
 
 export function openCheckpointComparison(ws, base, head) {
@@ -29,7 +28,7 @@ export function snapshotPicker(onCompare) {
   const update = () => { go.disabled = !a.value || !b.value || a.value === b.value; };
   a.onchange = b.onchange = update;
   const go = h('button.btn.sm.primary', { type: 'button', disabled: true, onclick: () => onCompare(a.value, b.value) }, icon('diff'), '对比快照');
-  const el = h('div.ck-snapshot-picker', h('label', 'A', a), h('span', { 'aria-hidden': 'true' }, '→'), h('label', 'B', b), go);
+  const el = h('div.ck-snapshot-picker', { dataset: { draft: 'off' } }, h('label', 'A', a), h('span', { 'aria-hidden': 'true' }, '→'), h('label', 'B', b), go);
   return { el, a, b, go, set(list, base = a.value, head = b.value) {
     for (const [sel, id, fallback] of [[a, base, list[1]?.id], [b, head, list[0]?.id]]) {
       sel.replaceChildren(h('option', { value: '' }, '选择快照'), ...list.map((cp) => h('option', { value: cp.id }, snapshotLabel(cp))));
@@ -89,7 +88,7 @@ function createComparisonPane(leaf, ctx) {
     openReview(context, { mode: 'refs', repo: r.repo, base: d.spec.base, head: d.spec.head });
   };
   const diff = (r, d, name) => d && h('section.ck-compare-diff', { dataset: { scope: name } },
-    h('div.ck-compare-diff-head', h('b', name), hasCap(CAP.editor) ? h('button.btn.sm', { type: 'button', onclick: () => review(r, d) }, '打开 refs 审阅') : null),
+    h('div.ck-compare-diff-head', h('b', name), h('button.btn.sm', { type: 'button', onclick: () => review(r, d) }, '打开 refs 审阅')),
     h('div.hint.ck-compare-refs', `${d.spec.base} → ${d.spec.head}`),
     h('pre', d.text || (d.truncated ? '差异未附：已达到摘要上限。' : '无差异')),
     d.truncated ? h('p.ck-warning', '此段已截断；打开 refs 审阅可查看完整差异。') : null);

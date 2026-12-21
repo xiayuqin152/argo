@@ -22,7 +22,7 @@
 - 菜单「系统浏览器」不受对调影响，直接调用原生 `openExternal`（WK 主框架可信桥接到默认系统浏览器）；普通 Web
   只有「在新标签页打开」一项，用 `window.open` 新标签打开，不嵌入任意站点。
 - Escape/菜单动作关闭后回到原终端；点击外部、窗口失焦、切换 pane 或打开新菜单时保留用户的新焦点；复制写入原始字符且不打开任何页面；拖动选择、仅 Shift、Alt/TUI、
-  非主键点击不触发链接动作。终端路径/相对文件链接保持原有的 VS Code/图片预览行为。
+  非主键点击不触发链接动作。终端里的路径和相对文件链接会在代码区或图片预览中打开。
 
 ### 已知局限：普通 Web 下的开发机环回链接（N5）
 
@@ -32,7 +32,7 @@
 
 WKWebView 对 Argo 默认开启 ITP（Intelligent Tracking Prevention），没有 Storage Access 授权的跨站 Cookie 一律被 WebKit 拒绝；Chrome 和 Orca（Chromium）默认允许。依赖「跨站写 Cookie 再读回」的站点（例如云控制台对 `check-3pcookie.byteintl.net` 做带凭据的 `fetch`）因此提示「第三方 Cookie 被阻止」。Storage Access API 只对子框架有效，顶层请求用不上，所以不是这条路。
 
-- 默认允许（和 Chrome 一致）。设置 › 浏览器 › 「允许第三方 Cookie」可以改回 Safari 式阻止；每台宿主（本机和每台开发机）一份、各一行，存在 UserDefaults `loom.browser.thirdPartyCookies.<hostID 小写>`，只作用于该开发机的浏览器数据存储（`WKWebsiteDataStore(forIdentifier: hostID)`，弹出的窗口沿用同一个配置）。Argo 主页面和编辑器用默认数据存储，不受影响。切换后已打开的网页需要刷新才生效。
+- 默认允许（和 Chrome 一致）。设置 › 浏览器 › 「允许第三方 Cookie」可以改回 Safari 式阻止；每台宿主（本机和每台开发机）一份、各一行，存在 UserDefaults `loom.browser.thirdPartyCookies.<hostID 小写>`，只作用于该开发机的浏览器数据存储（`WKWebsiteDataStore(forIdentifier: hostID)`，弹出的窗口沿用同一个配置）。Argo 主页面和代码区用默认数据存储，不受影响。切换后已打开的网页需要刷新才生效。
 - 机制：私有 SPI `-[WKWebsiteDataStore _setResourceLoadStatisticsEnabled:]`（macOS 10.12+；已对照 WebKit 源码 `WebKit-7619.1.24`、`WebKit-7619.2.8`、`WebKit-7621.2.5.14.9` 和 main，实现都只是转给 `WebsiteDataStore::setTrackingPreventionEnabled`，没有调用方限制）。允许 = 这个存储的 ITP 关闭，阻止 = ITP 打开（WebKit 自己的默认）。`BrowserTabsController.init` 在任何网页创建之前应用，所以第一次导航就按策略走。
 - 为什么是私有 SPI：公开 API 和 Info.plist 都放不开（`NSCrossWebsiteTrackingUsageDescription` 只把决定权交给 TCC，`WKAppBoundDomains` 在 macOS 上没有这个机制）。不要换成 `WKWebViewConfiguration._shouldRelaxThirdPartyCookieBlocking`：WebKit 对非 Safari 的调用方直接抛 `NSObjectNotAvailableException`，Swift 抓不住，会崩溃。
 - 调用方式：`BrowserCookieSwitch.swift` 先 `responds(to:)` 检查两个 selector 都存在，再用 `method(for:)` 取 IMP 调用；不用 KVC（KVC 找不到 `_setResourceLoadStatisticsEnabled:` 对应的 setter，会抛 `NSUnknownKeyException`）。调用之后读回 `_resourceLoadStatisticsEnabled` 确认存储真的接受了。

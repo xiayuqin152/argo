@@ -77,8 +77,8 @@ func (s *Server) getNetworkProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.networkView(st))
 }
 
-// applyNetworkRequest merges a PUT/test draft over the saved settings. A
-// password shown as *** keeps the saved one; all other fields replace it.
+// applyNetworkRequest merges only supplied fields. A masked password keeps
+// the saved secret only for the same proxy and user.
 func applyNetworkRequest(cur fetch.NetworkSettings, req networkRequest) (fetch.NetworkSettings, error) {
 	next := cur
 	if req.Mode != nil {
@@ -96,7 +96,11 @@ func applyNetworkRequest(cur fetch.NetworkSettings, req networkRequest) (fetch.N
 	if req.Terminals != nil {
 		next.Terminals = *req.Terminals
 	}
-	return fetch.NormalizeNetworkSettings(next)
+	next, err := fetch.NormalizeNetworkSettings(next)
+	if err != nil {
+		return fetch.NetworkSettings{}, &fieldError{err.Error()}
+	}
+	return next, nil
 }
 
 func (s *Server) putNetworkProxy(w http.ResponseWriter, r *http.Request) {
@@ -109,17 +113,9 @@ func (s *Server) putNetworkProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, &fieldError{"缺少 mode（env、custom 或 off）"})
 		return
 	}
-	cur, err := fetch.LoadNetworkSettings()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	next, err := applyNetworkRequest(cur, req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	saved, err := fetch.SaveNetworkSettings(next)
+	saved, err := fetch.UpdateNetworkSettings(r.Context(), func(cur fetch.NetworkSettings) (fetch.NetworkSettings, error) {
+		return applyNetworkRequest(cur, req)
+	})
 	if err != nil {
 		fail(w, err)
 		return
@@ -150,6 +146,7 @@ func (s *Server) testNetworkProxy(w http.ResponseWriter, r *http.Request) {
 type fieldError struct{ msg string }
 
 func (e *fieldError) Error() string { return e.msg }
+func (e *fieldError) Unwrap() error { return errInvalid }
 
 // GatewayHosts are the Agent CLIs' model gateways (providers.GatewayHosts)
 // from the profiles, loomd's environment and the latest login-shell

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Workspace manual status E2E: real private loomd + fake extcli, Chromium and
+// Workspace manual status E2E: real private loomd + synthetic MR source, Chromium and
 // Playwright WebKit. No real terminal, daemon, Codebase or Mac UI is touched.
 // Covers sidebar/details entries, five manual lanes, filters, native-select and
 // ContextMenu keyboard alternatives, namespaced drag/drop, completion hints that
@@ -38,7 +38,6 @@ const fakeAgent = (run, ws, state, title) => ({
 let failed = null;
 const errors = [];
 try {
-  await runtime.pageApi('POST', '/api/ext/example/switch', { ext: true });
   for (const engine of ENGINES) {
     const results = [];
     const ok = (cond, msg) => { if (!cond) throw new Error('断言失败：' + msg); results.push(msg); console.log('  ✓', msg); };
@@ -131,7 +130,14 @@ try {
       };
 
       await page.send('Page.navigate', { url: `${BASE}/?t=${info.token}` });
-      await until(`document.documentElement.dataset.ready === '1' && document.documentElement.dataset.ext === 'on'`, '页面就绪', 35000);
+      await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 35000);
+      await ev(`(async () => {
+        const { registerOverviewMRSource } = await import('/js/ext-api.js');
+        registerOverviewMRSource({
+          available: () => true,
+          info: root => root === ${JSON.stringify(roots.api)} ? { at: Date.now(), mr: { status: 'merged' } } : null,
+        });
+      })()`);
       await until(`!!document.querySelector(${JSON.stringify(row + ' .row-more')})`, '侧栏工作区行');
 
       // Sidebar radio entry, with a visible badge and a real persisted write.

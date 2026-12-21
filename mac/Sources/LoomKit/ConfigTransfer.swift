@@ -20,7 +20,6 @@ public enum ConfigTransfer {
         public var localPort: Int
         public var socksPort: Int
         public var browserViaDevMachine: Bool
-        public var autoInstall: Bool
         public var target: String
         public var fingerprint: String
         public var transport: GatewayTransport
@@ -32,7 +31,7 @@ public enum ConfigTransfer {
         hosts.filter { !$0.isLocal }.map {
             PortableHost(name: $0.name, address: $0.address, gatewayPort: $0.gatewayPort, localPort: $0.localPort,
                          socksPort: $0.socksPort, browserViaDevMachine: $0.browserViaDevMachine,
-                         autoInstall: $0.autoInstall, target: $0.target, fingerprint: $0.fingerprint,
+                         target: $0.target, fingerprint: $0.fingerprint,
                          transport: $0.transport)
         }
     }

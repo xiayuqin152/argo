@@ -3,17 +3,18 @@ package supervise
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 
 	"loom/internal/binname"
 	"loom/internal/control"
+	"loom/internal/paths"
 	"loom/internal/procid"
 )
 
@@ -31,75 +32,73 @@ func PIDFile(stateDir string) string { return filepath.Join(stateDir, "superviso
 func startFile(stateDir string) string { return filepath.Join(stateDir, "supervisor.start") }
 
 // Start returns the recorded supervisor start token.
-func Start(stateDir string) string {
-	return readIdentity(startFile(stateDir))
+func Start(stateDir string) (string, error) {
+	return paths.ReadIdentityText(startFile(stateDir))
 }
 
 // Exec returns the recorded kernel executable path of the supervisor.
-func Exec(stateDir string) string { return readIdentity(execFile(stateDir)) }
+func Exec(stateDir string) (string, error) {
+	return paths.ReadIdentityText(execFile(stateDir))
+}
 
 func execFile(stateDir string) string { return filepath.Join(stateDir, "supervisor.exec") }
 
-func readIdentity(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
+// LockIdle reserves the supervisor's exclusive lock for publication.
+// A stale PID must not identify the new owner.
+func LockIdle(stateDir string) (*os.File, error) {
+	f, err := paths.LockFile(PIDFile(stateDir), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, fmt.Errorf("Argo 看护进程锁正被占用（%s）", stateDir)
 	}
-	return strings.TrimSpace(string(b))
-}
-
-// Lock takes the supervisor lock without waiting; it fails when another
-// supervisor runs.
-func Lock(stateDir string) (*os.File, error) {
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(PIDFile(stateDir), os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("Argo 看护进程已在运行（pid %d）", readPID(stateDir))
-	}
-	// the pid must land in the file, or stop/status could not find us
 	if err := f.Truncate(0); err != nil {
 		f.Close()
 		return nil, err
 	}
-	if _, err := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0); err != nil {
-		f.Close()
+	return f, nil
+}
+
+// Lock takes the supervisor lock and publishes this supervisor's identity.
+func Lock(stateDir string) (*os.File, error) {
+	f, err := LockIdle(stateDir)
+	if err != nil {
 		return nil, err
 	}
-	if start, exec := procid.Start(os.Getpid()), procid.Executable(os.Getpid()); start != "" && exec != "" {
-		_ = os.WriteFile(startFile(stateDir), []byte(start+"\n"), 0600)
-		_ = os.WriteFile(execFile(stateDir), []byte(exec+"\n"), 0600)
+	// Publish the PID last, so stop never pairs it with old identity files.
+	pid := os.Getpid()
+	start, exe := procid.Start(pid), procid.Executable(pid)
+	if start == "" || exe == "" {
+		f.Close()
+		return nil, errors.New("无法读取看护进程身份")
+	}
+	if err = paths.WriteIdentity(startFile(stateDir), []byte(start+"\n")); err == nil {
+		err = paths.WriteIdentity(execFile(stateDir), []byte(exe+"\n"))
+	}
+	if err == nil {
+		_, err = fmt.Fprintln(f, pid)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	return f, nil
 }
 
-func readPID(stateDir string) int {
-	b, err := os.ReadFile(PIDFile(stateDir))
-	if err != nil {
-		return 0
+// RunningPID distinguishes an idle supervisor from one still publishing.
+// Stop must not fall through to signalling serve in the latter case.
+func RunningPID(stateDir string) (int, error) {
+	fields, err := paths.LockedFields(PIDFile(stateDir))
+	if err != nil || fields == nil {
+		return 0, err
 	}
-	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return n
-}
-
-// Running returns the pid of the running supervisor, 0 when none holds the
-// lock.
-func Running(stateDir string) int {
-	f, err := os.Open(PIDFile(stateDir))
-	if err != nil {
-		return 0
+	if len(fields) == 1 {
+		if n, err := strconv.Atoi(fields[0]); err == nil && n > 0 {
+			return n, nil
+		}
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return readPID(stateDir)
-	}
-	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return 0
+	return 0, errors.New("看护进程 PID 记录无效")
 }
 
 // View is GET /api/supervise.
@@ -114,9 +113,10 @@ type View struct {
 }
 
 // Service is serve's side: it keeps the supervisor's reports and answers
-// GET /api/supervise. The report arrives over the control socket, which
-// only processes of the same uid reach (the same boundary as every agent
-// CLI); a report is display data only and changes nothing in serve.
+// GET /api/supervise. Reports arrive over the control socket and are restricted
+// to this serve's verified supervisor process (enforced fail-closed by
+// server.ControlGate and checked again here against both req.Peer and
+// Status.Supervisor).
 type Service struct {
 	stateDir   string
 	supervisor int // pid from LOOM_SUPERVISED, 0 when not supervised
@@ -131,6 +131,9 @@ func NewService(stateDir string, supervisor int) *Service {
 	return &Service{stateDir: stateDir, supervisor: supervisor}
 }
 
+// Supervisor returns the PID of this serve's supervisor, or 0 when unsupervised.
+func (s *Service) Supervisor() int { return s.supervisor }
+
 // RegisterControl adds supervise.report.
 func (s *Service) RegisterControl(c *control.Server) {
 	c.Handle(MethodReport, s.report)
@@ -141,8 +144,12 @@ func (s *Service) report(_ context.Context, req control.Request) (any, error) {
 	if err := json.Unmarshal(req.Params, &st); err != nil {
 		return nil, &control.Error{Msg: "supervise.report：" + err.Error(), Code: control.CodeUsage}
 	}
-	if s.supervisor == 0 || st.Supervisor != s.supervisor {
-		return nil, &control.Error{Msg: fmt.Sprintf("supervise.report 来自 pid %d，不是这个 serve 的看护进程", st.Supervisor), Code: control.CodeFailed}
+	if s.supervisor == 0 || st.Supervisor != s.supervisor || (req.Peer != 0 && req.Peer != s.supervisor) {
+		caller := st.Supervisor
+		if req.Peer != 0 && req.Peer != s.supervisor {
+			caller = req.Peer
+		}
+		return nil, &control.Error{Msg: fmt.Sprintf("supervise.report 来自 pid %d，不是这个 serve 的看护进程", caller), Code: control.CodeFailed}
 	}
 	if len(st.Events) > MaxEvents {
 		st.Events = st.Events[len(st.Events)-MaxEvents:]
@@ -180,8 +187,10 @@ func (s *Service) serveView(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(s.View())
 }
 
-// Notify shows an alert event on the Mac through serve's ui.notify; the
-// event id dedupes it, so a retry after a lost reply shows it once.
+// Notify shows an alert event on the Mac through serve's ui.notify without
+// attaching ambient LOOM_* caller claims that the supervisor may have inherited
+// from the launching shell; the event id dedupes it, so a retry after a lost
+// reply shows it once.
 func Notify(ctx context.Context, e Event) error {
 	title := map[string]string{
 		KindCrash:    "argo serve 已自动重启",
@@ -196,10 +205,11 @@ func Notify(ctx context.Context, e Event) error {
 	if r := []rune(body); len(r) > 300 { // ui.notify takes ≤2000 bytes
 		body = string(r[:300]) + "…"
 	}
-	return control.Call(ctx, "ui.notify", map[string]string{"title": title, "body": body, "id": e.ID}, nil)
+	return control.CallWithoutClaims(ctx, "ui.notify", map[string]string{"title": title, "body": body, "id": e.ID}, nil)
 }
 
-// Report sends the status to serve.
+// Report sends the status to serve without attaching ambient LOOM_* caller
+// claims that the supervisor may have inherited from the launching shell.
 func Report(ctx context.Context, st Status) error {
-	return control.Call(ctx, MethodReport, st, nil)
+	return control.CallWithoutClaims(ctx, MethodReport, st, nil)
 }

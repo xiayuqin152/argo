@@ -273,10 +273,18 @@ func (m *Module) tick(now time.Time) {
 	m.rememberLocked(c)
 }
 
-// rememberLocked keeps the last two readings of any kind as bases for the
-// current rate.
+// rememberLocked keeps two readings as bases for the current rate: recent[1]
+// is the newest reading, while recent[0] stays anchored as an aging baseline
+// until recent[1] is itself at least minSpan older than c.
 func (m *Module) rememberLocked(c counters) {
-	m.recent[0], m.recent[1] = m.recent[1], &c
+	if m.recent[1] == nil || c.at.Before(m.recent[1].at) {
+		m.recent[0], m.recent[1] = nil, &c
+		return
+	}
+	if m.recent[0] == nil || c.at.Sub(m.recent[1].at) >= minSpan {
+		m.recent[0] = m.recent[1]
+	}
+	m.recent[1] = &c
 }
 
 // currentWithDisks returns the reading of right now along with the disks read

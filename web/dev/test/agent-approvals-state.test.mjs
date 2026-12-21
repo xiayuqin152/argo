@@ -33,6 +33,7 @@ test('rejection retains an explicit rejected receipt', async () => {
   await button(notification, '拒绝').click();
   assert.equal(h.posts.length, 1); assert.equal(h.posts[0].approve, false);
   assert.equal(status(body), '已拒绝'); assert.equal(status(notification), '已拒绝');
+  assert.equal(h.toasts[0].timeout, 5000);
   await button(body, '确认执行').onclick(); assert.equal(h.posts.length, 1);
 });
 

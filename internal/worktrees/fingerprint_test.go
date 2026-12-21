@@ -46,6 +46,22 @@ func TestRemoveKeepsChangesMadeAfterConfirmation(t *testing.T) {
 			hook: func(t *testing.T, wt string) { appendTo(t, filepath.Join(wt, "hook.txt"), "x") }},
 		{name: "a request without a fingerprint still re-checks after the hook",
 			hook: func(t *testing.T, wt string) { appendTo(t, filepath.Join(wt, "hook.txt"), "x") }},
+		{name: "another branch at the same commit", confirm: true,
+			hook: func(t *testing.T, wt string) { git(t, wt, "checkout", "-qb", "other") }},
+		{name: "another directory with the original gitfile", confirm: true,
+			hook: func(t *testing.T, wt string) {
+				if err := os.Rename(wt, wt+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(wt, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{".git", "base.txt"} {
+					if err := os.Rename(filepath.Join(wt+".old", name), filepath.Join(wt, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}},
 		{name: "a commit while the archive hook ran", confirm: true,
 			hook: func(t *testing.T, wt string) {
 				appendTo(t, filepath.Join(wt, "c.txt"), "x")

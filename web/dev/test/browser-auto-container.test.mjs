@@ -30,6 +30,7 @@ function fixture({ split = false } = {}) {
     tabs: [], groups: [], tabsSig: null, revision: 0, host: null, state: { state: 'open' },
     app: { wsId: 'w1', ui: { ctx: 'ctx', browser: {} }, settings: { browserAutoOpen: true }, agents: new Map(), terms: new Map([[terminal.id, terminal]]) },
     histories: new Map(), zooms: new Map(), loadErrors: new Map(), assistance: new Map(), snapshots: new Map(), known: new Set(),
+    activity: new Map(), noteBrowserControl: noop, armExpiry: noop, badges: noop, activityDismissed: () => false,
     recording: null, nativeFocus: new Map(), spaces: new Map(), termCtx: new Map(),
     broadcasts: new Set(), broadcastMeta: new Map(), broadcastWs: new Map(),
     document: { activeElement: null }, sock: { protocolError: message => assert.fail(message) },
@@ -69,6 +70,7 @@ function fixture({ split = false } = {}) {
   methods = vm.runInContext(`(class {${section(browser, '  retain() {', '  label() {')}${section(browser, '  dispose({ closed =', '\n}\nregisterPaneType(')}}).prototype`, env);
   vm.runInContext(section(terminals, 'async function closePane(', '// FT13-02')
     + section(terminals, 'function dropClosedPane(', '// FT16-02')
+    + section(browser, 'function onActivity(m)', '// The tab the shell opened')
     + section(browser, 'function onTabs(ev)', '\n// B-12:')
     + section(browser, 'function addSessionBrowser(', 'export function openAgentTab('), env);
   vm.runInContext(section(browser, 'function applyTakeover(m)', 'const newId ='), env);
@@ -295,3 +297,32 @@ test('real broker takeover frames missed during transport loss or reload preserv
     assert.deepEqual(f.requests, []);
   });
 });
+
+test('the first browser activity opens beside the Agent after the catalog arrives, once', () => {
+  const f = fixture({ split: true });
+  f.directory([], []);
+  const open = { type: 'browserActivity', terminal: f.terminal.id, tab: f.page.id, group: f.group.id, op: 'open' };
+  f.env.onActivity(open);
+  assert.equal(f.bpanes.size, 0);
+  f.directory();
+  assert.equal(f.bpanes.size, 1);
+  assert.equal(f.layout.tabs.length, 1);
+  assert.equal(f.layout.tabs[0].tree.b.k, 'browser');
+  f.directory();
+  assert.equal(f.bpanes.size, 1);
+});
+
+for (const reason of ['closed', 'dismissed', 'disabled', 'expired']) {
+  test('no late browser popup when the pending page was ' + reason, () => {
+    const f = fixture({ split: true });
+    f.directory([], []);
+    const open = { type: 'browserActivity', terminal: f.terminal.id, tab: f.page.id, group: f.group.id, op: 'open' };
+    f.env.onActivity(open);
+    if (reason === 'closed') f.env.onActivity({ ...open, op: 'close' });
+    if (reason === 'dismissed') f.env.activityDismissed = () => true;
+    if (reason === 'disabled') f.env.app.settings.browserAutoOpen = false;
+    if (reason === 'expired') f.env.activity.get(f.terminal.id).seen = 0;
+    f.directory();
+    assert.equal(f.bpanes.size, 0);
+  });
+}

@@ -540,7 +540,23 @@ func TestSawAnyPrompt(t *testing.T) {
 		{"claude", `{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"ok"}]}}`, false},
 		{"claude", `{"type":"user","message":{"role":"user","content":"hi"},"isMeta":true,"origin":{"kind":"peer"}}`, false},
 		{"claude", `{"type":"user","message":{"role":"user","content":"heavy 队列卡死"},"origin":{"kind":"peer"}}`, false},
+		{"claude", `{"type":"user","isSidechain":true,"message":{"role":"user","content":"sidechain prompt"}}`, false},
+		{"claude", `{"type":"user","isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"transcript only"}}`, false},
+		{"claude", `{"type":"user","queueTranscriptOnly":true,"message":{"role":"user","content":"queue transcript only"}}`, false},
+		{"claude", `{"type":"user","promptSource":"system","message":{"role":"user","content":"system prompt"}}`, false},
+		{"claude", `{"type":"user","turnOrigin":"scheduled","message":{"role":"user","content":"scheduled wakeup"}}`, false},
+		{"claude", `{"type":"user","turnOrigin":"task_notification","message":{"role":"user","content":"task done"}}`, false},
+		{"claude", `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>injected</system-reminder>"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`, false},
+		{"claude", `{"type":"user","message":{"role":"user","content":"<div>hello</div>"}}`, true},
+		{"claude", `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"real prompt"}]}}`, true},
+		{"claude", `{"type":"attachment","attachment":{"type":"queued_command","isMeta":true,"prompt":"synthetic meta","commandMode":"prompt","origin":{"kind":"human"}}}`, false},
 		{"codex", `{"timestamp":"t","ordinal":23,"type":"event_msg","payload":{"type":"item_completed","thread_id":"a","turn_id":"b","item":{"type":"UserMessage","id":"c","client_id":"d","content":[{"type":"text","text":"改过再发","text_elements":[]}]}}}`, true},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<div>fix navbar</div>"}]}}}`, true},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"text","text":"real codex prompt"}]}}}`, true},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<send_user_message_question_reply>\n[{\"answer\":\"blue\",\"question\":\"Pick a color\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"call_Pl2vX34GaspJDgvgXnPvOGfu\\\",0]\"}]\n</send_user_message_question_reply>","text_elements":[]}]}}}`, false},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"# AGENTS.md instructions for /work\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}]}}}`, false},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<environment_context>x</environment_context>"},{"type":"image"}]}}}`, false},
+		{"codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"<pasted_content id=\"1\"><system-reminder>user log</system-reminder></pasted_content id=\"1\">"}]}}}`, true},
 		{"codex", `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}`, false},
 	} {
 		path := filepath.Join(t.TempDir(), "t.jsonl")
@@ -550,6 +566,29 @@ func TestSawAnyPrompt(t *testing.T) {
 		if got, _, err := SawAnyPrompt(tc.engine, path, 0); err != nil || got != tc.want {
 			t.Errorf("%s %.60s: %v %v, want %v", tc.engine, tc.line, got, err, tc.want)
 		}
+	}
+
+	// Real lines 10-11 of testdata/codex-async-ask.jsonl must never count as a
+	// manual edit, while a real follow-up UserMessage still does.
+	data, err := os.ReadFile("testdata/codex-async-ask.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	replyLines := lines[9] + lines[10]
+	path := filepath.Join(t.TempDir(), "real-async.jsonl")
+	if err := os.WriteFile(path, []byte(replyLines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seen, edited, next, err := SawPromptOrAny("codex", path, 0, "pasted draft"); err != nil || seen || edited || next != int64(len(replyLines)) {
+		t.Fatalf("real lines 10-11: seen=%v edited=%v next=%d err=%v", seen, edited, next, err)
+	}
+	manual := `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"edited draft"}]}}}` + "\n"
+	if err := os.WriteFile(path, []byte(replyLines+manual), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seen, edited, _, err := SawPromptOrAny("codex", path, int64(len(replyLines)), "pasted draft"); err != nil || !seen || !edited {
+		t.Fatalf("manual edit after real lines 10-11: seen=%v edited=%v err=%v", seen, edited, err)
 	}
 }
 
@@ -1096,3 +1135,59 @@ func TestComposerBusy(t *testing.T) {
 		})
 	}
 }
+
+func TestComposerLabeledTopBorder(t *testing.T) {
+	t.Parallel()
+	const ultracodeTop = "───────────────────────────────────────────────────────────────────────────────ultracode─"
+	const plainRule = "────────────────────────────────────────────────────────────────────────────────"
+
+	if !isTopBoxBorder(ultracodeTop) {
+		t.Fatalf("isTopBoxBorder rejected Claude ultracode top border %q", ultracodeTop)
+	}
+	if isBoxBorder(ultracodeTop) {
+		t.Fatalf("isBoxBorder must remain strict and reject labeled top border %q", ultracodeTop)
+	}
+	for _, tc := range []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"real ultracode border", ultracodeTop, true},
+		{"heavy rule with hyphenated label", "━━━━━━━━━━fast-mode──", true},
+		{"fewer than 10 leading dashes", "─────────ultracode─", false},
+		{"missing trailing dash", "───────────────────────────────────────────────────────────────────────────────ultracode", false},
+		{"label with space", "───────────────────────────────────────────────────────ultra code─", false},
+		{"centered section divider", "────────────────────ultracode────────────────────", false},
+		{"multiple rule segments", "────────────────────foo───bar─", false},
+	} {
+		if got := isTopBoxBorder(tc.line); got != tc.want {
+			t.Errorf("isTopBoxBorder(%s %q) = %v, want %v", tc.name, tc.line, got, tc.want)
+		}
+	}
+
+	emptyBox := []string{"● Done.", ultracodeTop, "❯ ", plainRule, "  ⏵⏵ auto mode on"}
+	if !ClaudeInputBoxOpen(emptyBox) {
+		t.Fatal("ClaudeInputBoxOpen rejected empty box with ultracode top border")
+	}
+	if !ClaudeInputBoxEmpty(emptyBox) {
+		t.Fatal("ClaudeInputBoxEmpty rejected empty box with ultracode top border")
+	}
+
+	draftBox := []string{"● Done.", ultracodeTop, "❯ first line", "  second line", plainRule, "  status"}
+	if !ClaudeInputBoxOpen(draftBox) {
+		t.Fatal("ClaudeInputBoxOpen rejected draft box with ultracode top border")
+	}
+	if !ComposerInBox("claude", draftBox, 4, 3) {
+		t.Fatal("ComposerInBox rejected continuation row inside ultracode-bordered box")
+	}
+	if got := PastedInBox("claude", draftBox, "first line\nsecond line", ""); got != PasteExact {
+		t.Fatalf("PastedInBox with ultracode top border = %v, want PasteExact", got)
+	}
+
+	// A labeled top border below the prompt must NOT act as a closing border.
+	unclosed := []string{ultracodeTop, "❯ draft", ultracodeTop}
+	if ClaudeInputBoxOpen(unclosed) {
+		t.Fatal("ClaudeInputBoxOpen accepted labeled top border as closing bottom border")
+	}
+}
+

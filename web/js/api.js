@@ -3,11 +3,12 @@
 // GET /?t=<token>; it rides along on same-origin fetch and WebSocket upgrades.
 // No periodic polling (v1.7): the connection state comes from request results
 // and the long-lived sockets.
+import { terminalFocus } from './terminal-focus.js';
 import { keyHeaders, keyURL } from './page-key.js';
 import { bus, paintTimes } from './util.js';
 import { linkState, linkUnknown, waitLinkLive } from './link.js';
 import { MAX_RECONNECT_FAILURES, STABLE_CONNECTION_MS, ReconnectCycle, connectionSummary } from './reconnect-policy.js';
-import { ApiError, HostError, activeHostID, clientFor, pageHostID } from './host-client.js';
+import { ApiError, HostError, activeHostID, clientFor, hostDirectory, pageHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
 import { isDiskCode } from './disk-banner-model.js';
 import { pageZone } from './tz.js';
@@ -325,7 +326,7 @@ async function request(hostClient, method, path, body, { quiet = false, signal =
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
     if (!res.ok) {
-      const e = refusal(res.status, data, `${method} ${path}`);
+      const e = refusal(res.status, data, `${method} ${path}`, hostClient.hostID);
       const msg = e.message;
       // Only the page's own daemon asks for its access token. A dev machine's
       // refusal is a pairing problem for that host, shown on its row (M1).
@@ -348,10 +349,10 @@ async function request(hostClient, method, path, body, { quiet = false, signal =
 }
 // loomd's error answer (status, apierr body) as the ApiError a caller gets;
 // also the create socket's error frame (N8), so both say the same.
-function refusal(status, data, request) {
+function refusal(status, data, request, hostID) {
   // FT47-02: a write the disk refused raises one banner per mount
   // (disk-banner.js); the caller still gets the error.
-  if (isDiskCode(data?.code)) bus.emit('disk-refused', data);
+  if (isDiskCode(data?.code)) bus.emit('disk-refused', data, hostID);
   return noted(new ApiError(status, data?.error || `请求失败（HTTP ${status}）`, data, request));
 }
 
@@ -380,9 +381,14 @@ async function repositoryStream(hostClient, method, path, body, { signal, onEven
   const res = await hostClient.fetch(path, { method, credentials: 'same-origin', signal,
     headers: keyHeaders({ Accept: 'application/x-ndjson', ...(body ? { 'Content-Type': 'application/json' } : {}) }),
     ...(body ? { body: JSON.stringify(body) } : {}) });
-  if (!res.ok) { const data = await res.json(); throw refusal(res.status, data, `${method} ${path}`); }
+  if (!res.ok) { const data = await res.json(); throw refusal(res.status, data, `${method} ${path}`, hostClient.hostID); }
   return readRepoStream(res.body.getReader(), onEvent);
 }
+// A CLI can ask HC for colors before its first viewer opens. Subscribe to
+// the page palette without importing the settings store back into the client.
+let terminalPalette;
+bus.on('term-scheme', ({ foreground: fg, background: bg, cursor }) => { terminalPalette = { fg, bg, cursor }; });
+
 // One method table per host client. The body below keeps its original
 // indentation so the table itself reads as before.
 export function createApi(hostClient) {
@@ -400,10 +406,29 @@ export function createApi(hostClient) {
     value.data = structuredClone(value.data || []);
     return value.data;
   };
+  const withDisplay = body => {
+    // The local daemon serves the page. A separately updated remote daemon
+    // may still reject unknown fields in its launch requests.
+    if (!terminalPalette || body.display || (hostClient.hostID !== pageHostID()
+      && !hostDirectory().get(hostClient.hostID)?.capabilities.includes('terminal.display'))) return body;
+    return { ...body, display: terminalPalette };
+  };
+  const pasteImage = (blob, options) => req('POST', '/api/paste-image', blob, options);
   const launchRequest = async (path, body, options) => {
-    if (body?.awaitViewer) {
-      const health = await req('GET', '/api/health', undefined, { quiet: true });
-      if (!health?.capabilities?.includes('agents.await-viewer')) throw new ApiError(409, '此服务不支持等待终端页面就绪，未发起启动或结束旧CLI；请升级配套Argo后重试。', null);
+    const images = options?.openingImages;
+    if (body?.awaitViewer || images?.length) {
+      const { capabilities } = await req('GET', '/api/health', undefined, { quiet: true });
+      if (body?.awaitViewer && !capabilities?.includes('agents.await-viewer')) throw new ApiError(409, '此服务不支持等待终端页面就绪，未发起启动或结束旧CLI；请升级配套Argo后重试。', null);
+      if (images?.length) {
+        if (!capabilities?.includes('agents.opening-images')) throw new ApiError(409, '当前主机不支持首条消息带图。请更新主机端 Argo，或移除图片后启动。', null);
+        for (const image of images) {
+          if (image.path) continue;
+          const uploaded = await pasteImage(image.file, options);
+          if (!uploaded?.path) throw Error('上传没有返回图片路径');
+          image.path = uploaded.path;
+        }
+        body = { ...body, images: images.map(img => img.path) };
+      }
     }
     return req('POST', path, body, options);
   };
@@ -416,7 +441,20 @@ export function createApi(hostClient) {
   // FT71-01: {ref, source, label} a branch comparison uses without a base
   reviewDefaultBase: (ws, repo) => req('GET', `/api/review/default-base?${qs({ ws, repo })}`, undefined, { quiet: true }),
   reviewSent: (ws, run) => req('GET', `/api/review/sent?${qs({ ws, run })}`, undefined, { quiet: true }),
-  reviewAgentRepos: (ws, run) => req('GET', `/api/review/agent-repos?${qs({ ws, run })}`),
+  reviewAgentRepos: (ws, run, signal) => req('GET', `/api/review/agent-repos?${qs({ ws, run })}`, undefined, { signal, quiet: true }),
+  reviewFiles: (params, signal) => req('GET', `/api/review/files?${qs(params)}`, undefined, { signal, quiet: true }),
+  reviewViewed: (scope, signal) => req('GET', `/api/review/viewed?${qs(scope)}`, undefined, { signal, quiet: true }),
+  setReviewViewed: data => req('POST', '/api/review/viewed', data),
+  reviewNotes: (scope, signal) => req('GET', `/api/review/notes?${qs(scope)}`, undefined, { signal, quiet: true }),
+  reviewNote: (ws, id, signal) => req('GET', `/api/review/notes/${enc(id)}?${qs({ ws })}`, undefined, { signal, quiet: true }),
+  addReviewNote: data => req('POST', '/api/review/notes', data),
+  updateReviewNote: (id, data) => req('PUT', `/api/review/notes/${enc(id)}`, data),
+  deleteReviewNote: (ws, id) => req('DELETE', `/api/review/notes/${enc(id)}?${qs({ ws })}`),
+  replyReviewNote: (id, data) => req('POST', `/api/review/notes/${enc(id)}/reply`, data),
+  sendReviewNotes: data => req('POST', '/api/review/notes/send', data),
+  confirmReviewSend: data => req('POST', '/api/review/notes/send/confirm', data),
+  reviewMrOpen: (data, signal) => req('POST', '/api/review/mr/open', data, { signal, quiet: true }),
+  reviewPatch: (params, signal) => req('GET', `/api/review/patch?${qs(params)}`, undefined, { signal, quiet: true }),
   reviewLoose: (ws, run) => req('GET', `/api/review/agent-loose?${qs({ ws, run })}`, undefined, { quiet: true }),
   reviewLooseDelete: (ws, run, name) => req('POST', '/api/review/agent-loose/delete', { ws, run, name }),
   channels: () => req('GET', '/api/channels', undefined, { quiet: true }),
@@ -434,7 +472,7 @@ export function createApi(hostClient) {
   // FT25-01: `step` (seconds) asks for buckets, e.g. 300 for 6 / 24 hours.
   hostMetrics: (since, step) => req('GET', `/api/host/metrics${since || step ? `?${qs({ since, step })}` : ''}`, undefined, { quiet: true }),
   // R9: managed device-bridge tools (adb / built-in iOS usbmux) status + self-update.
-  deviceTools: () => req('GET', '/api/device-tools', undefined, { quiet: true }),
+  deviceTools: () => req('GET', '/api/device-tools', undefined, { quiet: true, ...SLOW_READ }),
   updateDeviceTools: (id) => req('POST', '/api/device-tools/update', id ? { id } : undefined),
   configureDeviceTool: (body) => req('PUT', '/api/device-tools/config', body),
   debateSettings: () => req('GET', '/api/review-debates/settings'),
@@ -559,10 +597,12 @@ export function createApi(hostClient) {
   checkpointUsage: (ws) => req('GET', `/api/checkpoints/usage?${qs({ ws })}`, undefined, { quiet: true }),
   pruneCheckpoints: (ws, body) => req('POST', `/api/checkpoints/prune?${qs({ ws })}`, body),
   // FT14-02 Settings › 数据与隐私: what is stored on this host (stat only)
-  storage: () => req('GET', '/api/storage', undefined, { quiet: true }),
+  storage: () => req('GET', '/api/storage', undefined, { quiet: true, ...SLOW_READ }),
   cleanStorage: (id) => req('POST', `/api/storage/${enc(id)}/clean`),
   herdrCoreRuntime: () => req('GET', '/api/runtime/herdr-core', undefined, { quiet: true }),
   updateHerdrCoreRuntime: (body = {}) => req('POST', '/api/runtime/herdr-core/update', body),
+  argoRuntime: ({ check = false, quiet = true } = {}) => req('GET', `/api/runtime/argo${check ? '?check=1' : ''}`, undefined, check ? { ...SLOW_READ, quiet } : { quiet }),
+  updateArgoRuntime: () => req('POST', '/api/runtime/argo/update', {}),
   checkpointSettings: (ws) => req('GET', `/api/checkpoints/settings${ws ? '?' + qs({ ws }) : ''}`),
   updateCheckpointSettings: (body) => req('PUT', '/api/checkpoints/settings', body),
   // repos: also the repositories one or two levels down (multi-select picker, D65).
@@ -576,14 +616,21 @@ export function createApi(hostClient) {
   // FT131-03: what a directory zip would hold → {name, files, bytes, skipped, confirm}
   dirPlan: ({ ws, path, terminal }) => req('GET', `/api/download/dir/plan?${qs({ ws, path, terminal })}`, undefined, SLOW_READ),
   stat: (ws, path, signal) => req('GET', `/api/stat?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...SLOW_READ }),
+  sourceContent: (ws, path, signal, { conditional } = {}) => req('GET', `/api/files/text?${qs({ ws, path })}`, undefined, { signal, quiet: true, conditional }),
+  saveSourceContent: (ws, path, text, revision) => req('PUT', `/api/files/text?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
+  indexSymbols: (ws, roots, q, signal) => req('GET', `/api/index/symbols?${qs({ ws, roots, q })}`, undefined, { signal, quiet: true }),
+  indexDocument: (action, file, roots, text, signal) => {
+    const { ws, path, line, column } = file;
+    return req('POST', `/api/index/${action}?${qs({ ws, roots, path, line, column })}`, { text }, { signal, quiet: true });
+  },
+  codeSelection: (selection) => req('POST', '/api/ui/selection', selection, { quiet: true }),
   markdownContent: (ws, path, signal, { conditional } = {}) => req('GET', `/api/files/content?${qs({ ws, path })}`, undefined, { signal, quiet: true, ...(conditional ? { conditional } : {}) }),
   saveMarkdownContent: (ws, path, text, revision) => req('PUT', `/api/files/content?${qs({ ws, path })}`, { text }, { headers: { 'If-Match': revision } }),
   fileTree: (ws, path, signal) => req('GET', `/api/files/tree?${qs({ ws, path })}`, undefined, { signal }),
   fileSearch: (ws, path, q, mode, signal) => req('GET', `/api/files/search?${qs({ ws, path, q, mode })}`, undefined, { signal }),
-  // ⌘P: the bounded file list of one root, ranked in the page. refresh skips
-  // loomd's 30 s list cache (an Agent may have created files since).
-  fileQuickList: (ws, path, { refresh = false, signal } = {}) =>
-    req('GET', `/api/files/search?${qs({ ws, path, mode: 'quick', refresh: refresh ? 1 : undefined })}`, undefined, { signal, ...SLOW_READ }),
+  // Refresh bypasses the directory cache. An unchanged listing still costs no response body.
+  fileQuickList: (ws, path, { refresh = false, signal, conditional } = {}) =>
+    req('GET', `/api/files/search?${qs({ ws, path, mode: 'quick', refresh: refresh ? 1 : undefined })}`, undefined, { signal, conditional, ...SLOW_READ }),
   // TM-14: several paths in one request → {items: [{path, dir, size, mtime} | null]} in order
   // FT124-03: which parts of terminal lines internal/redact masks (UTF-16 ranges per line).
   redactSpans: (lines) => req('POST', '/api/redact/spans', { lines }, { quiet: true }),
@@ -594,11 +641,7 @@ export function createApi(hostClient) {
   restoreAbortBackup: (ws, root, ref) => req('POST', '/api/git/abort/restore', { ws, root, ref }),
   gitObjects: (body) => req('POST', '/api/git/objects', body, { quiet: true, ...SLOW_READ }), // FT80-01
   indexStatus: (ws, roots) => req('GET', `/api/index/status?${qs({ ws, roots })}`, undefined, { quiet: true }),
-  vscodeUrl: (ws, context, roots, frame, options) => req('GET', `/api/vscode/url?${qs({ ws, context, roots, frame })}`, undefined, options),
-  codeContext: (body) => req('POST', '/api/vscode/context', body),
-  editorWindow: (body, options) => req('POST', '/api/vscode/editor', body, options),
-  codeImage: (body) => req('POST', '/api/vscode/image', body),
-  manualCodeContext: (run, ws, context, path, source) => req('POST', `/api/agents/${enc(run)}/ide/manual-context`, { ws, context, path, source }),
+  manualCodeContext: (run, ws, context, path) => req('POST', `/api/agents/${enc(run)}/ide/manual-context`, { ws, context, path }),
   terminals: (ws, context, opts) => waitingSeenRead(hostClient.hostID, async () => {
     const query = qs({ ws, context });
     return cloneEnvelope(await req('GET', `/api/terminals${query ? '?' + query : ''}`, undefined, opts));
@@ -608,6 +651,9 @@ export function createApi(hostClient) {
   terminalChatNavigation: (id, q = {}, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/navigation?${qs(q)}`, undefined, { quiet: true, signal }),
   terminalChatModels: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/chat/models`, undefined, { quiet: true, signal }),
   terminalModel: (id, body) => req('POST', `/api/terminals/${enc(id)}/model`, body),
+  terminalDialog: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/dialog`, undefined, { quiet: true, signal }),
+  terminalSuggestion: (id, signal = null) => req('GET', `/api/terminals/${enc(id)}/suggestion`, undefined, { quiet: true, signal }),
+  answerTerminalDialog: (id, body, opts = {}) => req('POST', `/api/terminals/${enc(id)}/dialog`, body, opts),
   cancelTerminalDialog: (id, target = null) => req('POST', `/api/terminals/${enc(id)}/cancel-dialog`, target ? { target } : {}),
   terminalUserTurns: async (id, q = {}, { signal = null, conditional = null } = {}) => {
     const query = qs(q);
@@ -620,8 +666,8 @@ export function createApi(hostClient) {
   terminal: (id, options = {}) => waitingSeenRead(hostClient.hostID, () => req('GET', `/api/terminals/${enc(id)}`, undefined, { quiet: true, ...options })),
   searchTerminals: (ws, q, { regex = false, caseSensitive = false, limit, scope, id, signal } = {}) =>
     req('GET', `/api/terminals/search?${qs({ ws, q, regex: regex ? '1' : '0', caseSensitive: caseSensitive ? '1' : '0', limit, scope, id })}`, undefined, { signal }),
-  createTerminal: (body) => req('POST', '/api/terminals', body),
-  createTerminalIO: (body) => createTerminalIO(hostClient, body), // N8: create + first io socket; {info, socket}
+  createTerminal: (body) => req('POST', '/api/terminals', withDisplay(body)),
+  createTerminalIO: (body) => createTerminalIO(hostClient, withDisplay(body)), // N8: create + first io socket; {info, socket}
   deleteTerminal: (id, expected = null) => req('DELETE', `/api/terminals/${enc(id)}${expected ? '?' + qs({ kind: expected.kindKey || expected.kind, pid: expected.pid, start: expected.start, run: expected.run || undefined, orphan: expected.orphan ? 1 : undefined }) : ''}`),
   takeOverTerminal: (id, body) => pageLaunch(`/api/terminals/${enc(id)}/adopt`, body), // FT81-01
   renameTerminal: (id, title) => req('PUT', `/api/terminals/${enc(id)}`, { title }),
@@ -632,11 +678,11 @@ export function createApi(hostClient) {
   // Text the page writes on its own (writeTo). loomd refuses it for an Agent
   // terminal: messages to an Agent go through deliver (BG196-03).
   terminalWrite: (id, data, { signal = null, ...opts } = {}) => req('POST', `/api/terminals/${enc(id)}/input`, { data, program: true }, { ...opts, signal }),
-  terminalQuick: async (id, data, submit, { target, images, ...opts } = {}) => {
-    const receipt = await req('POST', `/api/terminals/${enc(id)}/input`, { data, ...(images?.length ? { images } : {}), submit, guard: true, ...(target ? { target } : {}) }, opts);
+  terminalQuick: async (id, data, submit, { target, images, source, ...opts } = {}) => {
+    const receipt = await req('POST', `/api/terminals/${enc(id)}/input`, { data, ...(images?.length ? { images } : {}), submit, guard: true, ...(target ? { target } : {}), ...(source ? { source } : {}) }, opts);
     if (receipt?.ok !== true) throw Object.assign(new ApiError(200, '未收到有效投递回执', null), { mayHaveBeenDelivered: true });
     return receipt;
-  }, // opts: {attempt, waitLink, signal, target, images}
+  }, // opts: {attempt, waitLink, signal, target, images, source}
   // 「现在压缩」 of a hand-started Claude Code / Codex: loomd re-checks idle, context, input box and dialog (409 + reason).
   compactTerminal: (id) => req('POST', `/api/terminals/${enc(id)}/compact`, {}),
   profiles: ({ rescan = false } = {}) => req('GET', rescan ? '/api/agents/profiles?rescan=1' : '/api/agents/profiles'),
@@ -644,9 +690,9 @@ export function createApi(hostClient) {
   agents: (ws, opts) => waitingSeenRead(hostClient.hostID, async () => cloneEnvelope(await req('GET', `/api/agents?${qs({ ws: ws || undefined, members: 'summary' })}`, undefined, opts)), conditionalSeenData),
   // FT33-01/FT21-01: who works in each checkout, and per CLI load and model; read once per ＋ menu.
   launchHints: (ws) => req('GET', `/api/agents/launch-hints?ws=${enc(ws)}`, undefined, { quiet: true }),
-  createAgent: (body, options) => launchRequest('/api/agents', body, options),
+  createAgent: (body, options) => launchRequest('/api/agents', withDisplay(body), options),
   // FT72-02 pending launches (an Agent waiting for its worktree's initialisation).
-  launches: (ws) => req('GET', `/api/launches?${qs({ ws })}`, undefined, { quiet: true }),
+  launches: (ws, { signal = null } = {}) => req('GET', `/api/launches?${qs({ ws })}`, undefined, { quiet: true, signal }),
   cancelLaunch: (id) => req('POST', `/api/launches/${enc(id)}/cancel`),
   skipLaunch: (id) => req('POST', `/api/launches/${enc(id)}/skip`),
   retryLaunch: (id) => req('POST', `/api/launches/${enc(id)}/retry`),
@@ -740,7 +786,7 @@ export function createApi(hostClient) {
   terminalSeen: (id, waitingIDs) => req('POST', `/api/terminals/${enc(id)}/seen`, { waitingIDs }, { quiet: true }),
   trustNotice: (run) => req('GET', `/api/agents/${enc(run)}/trust-notice`),
   trustNoticeSeen: (run) => req('POST', `/api/agents/${enc(run)}/trust-notice/seen`, undefined, { quiet: true }),
-  pasteImage: (blob, { signal = null } = {}) => req('POST', '/api/paste-image', blob, { signal }),
+  pasteImage,
   upload: (form, { signal = null } = {}) => req('POST', '/api/upload', form, { signal }),
   redact: (text) => req('POST', '/api/redact', { text }),
   createTask: (ws, body) => req('POST', `/api/workspaces/${enc(ws)}/tasks`, body),
@@ -772,6 +818,7 @@ export function createApi(hostClient) {
   pingCli: (cli) => req('POST', '/api/agents/ping', { cli }),
   // Passing {etag} opts into {data, etag, notModified}; no option keeps the
   // original JSON result. The caller owns the matching local representation.
+  taskHistory: (ws, filters, signal) => req('GET', `/api/tasks?${qs({ ws, history: 1, ...filters })}`, undefined, { signal, quiet: true }),
   tasks: (ws, conditional = null) => req('GET', `/api/tasks?${qs({ ws })}`, undefined, { quiet: true, conditional }), // UT-01, read-only
   stopTask: (id, expected) => req('POST', `/api/tasks/${enc(id)}/stop`, { pid: expected.pid, start: expected.start }),
   taskCapacity: () => req('GET', '/api/tasks/capacity'), // FT89-01
@@ -957,7 +1004,7 @@ export const api = Object.fromEntries(Object.keys(createApi(null)).map((name) =>
 // The one definition of a page WebSocket URL and of a terminal's io path;
 // every other module imports these (BG391-01: a second top-level copy
 // merges silently and stops the module from loading).
-export const terminalIoPath = (id, since = null) => `/api/terminals/${enc(id)}/io?flow=1${since !== null && since !== undefined ? '&since=' + since : ''}`;
+export const terminalIoPath = (id, since = null) => `/api/terminals/${enc(id)}/io?${qs({ flow: 1, since, focusGroup: terminalFocus?.group })}`;
 
 // A WebSocket opened before the LiveSocket that will use it exists: the
 // boot's visible terminals (N2), a hover prefetch (N5), the create-and-attach
@@ -1038,7 +1085,7 @@ function createTerminalIO(hostClient, body) {
   const detail = 'GET /api/terminals/new/io';
   return new Promise((resolve, reject) => {
     let ws;
-    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, flow: 1 })}`)); }
+    try { ws = hostClient.openSocket(keyURL(`/api/terminals/new/io?${qs({ ...body, display: JSON.stringify(body.display), flow: 1, focusGroup: terminalFocus?.group })}`)); }
     catch { reject(noted(new ApiError(0, '无法连接 Argo', null, detail))); return; }
     ws.binaryType = 'arraybuffer';
     let refused = null, settled = false;
@@ -1061,7 +1108,7 @@ function createTerminalIO(hostClient, body) {
       if (settled) return;
       if (!refused) { fail(noted(new ApiError(0, '无法连接 Argo', null, detail))); return; }
       const { type, status, ...data } = refused;
-      fail(refusal(status, data, detail));
+      fail(refusal(status, data, detail, hostClient.hostID));
     };
     ws.onerror = () => { /* onclose follows */ };
   });

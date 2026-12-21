@@ -48,7 +48,7 @@ func TestThePageCarriesItsBootData(t *testing.T) {
 	page := testPage + "\n" + `<link rel="stylesheet" href="/css/ext.css" data-loom="ext" data-cap="ext">`
 	s := loadFrom(t, fstest.MapFS{"index.html": {Data: []byte(page)}, "favicon.svg": {Data: []byte("<svg/>")},
 		"js/app.js": {Data: []byte("1")}, "css/app.css": {Data: []byte("b{}")}, "css/ext.css": {Data: []byte(".bd{}")}})
-	data := map[string]any{"capabilities": []string{"editor"}, "host": "</script><b>x"}
+	data := map[string]any{"capabilities": []string{"terminal.display"}, "host": "</script><b>x"}
 	s.boot = func() map[string]any { return data }
 
 	first := getPage(t, s, false)
@@ -60,7 +60,7 @@ func TestThePageCarriesItsBootData(t *testing.T) {
 		Capabilities []string `json:"capabilities"`
 		Host         string   `json:"host"`
 	}
-	if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Host != "</script><b>x" || !slices.Equal(got.Capabilities, []string{"editor"}) {
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Host != "</script><b>x" || !slices.Equal(got.Capabilities, []string{"terminal.display"}) {
 		t.Fatalf("boot data %s: %+v %v", raw, got, err)
 	}
 	if strings.Contains(first.Body.String(), "<!--loom:boot-->") {
@@ -91,7 +91,7 @@ func TestThePageCarriesItsBootData(t *testing.T) {
 	}
 
 	// A switch flips: the page and its ETag follow.
-	data = map[string]any{"capabilities": []string{"editor", "ext"}, "host": "h"}
+	data = map[string]any{"capabilities": []string{"terminal.display", "ext"}, "host": "h"}
 	after := getPage(t, s, false)
 	if after.Header().Get("ETag") == first.Header().Get("ETag") || !strings.Contains(bootOf(t, after.Body.String()), `"ext"`) {
 		t.Fatalf("the page did not follow its boot data: %s", after.Body)
@@ -108,7 +108,7 @@ func TestThePageBootMatchesHealth(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	// A state-file recovery and a live warning reach the page's copy as
 	// they reach health's (merge with FT16-01/BG60-05).
 	statefile.Report(statefile.Warning{Component: "test-kind", Message: "已恢复"})
@@ -124,12 +124,16 @@ func TestThePageBootMatchesHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.api(http.MethodGet, "/api/health", nil, &health)
-	for _, k := range []string{"version", "commit", "build", "capabilities", "host", "vscode", "installations", "warnings"} {
+	keys := []string{"version", "commit", "build", "capabilities", "host", "installations", "warnings"}
+	for _, k := range keys {
 		if boot[k] == nil || string(boot[k]) != string(health[k]) {
 			t.Errorf("%s: page %s, health %s", k, boot[k], health[k])
 		}
 	}
-	if len(boot) != 8 {
+	if len(boot) != len(keys) {
 		t.Errorf("boot carries more than the first paint needs: %v", boot)
+	}
+	if _, ok := health["vscode"]; ok {
+		t.Error("health still reports vscode")
 	}
 }

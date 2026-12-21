@@ -1,8 +1,8 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// LoomKit holds the connection logic (gateway protocol, tunnel, ports, remote
-// deployment) so its tests also run on Linux; Loom is the AppKit shell.
+// LoomKit holds the connection logic (gateway protocol, tunnel, ports, local
+// runtime) so its tests also run on Linux; Loom is the AppKit shell.
 var targets: [Target] = [
     .target(name: "LoomKit", path: "Sources/LoomKit"),
     .testTarget(name: "LoomKitTests", dependencies: ["LoomKit"], path: "Tests/LoomKitTests", exclude: ["Fixtures"]),

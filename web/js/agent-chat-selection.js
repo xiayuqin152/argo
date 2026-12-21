@@ -8,6 +8,7 @@ import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { selectionInChat } from './agent-chat-quote.js';
+import { dialogOpen, menuOpen } from './ui.js';
 
 const PENDING_HIGHLIGHT = 'chat-selection-pending';
 const ANCHOR_HIGHLIGHT = 'chat-comment-anchor';
@@ -70,6 +71,7 @@ export function clampSelectionBarPosition({
   stageRect,
   barWidth,
   barHeight,
+  actionsRect,
   railRight = 12,
   padX = 12,
   padY = 8,
@@ -97,7 +99,12 @@ export function clampSelectionBarPosition({
   const endBottom = (Number(end.bottom) || 0) - stageTop;
   const bw = Math.max(0, Number(barWidth) || 0);
   const bh = Math.max(0, Number(barHeight) || 0);
-  const belowTop = endBottom + gap;
+  // A selection ending on the last line has its own copy/quote controls
+  // directly below. Keep both click targets reachable without scrolling.
+  let belowTop = endBottom + gap;
+  if (actionsRect && belowTop + bh > actionsRect.top - stageTop && belowTop < actionsRect.bottom - stageTop) {
+    belowTop = actionsRect.bottom - stageTop + gap;
+  }
   let top;
   let placement;
   if (belowTop + bh <= stageHeight - padY) {
@@ -297,12 +304,26 @@ export class ChatSelectionBar {
       this.scheduleEval();
     };
     this.onDocKeyDown = (e) => {
-      if (this.disposed || !this.open) return;
+      if (this.disposed || !this.open || !this.isVisibleContext() || e.defaultPrevented) return;
       if (e.key !== 'Escape') return;
-      if (e.isComposing || e.keyCode === 229 || this.ime.composing) return;
+      if (e.isComposing || e.keyCode === 229 || this.ime.ownsKeyDown(e)) return;
+      if ((typeof dialogOpen === 'function' && dialogOpen()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      const owned = (node) => !!node && (
+        this.el.contains(node)
+        || !!this.chat.scroller?.contains?.(node)
+        || !!this.chat.list?.contains?.(node)
+      );
+      const isRoot = (node) => !node || node === this.doc || node === this.doc?.body || node === this.doc?.documentElement;
+      const target = e.target;
+      const active = this.doc?.activeElement;
+      const targetOwned = owned(target);
+      const activeOwned = owned(active);
+      if (!isRoot(target) && !targetOwned) return;
+      if (!isRoot(active) && !activeOwned) return;
       e.preventDefault();
       e.stopPropagation();
-      this.close({ restoreScrollFocus: this.el.contains(this.doc?.activeElement) });
+      e.stopImmediatePropagation?.();
+      this.close({ restoreScrollFocus: this.el.contains(active) });
     };
     this.onScroll = () => {
       if (this.disposed || !this.open) return;
@@ -486,6 +507,7 @@ export class ChatSelectionBar {
       stageRect,
       barWidth,
       barHeight,
+      actionsRect: this.pendingTarget?.article?._msgActions?.getBoundingClientRect(),
       railRight: this.railRight(),
     });
     if (!pos.visible) {

@@ -32,7 +32,9 @@ export function lines(r) {
 }
 
 // readRange fetches the head (bytes > 0) or tail (bytes < 0) of file.
-export async function readRange(file, bytes, { signal } = {}) {
+// A larger document can keep a smaller, UTF-8 aligned prefix for source view
+// without a second download or a round trip through TextEncoder.
+export async function readRange(file, bytes, { signal, prefixBytes } = {}) {
   const range = bytes > 0 ? `bytes=0-${bytes - 1}` : `bytes=${bytes}`;
   const res = await clientFor(file.hostID || activeHostID()).fetch(fileURL({ ...file, hostID: file.hostID || activeHostID() }, 'download', { leaf: true }), { headers: { Range: range }, credentials: 'same-origin', signal });
   if (res.status === 416) return rangeText(new Uint8Array(), 0, 0); // an empty file
@@ -44,6 +46,9 @@ export async function readRange(file, bytes, { signal } = {}) {
   const body = new Uint8Array(await res.arrayBuffer());
   const m = /bytes (\d+)-\d+\/(\d+)/.exec(res.headers.get('Content-Range') || '');
   const result = m ? rangeText(body, +m[1], +m[2]) : rangeText(body, 0, body.length);
+  if (prefixBytes && body.length > prefixBytes && !result.binary) {
+    result.prefix = new TextDecoder().decode(body.subarray(0, prefixBytes), { stream: true });
+  }
   if (file.skill && (result.binary || file.skill.binary)) { result.binary = true; result.hex = skillHex(body); }
   return result;
 }

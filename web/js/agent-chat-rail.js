@@ -5,6 +5,7 @@
 import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
+import { nearChatBottom } from './agent-chat-model.js';
 import { unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
 
 const TICK_PITCH = 9;
@@ -242,7 +243,6 @@ export class ChatRail {
     this.loadCtl = null;
     this.loadTimer = 0;
     this.etag = '';
-    this.cachedData = null;
     this.lastUserRev = '';
     this.lastEventRev = '';
     this.pendingEventRev = '';
@@ -304,6 +304,26 @@ export class ChatRail {
       if (!this.disposed && !this.preview.hidden) this.positionPreview();
     }, { passive: true });
     this.track.addEventListener('wheel', (e) => this.onTrackWheel(e), { passive: false });
+    // Ticks move as the history window advances. Resolve the current index
+    // from the track instead of installing four listeners on every button.
+    const tick = e => e.target.closest('.agent-rail-tick');
+    this.track.addEventListener('mousedown', e => { if (tick(e)) e.preventDefault(); });
+    this.track.addEventListener('pointerover', e => {
+      const button = tick(e);
+      if (button && !this.drag && !button.contains(e.relatedTarget)) this.hover(Number(button.dataset.turn));
+    });
+    this.track.addEventListener('focusin', e => {
+      const button = tick(e);
+      if (button) this.hover(Number(button.dataset.turn), true);
+    });
+    this.track.addEventListener('click', e => {
+      const button = tick(e);
+      if (!button) return;
+      e.preventDefault();
+      const skip = this.suppressClick && e.detail > 0;
+      this.suppressClick = false;
+      if (!skip) void this.activate(Number(button.dataset.turn));
+    });
     this.track.addEventListener('pointerdown', (e) => this.onTrackPointerDown(e));
     this.track.addEventListener('pointermove', (e) => this.onTrackPointerMove(e));
     this.track.addEventListener('pointerup', (e) => this.onTrackPointerUp(e));
@@ -469,7 +489,6 @@ export class ChatRail {
     this.reloadAfterLoad = false;
     this.loadSeq++;
     this.etag = '';
-    this.cachedData = null;
     this.remoteLoaded = false;
     this.turnsStale = true;
     this.lastUserRev = '';
@@ -659,41 +678,31 @@ export class ChatRail {
     const eventRev = this.pendingEventRev;
     const ctl = new AbortController();
     this.loadCtl = ctl;
-    let d = null;
-    let failed = false;
+    let reply, changed = false;
     try {
-      const conditional = this.etag && this.cachedData ? { etag: this.etag, data: this.cachedData } : null;
-      const q = identity?.session ? { session: identity.session } : {};
-      const reply = await this.chat.api.terminalUserTurns(this.chat.p.id, q, { signal: ctl.signal, conditional });
-      if (reply && typeof reply === 'object' && 'notModified' in reply) {
-        if (reply.etag) this.etag = reply.etag;
-        if (!reply.notModified && reply.data) this.cachedData = reply.data;
-        d = reply.notModified ? this.cachedData : reply.data;
-      } else {
-        d = reply;
-      }
+      const q = identity.session ? { session: identity.session } : {};
+      reply = await this.chat.api.terminalUserTurns(this.chat.p.id, q, { signal: ctl.signal, conditional: { etag: this.etag } });
     } catch (e) {
-      failed = true;
-      if (e?.status === 409 || e?.code === 'session_changed') {
-        this.etag = '';
-        this.cachedData = null;
-      }
+      changed = e.status === 409 || e.code === 'session_changed';
     }
     if (this.loadCtl === ctl) this.loadCtl = null;
     if (this.disposed || ctl.signal.aborted || seq !== this.loadSeq || this.chat.identity !== identity) return;
     this.loading = false;
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
-    if (!failed && d?.waiting) {
+    const d = reply?.data ?? reply;
+    if (changed || d?.waiting) {
+      this.etag = '';
+      this.lastEventRev = '';
       this.turnsStale = true;
-      this.applyTurns([], false);
-    } else if (!failed && d && Array.isArray(d.userTurns)) {
-      const next = normalizeChatTurns(d.userTurns);
-      this.lastEventRev = (typeof d.revision === 'string' && d.revision) ? d.revision : (eventRev || this.lastEventRev);
-      if (this.pendingEventRev === eventRev || (typeof d.revision === 'string' && d.revision && this.pendingEventRev === d.revision)) {
-        this.pendingEventRev = '';
+      this.applyTurns([], true);
+    } else if (reply?.notModified || Array.isArray(d?.userTurns)) {
+      if (!reply.notModified) {
+        this.etag = reply.etag || '';
+        this.applyTurns(normalizeChatTurns(d.userTurns), true);
       }
-      this.applyTurns(next, true);
+      this.lastEventRev = d.revision || eventRev || this.lastEventRev;
+      if (this.pendingEventRev === eventRev || this.pendingEventRev === d.revision) this.pendingEventRev = '';
     } else {
       this.turnsStale = true;
       if (!this.remoteLoaded) this.applyTurns(this.turnsFromChat(), false);
@@ -806,15 +815,6 @@ export class ChatRail {
           type: 'button',
           tabindex: '-1',
           dataset: { turn: String(i), nativeId: turn.nativeId },
-          onmousedown: (e) => e.preventDefault(),
-          onpointerenter: () => { if (!this.drag) this.hover(Number(btn.dataset.turn), false); },
-          onfocus: () => this.hover(Number(btn.dataset.turn), true),
-          onclick: (e) => {
-            e.preventDefault();
-            if (this.suppressClick && e.detail > 0) { this.suppressClick = false; return; }
-            this.suppressClick = false;
-            void this.activate(Number(btn.dataset.turn));
-          },
         }, h('span.bar'));
       } else {
         existing.delete(turn.nativeId);
@@ -1205,6 +1205,7 @@ export class ChatRail {
   }
 
   onTrackWheel(e) {
+    if (!e || e.ctrlKey) return;
     if (!e.deltaY && !e.deltaX) return;
     const overflow = (this.track.scrollHeight || 0) > (this.track.clientHeight || 0) + 1;
     if (overflow) {
@@ -1215,12 +1216,16 @@ export class ChatRail {
     const scroller = this.chat.scroller;
     if (!scroller) return;
     e.preventDefault();
-    this.chat.markUserScrollIntent?.({ away: !(Number.isFinite(e.deltaY) && e.deltaY > 0) });
+    if (Number.isFinite(e.deltaY) && e.deltaY !== 0) {
+      this.chat.markUserScrollIntent?.({ away: e.deltaY < 0 });
+    }
     const unit = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? (scroller.clientHeight || 300) : 1);
+    const dx = Number.isFinite(e.deltaX) ? e.deltaX * unit : 0;
+    const dy = Number.isFinite(e.deltaY) ? e.deltaY * unit : 0;
     if (typeof scroller.scrollBy === 'function') {
-      scroller.scrollBy({ top: e.deltaY * unit, left: e.deltaX * unit });
-    } else {
-      scroller.scrollTop = (scroller.scrollTop || 0) + e.deltaY * unit;
+      scroller.scrollBy({ top: dy, left: dx });
+    } else if (dy !== 0) {
+      scroller.scrollTop = (scroller.scrollTop || 0) + dy;
     }
   }
 
@@ -1293,7 +1298,14 @@ export class ChatRail {
         this.jumping = Math.max(0, this.jumping - 1);
       }
       this.armPostJumpLock(scrollBefore);
-      if (this.chat.jump) this.chat.jump.hidden = false;
+      const hasGeom = !!scroller && Number.isFinite(scroller.scrollHeight) && Number.isFinite(scroller.clientHeight) && Number.isFinite(scroller.scrollTop) && scroller.clientHeight > 0;
+      const atBottom = hasGeom && (typeof nearChatBottom === 'function' ? nearChatBottom(scroller) : (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 48));
+      this.chat.stuck = this.chat.mode === 'latest' && atBottom;
+      if (this.chat.jump) this.chat.jump.hidden = this.chat.stuck && this.chat.mode === 'latest';
+      this.chat.recordScrollGeom?.();
+      if (this.chat.stuck && this.chat.mode === 'latest' && this.chat.tailEnd !== undefined && !this.chat.loading) {
+        this.chat.schedulePoll?.(0);
+      }
       this.chat.navigation?.highlight?.(node, '');
       this.navIndex = index;
       this.setCurrentIndex(index);

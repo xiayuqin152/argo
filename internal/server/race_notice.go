@@ -38,10 +38,12 @@ type attentionRace struct {
 }
 
 type raceWatch struct {
+	scanMu   sync.Mutex
 	mu       sync.Mutex
 	scanned  bool
 	enabled  bool
 	watching bool
+	warming  bool
 	stopCh   chan struct{}
 	startFn  func(stop chan struct{})
 	tallies  []providers.RaceTally
@@ -63,6 +65,7 @@ func (w *raceWatch) subscribe() (<-chan struct{}, func()) {
 	w.subs[ch] = struct{}{}
 	if w.enabled && !w.watching && w.startFn != nil {
 		w.watching = true
+		w.warming = true
 		startCh = make(chan struct{})
 		w.stopCh = startCh
 		startFn = w.startFn
@@ -80,6 +83,7 @@ func (w *raceWatch) subscribe() (<-chan struct{}, func()) {
 				close(w.stopCh)
 				w.stopCh = nil
 				w.watching = false
+				w.warming = false
 			}
 			w.mu.Unlock()
 		})
@@ -153,9 +157,16 @@ func (s *Server) raceMembersFrom(tasks []providers.TaskMeta) []providers.TaskMet
 // make the shell forget every race and miss the end of one (the next good
 // scan retries).
 func (s *Server) scanRaces() bool {
+	changed, _ := s.scanRacesState()
+	return changed
+}
+
+func (s *Server) scanRacesState() (changed, hadPrev bool) {
+	s.races.scanMu.Lock()
+	defer s.races.scanMu.Unlock()
 	tasks, err := s.raceTasks()
 	if err != nil {
-		return false
+		return false, false
 	}
 	next := providers.TallyRaces(tasks)
 	members := make(map[string]providers.TaskMeta, len(tasks))
@@ -164,19 +175,20 @@ func (s *Server) scanRaces() bool {
 	}
 	s.races.mu.Lock()
 	defer s.races.mu.Unlock()
+	hadPrev = s.races.scanned
 	s.races.members = members
 	prev := map[string]bool{}
 	for _, r := range s.races.tallies {
 		prev[r.ID] = r.Settled
 	}
-	changed := len(prev) != len(next)
+	changed = len(prev) != len(next)
 	for _, r := range next {
 		if settled, ok := prev[r.ID]; !ok || settled != r.Settled {
 			changed = true
 		}
 	}
 	s.races.tallies, s.races.scanned = next, true
-	return changed
+	return changed, hadPrev
 }
 
 // StartRaceWatch enables subscriber-driven race polling: the scan ticker runs
@@ -189,8 +201,22 @@ func (s *Server) StartRaceWatch() {
 	s.races.mu.Lock()
 	s.races.enabled = true
 	s.races.startFn = func(stop chan struct{}) {
-		s.goBG(func() {
-			s.scanRaces()
+		if !s.goBG(func() {
+			if changed, hadPrev := s.scanRacesState(); changed && hadPrev {
+				s.races.wake()
+			}
+			s.races.mu.Lock()
+			if s.races.stopCh == stop {
+				s.races.warming = false
+			}
+			s.races.mu.Unlock()
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-stop:
+				return
+			default:
+			}
 			t := time.NewTicker(raceWatchEvery)
 			defer t.Stop()
 			for {
@@ -205,10 +231,19 @@ func (s *Server) StartRaceWatch() {
 					}
 				}
 			}
-		})
+		}) {
+			s.races.mu.Lock()
+			if s.races.stopCh == stop {
+				s.races.stopCh = nil
+				s.races.watching = false
+				s.races.warming = false
+			}
+			s.races.mu.Unlock()
+		}
 	}
 	if len(s.races.subs) > 0 && !s.races.watching {
 		s.races.watching = true
+		s.races.warming = true
 		startCh = make(chan struct{})
 		s.races.stopCh = startCh
 		startFn = s.races.startFn
@@ -231,10 +266,12 @@ func (s *Server) attentionRaces(now time.Time) *[]attentionRace {
 func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, wsList []workspace.Workspace, wsMap map[string]workspace.Workspace) *[]attentionRace {
 	s.races.mu.Lock()
 	scanned := s.races.scanned
-	watching := s.races.watching
+	watching := s.races.watching && !s.races.warming
 	s.races.mu.Unlock()
 	if !scanned || !watching {
-		s.scanRaces()
+		if changed, hadPrev := s.scanRacesState(); changed && hadPrev {
+			s.races.wake()
+		}
 	}
 	s.races.mu.Lock()
 	scanned = s.races.scanned
@@ -254,7 +291,7 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 				continue
 			}
 		}
-		v := attentionRace{ID: r.ID, Settled: r.Settled}
+		v := attentionRace{ID: r.ID, WS: r.WorkspaceID, Settled: r.Settled}
 		if r.Settled { // the texts of the one notice; a running race has none
 			v.Failed = r.Success == 0
 			v.Title, v.Body = "同题对比 "+r.ID+"："+r.Headline(), "可以对比了"
@@ -262,7 +299,7 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 				v.Body += "；检查：" + c
 			}
 		}
-		if r.Run != "" {
+		if v.WS == "" && r.Run != "" {
 			if !termsFetched {
 				termsFetched = true
 				if s.PTY != nil {
@@ -271,11 +308,15 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 					}
 				}
 			}
-			if wsID, wsName, ok := s.raceRunWorkspace(r.Run, terms, wsMap); ok {
-				v.WS, v.Workspace = wsID, wsName
-			}
+			v.WS = s.raceRunWorkspace(r.Run, terms)
 		}
-		if v.WS == "" && r.Repo != "" {
+		if v.WS != "" {
+			if wsMap != nil {
+				v.Workspace = wsMap[v.WS].Name
+			} else {
+				v.Workspace = s.workspaceName(v.WS)
+			}
+		} else if r.Repo != "" {
 			if wsList != nil {
 				for _, ws := range wsList {
 					if p, _, _ := backgroundLocation(ws, r.Repo); p != "" {
@@ -292,34 +333,19 @@ func (s *Server) attentionRacesWith(now time.Time, terms map[string]ptyd.Info, w
 	return &out
 }
 
-func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info, wsMap map[string]workspace.Workspace) (wsID, wsName string, ok bool) {
+func (s *Server) raceRunWorkspace(run string, terms map[string]ptyd.Info) string {
 	if info, has := terms[run]; has && info.WS != "" {
-		wsID = info.WS
+		return info.WS
 	}
-	if wsID == "" {
-		if s.agents != nil {
-			if id, found := s.agents.residentWorkspace(run); found {
-				wsID = id
-			} else if m, err := store.ManifestReadOnly(run); err == nil {
-				wsID = m.WorkspaceID
-			}
-		} else if m, err := store.ManifestReadOnly(run); err == nil {
-			wsID = m.WorkspaceID
+	if s.agents != nil {
+		if id, found := s.agents.residentWorkspace(run); found {
+			return id
 		}
 	}
-	if wsID == "" {
-		return "", "", false
+	if m, err := store.ManifestReadOnly(run); err == nil {
+		return m.WorkspaceID
 	}
-	if wsMap != nil {
-		if ws, exists := wsMap[wsID]; exists {
-			wsName = ws.Name
-		}
-	} else if s.WS != nil {
-		if ws, err := s.WS.Get(wsID); err == nil {
-			wsName = ws.Name
-		}
-	}
-	return wsID, wsName, true
+	return ""
 }
 
 // WorkspaceOf names the first workspace with a root holding path; "" when none.

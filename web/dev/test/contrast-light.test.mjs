@@ -10,7 +10,7 @@ import { appCss, lightCss, darkRoot, lightRoot, reader, solid, mix, ratio } from
 const dark = reader(darkRoot);
 const tok = reader(lightRoot, dark);
 
-const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane', 'editor-surface'];
+const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane'];
 const text = [];
 for (const s of surfaces) for (const f of ['foreground', 'muted-foreground']) text.push([f, s]);
 text.push(['primary-foreground', 'primary'], ['link', 'card'], ['link', 'background'], ['destructive', 'popover'],
@@ -157,4 +157,17 @@ test('light: prefers-contrast: more raises the ring, idle dot, separators and se
   assert.ok(ratio(solid(hi('border'), hi('card')), hi('card')) >= 3, 'border on card');
   // The dark block's own values (white washes) would vanish on light surfaces.
   assert.ok(appCss.includes('@media (prefers-contrast: more)'));
+});
+
+test('source tokens remain legible on normal and highlighted lines in both themes', () => {
+  for (const theme of [dark, tok]) {
+    const canvas = theme('background');
+    const current = mix(theme('foreground'), .04, canvas);
+    for (const color of ['hl-kw', 'hl-str', 'hl-num', 'hl-com', 'hl-attr']) {
+      for (const surface of [canvas, current]) {
+        const r = ratio(theme(color), surface);
+        assert.ok(r >= 4.5, `${color} on ${surface} = ${r.toFixed(2)}`);
+      }
+    }
+  }
 });

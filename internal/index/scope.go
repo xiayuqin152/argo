@@ -2,6 +2,16 @@ package index
 
 import "bytes"
 
+// RE2's \w is ASCII-only. Include Unicode letters, marks, digits and the
+// Other_ID_Start/Continue characters used by Python, Rust and JavaScript.
+const (
+	idStartChars = `_\pL\p{Nl}\x{1885}\x{1886}\x{2118}\x{212E}`
+	idPartChars  = idStartChars + `\p{Nd}\p{Mn}\p{Mc}\p{Pc}\x{B7}\x{387}\x{1369}-\x{1371}\x{19DA}`
+	unicodeID    = `[` + idStartChars + `][` + idPartChars + `]*`
+	// Don't emit a valid prefix of a malformed name.
+	declEnd = `(?:$|[\s(\[<{:,;=])`
+)
+
 // braceTracker follows '{' / '}' nesting for the line-rule languages. A
 // declaration that owns a body calls expect; the next '{' opens a scope
 // carrying its name. Scopes with members=true (classes, interfaces, impls,
@@ -141,6 +151,9 @@ func skipAngles(s []byte, i int) int {
 		case '<':
 			depth++
 		case '>':
+			if i > 0 && (s[i-1] == '=' || s[i-1] == '-') {
+				continue // arrow in a function type
+			}
 			depth--
 			if depth == 0 {
 				return i + 1

@@ -30,8 +30,7 @@ final class CommandMenuTests: XCTestCase {
         let address = try XCTUnwrap(CommandMenu.edit.first { $0.id == "sendToAgent" })
         XCTAssertEqual(address.key, "l")
         XCTAssertEqual(address.modifiers, [.command])
-        // The page has no sendToAgent command; the menu item's visible effect
-        // is focusing the browser's address bar, and the title says that (F15).
+        // The same key quotes the selection when reading code.
         XCTAssertEqual(address.title, "聚焦地址栏")
         XCTAssertFalse(address.title.contains("发送到 Agent"))
     }
@@ -56,7 +55,7 @@ final class CommandMenuTests: XCTestCase {
     }
 
     func testExistingMenusKeepTheirCommands() {
-        XCTAssertEqual(CommandMenu.file.map(\.id), ["newTerminal", "newAgent", "reopenClosedTerminal", "openFolder", "save"])
+        XCTAssertEqual(CommandMenu.file.map(\.id), ["newTerminal", "newSession", "newAgent", "reopenClosedTerminal", "openFolder", "save"])
         XCTAssertEqual(CommandMenu.go.first?.id, "switchContext")
         XCTAssertEqual(CommandMenu.tabs.count, 9)
         XCTAssertEqual(CommandMenu.closeTab.id, "closeTab")
@@ -64,7 +63,7 @@ final class CommandMenuTests: XCTestCase {
         let go = CommandMenu.go.map(\.id)
         XCTAssertEqual(go.firstIndex(of: "nextAttention"), go.firstIndex(of: "overview").map { $0 + 1 })
         // FT42-02: 「编辑」 gains 「引用给 Agent」 (⇧⌘L) for the native browser view.
-        XCTAssertEqual(CommandMenu.all.count, 5 + 6 + 16 + 15 + 1 + 9 + 6 + 2)
+        XCTAssertEqual(CommandMenu.all.count, 6 + 6 + 16 + 13 + 1 + 9 + 6 + 2)
     }
 
     // UX-C03: 「前往」 has 「回到上一个终端」 on the page's ⌃⌘\ (Mod+Ctrl+\), a
@@ -89,7 +88,7 @@ final class CommandMenuTests: XCTestCase {
             ("sessionLibrary", "历史会话…", "h", [.command, .shift]),
             ("focusTerminal", "聚焦终端", "`", [.command, .control]),
             ("focusSidebar", "聚焦侧栏", "s", [.command, .control]),
-            ("toggleCodeFocus", "编辑器专注模式", "e", [.command, .shift]),
+            ("focusFiles", "聚焦文件树", "e", [.command, .shift]),
             ("splitTerminalDown", "向下拆分终端", "d", [.command, .shift]),
             ("broadcastInput", "广播输入到本标签的所有终端", "i", [.command, .option]),
         ] {
@@ -102,13 +101,15 @@ final class CommandMenuTests: XCTestCase {
 
     func testNativeShortcutsMatchTheWorkspaceCommands() throws {
         for (id, key, modifiers): (String, String, WebCommandSpec.Modifiers) in [
-            ("newAgent", "n", [.command]),
+            ("newSession", "n", [.command]),
+            ("newAgent", "n", [.command, .shift]),
             ("reviewAgent", "r", [.command, .shift]),
             ("agentComposer", "m", [.command, .shift]),
             ("terminalHints", "u", [.command, .shift]),
             ("reopenClosedTerminal", "t", [.command, .shift]),
             ("toggleSidebar", "b", [.command, .shift]),
-            ("toggleCode", "b", [.command]),
+            ("workspaceFiles", "b", [.command]),
+            ("quickOpen", "p", [.command]),
             ("switchContext", "k", [.command]),
             ("settingsPanel", ",", [.command]),
             ("browserZoomIn", "=", [.command]),
@@ -150,36 +151,39 @@ final class CommandMenuTests: XCTestCase {
             XCTAssertTrue(ids.contains(alias.id), alias.id)
             XCTAssertTrue(seen.insert("\(alias.key.lowercased()):\(alias.modifiers.rawValue)").inserted, "别名快捷键冲突：\(alias.id)")
         }
-        XCTAssertEqual(CommandMenu.aliases.map(\.id), ["nextTab", "prevTab", "newAgent"])
-        XCTAssertEqual(CommandMenu.aliases.last?.modifiers, [.command, .shift], "⌘⇧N 仍是新建 Agent（MAC-13）")
+        XCTAssertEqual(CommandMenu.aliases.map(\.id), ["nextTab", "prevTab"])
     }
 
-    func testCommandScriptRespectsNativeBrowserAndEditorFocus() throws {
+    func testCommandScriptRespectsNativeBrowserAndFilePreviewFocus() throws {
         guard let node = ["/usr/bin/node", "/usr/local/bin/node"].first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw XCTSkip("node not installed")
         }
-        let focus = ["type": "focus", "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
-        func run(_ id: String, editor: Bool = false, shortcut: Bool = true,
-                 browser: Bool = false, accepted: Bool = true, command: Bool = true, control: Bool = false,
-                 reject: [String] = []) throws -> String {
+        let hostID = "11111111-1111-1111-1111-111111111111"
+        let focus = ["type": "focus", "hostID": hostID, "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
+        let missingHostFocus = ["type": "focus", "pane": "browser:b1", "tab": "tab1", "ws": "ws1"]
+        func run(_ id: String, preview: Bool = false, file: Bool = false, shortcut: Bool = true,
+                 browser: Bool = false, customFocus: [String: String]? = nil, accepted: Bool = true,
+                 command: Bool = true, control: Bool = false, reject: [String] = []) throws -> String {
             let script = CommandMenu.script(id, keyDown: shortcut, command: command, control: control,
-                                            browserFocus: browser ? focus : nil)
+                                            browserFocus: customFocus ?? (browser ? focus : nil))
             let rejected = (try? JSONSerialization.data(withJSONObject: reject)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
             let setup = """
             const calls=[];
             const reject=new Set(\(rejected));
-            const document={activeElement:{tagName:'\(editor ? "IFRAME" : "TEXTAREA")'}};
-            const window={loom:{command:id=>{calls.push(id);return !reject.has(id)},browser:context=>{calls.push(context.pane);return \(accepted)}}};
+            const document={activeElement:{tagName:'\(preview ? "IFRAME" : "TEXTAREA")',closest:s=>s==='.file-view-pane' && \(file)}};
+            const window={loom:{command:id=>{calls.push(id);return !reject.has(id)},browser:context=>{calls.push(context.pane);if(typeof context?.hostID!=='string'||!context.hostID)return false;return \(accepted)}}};
             const handled=\(script);
             console.log(JSON.stringify({handled,calls}));
             """
             return try Fixture.run(node, ["-e", setup]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         XCTAssertEqual(try run("closeTab", browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#)
-        XCTAssertEqual(try run("closeTab", editor: true, browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#,
-                       "the native responder overrides the main page's stale editor focus")
+        XCTAssertEqual(try run("closeTab", preview: true, browser: true), #"{"handled":true,"calls":["browser:b1","closeTab"]}"#,
+                       "the native responder overrides the main page's stale preview focus")
         XCTAssertEqual(try run("closeTab", browser: true, accepted: false), #"{"handled":true,"calls":["browser:b1"]}"#,
                        "a stale focus must not fall back to closing a PTY/window")
+        XCTAssertEqual(try run("closeTab", customFocus: missingHostFocus), #"{"handled":true,"calls":["browser:b1"]}"#,
+                       "a focus event missing hostID is rejected without invoking window.loom.command")
         // The new browser keys: the menu announces the native view's tab first.
         XCTAssertEqual(try run("find", browser: true), #"{"handled":true,"calls":["browser:b1","find"]}"#)
         XCTAssertEqual(try run("browserReload", browser: true), #"{"handled":true,"calls":["browser:b1","browserReload"]}"#)
@@ -193,16 +197,28 @@ final class CommandMenuTests: XCTestCase {
         // ⇧⌘G is Find Previous while the find bar is open, gitPanel otherwise.
         XCTAssertEqual(try run("gitPanel"), #"{"handled":true,"calls":["browserFindPrevious"]}"#)
         XCTAssertEqual(try run("gitPanel", reject: ["browserFindPrevious"]), #"{"handled":true,"calls":["browserFindPrevious","gitPanel"]}"#)
-        for id in ["closeTab", "newTerminal", "reopenClosedTerminal", "switchContext", "find", "focusTab1", "sendToAgent", "gitPanel"] {
-            XCTAssertEqual(try run(id, editor: true), #"{"handled":true,"calls":[]}"#, id)
+        for id in ["closeTab", "workspaceFiles", "quickOpen", "focusFiles"] {
+            XCTAssertEqual(try run(id, preview: true, file: true), #"{"handled":true,"calls":["\#(id)"]}"#, id)
         }
-        XCTAssertEqual(try run("newTerminal", editor: true, shortcut: false), #"{"handled":true,"calls":["newTerminal"]}"#,
+        for id in ["closeTab", "newTerminal", "reopenClosedTerminal", "switchContext", "find", "focusTab1", "sendToAgent", "gitPanel"] {
+            XCTAssertEqual(try run(id, preview: true), #"{"handled":true,"calls":[]}"#, id)
+        }
+        XCTAssertEqual(try run("newTerminal", preview: true, shortcut: false), #"{"handled":true,"calls":["newTerminal"]}"#,
                        "an explicit menu click can invoke a workspace command")
-        XCTAssertEqual(try run("newTerminal", editor: true, command: false), #"{"handled":true,"calls":["newTerminal"]}"#,
+        XCTAssertEqual(try run("newTerminal", preview: true, command: false), #"{"handled":true,"calls":["newTerminal"]}"#,
                        "Return/Space selecting a native menu item is not a Command shortcut")
-        XCTAssertEqual(try run("newTerminal", editor: true, control: true), #"{"handled":true,"calls":["newTerminal"]}"#,
-                       "Control-Command globals remain available inside the editor")
+        XCTAssertEqual(try run("newTerminal", preview: true, control: true), #"{"handled":true,"calls":["newTerminal"]}"#,
+                       "Control-Command globals remain available inside previews")
         XCTAssertEqual(try run("find"), #"{"handled":true,"calls":["find"]}"#)
-        XCTAssertEqual(try run("settingsPanel", editor: true), #"{"handled":true,"calls":["settingsPanel"]}"#)
+        XCTAssertEqual(try run("settingsPanel", preview: true), #"{"handled":true,"calls":["settingsPanel"]}"#)
+    }
+
+    func testCommandFocusIncludesHostIDForNativeBrowserGuard() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let focus = try LoomSource.slice(tabs, from: "func commandFocus(", to: "private func noticeUserInput(")
+        XCTAssertTrue(focus.contains("return focusEvent(view)"), "commandFocus delegates to focusEvent")
+        let event = try LoomSource.slice(focus, from: "private func focusEvent(", to: "private func inputTargetTab(")
+        XCTAssertTrue(event.contains(#""hostID": hostID.uuidString.lowercased()"#),
+                      "focusEvent must include hostID so CommandMenu.script satisfies onNativeBrowser's host guard")
     }
 }

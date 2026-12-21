@@ -1,6 +1,7 @@
 package phone
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"loom/internal/channel"
 	"loom/internal/control"
+	"loom/internal/statefile"
 )
 
 // fakeClock is the takeover clock; the tests move it instead of waiting.
@@ -737,4 +739,256 @@ func TestTakeoverConcurrentTakeReleaseConvergesControlAndDisk(t *testing.T) {
 		}
 	}
 	ctrlMu.Unlock()
+}
+
+func TestTakeoverWildcardAndExplicitSerialReleaseAwayBack(t *testing.T) {
+	t.Run("serial-less hold released by explicit serial preserves other device", func(t *testing.T) {
+		s, _, _, srv := takeoverService(t)
+		var changes []bool
+		s.Control = func(_ string, active bool) { changes = append(changes, active) }
+		wakes := 0
+		s.OnWaitingChange = func() { wakes++ }
+
+		// Serial-less pane input records s.takes[""], alongside an explicit OTHER1 hold.
+		if code, _ := postJSON(t, srv.URL+"/api/phone/action", `{"op":"key","key":"BACK"}`); code != http.StatusOK {
+			t.Fatalf("pane key %d", code)
+		}
+		if code, _ := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"OTHER1","action":"take"}`); code != http.StatusOK {
+			t.Fatalf("take OTHER1 %d", code)
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-1"}); err == nil {
+			t.Fatal("R58M123 should be refused while serial-less hold is active")
+		}
+		if got := s.deviceTakeovers([]string{"R58M123", "OTHER1"}); !got["R58M123"].Active || !got["OTHER1"].Active {
+			t.Fatalf("deviceTakeovers before release: %+v", got)
+		}
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"back"}`); code != http.StatusOK || out["active"] != true || out["agentWaiting"] != true {
+			t.Fatalf("back R58M123 = %d %v, want active=true agentWaiting=true", code, out)
+		}
+
+		// Releasing R58M123 releases the wildcard hold "" without touching OTHER1.
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"release"}`); code != http.StatusOK || out["active"] != false || out["agentWaiting"] != false {
+			t.Fatalf("release R58M123 = %d %v, want active=false agentWaiting=false", code, out)
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-1"}); err != nil {
+			t.Fatalf("R58M123 still refused after release: %v", err)
+		}
+		if got := s.deviceTakeovers([]string{"R58M123", "OTHER1"}); got["R58M123"].Active || !got["OTHER1"].Active {
+			t.Fatalf("deviceTakeovers after release: %+v", got)
+		}
+		if len(s.AgentWaits("run-1")) != 0 || wakes != 2 {
+			t.Fatalf("release did not clear waiting state: waits=%+v wakes=%d", s.AgentWaits("run-1"), wakes)
+		}
+		if taken(s, "") || !taken(s, "OTHER1") {
+			t.Fatalf("takes state mismatch: empty=%v OTHER1=%v", taken(s, ""), taken(s, "OTHER1"))
+		}
+		// Control remains true until OTHER1 is also released.
+		if len(changes) != 1 || !changes[0] {
+			t.Fatalf("control changes before OTHER1 release = %v, want [true]", changes)
+		}
+		postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"OTHER1","action":"release"}`)
+		if len(changes) != 2 || changes[1] {
+			t.Fatalf("control changes after OTHER1 release = %v, want [true false]", changes)
+		}
+	})
+
+	t.Run("explicit away and back act on serial-less hold", func(t *testing.T) {
+		s, _, clock, srv := takeoverService(t)
+		var waits []time.Duration
+		var fires []func()
+		s.after = func(d time.Duration, f func()) *time.Timer {
+			waits = append(waits, d)
+			fires = append(fires, f)
+			return time.NewTimer(time.Hour)
+		}
+		var changes []bool
+		s.Control = func(_ string, active bool) { changes = append(changes, active) }
+
+		if code, _ := postJSON(t, srv.URL+"/api/phone/action", `{"op":"key","key":"BACK"}`); code != http.StatusOK {
+			t.Fatalf("pane key %d", code)
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-2"}); err == nil {
+			t.Fatal("expected R58M123 to be refused")
+		}
+
+		// Reporting away for R58M123 arms the 5-minute hand-back timer on s.takes[""].
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"away"}`); code != http.StatusOK || out["active"] != true || out["agentWaiting"] != true {
+			t.Fatalf("away R58M123 = %d %v, want active=true agentWaiting=true", code, out)
+		}
+		if len(waits) != 1 || waits[0] != takeoverIdle {
+			t.Fatalf("away timer waits = %v, want [%v]", waits, takeoverIdle)
+		}
+
+		// Reporting back for R58M123 cancels the away timer and reports active+waiting.
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"back"}`); code != http.StatusOK || out["active"] != true || out["agentWaiting"] != true {
+			t.Fatalf("back R58M123 = %d %v, want active=true agentWaiting=true", code, out)
+		}
+		clock.add(10 * time.Minute)
+		fires[0]()
+		if !taken(s, "") {
+			t.Fatal("stale away timer expired hold after back")
+		}
+
+		// Reporting away again arms a fresh 5-minute timer whose firing expires s.takes[""].
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"away"}`); code != http.StatusOK || out["active"] != true || out["agentWaiting"] != true {
+			t.Fatalf("second away R58M123 = %d %v", code, out)
+		}
+		if len(waits) != 2 || waits[1] != takeoverIdle {
+			t.Fatalf("second away timer waits = %v, want [%v %v]", waits, takeoverIdle, takeoverIdle)
+		}
+		clock.add(takeoverIdle)
+		fires[1]()
+		if taken(s, "") {
+			t.Fatal("away timer firing did not expire s.takes[\"\"]")
+		}
+		if got := s.deviceTakeovers([]string{"R58M123"}); got["R58M123"].Active {
+			t.Fatalf("deviceTakeovers after away expiry: %+v", got)
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-2"}); err != nil {
+			t.Fatalf("agentMayUse after away expiry: %v", err)
+		}
+		if len(changes) != 2 || !changes[0] || changes[1] {
+			t.Fatalf("control changes = %v, want [true false]", changes)
+		}
+	})
+
+	t.Run("symmetric explicit hold with serial-less away and release", func(t *testing.T) {
+		s, _, clock, srv := takeoverService(t)
+		var waits []time.Duration
+		var fires []func()
+		s.after = func(d time.Duration, f func()) *time.Timer {
+			waits = append(waits, d)
+			fires = append(fires, f)
+			return time.NewTimer(time.Hour)
+		}
+		var changes []bool
+		s.Control = func(_ string, active bool) { changes = append(changes, active) }
+
+		if code, _ := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"take"}`); code != http.StatusOK {
+			t.Fatalf("take R58M123 %d", code)
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-3"}); err == nil {
+			t.Fatal("expected R58M123 to be refused")
+		}
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"","action":"away"}`); code != http.StatusOK || out["active"] != true || out["agentWaiting"] != true {
+			t.Fatalf("serial-less away = %d %v, want active=true agentWaiting=true", code, out)
+		}
+		if len(waits) != 1 || waits[0] != takeoverIdle {
+			t.Fatalf("serial-less away timer waits = %v", waits)
+		}
+		clock.add(takeoverIdle)
+		fires[0]()
+		if taken(s, "R58M123") {
+			t.Fatal("serial-less away timer did not expire explicit R58M123 hold")
+		}
+
+		// Re-take R58M123 and release via empty serial.
+		if code, _ := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"R58M123","action":"take"}`); code != http.StatusOK {
+			t.Fatalf("re-take R58M123 %d", code)
+		}
+		if code, out := postJSON(t, srv.URL+"/api/phone/takeover", `{"serial":"","action":"release"}`); code != http.StatusOK || out["active"] != false || out["agentWaiting"] != false {
+			t.Fatalf("serial-less release = %d %v, want active=false agentWaiting=false", code, out)
+		}
+		if taken(s, "R58M123") {
+			t.Fatal("serial-less release left R58M123 held")
+		}
+		if err := s.agentMayUse("R58M123", control.Caller{Run: "run-3"}); err != nil {
+			t.Fatalf("agentMayUse after serial-less release: %v", err)
+		}
+		want := []bool{true, false, true, false}
+		if len(changes) != len(want) {
+			t.Fatalf("control changes = %v, want %v", changes, want)
+		}
+		for i := range want {
+			if changes[i] != want[i] {
+				t.Fatalf("control changes = %v, want %v", changes, want)
+			}
+		}
+	})
+}
+
+func TestTakeoverLoadQuarantinesSchemaCorruptFile(t *testing.T) {
+	t.Run("schema-corrupt-v1-quarantined-not-clobbered", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "phone", "takeovers.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		corrupt := []byte(`{"version":1,"takeovers":"corrupt"}`)
+		if err := os.WriteFile(path, corrupt, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		clock := &fakeClock{t: time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)}
+		s := &Service{StateDir: dir, now: clock.now}
+		s.after = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.afterHard = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.LoadTakeovers()
+
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt takeovers.json remained unquarantined on disk: %v", err)
+		}
+		matches, err := filepath.Glob(path + ".invalid-*")
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("quarantine backup matches = %v, %v; want 1", matches, err)
+		}
+		if got, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("quarantined bytes = %q, %v; want %q", got, err, corrupt)
+		}
+		foundWarning := false
+		for _, w := range statefile.Warnings() {
+			if w.Component == takeoversKind.Name && w.Backup == matches[0] {
+				foundWarning = true
+				break
+			}
+		}
+		if !foundWarning {
+			t.Fatalf("statefile.Warnings() missing phone-takeovers quarantine warning for %s: %+v", matches[0], statefile.Warnings())
+		}
+
+		// A subsequent write creates a clean file while keeping the quarantined backup intact.
+		s.userInput("R1")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read new takeovers.json: %v", err)
+		}
+		var saved savedTakeovers
+		if err := json.Unmarshal(raw, &saved); err != nil || len(saved.Takeovers) != 1 || saved.Takeovers[0].Serial != "R1" {
+			t.Fatalf("saved takeovers after recovery = %q, %+v, %v", raw, saved, err)
+		}
+		if got, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(got, corrupt) {
+			t.Fatalf("quarantined backup altered after write: %q, %v", got, err)
+		}
+	})
+
+	t.Run("newer-version-readonly-untouched", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "phone", "takeovers.json")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		future := []byte(`{"version":2,"takeovers":"future-shape"}`)
+		if err := os.WriteFile(path, future, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		clock := &fakeClock{t: time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)}
+		s := &Service{StateDir: dir, now: clock.now}
+		s.after = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.afterHard = func(d time.Duration, f func()) *time.Timer { return time.NewTimer(time.Hour) }
+		s.LoadTakeovers()
+
+		if matches, _ := filepath.Glob(path + ".invalid-*"); len(matches) != 0 {
+			t.Fatalf("newer-version takeovers.json was quarantined: %v", matches)
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, future) {
+			t.Fatalf("newer-version takeovers.json modified on load: %q, %v", got, err)
+		}
+
+		// Subsequent saveTakes must leave the newer-version file untouched on disk.
+		s.userInput("R2")
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, future) {
+			t.Fatalf("newer-version takeovers.json overwritten by saveTakes: %q, %v", got, err)
+		}
+	})
 }

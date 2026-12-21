@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -127,8 +129,9 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                后面的步骤依赖前面时加 --bail：失败即停止并报告未执行的条数（有依赖的 fill → click 序列应加）
   replay <demo.json|demo:<id|名称>> [--from N] [--to N] [--var name=value]… [--dry-run]
                                按语义定位回放用户演示；变量须全部提供。dry-run 只定位；首次失败停止，报告步骤与快照 diff
-  mcp [--print-config]         以 stdio MCP server 提供同样的命令（browser_snapshot、browser_click…）；
-                               Argo 启动的 Claude/Codex 已按会话自动注册，--print-config 打印手动注册用的参数
+  mcp [--print-config]         通过 stdio 提供 browser_snapshot、browser_click 等 MCP 工具。
+                               开启自动注册后，Argo 启动 Claude/Codex 时按会话注册。
+                               启动服务时可在 mcp 前传 --workspace id 和 --grant-wait 秒。--print-config 只打印默认注册参数。
 ref 可写 @e12、e12、ref=e12，iframe 里的写 @f2e15。本地客户端未连接、用户拒绝或等待授权超时、授权已被撤销时退出码 3，绝不回退到 server 浏览器；用户接管标签时写命令失败（只读命令仍可用）。`
 
 // browserStep is one parsed command; shot/pdf is where its file goes.
@@ -136,6 +139,7 @@ type browserStep struct {
 	params browser.Params
 	shot   string
 	pdf    string
+	asJSON bool
 }
 
 func browserCommand(args []string) error {
@@ -185,15 +189,32 @@ func browserCommand(args []string) error {
 	if rest[0] == "mcp" {
 		return browserMCP(rest[1:], workspace, grantWait)
 	}
-	// --json may also follow the command.
-	rest, j := pluck(rest, "--json")
-	asJSON = asJSON || j
 
 	var steps []browserStep
 	var p browser.Params
 	if rest[0] == "batch" {
-		cmds, bail := rest[1:], false
-		cmds, bail = pluck(cmds, "--bail")
+		var cmds []string
+		bail := false
+		afterDoubleDash := false
+		for _, w := range rest[1:] {
+			if afterDoubleDash {
+				cmds = append(cmds, w)
+				continue
+			}
+			switch w {
+			case "--":
+				afterDoubleDash = true
+			case "-h", "--help":
+				fmt.Print(browserHelp)
+				return nil
+			case "--bail":
+				bail = true
+			case "--json":
+				asJSON = true
+			default:
+				cmds = append(cmds, w)
+			}
+		}
 		if len(cmds) == 0 {
 			lines, err := readLines(os.Stdin)
 			if err != nil {
@@ -211,9 +232,14 @@ func browserCommand(args []string) error {
 				continue
 			}
 			st, err := parseBrowserStep(words)
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Print(browserHelp)
+				return nil
+			}
 			if err != nil {
 				return err
 			}
+			asJSON = asJSON || st.asJSON
 			if st.params.Tab == "" {
 				st.params.Tab = tab
 			}
@@ -222,9 +248,14 @@ func browserCommand(args []string) error {
 		}
 	} else {
 		st, err := parseBrowserStep(rest)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Print(browserHelp)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
+		asJSON = asJSON || st.asJSON
 		if st.params.Tab == "" {
 			st.params.Tab = tab
 		}
@@ -351,6 +382,9 @@ func browserMCP(args []string, workspace string, grantWait int64) error {
 	printConfig := false
 	for _, a := range args {
 		switch a {
+		case "-h", "--help", "help":
+			fmt.Print(browserHelp)
+			return nil
 		case "--print-config":
 			printConfig = true
 		default:
@@ -400,7 +434,7 @@ func toolConnected(name string) func() {
 	}
 }
 
-const browserMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自动注册这些工具（设置 › 浏览器 › 为 Agent 自动注册浏览器工具）。
+const browserMCPConfig = `# 开启「设置 › 浏览器 › 为 Agent 自动注册浏览器工具」后，Argo 启动 Claude Code / Codex 时会为该会话注册这些工具。
 # 其他启动方式可用下面的会话级参数；不会写入任何配置文件。
 # Claude Code：claude --mcp-config '<下一行>' …
 %s
@@ -408,21 +442,47 @@ const browserMCPConfig = `# Argo 启动的 Claude Code / Codex 已按会话自�
 mcp_servers.%s=%s
 `
 
-// pluck removes every flag from words and reports whether it was there.
-func pluck(words []string, flag string) ([]string, bool) {
-	out, found := words[:0:0], false
-	for _, w := range words {
-		if w == flag {
-			found = true
-			continue
-		}
-		out = append(out, w)
-	}
-	return out, found
-}
-
 func usageErr(format string, args ...any) error {
 	return &control.Error{Msg: fmt.Sprintf(format, args...), Code: control.CodeUsage}
+}
+
+// knownBrowserOps are the subcommands handled by parseBrowserStep. Checking
+// membership before honoring -h/--help keeps unknown commands like
+// `argo browser nope --help` returning exit 2.
+var knownBrowserOps = map[string]bool{
+	"tabs": true, "open": true, "use": true, "goto": true, "back": true, "forward": true, "reload": true,
+	"snapshot": true, "find": true, "click": true, "hover": true, "fill": true, "select": true,
+	"type": true, "press": true, "scroll": true, "drag": true, "wait": true,
+	"screenshot": true, "pdf": true, "console": true, "network": true, "dialog": true,
+	"upload": true, "downloads": true, "history": true, "ask-user": true, "eval": true,
+	"text": true, "close": true, "replay": true,
+}
+
+// stripReplayCommonFlags extracts --json and detects -h/--help for `replay`,
+// skipping values of replay's value-taking flags and stopping at "--".
+func stripReplayCommonFlags(words []string) (filtered []string, asJSON bool, help bool) {
+	filtered = make([]string, 0, len(words))
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		switch w {
+		case "--":
+			filtered = append(filtered, words[i:]...)
+			return filtered, asJSON, false
+		case "-h", "--help":
+			return nil, false, true
+		case "--json":
+			asJSON = true
+		case "--from", "--to", "--var", "--tab":
+			filtered = append(filtered, w)
+			if i+1 < len(words) {
+				i++
+				filtered = append(filtered, words[i])
+			}
+		default:
+			filtered = append(filtered, w)
+		}
+	}
+	return filtered, asJSON, false
 }
 
 // actionOps wait for their ref to become actionable (--timeout).
@@ -437,9 +497,24 @@ var feedbackOps = map[string]bool{"click": true, "hover": true, "fill": true, "s
 
 // parseBrowserStep parses one command line (without loomd browser).
 func parseBrowserStep(words []string) (browserStep, error) {
+	if len(words) == 0 {
+		return browserStep{}, usageErr("缺少命令")
+	}
 	op, words := words[0], words[1:]
+	if op == "batch" {
+		return browserStep{}, usageErr("batch 不能嵌套")
+	}
+	if !knownBrowserOps[op] {
+		return browserStep{}, usageErr("未知的浏览器命令 %q（argo browser --help）", op)
+	}
 	if op == "replay" {
-		return parseReplayStep(words)
+		filtered, asJSON, help := stripReplayCommonFlags(words)
+		if help {
+			return browserStep{}, flag.ErrHelp
+		}
+		st, err := parseReplayStep(filtered)
+		st.asJSON = asJSON
+		return st, err
 	}
 	st := browserStep{params: browser.Params{Op: op}}
 	args := map[string]any{}
@@ -457,6 +532,10 @@ func parseBrowserStep(words []string) (browserStep, error) {
 		case w == "--":
 			pos = append(pos, words[i+1:]...)
 			i = len(words)
+		case w == "-h" || w == "--help":
+			return st, flag.ErrHelp
+		case w == "--json":
+			st.asJSON = true
 		case w == "--tab":
 			v, err := next()
 			if err != nil {

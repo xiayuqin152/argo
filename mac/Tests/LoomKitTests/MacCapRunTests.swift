@@ -142,6 +142,56 @@ final class MacCapRunTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1, "descendant kept stdout pipe open after cancellation")
     }
 
+    func testDisconnectDuringPostExitAckKillsProcessGroup() async throws {
+        #if os(Linux)
+        // Adopt the orphan so we can check its exit signal and reap it even on failure.
+        var previous: Int32 = 0
+        XCTAssertEqual(withUnsafeMutablePointer(to: &previous) { runTestPrctl(37, UInt(bitPattern: $0), 0, 0, 0) }, 0)
+        XCTAssertEqual(runTestPrctl(36, 1, 0, 0, 0), 0)
+        defer { _ = runTestPrctl(36, UInt(previous), 0, 0, 0) }
+        #endif
+        let relay = MacCapRunRelay()
+        let process = MacCapProcess(onStop: { relay.cancel() })
+        let output = RunCapture()
+        let job = Task {
+            try await process.run(path: "/bin/sh", args: ["-c", "sleep 3 & echo $$ $!; exit 7"], timeout: 5) { stream, data in
+                try relay.emit(stream: stream, data: data) { _, stream, data in output.put(stream, data) }
+            }
+        }
+        defer { job.cancel() }
+        // stdout is waiting for its ACK. The idle stderr pipe can only time out
+        // once the runner has observed the leader's exit.
+        for _ in 0..<200 {
+            if process.outputWarning != nil && output.text("stdout").contains(" ") { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(process.outputWarning)
+        let pids = output.text("stdout").split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+        let leader = try XCTUnwrap(pids.first), child = try XCTUnwrap(pids.dropFirst().first)
+        XCTAssertEqual(getpgid(child), leader)
+        var info = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(leader), &info, WEXITED | WNOHANG | WNOWAIT), 0, "leader PID must stay reserved during ACK wait")
+        var status: Int32 = 0
+        #if os(Linux)
+        XCTAssertEqual(waitpid(child, &status, WNOHANG), 0, "descendant should still be alive before disconnect")
+        #endif
+
+        relay.cancel()
+        do { _ = try await job.value; XCTFail("disconnected relay returned an exit code") }
+        catch let error as MacCapError { XCTAssertEqual(error.code, .aborted) }
+        XCTAssertTrue(waitpid(leader, &status, WNOHANG) == -1 && errno == ECHILD, "runner must reap its leader before returning")
+        #if os(Linux)
+        XCTAssertEqual(waitpid(child, &status, 0), child)
+        XCTAssertEqual(status & 0x7f, SIGKILL, "same-group descendant survived disconnect")
+        #else
+        for _ in 0..<100 {
+            if kill(child, 0) == -1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(kill(child, 0), -1, "same-group descendant survived disconnect")
+        #endif
+    }
+
     #if os(Linux)
     func testEscapedDescendantCannotKeepRunOutputOpen() async throws {
         var previous: Int32 = 0

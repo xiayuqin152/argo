@@ -241,7 +241,7 @@ try {
   ok(tSeen - tGit < 5000, `新 worktree ${tSeen - tGit} ms 内出现`);
   ok(!(await ev(`document.querySelector('.ws-discovered')`)) && !(await ev(`[...document.querySelectorAll('.toast')].some((t) => /worktree|发现/.test(t.textContent))`)), '没有「发现 N 个新 worktree」提示，也没有 toast');
   ok(!(await saved()).includes(ext), '仍然没有写入项目目录');
-  if (await ev(`import('/js/ext/state.js').then((m) => m.state.on)`)) {
+  if (await ev(`import('/js/ext-api.js').then((m) => m.overviewMrSource.available())`)) {
     const idle = () => badges.extDone && badges.inflight.size === 0 && Date.now() - badges.lastStart > 700;
     for (let i = 0; i < 200 && !idle(); i++) await sleep(50);
     ok(idle(), `新 worktree 的 MR 徽标已读完、徽标读取已空闲（ext 请求 ${badges.extSent.size} 个）`);
@@ -348,7 +348,7 @@ try {
   await ev(`${footBtn('创建')}.click()`);
   await until(`!document.querySelector('.dialog')`, '创建后关闭表单', 10000);
   const sd = (await api('GET', '/api/projects')).find((p) => p.path === path.join(ownProjects, 'native-project'));
-  const sdDefault = (await api('GET', '/api/workspaces')).find((w) => w.projectId === sd?.id && w.name === '默认');
+  const sdDefault = (await api('GET', '/api/workspaces')).find((w) => w.projectId === sd?.id && w.name === 'default');
   await until(`__loom.app.wsId === ${J(sdDefault?.id)}`, '切到新项目默认工作区');
   ok(!fs.existsSync(foreignCallLog), '本地安装的外部项目 CLI 没有被执行');
 
@@ -375,7 +375,7 @@ try {
   await until(lateToast, '后台完成后 toast「已创建项目「background-project」」带「打开」', 10000);
   ok(await ev(`__loom.app.wsId`) === stayWs, '后台完成的加入不切走当前工作区');
   const pf = (await api('GET', '/api/projects')).find((p) => p.path === path.join(ownProjects, 'background-project'));
-  const pfWs = (await api('GET', '/api/workspaces')).find((w) => w.projectId === pf?.id && w.name === '默认');
+  const pfWs = (await api('GET', '/api/workspaces')).find((w) => w.projectId === pf?.id && w.name === 'default');
   await ev(`${lateToast}.querySelector('.toast-action').click()`);
   await until(`__loom.app.wsId === ${J(pfWs?.id)}`, '点「打开」切到 background-project 的默认工作区');
 

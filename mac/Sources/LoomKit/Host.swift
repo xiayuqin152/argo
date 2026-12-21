@@ -30,8 +30,6 @@ public struct LoomHost: Codable, Identifiable, Hashable, Sendable {
     /// Browser tabs egress through the dev-machine gateway's SOCKS listener.
     /// Off means the user explicitly chose the Mac's own network.
     public var browserViaDevMachine = true
-    /// Push the bundled loomd when the dev machine runs another version.
-    public var autoInstall = true
     /// D50 Q2: this dev machine may offer Argo app updates to this Mac. Off by
     /// default: one window keeps every saved host connected, and a package
     /// from any of them runs as the user here.
@@ -94,7 +92,7 @@ public struct LoomHost: Codable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, address, gatewayPort, fingerprint, deviceID, localPort, socksPort, browserViaDevMachine, autoInstall, providesAppUpdates, target, transport, runtime
+        case id, name, address, gatewayPort, fingerprint, deviceID, localPort, socksPort, browserViaDevMachine, providesAppUpdates, target, transport, runtime
     }
 
     // Hosts saved by older versions lack the newer keys; they get the defaults
@@ -110,7 +108,6 @@ public struct LoomHost: Codable, Identifiable, Hashable, Sendable {
         localPort = try c.decodeIfPresent(Int.self, forKey: .localPort) ?? 0
         socksPort = try c.decodeIfPresent(Int.self, forKey: .socksPort) ?? 0
         browserViaDevMachine = try c.decodeIfPresent(Bool.self, forKey: .browserViaDevMachine) ?? true
-        autoInstall = try c.decodeIfPresent(Bool.self, forKey: .autoInstall) ?? true
         providesAppUpdates = try c.decodeIfPresent(Bool.self, forKey: .providesAppUpdates) ?? false
         target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
         transport = try c.decodeIfPresent(GatewayTransport.self, forKey: .transport) ?? .direct

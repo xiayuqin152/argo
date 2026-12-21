@@ -118,7 +118,7 @@ async function fixture(mode, entry = 'session-export.js') {
     'xfer-format.js': { FILE_TRANSFER_MIME: 'synthetic', dragReference: noop, readRemoteDrag: noop,
       sourceFiles: noop, resultFiles: noop, transferPercent: noop },
   };
-  const allowed = new Set(['session-export.js', 'api.js', 'host-client.js', 'bridge.js', 'xfer.js', 'path-menu.js',
+  const allowed = new Set(['session-export.js', 'api.js', 'terminal-focus.js', 'host-client.js', 'bridge.js', 'xfer.js', 'path-menu.js',
     'session-export-model.js', 'worksummary-model.js', 'changes-model.js', 'agentrail-model.js', 'waiting-seen-reads.js']);
   const modules = new Map();
   function load(name) {

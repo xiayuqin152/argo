@@ -539,3 +539,130 @@ func TestProbeBinaryDoesNotCacheTransientFailure(t *testing.T) {
 		t.Fatalf("third ProbeBinary = (%+v, %v), want cached success", cached, err)
 	}
 }
+
+// Regression (schp-5): Update() must stage and execute candidate binaries under
+// <DataDir()>/herdr-core/.update-* rather than os.TempDir()/TMPDIR so Linux
+// hosts with a noexec /tmp can still run both FromFile and network updates.
+func TestUpdateStagesAndExecutesUnderDataDirNotTempDir(t *testing.T) {
+	invalidateProbeCache()
+	t.Cleanup(invalidateProbeCache)
+
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dataHome := filepath.Join(root, "xdg-data")
+	stateHome := filepath.Join(root, "xdg-state")
+	cfgHome := filepath.Join(root, "xdg-cfg")
+	fakeTmp := filepath.Join(root, "noexec-tmp")
+	for _, d := range []string{home, dataHome, stateHome, cfgHome, fakeTmp} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("TMPDIR", fakeTmp)
+	t.Setenv("ARGO_HERDR_CORE_BIN", "")
+	t.Setenv("ARGO_HC_SOCKET", filepath.Join(root, "no-active-hc.sock"))
+
+	seedBin := filepath.Join(root, "seed", "herdr-core")
+	writeFakeHC(t, seedBin, "0.1.22", 1)
+	t.Setenv("ARGO_HERDR_CORE_SEED", seedBin)
+
+	dataDir, err := paths.DataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStagePrefix := filepath.Join(dataDir, "herdr-core", ".update-")
+
+	localProbeLog := filepath.Join(root, "probed-local.log")
+	netProbeLog := filepath.Join(root, "probed-net.log")
+	makeScript := func(logPath, version string) string {
+		return fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '%%s\\n' \"$0\" >> %q\n  echo 'hc %s'\n  exit 0\nfi\nexit 0\n", logPath, version)
+	}
+
+	// 1. FromFile update with a 0644 binary stored inside TMPDIR must copy into
+	// <DataDir()>/herdr-core/.update-* and execute the probe from there.
+	localSrc := filepath.Join(fakeTmp, "herdr-core-candidate")
+	if err := os.WriteFile(localSrc, []byte(makeScript(localProbeLog, "0.1.26")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	resLocal, err := Update(context.Background(), UpdateOptions{FromFile: localSrc})
+	if err != nil {
+		t.Fatalf("FromFile Update failed: %v", err)
+	}
+	if resLocal.Version != "0.1.26" {
+		t.Fatalf("FromFile Update version = %q, want 0.1.26", resLocal.Version)
+	}
+
+	rawLog, err := os.ReadFile(localProbeLog)
+	if err != nil {
+		t.Fatalf("read localProbeLog after FromFile: %v", err)
+	}
+	localProbed := strings.TrimSpace(string(rawLog))
+	if !strings.HasPrefix(localProbed, wantStagePrefix) {
+		t.Fatalf("FromFile candidate executed at %q, want prefix %q (not TMPDIR %q)", localProbed, wantStagePrefix, fakeTmp)
+	}
+	if strings.HasPrefix(localProbed, fakeTmp) {
+		t.Fatalf("FromFile candidate executed inside TMPDIR %q", localProbed)
+	}
+
+	// 2. Network release archive update must also extract and execute under
+	// <DataDir()>/herdr-core/.update-* rather than TMPDIR.
+	triple, err := TargetTriple(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes, archiveSHA := buildFakeTarGz(t, map[string]string{
+		"herdr-core": makeScript(netProbeLog, "0.1.27"),
+	})
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/core/latest.json":
+			_ = json.NewEncoder(w).Encode(ReleaseManifest{
+				Version:    "0.1.27",
+				Generation: 1,
+				Targets: map[string]TargetAsset{
+					triple: {URL: srv.URL + "/dl/hc.tar.gz", SHA256: archiveSHA},
+				},
+			})
+		case "/dl/hc.tar.gz":
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origBase := ReleasesBaseURL
+	ReleasesBaseURL = srv.URL
+	t.Cleanup(func() { ReleasesBaseURL = origBase })
+
+	resNet, err := Update(context.Background(), UpdateOptions{})
+	if err != nil {
+		t.Fatalf("network Update failed: %v", err)
+	}
+	if resNet.Version != "0.1.27" {
+		t.Fatalf("network Update version = %q, want 0.1.27", resNet.Version)
+	}
+
+	rawLog, err = os.ReadFile(netProbeLog)
+	if err != nil {
+		t.Fatalf("read netProbeLog after network Update: %v", err)
+	}
+	netProbed := strings.TrimSpace(string(rawLog))
+	if !strings.HasPrefix(netProbed, wantStagePrefix) {
+		t.Fatalf("network candidate executed at %q, want prefix %q (not TMPDIR %q)", netProbed, wantStagePrefix, fakeTmp)
+	}
+	if strings.HasPrefix(netProbed, fakeTmp) {
+		t.Fatalf("network candidate executed inside TMPDIR %q", netProbed)
+	}
+
+	// Verify staging directories were cleaned up.
+	leftovers, err := filepath.Glob(filepath.Join(dataDir, "herdr-core", ".update-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("leftover update staging dirs = %v (err=%v)", leftovers, err)
+	}
+}

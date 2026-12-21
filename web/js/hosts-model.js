@@ -7,7 +7,7 @@
 //     name, local or remote, connecting / online / deferred / offline / stopped /
 //     needs-pairing, the recovery attempt and the one action that helps;
 //   - the local serve's router (`GET /api/hosts`) lists the hosts it can route
-//     to, with their capabilities and editor origin.
+//     to, with their capabilities.
 // A host is usable only when both agree: the shell says it is online and the
 // router has it. A plain browser has no shell, so the router alone decides.
 //
@@ -48,8 +48,8 @@ const ACTIONS = Object.freeze({
   offline: { op: 'reconnect', label: '重连', interactive: false },
   stopped: { op: 'reconnect', label: '重连', interactive: false },
   'needs-pairing': { op: 'pair', label: '重新配对', interactive: true },
-  // The shell pushes this Argo's loomd to the host, then connects it (D64).
-  'needs-upgrade': { op: 'upgrade', label: '升级', interactive: true },
+  // A remote runtime is updated on that machine. Only recheck it here.
+  'needs-upgrade': { op: 'reconnect', label: '更新后重连', interactive: true },
 });
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -90,7 +90,7 @@ export function cleanShellHosts(list) {
 }
 
 // The router's entries, as `HostDirectory` cleans them (id, name, kind, state,
-// capabilities, editorOrigin). Passed in already cleaned.
+// capabilities). Passed in already cleaned.
 //
 // `shell` is null in a plain browser. `pageHost` is the daemon that served the
 // page: it needs no route, so it is online whenever the shell says so.
@@ -111,7 +111,6 @@ export function mergeHosts({ shell, router, pageHost }) {
       // Only the shell can connect, reconnect or pair; a plain browser has no one to ask.
       action: shell && ACTIONS[state] ? { ...ACTIONS[state] } : null,
       capabilities: entry?.capabilities || [],
-      ...(entry?.editorOrigin ? { editorOrigin: entry.editorOrigin } : {}),
     });
   };
   if (shell) {
@@ -155,8 +154,14 @@ function fromRouter(entry) {
 export function directoryOf(views) {
   return views.map((v) => ({
     id: v.id, name: v.name, kind: v.kind, state: v.online ? 'online' : 'offline',
-    capabilities: v.capabilities, ...(v.editorOrigin ? { editorOrigin: v.editorOrigin } : {}),
+    capabilities: v.capabilities,
   }));
+}
+
+function sameCaps(a = [], b = []) {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  return sa.size === sb.size && [...sa].every((c) => sb.has(c));
 }
 
 // A change worth a redraw: same hosts, same order, same visible facts.
@@ -166,7 +171,7 @@ export function sameViews(a, b) {
     const y = b[i];
     return x.id === y.id && x.name === y.name && x.kind === y.kind && x.state === y.state && x.message === y.message
       && x.attempt === y.attempt && x.max === y.max && x.browserViaDevMachine === y.browserViaDevMachine
-      && x.editorOrigin === y.editorOrigin;
+      && (!(x.online && y.online) || sameCaps(x.capabilities, y.capabilities));
   });
 }
 
@@ -195,22 +200,6 @@ export function summarize(views) {
   const tone = online === total ? 'ok' : connecting ? 'busy' : needs.length ? 'warn' : 'down';
   const label = online === total ? `${total} 台远程` : `远程 ${online}/${total}`;
   return { total, online, tone, label };
-}
-
-// Project names that exist on more than one host. Those rows say whose they
-// are in words; any other row is told apart by the host mark alone.
-export function ambiguousProjectNames(byHost) {
-  const seen = new Map();
-  for (const [hostID, projects] of byHost) {
-    for (const p of projects || []) {
-      const key = String(p?.name || '').trim().toLocaleLowerCase();
-      if (!key) continue;
-      let hosts = seen.get(key);
-      if (!hosts) { hosts = new Set(); seen.set(key, hosts); }
-      hosts.add(hostID);
-    }
-  }
-  return new Set([...seen].filter(([, hosts]) => hosts.size > 1).map(([name]) => name));
 }
 
 // ---------- catalog snapshots ----------

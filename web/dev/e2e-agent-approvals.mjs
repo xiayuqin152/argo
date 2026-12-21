@@ -97,6 +97,9 @@ try {
     const paramsText = await redactionCard.locator('details.agent-approval-params').innerText();
     ok(paramsText.includes('APPROVAL-MARKER') && !paramsText.includes('SECRET-PASSWORD') && paramsText.includes('***'), 'approval details show request parameters with credentials redacted', engine);
     await redactionCard.getByRole('button', { name: '拒绝', exact: true }).click();
+    await redactionCard.getByText('已拒绝', { exact: true }).waitFor();
+    await redactionCard.locator('details.agent-approval-params summary').click();
+    await page.mouse.click(16, 180);
     await redactionCard.waitFor({ state: 'detached' });
     ok(true, 'user can reject after inspecting redacted parameters', engine);
     ok(await page.getByRole('dialog').count() === 0, 'approval cards are notifications, not centred modals', engine);

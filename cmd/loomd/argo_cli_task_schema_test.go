@@ -31,7 +31,7 @@ func TestArgoTaskObservationSchema(t *testing.T) {
 		for command, compactFlag := range map[string]string{
 			"task list": "--summary", "task status": "--summary",
 			"task wait": "--summary", "task read": "--report",
-			"task compare-reports": "--json",
+			"task compare-reports": "--json", "task du": "--json",
 		} {
 			found := 0
 			for _, spec := range schema.Commands {

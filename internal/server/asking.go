@@ -27,12 +27,22 @@ var (
 // lastAssistantText is the turn's last reply; "" when the user spoke after
 // it or it has none.
 func lastAssistantText(lead model.Agent) string {
+	// Stop acknowledges a control action. The last real prompt and its
+	// answer are still in history, even if that answer arrived late.
+	if lead.AutoContinueHeld {
+		return ""
+	}
+	prompt := lead.LatestPrompt()
 	for i := len(lead.Entries) - 1; i >= 0; i-- {
-		switch e := lead.Entries[i]; e.Role {
+		e := &lead.Entries[i]
+		if !e.BelongsTo(prompt) {
+			continue
+		}
+		switch e.Role {
 		case "user":
 			return ""
 		case "assistant":
-			if strings.TrimSpace(e.Text) != "" {
+			if !e.Commentary && strings.TrimSpace(e.Text) != "" {
 				return e.Text
 			}
 		}

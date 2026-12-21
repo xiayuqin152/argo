@@ -2,16 +2,16 @@ import { activeHostID } from './host-client.js';
 import { h, icon, bus, basename, cliLabel, soon, asset, ensureStylesheet } from './util.js';
 import { apiFor } from './api.js';
 import { app } from './state.js';
-import { toast, toastError, contextMenu } from './ui.js';
-import { allPanes, paneOf, contextTerminals, visiblePane, focusTerminal, newTerminal, openAddMenu } from './terminals.js';
+import { toast, toastError, contextMenu, modal } from './ui.js';
+import { allPanes, paneOf, contextTerminals, visiblePane, focusTerminal } from './terminals.js';
 import { contextExists, contextRoots, contextLabel } from './contexts.js';
-import { source, sourceForMessage, sourceCurrent } from './vscode.js';
-import { onBridge } from './vsbridge.js';
 import { CodeContexts, contextReference, matchesCodeSelection, hasRealSelection, MAX_CODE_CONTEXTS, needsCodeText } from './code-context-model.js';
+import { selectionReporter } from './code-selection.js';
 import { codeMention } from './linkage.js';
 import { grantPageTo } from './browser-page-grant.js';
 
 const contexts = new CodeContexts();
+const publishSelection = selectionReporter((host, selection) => apiFor(host).codeSelection(selection));
 const updates = new Map(), adopted = new Map(), busy = new Map();
 let ensureComposer;
 export const setCodeContextComposer = (fn) => { ensureComposer = fn; };
@@ -23,15 +23,60 @@ export function codeReferenceTarget() {
 }
 export const codeContextFor = (id) => {
   const p = paneOf(id), entry = validPane(p) ? contexts.get(scopeOf(p)) : null;
-  return entry && sourceCurrent(entry.source) ? entry : null;
+  return entry && entryCurrent(entry) ? entry : null;
 };
-// The file the visible editor currently shows (path + selection text), or
-// null without an editor/source. Recipes render {file}/{selection} from it.
-export function currentEditorRef() {
-  const s = source();
-  const ref = contexts.editorFor(s);
-  return s && ref && sourceCurrent(s) ? ref : null;
+// A live selection belongs to its view. Explicit references keep an
+// immutable snapshot, so replacing the preview never drops a pending chip.
+const buffers = new Map();
+let lastSource;
+const inWorkspace = s => s.ws === app.wsId && s.hostID === activeHostID();
+const sourceCurrent = s => buffers.has(s) && inWorkspace(s);
+const entryCurrent = entry => entry.frozen ? inWorkspace(entry.source) : sourceCurrent(entry.source);
+export function currentEditorRef(ctx = app.ui.ctx) {
+  return sourceCurrent(lastSource) && lastSource.context === ctx ? buffers.get(lastSource).reference() : null;
 }
+export function registerSource(view) {
+  const { ws, hostID, ctx: context, path } = view.pane.file;
+  const source = { ws, hostID, context, path, tabID: JSON.stringify([context, path]) };
+  buffers.set(source, view);
+  return source;
+}
+export function focusSource(source) { lastSource = source; }
+export function deactivateSource(source) {
+  publishSelection(source, null);
+  updates.delete(source);
+  let changed = false;
+  for (const [key, entry] of contexts.entries) {
+    if (entry.source === source && !entry.frozen) { contexts.entries.delete(key); changed = true; }
+  }
+  if (changed) renderCodeContexts();
+}
+export function forgetSource(source) {
+  buffers.delete(source);
+  if (lastSource === source) lastSource = null;
+  deactivateSource(source);
+}
+function snapshotOf(view, ref) {
+  const { dirty, draft, base } = view.pane.edit;
+  const mode = ref.hasSelection ? 'selection' : 'file';
+  return { ...ref, mode, dirty, revision: base.revision, text: mode === 'file' ? draft : ref.text, full: draft };
+}
+async function sourceSnapshot(entry) {
+  const view = buffers.get(entry.source);
+  if (entry.frozen) {
+    const snapshot = entry.frozen;
+    // A clean reference names lines on disk. Recheck a closed or reloaded
+    // file before using those line numbers. Dirty references carry their text.
+    if (!snapshot.dirty && view?.pane.edit.base.revision !== snapshot.revision) {
+      const res = await apiFor(entry.source.hostID).sourceContent(entry.ws, snapshot.path);
+      if ((res.data || res).revision !== snapshot.revision) throw new Error('引用的文件已变化，请重新选择');
+    }
+    return snapshot;
+  }
+  if (!view || view.version !== entry.ref.version) throw new Error('引用的代码已变化，请重新选择');
+  return snapshotOf(view, entry.ref);
+}
+
 // The compact text shown in the composer chip and in the last-sent summary.
 export function codeContextLabel(entry, cwd) {
   if (entry?.quote) return entry.quote.label;
@@ -62,43 +107,107 @@ export const pastedCodeContext = (id, selection) => {
   return matchesCodeSelection(entry, selection) ? { entry } : null;
 };
 
-async function adopt(p, path, source) {
-  if (p.agent.engine !== 'claude') return;
-  const scope = scopeOf(p), key = JSON.stringify([scope.ws, scope.context, scope.run, source.window]);
+async function adopt(p, path) {
+  if (p.agent?.engine !== 'claude') return;
+  const scope = scopeOf(p), key = JSON.stringify([scope.ws, scope.context, scope.run]);
   let adoption = adopted.get(key);
   if (!adoption || adoption.path !== path) {
-    adoption = { path, promise: apiFor(p.hostID).manualCodeContext(scope.run, scope.ws, scope.context, path, source) };
+    adoption = { path, promise: apiFor(p.hostID).manualCodeContext(scope.run, scope.ws, scope.context, path) };
     adopted.set(key, adoption);
   }
   try { await adoption.promise; }
   catch (e) { if (adopted.get(key) === adoption) adopted.delete(key); throw e; }
 }
 
-// A visible source tab binds to the most recently focused visible Agent pane.
-// Source and target contexts are independent; a pending reference stays bound.
-export async function stageCodeContext(msg, explicit = false) {
-  const ws = app.wsId, source = sourceForMessage(msg);
-  if (!ws || !source) return;
-  const stamp = source, key = JSON.stringify([ws, source.tabID]);
+function recipientAvailable(p) {
+  return validPane(p) || p?.chat?.active && p.info.alive !== false && p.isAgentPane && p.ws === app.wsId;
+}
+async function chooseRecipient(view) {
+  const { ctx, returnTab } = view.pane.group;
+  const eligible = contextTerminals(ctx).map(t => paneOf(t.id)).filter(recipientAvailable);
+  if (eligible.length <= 1) return eligible[0];
+  const origin = app.ui.contexts[ctx]?.tabs.find(t => t.id === returnTab);
+  const previous = eligible.find(p => p.key === origin?.focus);
+  if (previous) return previous;
+  const list = h('div.rv-form');
+  return modal({ title: '引用到会话', body: list, init: ctl => {
+    for (const p of eligible) list.append(h('button.btn', {
+      type: 'button', onclick: () => ctl.close(p, { restoreFocus: false }),
+    }, p.agent ? cliLabel(p.agent.profile) + ' · ' + p.label() : p.label()));
+  } });
+}
+
+async function uploadSnapshot(api, snapshot) {
+  const form = new FormData();
+  form.append('file', new Blob([snapshot.full], { type: 'text/plain' }), basename(snapshot.path));
+  const [uploaded] = await api.upload(form);
+  return uploaded.path;
+}
+
+// Chat owns its attachments and drafts, including manually started sessions.
+// A code quote goes to that same composer and never submits the message.
+async function quoteToChat(p, snapshot, current) {
+  const chat = p.chat, draft = chat.draftID, run = p.agent?.run;
+  const valid = () => current() && p.chat === chat && chat.active && chat.draftID === draft && p.agent?.run === run;
+  await adopt(p, snapshot.path);
+  if (!valid()) return;
+  const snapshotPath = snapshot.dirty ? await uploadSnapshot(apiFor(p.hostID), snapshot) : null;
+  if (!valid()) return;
+  const cwd = p.info.cwdNow || p.info.cwd;
+  const code = needsCodeText(chat.currentEngine()) ? snapshot.text : '';
+  const text = contextReference(snapshot, cwd, snapshotPath, code);
+  const name = codeContextLabel({ ref: snapshot, mode: snapshot.mode }, cwd);
+  const quote = { kind: 'code', text, title: snapshot.path, label: name + (snapshot.dirty ? ' · 未保存' : '') };
+  if (!snapshot.dirty) quote.source = { path: snapshot.path, revision: snapshot.revision };
+  focusTerminal(p.id);
+  chat.addQuoteChip(quote);
+}
+
+export async function stageCodeContext(source, explicit = false) {
+  if (!sourceCurrent(source)) return;
+  const view = buffers.get(source), msg = view.reference();
+  if (!msg) {
+    deactivateSource(source);
+    if (explicit) toast('当前选区超过 64 KiB，请缩小范围再引用', 'warn');
+    return;
+  }
+  lastSource = source;
+  if (!explicit && !hasRealSelection(msg)) { deactivateSource(source); return; }
+  const frozen = explicit ? snapshotOf(view, msg) : null;
+  const stamp = {}, key = source;
   updates.set(key, stamp);
-  if (!msg.path) { contexts.invalidate(ws); renderCodeContexts(); return; }
-  ensureStylesheet('code-context', asset('/css/code-context.css'));
+  publishSelection(source, msg);
   const bound = !explicit && contexts.bound(source, msg);
-  const p = bound ? paneOf(bound.terminal) : codeReferenceTarget();
-  if (!validPane(p)) { if (!bound) { contexts.invalidate(ws); renderCodeContexts(); } return; }
-  const target = scopeOf(p);
+  let p = bound ? paneOf(bound.terminal) : codeReferenceTarget();
+  if (!p && explicit) {
+    p = await chooseRecipient(view);
+    if (p === undefined) toast('此目录下没有运行中的 Agent 会话', 'warn');
+  }
+  const current = () => updates.get(key) === stamp && sourceCurrent(source) && app.ui.ctx === source.context &&
+    recipientAvailable(p) && p.ctx === source.context && paneOf(p.id) === p;
+  if (!current()) return;
   try {
-    // Passive file opens/focus changes without a real selection must not
-    // adopt or attach anything; only explicit sends and selections do.
-    if (explicit || hasRealSelection(msg)) await adopt(p, msg.path, source);
-    if (updates.get(key) !== stamp || !targetCurrent(p, target) || app.wsId !== ws || !sourceCurrent(source)) return;
+    if (p.chat?.active) {
+      if (explicit) await quoteToChat(p, frozen, current);
+      return;
+    }
+    if (!p.agent) return;
+    const target = scopeOf(p);
+    await adopt(p, msg.path);
+    if (!current() || !targetCurrent(p, target)) return;
     const entry = contexts.stage(target, msg, explicit, source);
     for (const old of contexts.displaced) keepPin(old);
     // Saving may change dirty without changing the buffer version/signature.
-    if (entry) { entry.ref.dirty = msg.dirty === true; ensureComposer?.(entry.terminal); }
+    if (entry) {
+      if (frozen) entry.frozen = frozen;
+      if (!entry.frozen) entry.ref.dirty = msg.dirty === true;
+      if (explicit) focusTerminal(entry.terminal);
+      ensureComposer?.(entry.terminal);
+    }
     renderCodeContexts();
+    if (entry && explicit) p.el.querySelector('.dq-input')?.focus();
   } catch (e) {
-    if (updates.get(key) === stamp && validPane(p)) toastError('代码上下文：', e, { kind: 'warn' });
+    if (current()) toastError('代码上下文：', e, { kind: 'warn' });
   }
 }
 
@@ -120,19 +229,17 @@ function keepPin(entry) {
 async function freeze(entry, upload = true) {
   const hostApi = apiFor(activeHostID());
   const p = paneOf(entry.terminal);
-  const stale = () => !validPane(p) || p.agent.run !== entry.run || !sourceCurrent(entry.source);
+  const stale = () => !targetCurrent(p, entry) || !entryCurrent(entry);
   if (stale()) throw new Error('代码上下文已变化，请重新选择');
-  await adopt(p, entry.ref.path, entry.source);
+  await adopt(p, entry.ref.path);
+  if (stale()) throw new Error('代码上下文已变化，请重新选择');
   const r = entry.ref;
-  const snapshot = await hostApi.codeContext({ ws: entry.source.ws, context: entry.source.context, window: entry.source.window, folders: entry.source.folders,
-    path: r.path, mode: 'file', active: false, version: r.version || 0 });
-  if (stale() || (r.version && snapshot.version !== r.version)) throw new Error('代码上下文已变化，请重新选择');
+  const snapshot = await sourceSnapshot(entry);
+  if (stale()) throw new Error('代码上下文已变化，请重新选择');
   let snapshotPath;
   if (snapshot.dirty && upload) {
-    const form = new FormData();
-    form.append('file', new Blob([snapshot.text ?? ''], { type: 'text/plain' }), basename(r.path));
-    const [uploaded] = await hostApi.upload(form);
-    snapshotPath = uploaded.path;
+    snapshotPath = await uploadSnapshot(hostApi, snapshot);
+    if (stale()) throw new Error('代码上下文已变化，请重新选择');
   }
   const range = entry.mode === 'selection' ? { startLine: r.startLine, endLine: r.endLine } : {};
   // A kept selection's text is the one the editor sent with ⌘L (same buffer
@@ -159,6 +266,9 @@ export async function preparePins(pins) {
 export function addQuote(termId, quote) {
   const p = paneOf(termId);
   if (!validPane(p)) { toast('引用要放进一个可见的 Agent 输入框', 'warn'); return false; }
+  if (p.chat?.active && quote?.kind !== 'restored' && typeof p.chat.addQuoteChip === 'function') {
+    return !!p.chat.addQuoteChip(quote);
+  }
   ensureStylesheet('code-context', asset('/css/code-context.css'));
   if (!contexts.addQuote(scopeOf(p), quote)) { toast(`一条消息最多带 ${MAX_CODE_CONTEXTS} 段引用，先发送或删掉一些`, 'warn'); return false; }
   ensureComposer?.(termId);
@@ -173,6 +283,14 @@ const quoteTargets = (p) => contextTerminals(app.ui.ctx).map((t) => paneOf(t.id)
 // another Agent of the context instead. A code reference that becomes a pin
 // there is re-taken against that Agent's directory (its @path is relative).
 function moveReference(entry, to) {
+  if (entry?.quote && to?.chat?.active && typeof to.chat.addQuoteChip === 'function') {
+    if (!contexts.isPinned(entry)) { toast('没有改发：引用已经变了', 'warn'); return; }
+    if (!to.chat.addQuoteChip(entry.quote)) return;
+    contexts.unpin(entry);
+    grantPageTo(to, entry.quote.tab, entry.quote.ws);
+    renderCodeContexts();
+    return;
+  }
   const moved = contexts.move(entry, scopeOf(to));
   if (!moved) { toast(`没有改发：引用已经变了，或「${to.label()}」已带 ${MAX_CODE_CONTEXTS} 段引用`, 'warn'); return; }
   // A web quote moved to another Agent hands it the page too (AG-12).
@@ -195,7 +313,8 @@ export function finishPins(pins, ok) {
 }
 
 export function resetCodeContexts() {
-  contexts.invalidate(); updates.clear(); adopted.clear();
+  lastSource = null;
+  contexts.invalidate(); updates.clear(); adopted.clear(); busy.clear();
   renderCodeContexts();
 }
 
@@ -203,33 +322,25 @@ export async function prepareCodeContext(id, entry = codeContextFor(id)) {
   if (!entry) return null;
   const p = paneOf(id);
   const hostApi = apiFor(p.hostID); // the pane's own host for every request below
-  const current = () => targetCurrent(p, entry) && contexts.current(entry) && sourceCurrent(entry.source);
+  const current = () => targetCurrent(p, entry) && contexts.current(entry) && entryCurrent(entry);
   if (!current()) throw new Error('代码上下文已变化，请重新选择');
   if (busy.has(id)) throw new Error('代码上下文正在引用');
   busy.set(id, entry); renderCodeContexts();
   try {
-    await adopt(p, entry.ref.path, entry.source);
+    await adopt(p, entry.ref.path);
     if (!current()) throw new Error('代码上下文已变化，请重新选择');
-    const r = entry.ref;
-    const request = { ws: entry.source.ws, context: entry.source.context, window: entry.source.window, folders: entry.source.folders, path: r.path, mode: entry.mode, active: entry.active,
-      version: r.version || 0, startLine: r.startLine, endLine: r.endLine, selectionEndLine: r.selectionEndLine,
-      startCharacter: r.startCharacter || 0, endCharacter: r.endCharacter || 0 };
-    const snapshot = await hostApi.codeContext(request);
+    const snapshot = await sourceSnapshot(entry);
     if (!current()) throw new Error('代码上下文已变化，请重新选择');
     let snapshotPath;
     if (snapshot.dirty) {
-      const full = entry.mode === 'file' ? snapshot : await hostApi.codeContext({ ...request, mode: 'file' });
-      if (!current() || !full.dirty || full.version !== snapshot.version) throw new Error('代码上下文已变化，请重新选择');
-      const form = new FormData();
-      form.append('file', new Blob([full.text], { type: 'text/plain' }), basename(r.path));
-      const [uploaded] = await hostApi.upload(form);
-      if (!current()) throw new Error('代码上下文已变化，请重新选择');
-      snapshotPath = uploaded.path;
+      snapshotPath = await uploadSnapshot(hostApi, snapshot);
+      if (!current() || !entry.frozen && buffers.get(entry.source).version !== snapshot.version) throw new Error('代码上下文已变化，请重新选择');
     }
     const cwd = p.info.cwdNow || p.info.cwd;
     return { entry, text: contextReference(snapshot, cwd, snapshotPath, needsCodeText(p.agent.engine) ? snapshot.text : ''), snapshot, snapshotPath };
   } catch (e) {
-    busy.delete(id); renderCodeContexts();
+    if (busy.get(id) === entry) busy.delete(id);
+    renderCodeContexts();
     throw e;
   }
 }
@@ -332,7 +443,14 @@ export function renderCodeContexts() {
     if (!box) { for (const c of p.el.querySelectorAll('.ac-chip')) c.remove(); continue; }
     const pinsChanged = renderPins(p, box);
     let chip = box.querySelector(':scope > .ac-chip:not(.ac-pin)');
-    if (!entry) { if (chip) chip.remove(); if (chip || pinsChanged) p.refit?.(); continue; }
+    if (!entry) {
+      if (chip) chip.remove();
+      if (chip || pinsChanged) {
+        p.refit?.();
+        bus.emit('code-context-rendered', { hostID: p.hostID, id: p.id });
+      }
+      continue;
+    }
     const fresh = !chip;
     if (!chip) chip = makeChip(p);
     paintChip(chip, p, entry, busy.has(p.id));
@@ -340,42 +458,11 @@ export function renderCodeContexts() {
     const input = box.querySelector(':scope > .dq-input');
     if (chip.nextSibling !== input) box.insertBefore(chip, input);
     if (fresh || pinsChanged) p.refit?.();
+    bus.emit('code-context-rendered', { hostID: p.hostID, id: p.id });
   }
 }
 
+bus.on('host', resetCodeContexts);
 bus.on('workspace', resetCodeContexts);
 bus.on('context', renderCodeContexts);
-bus.on('editor-source', () => { contexts.invalidate(); updates.clear(); renderCodeContexts(); });
-bus.on('vscode-windows', () => {
-  for (const [key, source] of updates) {
-    if (!sourceCurrent(source)) { updates.delete(key); contexts.invalidate(source.ws); }
-  }
-  for (const entry of [...contexts.entries.values()]) if (!sourceCurrent(entry.source)) contexts.invalidate(entry.ws);
-  renderCodeContexts();
-});
 bus.on('terminals-changed', soon(renderCodeContexts));
-
-// FT12-01: 「在终端里查看产生它的命令」 from the shown editor: focus that
-// terminal of this workspace and select its command block.
-onBridge('showCommand', (m) => {
-  if (!sourceForMessage(m) || typeof m.terminal !== 'string' || !Number.isInteger(m.seq)) return;
-  const p = paneOf(m.terminal);
-  if (!p || p.ws !== app.wsId) { toast('那条命令所在的终端已经不在了', 'warn'); return; }
-  focusTerminal(m.terminal);
-  requestAnimationFrame(() => { if (!p.blocks?.reveal(m.seq)) toast('那条命令已不在终端的回滚范围里', 'warn'); });
-});
-
-// FT12-03: 「在 Argo 终端打开此目录」/「在此目录新建 Agent…」 from the shown
-// editor's explorer or tab menu. The directory must be in the terminal's
-// current context; otherwise say which context to switch to.
-onBridge('openHere', (m) => {
-  if (!sourceForMessage(m) || typeof m.path !== 'string') return;
-  const ctx = app.ui.ctx, roots = contextRoots(app.ws, ctx);
-  if (!roots.some((r) => m.path === r || m.path.startsWith(r.endsWith('/') ? r : r + '/'))) {
-    toast(`${m.path} 不在当前上下文「${contextLabel(app.ws, ctx).name}」的目录里；先切到它所在的上下文`, 'warn');
-    return;
-  }
-  if (!m.agent) { newTerminal(m.path); return; }
-  const r = document.querySelector('#code')?.getBoundingClientRect() || { left: innerWidth / 2, top: 60 };
-  openAddMenu({ getBoundingClientRect: () => ({ left: r.left + 24, bottom: r.top + 48 }) }, { agentsOnly: true, cwd: m.path });
-});

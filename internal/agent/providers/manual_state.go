@@ -44,6 +44,7 @@ type manualTail struct {
 	codex                 *codexCollector
 	lastSnap              model.Snapshot // immutable deep clone of last committed raw snapshot, guarded by ManualTails.mu
 	ready, loading, dirty bool
+	unobserved            bool // the first snapshot is ready and has yet to reach a caller
 	used                  time.Time
 	cancel                context.CancelFunc
 }
@@ -82,8 +83,7 @@ func (t *ManualTails) Snapshot(s ManualSession) (model.Snapshot, bool) {
 }
 
 // SnapshotContext starts only cold reads in the background. Incremental reads
-// remain synchronous. A loading entry pins its path and capacity until the
-// actual parser exits; a full owner leaves new paths for a later observation.
+// remain synchronous. A loading entry pins its path until its parser exits.
 func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (model.Snapshot, bool) {
 	if s.Transcript == "" || s.ID == "" || (s.Engine != "claude" && s.Engine != "codex") {
 		return model.Snapshot{}, false
@@ -108,33 +108,58 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		if tail.ready && len(tail.lastSnap.Agents) > 0 {
 			cached := tail.lastSnap
 			tail.used = now
+			tail.unobserved = false
 			t.mu.Unlock()
 			return settleManualSnapshot(cached, s.Started), true
 		}
 		t.mu.Unlock()
 		return model.Snapshot{}, false
 	}
-	if tail == nil || tail.id != s.ID {
+	replace := tail == nil || tail.id != s.ID
+	eco := perfmode.IsEco()
+	coldReads := 0
+	if eco && (replace || !tail.ready) && len(t.tails) >= ecoMaxManualTails {
+		// The extra resident slot must not start an extra background parser.
+		for _, old := range t.tails {
+			if old.loading && !old.ready {
+				coldReads++
+			}
+		}
+		if coldReads >= ecoMaxManualTails {
+			t.mu.Unlock()
+			return model.Snapshot{}, false
+		}
+	}
+	if replace {
 		delete(t.tails, key)
 		tailIdle := effectiveManualTailIdle()
 		tailCap := effectiveMaxManualTails()
+		if eco {
+			// Leave one slot for a warmup beyond the cold-read limit. An
+			// at-capacity refresh can then pick up that result on its next pass.
+			tailCap++
+		}
 		for k, old := range t.tails {
 			if !old.loading && now.Sub(old.used) >= tailIdle {
 				delete(t.tails, k)
 			}
 		}
 		if len(t.tails) >= tailCap {
-			oldest := ""
+			var victim *manualTail
+			var victimKey string
 			for k, old := range t.tails {
-				if !old.loading && (oldest == "" || old.used.Before(t.tails[oldest].used)) {
-					oldest = k
+				if !old.loading && (victim == nil || old.evictBefore(victim, eco)) {
+					victim, victimKey = old, k
 				}
 			}
-			if oldest == "" {
+			// If every remaining result is still awaiting its first caller,
+			// let the current warmup finish before displacing another one.
+			// Once idle, even a full set of abandoned paths can turn over.
+			if victim == nil || eco && victim.unobserved && coldReads > 0 {
 				t.mu.Unlock()
 				return model.Snapshot{}, false
 			}
-			delete(t.tails, oldest)
+			delete(t.tails, victimKey)
 		}
 		tail = &manualTail{engine: s.Engine, id: s.ID}
 		t.tails[key] = tail
@@ -196,6 +221,7 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			if cold || reset || t.closed || t.ctx.Err() != nil || ctx.Err() == nil {
 				tail.ready = false
 				tail.dirty = false
+				tail.unobserved = false
 				tail.lastSnap = model.Snapshot{}
 				tail.claude = nil
 				tail.claudeSnap = model.Snapshot{}
@@ -214,6 +240,7 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		}
 		tail.ready = true
 		tail.dirty = false
+		tail.unobserved = cold && len(raw.Agents) > 0
 		if forceSnap || changed {
 			tail.lastSnap = raw
 		}
@@ -232,6 +259,19 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		return model.Snapshot{}, false
 	}
 	return read()
+}
+
+func (t *manualTail) evictBefore(other *manualTail, eco bool) bool {
+	if !eco {
+		return t.used.Before(other.used)
+	}
+	// Give a completed background read a chance to reach its caller. Among
+	// equally eligible tails, evict the most recently used: an ordered poll
+	// has passed that path, while the least recently used one is likely next.
+	if t.unobserved != other.unobserved {
+		return !t.unobserved
+	}
+	return t.used.After(other.used)
 }
 
 // read keeps the managed parser's incremental offsets and truncated-file
@@ -456,13 +496,16 @@ func (t *manualTail) readCodex(ctx context.Context, path string, reader func(con
 	return true, reset, errTruncated
 }
 
-// manualCodexHome derives codexHome from a root rollout path
-// (.../sessions/YYYY/MM/DD/rollout-*.jsonl -> 4 levels up). Returns "" when
-// the rollout does not live under a sessions/ directory.
+// manualCodexHome recovers only the home recorded in a rollout path.
+// The current process's CODEX_HOME says nothing about a saved file.
 func manualCodexHome(rootPath string) string {
+	if !strings.HasSuffix(rootPath, ".jsonl") {
+		return ""
+	}
 	dir := filepath.Dir(rootPath)
 	for {
-		if filepath.Base(dir) == "sessions" {
+		switch filepath.Base(dir) {
+		case "sessions", "archived_sessions":
 			return filepath.Dir(dir)
 		}
 		parent := filepath.Dir(dir)
@@ -495,15 +538,7 @@ func (t *manualTail) snapshot() model.Snapshot {
 		if len(t.codex.order) == 0 {
 			return model.Snapshot{}
 		}
-		agents := make([]model.Agent, 0, len(t.codex.order))
-		for _, id := range t.codex.order {
-			a := t.codex.agents[id].Clone()
-			if a.Name == "" {
-				a.Name = model.Clip(id, 12)
-			}
-			agents = append(agents, a)
-		}
-		return model.Snapshot{Observed: true, Agents: agents}
+		return model.Snapshot{Observed: true, Agents: t.codex.snapshotAgents()}
 	}
 	return model.Snapshot{}
 }
