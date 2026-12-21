@@ -92,14 +92,15 @@ test('sanitizeMermaidSVG strips scripts, slash-delimited handlers, foreignObject
     '#argo-chat-mmd-9 { a: /javjavjavascript:ascript:ascript:* }',
     '#argo-chat-mmd-9 *javjavjavascript:ascript:ascript:/ } div { position:/javjavjavascript:ascript:ascript:*x*javjavjavascript:ascript:ascript:/fixed !important; }',
     '#argo-chat-mmd-9 ~ *, #argo-chat-mmd-9 + *, #argo-chat-mmd-9.a+*, #argo-chat-mmd-9[id]~div { opacity: 0; }',
-    '#argo-chat-mmd-9 .node{position\\2f \\2a x\\2a \\2f :fixed;p\\5c 5c 5c 6f sition:fixed;background:\\5c 5c 5c 75 rl(https://evil.example/x);fill:#123456;}',
-    '</style><rect fill="url(https://evil.example/p)" cursor="url(https://evil.example/c),auto" marker-end="url(#m9)"/><defs><marker id="m9"></marker></defs></svg>',
+    '#argo-chat-mmd-9 .node{--p:fixed;position:var(--p);position\\2f \\2a x\\2a \\2f :fixed;p\\5c 5c 5c 6f sition:fixed;background:\\5c 5c 5c 75 rl(https://evil.example/x);fill:#123456;}',
+    '#argo-chat-mmd-9 { background: url(https://evil.example/eof }',
+    '</style><rect style="--p:fixed;position:var(--p);background:url(https://evil.example/inline-eof" fill="url(https://evil.example/p)" cursor="url(https://evil.example/c),auto" marker-end="url(#m9)"/><defs><marker id="m9"></marker></defs></svg>',
   ].join('\n');
   const cleanedClickjack = sanitizeMermaidSVG(clickjack);
   // Even after 3 repeated passes (renderMermaidSVG -> namespaceMermaidSVGIds -> mountSanitizedSVG), zero dangerous CSS or global/sibling selectors survive!
   const tripleCleaned = sanitizeMermaidSVG(namespaceMermaidSVGIds(cleanedClickjack, 'blk-1'));
   const unquotedCss = tripleCleaned.replace(/"[^"\r\n\f]*"|'[^'\r\n\f]*'/g, '""');
-  assert.doesNotMatch(unquotedCss, /body:has|:has\s*\(|\bbody\s*\{|\bdiv\s*\{|\/\*\*?|\*\/|[+~]\s*\*|\[id\]~|position\s*:\s*fixed|https:\/\/evil\.example|\\/i);
+  assert.doesNotMatch(unquotedCss, /body:has|:has\s*\(|\bbody\s*\{|\bdiv\s*\{|\/\*\*?|\*\/|[+~]\s*\*|\[id\]~|position\s*:\s*(?:fixed|var\b)|https:\/\/evil\.example|\\/i);
   assert.match(tripleCleaned, /#argo-chat-mmd-9-blk-1 \.node/);
   assert.match(tripleCleaned, /marker-end="url\(#m9-blk-1\)"/);
 });

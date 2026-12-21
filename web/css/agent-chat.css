@@ -160,7 +160,7 @@
 .sv-diff-del { background: color-mix(in srgb, var(--data-del) 14%, transparent); color: var(--foreground); }
 .sv-diff-hunk { background: color-mix(in srgb, var(--ring) 10%, transparent); color: var(--muted-foreground); }
 .sv-diff-meta { color: var(--muted-foreground); font-weight: 600; }
-.sv-mermaid-diagram { display: flex; justify-content: center; align-items: center; padding: 14px 12px; overflow-x: auto; cursor: zoom-in; background: color-mix(in srgb, var(--card) 40%, var(--background)); }
+.sv-mermaid-diagram { display: flex; justify-content: center; align-items: center; padding: 14px 12px; overflow-x: auto; contain: layout paint; cursor: zoom-in; background: color-mix(in srgb, var(--card) 40%, var(--background)); }
 .sv-mermaid-diagram svg { max-width: 100%; height: auto; }
 .sv-mermaid-error { padding: 6px 12px; font-size: var(--fs-sm); color: var(--status-warn); background: color-mix(in srgb, var(--status-warn) 10%, var(--card)); border-bottom: 1px solid var(--border); }
 .mermaid-viewer-modal, .code-viewer-modal { width: min(1120px, calc(100vw - 40px)); max-width: 1120px; }

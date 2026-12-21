@@ -162,12 +162,12 @@ env_key = "CUSTOM_CODEX_KEY"
 			t.Fatalf("codex auth.json default = (%v, %+v)", ok, ep)
 		}
 
-		// Custom OPENAI_BASE_URL in env without its own key must NOT pull
-		// auth.json's official key to the custom host.
+		// Custom OPENAI_BASE_URL in env without its own key must NEITHER pull
+		// auth.json's key to the custom host NOR let auth.json default to public
+		// api.openai.com (R41 #3).
 		t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:9002")
-		ep, ok = ResolveSuggestionEndpoint("codex", "", codexDir)
-		if !ok || ep.URL != "https://api.openai.com/v1/chat/completions" || ep.APIKey != "sk-openai-auth-123456" {
-			t.Fatalf("auth.json official key leaked to env OPENAI_BASE_URL: (%v, %+v)", ok, ep)
+		if ep, ok = ResolveSuggestionEndpoint("codex", "", codexDir); ok {
+			t.Fatalf("custom env OPENAI_BASE_URL allowed auth.json fallback/leak: %+v", ep)
 		}
 
 		// When env supplies BOTH bare-host OPENAI_BASE_URL and OPENAI_API_KEY (with no auth.json),
@@ -718,9 +718,16 @@ base_url = "http://127.0.0.1:9111/v1"
 		if !ok || ep.URL != "http://127.0.0.1:8883/v1/chat/completions" || ep.APIKey != "sk-wrap-codex-123456" {
 			t.Fatalf("WrapCodex key leaked to config.toml base_url: (%v, %+v)", ok, ep)
 		}
-		// os.Getenv official OPENAI_API_KEY must NOT leak to WrapCodexURL (8884) or config.toml (9111).
+		// os.Getenv bare OPENAI_API_KEY must NEITHER leak to WrapCodexURL (8884)
+		// or config.toml (9111) NOR default to public api.openai.com when the
+		// selected profile wrapper sets a custom OPENAI_BASE_URL.
 		t.Setenv("OPENAI_API_KEY", "sk-env-official-888888")
-		ep, ok = ResolveSuggestionEndpoint("codex", "WrapCodexURL", codexHome)
+		if ep, ok = ResolveSuggestionEndpoint("codex", "WrapCodexURL", codexHome); ok {
+			t.Fatalf("WrapCodexURL custom OPENAI_BASE_URL allowed bare process env fallback/leak: %+v", ep)
+		}
+		// Without a custom-URL wrapper profile, bare os.Getenv OPENAI_API_KEY
+		// still resolves official OpenAI and never leaks to config.toml (9111).
+		ep, ok = ResolveSuggestionEndpoint("codex", "", codexHome)
 		if !ok || ep.URL != "https://api.openai.com/v1/chat/completions" || ep.APIKey != "sk-env-official-888888" {
 			t.Fatalf("os.Getenv official key leaked to custom base_url: (%v, %+v)", ok, ep)
 		}
@@ -1085,6 +1092,1174 @@ env_key = "CUSTOM_CODEX_KEY"
 		ep, ok := ResolveSuggestionEndpoint("claude", "DynClaudeHome", claudeHome)
 		if !ok || ep.Model != "home-model" || ep.AuthToken != "tok-home-123456" {
 			t.Fatalf("dynamic CLAUDE_CONFIG_DIR merged wrapper into unrelated Claude home: (%v, %+v)", ok, ep)
+		}
+	})
+}
+
+// Regression for reply-suggestion-wrapper-apikey-defaults-to-public-endpoints-over-custom-home-gateway:
+// Wrapper API keys without an explicit BASE_URL must NEVER default to public
+// api.openai.com / api.anthropic.com when a matching Codex/Claude home declares
+// a custom non-official gateway, and wrapperEnvVars must mark routing vars
+// unknown on unset external parameter expansions, flagged `env` invocations,
+// and chained wrapper scripts (`source == "chain"`).
+func TestReplySuggestionHardeningV149(t *testing.T) {
+	setupProfiles := func(t *testing.T, scripts map[string]string, engines map[string]string) {
+		t.Helper()
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		cfgDir := filepath.Join(home, ".config", "loom")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var entries []string
+		for name, body := range scripts {
+			p := filepath.Join(binDir, name)
+			if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if eng, ok := engines[name]; ok {
+				entries = append(entries, fmt.Sprintf(`{"name":%q,"command":%q,"engine":%q}`, name, p, eng))
+			}
+		}
+		cfgJSON := `{"version":1,"profiles":[` + strings.Join(entries, ",") + `]}`
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cfgJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profileClearConfiguredCache(filepath.Join(cfgDir, "config.json"))
+	}
+
+	t.Run("openai wrapper API key does not default to public OpenAI over custom Codex home gateway", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		codexCustom := filepath.Join(t.TempDir(), "codex-custom-gw")
+		if err := os.MkdirAll(codexCustom, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexCustom, "config.toml"), []byte(`
+model = "corp-codex"
+model_provider = "corp"
+
+[model_providers.corp]
+base_url = "http://127.0.0.1:9201/v1"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		codexCustomEnvKey := filepath.Join(t.TempDir(), "codex-custom-envkey")
+		if err := os.MkdirAll(codexCustomEnvKey, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexCustomEnvKey, "config.toml"), []byte(`
+model = "corp-codex-envkey"
+model_provider = "corp"
+
+[model_providers.corp]
+base_url = "http://127.0.0.1:9202/v1"
+env_key = "CUSTOM_CODEX_KEY"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		codexOfficial := filepath.Join(t.TempDir(), "codex-official")
+		if err := os.MkdirAll(codexOfficial, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		setupProfiles(t, map[string]string{
+			"CodexKeyCustomHome": fmt.Sprintf("#!/bin/sh\nexport CODEX_HOME=%q\nexport OPENAI_API_KEY=\"sk-corp-oai-secret-123456\"\nexec codex \"$@\"\n", codexCustom),
+			"CodexKeyWithEnvKey": fmt.Sprintf("#!/bin/sh\nexport CODEX_HOME=%q\nexport OPENAI_API_KEY=\"sk-corp-oai-secret-123456\"\nexport CUSTOM_CODEX_KEY=\"sk-corp-custom-envkey-123\"\nexec codex \"$@\"\n", codexCustomEnvKey),
+			"CodexKeyNoHome":     "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-corp-oai-nohome-123456\"\nexec codex \"$@\"\n",
+			"CodexKeyOfficial":   fmt.Sprintf("#!/bin/sh\nexport CODEX_HOME=%q\nexport OPENAI_API_KEY=\"sk-official-oai-123456\"\nexec codex \"$@\"\n", codexOfficial),
+		}, map[string]string{
+			"CodexKeyCustomHome": "codex",
+			"CodexKeyWithEnvKey": "codex",
+			"CodexKeyNoHome":     "codex",
+			"CodexKeyOfficial":   "codex",
+		})
+
+		// 1) Wrapper with CODEX_HOME pointing to custom gateway config.toml (no env_key):
+		//    must NOT default OPENAI_API_KEY to https://api.openai.com.
+		if ep, ok := ResolveSuggestionEndpoint("codex", "CodexKeyCustomHome", ""); ok {
+			t.Fatalf("wrapper OPENAI_API_KEY defaulted to %+v over custom CODEX_HOME gateway, want ok=false", ep)
+		}
+
+		// 2) Wrapper with CODEX_HOME pointing to custom gateway config.toml with custom env_key:
+		//    must route through Step 2 to the custom gateway, never public api.openai.com.
+		ep, ok := ResolveSuggestionEndpoint("codex", "CodexKeyWithEnvKey", "")
+		if !ok || ep.URL != "http://127.0.0.1:9202/v1/chat/completions" || ep.APIKey != "sk-corp-custom-envkey-123" || ep.Model != "corp-codex-envkey" {
+			t.Fatalf("CodexKeyWithEnvKey = (%v, %+v), want custom gateway 9202", ok, ep)
+		}
+
+		// 3) Wrapper omitting CODEX_HOME when nativeHome has a custom gateway config.toml:
+		//    must NOT default OPENAI_API_KEY to https://api.openai.com.
+		if ep, ok := ResolveSuggestionEndpoint("codex", "CodexKeyNoHome", codexCustom); ok {
+			t.Fatalf("wrapper OPENAI_API_KEY defaulted to %+v over matching nativeHome custom gateway, want ok=false", ep)
+		}
+
+		// 4) Wrapper targeting an official-only CODEX_HOME still resolves public OpenAI,
+		//    even when an unrelated nativeHome has a custom gateway.
+		ep, ok = ResolveSuggestionEndpoint("codex", "CodexKeyOfficial", codexCustom)
+		if !ok || ep.URL != "https://api.openai.com/v1/chat/completions" || ep.APIKey != "sk-official-oai-123456" {
+			t.Fatalf("CodexKeyOfficial = (%v, %+v), want official OpenAI", ok, ep)
+		}
+	})
+
+	t.Run("anthropic wrapper API key does not default to public Anthropic over custom Claude home gateway", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		claudeCustomNoKey := filepath.Join(t.TempDir(), "claude-custom-nokey")
+		if err := os.MkdirAll(claudeCustomNoKey, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeCustomNoKey, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8301"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeCustomWithTok := filepath.Join(t.TempDir(), "claude-custom-withtok")
+		if err := os.MkdirAll(claudeCustomWithTok, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeCustomWithTok, "settings.json"), []byte(`{"model":"corp-claude","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8302","ANTHROPIC_AUTH_TOKEN":"tok-corp-settings-123456"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeOfficial := filepath.Join(t.TempDir(), "claude-official")
+		if err := os.MkdirAll(claudeOfficial, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		setupProfiles(t, map[string]string{
+			"ClaudeKeyCustomNoKey": fmt.Sprintf("#!/bin/sh\nexport CLAUDE_CONFIG_DIR=%q\nexport ANTHROPIC_API_KEY=\"sk-corp-ant-secret-123456\"\nexec claude \"$@\"\n", claudeCustomNoKey),
+			"ClaudeKeyCustomTok":   fmt.Sprintf("#!/bin/sh\nexport CLAUDE_CONFIG_DIR=%q\nexport ANTHROPIC_API_KEY=\"sk-corp-ant-secret-123456\"\nexec claude \"$@\"\n", claudeCustomWithTok),
+			"ClaudeKeyNoHome":      "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-corp-ant-nohome-123456\"\nexec claude \"$@\"\n",
+			"ClaudeKeyOfficial":    fmt.Sprintf("#!/bin/sh\nexport CLAUDE_CONFIG_DIR=%q\nexport ANTHROPIC_API_KEY=\"sk-official-ant-123456\"\nexec claude \"$@\"\n", claudeOfficial),
+		}, map[string]string{
+			"ClaudeKeyCustomNoKey": "claude",
+			"ClaudeKeyCustomTok":   "claude",
+			"ClaudeKeyNoHome":      "claude",
+			"ClaudeKeyOfficial":    "claude",
+		})
+
+		// 1) Wrapper with CLAUDE_CONFIG_DIR pointing to custom settings.json (no key):
+		//    must NOT default ANTHROPIC_API_KEY to https://api.anthropic.com.
+		if ep, ok := ResolveSuggestionEndpoint("claude", "ClaudeKeyCustomNoKey", ""); ok {
+			t.Fatalf("wrapper ANTHROPIC_API_KEY defaulted to %+v over custom CLAUDE_CONFIG_DIR gateway, want ok=false", ep)
+		}
+
+		// 2) Wrapper with CLAUDE_CONFIG_DIR pointing to custom settings.json with auth token:
+		//    must route to Step 2's custom gateway, never public api.anthropic.com.
+		ep, ok := ResolveSuggestionEndpoint("claude", "ClaudeKeyCustomTok", "")
+		if !ok || ep.URL != "http://127.0.0.1:8302/v1/messages" || ep.AuthToken != "tok-corp-settings-123456" || ep.Model != "corp-claude" {
+			t.Fatalf("ClaudeKeyCustomTok = (%v, %+v), want custom gateway 8302", ok, ep)
+		}
+
+		// 3) Wrapper omitting CLAUDE_CONFIG_DIR when matching nativeHome has custom gateway:
+		//    must NOT default ANTHROPIC_API_KEY to https://api.anthropic.com.
+		if ep, ok := ResolveSuggestionEndpoint("claude", "ClaudeKeyNoHome", claudeCustomNoKey); ok {
+			t.Fatalf("wrapper ANTHROPIC_API_KEY defaulted to %+v over matching nativeHome custom gateway, want ok=false", ep)
+		}
+
+		// 4) Wrapper targeting official-only CLAUDE_CONFIG_DIR still resolves public Anthropic.
+		ep, ok = ResolveSuggestionEndpoint("claude", "ClaudeKeyOfficial", claudeCustomNoKey)
+		if !ok || ep.URL != "https://api.anthropic.com/v1/messages" || ep.APIKey != "sk-official-ant-123456" {
+			t.Fatalf("ClaudeKeyOfficial = (%v, %+v), want official Anthropic", ok, ep)
+		}
+	})
+
+	t.Run("wrapperEnvVars marks routing vars unknown on external defaults flagged env and wrapper chains", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		setupProfiles(t, map[string]string{
+			"ExtDefaultAnt":    "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"${CORP_GW:-}\"\nexport ANTHROPIC_API_KEY=\"sk-priv-ext-ant-123456\"\nexec claude \"$@\"\n",
+			"ExtDefaultOAI":    "#!/bin/sh\nexport OPENAI_BASE_URL=\"${CORP_OAI_GW:-https://api.openai.com/v1}\"\nexport OPENAI_API_KEY=\"sk-priv-ext-oai-123456\"\nexec codex \"$@\"\n",
+			"ExtDefaultHomes":  "#!/bin/sh\nexport CODEX_HOME=\"${EXT_CODEX_HOME:-$HOME/.codex}\"\nexport CLAUDE_CONFIG_DIR=\"${EXT_CLAUDE_DIR-$HOME/.claude}\"\nexport OPENAI_API_KEY=\"sk-priv-home-oai-123456\"\nexport ANTHROPIC_API_KEY=\"sk-priv-home-ant-123456\"\nexec claude \"$@\"\n",
+			"FlaggedEnvAnt":    "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-envu-ant-123456\"\nexec env -u FOO ANTHROPIC_BASE_URL=\"http://127.0.0.1:8311\" claude \"$@\"\n",
+			"FlaggedEnvOAI":    "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-envu-oai-123456\"\nexec env -u FOO OPENAI_BASE_URL=\"http://127.0.0.1:9311/v1\" codex \"$@\"\n",
+			"FlaggedEnvUnset":  "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8312\"\nexport ANTHROPIC_API_KEY=\"sk-priv-envunset-123456\"\nexec env --unset=ANTHROPIC_BASE_URL claude \"$@\"\n",
+			"FlaggedEnvClear":  "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-envi-123456\"\nexec env -i OPENAI_BASE_URL=\"http://127.0.0.1:9312/v1\" codex \"$@\"\n",
+			"FlaggedEnvHomes":  "#!/bin/sh\nexec env -u FOO CODEX_HOME=\"/tmp/corp-codex\" CLAUDE_CONFIG_DIR=\"/tmp/corp-claude\" claude \"$@\"\n",
+			"inner-claude-gw":  "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8320\"\nexec claude \"$@\"\n",
+			"ChainOuterClaude": "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-chain-ant-123456\"\nexec inner-claude-gw \"$@\"\n",
+			"inner-codex-gw":   "#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:9320/v1\"\nexec codex \"$@\"\n",
+			"ChainOuterCodex":  "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-chain-oai-123456\"\nexec inner-codex-gw \"$@\"\n",
+			"ShellChainClaude": "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-shc-ant-123456\"\nexec /bin/sh -c 'ANTHROPIC_BASE_URL=http://127.0.0.1:8321 exec claude \"$@\"'\n",
+		}, map[string]string{
+			"ExtDefaultAnt":    "claude",
+			"ExtDefaultOAI":    "codex",
+			"ExtDefaultHomes":  "claude",
+			"FlaggedEnvAnt":    "claude",
+			"FlaggedEnvOAI":    "codex",
+			"FlaggedEnvUnset":  "claude",
+			"FlaggedEnvClear":  "codex",
+			"ChainOuterClaude": "claude",
+			"ChainOuterCodex":  "codex",
+			"ShellChainClaude": "claude",
+		})
+
+		// Direct wrapperEnvVars unknown assertions.
+		if got := wrapperEnvVars(filepath.Join(binDir, "ExtDefaultAnt")); !got.isUnknown("ANTHROPIC_BASE_URL") || got.get("ANTHROPIC_BASE_URL") != "" {
+			t.Fatalf("ExtDefaultAnt = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "ExtDefaultOAI")); !got.isUnknown("OPENAI_BASE_URL") || got.get("OPENAI_BASE_URL") != "" {
+			t.Fatalf("ExtDefaultOAI = %+v, want unknown OPENAI_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "ExtDefaultHomes")); !got.isUnknown("CODEX_HOME") || !got.isUnknown("CLAUDE_CONFIG_DIR") {
+			t.Fatalf("ExtDefaultHomes = %+v, want unknown CODEX_HOME and CLAUDE_CONFIG_DIR", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "FlaggedEnvAnt")); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("FlaggedEnvAnt = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "FlaggedEnvOAI")); !got.isUnknown("OPENAI_BASE_URL") {
+			t.Fatalf("FlaggedEnvOAI = %+v, want unknown OPENAI_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "FlaggedEnvUnset")); !got.isUnknown("ANTHROPIC_BASE_URL") || got.get("ANTHROPIC_BASE_URL") != "" {
+			t.Fatalf("FlaggedEnvUnset = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "FlaggedEnvClear")); !got.isUnknown("OPENAI_BASE_URL") || !got.isUnknown("ANTHROPIC_BASE_URL") || !got.isUnknown("CODEX_HOME") || !got.isUnknown("CLAUDE_CONFIG_DIR") {
+			t.Fatalf("FlaggedEnvClear = %+v, want all routing vars unknown", got)
+		}
+		if got := wrapperEnvVars(filepath.Join(binDir, "FlaggedEnvHomes")); !got.isUnknown("CODEX_HOME") || !got.isUnknown("CLAUDE_CONFIG_DIR") {
+			t.Fatalf("FlaggedEnvHomes = %+v, want unknown CODEX_HOME and CLAUDE_CONFIG_DIR", got)
+		}
+		for _, chainName := range []string{"ChainOuterClaude", "ChainOuterCodex", "ShellChainClaude"} {
+			got := wrapperEnvVars(filepath.Join(binDir, chainName))
+			for _, k := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+				if !got.isUnknown(k) {
+					t.Fatalf("%s = %+v, want %s marked unknown on source==chain", chainName, got, k)
+				}
+			}
+		}
+
+		// End-to-end ResolveSuggestionEndpoint: none of these wrappers may leak
+		// their static API key to public api.anthropic.com or api.openai.com.
+		for _, tc := range []struct {
+			engine  string
+			profile string
+		}{
+			{"claude", "ExtDefaultAnt"},
+			{"codex", "ExtDefaultOAI"},
+			{"claude", "ExtDefaultHomes"},
+			{"claude", "FlaggedEnvAnt"},
+			{"codex", "FlaggedEnvOAI"},
+			{"claude", "FlaggedEnvUnset"},
+			{"codex", "FlaggedEnvClear"},
+			{"claude", "ChainOuterClaude"},
+			{"codex", "ChainOuterCodex"},
+			{"claude", "ShellChainClaude"},
+		} {
+			if ep, ok := ResolveSuggestionEndpoint(tc.engine, tc.profile, ""); ok {
+				t.Fatalf("ResolveSuggestionEndpoint(%q, %q) leaked key to %+v, want ok=false", tc.engine, tc.profile, ep)
+			}
+		}
+	})
+}
+
+func TestReplySuggestionHardeningGate5AndR41(t *testing.T) {
+	type profileSpec struct {
+		name   string
+		cmd    string
+		engine string
+		args   []string
+	}
+	writeProfiles := func(t *testing.T, specs []profileSpec) {
+		t.Helper()
+		home := os.Getenv("HOME")
+		cfgDir := filepath.Join(home, ".config", "loom")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		type cfgEntry struct {
+			Name    string   `json:"name"`
+			Command string   `json:"command"`
+			Engine  string   `json:"engine"`
+			Args    []string `json:"args,omitempty"`
+		}
+		type cfgDoc struct {
+			Version  int        `json:"version"`
+			Profiles []cfgEntry `json:"profiles"`
+		}
+		doc := cfgDoc{Version: 1}
+		for _, s := range specs {
+			doc.Profiles = append(doc.Profiles, cfgEntry{
+				Name:    s.name,
+				Command: s.cmd,
+				Engine:  s.engine,
+				Args:    s.args,
+			})
+		}
+		b, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.json")
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profileClearConfiguredCache(cfgPath)
+	}
+	writeScript := func(t *testing.T, path, body string) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("Gate5 #1 nested env flagged env chains and sh -c", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		writeScript(t, filepath.Join(binDir, "inner-claude-gw"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8401\"\nexec claude \"$@\"\n")
+		nestedUnset := writeScript(t, filepath.Join(binDir, "nested-env-unset"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8402\"\nexport ANTHROPIC_API_KEY=\"sk-priv-nested-unset-123\"\nexec env -u FOO env -u ANTHROPIC_BASE_URL claude \"$@\"\n")
+		nestedClear := writeScript(t, filepath.Join(binDir, "nested-env-clear"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-nested-clear-123\"\nexec env -u FOO env -i codex \"$@\"\n")
+		flaggedChain := writeScript(t, filepath.Join(binDir, "flagged-env-chain"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-env-chain-123\"\nexec env -u FOO inner-claude-gw \"$@\"\n")
+		flaggedVarChain := writeScript(t, filepath.Join(binDir, "flagged-env-var-chain"), "#!/bin/sh\nINNER=\"$HOME/bin/inner-claude-gw\"\nexport ANTHROPIC_API_KEY=\"sk-priv-env-varchain-123\"\nexec env -u FOO \"$INNER\" \"$@\"\n")
+		flaggedShC := writeScript(t, filepath.Join(binDir, "flagged-env-shc"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-env-shc-123\"\nexec env -u FOO /bin/sh -c 'ANTHROPIC_BASE_URL=http://127.0.0.1:8403 exec claude \"$@\"'\n")
+		flaggedSettings := writeScript(t, filepath.Join(binDir, "flagged-env-settings"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-env-set-123\"\nexec env -u FOO claude --settings /tmp/corp.json \"$@\"\n")
+		flaggedCodexArg := writeScript(t, filepath.Join(binDir, "flagged-env-codex-arg"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-env-codex-123\"\nexec env -u FOO codex -p corp \"$@\"\n")
+
+		if got := wrapperEnvVars(nestedUnset); !got.isUnknown("ANTHROPIC_BASE_URL") || got.get("ANTHROPIC_BASE_URL") != "" {
+			t.Fatalf("nested-env-unset = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		for _, p := range []string{nestedClear, flaggedChain, flaggedVarChain, flaggedShC} {
+			got := wrapperEnvVars(p)
+			for _, k := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+				if !got.isUnknown(k) {
+					t.Fatalf("%s = %+v, want %s unknown", filepath.Base(p), got, k)
+				}
+			}
+		}
+
+		writeProfiles(t, []profileSpec{
+			{"NestedUnset", nestedUnset, "claude", nil},
+			{"NestedClear", nestedClear, "codex", nil},
+			{"FlaggedChain", flaggedChain, "claude", nil},
+			{"FlaggedVarChain", flaggedVarChain, "claude", nil},
+			{"FlaggedShC", flaggedShC, "claude", nil},
+			{"FlaggedSettings", flaggedSettings, "claude", nil},
+			{"FlaggedCodexArg", flaggedCodexArg, "codex", nil},
+		})
+		for _, tc := range []struct{ engine, name string }{
+			{"claude", "NestedUnset"},
+			{"codex", "NestedClear"},
+			{"claude", "FlaggedChain"},
+			{"claude", "FlaggedVarChain"},
+			{"claude", "FlaggedShC"},
+			{"claude", "FlaggedSettings"},
+			{"codex", "FlaggedCodexArg"},
+		} {
+			if ep, ok := ResolveSuggestionEndpoint(tc.engine, tc.name, ""); ok {
+				t.Fatalf("ResolveSuggestionEndpoint(%q, %q) leaked key to %+v, want ok=false", tc.engine, tc.name, ep)
+			}
+		}
+	})
+
+	t.Run("Gate5 #2 bare tilde expansion and relative CLAUDE_CONFIG_DIR or CODEX_HOME", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		// Bare "~" expands to os.UserHomeDir().
+		if got := appendUniqueHome(nil, "~"); len(got) != 1 || got[0] != filepath.Clean(home) {
+			t.Fatalf("appendUniqueHome(nil, \"~\") = %v, want [%q]", got, filepath.Clean(home))
+		}
+
+		// Put custom settings.json and config.toml directly under $HOME to verify
+		// bare CLAUDE_CONFIG_DIR="~" / CODEX_HOME="~" are resolved and matched.
+		if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8411"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("model_provider = \"corp\"\n[model_providers.corp]\nbase_url = \"http://127.0.0.1:9411/v1\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Also create an unrelated home with matching gateway / custom env_key to
+		// verify relative paths NEVER match unrelated homes either.
+		otherClaude := filepath.Join(t.TempDir(), "other-claude")
+		if err := os.MkdirAll(otherClaude, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherClaude, "settings.json"), []byte(`{"model":"other-model","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8412","ANTHROPIC_AUTH_TOKEN":"tok-other-123456"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		otherCodex := filepath.Join(t.TempDir(), "other-codex")
+		if err := os.MkdirAll(otherCodex, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherCodex, "config.toml"), []byte("model_provider = \"corp\"\n[model_providers.corp]\nbase_url = \"http://127.0.0.1:9412/v1\"\nenv_key = \"CUSTOM_CODEX_KEY\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		tildeClaude := writeScript(t, filepath.Join(binDir, "tilde-claude"), "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"~\"\nexport ANTHROPIC_API_KEY=\"sk-priv-tilde-ant-123\"\nexec claude \"$@\"\n")
+		tildeCodex := writeScript(t, filepath.Join(binDir, "tilde-codex"), "#!/bin/sh\nexport CODEX_HOME=\"~\"\nexport OPENAI_API_KEY=\"sk-priv-tilde-oai-123\"\nexec codex \"$@\"\n")
+		relClaude := writeScript(t, filepath.Join(binDir, "rel-claude"), "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"./claude-corp\"\nexport ANTHROPIC_API_KEY=\"sk-priv-rel-ant-123\"\nexec claude \"$@\"\n")
+		relClaudeMerge := writeScript(t, filepath.Join(binDir, "rel-claude-merge"), "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=\"./claude-corp\"\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8412\"\nexport ANTHROPIC_SMALL_FAST_MODEL=\"wrap-model\"\nexec claude \"$@\"\n")
+		relCodex := writeScript(t, filepath.Join(binDir, "rel-codex"), "#!/bin/sh\nexport CODEX_HOME=\"./codex-corp\"\nexport OPENAI_API_KEY=\"sk-priv-rel-oai-123\"\nexport CUSTOM_CODEX_KEY=\"sk-priv-rel-custom-123\"\nexec codex \"$@\"\n")
+
+		writeProfiles(t, []profileSpec{
+			{"TildeClaude", tildeClaude, "claude", nil},
+			{"TildeCodex", tildeCodex, "codex", nil},
+			{"RelClaude", relClaude, "claude", nil},
+			{"RelClaudeMerge", relClaudeMerge, "claude", nil},
+			{"RelCodex", relCodex, "codex", nil},
+		})
+
+		if ep, ok := ResolveSuggestionEndpoint("claude", "TildeClaude", ""); ok {
+			t.Fatalf("CLAUDE_CONFIG_DIR=~ defaulted to %+v over $HOME/settings.json custom base_url", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "TildeCodex", ""); ok {
+			t.Fatalf("CODEX_HOME=~ defaulted to %+v over $HOME/config.toml custom provider", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("claude", "RelClaude", ""); ok {
+			t.Fatalf("relative CLAUDE_CONFIG_DIR defaulted to %+v, want ok=false", ep)
+		}
+		if ep, ok := ResolveSuggestionEndpoint("codex", "RelCodex", otherCodex); ok {
+			t.Fatalf("relative CODEX_HOME defaulted or merged into otherCodex: %+v, want ok=false", ep)
+		}
+		// Relative CLAUDE_CONFIG_DIR must NOT merge wrapper fields onto otherClaude.
+		ep, ok := ResolveSuggestionEndpoint("claude", "RelClaudeMerge", otherClaude)
+		if !ok || ep.Model != "other-model" || ep.AuthToken != "tok-other-123456" {
+			t.Fatalf("relative CLAUDE_CONFIG_DIR merged wrapper into otherClaude: (%v, %+v)", ok, ep)
+		}
+	})
+
+	t.Run("R41 #1 catalog-named inner wrappers non-package scripts and opaque shell env mutators", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		outerDir := filepath.Join(home, "bin-outer")
+		wrapDir := filepath.Join(home, "bin-wrappers")
+		innerDir := filepath.Join(home, "bin-inner")
+		pyDir := filepath.Join(home, "bin-py")
+		pkgDir := filepath.Join(home, "bin-pkg")
+
+		// Catalog-named inner wrappers ("claude" and "codex") in innerDir.
+		innerClaude := writeScript(t, filepath.Join(innerDir, "claude"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8421\"\nexec /usr/local/bin/real-claude \"$@\"\n")
+		innerCodex := writeScript(t, filepath.Join(innerDir, "codex"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:9421/v1\"\nexec /usr/local/bin/real-codex \"$@\"\n")
+
+		// Outer wrappers named "claude" / "codex" in outerDir that invoke bare "claude" / "codex" on PATH.
+		outerSameNameClaude := writeScript(t, filepath.Join(outerDir, "claude"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-selfname-ant-123\"\nexec claude \"$@\"\n")
+		outerSameNameCodex := writeScript(t, filepath.Join(outerDir, "codex"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-selfname-oai-123\"\nexec codex \"$@\"\n")
+		outerExplicitPath := writeScript(t, filepath.Join(wrapDir, "wrap-explicit-claude"), fmt.Sprintf("#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-exp-ant-123\"\nexec %q \"$@\"\n", innerClaude))
+
+		// Python non-package #! script named "claude" in pyDir.
+		writeScript(t, filepath.Join(pyDir, "claude"), "#!/usr/bin/env python3\nimport os\nos.environ['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:8422'\n")
+		outerPyTarget := writeScript(t, filepath.Join(wrapDir, "wrap-py-claude"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-py-ant-123\"\nexec claude \"$@\"\n")
+
+		// Official npm package symlink in pkgDir must NOT be treated as a custom wrapper.
+		officialEntry := writeScript(t, filepath.Join(home, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js"), "#!/usr/bin/env node\nconsole.log('official')\n")
+		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(officialEntry, filepath.Join(pkgDir, "claude")); err != nil {
+			t.Fatal(err)
+		}
+		outerPkgTarget := writeScript(t, filepath.Join(wrapDir, "wrap-pkg-claude"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-official-pkg-ant-123\"\nexec claude \"$@\"\n")
+
+		// Opaque shell env mutators: source, ., eval, exec -c, exec -a, := and = param-assign.
+		srcWrap := writeScript(t, filepath.Join(wrapDir, "wrap-source"), "#!/bin/sh\nsource /tmp/corp.env\nexport ANTHROPIC_API_KEY=\"sk-priv-src-123\"\nexec claude \"$@\"\n")
+		dotWrap := writeScript(t, filepath.Join(wrapDir, "wrap-dot"), "#!/bin/sh\n. /tmp/corp.env\nexport ANTHROPIC_API_KEY=\"sk-priv-dot-123\"\nexec claude \"$@\"\n")
+		evalWrap := writeScript(t, filepath.Join(wrapDir, "wrap-eval"), "#!/bin/sh\neval \"export ANTHROPIC_BASE_URL=http://127.0.0.1:8423\"\nexport ANTHROPIC_API_KEY=\"sk-priv-eval-123\"\nexec claude \"$@\"\n")
+		execCWrap := writeScript(t, filepath.Join(wrapDir, "wrap-exec-c"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-execc-123\"\nexec -c claude \"$@\"\n")
+		execAWrap := writeScript(t, filepath.Join(wrapDir, "wrap-exec-a"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-execa-123\"\nexec -a corp-claude claude \"$@\"\n")
+		paramColonEq := writeScript(t, filepath.Join(wrapDir, "wrap-param-coloneq"), "#!/bin/sh\n: \"${ANTHROPIC_BASE_URL:=http://127.0.0.1:8424}\"\nexport ANTHROPIC_API_KEY=\"sk-priv-coloneq-123\"\nexec claude \"$@\"\n")
+		paramEq := writeScript(t, filepath.Join(wrapDir, "wrap-param-eq"), "#!/bin/sh\n: ${OPENAI_BASE_URL=http://127.0.0.1:9424/v1}\nexport OPENAI_API_KEY=\"sk-priv-eq-123\"\nexec codex \"$@\"\n")
+		singleQuotedComment := writeScript(t, filepath.Join(wrapDir, "wrap-benign-quote"), "#!/bin/sh\n# : \"${ANTHROPIC_BASE_URL:=http://127.0.0.1:8425}\"\necho '${ANTHROPIC_BASE_URL:=ignored}'\nexport ANTHROPIC_API_KEY=\"sk-official-benign-123\"\nexec claude \"$@\"\n")
+
+		// Verify outerDir:innerDir finds catalog-named inner wrappers as "chain".
+		t.Setenv("PATH", outerDir+string(os.PathListSeparator)+innerDir)
+		_ = innerCodex
+		for _, p := range []string{outerSameNameClaude, outerSameNameCodex, outerExplicitPath} {
+			got := wrapperEnvVars(p)
+			for _, k := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+				if !got.isUnknown(k) {
+					t.Fatalf("%s = %+v, want %s unknown via catalog-named inner wrapper", filepath.Base(p), got, k)
+				}
+			}
+		}
+
+		writeProfiles(t, []profileSpec{
+			{"SelfNameClaude", outerSameNameClaude, "claude", nil},
+			{"SelfNameCodex", outerSameNameCodex, "codex", nil},
+			{"ExplicitInnerClaude", outerExplicitPath, "claude", nil},
+			{"PyClaude", outerPyTarget, "claude", nil},
+			{"PkgClaude", outerPkgTarget, "claude", nil},
+			{"SrcWrap", srcWrap, "claude", nil},
+			{"DotWrap", dotWrap, "claude", nil},
+			{"EvalWrap", evalWrap, "claude", nil},
+			{"ExecCWrap", execCWrap, "claude", nil},
+			{"ExecAWrap", execAWrap, "claude", nil},
+			{"ParamColonEq", paramColonEq, "claude", nil},
+			{"ParamEq", paramEq, "codex", nil},
+			{"BenignQuote", singleQuotedComment, "claude", nil},
+		})
+
+		for _, tc := range []struct{ engine, name string }{
+			{"claude", "SelfNameClaude"},
+			{"codex", "SelfNameCodex"},
+			{"claude", "ExplicitInnerClaude"},
+		} {
+			if ep, ok := ResolveSuggestionEndpoint(tc.engine, tc.name, ""); ok {
+				t.Fatalf("ResolveSuggestionEndpoint(%q, %q) leaked key to %+v", tc.engine, tc.name, ep)
+			}
+		}
+
+		// Non-package #! Python script named claude must mark routing vars unknown.
+		t.Setenv("PATH", pyDir)
+		if ep, ok := ResolveSuggestionEndpoint("claude", "PyClaude", ""); ok {
+			t.Fatalf("non-package python claude script leaked key to %+v, want ok=false", ep)
+		}
+
+		// Official npm package symlink must still resolve official endpoint, while
+		// opaque mutators (source/./eval/exec -c/exec -a/:= /=) must be rejected.
+		t.Setenv("PATH", pkgDir)
+		ep, ok := ResolveSuggestionEndpoint("claude", "PkgClaude", "")
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-official-pkg-ant-123" {
+			t.Fatalf("official npm package symlink = (%v, %+v), want official Anthropic", ok, ep)
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "BenignQuote", "")
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-official-benign-123" {
+			t.Fatalf("single-quoted/commented := falsely blocked = (%v, %+v)", ok, ep)
+		}
+		for _, tc := range []struct{ engine, name string }{
+			{"claude", "SrcWrap"},
+			{"claude", "DotWrap"},
+			{"claude", "EvalWrap"},
+			{"claude", "ExecCWrap"},
+			{"claude", "ExecAWrap"},
+			{"claude", "ParamColonEq"},
+			{"codex", "ParamEq"},
+		} {
+			if ep, ok := ResolveSuggestionEndpoint(tc.engine, tc.name, ""); ok {
+				t.Fatalf("opaque mutator %s leaked key to %+v, want ok=false", tc.name, ep)
+			}
+		}
+	})
+
+	t.Run("R41 #2 codex default openai provider profiles openai_base_url and CLI args", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		// 1) Omitted model_provider with [model_providers.openai] custom base_url.
+		homeOpenAIOverride := filepath.Join(t.TempDir(), "codex-openai-override")
+		if err := os.MkdirAll(homeOpenAIOverride, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeOpenAIOverride, "config.toml"), []byte(`
+model = "corp-oai"
+
+[model_providers.openai]
+base_url = "http://127.0.0.1:9431/v1"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeOpenAIOverride, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-should-not-default"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2) Omitted model_provider with [model_providers.openai] custom base_url + custom env_key.
+		homeOpenAIEnvKey := filepath.Join(t.TempDir(), "codex-openai-envkey")
+		if err := os.MkdirAll(homeOpenAIEnvKey, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeOpenAIEnvKey, "config.toml"), []byte(`
+model = "corp-oai-envkey"
+
+[model_providers.openai]
+base_url = "http://127.0.0.1:9432/v1"
+env_key = "CUSTOM_CODEX_KEY"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3) Top-level openai_base_url without model_provider.
+		homeTopBaseURL := filepath.Join(t.TempDir(), "codex-top-baseurl")
+		if err := os.MkdirAll(homeTopBaseURL, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeTopBaseURL, "config.toml"), []byte(`openai_base_url = "http://127.0.0.1:9433/v1"`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeTopBaseURL, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-top-baseurl"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4) Active profile in config.toml selecting custom provider.
+		homeProfile := filepath.Join(t.TempDir(), "codex-profile")
+		if err := os.MkdirAll(homeProfile, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeProfile, "config.toml"), []byte(`
+profile = "corp"
+
+[profiles.corp]
+model = "corp-profile-model"
+model_provider = "corp"
+
+[model_providers.corp]
+base_url = "http://127.0.0.1:9434/v1"
+env_key = "CUSTOM_CODEX_KEY"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 5) Active profile setting openai_base_url directly.
+		homeProfileBaseURL := filepath.Join(t.TempDir(), "codex-profile-baseurl")
+		if err := os.MkdirAll(homeProfileBaseURL, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeProfileBaseURL, "config.toml"), []byte(`
+profile = "corp"
+
+[profiles.corp]
+openai_base_url = "http://127.0.0.1:9435/v1"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeProfileBaseURL, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-profile-baseurl"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 6) Plain official Codex home with auth.json (for CLI arg override checks).
+		homePlainAuth := filepath.Join(t.TempDir(), "codex-plain-auth")
+		if err := os.MkdirAll(homePlainAuth, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homePlainAuth, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-plain-auth-123456"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wrapBareKey := writeScript(t, filepath.Join(binDir, "codex-bare"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-bare-123456\"\nexec codex \"$@\"\n")
+		wrapEnvKey := writeScript(t, filepath.Join(binDir, "codex-envkey"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-bare-123456\"\nexport CUSTOM_CODEX_KEY=\"sk-wrap-custom-envkey-123\"\nexec codex \"$@\"\n")
+		wrapCliConfig := writeScript(t, filepath.Join(binDir, "codex-cli-c"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-cli-c-123\"\nexec codex -c model_provider=corp \"$@\"\n")
+		wrapCliConfigNested := writeScript(t, filepath.Join(binDir, "codex-cli-c-nested"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-cli-cn-123\"\nexec codex --config=model_providers.openai.base_url=http://127.0.0.1:9436/v1 \"$@\"\n")
+		wrapCliProfile := writeScript(t, filepath.Join(binDir, "codex-cli-p"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-cli-p-123\"\nexec codex -p corp \"$@\"\n")
+		wrapCliWithExplicitBase := writeScript(t, filepath.Join(binDir, "codex-cli-p-explicit"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:9437/v1\"\nexport OPENAI_API_KEY=\"sk-wrap-cli-explicit-123\"\nexec codex -p corp \"$@\"\n")
+		wrapCliBenignModel := writeScript(t, filepath.Join(binDir, "codex-cli-model"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-cli-model-123\"\nexec codex -c model=gpt-5 \"$@\"\n")
+		dummyBin := writeScript(t, filepath.Join(binDir, "codex-bin"), "\x7fELFdummy")
+
+		writeProfiles(t, []profileSpec{
+			{"CodexBare", wrapBareKey, "codex", nil},
+			{"CodexEnvKey", wrapEnvKey, "codex", nil},
+			{"CodexCliC", wrapCliConfig, "codex", nil},
+			{"CodexCliCNested", wrapCliConfigNested, "codex", nil},
+			{"CodexCliP", wrapCliProfile, "codex", nil},
+			{"CodexCliPExplicit", wrapCliWithExplicitBase, "codex", nil},
+			{"CodexCliModel", wrapCliBenignModel, "codex", nil},
+			{"CodexArgsProfile", dummyBin, "codex", []string{"--profile", "corp"}},
+			{"CodexArgsConfig", dummyBin, "codex", []string{"-c", "openai_base_url=\"http://127.0.0.1:9438/v1\""}},
+			{"CodexArgsConfigProfile", dummyBin, "codex", []string{"--config", "profile=corp"}},
+		})
+
+		// None of these custom config.toml forms may default auth.json or bare wrapper key to public OpenAI.
+		for _, h := range []string{homeOpenAIOverride, homeTopBaseURL, homeProfileBaseURL} {
+			if ep, ok := ResolveSuggestionEndpoint("codex", "", h); ok {
+				t.Fatalf("custom config.toml home %s leaked auth.json to %+v", filepath.Base(h), ep)
+			}
+			if ep, ok := ResolveSuggestionEndpoint("codex", "CodexBare", h); ok {
+				t.Fatalf("custom config.toml home %s leaked wrapper key to %+v", filepath.Base(h), ep)
+			}
+		}
+
+		// Custom env_key under [model_providers.openai] and active [profiles.corp] route strictly to their custom base_url.
+		ep, ok := ResolveSuggestionEndpoint("codex", "CodexEnvKey", homeOpenAIEnvKey)
+		if !ok || ep.URL != "http://127.0.0.1:9432/v1/chat/completions" || ep.APIKey != "sk-wrap-custom-envkey-123" || ep.Model != "corp-oai-envkey" {
+			t.Fatalf("[model_providers.openai] env_key = (%v, %+v), want 9432", ok, ep)
+		}
+		ep, ok = ResolveSuggestionEndpoint("codex", "CodexEnvKey", homeProfile)
+		if !ok || ep.URL != "http://127.0.0.1:9434/v1/chat/completions" || ep.APIKey != "sk-wrap-custom-envkey-123" || ep.Model != "corp-profile-model" {
+			t.Fatalf("[profiles.corp] = (%v, %+v), want 9434", ok, ep)
+		}
+
+		// CLI -c/--config and -p/--profile in wrapper handoff args and p.Args block official default.
+		for _, name := range []string{"CodexCliC", "CodexCliCNested", "CodexCliP", "CodexArgsProfile", "CodexArgsConfig", "CodexArgsConfigProfile"} {
+			if ep, ok := ResolveSuggestionEndpoint("codex", name, homePlainAuth); ok {
+				t.Fatalf("profile %s with Codex CLI routing override defaulted to %+v, want ok=false", name, ep)
+			}
+		}
+
+		// Explicit static OPENAI_BASE_URL still succeeds alongside -p, and benign -c model=gpt-5 still allows official.
+		ep, ok = ResolveSuggestionEndpoint("codex", "CodexCliPExplicit", homePlainAuth)
+		if !ok || ep.URL != "http://127.0.0.1:9437/v1/chat/completions" || ep.APIKey != "sk-wrap-cli-explicit-123" {
+			t.Fatalf("CodexCliPExplicit = (%v, %+v), want explicit 9437", ok, ep)
+		}
+		ep, ok = ResolveSuggestionEndpoint("codex", "CodexCliModel", "")
+		if !ok || ep.URL != officialOpenAIChatEndpointURL || ep.APIKey != "sk-wrap-cli-model-123" {
+			t.Fatalf("benign -c model=gpt-5 = (%v, %+v), want official OpenAI", ok, ep)
+		}
+	})
+
+	t.Run("R41 #3 settings.local.json --settings CLI flag and process BASE_URL", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		// 1) settings.local.json overrides settings.json per key (and works standalone).
+		localOnlyHome := filepath.Join(t.TempDir(), "claude-local-only")
+		if err := os.MkdirAll(localOnlyHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localOnlyHome, "settings.local.json"), []byte(`{"model":"local-haiku","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8441","ANTHROPIC_AUTH_TOKEN":"tok-local-only-123"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep, ok := ResolveSuggestionEndpoint("claude", "", localOnlyHome)
+		if !ok || ep.URL != "http://127.0.0.1:8441/v1/messages" || ep.AuthToken != "tok-local-only-123" || ep.Model != "local-haiku" {
+			t.Fatalf("settings.local.json standalone = (%v, %+v)", ok, ep)
+		}
+
+		mergedHome := filepath.Join(t.TempDir(), "claude-merged")
+		if err := os.MkdirAll(mergedHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mergedHome, "settings.json"), []byte(`{"model":"base-model","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8442","ANTHROPIC_AUTH_TOKEN":"tok-base-123"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mergedHome, "settings.local.json"), []byte(`{"model":"override-model","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8443"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "", mergedHome)
+		if !ok || ep.URL != "http://127.0.0.1:8443/v1/messages" || ep.AuthToken != "tok-base-123" || ep.Model != "override-model" {
+			t.Fatalf("settings.local.json override = (%v, %+v)", ok, ep)
+		}
+
+		// settings.local.json custom base_url (no key) blocks bare wrapper ANTHROPIC_API_KEY.
+		localCustomNoKey := filepath.Join(t.TempDir(), "claude-local-custom-nokey")
+		if err := os.MkdirAll(localCustomNoKey, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localCustomNoKey, "settings.local.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8444"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		bareSettingsHome := filepath.Join(t.TempDir(), "claude-bare-settings")
+		if err := os.MkdirAll(bareSettingsHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bareSettingsHome, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"sk-settings-bare-123"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wrapBareAnt := writeScript(t, filepath.Join(binDir, "wrap-bare-ant"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-wrap-bare-ant-123\"\nexec claude \"$@\"\n")
+		wrapSettingsFlag := writeScript(t, filepath.Join(binDir, "wrap-settings-flag"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-wrap-settings-123\"\nexec claude --settings /tmp/corp.json \"$@\"\n")
+		wrapSettingsEq := writeScript(t, filepath.Join(binDir, "wrap-settings-eq"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-wrap-settings-eq-123\"\nexec claude --settings=/tmp/corp.json \"$@\"\n")
+		wrapBareOAI := writeScript(t, filepath.Join(binDir, "wrap-bare-oai"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-wrap-bare-oai-123\"\nexec codex \"$@\"\n")
+		dummyClaudeBin := writeScript(t, filepath.Join(binDir, "claude-bin"), "\x7fELFdummy")
+
+		writeProfiles(t, []profileSpec{
+			{"WrapBareAnt", wrapBareAnt, "claude", nil},
+			{"WrapSettingsFlag", wrapSettingsFlag, "claude", nil},
+			{"WrapSettingsEq", wrapSettingsEq, "claude", nil},
+			{"ArgsSettings", dummyClaudeBin, "claude", []string{"--settings", "/tmp/corp.json"}},
+			{"ArgsSettingsEq", dummyClaudeBin, "claude", []string{"--settings=/tmp/corp.json"}},
+			{"WrapBareOAI", wrapBareOAI, "codex", nil},
+		})
+
+		if ep, ok := ResolveSuggestionEndpoint("claude", "WrapBareAnt", localCustomNoKey); ok {
+			t.Fatalf("wrapper bare key defaulted to %+v over settings.local.json custom base_url", ep)
+		}
+
+		// 2) --settings in wrapper handoff args and p.Args blocks official default across wrapper/settings/process env.
+		for _, name := range []string{"WrapSettingsFlag", "WrapSettingsEq", "ArgsSettings", "ArgsSettingsEq"} {
+			if ep, ok := ResolveSuggestionEndpoint("claude", name, bareSettingsHome); ok {
+				t.Fatalf("--settings profile %s leaked bare key to %+v, want ok=false", name, ep)
+			}
+		}
+
+		// 3) Process os.Getenv("ANTHROPIC_BASE_URL") non-official or invalid blocks bare keys from wrapper and settings.json.
+		for _, badBase := range []string{"http://127.0.0.1:8445", "://invalid-url"} {
+			t.Setenv("ANTHROPIC_BASE_URL", badBase)
+			if ep, ok := ResolveSuggestionEndpoint("claude", "WrapBareAnt", ""); ok {
+				t.Fatalf("process ANTHROPIC_BASE_URL=%q allowed wrapper bare key default to %+v", badBase, ep)
+			}
+			if ep, ok := ResolveSuggestionEndpoint("claude", "", bareSettingsHome); ok {
+				t.Fatalf("process ANTHROPIC_BASE_URL=%q allowed settings.json bare key default to %+v", badBase, ep)
+			}
+		}
+		// Explicit official process ANTHROPIC_BASE_URL still allows official resolution.
+		t.Setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+		ep, ok = ResolveSuggestionEndpoint("claude", "", bareSettingsHome)
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-settings-bare-123" {
+			t.Fatalf("official process ANTHROPIC_BASE_URL blocked settings.json: (%v, %+v)", ok, ep)
+		}
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+
+		// 4) Process os.Getenv("OPENAI_BASE_URL") non-official or invalid blocks bare keys from wrapper and auth.json.
+		codexAuthHome := filepath.Join(t.TempDir(), "codex-auth-env-check")
+		if err := os.MkdirAll(codexAuthHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexAuthHome, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-bare-123"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, badBase := range []string{"http://127.0.0.1:9445/v1", "://invalid-url"} {
+			t.Setenv("OPENAI_BASE_URL", badBase)
+			if ep, ok := ResolveSuggestionEndpoint("codex", "WrapBareOAI", ""); ok {
+				t.Fatalf("process OPENAI_BASE_URL=%q allowed wrapper bare key default to %+v", badBase, ep)
+			}
+			if ep, ok := ResolveSuggestionEndpoint("codex", "", codexAuthHome); ok {
+				t.Fatalf("process OPENAI_BASE_URL=%q allowed auth.json bare key default to %+v", badBase, ep)
+			}
+		}
+		// Explicit official process OPENAI_BASE_URL still allows official resolution.
+		t.Setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+		ep, ok = ResolveSuggestionEndpoint("codex", "", codexAuthHome)
+		if !ok || ep.URL != officialOpenAIChatEndpointURL || ep.APIKey != "sk-auth-bare-123" {
+			t.Fatalf("official process OPENAI_BASE_URL blocked auth.json: (%v, %+v)", ok, ep)
+		}
+	})
+}
+
+func TestReplySuggestionHardeningStage43Delta(t *testing.T) {
+	type profileSpec struct {
+		name   string
+		cmd    string
+		engine string
+		args   []string
+	}
+	writeProfiles := func(t *testing.T, specs []profileSpec) {
+		t.Helper()
+		home := os.Getenv("HOME")
+		cfgDir := filepath.Join(home, ".config", "loom")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		type cfgEntry struct {
+			Name    string   `json:"name"`
+			Command string   `json:"command"`
+			Engine  string   `json:"engine"`
+			Args    []string `json:"args,omitempty"`
+		}
+		type cfgDoc struct {
+			Version  int        `json:"version"`
+			Profiles []cfgEntry `json:"profiles"`
+		}
+		doc := cfgDoc{Version: 1}
+		for _, s := range specs {
+			doc.Profiles = append(doc.Profiles, cfgEntry{
+				Name:    s.name,
+				Command: s.cmd,
+				Engine:  s.engine,
+				Args:    s.args,
+			})
+		}
+		b, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.json")
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profileClearConfiguredCache(cfgPath)
+	}
+	writeScript := func(t *testing.T, path, body string) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("step 2 and step 3 block official default when wrapper sets custom invalid or unknown BASE_URL", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		// Claude homes: bare settings.json key, and official-URL-only settings.json (no key).
+		claudeBareHome := filepath.Join(t.TempDir(), "claude-bare")
+		if err := os.MkdirAll(claudeBareHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeBareHome, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"sk-settings-bare-ant-123"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		claudeOfficialURLOnlyHome := filepath.Join(t.TempDir(), "claude-official-url-only")
+		if err := os.MkdirAll(claudeOfficialURLOnlyHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeOfficialURLOnlyHome, "settings.json"), []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Codex homes: bare auth.json key, and official [model_providers.openai] with custom env_key.
+		codexBareHome := filepath.Join(t.TempDir(), "codex-bare")
+		if err := os.MkdirAll(codexBareHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexBareHome, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-auth-bare-oai-123"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		codexOfficialEnvKeyHome := filepath.Join(t.TempDir(), "codex-official-envkey")
+		if err := os.MkdirAll(codexOfficialEnvKeyHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexOfficialEnvKeyHome, "config.toml"), []byte("[model_providers.openai]\nenv_key = \"CUSTOM_CODEX_KEY\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		writeScript(t, filepath.Join(binDir, "inner-claude-gw"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8510\"\nexec claude \"$@\"\n")
+		writeScript(t, filepath.Join(binDir, "inner-codex-gw"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:9510/v1\"\nexec codex \"$@\"\n")
+
+		antCustom := writeScript(t, filepath.Join(binDir, "ant-custom"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8511\"\nexec claude \"$@\"\n")
+		antInvalid := writeScript(t, filepath.Join(binDir, "ant-invalid"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"://invalid-url\"\nexec claude \"$@\"\n")
+		antDynamic := writeScript(t, filepath.Join(binDir, "ant-dynamic"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"$(choose-gw)\"\nexec claude \"$@\"\n")
+		antSource := writeScript(t, filepath.Join(binDir, "ant-source"), "#!/bin/sh\nsource /tmp/corp.env\nexec claude \"$@\"\n")
+		antEval := writeScript(t, filepath.Join(binDir, "ant-eval"), "#!/bin/sh\neval \"export ANTHROPIC_BASE_URL=http://127.0.0.1:8512\"\nexec claude \"$@\"\n")
+		antChain := writeScript(t, filepath.Join(binDir, "ant-chain"), "#!/bin/sh\nexec inner-claude-gw \"$@\"\n")
+		antOfficial := writeScript(t, filepath.Join(binDir, "ant-official"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"https://api.anthropic.com\"\nexec claude \"$@\"\n")
+
+		oaiCustom := writeScript(t, filepath.Join(binDir, "oai-custom"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"http://127.0.0.1:9511/v1\"\nexec codex \"$@\"\n")
+		oaiInvalid := writeScript(t, filepath.Join(binDir, "oai-invalid"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"://invalid-url\"\nexec codex \"$@\"\n")
+		oaiDynamic := writeScript(t, filepath.Join(binDir, "oai-dynamic"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"$(choose-gw)\"\nexec codex \"$@\"\n")
+		oaiSource := writeScript(t, filepath.Join(binDir, "oai-source"), "#!/bin/sh\nsource /tmp/corp.env\nexec codex \"$@\"\n")
+		oaiEval := writeScript(t, filepath.Join(binDir, "oai-eval"), "#!/bin/sh\neval \"export OPENAI_BASE_URL=http://127.0.0.1:9512/v1\"\nexec codex \"$@\"\n")
+		oaiChain := writeScript(t, filepath.Join(binDir, "oai-chain"), "#!/bin/sh\nexec inner-codex-gw \"$@\"\n")
+		oaiOfficial := writeScript(t, filepath.Join(binDir, "oai-official"), "#!/bin/sh\nexport OPENAI_BASE_URL=\"https://api.openai.com/v1\"\nexec codex \"$@\"\n")
+
+		writeProfiles(t, []profileSpec{
+			{"AntCustom", antCustom, "claude", nil},
+			{"AntInvalid", antInvalid, "claude", nil},
+			{"AntDynamic", antDynamic, "claude", nil},
+			{"AntSource", antSource, "claude", nil},
+			{"AntEval", antEval, "claude", nil},
+			{"AntChain", antChain, "claude", nil},
+			{"AntOfficial", antOfficial, "claude", nil},
+			{"OAICustom", oaiCustom, "codex", nil},
+			{"OAIInvalid", oaiInvalid, "codex", nil},
+			{"OAIDynamic", oaiDynamic, "codex", nil},
+			{"OAISource", oaiSource, "codex", nil},
+			{"OAIEval", oaiEval, "codex", nil},
+			{"OAIChain", oaiChain, "codex", nil},
+			{"OAIOfficial", oaiOfficial, "codex", nil},
+		})
+
+		// Anthropic Step 2 (bare settings.json key) must be blocked for custom/invalid/unknown wrapper BASE_URL.
+		for _, name := range []string{"AntCustom", "AntInvalid", "AntDynamic", "AntSource", "AntEval", "AntChain"} {
+			if ep, ok := ResolveSuggestionEndpoint("claude", name, claudeBareHome); ok {
+				t.Fatalf("Anthropic Step 2 leaked bare settings.json key for %s: %+v", name, ep)
+			}
+		}
+		// Explicit official wrapper ANTHROPIC_BASE_URL still allows Step 1/2 official resolution.
+		ep, ok := ResolveSuggestionEndpoint("claude", "AntOfficial", claudeBareHome)
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-settings-bare-ant-123" {
+			t.Fatalf("AntOfficial with bare settings.json = (%v, %+v), want official Anthropic", ok, ep)
+		}
+
+		// Anthropic Step 3 (bare process env key) and Step 2 merge with official-URL-only settings.json
+		// must also be blocked when wrapper sets custom/invalid/unknown ANTHROPIC_BASE_URL.
+		t.Setenv("ANTHROPIC_API_KEY", "sk-env-bare-ant-123")
+		for _, name := range []string{"AntCustom", "AntInvalid", "AntDynamic", "AntSource", "AntEval", "AntChain"} {
+			if ep, ok := ResolveSuggestionEndpoint("claude", name, ""); ok {
+				t.Fatalf("Anthropic Step 3 leaked bare process env key for %s: %+v", name, ep)
+			}
+			if ep, ok := ResolveSuggestionEndpoint("claude", name, claudeOfficialURLOnlyHome); ok {
+				t.Fatalf("Anthropic Step 2 merge leaked bare process env key for %s: %+v", name, ep)
+			}
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "AntOfficial", "")
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-env-bare-ant-123" {
+			t.Fatalf("AntOfficial with bare process env = (%v, %+v), want official Anthropic", ok, ep)
+		}
+		// Explicit self-contained process env (both BASE_URL and API_KEY) still resolves.
+		t.Setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+		ep, ok = ResolveSuggestionEndpoint("claude", "AntCustom", "")
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-env-bare-ant-123" {
+			t.Fatalf("explicit process env ANTHROPIC_BASE_URL+API_KEY = (%v, %+v)", ok, ep)
+		}
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+
+		// OpenAI Step 2 (bare auth.json key & official config.toml env_key) must be blocked
+		// for custom/invalid/unknown wrapper OPENAI_BASE_URL.
+		t.Setenv("CUSTOM_CODEX_KEY", "sk-custom-official-envkey-123")
+		for _, name := range []string{"OAICustom", "OAIInvalid", "OAIDynamic", "OAISource", "OAIEval", "OAIChain"} {
+			if ep, ok := ResolveSuggestionEndpoint("codex", name, codexBareHome); ok {
+				t.Fatalf("OpenAI Step 2 leaked bare auth.json key for %s: %+v", name, ep)
+			}
+			if ep, ok := ResolveSuggestionEndpoint("codex", name, codexOfficialEnvKeyHome); ok {
+				t.Fatalf("OpenAI Step 2 leaked official config.toml env_key for %s: %+v", name, ep)
+			}
+		}
+		ep, ok = ResolveSuggestionEndpoint("codex", "OAIOfficial", codexBareHome)
+		if !ok || ep.URL != officialOpenAIChatEndpointURL || ep.APIKey != "sk-auth-bare-oai-123" {
+			t.Fatalf("OAIOfficial with bare auth.json = (%v, %+v), want official OpenAI", ok, ep)
+		}
+		t.Setenv("CUSTOM_CODEX_KEY", "")
+
+		// OpenAI Step 3 (bare process env key) must also be blocked when wrapper sets custom/invalid/unknown OPENAI_BASE_URL.
+		t.Setenv("OPENAI_API_KEY", "sk-env-bare-oai-123")
+		for _, name := range []string{"OAICustom", "OAIInvalid", "OAIDynamic", "OAISource", "OAIEval", "OAIChain"} {
+			if ep, ok := ResolveSuggestionEndpoint("codex", name, ""); ok {
+				t.Fatalf("OpenAI Step 3 leaked bare process env key for %s: %+v", name, ep)
+			}
+		}
+		ep, ok = ResolveSuggestionEndpoint("codex", "OAIOfficial", "")
+		if !ok || ep.URL != officialOpenAIChatEndpointURL || ep.APIKey != "sk-env-bare-oai-123" {
+			t.Fatalf("OAIOfficial with bare process env = (%v, %+v), want official OpenAI", ok, ep)
+		}
+		t.Setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+		ep, ok = ResolveSuggestionEndpoint("codex", "OAICustom", "")
+		if !ok || ep.URL != officialOpenAIChatEndpointURL || ep.APIKey != "sk-env-bare-oai-123" {
+			t.Fatalf("explicit process env OPENAI_BASE_URL+API_KEY = (%v, %+v)", ok, ep)
+		}
+	})
+
+	t.Run("scanEnvWithFlags peels all launcherWord forms including command sudo doas time nohup builtin", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		home := os.Getenv("HOME")
+		binDir := filepath.Join(home, "bin")
+		t.Setenv("PATH", binDir)
+
+		writeScript(t, filepath.Join(binDir, "inner-claude-gw"), "#!/bin/sh\nexport ANTHROPIC_BASE_URL=\"http://127.0.0.1:8600\"\nexec claude \"$@\"\n")
+
+		cmdPEnv := writeScript(t, filepath.Join(binDir, "cmd-p-env"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-cmdpenv-123\"\ncommand -p env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8601\" claude \"$@\"\n")
+		cmdPSettings := writeScript(t, filepath.Join(binDir, "cmd-p-settings"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-cmdpset-123\"\ncommand -p claude --settings /tmp/corp.json \"$@\"\n")
+		cmdPCodexP := writeScript(t, filepath.Join(binDir, "cmd-p-codex-p"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-cmdpcodex-123\"\ncommand -p codex -p corp \"$@\"\n")
+		cmdPChain := writeScript(t, filepath.Join(binDir, "cmd-p-chain"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-cmdpchain-123\"\ncommand -p inner-claude-gw \"$@\"\n")
+		cmdVThenCmdP := writeScript(t, filepath.Join(binDir, "cmd-v-then-cmd-p"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-cmdv-123\"\ncommand -v claude >/dev/null && command -p env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8602\" claude \"$@\"\n")
+		cmdVBenign := writeScript(t, filepath.Join(binDir, "cmd-v-benign"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-official-cmdv-123\"\nif command -v sudo >/dev/null 2>&1 && command -V claude >/dev/null 2>&1 && command -pv inner-claude-gw >/dev/null 2>&1; then\n  exec claude \"$@\"\nfi\n")
+		sudoEEnv := writeScript(t, filepath.Join(binDir, "sudo-e-env"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-sudoe-123\"\nsudo -E env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8603\" claude \"$@\"\n")
+		sudoBare := writeScript(t, filepath.Join(binDir, "sudo-bare"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-sudobare-123\"\nsudo claude \"$@\"\n")
+		execSudoBare := writeScript(t, filepath.Join(binDir, "exec-sudo-bare"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-execsudo-123\"\nexec sudo claude \"$@\"\n")
+		sudoClusterArg := writeScript(t, filepath.Join(binDir, "sudo-cluster-arg"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-sudocluster-123\"\nsudo -Eu alice codex -p corp \"$@\"\n")
+		doasBare := writeScript(t, filepath.Join(binDir, "doas-bare"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-doasbare-123\"\ndoas codex \"$@\"\n")
+		doasUSettings := writeScript(t, filepath.Join(binDir, "doas-u-settings"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-doasu-123\"\ndoas -u root claude --settings /tmp/corp.json \"$@\"\n")
+		timePSettings := writeScript(t, filepath.Join(binDir, "time-p-settings"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-timepset-123\"\ntime -p claude --settings /tmp/corp.json \"$@\"\n")
+		timePEnv := writeScript(t, filepath.Join(binDir, "time-p-env"), "#!/bin/sh\nexport OPENAI_API_KEY=\"sk-priv-timepenv-123\"\ntime -p env OPENAI_BASE_URL=\"http://127.0.0.1:9601/v1\" codex \"$@\"\n")
+		nohupDashEnv := writeScript(t, filepath.Join(binDir, "nohup-dash-env"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-nohup-123\"\nnohup -- env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8604\" claude \"$@\"\n")
+		builtinEval := writeScript(t, filepath.Join(binDir, "builtin-eval"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-builtineval-123\"\nbuiltin -- eval \"export ANTHROPIC_BASE_URL=http://127.0.0.1:8605\"\nexec claude \"$@\"\n")
+		builtinExecSet := writeScript(t, filepath.Join(binDir, "builtin-exec-set"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-builtinexec-123\"\nbuiltin -- exec claude --settings /tmp/corp.json \"$@\"\n")
+		leadingAssignCmdP := writeScript(t, filepath.Join(binDir, "leading-assign-cmdp"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-leadcmdp-123\"\nANTHROPIC_BASE_URL=\"http://127.0.0.1:8606\" command -p claude \"$@\"\n")
+		preFlagEnvAssign := writeScript(t, filepath.Join(binDir, "preflag-env-assign"), "#!/bin/sh\nexport ANTHROPIC_API_KEY=\"sk-priv-preflag-123\"\nexec env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8607\" env -u FOO claude \"$@\"\n")
+		unflaggedExecEnv := writeScript(t, filepath.Join(binDir, "unflagged-exec-env"), "#!/bin/sh\nexec env ANTHROPIC_BASE_URL=\"http://127.0.0.1:8608\" ANTHROPIC_AUTH_TOKEN=\"tok-unflagged-123\" claude \"$@\"\n")
+
+		// Direct wrapperEnvVars state checks.
+		if got := wrapperEnvVars(cmdPEnv); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("cmd-p-env = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(cmdPSettings); !got.claudeSettingsOverride || !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("cmd-p-settings = %+v, want claudeSettingsOverride and unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(cmdPCodexP); !got.codexRoutingArgs {
+			t.Fatalf("cmd-p-codex-p = %+v, want codexRoutingArgs", got)
+		}
+		if got := wrapperEnvVars(cmdPChain); !got.isUnknown("ANTHROPIC_BASE_URL") || !got.isUnknown("CLAUDE_CONFIG_DIR") {
+			t.Fatalf("cmd-p-chain = %+v, want all routing vars unknown", got)
+		}
+		if got := wrapperEnvVars(cmdVThenCmdP); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("cmd-v-then-cmd-p = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(sudoClusterArg); !got.isUnknown("OPENAI_BASE_URL") || !got.codexRoutingArgs {
+			t.Fatalf("sudo-cluster-arg = %+v, want unknown OPENAI_BASE_URL and codexRoutingArgs", got)
+		}
+		if got := wrapperEnvVars(doasUSettings); !got.isUnknown("ANTHROPIC_BASE_URL") || !got.claudeSettingsOverride {
+			t.Fatalf("doas-u-settings = %+v, want unknown ANTHROPIC_BASE_URL and claudeSettingsOverride", got)
+		}
+		if got := wrapperEnvVars(timePSettings); !got.claudeSettingsOverride || !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("time-p-settings = %+v, want claudeSettingsOverride and unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(timePEnv); !got.isUnknown("OPENAI_BASE_URL") {
+			t.Fatalf("time-p-env = %+v, want unknown OPENAI_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(nohupDashEnv); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("nohup-dash-env = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(builtinEval); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("builtin-eval = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(builtinExecSet); !got.claudeSettingsOverride || !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("builtin-exec-set = %+v, want claudeSettingsOverride and unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(leadingAssignCmdP); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("leading-assign-cmdp = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		if got := wrapperEnvVars(preFlagEnvAssign); !got.isUnknown("ANTHROPIC_BASE_URL") {
+			t.Fatalf("preflag-env-assign = %+v, want unknown ANTHROPIC_BASE_URL", got)
+		}
+		for _, p := range []string{sudoEEnv, sudoBare, execSudoBare, doasBare} {
+			got := wrapperEnvVars(p)
+			for _, k := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+				if !got.isUnknown(k) {
+					t.Fatalf("%s = %+v, want %s marked unknown", filepath.Base(p), got, k)
+				}
+			}
+		}
+
+		writeProfiles(t, []profileSpec{
+			{"CmdPEnv", cmdPEnv, "claude", nil},
+			{"CmdPSettings", cmdPSettings, "claude", nil},
+			{"CmdPCodexP", cmdPCodexP, "codex", nil},
+			{"CmdPChain", cmdPChain, "claude", nil},
+			{"CmdVThenCmdP", cmdVThenCmdP, "claude", nil},
+			{"CmdVBenign", cmdVBenign, "claude", nil},
+			{"SudoEEnv", sudoEEnv, "claude", nil},
+			{"SudoBare", sudoBare, "claude", nil},
+			{"ExecSudoBare", execSudoBare, "claude", nil},
+			{"SudoClusterArg", sudoClusterArg, "codex", nil},
+			{"DoasBare", doasBare, "codex", nil},
+			{"DoasUSettings", doasUSettings, "claude", nil},
+			{"TimePSettings", timePSettings, "claude", nil},
+			{"TimePEnv", timePEnv, "codex", nil},
+			{"NohupDashEnv", nohupDashEnv, "claude", nil},
+			{"BuiltinEval", builtinEval, "claude", nil},
+			{"BuiltinExecSet", builtinExecSet, "claude", nil},
+			{"LeadingAssignCmdP", leadingAssignCmdP, "claude", nil},
+			{"PreFlagEnvAssign", preFlagEnvAssign, "claude", nil},
+			{"UnflaggedExecEnv", unflaggedExecEnv, "claude", nil},
+		})
+
+		for _, tc := range []struct{ engine, name string }{
+			{"claude", "CmdPEnv"},
+			{"claude", "CmdPSettings"},
+			{"codex", "CmdPCodexP"},
+			{"claude", "CmdPChain"},
+			{"claude", "CmdVThenCmdP"},
+			{"claude", "SudoEEnv"},
+			{"claude", "SudoBare"},
+			{"claude", "ExecSudoBare"},
+			{"codex", "SudoClusterArg"},
+			{"codex", "DoasBare"},
+			{"claude", "DoasUSettings"},
+			{"claude", "TimePSettings"},
+			{"codex", "TimePEnv"},
+			{"claude", "NohupDashEnv"},
+			{"claude", "BuiltinEval"},
+			{"claude", "BuiltinExecSet"},
+			{"claude", "LeadingAssignCmdP"},
+			{"claude", "PreFlagEnvAssign"},
+		} {
+			if ep, ok := ResolveSuggestionEndpoint(tc.engine, tc.name, ""); ok {
+				t.Fatalf("ResolveSuggestionEndpoint(%q, %q) leaked key to %+v, want ok=false", tc.engine, tc.name, ep)
+			}
+		}
+
+		// Positive regressions: query-only command -v/-V/-pv does NOT falsely poison
+		// routing vars, and unflagged exec env still expands and resolves cleanly.
+		ep, ok := ResolveSuggestionEndpoint("claude", "CmdVBenign", "")
+		if !ok || ep.URL != officialAnthropicMessagesEndpointURL || ep.APIKey != "sk-official-cmdv-123" {
+			t.Fatalf("CmdVBenign = (%v, %+v), want official Anthropic", ok, ep)
+		}
+		ep, ok = ResolveSuggestionEndpoint("claude", "UnflaggedExecEnv", "")
+		if !ok || ep.URL != "http://127.0.0.1:8608/v1/messages" || ep.AuthToken != "tok-unflagged-123" {
+			t.Fatalf("UnflaggedExecEnv = (%v, %+v), want custom 8608 endpoint", ok, ep)
 		}
 	})
 }

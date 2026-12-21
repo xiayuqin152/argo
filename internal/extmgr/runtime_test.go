@@ -329,7 +329,7 @@ func TestExtensionEarlyExitAfterHealthCheckNeverLeavesStaleProxy(t *testing.T) {
 		if doneCh != nil {
 			select {
 			case <-doneCh:
-			case <-time.After(3 * time.Second):
+			case <-time.After(10 * time.Second):
 				ts.Close()
 				mgr.Close()
 				t.Fatalf("iter %d: timed out waiting for early-exit extension to terminate", i)

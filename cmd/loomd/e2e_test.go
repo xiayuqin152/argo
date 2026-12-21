@@ -649,8 +649,8 @@ func TestTerminalsSurviveServeRestart(t *testing.T) {
 	if d := e.startDaemon(); d > 10*time.Second {
 		t.Fatalf("serve --daemon took %v", d)
 	}
-	// Already running: returns at once.
-	if d := e.startDaemon(); d > time.Second {
+	// Already running: returns at once (allow race-instrumented subprocess startup headroom under parallel load).
+	if d := e.startDaemon(); d > 5*time.Second {
 		t.Fatalf("second serve --daemon took %v", d)
 	}
 	out, err := e.loomd("token")

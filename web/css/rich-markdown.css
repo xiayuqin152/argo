@@ -22,7 +22,7 @@
 .rmd-code-block pre { margin: 0; padding: 12px; white-space: pre-wrap; font: var(--fs-md)/1.65 var(--font-mono); }
 .rmd-document code { font-family: var(--font-mono); }
 .rmd-preserved { border-style: dashed; }
-.rmd-block-preview { padding: 12px; border-top: 1px solid var(--border); white-space: normal; overflow: auto; }
+.rmd-block-preview { padding: 12px; border-top: 1px solid var(--border); white-space: normal; overflow: auto; contain: layout paint; }
 .rmd-block-preview[hidden] { display: none; }
 .rmd-block-preview svg { display: block; max-width: 100%; height: auto; margin: auto; }
 .rmd-image { max-width: 100%; max-height: 500px; object-fit: contain; }

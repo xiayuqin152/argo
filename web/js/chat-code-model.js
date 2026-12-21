@@ -141,10 +141,11 @@ function cleanSvgStyleDeclarations(css) {
   for (;;) {
     const next = decodeCssEscapes(out)
       .replace(/@[A-Za-z_-][^{;]*(?:\{[^}]*\}|;|$)/g, ' ')
-      .replace(/expression\s*\([^)]*\)/gi, ' ')
+      .replace(/expression\s*\([^)]*(?:\)|$)/gi, ' ')
       .replace(/javascript\s*:/gi, ' ')
-      .replace(/(?:url|image-set|-webkit-image-set)\s*\(\s*(?!['"]?#[A-Za-z0-9_.:-]+['"]?\s*\))[^)]*\)/gi, 'none')
-      .replace(/position\s*:\s*(?:fixed|sticky)\b/gi, 'position: static')
+      .replace(/(?:-webkit-)?image-set\s*\([^);}]*(?:\)|(?=[;}])|$)/gi, 'none')
+      .replace(/url\s*\(\s*(?!['"]?#[A-Za-z0-9_.:-]+['"]?\s*\))[^);}]*(?:\)|(?=[;}])|$)/gi, 'none')
+      .replace(/\bposition\s*:[^;}]*/gi, 'position: static')
       .replace(/\/\*|\*\//g, ' ');
     if (next === out) break;
     out = next;

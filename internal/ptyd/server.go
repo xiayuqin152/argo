@@ -47,7 +47,7 @@ type Server struct {
 	mu        sync.Mutex
 	attachMu  sync.Mutex
 	terms     map[string]*terminal
-	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
+	creating  map[string]chan struct{} // in-flight creates; lookup(id) waits per-ID until registration & manifest flush finish
 	subs      map[chan Event]net.Conn
 	conns     map[net.Conn]struct{}
 	listener  net.Listener
@@ -1308,12 +1308,13 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		displayTitle = auto
 	}
 
-	// Initialize s.backend and register any viewer create barrier under a brief
+	// Initialize s.backend and register the per-ID create barrier under a brief
 	// s.mu critical section, then run backend.Start outside s.mu so slow
 	// herdr-core Start/Attach RPCs never stall concurrent list/get/screen/input
-	// requests. For viewer != nil, HoldStartGate keeps the child paused on the
-	// ahc-gate FIFO until s.terms[id] and readLoop are live; s.creating[id]
-	// synchronizes lookup(id) if FIFO creation falls back.
+	// requests. HoldStartGate is always enabled so the child stays paused on the
+	// ahc-gate FIFO until !s.closed is verified, s.terms[id] is registered,
+	// s.flushPersist() has flushed the manifest, and readLoop/waitLoop/inputLoop
+	// are live; s.creating[id] synchronizes lookup(id) if FIFO creation falls back.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -1328,14 +1329,11 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		s.backend = hcb
 	}
 	backend := s.backend
-	var createDone chan struct{}
-	if viewer != nil {
-		if s.creating == nil {
-			s.creating = map[string]chan struct{}{}
-		}
-		createDone = make(chan struct{})
-		s.creating[id] = createDone
+	if s.creating == nil {
+		s.creating = map[string]chan struct{}{}
 	}
+	createDone := make(chan struct{})
+	s.creating[id] = createDone
 	s.mu.Unlock()
 	defer func() {
 		if createDone != nil {
@@ -1361,7 +1359,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		Display:       spec.Display,
 		Agent:         spec.Agent,
 		LoginShell:    isLoginShell,
-		HoldStartGate: viewer != nil,
+		HoldStartGate: true,
 	})
 	if err != nil {
 		if trust != nil {

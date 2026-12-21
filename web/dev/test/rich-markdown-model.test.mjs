@@ -318,5 +318,62 @@ test('Markdown round trips and local editing', async (t) => {
     assert.equal(bqModel.doc.firstChild.type.name, 'source_block');
     const editedAfter = bqModel.serialize(replaceText(bqModel, 'After', 'After edited'));
     assert.equal(editedAfter, '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter edited\n');
+
+    // Clearing a Setext heading (`Title\n=====` or `Sub\n-----`) serializes as an empty ATX heading rather than orphaned `=====` or `-----`.
+    for (const [src, want] of [['Title\n=====\n\nBody\n', '#\n\nBody\n'], ['Sub\n-----\n\nBody\n', '##\n\nBody\n']]) {
+      const sm = parseRichMarkdown(src);
+      const hNode = sm.doc.firstChild;
+      const clearedDoc = sm.doc.copy(Fragment.fromArray([hNode.type.create(hNode.attrs, null), sm.doc.lastChild]));
+      assert.equal(sm.serialize(clearedDoc), want);
+    }
+
+    // Structural child edits inside a nested blockquote (`> > a\n> > b` adding a paragraph) preserve outer `> ` prefixes across all lines.
+    const nestedBqSrc = '> > line1\n>\n> tail\n';
+    const nestedBqModel = parseRichMarkdown(nestedBqSrc);
+    const outerBq = nestedBqModel.doc.firstChild;
+    const innerBq = outerBq.firstChild;
+    const expandedInner = innerBq.copy(Fragment.fromArray([innerBq.firstChild, richSchema.node('paragraph', null, richSchema.text('line2'))]));
+    const expandedOuter = outerBq.copy(Fragment.fromArray([expandedInner, outerBq.lastChild]));
+    const nestedOut = nestedBqModel.serialize(nestedBqModel.doc.copy(Fragment.from(expandedOuter)));
+    const reparsedNested = parseRichMarkdown(nestedOut);
+    assert.equal(reparsedNested.doc.childCount, 1, `all lines must remain inside outer blockquote: ${nestedOut}`);
+    assert.equal(reparsedNested.doc.firstChild.type.name, 'blockquote');
+
+    // Emptying a marked text span (`**bold**` -> ``) removes the mark cleanly instead of leaving orphaned `****`, and typing `]` inside `[link](url)` escapes `\]`.
+    const boldModel = parseRichMarkdown('keep **drop** end\n');
+    const boldState = EditorState.create({ doc: boldModel.doc });
+    const boldDeleted = boldState.tr.delete(6, 10).doc;
+    assert.equal(boldModel.serialize(boldDeleted), 'keep  end\n');
+    const linkModel = parseRichMarkdown('see [label](https://example.com) now\n');
+    const linkEdited = linkModel.serialize(replaceText(linkModel, 'label', 'a]b'));
+    assert.equal(parseRichMarkdown(linkEdited).doc.firstChild.textContent, 'see a]b now');
+
+    // New multi-paragraph item in ordered list (`10. `) widens continuation lines so the second paragraph stays inside the item.
+    const ordModel = parseRichMarkdown('9. nine\n');
+    const ordList = ordModel.doc.firstChild;
+    const newItem = richSchema.node('list_item', { checked: null }, [
+      richSchema.node('paragraph', null, richSchema.text('ten first')),
+      richSchema.node('paragraph', null, richSchema.text('ten second')),
+    ]);
+    const ordOut = ordModel.serialize(ordModel.doc.copy(Fragment.from(ordList.copy(Fragment.fromArray([ordList.firstChild, newItem])))));
+    const ordReparsed = parseRichMarkdown(ordOut);
+    assert.equal(ordReparsed.doc.childCount, 1, `second paragraph must stay inside item 10: ${ordOut}`);
+    assert.equal(ordReparsed.doc.firstChild.childCount, 2);
+
+    // Tab-delimited list marker (`-\tfirst`), mid-line block triggers (`#foo` -> `# foo`, `hello\n--x` -> `hello\n--`), and mark edge whitespace (`**a bold**` -> ` **bold**`) all preserve structure.
+    const tabModel = parseRichMarkdown('-\tfirst\n');
+    const tabList = tabModel.doc.firstChild;
+    const tabOut = tabModel.serialize(tabModel.doc.copy(Fragment.from(tabList.copy(Fragment.fromArray([tabList.firstChild, newItem])))));
+    assert.equal(parseRichMarkdown(tabOut).doc.childCount, 1, `tab-marker continuation stays inside item: ${tabOut}`);
+
+    for (const [src, needle, rep] of [['#foo\n', '#foo', '# foo'], ['-foo\n', '-foo', '- foo'], ['hello\n--x\n', '--x', '--']]) {
+      const m = parseRichMarkdown(src);
+      const out = m.serialize(replaceText(m, needle, rep));
+      assert.equal(parseRichMarkdown(out).doc.firstChild.type.name, 'paragraph', `${src.trim()} must remain paragraph: ${out}`);
+    }
+    const edgeBold = parseRichMarkdown('keep **a bold** end\n');
+    const edgeDeleted = EditorState.create({ doc: edgeBold.doc }).tr.delete(6, 7).doc;
+    const edgeOut = edgeBold.serialize(edgeDeleted);
+    assert.doesNotMatch(edgeOut, /\*\* bold\*\*/);
   });
 });
