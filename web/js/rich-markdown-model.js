@@ -296,13 +296,20 @@ export class MarkdownDocument {
         if (own) value = value.replace(/^(\d+[.)]|[-*+])([ \t]+)/, own[0]);
         if (indent && this._patchUsedCanonical.has(item)) value = value.replace(/\r?\n/g, this.eol + indent);
       } else {
+        const prefixCols = (s, startCol = 0) => {
+          let col = startCol;
+          for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
+          return col - startCol;
+        };
         const nextMarker = /^\d/.test(style) ? `${(node.attrs.order || 1) + i}${style.at(-1)}` : style;
         const nextPrefix = nextMarker + (marker?.[2] || ' ');
         const canon = this.canonical(item);
-        const oldWidth = (/^(?:\d+[.)]|[-*+])[ \t]+/.exec(canon)?.[0] || '').length;
-        const extra = nextPrefix.length > oldWidth ? ' '.repeat(nextPrefix.length - oldWidth) : '';
+        const oldPrefix = /^(?:\d+[.)]|[-*+])[ \t]+/.exec(canon)?.[0] || '';
+        const oldCols = prefixCols(oldPrefix, indent.length);
+        const nextCols = prefixCols(nextPrefix, indent.length);
+        const extra = nextCols > oldCols ? ' '.repeat(nextCols - oldCols) : '';
         value = canon.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextPrefix);
-        value = value.replace(/\r?\n/g, (m) => `${this.eol}${indent}${extra}`);
+        value = value.replace(/\r?\n/g, () => `${this.eol}${indent}${extra}`);
       }
       out += gap + value;
     }
@@ -372,10 +379,13 @@ export class MarkdownDocument {
       const raw = this.source.slice(a.position.start.offset, a.position.end.offset);
       let value = now.textBetween(0, now.size);
       const hasMarks = (old.firstChild?.marks?.length || 0) > 0;
-      if (hasMarks && /[[\]*_~`\\$<>]/.test(value)) continue;
+      if (hasMarks && (/[[\]*_~`\\$<>]/.test(value) || /^\s|\s$/.test(value))) continue;
       const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
-      const touchesLineStart = (span.from === 0 && from === 0) || (from > 0 && a.value[from - 1] === '\n') || value.includes('\n');
-      const blockTriggerAtLineStart = touchesLineStart && /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|>\s?|\d{1,9}[.)][ \t]|`{3,}|~{3,}|[-*_]{3,}[ \t]*$))/m.test(value);
+      const hasLineStart = span.from === 0 || a.value.includes('\n') || value.includes('\n');
+      const blockTriggerAtLineStart = hasLineStart && (
+        /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|>\s?|\d{1,9}[.)][ \t]|`{3,}|~{3,}|[-*_]{3,}[ \t]*$))/m.test(value)
+        || /\n {0,3}(?:=+|-+)[ \t]*$/m.test(value)
+      );
       if (!blockTriggerAtLineStart && raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
         const inserted = value.slice(from, newTo);
         // Give the serializer the surrounding word context: a space typed at

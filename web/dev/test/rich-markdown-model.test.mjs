@@ -359,5 +359,21 @@ test('Markdown round trips and local editing', async (t) => {
     const ordReparsed = parseRichMarkdown(ordOut);
     assert.equal(ordReparsed.doc.childCount, 1, `second paragraph must stay inside item 10: ${ordOut}`);
     assert.equal(ordReparsed.doc.firstChild.childCount, 2);
+
+    // Tab-delimited list marker (`-\tfirst`), mid-line block triggers (`#foo` -> `# foo`, `hello\n--x` -> `hello\n--`), and mark edge whitespace (`**a bold**` -> ` **bold**`) all preserve structure.
+    const tabModel = parseRichMarkdown('-\tfirst\n');
+    const tabList = tabModel.doc.firstChild;
+    const tabOut = tabModel.serialize(tabModel.doc.copy(Fragment.from(tabList.copy(Fragment.fromArray([tabList.firstChild, newItem])))));
+    assert.equal(parseRichMarkdown(tabOut).doc.childCount, 1, `tab-marker continuation stays inside item: ${tabOut}`);
+
+    for (const [src, needle, rep] of [['#foo\n', '#foo', '# foo'], ['-foo\n', '-foo', '- foo'], ['hello\n--x\n', '--x', '--']]) {
+      const m = parseRichMarkdown(src);
+      const out = m.serialize(replaceText(m, needle, rep));
+      assert.equal(parseRichMarkdown(out).doc.firstChild.type.name, 'paragraph', `${src.trim()} must remain paragraph: ${out}`);
+    }
+    const edgeBold = parseRichMarkdown('keep **a bold** end\n');
+    const edgeDeleted = EditorState.create({ doc: edgeBold.doc }).tr.delete(6, 7).doc;
+    const edgeOut = edgeBold.serialize(edgeDeleted);
+    assert.doesNotMatch(edgeOut, /\*\* bold\*\*/);
   });
 });
