@@ -1213,7 +1213,86 @@ func (h *queueHub) writePTYWith(ctx context.Context, q *runQueue, t target, it q
 		}
 	}
 	q.doc.Notice = ""
+	if opt.modelSwitch == nil {
+		h.maybeWatchQueuedClaudeModelSwitch(t, it, q.doc.SubmittedAt)
+	}
 	return nil
+}
+
+func parseQueuedClaudeModelSwitch(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/model ") {
+		return "", false
+	}
+	id, err := validateSwitchModelID(strings.TrimPrefix(trimmed, "/model "))
+	if err != nil {
+		return "", false
+	}
+	return id, true
+}
+
+// maybeWatchQueuedClaudeModelSwitch spawns a bounded background watcher when a
+// managed Claude queued item with Source == "model" (e.g. ChatUI's
+// "本轮结束后切换" queue-slash) is delivered to the PTY. It reuses the same
+// Ph.drops() delay, lockSubmit, and origin/session/transcript safety guards as
+// confirmClaudeModelSwitch, syncing manifest.Profile and publishing agentEvent
+// once Claude records "Set model to".
+func (h *queueHub) maybeWatchQueuedClaudeModelSwitch(t target, it queueItem, submittedAt time.Time) {
+	if h == nil || h.s == nil || h.s.PTY == nil || t.engine != "claude" || t.info.ID == "" || t.run == "" {
+		return
+	}
+	if !it.Submit || it.Source != "model" || len(it.Images) > 0 {
+		return
+	}
+	modelID, ok := parseQueuedClaudeModelSwitch(it.Text)
+	if !ok {
+		return
+	}
+	wait := queuedModelSwitchWait
+	if modelSwitchWait < wait {
+		wait = modelSwitchWait
+	}
+	if wait <= 0 {
+		return
+	}
+	m, err := store.Manifest(t.run)
+	if err != nil {
+		return
+	}
+	origin, binding := managedBinding(m)
+	command := newModelSwitchTarget(origin, m.LaunchID, providers.RunTranscriptFor(m, binding))
+	command.submittedAt = submittedAt
+	if command.submittedAt.IsZero() {
+		command.submittedAt = time.Now()
+	}
+	s := h.s
+	run, termID, ws := t.run, t.info.ID, m.WorkspaceID
+	s.goBG(func() {
+		parent := s.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, wait)
+		defer cancel()
+		out, ok, cancelled := s.waitModelSwitchContext(ctx, termID, command, wait)
+		if cancelled || !ok {
+			return
+		}
+		if strings.HasPrefix(out, "Set model to") {
+			if err := s.syncManagedClaudeModel(run, modelID, command); err != nil {
+				if !errors.Is(err, errWakeOrigin) {
+					log.Printf("agent %s: sync queued model selection: %v", run, err)
+				}
+				return
+			}
+			if s.agents != nil {
+				s.agents.publish(agentEvent{Run: run, WS: ws})
+			}
+		}
+		if s.queue != nil {
+			s.queue.kick(run)
+		}
+	})
 }
 
 // The final check runs after Enter's own daemon handshake. A previously
@@ -1542,6 +1621,7 @@ func (h *queueHub) submitPasted(ctx context.Context, q *runQueue, t target, it q
 		}
 		return false, markMaybeSent(err)
 	}
+	h.maybeWatchQueuedClaudeModelSwitch(t, it, q.doc.SubmittedAt)
 	return false, nil
 }
 

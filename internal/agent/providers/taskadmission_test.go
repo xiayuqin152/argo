@@ -317,11 +317,11 @@ func TestTaskWaitQueueSampleDeadline(t *testing.T) {
 		case <-ctx.Done():
 			cancelled = true
 			return TaskUsage{}, ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 			return TaskUsage{CPU: 1, Mem: 1}, nil
 		}
 	}
-	_, err := WaitTaskResults([]string{"queued"}, 40*time.Millisecond)
+	_, err := WaitTaskResults([]string{"queued"}, 250*time.Millisecond)
 	cur := mustRead(t, "queued")
 	if !errors.Is(err, ErrWaitTimeout) || !cancelled || cur.Status != TaskQueued || cur.QueueReason != "" || cur.Dispatched != nil {
 		t.Fatalf("deadline during sample: wait=%v cancelled=%v status=%s reason=%s dispatched=%v", err, cancelled, cur.Status, cur.QueueReason, cur.Dispatched)

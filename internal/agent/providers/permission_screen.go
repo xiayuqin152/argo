@@ -75,15 +75,18 @@ func inputBoxBelow(rest []string) bool {
 	return false
 }
 
-// ClaudeMenu is the parsed question and numbered choices of an active Claude
-// Code terminal dialog (Yes/No confirmation, tool permission, or promptless
-// choice menu). Pressing byte('1' + index) selects that option directly.
+// ClaudeMenu is the parsed question and choices of an active Claude Code
+// terminal dialog (Yes/No confirmation, tool permission, unnumbered
+// hideIndexes:true choice menu, or promptless choice menu).
 type ClaudeMenu struct {
-	Prompt      string   `json:"prompt,omitempty"`
-	Detail      string   `json:"detail,omitempty"`
-	Options     []string `json:"options"`
-	Highlighted int      `json:"highlighted"`
-	Fingerprint string   `json:"fingerprint"`
+	Prompt         string   `json:"prompt,omitempty"`
+	Detail         string   `json:"detail,omitempty"`
+	Options        []string `json:"options"`
+	Highlighted    int      `json:"highlighted"`
+	Numbered       bool     `json:"numbered"`
+	NotAnsweredYet bool     `json:"notAnsweredYet,omitempty"`
+	NeedsDownArrow bool     `json:"needsDownArrow,omitempty"`
+	Fingerprint    string   `json:"fingerprint"`
 }
 
 func isDashedDivider(row string) bool {
@@ -108,23 +111,383 @@ func isCheckboxOption(label string) bool {
 		strings.HasPrefix(trimmed, "[X]") || strings.HasPrefix(trimmed, "☐") || strings.HasPrefix(trimmed, "☒")
 }
 
-// ClaudeDialogMenu parses the active Claude numbered menu at the bottom of the
-// terminal screen. Multi-select checkbox menus, multi-tab review screens and
-// menus with more than 9 options return false so they remain in the terminal.
+type menuFooterInfo struct {
+	active         bool
+	hasFooter      bool
+	notAnsweredYet bool
+	needsDownArrow bool
+}
+
+func isDialogFooterLine(norm string) bool {
+	return containsFoldASCII(norm, "enter to confirm") ||
+		containsFoldASCII(norm, "esc to cancel") ||
+		containsFoldASCII(norm, "not answered yet")
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
+}
+
+func hasEscFooterToken(norm string) bool {
+	for i := 0; i+3 <= len(norm); i++ {
+		if !equalFoldASCII(norm[i:i+3], "esc") {
+			continue
+		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(norm[:i])
+			if isWordRune(prev) {
+				continue
+			}
+		}
+		rest := norm[i+3:]
+		if rest == "" ||
+			equalFoldASCII(rest, " to") ||
+			hasPrefixFoldASCII(rest, " to ") ||
+			strings.HasPrefix(rest, " ·") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDialogFooterContinuation(norm string) bool {
+	return isDialogFooterLine(norm) ||
+		containsFoldASCII(norm, "wait a second") ||
+		containsFoldASCII(norm, "then press again") ||
+		containsFoldASCII(norm, "after a second") ||
+		containsFoldASCII(norm, "tab to amend") ||
+		containsFoldASCII(norm, "to navigate") ||
+		containsFoldASCII(norm, "to select") ||
+		containsFoldASCII(norm, "to cancel") ||
+		containsFoldASCII(norm, "to confirm") ||
+		hasEscFooterToken(norm) ||
+		strings.Contains(norm, "↓") ||
+		strings.Contains(norm, "↑")
+}
+
+func isEmptyClaudePromptRow(raw string) bool {
+	t := strings.Trim(raw, dialogTrimChars)
+	return t == "❯" || t == ">"
+}
+
+func emptyComposerBoxAt(rest []string, boxTop int) bool {
+	if boxTop < 0 || boxTop >= len(rest) || !isTopBoxBorder(rest[boxTop]) {
+		return false
+	}
+	sawEmptyPrompt := false
+	for k := boxTop + 1; k < len(rest); k++ {
+		raw := rest[k]
+		if isBoxBorder(raw) {
+			return sawEmptyPrompt
+		}
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if isEmptyClaudePromptRow(raw) {
+			if sawEmptyPrompt {
+				return false
+			}
+			sawEmptyPrompt = true
+			continue
+		}
+		return false
+	}
+	return sawEmptyPrompt
+}
+
+func analyzeMenuBelow(rest []string) menuFooterInfo {
+	firstBox := -1
+	for i, l := range rest {
+		if isBoxBorder(l) || isTopBoxBorder(l) {
+			firstBox = i
+			break
+		}
+	}
+	if firstBox < 0 {
+		var parts []string
+		for _, l := range rest {
+			if norm := normalizeDialogLine(l); norm != "" {
+				parts = append(parts, norm)
+			}
+		}
+		joined := strings.Join(parts, " ")
+		if isModelSwitchReceipt(joined) {
+			return menuFooterInfo{}
+		}
+		return menuFooterInfo{
+			active:         true,
+			hasFooter:      isDialogFooterLine(joined),
+			notAnsweredYet: containsFoldASCII(joined, "not answered yet"),
+			needsDownArrow: containsFoldASCII(joined, "after a second") && strings.Contains(joined, "↓"),
+		}
+	}
+	var parts []string
+	nonBlank := 0
+	for _, l := range rest[:firstBox] {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		norm := normalizeDialogLine(l)
+		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(l, trimmed) || promptRow("❯>", strings.TrimLeft(l, dialogTrimChars)) {
+			return menuFooterInfo{}
+		}
+		if !isDialogFooterContinuation(norm) {
+			return menuFooterInfo{}
+		}
+		nonBlank++
+		if nonBlank > 3 {
+			return menuFooterInfo{}
+		}
+		parts = append(parts, norm)
+	}
+	joined := strings.Join(parts, " ")
+	if !isDialogFooterLine(joined) || !emptyComposerBoxAt(rest, firstBox) {
+		return menuFooterInfo{}
+	}
+	return menuFooterInfo{
+		active:         true,
+		hasFooter:      true,
+		notAnsweredYet: containsFoldASCII(joined, "not answered yet"),
+		needsDownArrow: containsFoldASCII(joined, "after a second") && strings.Contains(joined, "↓"),
+	}
+}
+
+func stripClaudeSelectionLabel(raw string) string {
+	trimmed := strings.TrimLeft(raw, dialogTrimChars)
+	r, size := utf8.DecodeRuneInString(trimmed)
+	if size == 0 || (r != '❯' && r != '>') {
+		return ""
+	}
+	return strings.TrimSpace(trimmed[size:])
+}
+
+func isClaudeBottomStatusRow(trimmed string) bool {
+	return isComposerStatusRow(trimmed) ||
+		containsFoldASCII(trimmed, "? for shortcuts") ||
+		containsFoldASCII(trimmed, "mode on") ||
+		containsFoldASCII(trimmed, "/effort") ||
+		strings.HasPrefix(trimmed, "⏸") ||
+		strings.HasPrefix(trimmed, "⏵")
+}
+
+func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted int, options []string, footer menuFooterInfo, ok bool) {
+	lastNonBlank := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			lastNonBlank = i
+			break
+		}
+	}
+	if lastNonBlank < 0 {
+		return 0, 0, 0, nil, menuFooterInfo{}, false
+	}
+
+	// Determine where the dialog footer block can end: either right before an
+	// empty hidesPrompt:false composer box, or at the bottom of the screen.
+	footerLimit := lastNonBlank
+	for i := lastNonBlank; i >= max(0, lastNonBlank-8); i-- {
+		if isTopBoxBorder(lines[i]) && emptyComposerBoxAt(lines, i) {
+			footerLimit = i - 1
+			break
+		}
+	}
+	if footerLimit < 1 {
+		return 0, 0, 0, nil, menuFooterInfo{}, false
+	}
+
+	// Locate the active footer block ending at or right before footerLimit.
+	footerStart := -1
+	nonBlank := 0
+	for i := footerLimit; i >= max(0, footerLimit-5); i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			if footerStart >= 0 {
+				break
+			}
+			continue
+		}
+		if hasClaudeUnnumberedSelectionRow(lines[i]) {
+			break
+		}
+		norm := normalizeDialogLine(lines[i])
+		if isBoxBorder(lines[i]) || isTopBoxBorder(lines[i]) || isInterruptBanner(trimmed) ||
+			isModelSwitchReceipt(norm) || isClaudeTranscriptRow(lines[i], trimmed) {
+			break
+		}
+		if !isDialogFooterContinuation(norm) {
+			if footerStart < 0 && footerLimit == lastNonBlank && isClaudeBottomStatusRow(trimmed) {
+				continue
+			}
+			break
+		}
+		nonBlank++
+		if nonBlank > 3 {
+			break
+		}
+		footerStart = i
+	}
+	if footerStart <= 0 {
+		return 0, 0, 0, nil, menuFooterInfo{}, false
+	}
+	footer = analyzeMenuBelow(lines[footerStart:])
+	if !footer.active || !footer.hasFooter {
+		return 0, 0, 0, nil, menuFooterInfo{}, false
+	}
+
+	// Find the contiguous option block immediately above the footer.
+	optEnd := footerStart - 1
+	for optEnd >= 0 && strings.TrimSpace(lines[optEnd]) == "" {
+		optEnd--
+	}
+	optStart, highlighted, options, ok := parseUnnumberedOptionBlock(lines, 0, optEnd)
+	if !ok {
+		return 0, 0, 0, nil, menuFooterInfo{}, false
+	}
+	return optStart, optEnd + 1, highlighted, options, footer, true
+}
+
+func parseUnnumberedOptionBlock(lines []string, minStart, optEnd int) (optStart, highlighted int, options []string, ok bool) {
+	if optEnd < 1 || optEnd >= len(lines) {
+		return 0, 0, nil, false
+	}
+	floor := max(minStart, optEnd-14)
+	markedIdx := -1
+	baseIndent := 0
+	for k := optEnd; k >= floor; k-- {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) || isClaudeTranscriptRow(raw, trimmed) {
+			break
+		}
+		if hasClaudeUnnumberedSelectionRow(raw) {
+			if markedIdx >= 0 {
+				return 0, 0, nil, false
+			}
+			markedIdx = k
+			baseIndent = leadingDialogIndent(raw)
+			continue
+		}
+		if markedIdx >= 0 && leadingDialogIndent(raw) < baseIndent+2 {
+			break
+		}
+	}
+	if markedIdx < 0 {
+		return 0, 0, nil, false
+	}
+
+	// Every row below markedIdx through optEnd must be an indented sibling or continuation.
+	for k := markedIdx + 1; k <= optEnd; k++ {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) ||
+			isClaudeTranscriptRow(raw, trimmed) || leadingDialogIndent(raw) < baseIndent+2 {
+			return 0, 0, nil, false
+		}
+	}
+	// Walk upward above markedIdx while rows are indented siblings/continuations.
+	optStart = markedIdx
+	for k := markedIdx - 1; k >= floor; k-- {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) ||
+			isClaudeTranscriptRow(raw, trimmed) || leadingDialogIndent(raw) < baseIndent+2 {
+			break
+		}
+		optStart = k
+	}
+
+	for j := optStart; j <= optEnd; j++ {
+		raw := lines[j]
+		if j == markedIdx {
+			highlighted = len(options)
+			options = append(options, stripClaudeSelectionLabel(raw))
+			continue
+		}
+		indent := leadingDialogIndent(raw)
+		row := strings.TrimSpace(raw)
+		if len(options) > 0 && indent >= baseIndent+4 {
+			options[len(options)-1] += " " + row
+		} else {
+			options = append(options, row)
+		}
+	}
+	if len(options) < 2 {
+		return 0, 0, nil, false
+	}
+	return optStart, highlighted, options, true
+}
+
+func hasQuestionHeadingAbove(lines []string, menuStart int, prompt string) bool {
+	if strings.Contains(prompt, "?") {
+		return true
+	}
+	blanks := 0
+	for k := menuStart - 1; k >= max(0, menuStart-10); k-- {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
+		if trimmed == "" {
+			blanks++
+			if blanks > 2 {
+				break
+			}
+			continue
+		}
+		if isDashedDivider(trimmed) || isBoxBorder(raw) || isTopBoxBorder(raw) ||
+			strings.HasPrefix(strings.TrimSpace(raw), "❯") || strings.HasPrefix(strings.TrimSpace(raw), "●") {
+			break
+		}
+		if strings.Contains(trimmed, "?") {
+			return true
+		}
+	}
+	return false
+}
+
+// ClaudeDialogMenu parses the active Claude numbered or unnumbered
+// (hideIndexes:true) menu at the bottom of the terminal screen. Multi-select
+// checkbox menus, multi-tab review screens and menus with more than 9 options
+// return false so they remain in the terminal.
 func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	menuStart, menuEnd := -1, -1
+	var footer menuFooterInfo
+	numbered := true
+	var options []string
+	highlighted := 0
+
 	for i := 0; i < len(lines); i++ {
 		end, ok := highlightedMenu(lines, i)
 		if !ok {
 			continue
 		}
-		if !inputBoxBelow(lines[end:]) {
-			menuStart, menuEnd = i, end
+		if info := analyzeMenuBelow(lines[end:]); info.active {
+			menuStart, menuEnd, footer = i, end, info
 		}
 		i = end - 1
 	}
-	if menuStart < 0 {
-		return ClaudeMenu{}, false
+
+	if menuStart >= 0 {
+		for j := menuStart; j < menuEnd; j++ {
+			raw := lines[j]
+			row := strings.TrimSpace(raw)
+			m := claudeMenuOption.FindStringSubmatch(row)
+			if m != nil {
+				if m[1] != "" {
+					highlighted = len(options)
+				}
+				label := strings.TrimSpace(row[len(m[0]):])
+				options = append(options, label)
+			} else if len(options) > 0 && row != "" && strings.HasPrefix(raw, "     ") {
+				options[len(options)-1] += " " + row
+			}
+		}
+	} else {
+		var ok bool
+		menuStart, menuEnd, highlighted, options, footer, ok = findUnnumberedClaudeMenu(lines)
+		if !ok {
+			return ClaudeMenu{}, false
+		}
+		numbered = false
 	}
 
 	// Reject multi-question tab bars ("← ☐ ... Submit →") which need per-tab state.
@@ -135,22 +498,6 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 		}
 	}
 
-	var options []string
-	highlighted := 0
-	for j := menuStart; j < menuEnd; j++ {
-		raw := lines[j]
-		row := strings.TrimSpace(raw)
-		m := claudeMenuOption.FindStringSubmatch(row)
-		if m != nil {
-			if m[1] != "" {
-				highlighted = len(options)
-			}
-			label := strings.TrimSpace(row[len(m[0]):])
-			options = append(options, label)
-		} else if len(options) > 0 && row != "" && strings.HasPrefix(raw, "     ") {
-			options[len(options)-1] += " " + row
-		}
-	}
 	if len(options) > 9 {
 		return ClaudeMenu{}, false
 	}
@@ -166,7 +513,10 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 		return ClaudeMenu{}, false
 	}
 	if highlighted >= len(options) {
-		highlighted = 0
+		if !numbered {
+			return ClaudeMenu{}, false
+		}
+		highlighted = -1
 	}
 
 	// Extract the prompt and optional detail block above menuStart.
@@ -191,6 +541,9 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 		promptLines = append([]string{trimmed}, promptLines...)
 	}
 	prompt := strings.Join(promptLines, " ")
+	if !numbered && !hasQuestionHeadingAbove(lines, menuStart, prompt) {
+		return ClaudeMenu{}, false
+	}
 
 	var detail string
 	if dividerIdx > 0 {
@@ -226,10 +579,13 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	}
 	fp := hex.EncodeToString(h.Sum(nil))[:16]
 	return ClaudeMenu{
-		Prompt:      prompt,
-		Detail:      detail,
-		Options:     options,
-		Highlighted: highlighted,
-		Fingerprint: fp,
+		Prompt:         prompt,
+		Detail:         detail,
+		Options:        options,
+		Highlighted:    highlighted,
+		Numbered:       numbered,
+		NotAnsweredYet: footer.notAnsweredYet,
+		NeedsDownArrow: footer.needsDownArrow,
+		Fingerprint:    fp,
 	}, true
 }

@@ -6498,6 +6498,7 @@ export class AgentChat {
       if (!this.sameSession(context)) return;
       if (res?.switched === false) {
         this.notice.textContent = res.message ? `模型未切换：${res.message}` : `未能确认切换到 ${modelId}，请检查终端输出`;
+        this.showTerminalDialogCard({ message: res.message || `请在下方确认或取消切换到 ${modelId}` });
         restoreCommand();
         return;
       }
@@ -6653,11 +6654,17 @@ export class AgentChat {
     if (restoreFocus && !this.disposed) this.focus();
   }
   dismissInlineCard() {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     this.inlineCardHost.hidden = true;
     this.inlineCardHost.replaceChildren();
   }
   showInlineCard(kind, title, rows, actions = []) {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     const closeBtn = h('button.icon-btn.chat-inline-card-close', {
       type: 'button', 'aria-label': '关闭卡片', title: '关闭',
@@ -6735,7 +6742,7 @@ export class AgentChat {
   }
   showTerminalDialogCard({ command = '', message = '' } = {}) {
     const msg = message || '终端当前存在交互对话框，本次操作未自动切到终端。';
-    const goTermBtn = h('button.btn.sm.chat-inline-action', {
+    const makeGoTermBtn = () => h('button.btn.sm.chat-inline-action', {
       type: 'button',
       onclick: () => {
         this.dismissInlineCard();
@@ -6757,14 +6764,87 @@ export class AgentChat {
         this.setActive(false, true);
       },
     }, '切到终端操作');
-    const escBtn = h('button.btn.sm.chat-inline-action', {
+    const makeEscBtn = () => h('button.btn.sm.chat-inline-action', {
       type: 'button',
       onclick: () => { void this.cancelTerminalDialog(); },
     }, '发 Esc 取消');
     this.showInlineCard('terminal-dialog', '终端交互提示', [
       h('p.chat-inline-msg', msg),
-      h('div.chat-inline-acts', goTermBtn, escBtn),
+      h('div.chat-inline-acts', makeGoTermBtn(), makeEscBtn()),
     ]);
+    const canProbeDialog = !command
+      && typeof this.api?.terminalDialog === 'function'
+      && typeof this.api?.answerTerminalDialog === 'function'
+      && (!this.p?.hostID || this.p.hostID !== activeHostID() || typeof hasCap !== 'function' || hasCap(CAP.terminalDialog));
+    if (!canProbeDialog) return;
+    const context = this.sessionContext();
+    const ctl = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+    this.inlineDialogProbe = ctl;
+    const probeToken = this.inlineDialogToken;
+    Promise.resolve(this.api.terminalDialog(this.p.id, ctl.signal)).then((res) => {
+      if (this.inlineDialogProbe !== ctl) return;
+      this.inlineDialogProbe = null;
+      if (this.disposed || this.inlineDialogToken !== probeToken || this.inlineCardHost?.hidden || !this.sameSession(context)) return;
+      const menu = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
+      if (!menu) return;
+      const acts = h('div.chat-inline-acts');
+      const btns = [];
+      let busy = false;
+      const setBusy = (v) => { busy = v; for (const b of btns) b.disabled = v; };
+      menu.options.forEach((label, idx) => {
+        const tone = this.optionTone(label, idx);
+        const btn = h('button.btn.sm.chat-inline-action' + (tone === 'affirm' ? '.primary' : ''), {
+          type: 'button',
+          dataset: { askRole: 'opt', ...(tone ? { tone } : {}) },
+          onclick: async () => {
+            if (busy || !this.sameSession(context)) return;
+            setBusy(true);
+            try {
+              const ans = await this.api.answerTerminalDialog(this.p.id, {
+                ...(this.identity ? { target: this.identity } : {}),
+                fingerprint: menu.fingerprint,
+                index: idx,
+                label,
+              }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
+              if (!this.sameSession(context)) return;
+              if (!ans?.sent) throw new Error('终端未确认该选项，请检查终端');
+              this.dismissInlineCard();
+              this.notice.textContent = `已选择「${label}」`;
+              this.refreshTerminalCardAfterDialog(context);
+              this.poll();
+              if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') clearTimeout(this.inlineDialogPollTimer);
+              if (typeof setTimeout === 'function') {
+                this.inlineDialogPollTimer = setTimeout(() => {
+                  this.inlineDialogPollTimer = 0;
+                  if (!this.disposed && this.sameSession(context)) {
+                    bus.emit('agents-changed');
+                    this.poll();
+                  }
+                }, 400);
+              }
+            } catch (err) {
+              if (!this.sameSession(context)) return;
+              this.notice.textContent = `确认未发送：${err?.message || err}`;
+              setBusy(false);
+            }
+          },
+        }, label);
+        btns.push(btn);
+        acts.append(btn);
+      });
+      const escBtn = makeEscBtn();
+      const goBtn = makeGoTermBtn();
+      btns.push(escBtn);
+      acts.append(escBtn, goBtn);
+      const bodyNodes = [
+        h('p.chat-inline-msg', menu.prompt || msg),
+        ...(menu.detail ? [h('p.chat-inline-msg', menu.detail)] : []),
+        acts,
+      ];
+      this.showInlineCard('terminal-dialog', '终端确认选项', bodyNodes);
+    }, () => {
+      if (this.inlineDialogProbe === ctl) this.inlineDialogProbe = null;
+    });
   }
   async cancelTerminalDialog() {
     if (this.disposed || typeof this.api?.cancelTerminalDialog !== 'function') {
@@ -7082,6 +7162,8 @@ export class AgentChat {
     if (!saveDraft) this.dropDraft = true;
     this.cancelGhostProbe({ clearState: true });
     this.dialogProbe?.abort(); this.dialogProbe = null;
+    this.inlineDialogProbe?.abort?.(); this.inlineDialogProbe = null;
+    if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') { clearTimeout(this.inlineDialogPollTimer); this.inlineDialogPollTimer = 0; }
     if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
     if (this.localQueueTimer) { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
