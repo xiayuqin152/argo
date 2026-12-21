@@ -857,9 +857,11 @@ try {
   ok(await ev(`(() => {
     const groups = testPane.chat.el.querySelectorAll('.delegate-group');
     const summary = groups[groups.length - 1].querySelector('summary');
-    return summary.querySelector('.delegate-fraction').textContent === '4 项进行中'
-      && !summary.querySelector('.delegate-count').textContent && summary.textContent.includes('核对安装包签名');
-  })()`), '同一状态的子任务只报一次数量，保留当前进展');
+    return groups.length === 1
+      && summary.querySelector('.delegate-fraction').textContent === '1/6 完成'
+      && summary.querySelector('.delegate-count').textContent === '5 进行中'
+      && summary.textContent.includes('检查窗口恢复');
+  })()`), '跨轮子任务合并为底部单栏汇总，保留当前进展');
   const previewInRow = `(() => {
     const c = testPane.chat, bubble = c.receipts.querySelector('summary').getBoundingClientRect();
     const status = c.receiptStatus.getBoundingClientRect();
@@ -1032,10 +1034,10 @@ try {
     return kept && !active()?.open;
   })()`), '正在工作默认收起，追加步骤时保留手动展开或收起状态');
   await shot('progress');
-  ok(await ev(`testPane.chat.modelBtn.innerText.includes('gpt-6.2-sol') && testPane.chat.effortBtn.innerText.includes('超高')
+  ok(await ev(`testPane.chat.modelBtn.innerText.includes('gpt-6.2-sol') && testPane.chat.effortBtn.innerText.includes('xhigh')
     && testPane.chat.access.innerText.includes('完全自主') && testPane.chat.speed.innerText.includes('161 tok/s')
     && testPane.chat.firstToken.innerText.includes('7.5s')
-    && !testPane.chat.dock.innerText.includes('原生托管') && testPane.usageContext.innerText.includes('282k/1.02M')
+    && !testPane.chat.dock.innerText.includes('原生托管') && testPane.usageContext.textContent.includes('282k/1.02M')
     && testPane.chat.meta.contains(testPane.usageEl) && testPane.chat.meta.contains(testPane.dirEl)
     && !testPane.chat.keyboardHint.checkVisibility()`), '模型、强度、目录和上下文使用当前会话的数据');
   await ev(`testPane.chat.input.value = ''; testPane.chat.updateComposer(); 0`);
@@ -1057,7 +1059,7 @@ try {
       : bar.right - usage.right <= 12;
   })()`;
   ok(await ev(checkFooter), '目录靠左，上下文居中，实测速率与首字延迟靠右');
-  ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · 超高'
+  ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · xhigh'
     && testPane.chat.access.getAttribute('aria-label') === '启动权限 · 完全自主'`), '读屏可读出当前推理强度和权限');
   ok(await ev(`(() => {
     const all = [...${progress}];

@@ -142,7 +142,8 @@ func hasEscFooterToken(norm string) bool {
 		rest := norm[i+3:]
 		if rest == "" ||
 			equalFoldASCII(rest, " to") ||
-			hasPrefixFoldASCII(rest, " to ") ||
+			hasPrefixFoldASCII(rest, " to cancel") ||
+			hasPrefixFoldASCII(rest, " to close") ||
 			strings.HasPrefix(rest, " ·") {
 			return true
 		}
@@ -150,7 +151,32 @@ func hasEscFooterToken(norm string) bool {
 	return false
 }
 
+func hasDialogNavArrowToken(norm string) bool {
+	if strings.Contains(norm, "↑/↓") || strings.Contains(norm, "↓/↑") {
+		return true
+	}
+	for i := 0; i < len(norm); {
+		r, size := utf8.DecodeRuneInString(norm[i:])
+		i += size
+		if r != '↓' && r != '↑' {
+			continue
+		}
+		rest := strings.TrimLeft(norm[i:], " \t")
+		if rest == "" {
+			return true
+		}
+		nr, _ := utf8.DecodeRuneInString(rest)
+		if !unicode.IsDigit(nr) {
+			return true
+		}
+	}
+	return false
+}
+
 func isDialogFooterContinuation(norm string) bool {
+	if isInterruptBanner(norm) || isComposerStatusRow(norm) || containsFoldASCII(norm, "tokens") {
+		return false
+	}
 	return isDialogFooterLine(norm) ||
 		containsFoldASCII(norm, "wait a second") ||
 		containsFoldASCII(norm, "then press again") ||
@@ -161,8 +187,7 @@ func isDialogFooterContinuation(norm string) bool {
 		containsFoldASCII(norm, "to cancel") ||
 		containsFoldASCII(norm, "to confirm") ||
 		hasEscFooterToken(norm) ||
-		strings.Contains(norm, "↓") ||
-		strings.Contains(norm, "↑")
+		hasDialogNavArrowToken(norm)
 }
 
 func isEmptyClaudePromptRow(raw string) bool {
@@ -170,15 +195,53 @@ func isEmptyClaudePromptRow(raw string) bool {
 	return t == "❯" || t == ">"
 }
 
+func hasInvalidComposerBoxTail(tail []string) bool {
+	var tailParts []string
+	for _, raw := range tail {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := normalizeDialogLine(raw)
+		if isModelSwitchReceipt(norm) ||
+			isClaudeTranscriptRow(raw, trimmed) ||
+			isInterruptBanner(trimmed) ||
+			isComposerStatusRow(trimmed) ||
+			isBoxBorder(raw) ||
+			isTopBoxBorder(raw) ||
+			isDashedBorder(raw) ||
+			promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) ||
+			isSelectionChoiceRow(raw) ||
+			hasClaudeUnnumberedSelectionRow(raw) {
+			return true
+		}
+		if norm != "" {
+			tailParts = append(tailParts, norm)
+		}
+	}
+	if len(tailParts) > 0 {
+		joined := strings.Join(tailParts, " ")
+		if isModelSwitchReceipt(joined) || isInterruptBanner(joined) {
+			return true
+		}
+	}
+	return false
+}
+
 func emptyComposerBoxAt(rest []string, boxTop int) bool {
 	if boxTop < 0 || boxTop >= len(rest) || !isTopBoxBorder(rest[boxTop]) {
 		return false
 	}
+	if !ClaudeInputBoxEmptyWithDim(rest[boxTop:], nil) {
+		return false
+	}
 	sawEmptyPrompt := false
+	closeIdx := -1
 	for k := boxTop + 1; k < len(rest); k++ {
 		raw := rest[k]
 		if isBoxBorder(raw) {
-			return sawEmptyPrompt
+			closeIdx = k
+			break
 		}
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -192,7 +255,10 @@ func emptyComposerBoxAt(rest []string, boxTop int) bool {
 		}
 		return false
 	}
-	return sawEmptyPrompt
+	if !sawEmptyPrompt || closeIdx < 0 {
+		return false
+	}
+	return !hasInvalidComposerBoxTail(rest[closeIdx+1:])
 }
 
 func analyzeMenuBelow(rest []string) menuFooterInfo {
@@ -206,12 +272,23 @@ func analyzeMenuBelow(rest []string) menuFooterInfo {
 	if firstBox < 0 {
 		var parts []string
 		for _, l := range rest {
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" {
+				continue
+			}
+			if isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+				isClaudeTranscriptRow(l, trimmed) ||
+				promptRow("❯>", strings.TrimLeft(l, dialogTrimChars)) ||
+				hasClaudeUnnumberedSelectionRow(l) ||
+				isSelectionChoiceRow(l) {
+				return menuFooterInfo{}
+			}
 			if norm := normalizeDialogLine(l); norm != "" {
 				parts = append(parts, norm)
 			}
 		}
 		joined := strings.Join(parts, " ")
-		if isModelSwitchReceipt(joined) {
+		if isModelSwitchReceipt(joined) || isInterruptBanner(joined) {
 			return menuFooterInfo{}
 		}
 		return menuFooterInfo{
@@ -229,7 +306,11 @@ func analyzeMenuBelow(rest []string) menuFooterInfo {
 			continue
 		}
 		norm := normalizeDialogLine(l)
-		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(l, trimmed) || promptRow("❯>", strings.TrimLeft(l, dialogTrimChars)) {
+		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(l, trimmed) ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+			promptRow("❯>", strings.TrimLeft(l, dialogTrimChars)) ||
+			hasClaudeUnnumberedSelectionRow(l) ||
+			isSelectionChoiceRow(l) {
 			return menuFooterInfo{}
 		}
 		if !isDialogFooterContinuation(norm) {
@@ -242,7 +323,8 @@ func analyzeMenuBelow(rest []string) menuFooterInfo {
 		parts = append(parts, norm)
 	}
 	joined := strings.Join(parts, " ")
-	if !isDialogFooterLine(joined) || !emptyComposerBoxAt(rest, firstBox) {
+	if isModelSwitchReceipt(joined) || isInterruptBanner(joined) ||
+		!isDialogFooterLine(joined) || !emptyComposerBoxAt(rest, firstBox) {
 		return menuFooterInfo{}
 	}
 	return menuFooterInfo{
@@ -263,12 +345,21 @@ func stripClaudeSelectionLabel(raw string) string {
 }
 
 func isClaudeBottomStatusRow(trimmed string) bool {
-	return isComposerStatusRow(trimmed) ||
-		containsFoldASCII(trimmed, "? for shortcuts") ||
+	if trimmed == "" || isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+		isClaudeTranscriptRow(trimmed, trimmed) ||
+		promptRow("❯>", strings.TrimLeft(trimmed, dialogTrimChars)) ||
+		hasClaudeUnnumberedSelectionRow(trimmed) ||
+		isSelectionChoiceRow(trimmed) {
+		return false
+	}
+	return containsFoldASCII(trimmed, "? for shortcuts") ||
 		containsFoldASCII(trimmed, "mode on") ||
 		containsFoldASCII(trimmed, "/effort") ||
 		strings.HasPrefix(trimmed, "⏸") ||
-		strings.HasPrefix(trimmed, "⏵")
+		strings.HasPrefix(trimmed, "⏵") ||
+		strings.HasPrefix(trimmed, "○ ") ||
+		isWorkflowProgressRow(trimmed) ||
+		(strings.Contains(trimmed, "│") && !strings.HasPrefix(trimmed, "│") && !strings.HasSuffix(trimmed, "│"))
 }
 
 func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted int, options []string, footer menuFooterInfo, ok bool) {
@@ -312,7 +403,8 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		}
 		norm := normalizeDialogLine(lines[i])
 		if isBoxBorder(lines[i]) || isTopBoxBorder(lines[i]) || isInterruptBanner(trimmed) ||
-			isModelSwitchReceipt(norm) || isClaudeTranscriptRow(lines[i], trimmed) {
+			isComposerStatusRow(trimmed) || isModelSwitchReceipt(norm) ||
+			isClaudeTranscriptRow(lines[i], trimmed) {
 			break
 		}
 		if !isDialogFooterContinuation(norm) {

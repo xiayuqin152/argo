@@ -864,14 +864,26 @@ func TestMakeInstallReplacesByRename(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs make")
 	}
-	dir, data := t.TempDir(), t.TempDir()
+	dir, data, state := t.TempDir(), t.TempDir(), t.TempDir()
 	// Two `go test ./...` processes in one worktree share bin/ (loomd, the
 	// tailcat notices); the Makefile build+install must not run twice at once.
 	unlock := makeInstallLock(t)
 	defer unlock()
 	cmd := exec.Command("make", "-C", "../..", "install", "INSTALL_DIR="+dir, "GO="+goTool(t))
 	// The versioned copy goes to $XDG_DATA_HOME/loom/bin, never the real home.
-	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+data)
+	// Filter outer LOOM_*/ARGO_* runtime variables and isolate XDG_STATE_HOME so
+	// `bin/argo install` cannot inherit ambient Argo terminal/agent claims.
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "LOOM_") ||
+			(strings.HasPrefix(key, "ARGO_") && key != "ARGO_BUILD_HOME") ||
+			key == "XDG_DATA_HOME" || key == "XDG_STATE_HOME" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "XDG_DATA_HOME="+data, "XDG_STATE_HOME="+state)
 	runOutsideInheritedTermScopeForTest(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("make install: %v %s", err, out)

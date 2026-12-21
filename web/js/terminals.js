@@ -6305,10 +6305,30 @@ function focusActive({ owner } = {}) {
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;
-  const p = panes.get(tab.focus || leafKeys(tab.tree)[0]);
+  const redirectPreviewPair = (pane) => {
+    if (pane?.kind === 'browser' && pane.compact && !pane.st?.detached && pane.st?.terminal
+      && tab.tree?.d === 'h' && tab.tree.a?.k === 'terminal' && tab.tree.a.id === pane.st.terminal
+      && tab.tree.b?.k === 'browser' && tab.tree.b.id === pane.id
+      && (typeof zoomKey !== 'function' || zoomKey(tab) !== pane.key)) {
+      const tp = panes.get(termKey(pane.st.terminal));
+      const canPreview = pane.isPreviewing?.()
+        || ((!pane.started || pane._updateDirty) && typeof app !== 'undefined' && app?.settings?.workspaceMode === 'session' && app?.settings?.browserPreview !== false && !!tp?.chat?.active);
+      if (tp && (typeof isFloating !== 'function' || !isFloating(tp)) && canPreview) {
+        if (typeof onFocus === 'function') onFocus(tp.key);
+        else tab.focus = tp.key;
+        return tp;
+      }
+    }
+    return pane;
+  };
+  let p = redirectPreviewPair(panes.get(tab.focus || leafKeys(tab.tree)[0]));
   // A double-click's first click schedules this; the rename input or any
   // other control that takes focus in between wins over this stale request.
-  focusNextFrame(() => p?.focus(), { owner, valid: () => !!p?.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  focusNextFrame(() => {
+    const target = redirectPreviewPair(p);
+    if (target !== p && (!target?.el?.isConnected || target.ctx !== cur() || T()?.active !== tab.id)) return;
+    target?.focus();
+  }, { owner, valid: () => !!p?.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
   return true;
 }
 export const focusCurrent = () => focusActive();

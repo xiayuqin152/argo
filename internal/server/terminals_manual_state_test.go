@@ -149,13 +149,16 @@ func TestManualTerminalStateRules(t *testing.T) {
 	question := done
 	question.Agents = []model.Agent{done.Agents[0].Clone()}
 	question.Agents[0].Entries = []model.Entry{{Role: "assistant", Text: "是否同意终止？", Time: at(-10 * time.Second)}}
-	check("unanswered final question", question, bell, state.Waiting, "等你回答")
+	gotPlain, plainAsk := manualTerminalState(question, providers.ManualSession{}, bell, termSignals{}, generic(bell), now)
+	if gotPlain.State != state.Waiting || gotPlain.StateText != "等你回答" || plainAsk == nil || plainAsk.Text != "是否同意终止？" || !plainAsk.PlainText {
+		t.Fatalf("unanswered final question: %+v %+v", gotPlain, plainAsk)
+	}
 	question.Agents[0].Interrupted = true
 	check("interrupted final question", question, bell, state.Done, "已中断")
 	check("no turn yet", model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Unknown}}}, bell, state.Done, "已完成")
 	asked := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Active, StatusAt: at(-time.Second), Ask: &model.Ask{Kind: "question", Text: "继续吗？", Options: []string{"是", "否"}, At: at(-time.Second)}}}}
 	got, ask := manualTerminalState(asked, providers.ManualSession{}, ptyd.Info{}, termSignals{}, terminalState{}, now)
-	if got.State != state.Waiting || ask == nil || ask.Text != "继续吗？" || len(ask.Options) != 2 {
+	if got.State != state.Waiting || ask == nil || ask.Text != "继续吗？" || len(ask.Options) != 2 || ask.PlainText {
 		t.Fatalf("ask: %+v %+v", got, ask)
 	}
 	failed := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Failed, Upstream: true, StatusAt: at(-time.Second)}}}

@@ -4018,6 +4018,12 @@ export class AgentChat {
     }
     block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, goLabel));
   }
+  isPlainTextAsk(card = this.currentCard()) {
+    if (this.p?.agent?.run || !card?.ask || card.ask.kind !== 'question') return false;
+    if (card.ask.plainText === true) return true;
+    if (card.ask.plainText === false) return false;
+    return !card.ask.questionID && !(Array.isArray(card.ask.options) && card.ask.options.length);
+  }
   renderQuestion() {
     this.syncRun();
     if (!this.canRender()) return;
@@ -4026,11 +4032,13 @@ export class AgentChat {
     this.renderRun(card);
     this.updateDeliveryControls(card);
     const waiting = card?.state === 'waiting' && (!this.isDead() || card.ask?.kind !== 'permission');
-    const ask = waiting ? card.ask : null;
-    this.syncScreenDialogProbe(card, ask);
+    const rawAsk = waiting ? card.ask : null;
+    this.syncScreenDialogProbe(card, rawAsk);
     const screenMenu = waiting && !this.isDead() ? this.screenDialog : null;
+    const plainTextAsk = waiting && !screenMenu && this.isPlainTextAsk(card);
+    const ask = plainTextAsk ? null : rawAsk;
     if (!ask) {
-      if (waiting && !this.isDead()) {
+      if (waiting && !plainTextAsk && !this.isDead()) {
         const activity = screenMenu?.prompt || card.activity || '终端中存在待确认的弹窗或提示，回答或关闭后将继续运行。';
         const canEsc = typeof this.api?.cancelTerminalDialog === 'function';
         const key = JSON.stringify(['waiting-fallback', this.identityKey, this.p.agent?.run || '', activity, canEsc, screenMenu, this.answeredDialogFp || '']);
@@ -4078,10 +4086,14 @@ export class AgentChat {
         );
         return;
       }
-      if (this.askKey === 'empty') return;
+      if (this.askKey === 'empty') {
+        if (plainTextAsk) this.syncGhostSuggestionProbe?.(card);
+        return;
+      }
       this.askKey = 'empty';
       this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
       if (this.cards.children?.length) this.cards.replaceChildren();
+      if (plainTextAsk) this.syncGhostSuggestionProbe?.(card);
       return;
     }
     const answered = ask?.questionID && (ask.questionID === this.answeredQuestion || ask.questionID === this.answeredReviewID);
@@ -6873,6 +6885,7 @@ export class AgentChat {
     return false;
   }
   isGhostVisible(card = this.currentCard()) {
+    const plainTextWaiting = card?.state === 'waiting' && this.isPlainTextAsk?.(card) && !this.screenDialog;
     return !!(
       this.active && !this.disposed && this.ghostOverlay
       && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
@@ -6881,8 +6894,8 @@ export class AgentChat {
       && !this.ime?.composing
       && !this.slashMenuOpen && !this.effortOpen
       && !(this.input?.value?.length > 0) && !(this.attachments?.length > 0)
-      && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error'
-      && !card?.compacting && !card?.ask && !this.screenDialog
+      && card?.state !== 'working' && (card?.state !== 'waiting' || plainTextWaiting) && card?.state !== 'error'
+      && !card?.compacting && (!card?.ask || plainTextWaiting) && !this.screenDialog
       && !this.hasPendingApproval()
       && (this.runStatus ? this.runStatus.hidden : true)
     );
@@ -7070,8 +7083,9 @@ export class AgentChat {
   }
   syncGhostSuggestionProbe(card = this.currentCard()) {
     const engine = this.currentEngine();
+    const plainTextWaiting = this.isPlainTextAsk?.(card) && !this.screenDialog;
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
-      || card?.state === 'unread-done' || card?.lastReply || card?.reply);
+      || card?.state === 'unread-done' || card?.lastReply || card?.reply || plainTextWaiting);
     const eligible = this.active && this.visible !== false && !this.disposed && !this.ghostUnsupported
       && this.supportsTerminalSuggestion()
       && (typeof document === 'undefined' || !document.hidden)
@@ -7081,11 +7095,11 @@ export class AgentChat {
       && !!this.p?.id
       && (engine === 'claude' || engine === 'codex')
       && hasHistory
-      && card?.state !== 'working' && card?.state !== 'waiting' && card?.state !== 'error'
-      && !card?.compacting && !card?.ask && !this.screenDialog
+      && card?.state !== 'working' && (card?.state !== 'waiting' || plainTextWaiting) && card?.state !== 'error'
+      && !card?.compacting && (!card?.ask || plainTextWaiting) && !this.screenDialog
       && (this.runStatus ? this.runStatus.hidden : true);
     if (!eligible) {
-      this.cancelGhostProbe({ clearState: card?.state === 'working' || card?.state === 'waiting' || this.isDead() || !this.identity && !this.unboundWritable });
+      this.cancelGhostProbe({ clearState: card?.state === 'working' || (card?.state === 'waiting' && !plainTextWaiting) || this.isDead() || !this.identity && !this.unboundWritable });
       return;
     }
     const stintKey = this.computeGhostStintKey(card);

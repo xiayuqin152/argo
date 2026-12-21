@@ -414,7 +414,7 @@ func manualTerminalState(snap model.Snapshot, session providers.ManualSession, i
 	}
 	if !native.Interrupted {
 		if question := endsAsking(lead); question != "" {
-			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: native.At, Attention: 5}, &unmanagedAsk{Kind: "question", Text: question}
+			return terminalState{State: state.Waiting, StateText: "等你回答", StateAt: native.At, Attention: 5}, &unmanagedAsk{Kind: "question", Text: question, PlainText: true}
 		}
 	}
 	return terminalState{State: state.Done, StateText: state.Text(native), StateAt: native.At}, nil

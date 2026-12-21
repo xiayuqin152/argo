@@ -378,4 +378,606 @@ func TestClaudeDialogMenuUnnumberedHidesPromptAndPhDrops(t *testing.T) {
 			t.Fatalf("stale unnumbered menu with trailing description prose parsed: %+v", bad)
 		}
 	})
+
+	t.Run("rejects_running_turn_spinner_below_historical_indented_rows", func(t *testing.T) {
+		if hasEscFooterToken("✳ Thinking… (esc to interrupt)") {
+			t.Fatal("hasEscFooterToken matched running-turn interrupt banner")
+		}
+		if !hasEscFooterToken("Esc") || !hasEscFooterToken("Esc to") ||
+			!hasEscFooterToken("Esc to cancel") || !hasEscFooterToken("Esc to close") ||
+			!hasEscFooterToken("Esc · Tab to amend") {
+			t.Fatal("hasEscFooterToken rejected valid cancel/close footer token")
+		}
+		if isDialogFooterContinuation("✳ Thinking… (esc to interrupt)") ||
+			isDialogFooterContinuation("✳ Thinking… (1s · ↓ 20 tokens · esc to interrupt)") {
+			t.Fatal("isDialogFooterContinuation matched running-turn interrupt banner")
+		}
+
+		spinnerCases := []struct {
+			name  string
+			lines []string
+		}{
+			{
+				name: "unnumbered_indented_rows_above_spinner",
+				lines: []string{
+					"Which option should we pick?",
+					"❯ Historical option A",
+					"  Historical option B",
+					"✳ Thinking… (esc to interrupt)",
+				},
+			},
+			{
+				name: "unnumbered_indented_rows_with_footer_above_spinner",
+				lines: []string{
+					"Opus now runs on usage credits. Switch models?",
+					"❯ Continue with usage credits",
+					"  Stay on Sonnet",
+					"Enter to confirm · Esc to cancel",
+					"✳ Thinking… (esc to interrupt)",
+				},
+			},
+			{
+				name: "numbered_historical_menu_above_spinner_and_empty_composer",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✳ Thinking… (1s · ↓ 20 tokens · esc to interrupt)",
+					rule,
+					"❯ ",
+					rule,
+				},
+			},
+			{
+				name: "numbered_historical_menu_above_empty_composer_and_interrupt_status_row",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"  ⏸ manual mode on · esc to interrupt · ← for agents",
+				},
+			},
+		}
+		for _, tc := range spinnerCases {
+			if m, ok := ClaudeDialogMenu(tc.lines); ok {
+				t.Errorf("%s: unexpectedly parsed menu %+v", tc.name, m)
+			}
+		}
+	})
+
+	t.Run("rejects_historical_menu_with_empty_composer_then_transcript_or_receipt", func(t *testing.T) {
+		trailingCases := []struct {
+			name  string
+			lines []string
+		}{
+			{
+				name: "numbered_empty_box_then_transcript_output",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"● Done with the previous turn.",
+				},
+			},
+			{
+				name: "numbered_empty_box_then_model_switch_receipt",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"Set model to claude-sonnet-4-6 for this session only",
+				},
+			},
+			{
+				name: "unnumbered_empty_box_then_transcript_output",
+				lines: []string{
+					"Opus now runs on usage credits. Switch models?",
+					"❯ Continue with usage credits",
+					"  Stay on Sonnet",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"● Continuing with Sonnet.",
+					"  ? for shortcuts",
+				},
+			},
+			{
+				name: "unnumbered_empty_box_then_model_switch_receipt",
+				lines: []string{
+					"Opus now runs on usage credits. Switch models?",
+					"❯ Continue with usage credits",
+					"  Stay on Sonnet",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"Set model to claude-opus-4-6 for this session only",
+					"  ? for shortcuts",
+				},
+			},
+			{
+				name: "numbered_empty_box_then_second_box_border",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					rule,
+				},
+			},
+		}
+		for _, tc := range trailingCases {
+			if m, ok := ClaudeDialogMenu(tc.lines); ok {
+				t.Errorf("%s: unexpectedly parsed menu %+v", tc.name, m)
+			}
+		}
+	})
+
+	t.Run("accepts_hides_prompt_false_menu_above_empty_composer_and_bottom_status_row", func(t *testing.T) {
+		numbered := []string{
+			"Switch model?",
+			"❯ 1. Yes, switch to claude-sonnet-4-6",
+			"  2. No, go back",
+			"Enter to confirm · Esc to cancel",
+			rule,
+			"❯ ",
+			rule,
+			"  ⏸ manual mode on · ? for shortcuts",
+		}
+		m, ok := ClaudeDialogMenu(numbered)
+		if !ok || !m.Numbered || m.Prompt != "Switch model?" || len(m.Options) != 2 || m.Highlighted != 0 {
+			t.Fatalf("hidesPrompt:false numbered with status row = (%+v, %v)", m, ok)
+		}
+
+		unnumbered := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+			rule,
+			"❯ ",
+			rule,
+			"  ? for shortcuts",
+		}
+		mu, ok := ClaudeDialogMenu(unnumbered)
+		if !ok || mu.Numbered || len(mu.Options) != 2 || mu.Highlighted != 0 ||
+			mu.Options[0] != "Continue with usage credits" || mu.Options[1] != "Stay on Sonnet" {
+			t.Fatalf("hidesPrompt:false unnumbered with status row = (%+v, %v)", mu, ok)
+		}
+
+		numberedStatusLine := []string{
+			"Switch model?",
+			"❯ 1. Yes, switch to claude-sonnet-4-6",
+			"  2. No, go back",
+			"Enter to confirm · Esc to cancel",
+			rule,
+			"❯ ",
+			rule,
+			"  MYCC01 claude-opus-4-6 │ CTX ░░░░░░░░ 0%/500k │ $0.0000 │ ⚡BYPASS",
+			"  ○ my-workflow 1/3 · 17m17s",
+		}
+		ms, ok := ClaudeDialogMenu(numberedStatusLine)
+		if !ok || !ms.Numbered || ms.Prompt != "Switch model?" || len(ms.Options) != 2 || ms.Highlighted != 0 {
+			t.Fatalf("hidesPrompt:false numbered with statusLine + workflow row = (%+v, %v)", ms, ok)
+		}
+
+		unnumberedStatusLine := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+			rule,
+			"❯ ",
+			rule,
+			"  MYCC01 claude-opus-4-6 │ CTX ░░░░░░░░ 0%/500k │ $0.0000 │ ⚡BYPASS",
+			"  ○ my-workflow 1/3 · 17m17s",
+		}
+		mus, ok := ClaudeDialogMenu(unnumberedStatusLine)
+		if !ok || mus.Numbered || len(mus.Options) != 2 || mus.Highlighted != 0 {
+			t.Fatalf("hidesPrompt:false unnumbered with statusLine + workflow row = (%+v, %v)", mus, ok)
+		}
+
+		unnumberedNoBoxStatusLine := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+			"  MYCC01 claude-opus-4-6 │ CTX ░░░░░░░░ 0%/500k │ $0.0000 │ ⚡BYPASS",
+			"  ○ my-workflow 1/3 · 17m17s",
+		}
+		munb, ok := ClaudeDialogMenu(unnumberedNoBoxStatusLine)
+		if !ok || munb.Numbered || len(munb.Options) != 2 || munb.Highlighted != 0 {
+			t.Fatalf("unnumbered no-box with statusLine + workflow row = (%+v, %v)", munb, ok)
+		}
+	})
+
+	t.Run("bottom_status_row_and_footer_continuation_filters", func(t *testing.T) {
+		for _, bad := range []string{
+			"",
+			"⏸ manual mode on · esc to interrupt · ← for agents",
+			"✳ Thinking… (esc to interrupt)",
+			"Working…",
+			"Thinking…",
+			"● Running 1 shell command…",
+			"│ Added description │",
+		} {
+			if isClaudeBottomStatusRow(bad) {
+				t.Errorf("isClaudeBottomStatusRow(%q) = true, want false", bad)
+			}
+		}
+		for _, good := range []string{
+			"? for shortcuts",
+			"⏸ manual mode on · ? for shortcuts",
+			"◐ medium · /effort",
+			"MYCC01 claude-opus-4-6 │ CTX ░░░░░░░░ 0%/500k │ $0.0000 │ ⚡BYPASS",
+			"○ my-workflow 1/3 · 17m17s",
+		} {
+			if !isClaudeBottomStatusRow(good) {
+				t.Errorf("isClaudeBottomStatusRow(%q) = false, want true", good)
+			}
+		}
+
+		for _, bad := range []string{
+			"✶ Caramelizing… (1s · ↓ 20 tokens)",
+			"✶ Caramelizing… (1s · ↓ 20",
+			"✶ Caramelizing… (1s · ↑ 1.2k)",
+			"Working…",
+			"Thinking…",
+			"✳ Thinking… (esc to interrupt)",
+		} {
+			if isDialogFooterContinuation(bad) {
+				t.Errorf("isDialogFooterContinuation(%q) = true, want false", bad)
+			}
+		}
+		for _, good := range []string{
+			"Enter to select · ↑/↓ to navigate · Esc to cancel",
+			"↑/↓",
+			"↓/↑",
+			"Not answered yet · ↓",
+			"↓",
+			"↓ after a second",
+		} {
+			if !isDialogFooterContinuation(good) {
+				t.Errorf("isDialogFooterContinuation(%q) = false, want true", good)
+			}
+		}
+	})
+
+	t.Run("rejects_caramelizing_spinner_and_no_box_or_tail_denylist_rows", func(t *testing.T) {
+		rejects := []struct {
+			name  string
+			lines []string
+		}{
+			{
+				name: "numbered_above_caramelizing_spinner_and_empty_composer",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✶ Caramelizing… (1s · ↓ 20 tokens)",
+					rule,
+					"❯ ",
+					rule,
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_interrupt_banner",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✳ Thinking… (esc to interrupt)",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_wrapped_interrupt_banner",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"esc to",
+					"interrupt",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_composer_status_row",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"  Working…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_transcript_row",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"● Continuing with current model.",
+				},
+			},
+			{
+				name: "unnumbered_no_box_followed_by_composer_status_row",
+				lines: []string{
+					"Opus now runs on usage credits. Switch models?",
+					"❯ Continue with usage credits",
+					"  Stay on Sonnet",
+					"Enter to confirm · Esc to cancel",
+					"  Working…",
+				},
+			},
+			{
+				name: "empty_box_then_wrapped_model_switch_receipt",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"Set model",
+					"to claude-sonnet-4-6 for this session only",
+				},
+			},
+			{
+				name: "empty_box_then_indented_bullet_transcript",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"  ● Done.",
+				},
+			},
+			{
+				name: "empty_box_then_composer_status_row",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"  Working…",
+				},
+			},
+			{
+				name: "empty_box_then_dashed_border",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+				},
+			},
+			{
+				name: "empty_box_then_prompt_or_selection_row",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"❯ next prompt",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_claude_spinner_asterisk",
+				lines: []string{
+					"Switch model?",
+					"Your next response will be slower and use more tokens",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✳ Thinking…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_claude_spinner_star_working",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✶ Working…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_claude_spinner_diamond_loading",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✢ Loading…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_claude_spinner_teardrop_thinking",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✽ Thinking…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_claude_spinner_dot_thinking",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"· Thinking…",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_caramelizing_token_spinner",
+				lines: []string{
+					"Switch model?",
+					"Your next response will be slower and use more tokens",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"✶ Caramelizing… (1s · ↓ 20 tokens)",
+				},
+			},
+			{
+				name: "empty_box_then_indented_claude_spinner",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"  ✳ Thinking…",
+				},
+			},
+			{
+				name: "empty_box_then_caramelizing_token_spinner",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ ",
+					rule,
+					"  ✶ Caramelizing… (1s · ↓ 20 tokens)",
+				},
+			},
+			{
+				name: "unnumbered_no_box_followed_by_indented_transcript_bullet",
+				lines: []string{
+					"Opus now runs on usage credits. Switch models?",
+					"❯ Continue with usage credits",
+					"  Stay on Sonnet",
+					"  ● Continuing with Sonnet.",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_borderless_echoed_prompt",
+				lines: []string{
+					"Do you want to proceed?",
+					"❯ 1. Yes",
+					"  2. No",
+					"Enter to confirm · Esc to cancel",
+					"❯ please fix the failing tests",
+				},
+			},
+			{
+				name: "numbered_no_box_followed_by_bare_borderless_prompt",
+				lines: []string{
+					"Do you want to proceed?",
+					"❯ 1. Yes",
+					"  2. No",
+					"Enter to confirm · Esc to cancel",
+					"❯ ",
+				},
+			},
+		}
+		for _, tc := range rejects {
+			if m, ok := ClaudeDialogMenu(tc.lines); ok {
+				t.Errorf("%s: unexpectedly parsed menu %+v", tc.name, m)
+			}
+		}
+	})
+
+	t.Run("historical_numbered_menu_falls_through_to_active_unnumbered_dialog", func(t *testing.T) {
+		lines := []string{
+			"Do you want to proceed?",
+			"❯ 1. Yes",
+			"  2. No",
+			"Enter to confirm · Esc to cancel",
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+		}
+		m, ok := ClaudeDialogMenu(lines)
+		if !ok || m.Numbered || len(m.Options) != 2 ||
+			m.Options[0] != "Continue with usage credits" || m.Options[1] != "Stay on Sonnet" {
+			t.Fatalf("ClaudeDialogMenu() = (%+v, %v), want active unnumbered usage-credits menu", m, ok)
+		}
+	})
+}
+
+func TestClaudeModelSwitchPromptUnnumberedSwitchModelConsent(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────"
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  ModelSwitchPromptKind
+	}{
+		{
+			name: "unnumbered_switch_model_usage_credits_consent",
+			lines: []string{
+				"Switch model?",
+				"Opus now runs on usage credits.",
+				"❯ Continue with usage credits",
+				"  Stay on Sonnet",
+				"Enter to confirm · Esc to cancel",
+			},
+			want: ModelSwitchPromptConsent,
+		},
+		{
+			name: "unnumbered_switch_model_usage_credits_consent_above_empty_composer_and_status",
+			lines: []string{
+				"Switch model?",
+				"Opus now runs on usage credits.",
+				"❯ Continue with usage credits",
+				"  Stay on Sonnet",
+				"Enter to confirm · Esc to cancel",
+				rule,
+				"❯ ",
+				rule,
+				"  ? for shortcuts",
+			},
+			want: ModelSwitchPromptConsent,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClaudeModelSwitchPrompt(tc.lines); got != tc.want {
+				t.Fatalf("ClaudeModelSwitchPrompt() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

@@ -168,9 +168,10 @@ const syncTakeoverControl = () => setBrowserTakeoverControl(tabs.some((t) => t.t
 function applyTakeover(m) {
   const t = tabById(m.tab);
   if (!t) return;
+  const was = !!t.takeover;
   t.takeover = !!m.active;
-  if (t.takeover) for (const p of bpanes.values()) {
-    if (p.ws === workspace && p.st.group === t.group && p.st.autoBrowser) p.retain();
+  if (t.takeover && !was) for (const p of bpanes.values()) {
+    if (p.ws === workspace && p.st.group === t.group && (p.st.autoBrowser || p.compact)) p.retain();
   }
   if (!t.takeover) t.agentWaiting = false;
   syncTakeoverControl();
@@ -641,13 +642,16 @@ class BrowserPane {
     this.netLoading = false;
     this.netSticky = false;
     this.downloadBar = h('div.bw-downloads', { hidden: true, 'aria-label': '网页下载' });
+    if (!this.st.terminal && this.st.run && typeof agentInfo === 'function') {
+      this.st.terminal = agentInfo(this.st.run)?.terminal || null;
+    }
     if (this.st.terminal) this.makePreview();
     this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.previewBar, this.view, this.previewResize);
     for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => {
       if (event.isTrusted && !this.previewBar?.contains(event.target) && !this.previewResize?.contains(event.target)) this.retain();
     }, true);
-    this.el.addEventListener('focusin', () => { notePaneFocus(this.key); this.sendFrame(true); });
-    this.el.addEventListener('mousedown', () => { notePaneFocus(this.key); this.sendFrame(true); });
+    this.el.addEventListener('focusin', () => { if (!this.isPreviewing()) notePaneFocus(this.key); this.sendFrame(true); });
+    this.el.addEventListener('mousedown', () => { if (!this.isPreviewing()) notePaneFocus(this.key); this.sendFrame(true); });
     this.ro = new ResizeObserver(() => { count('browser.resize'); scheduleFrames(); });
     this.ro.observe(this.view);
     this.agentBarSig = null;
@@ -696,8 +700,8 @@ class BrowserPane {
         scheduleFrames();
       },
     }, globe(), this.previewSite, this.previewAction);
-    const take = h('button.bw-preview-take', { type: 'button', hidden: !this.native, title: '展开网页，暂停 Agent 的写操作',
-      onclick: () => this.expandPreview(true) }, '接管');
+    const take = this.previewTake = h('button.bw-preview-take', { type: 'button', hidden: !this.native, title: '展开网页，暂停 Agent 的写操作',
+      onclick: () => { if (this.cur()?.takeover) this.releaseTakeover(); else this.expandPreview(true); } }, '接管');
     this.previewBar = h('div.bw-preview-bar', expand, take,
       h('button.icon-btn', { type: 'button', title: '展开浏览器', 'aria-label': '并排查看网页', onclick: () => this.expandPreview() }, icon('maximize')),
       h('button.icon-btn', { type: 'button', title: '收起浏览器，网页在后台保持打开', 'aria-label': '收起浏览器', onclick: () => void this.hidePane() }, icon('chevronDown')));
@@ -808,12 +812,19 @@ class BrowserPane {
     this.previewToggle = h('button.icon-btn.bw-preview-toggle', { type: 'button', title: '缩至会话小窗', 'aria-label': '缩至会话小窗',
       onclick: () => {
         this.compact = true;
+        this.st.compact = true;
+        if (this.st.terminal) notePaneFocus('terminal:' + this.st.terminal);
+        saveUiNow();
         this.renderPreview(this.cur());
         this.syncPreviewPosition();
         this.previewBar.querySelector('button').focus({ preventScroll: true });
       } }, icon('restore'));
     this.bar.append(this.previewToggle);
-    this.compact = !!this.st.autoBrowser;
+    this.compact = typeof this.st.compact === 'boolean' ? this.st.compact : !!this.st.autoBrowser;
+  }
+  isPreviewing() {
+    return !!this.compact && !!this.el?.classList?.contains('bw-previewing')
+      && (!this.previewBar || this.previewBar.offsetHeight !== 0);
   }
   previewBounds() {
     const slot = this.el?.parentElement;
@@ -898,7 +909,7 @@ class BrowserPane {
   }
   renderPreview(t) {
     const enabled = !!t && this.connectionState.hidden && app.settings.browserPreview
-      && !t.takeover && !assistance.has(t.id) && t.owner !== 'user' && !loadErrors.has(t.id)
+      && !assistance.has(t.id) && !loadErrors.has(t.id)
       && !this.findUI.state.open && recording?.pane !== this.key && picking !== t.id && !this.st.detached;
     if (this.previewToggle.hidden !== !enabled) this.previewToggle.hidden = !enabled;
     const previewing = enabled && this.compact;
@@ -908,24 +919,42 @@ class BrowserPane {
     if (!previewing) return;
     // Only a host and a verb are needed here. Keep URLs, selectors and typed
     // values out of the card and its accessible labels.
+    const taken = !!t.takeover;
+    const canTake = this.native && (taken || t.owner !== 'user');
+    if (this.previewTake) {
+      if (this.previewTake.hidden !== !canTake) this.previewTake.hidden = !canTake;
+      if (canTake) {
+        const takeLabel = taken ? '交还' : '接管';
+        const takeTitle = taken ? '交还给 Agent 继续操作' : '展开网页，暂停 Agent 的写操作';
+        if (this.previewTake.textContent !== takeLabel) this.previewTake.textContent = takeLabel;
+        if (this.previewTake.title !== takeTitle) this.previewTake.title = takeTitle;
+      }
+    }
     const act = activity.get(this.st.run || this.st.session || this.st.terminal);
-    const live = M.busyActivity(act) && act.tab === t.id;
+    const live = !taken && M.busyActivity(act) && act.tab === t.id;
     const site = domainOf(t.url) || '浏览器';
-    const action = live ? M.actionText(act.op) : t.loading ? '加载中' : '已打开';
+    const action = taken ? (t.agentWaiting ? '等交还' : '已接管') : live ? M.actionText(act.op) : t.loading ? '加载中' : '已打开';
     if (this.previewSite.textContent !== site) this.previewSite.textContent = site;
     if (this.previewAction.textContent !== action) this.previewAction.textContent = action;
     this.previewBar.classList.toggle('is-busy', live);
   }
   retain() {
+    let dirty = false;
     if (this.compact) {
       this.compact = false;
       this.el.classList.remove('bw-previewing');
       this.clearPreviewSlotStyle?.();
       scheduleFrames();
     }
-    if (!this.st.autoBrowser) return;
-    delete this.st.autoBrowser;
-    saveUiNow();
+    if (this.st.compact !== false) {
+      this.st.compact = false;
+      dirty = true;
+    }
+    if (this.st.autoBrowser) {
+      delete this.st.autoBrowser;
+      dirty = true;
+    }
+    if (dirty) saveUiNow();
   }
   canCloseEmpty() {
     const owner = this.st.autoBrowser, group = this.group();
@@ -1104,7 +1133,7 @@ class BrowserPane {
   refit() { this.syncHideBtn(); scheduleFrames(); }
   focus() {
     if (this._updateDirty) { this._updateDirty = false; this.render(); }
-    if (this.st.autoBrowser) this.retain();
+    if (this.st.autoBrowser || this.isPreviewing?.()) this.retain();
     notePaneFocus(this.key);
     // Automatic pane focus (new pane, layout, outer tab refresh) must not take
     // the keyboard from an open find query (S1). The user's own Esc or ⌘L moves
@@ -2922,8 +2951,10 @@ function autoOpen(a) {
   const tp = paneOf(a.terminal || ag?.terminal);
   if (!tp?.ctx && !a.group) return;
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: tp?.id || a.terminal || null, session: a.session, group: a.group || null,
-    autoBrowser: group?.session ? { hostID: workspaceHost, ws: workspace, group: group.id, session: group.session } : null });
+  const terminalId = tp?.id || a.terminal || ag?.terminal || null;
+  const autoOwner = group?.session ? { hostID: workspaceHost, ws: workspace, group: group.id, session: group.session } : null;
+  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: terminalId, session: a.session, group: a.group || null,
+    autoBrowser: autoOwner, ...(terminalId && autoOwner ? { compact: true } : {}) });
   if (state.state === 'open' && paneState(leaf.id).autoBrowser) observedAutoBrowsers.add(paneState(leaf.id).autoBrowser);
   addSessionBrowser(leaf, tp);
 }
@@ -2937,7 +2968,7 @@ export function openAgentTab(run, { focus = true } = {}) {
   const p = findPane((x) => group ? x.st.group === group : x.st.run === run);
   if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run, group: group || null, terminal: tp?.id || null });
+  Object.assign(paneState(leaf.id), { tab, run, group: group || null, terminal: tp?.id || ag?.terminal || null, compact: false });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus });
   if (typeof badges === 'function') badges();
@@ -2953,7 +2984,7 @@ export function openTerminalTab(terminal, { focus = true } = {}) {
   const p = findPane((x) => !x.disposed && (!x.ws || x.ws === workspace) && (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === terminal));
   if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session });
+  Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session, compact: false });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus });
   if (typeof badges === 'function') badges();
@@ -3093,7 +3124,7 @@ export async function showTab(tab, { run = null, terminal = null, focus = true, 
     || findPane((x) => x.cur()?.id === tab);
   if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, ...(session ? { session } : {}) });
+  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, compact: false, ...(session ? { session } : {}) });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus, intent, valid: current });
   if (typeof badges === 'function') badges();

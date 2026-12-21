@@ -187,6 +187,9 @@ type unmanagedAsk struct {
 	Kind       string   `json:"kind"` // question or permission
 	Text       string   `json:"text"`
 	Options    []string `json:"options,omitempty"`
+	// PlainText is true when the ask comes from a finished turn's plain-text
+	// trailing question (endsAsking), rather than an interactive tool/permission dialog.
+	PlainText bool `json:"plainText,omitempty"`
 }
 
 // unmanagedSession is the provable native conversation behind a manually

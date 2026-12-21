@@ -271,8 +271,8 @@ func isModalOverlayHint(row string) bool {
 		containsFoldASCII(row, "tab/arrow keys to navigate")
 }
 
-func isClaudeTranscriptRow(line, trimmed string) bool {
-	return strings.HasPrefix(line, "● ") ||
+func isClaudeTranscriptRow(_, trimmed string) bool {
+	return strings.HasPrefix(trimmed, "● ") ||
 		strings.HasPrefix(trimmed, "⏺ ") ||
 		strings.HasPrefix(trimmed, "⎿")
 }
@@ -899,15 +899,52 @@ func isCodexFooterRow(row string) bool {
 	return containsFoldASCII(row, "% left") || containsFoldASCII(row, "context left")
 }
 
+var (
+	claudeTokenCounterRe  = regexp.MustCompile(`(?i)(?:^|\(|·\s*)[↓↑]\s*\d[0-9.,kKmM]*\s+tokens?\b`)
+	claudeSpinnerVerbRe   = regexp.MustCompile(`^[✢✳✶✻✽]\s+[A-Za-z][A-Za-z0-9'’_-]*(?:\s+[A-Za-z][A-Za-z0-9'’_-]*){0,2}(?:…|\.\.\.)(?:\s|$)`)
+	claudeSpinnerClauseRe = regexp.MustCompile(`(?i)^[*·✢✳✶✻✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+[A-Za-z][A-Za-z0-9'’_-]*(?:\s+[A-Za-z][A-Za-z0-9'’_-]*){0,2}(?:…|\.\.\.)\s+\([^)]*(?:\b\d+[hms]\b|\bthinking\b|\btokens?\b|[↓↑]\s*\d)`)
+)
+
+func isClaudeSpinnerStatusRow(row string) bool {
+	s := strings.TrimSpace(row)
+	if s == "" {
+		return false
+	}
+	if (strings.ContainsRune(s, '↓') || strings.ContainsRune(s, '↑')) && containsFoldASCII(s, "token") {
+		if claudeTokenCounterRe.MatchString(s) {
+			return true
+		}
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	switch r {
+	case '✢', '✳', '✶', '✻', '✽':
+		if claudeSpinnerVerbRe.MatchString(s) {
+			return true
+		}
+		if strings.ContainsRune(s, '(') && claudeSpinnerClauseRe.MatchString(s) {
+			return true
+		}
+	case '*', '·', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏':
+		if strings.ContainsRune(s, '(') && claudeSpinnerClauseRe.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func isComposerStatusRow(row string) bool {
 	if row == "" {
 		return false
 	}
-	if isInterruptBanner(row) {
+	if isInterruptBanner(row) || isClaudeSpinnerStatusRow(row) {
 		return true
 	}
-	bulleted := strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ")
-	trimmed := strings.TrimLeft(row, "•●✻*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
+	s := strings.TrimSpace(row)
+	if s == "" {
+		return false
+	}
+	bulleted := strings.HasPrefix(s, "• ") || strings.HasPrefix(s, "● ")
+	trimmed := strings.TrimLeft(s, "•●✻*·✢✳✶✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
 	for _, p := range composerStatusPrefixes {
 		if hasPrefixFoldASCII(trimmed, p) {
 			return true
@@ -1347,6 +1384,7 @@ func activeHidesPromptComposerBox(lines []string, lastChoiceIdx, promptIdx int) 
 		}
 		norm := normalizeDialogLine(raw)
 		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(raw, trimmed) ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
 			isTopBoxBorder(raw) || isBoxBorder(raw) || isDashedBorder(raw) ||
 			promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) {
 			return false
@@ -1356,11 +1394,21 @@ func activeHidesPromptComposerBox(lines []string, lastChoiceIdx, promptIdx int) 
 		}
 		footerParts = append(footerParts, norm)
 	}
-	if len(footerParts) == 0 || len(footerParts) > 3 || !hasModelSwitchConfirmFooter(strings.Join(footerParts, " ")) {
+	joinedFooter := strings.Join(footerParts, " ")
+	if len(footerParts) == 0 || len(footerParts) > 3 ||
+		isModelSwitchReceipt(joinedFooter) || isInterruptBanner(joinedFooter) ||
+		!hasModelSwitchConfirmFooter(joinedFooter) {
 		return false
 	}
 	boxSlice := lines[boxStart:]
-	return lastPromptRow("❯", boxSlice) == 1 && ClaudeInputBoxEmptyWithDim(boxSlice, nil)
+	if lastPromptRow("❯", boxSlice) != 1 || !ClaudeInputBoxEmptyWithDim(boxSlice, nil) {
+		return false
+	}
+	closeIdx := boxedDraftEnd("claude", boxSlice, 1)
+	if closeIdx < 0 {
+		return false
+	}
+	return !hasInvalidComposerBoxTail(boxSlice[closeIdx+1:])
 }
 
 func parseNumberedConsentOptionBlock(lines []string, minStart, optEnd int) (optStart int, options []string, ok bool) {
@@ -1481,6 +1529,10 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 		if lastPromptRow("❯", boxSlice) != 1 || !ClaudeInputBoxEmptyWithDim(boxSlice, nil) {
 			return false
 		}
+		closeIdx := boxedDraftEnd("claude", boxSlice, 1)
+		if closeIdx < 0 || hasInvalidComposerBoxTail(boxSlice[closeIdx+1:]) {
+			return false
+		}
 		footerLimit = boxStart - 1
 	}
 	if footerLimit < winStart+1 {
@@ -1505,6 +1557,7 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 		}
 		norm := normalizeDialogLine(raw)
 		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(raw, trimmed) ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
 			isTopBoxBorder(raw) || isBoxBorder(raw) || isDashedBorder(raw) {
 			break
 		}
@@ -1547,6 +1600,10 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 
 	var tailParts []string
 	for i := optStart; i <= lastNonBlank; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) || isClaudeTranscriptRow(lines[i], trimmed) {
+			return false
+		}
 		if norm := normalizeDialogLine(lines[i]); norm != "" {
 			if isModelSwitchReceipt(norm) {
 				return false
@@ -1554,7 +1611,8 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 			tailParts = append(tailParts, norm)
 		}
 	}
-	if isModelSwitchReceipt(strings.Join(tailParts, " ")) {
+	joinedTail := strings.Join(tailParts, " ")
+	if isModelSwitchReceipt(joinedTail) || isInterruptBanner(joinedTail) {
 		return false
 	}
 
@@ -1576,11 +1634,12 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 			}
 			continue
 		}
+		norm := normalizeDialogLine(raw)
 		if isDashedDivider(trimmed) || isBoxBorder(raw) || isTopBoxBorder(raw) ||
-			isClaudeTranscriptRow(raw, trimmed) || promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) {
+			isClaudeTranscriptRow(raw, trimmed) || promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) ||
+			isSelectionChoiceRow(raw) || isDialogFooterLine(norm) {
 			break
 		}
-		norm := normalizeDialogLine(raw)
 		if isModelSwitchReceipt(norm) {
 			return false
 		}
@@ -1598,7 +1657,9 @@ func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool 
 	if !hasCredits {
 		return false
 	}
-	hasSwitchHeading := containsFoldASCII(headingText, "switch to ") || containsFoldASCII(headingText, "switch models?")
+	hasSwitchHeading := containsFoldASCII(headingText, "switch to ") ||
+		containsFoldASCII(headingText, "switch model?") ||
+		containsFoldASCII(headingText, "switch models?")
 	if hasExplicitFooter {
 		return hasSwitchHeading || containsFoldASCII(headingText, "usage credits")
 	}
@@ -1676,6 +1737,7 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 	var dialogParts []string
 	lastChoiceIdx := -1
 	choicesClosed := false
+	hasNumberedChoice := false
 	promptBelowIdx := -1
 	for i := titleIdx; i <= lastNonBlank; i++ {
 		line := lines[i]
@@ -1685,11 +1747,14 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 		// stop collecting dialog body and validate the hidesPrompt:false footer
 		// and empty composer box below.
 		if i > titleIdx && promptRow("❯>", strings.TrimLeft(line, dialogTrimChars)) &&
-			(isTopBoxBorder(lines[i-1]) || (hasYes && hasNo) || (hasYNYes && hasYNNo)) {
+			(isTopBoxBorder(lines[i-1]) || (hasYes && hasNo) || (hasYNYes && hasYNNo) ||
+				(lastChoiceIdx >= 0 && choicesClosed) || hasNumberedChoice) {
 			promptBelowIdx = i
 			break
 		}
-		if i > titleIdx && isClaudeTranscriptRow(line, trimmed) {
+		if i > titleIdx && (isClaudeTranscriptRow(line, trimmed) ||
+			isInterruptBanner(trimmed) ||
+			isComposerStatusRow(trimmed)) {
 			return ModelSwitchPromptNone
 		}
 		if isClaudePermissionWording(norm) {
@@ -1739,6 +1804,9 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 			isChoice = true
 		}
 		if isChoice {
+			if isSelectionChoiceRow(line) || claudeMenuOption.MatchString(trimmed) {
+				hasNumberedChoice = true
+			}
 			lastChoiceIdx = i
 			choicesClosed = false
 		} else if lastChoiceIdx == i-1 && !choicesClosed && norm != "" && strings.HasPrefix(line, "     ") &&
@@ -1752,18 +1820,15 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 		}
 	}
 	if promptBelowIdx >= 0 {
-		if lastChoiceIdx < 0 {
+		if lastChoiceIdx < 0 || !activeHidesPromptComposerBox(lines, lastChoiceIdx, promptBelowIdx) {
 			if claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank) {
 				return ModelSwitchPromptConsent
 			}
 			return ModelSwitchPromptNone
 		}
-		if !activeHidesPromptComposerBox(lines, lastChoiceIdx, promptBelowIdx) {
-			return ModelSwitchPromptNone
-		}
 	}
 	joined := strings.Join(dialogParts, " ")
-	if isClaudePermissionWording(joined) {
+	if isClaudePermissionWording(joined) || isInterruptBanner(joined) {
 		return ModelSwitchPromptNone
 	}
 	if containsFoldASCII(joined, "premodelswitch") {
@@ -1782,7 +1847,7 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 		hasYNPrompt = true
 		hasConfirmFooter = true
 	}
-	if hasCredits && (lastChoiceIdx >= 0 || claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank)) {
+	if hasCredits && ((hasYes && hasNo) || (hasYNYes && hasYNNo && hasYNPrompt) || claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank)) {
 		return ModelSwitchPromptConsent
 	}
 	if hasHookAsk && (hasYes || hasNo) {

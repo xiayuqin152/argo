@@ -928,6 +928,7 @@ type unmanagedFingerprint struct {
 	waitingIDs         string
 	hasAsk             bool
 	askQuestionID      string
+	askPlainText       bool
 	backgroundCommands int
 	backgroundNames    string
 	workflows          string
@@ -978,6 +979,7 @@ func fingerprintUnmanaged(ws string, u *terminalUnmanaged) unmanagedFingerprint 
 	}
 	if u.Ask != nil {
 		fp.askQuestionID = u.Ask.QuestionID
+		fp.askPlainText = u.Ask.PlainText
 	}
 	if u.identity.PID != 0 {
 		fp.ownerPID = u.identity.PID
