@@ -1621,3 +1621,229 @@ func TestReplySuggestionSettingsRejectedForAgentCLI(t *testing.T) {
 	}
 }
 
+func TestTerminalSuggestionOlderPtydHintsNewerCodexFooterAndUserVoice(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	clearServerSuggestionEnv(t)
+
+	var (
+		upstreamCalls atomic.Int32
+		replyMu       sync.Mutex
+		replyText     = "好的，我们按方案 A 推进"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		upstreamCalls.Add(1)
+		replyMu.Lock()
+		rt := replyText
+		replyMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]any{{"type": "text", "text": rt}},
+			})
+		case "/v1/chat/completions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": rt}}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s, mClaude, termClaude := managedInputFixture(t)
+	s.loadEvery.Store(int64(time.Nanosecond))
+	s.replySuggestions = providers.NewPredictor(srv.Client())
+
+	write(t, filepath.Join(mClaude.NativeHome, "settings.json"),
+		`{"env":{"ANTHROPIC_BASE_URL":"`+srv.URL+`","ANTHROPIC_AUTH_TOKEN":"tok-claude-s47-123456","ANTHROPIC_SMALL_FAST_MODEL":"haiku-s47"}}`)
+	claudeTranscript := filepath.Join(mClaude.NativeHome, "projects", providers.ClaudeProjectPath(mClaude.CWD), mClaude.RootSessionID+".jsonl")
+	write(t, claudeTranscript,
+		`{"type":"user","timestamp":"2026-12-20T12:00:01Z","uuid":"u1","message":{"role":"user","content":"比较方案 A 和 B"}}`+"\n"+
+			`{"type":"assistant","timestamp":"2026-12-20T12:00:05Z","uuid":"a1","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"建议选方案 A，改动最小且向后兼容，要按方案 A 推进吗？"}]}}`+"\n")
+	notificationHook(t, mClaude, "SessionStart", map[string]any{"source": "startup", "transcript_path": claudeTranscript})
+	notificationHook(t, mClaude, "Stop", nil)
+
+	codexHome := filepath.Join(t.TempDir(), ".codex")
+	codexID := "01a191b3-fd10-7ea1-8ee9-e6ed61760066"
+	codexRollout := filepath.Join(codexHome, "sessions", "2026", "12", "20", "rollout-"+codexID+".jsonl")
+	write(t, codexRollout,
+		`{"type":"session_meta","timestamp":"2026-12-20T12:00:00Z","payload":{"id":"`+codexID+`","cwd":"`+codexHome+`"}}`+"\n"+
+			`{"type":"response_item","timestamp":"2026-12-20T12:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix parser"}]}}`+"\n"+
+			`{"type":"response_item","timestamp":"2026-12-20T12:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Parser fixed. Want to inspect logs or run tests?"}]}}`+"\n"+
+			`{"type":"event_msg","timestamp":"2026-12-20T12:00:03Z","payload":{"type":"task_complete"}}`+"\n")
+	write(t, filepath.Join(codexHome, "config.toml"),
+		"model = \"gpt-5-mini\"\nmodel_provider = \"gw\"\n\n[model_providers.gw]\nbase_url = \""+srv.URL+"/v1\"\nenv_key = \"CODEX_S47_KEY\"\n")
+	t.Setenv("CODEX_S47_KEY", "sk-codex-s47-123456")
+
+	mCodex := model.Manifest{
+		ID:            store.NewID(),
+		LaunchID:      store.NewID(),
+		CWD:           codexHome,
+		NativeHome:    codexHome,
+		Transcript:    codexRollout,
+		WorkspaceID:   "ws",
+		RootSessionID: codexID,
+		Profile:       model.Profile{Engine: "codex"},
+	}
+	if err := store.Create(mCodex); err != nil {
+		t.Fatal(err)
+	}
+	metaCodex, _ := json.Marshal(agentMeta{Run: mCodex.ID, Launch: mCodex.LaunchID, Engine: "codex"})
+
+	var mu sync.Mutex
+	curClaudeTerm := termClaude
+	curClaudeTerm.PID = 3001
+	curClaudeTerm.Cols = 80
+	curClaudeTerm.Rows = 12
+	curClaudeTerm.OutputAt = time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+	curCodexTerm := ptyd.Info{
+		ID: "term-codex-s47", WS: mCodex.WorkspaceID, Alive: true, PID: 3002,
+		Cols: 80, Rows: 10, OutputAt: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC), Agent: metaCodex,
+	}
+
+	rule := strings.Repeat("─", 60)
+	curClaudeScreen := ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ new task? /clear to save 831.3k tokens", rule, "  ? for shortcuts"},
+		CursorX: 0, CursorY: 4,
+	}
+	curCodexScreen := ptyd.Screen{
+		Cols: 80, Rows: 10,
+		Lines:   []string{"• Parser fixed.", "› ", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+		CursorX: 2, CursorY: 1,
+	}
+
+	s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+		mu.Lock()
+		cInfo, cSc := curClaudeTerm, curClaudeScreen
+		xInfo, xSc := curCodexTerm, curCodexScreen
+		mu.Unlock()
+		switch req.Op {
+		case "get":
+			if req.ID == cInfo.ID {
+				return ptyd.Response{OK: true, Terminal: &cInfo}
+			}
+			return ptyd.Response{OK: true, Terminal: &xInfo}
+		case "screen":
+			if req.ID == cInfo.ID {
+				return ptyd.Response{OK: true, Screen: &cSc}
+			}
+			return ptyd.Response{OK: true, Screen: &xSc}
+		default:
+			return ptyd.Response{OK: false, Error: "unsupported op"}
+		}
+	})
+	setClaudeScreen := func(sc ptyd.Screen) {
+		mu.Lock()
+		curClaudeScreen = sc
+		curClaudeTerm.OutputAt = curClaudeTerm.OutputAt.Add(time.Second)
+		mu.Unlock()
+	}
+	setCodexScreen := func(sc ptyd.Screen) {
+		mu.Lock()
+		curCodexScreen = sc
+		curCodexTerm.OutputAt = curCodexTerm.OutputAt.Add(time.Second)
+		mu.Unlock()
+	}
+
+	mux := http.NewServeMux()
+	s.registerTerminalRoutes(mux)
+
+	// 1. Claude with DimRows == nil and "/clear to save 831.3k tokens" context hint falls through to Tier 2,
+	//    and user-voice "好的，我们按方案 A 推进" is accepted (not falsely rejected as assistant voice).
+	code, resp := getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Engine != "claude" || resp.Source != "model" {
+		t.Fatalf("claude clear-tokens hint = (%d, %+v), want model user-voice suggestion", code, resp)
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls.Load())
+	}
+
+	// 2. Claude with DimRows == nil and trailing "tab to accept · ↵ send" surfaces Tier 1 native suggestion (0 extra upstream calls).
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ 推送并合并 PR            tab to accept · ↵ send", rule, "  status"},
+		CursorX: 0, CursorY: 4,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "推送并合并 PR" || resp.Engine != "claude" || resp.Source != "native" {
+		t.Fatalf("claude accept-hint without dim = (%d, %+v), want native suggestion", code, resp)
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("native accept-hint should not hit upstream, got %d calls", upstreamCalls.Load())
+	}
+
+	// 3. Claude with DimRows == nil, dim ghost text (no tab hint), and cursor parked right after "❯ " (x=2, y=prompt) succeeds via Tier 2.
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ Run unit tests", rule, "  status"},
+		CursorX: 2, CursorY: 2,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Engine != "claude" || resp.Source != "model" {
+		t.Fatalf("claude cursor-at-prompt without dim = (%d, %+v), want model suggestion", code, resp)
+	}
+
+	// 4. Claude real user draft with cursor past promptCol+2 (x=12) MUST still return "".
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ my real draft", rule, "  status"},
+		CursorX: 12, CursorY: 2,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("claude real draft = (%d, %+v), want empty", code, resp)
+	}
+
+	// 5. Newer ptyd (DimRows non-empty elsewhere, prompt row NOT dim) must NOT treat non-dim prompt as idle even at x=2.
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ my real draft", rule, "  status"},
+		CursorX: 2, CursorY: 2,
+		DimRows: []int{4},
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("claude non-dim prompt with DimRows populated = (%d, %+v), want empty", code, resp)
+	}
+
+	// 6. Codex with newer status-bar footer ("GPT-6.2-Sol max · 475K window · Context 51% used ...") and DimRows == nil succeeds via Tier 2.
+	replyMu.Lock()
+	replyText = "好的，我想先看下日志"
+	replyMu.Unlock()
+	code, resp = getSuggestionFull(t, mux, curCodexTerm.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我想先看下日志" || resp.Engine != "codex" || resp.Source != "model" {
+		t.Fatalf("codex newer footer empty box = (%d, %+v), want model user-voice suggestion", code, resp)
+	}
+
+	// 7. Codex with newer footer, ghost text, DimRows == nil, and cursor at promptCol+2 succeeds via Tier 2.
+	setCodexScreen(ptyd.Screen{
+		Cols: 80, Rows: 10,
+		Lines:   []string{"• Parser fixed.", "› Inspect server logs", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+		CursorX: 2, CursorY: 1,
+	})
+	code, resp = getSuggestionFull(t, mux, curCodexTerm.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我想先看下日志" || resp.Engine != "codex" || resp.Source != "model" {
+		t.Fatalf("codex newer footer ghost text cursor at start = (%d, %+v), want model suggestion", code, resp)
+	}
+
+	// 8. Codex real user draft with cursor past promptCol+2 returns "".
+	setCodexScreen(ptyd.Screen{
+		Cols: 80, Rows: 10,
+		Lines:   []string{"• Parser fixed.", "› my real draft", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+		CursorX: 15, CursorY: 1,
+	})
+	code, resp = getSuggestionFull(t, mux, curCodexTerm.ID)
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("codex real draft = (%d, %+v), want empty", code, resp)
+	}
+}
+

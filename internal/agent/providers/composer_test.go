@@ -1191,3 +1191,221 @@ func TestComposerLabeledTopBorder(t *testing.T) {
 	}
 }
 
+func TestSuggestionBoxIdleWithoutDimAndAcceptHint(t *testing.T) {
+	t.Parallel()
+	rule := strings.Repeat("─", 60)
+
+	idleCases := []struct {
+		name   string
+		engine string
+		lines  []string
+		x, y   int
+		want   bool
+	}{
+		{
+			name:   "claude_cursor_right_after_prompt_with_ghost_text",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run the unit tests", rule, "  status"},
+			x:      2, y: 2,
+			want:   true,
+		},
+		{
+			name:   "claude_side_bordered_cursor_right_after_prompt",
+			engine: "claude",
+			lines:  []string{"╭" + strings.Repeat("─", 30) + "╮", "│ ❯ Run tests                  │", "╰" + strings.Repeat("─", 30) + "╯"},
+			x:      4, y: 1,
+			want:   true,
+		},
+		{
+			name:   "claude_real_draft_cursor_after_text_rejected",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run the unit tests", rule, "  status"},
+			x:      20, y: 2,
+			want:   false,
+		},
+		{
+			name:   "claude_real_draft_cursor_parked_on_footer_rejected",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run the unit tests", rule, "  status"},
+			x:      8, y: 4,
+			want:   false,
+		},
+		{
+			name:   "claude_tab_to_accept_hint_cursor_parked_elsewhere",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ 推送并合并 PR            tab to accept", rule, "  status"},
+			x:      8, y: 4,
+			want:   true,
+		},
+		{
+			name:   "claude_tab_to_accept_enter_symbol_hint",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run go test ./...      tab to accept · ↵ send", rule, "  status"},
+			x:      0, y: 0,
+			want:   true,
+		},
+		{
+			name:   "claude_tab_to_accept_return_symbol_hint",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run go test ./...      tab to accept · ⏎ send", rule, "  status"},
+			x:      0, y: 0,
+			want:   true,
+		},
+		{
+			name:   "claude_wrapped_tab_to_accept_hint",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ Run tests in", "  internal/server      tab to accept · ↵ send", rule, "  status"},
+			x:      0, y: 0,
+			want:   true,
+		},
+		{
+			name:   "claude_user_prose_ending_with_single_space_tab_to_accept_rejected",
+			engine: "claude",
+			lines:  []string{"● Done.", rule, "❯ explain how to use tab to accept", rule, "  status"},
+			x:      34, y: 2,
+			want:   false,
+		},
+		{
+			name:   "claude_busy_screen_rejected",
+			engine: "claude",
+			lines:  []string{"✻ Thinking… (esc to interrupt)", rule, "❯ Run tests      tab to accept", rule},
+			x:      2, y: 2,
+			want:   false,
+		},
+		{
+			name:   "claude_dialog_screen_rejected",
+			engine: "claude",
+			lines:  []string{"Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"},
+			x:      2, y: 1,
+			want:   false,
+		},
+		{
+			name:   "codex_borderless_newer_footer_cursor_at_prompt_start",
+			engine: "codex",
+			lines:  []string{"• Done.", "› Explain this codebase", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+			x:      2, y: 1,
+			want:   true,
+		},
+		{
+			name:   "codex_borderless_newer_footer_real_draft_cursor_past_start_rejected",
+			engine: "codex",
+			lines:  []string{"• Done.", "› fix the bug", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+			x:      13, y: 1,
+			want:   false,
+		},
+		{
+			name:   "codex_borderless_multiline_draft_rejected_even_with_cursor_at_start",
+			engine: "codex",
+			lines:  []string{"• Done.", "› line 1", "  line 2", "", "  GPT-6.2-Sol max · 475K window · Context 51% used · 718K used · Standard ·"},
+			x:      2, y: 1,
+			want:   false,
+		},
+		{
+			name:   "unsupported_engine_rejected",
+			engine: "gemini",
+			lines:  []string{rule, "❯ Run tests", rule},
+			x:      2, y: 1,
+			want:   false,
+		},
+	}
+
+	for _, tc := range idleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SuggestionBoxIdleWithoutDim(tc.engine, tc.lines, tc.x, tc.y); got != tc.want {
+				t.Fatalf("SuggestionBoxIdleWithoutDim(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	hintCases := []struct {
+		name   string
+		engine string
+		lines  []string
+		want   string
+	}{
+		{
+			name:   "extract_cjk_tab_to_accept",
+			engine: "claude",
+			lines:  []string{rule, "❯ 推送并合并 PR            tab to accept", rule},
+			want:   "推送并合并 PR",
+		},
+		{
+			name:   "extract_combined_enter_hint",
+			engine: "claude",
+			lines:  []string{rule, "❯ Run go test ./...      tab to accept · ↵ send", rule},
+			want:   "Run go test ./...",
+		},
+		{
+			name:   "extract_combined_return_hint",
+			engine: "claude",
+			lines:  []string{rule, "❯ Run go test ./...      tab to accept · ⏎ send", rule},
+			want:   "Run go test ./...",
+		},
+		{
+			name:   "extract_wrapped_accept_hint",
+			engine: "claude",
+			lines:  []string{rule, "❯ Run unit tests in", "  internal/server      tab to accept", rule},
+			want:   "Run unit tests in internal/server",
+		},
+		{
+			name:   "bare_tab_to_accept_returns_empty",
+			engine: "claude",
+			lines:  []string{rule, "❯ tab to accept", rule},
+			want:   "",
+		},
+		{
+			name:   "no_accept_hint_returns_empty",
+			engine: "claude",
+			lines:  []string{rule, "❯ Run go test ./...", rule},
+			want:   "",
+		},
+		{
+			name:   "static_placeholder_with_hint_returns_empty",
+			engine: "claude",
+			lines:  []string{rule, `❯ Try "fix lint"      tab to accept`, rule},
+			want:   "",
+		},
+		{
+			name:   "codex_not_extracted_by_claude_hint_helper",
+			engine: "codex",
+			lines:  []string{"", "› Run tests      tab to accept", "", "  ? for shortcuts"},
+			want:   "",
+		},
+	}
+
+	for _, tc := range hintCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PromptSuggestionFromAcceptHint(tc.engine, tc.lines); got != tc.want {
+				t.Fatalf("PromptSuggestionFromAcceptHint(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// Context-saving /clear hints must also never be returned as Tier 1 native suggestions when DimRows is present.
+	for _, row := range []string{
+		"❯ new task? /clear to save 831.3k tokens",
+		"❯                             /clear to save 831.3k tokens",
+	} {
+		if got := PromptSuggestion("claude", []string{rule, row, rule}, []int{1}); got != "" {
+			t.Fatalf("PromptSuggestion(%q) = %q, want empty", row, got)
+		}
+	}
+
+	// Overlapping prefix/suffix spaces without a token count must return false cleanly without panicking.
+	for _, s := range []string{
+		"/clear to save tokens",
+		"/clear to save token",
+		"new task? /clear to save tokens",
+		"new task? /clear to save token",
+		"NEW TASK? /CLEAR TO SAVE TOKENS",
+		"/clear to save  tokens",
+	} {
+		if isClaudeClearTokensPlaceholder(s) {
+			t.Fatalf("isClaudeClearTokensPlaceholder(%q) = true, want false", s)
+		}
+		if got := PromptSuggestion("claude", []string{rule, "❯ " + s, rule}, []int{1}); got != "" {
+			t.Fatalf("PromptSuggestion(%q) = %q, want empty", s, got)
+		}
+	}
+}
+

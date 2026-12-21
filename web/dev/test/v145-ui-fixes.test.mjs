@@ -89,18 +89,24 @@ function createChatFixture() {
   const apiStub = {
     terminalSuggestion: async () => { suggestionCalls++; return suggestionReply; },
   };
+  const busListeners = new Map();
+  const bus = {
+    on: (name, fn) => { on(busListeners, name, fn); return () => off(busListeners, name, fn); },
+    emit: (name, ...args) => { for (const fn of [...(busListeners.get(name) || [])]) fn(...args); },
+  };
+  let ioCallback = null;
   const context = {
     document,
     window: { localStorage: { getItem: () => null }, addEventListener: (n, fn) => on(windowListeners, n, fn), removeEventListener: (n, fn) => off(windowListeners, n, fn) },
     h, icon: () => new Node('svg'), ChatWindow, chatScope: () => 'fixture', apiFor: () => apiStub, isMac: true,
     createImeGuard: () => createImeGuard({ schedule: (fn) => fn() }), bindImeGuard, askChoices, askLabels,
     app: { wsId: 'ws-1', settings: { workspaceMode: 'session' }, agents: { bound: () => new Map([['run-1', card]]) } },
-    activeHostID: () => 'host-1', visiblePane: () => true, bus: { on: () => () => {}, emit() {} },
+    activeHostID: () => 'host-1', visiblePane: () => true, bus,
     chatModelOptions, chatModelBlock, chatModelNameOK, toast() {}, cleanText: (s) => String(s || ''),
     fallbackIsSlashText: (s) => String(s || '').trimStart().startsWith('/'),
     newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, questionAnswered() {}, chatElapsed: () => '1 秒',
-    ChatNavigation: class { constructor() { this.el = new Node('nav'); this.panel = new Node('panel', { hidden: true }); this.ime = createImeGuard(); } dispose() {} updateReady() {} },
-    IntersectionObserver: class { observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} },
+    ChatNavigation: class { constructor() { this.el = new Node('nav'); this.panel = new Node('panel', { hidden: true }); this.ime = createImeGuard(); } dispose() {} updateReady() {} pause() {} resume() {} },
+    IntersectionObserver: class { constructor(cb) { ioCallback = cb; } observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (fn) => { const id = nextTimerId++; timers.set(id, fn); return id; },
     clearTimeout: (id) => { timers.delete(id); },
     cancelAnimationFrame() {},
@@ -116,7 +122,8 @@ function createChatFixture() {
   chat.input.value = '';
   chat.saveDraft = () => {};
   return {
-    chat, card, timers,
+    chat, card, timers, bus,
+    setIntersecting: (isIntersecting) => ioCallback?.([{ isIntersecting }]),
     setSuggestion: (s) => { suggestionReply = { suggestion: s }; },
     getCalls: () => suggestionCalls,
     flushTimer: async () => {
@@ -225,6 +232,61 @@ test('Post-turn ghost suggestion: probes idle turn, hides during IME/typing, res
   f.chat.ghostBadgeEl.event('click');
   assert.equal(f.chat.input.value, '运行回归用例并核对结果');
   assert.equal(f.chat.ghostOverlay.hidden, true);
+});
+
+test('Closing Settings clears ghost probe state for hidden/inactive panes so they re-probe when visible again', async () => {
+  const f = createChatFixture();
+  f.chat.poll = () => {};
+  f.chat.syncQueue = () => {};
+  f.chat.renderQuestion = () => {};
+  f.chat.renderApprovals = () => {};
+
+  // Exhaust initial retries with empty replies so ghostProbeDoneKey & ghostStintKey are set.
+  f.setSuggestion('');
+  f.chat.updateComposer();
+  for (let i = 0; i < 4; i++) await f.flushTimer();
+  assert.equal(f.getCalls(), 4);
+  assert.notEqual(f.chat.ghostProbeDoneKey, '');
+  assert.notEqual(f.chat.ghostStintKey, '');
+
+  // Opening Settings hides #center via display:none -> IntersectionObserver marks visible = false.
+  f.setIntersecting(false);
+  f.bus.emit('settings-visibility', true);
+  assert.equal(f.chat.visible, false);
+
+  // Closing Settings emits settings-visibility=false synchronously BEFORE IntersectionObserver fires.
+  // Probe keys must clear immediately while deferring the network probe until visible becomes true.
+  f.setSuggestion('关闭设置后恢复推荐回复');
+  f.bus.emit('settings-visibility', false);
+  assert.equal(f.chat.ghostProbeDoneKey, '');
+  assert.equal(f.chat.ghostStintKey, '');
+  assert.equal(f.timers.size, 0, 'must not schedule probe while pane is still hidden');
+
+  // When IntersectionObserver restores visibility, updateComposer re-probes and renders the suggestion.
+  f.setIntersecting(true);
+  assert.equal(f.chat.visible, true);
+  await f.flushTimer();
+  assert.equal(f.getCalls(), 5);
+  assert.equal(f.chat.ghostSuggestion, '关闭设置后恢复推荐回复');
+  assert.equal(f.chat.ghostOverlay.hidden, false);
+
+  // Inactive background session: closing Settings clears probe keys without probing until reactivated.
+  const bg = createChatFixture();
+  bg.setSuggestion('');
+  bg.chat.updateComposer();
+  for (let i = 0; i < 4; i++) await bg.flushTimer();
+  assert.notEqual(bg.chat.ghostProbeDoneKey, '');
+  bg.chat.active = false;
+  bg.setSuggestion('切回后台标签后的推荐');
+  bg.bus.emit('settings-visibility', false);
+  assert.equal(bg.chat.ghostProbeDoneKey, '');
+  assert.equal(bg.chat.ghostStintKey, '');
+  assert.equal(bg.timers.size, 0, 'must not schedule probe for inactive background pane');
+  bg.chat.active = true;
+  bg.chat.updateComposer();
+  await bg.flushTimer();
+  assert.equal(bg.getCalls(), 5);
+  assert.equal(bg.chat.ghostSuggestion, '切回后台标签后的推荐');
 });
 
 test('trackFields dynamically respects [data-draft="off"] toggled on receipt containers', () => {

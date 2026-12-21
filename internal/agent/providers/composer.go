@@ -572,7 +572,7 @@ func isClosedTryPlaceholder(trimmed string) bool {
 }
 
 func isCompleteClaudePlaceholder(trimmed string) bool {
-	if isClosedTryPlaceholder(trimmed) {
+	if isClosedTryPlaceholder(trimmed) || isClaudeClearTokensPlaceholder(trimmed) {
 		return true
 	}
 	return equalFoldASCII(trimmed, "press up to edit queued messages") ||
@@ -599,7 +599,9 @@ func mayStartClaudePlaceholder(trimmed string) bool {
 	return hasPrefixOrIsPrefixFoldASCII(trimmed, "press ") ||
 		hasPrefixOrIsPrefixFoldASCII(trimmed, "taking ") ||
 		hasPrefixOrIsPrefixFoldASCII(trimmed, "try ") ||
-		hasPrefixOrIsPrefixFoldASCII(trimmed, "message @")
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "message @") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "new task? /clear") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "/clear to save ")
 }
 
 func isClaudeJoinedPlaceholderRows(lines []string, prompt, end int, trimmed string, sideBordered bool) bool {
@@ -764,8 +766,7 @@ func isLabeledTopRule(row string) bool {
 }
 
 var (
-	codexSlashMenuRe   = regexp.MustCompile(`^/[a-zA-Z][a-zA-Z0-9_-]*\s{2,}\S`)
-	codexModelFooterRe = regexp.MustCompile(`(?i)^(?:gpt-\S+|o\d+\S*|codex\S*)\s+(?:default|low|medium|high|xhigh|minimal)\b`)
+	codexSlashMenuRe = regexp.MustCompile(`^/[a-zA-Z][a-zA-Z0-9_-]*\s{2,}\S`)
 )
 
 func isCodexSlashMenuRow(row string) bool {
@@ -815,9 +816,49 @@ func isCodexEmptyPlaceholder(trimmed string) bool {
 	return equalFoldASCII(trimmed, "ask codex to do anything") || equalFoldASCII(trimmed, "ask codex anything")
 }
 
+func isClaudeClearTokensPlaceholder(trimmed string) bool {
+	var suffixLen int
+	switch {
+	case hasSuffixFoldASCII(trimmed, " tokens"):
+		suffixLen = len(" tokens")
+	case hasSuffixFoldASCII(trimmed, " token"):
+		suffixLen = len(" token")
+	default:
+		return false
+	}
+	s := trimmed
+	if hasPrefixFoldASCII(s, "new task?") {
+		s = strings.TrimSpace(s[len("new task?"):])
+	}
+	const prefix = "/clear to save "
+	if !hasPrefixFoldASCII(s, prefix) || len(s) <= len(prefix)+suffixLen {
+		return false
+	}
+	mid := strings.TrimSpace(s[len(prefix) : len(s)-suffixLen])
+	if mid == "" || len(mid) > 16 {
+		return false
+	}
+	hasDigit := false
+	for i := 0; i < len(mid); i++ {
+		c := mid[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if c == '.' || c == ',' || c == 'k' || c == 'K' || c == 'm' || c == 'M' || c == '~' {
+			continue
+		}
+		return false
+	}
+	return hasDigit
+}
+
 func isClaudeEmptyPlaceholder(trimmed string) bool {
 	if trimmed == "" {
 		return false
+	}
+	if isClaudeClearTokensPlaceholder(trimmed) {
+		return true
 	}
 	if hasPrefixFoldASCII(trimmed, "press up to edit queued messages") ||
 		hasPrefixFoldASCII(trimmed, "press up to select a queued message") ||
@@ -886,6 +927,54 @@ func lastPromptRow(marks string, lines []string) int {
 	return -1
 }
 
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func isRE2Word(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isCodexModelFooter(row string) bool {
+	var minToken int
+	switch {
+	case hasPrefixFoldASCII(row, "gpt-"):
+		minToken = 5
+	case len(row) >= 2 && toLowerASCII(row[0]) == 'o' && row[1] >= '0' && row[1] <= '9':
+		minToken = 2
+	case hasPrefixFoldASCII(row, "codex"):
+		minToken = 5
+	default:
+		return false
+	}
+	i := 0
+	for i < len(row) && !isRE2Space(row[i]) {
+		i++
+	}
+	if i < minToken || i >= len(row) {
+		return false
+	}
+	wsStart := i
+	for i < len(row) && isRE2Space(row[i]) {
+		i++
+	}
+	if i == wsStart || i >= len(row) {
+		return false
+	}
+	wordStart := i
+	for i < len(row) && isRE2Word(row[i]) {
+		i++
+	}
+	word := row[wordStart:i]
+	return equalFoldASCII(word, "default") ||
+		equalFoldASCII(word, "low") ||
+		equalFoldASCII(word, "medium") ||
+		equalFoldASCII(word, "high") ||
+		equalFoldASCII(word, "xhigh") ||
+		equalFoldASCII(word, "minimal") ||
+		equalFoldASCII(word, "max")
+}
+
 func isCodexFooterRow(row string) bool {
 	if row == "" {
 		return false
@@ -893,10 +982,14 @@ func isCodexFooterRow(row string) bool {
 	if row == "? for shortcuts" || strings.Contains(row, "? for shortcuts") {
 		return true
 	}
-	if c := toLowerASCII(row[0]); (c == 'g' || c == 'o' || c == 'c') && codexModelFooterRe.MatchString(row) {
+	if isCodexModelFooter(row) {
 		return true
 	}
-	return containsFoldASCII(row, "% left") || containsFoldASCII(row, "context left")
+	return containsFoldASCII(row, "% left") ||
+		containsFoldASCII(row, "context left") ||
+		(strings.Contains(row, "·") &&
+			(containsFoldASCII(row, "% used") ||
+				(containsFoldASCII(row, "context ") && containsFoldASCII(row, "window"))))
 }
 
 var (
@@ -2161,6 +2254,8 @@ var staticPromptPlaceholderPrefixes = []string{
 	"press enter to edit the selected message",
 	"press enter to edit",
 	"taking your message back",
+	"new task? /clear",
+	"/clear to save ",
 	"message @",
 	"type your message",
 	"write a message",
@@ -2176,6 +2271,13 @@ var staticPromptPlaceholderPrefixes = []string{
 	"esc to interrupt",
 }
 
+var claudeAcceptHintSuffixes = []string{
+	"tab to accept · ↵ send",
+	"tab to accept · ⏎ send",
+	"tab to accept · enter to send",
+	"tab to accept",
+}
+
 var trailingPromptHints = []string{
 	"tab to accept · ↵ send",
 	"tab to accept · ⏎ send",
@@ -2184,6 +2286,145 @@ var trailingPromptHints = []string{
 	"↵ send",
 	"⏎ send",
 	"enter to send",
+}
+
+func hasTrailingClaudeAcceptHint(s string) bool {
+	s = strings.TrimSpace(s)
+	for _, hint := range claudeAcceptHintSuffixes {
+		if !hasSuffixFoldASCII(s, hint) {
+			continue
+		}
+		prefix := s[:len(s)-len(hint)]
+		if prefix == "" {
+			return true
+		}
+		spaces := 0
+		for i := len(prefix); i > 0; {
+			r, size := utf8.DecodeLastRuneInString(prefix[:i])
+			if r != ' ' && r != ' ' {
+				break
+			}
+			spaces++
+			i -= size
+		}
+		if spaces >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeBoxHasAcceptHint(lines []string, prompt, end int, afterPrompt string, sideBordered bool) bool {
+	if end == prompt+1 {
+		return hasTrailingClaudeAcceptHint(claudeBoxRowText(afterPrompt, sideBordered, false))
+	}
+	if claudeBoxRowText(afterPrompt, sideBordered, false) == "" {
+		return false
+	}
+	for i := prompt + 1; i < end-1; i++ {
+		if claudeBoxRowText(lines[i], sideBordered, true) == "" {
+			return false
+		}
+	}
+	return hasTrailingClaudeAcceptHint(claudeBoxRowText(lines[end-1], sideBordered, true))
+}
+
+func codexSingleRowBox(lines []string, prompt, end int) bool {
+	if isBoxBorder(lines[end]) {
+		return end == prompt+1
+	}
+	for i := prompt + 1; i < end; i++ {
+		if strings.TrimSpace(lines[i]) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// SuggestionBoxIdleWithoutDim reports that a Claude Code or Codex composer box
+// looks idle on an older ptyd whose Screen.DimRows is empty, using read-only
+// heuristics strictly for the reply-suggestion endpoint (never used to relax
+// ComposerDraft / input-delivery safety):
+//  1. Valid single-row box with no dialog and not ComposerBusy where the cursor
+//     stands right after the prompt marker ("❯ " / "› "), ahead of any ghost
+//     placeholder or suggestion text.
+//  2. Valid idle Claude box whose text ends with Claude Code's trailing
+//     "tab to accept" / "tab to accept · ↵ send" / "tab to accept · ⏎ send"
+//     ghost-suggestion hint.
+func SuggestionBoxIdleWithoutDim(engine string, lines []string, cursorX, cursorY int) bool {
+	var (
+		marker      rune
+		markerStr   string
+		prompt, end int
+		ok          bool
+	)
+	switch engine {
+	case "claude":
+		prompt, end, ok = claudeInputBoxBounds(lines)
+		marker, markerStr = '❯', "❯"
+	case "codex":
+		prompt, end, ok = codexInputBoxBounds(lines)
+		marker, markerStr = '›', "›"
+	default:
+		return false
+	}
+	if !ok || ComposerBusy(engine, lines) {
+		return false
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], markerStr)
+	if !found {
+		return false
+	}
+	singleRow := end == prompt+1
+	if engine == "codex" {
+		singleRow = codexSingleRowBox(lines, prompt, end)
+	}
+	if singleRow && cursorY == prompt && cursorX == promptVisualCol(marker, lines[prompt])+2 {
+		return true
+	}
+	if engine == "claude" {
+		sideBordered := hasLeadingBoxEdge(lines[prompt])
+		return claudeBoxHasAcceptHint(lines, prompt, end, afterPrompt, sideBordered)
+	}
+	return false
+}
+
+// PromptSuggestionFromAcceptHint extracts Claude Code's native ghost prompt
+// suggestion without DimRows when the idle composer box explicitly carries
+// Claude Code's trailing "tab to accept" hint (Tier 1 fallback on older ptyd
+// instances whose Screen.DimRows is nil).
+func PromptSuggestionFromAcceptHint(engine string, lines []string) string {
+	if engine != "claude" && engine != "" {
+		return ""
+	}
+	prompt, end, ok := claudeInputBoxBounds(lines)
+	if !ok || ComposerBusy("claude", lines) {
+		return ""
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], "❯")
+	if !found {
+		return ""
+	}
+	sideBordered := hasLeadingBoxEdge(lines[prompt])
+	if !claudeBoxHasAcceptHint(lines, prompt, end, afterPrompt, sideBordered) {
+		return ""
+	}
+	joined := stripTrailingPromptHint(stripSuggestionRowBorders(afterPrompt, false))
+	for i := prompt + 1; i < end; i++ {
+		chunk := stripTrailingPromptHint(stripSuggestionRowBorders(lines[i], true))
+		if chunk == "" {
+			continue
+		}
+		joined = joinWrappedSuggestion(joined, chunk)
+	}
+	text := collapseSuggestionWhitespace(joined)
+	if text == "" || utf8.RuneCountInString(text) > maxPromptSuggestionRunes {
+		return ""
+	}
+	if isStaticPromptPlaceholder(text) {
+		return ""
+	}
+	return text
 }
 
 // PromptSuggestion extracts a dim ghost prompt suggestion from an idle, empty

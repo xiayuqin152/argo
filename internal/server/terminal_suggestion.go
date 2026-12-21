@@ -123,15 +123,19 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		case "codex":
 			empty = providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
 		}
-		if !empty {
+		if !empty && (len(screen.DimRows) > 0 || !providers.SuggestionBoxIdleWithoutDim(engine, screen.Lines, screen.CursorX, screen.CursorY)) {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}
 	}
 	// Tier 1: native dim ghost prompt suggestion extracted directly from screen.
-	if text := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows); text != "" {
+	nativeText := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows)
+	if nativeText == "" && len(screen.DimRows) == 0 {
+		nativeText = providers.PromptSuggestionFromAcceptHint(engine, screen.Lines)
+	}
+	if nativeText != "" {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"suggestion": text,
+			"suggestion": nativeText,
 			"engine":     engine,
 			"source":     "native",
 		})

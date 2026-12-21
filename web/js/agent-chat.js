@@ -989,6 +989,19 @@ export class AgentChat {
       this.approvalItems.set(item.id, item);
       this.renderApprovals();
     });
+    this.unsubReplySuggestionSettings = typeof bus?.on === 'function' ? bus.on('reply-suggestion-settings-changed', (d) => {
+      if (this.disposed) return;
+      if (d?.hostID && this.p?.hostID && d.hostID !== this.p.hostID) return;
+      this.cancelGhostProbe({ clearState: true });
+      this.syncGhostOverlay?.();
+      if (this.active && this.visible !== false) this.syncGhostSuggestionProbe?.();
+    }) : null;
+    this.unsubSettingsVisibility = typeof bus?.on === 'function' ? bus.on('settings-visibility', (open) => {
+      if (open || this.disposed || this.ghostSuggestion) return;
+      this.ghostProbeDoneKey = '';
+      this.ghostStintKey = '';
+      if (this.active && this.visible !== false) this.syncGhostSuggestionProbe?.();
+    }) : null;
     this.onPageHide = () => {
       this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
       this.saveDraft();
@@ -7189,7 +7202,7 @@ export class AgentChat {
     this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
-    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
+    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval(); this.unsubReplySuggestionSettings?.(); this.unsubSettingsVisibility?.();
     this.promptObserver?.disconnect();
     this.delegations?.dispose();
     this.statusFloat?.dispose?.();

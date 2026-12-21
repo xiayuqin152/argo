@@ -2,7 +2,7 @@
 // Configures global post-turn reply prediction on the active host: either
 // auto-following each session's CLI config or routing all sessions through one
 // dedicated fast model endpoint.
-import { h, put } from './util.js';
+import { h, put, bus } from './util.js';
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { toast } from './ui.js';
@@ -315,6 +315,7 @@ export function replySuggestionSettings(opts = {}) {
       }
       showToast(savedToastText(savedState));
       setFeedback(savedFeedbackText(savedState));
+      bus?.emit?.('reply-suggestion-settings-changed', { hostID });
     } catch (e) {
       state.enabled = prevEnabled;
       setFeedback(`保存失败：${errorLine(e)}`, 'error');
@@ -350,6 +351,7 @@ export function replySuggestionSettings(opts = {}) {
       applyServerState(saved);
       showToast(savedToastText(savedState));
       setFeedback(savedFeedbackText(savedState));
+      bus?.emit?.('reply-suggestion-settings-changed', { hostID });
     } catch (e) {
       state.mode = savedState.mode;
       setFeedback(`保存失败：${errorLine(e)}`, 'error');
@@ -377,6 +379,7 @@ export function replySuggestionSettings(opts = {}) {
         showToast(savedToastText(savedState));
       }
       setFeedback(savedFeedbackText(savedState));
+      bus?.emit?.('reply-suggestion-settings-changed', { hostID });
     } catch (e) {
       setFeedback(`保存失败：${errorLine(e)}`, 'error');
     } finally {
@@ -396,6 +399,7 @@ export function replySuggestionSettings(opts = {}) {
       populateModelPicker(res?.models, res?.recommended || res?.settings?.model || '');
       showToast('已导入网关与密钥');
       setFeedback(`已导入网关与密钥，当前推荐模型：${state.model || '请选择模型'}`);
+      bus?.emit?.('reply-suggestion-settings-changed', { hostID });
     } catch (e) {
       setFeedback(`导入失败：${errorLine(e)}`, 'error');
     } finally {
