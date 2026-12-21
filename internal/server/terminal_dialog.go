@@ -48,12 +48,12 @@ func (s *Server) terminalDialog(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if screenNeedsRepaint("claude", screen) {
-		if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
-			screen = fresh
+	menu, ok := providers.ClaudeDialogMenu(screen.Lines)
+	if !ok && screenNeedsRepaint("claude", screen) {
+		if fresh, repainted := s.repaintAndRescreenContext(ctx, id, screen); repainted {
+			menu, ok = providers.ClaudeDialogMenu(fresh.Lines)
 		}
 	}
-	menu, ok := providers.ClaudeDialogMenu(screen.Lines)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"open": false})
 		return

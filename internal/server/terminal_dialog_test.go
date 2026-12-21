@@ -485,4 +485,113 @@ func TestTerminalDialogUnnumberedArrowAndPhDropsRecovery(t *testing.T) {
 			t.Fatalf("repainted dialog view = %+v (err=%v)", view, err)
 		}
 	})
+
+	t.Run("terminal_dialog_skips_repaint_when_numbered_dialog_already_visible", func(t *testing.T) {
+		s, _, term := managedInputFixture(t)
+		var repainted atomic.Bool
+		numbered := ptyd.Screen{
+			Lines: []string{
+				"Do you want to proceed?",
+				"❯ 1. Yes",
+				"  2. No",
+				"Esc to cancel",
+			},
+		}
+		origRepaint := repaintTerminal
+		t.Cleanup(func() { repaintTerminal = origRepaint })
+		repaintTerminal = func(_ *Server, _ string) error {
+			repainted.Store(true)
+			return nil
+		}
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			return ptyd.Response{OK: true, Terminal: &term, Screen: &numbered}
+		})
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/terminals/"+term.ID+"/dialog", nil))
+		if rec.Code != http.StatusOK || repainted.Load() {
+			t.Fatalf("GET visible numbered dialog = %d %s repainted=%v (want false)", rec.Code, rec.Body, repainted.Load())
+		}
+		var view struct {
+			Open bool                 `json:"open"`
+			Menu providers.ClaudeMenu `json:"menu"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || !view.Open || !view.Menu.Numbered || len(view.Menu.Options) != 2 {
+			t.Fatalf("visible numbered dialog view = %+v (err=%v)", view, err)
+		}
+	})
+
+	t.Run("numbered_stripped_type_something_focused_sends_digit_not_return", func(t *testing.T) {
+		s, _, term := managedInputFixture(t)
+		s.attempts = newAttemptCache()
+		var screenMu sync.Mutex
+		curScreen := ptyd.Screen{
+			Lines: []string{
+				"Switch model?",
+				"  1. Yes, switch to claude-sonnet-4-6",
+				"  2. No, go back",
+				"❯ 3. Type something.",
+				"Not answered yet · wait a second, then press again",
+			},
+		}
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			screenMu.Lock()
+			sc := curScreen
+			screenMu.Unlock()
+			return ptyd.Response{OK: true, Terminal: &term, Screen: &sc}
+		})
+		origInput := interruptInput
+		t.Cleanup(func() { interruptInput = origInput })
+
+		var written []string
+		interruptInput = func(_ *Server, _ context.Context, _ ptyd.Info, data []byte, check func() error) error {
+			if check != nil {
+				if err := check(); err != nil {
+					return err
+				}
+			}
+			written = append(written, string(data))
+			return nil
+		}
+
+		mux := http.NewServeMux()
+		s.registerTerminalRoutes(mux)
+
+		menu, ok := providers.ClaudeDialogMenu(curScreen.Lines)
+		if !ok || !menu.Numbered || menu.Highlighted != -1 || len(menu.Options) != 2 {
+			t.Fatalf("parsed menu = (%+v, %v)", menu, ok)
+		}
+		// Index 0 must send digit "1" directly, never "\r" (which would activate 3. Type something.).
+		w := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", map[string]any{
+			"fingerprint": menu.Fingerprint,
+			"index":       0,
+			"label":       menu.Options[0],
+		}, "stripped-type-something-1")
+		if w.Code != http.StatusOK || len(written) != 1 || written[0] != "1" {
+			t.Fatalf("index=0 with focused Type something.: status=%d body=%s written=%q want=%q", w.Code, w.Body, written, "1")
+		}
+
+		// Even under NeedsDownArrow, index 0 must still send digit "1", never "\x1b[B\x1b[A\r".
+		screenMu.Lock()
+		curScreen = ptyd.Screen{
+			Lines: []string{
+				"Switch model?",
+				"  1. Yes, switch to claude-sonnet-4-6",
+				"  2. No, go back",
+				"❯ 3. Type something.",
+				"Not answered yet · ↓ after a second",
+			},
+		}
+		screenMu.Unlock()
+		written = nil
+		w2 := boundaryRequest(mux, http.MethodPost, "/api/terminals/"+term.ID+"/dialog", map[string]any{
+			"fingerprint": menu.Fingerprint,
+			"index":       0,
+			"label":       menu.Options[0],
+		}, "stripped-type-something-2")
+		if w2.Code != http.StatusOK || len(written) != 1 || written[0] != "1" {
+			t.Fatalf("index=0 with NeedsDownArrow + focused Type something.: status=%d body=%s written=%q want=%q", w2.Code, w2.Body, written, "1")
+		}
+	})
 }

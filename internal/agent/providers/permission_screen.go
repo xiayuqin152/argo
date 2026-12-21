@@ -124,6 +124,32 @@ func isDialogFooterLine(norm string) bool {
 		containsFoldASCII(norm, "not answered yet")
 }
 
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
+}
+
+func hasEscFooterToken(norm string) bool {
+	for i := 0; i+3 <= len(norm); i++ {
+		if !equalFoldASCII(norm[i:i+3], "esc") {
+			continue
+		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(norm[:i])
+			if isWordRune(prev) {
+				continue
+			}
+		}
+		rest := norm[i+3:]
+		if rest == "" ||
+			equalFoldASCII(rest, " to") ||
+			hasPrefixFoldASCII(rest, " to ") ||
+			strings.HasPrefix(rest, " ·") {
+			return true
+		}
+	}
+	return false
+}
+
 func isDialogFooterContinuation(norm string) bool {
 	return isDialogFooterLine(norm) ||
 		containsFoldASCII(norm, "wait a second") ||
@@ -134,7 +160,7 @@ func isDialogFooterContinuation(norm string) bool {
 		containsFoldASCII(norm, "to select") ||
 		containsFoldASCII(norm, "to cancel") ||
 		containsFoldASCII(norm, "to confirm") ||
-		containsFoldASCII(norm, "esc") ||
+		hasEscFooterToken(norm) ||
 		strings.Contains(norm, "↓") ||
 		strings.Contains(norm, "↑")
 }
@@ -281,6 +307,9 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 			}
 			continue
 		}
+		if hasClaudeUnnumberedSelectionRow(lines[i]) {
+			break
+		}
 		norm := normalizeDialogLine(lines[i])
 		if !isDialogFooterContinuation(norm) {
 			if footerStart < 0 && footerLimit == lastNonBlank && isClaudeBottomStatusRow(trimmed) {
@@ -307,13 +336,21 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 	for optEnd >= 0 && strings.TrimSpace(lines[optEnd]) == "" {
 		optEnd--
 	}
-	if optEnd < 1 {
+	optStart, highlighted, options, ok := parseUnnumberedOptionBlock(lines, 0, optEnd)
+	if !ok {
 		return 0, 0, 0, nil, menuFooterInfo{}, false
 	}
+	return optStart, optEnd + 1, highlighted, options, footer, true
+}
 
+func parseUnnumberedOptionBlock(lines []string, minStart, optEnd int) (optStart, highlighted int, options []string, ok bool) {
+	if optEnd < 1 || optEnd >= len(lines) {
+		return 0, 0, nil, false
+	}
+	floor := max(minStart, optEnd-14)
 	markedIdx := -1
 	baseIndent := 0
-	for k := optEnd; k >= max(0, optEnd-14); k-- {
+	for k := optEnd; k >= floor; k-- {
 		raw := lines[k]
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) || isClaudeTranscriptRow(raw, trimmed) {
@@ -321,7 +358,7 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		}
 		if hasClaudeUnnumberedSelectionRow(raw) {
 			if markedIdx >= 0 {
-				return 0, 0, 0, nil, menuFooterInfo{}, false
+				return 0, 0, nil, false
 			}
 			markedIdx = k
 			baseIndent = leadingDialogIndent(raw)
@@ -332,7 +369,7 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		}
 	}
 	if markedIdx < 0 {
-		return 0, 0, 0, nil, menuFooterInfo{}, false
+		return 0, 0, nil, false
 	}
 
 	// Every row below markedIdx through optEnd must be an indented sibling or continuation.
@@ -341,12 +378,12 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) ||
 			isClaudeTranscriptRow(raw, trimmed) || leadingDialogIndent(raw) < baseIndent+2 {
-			return 0, 0, 0, nil, menuFooterInfo{}, false
+			return 0, 0, nil, false
 		}
 	}
 	// Walk upward above markedIdx while rows are indented siblings/continuations.
-	optStart := markedIdx
-	for k := markedIdx - 1; k >= max(0, optEnd-14); k-- {
+	optStart = markedIdx
+	for k := markedIdx - 1; k >= floor; k-- {
 		raw := lines[k]
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) ||
@@ -356,8 +393,7 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		optStart = k
 	}
 
-	menuStart, menuEnd = optStart, optEnd+1
-	for j := menuStart; j < menuEnd; j++ {
+	for j := optStart; j <= optEnd; j++ {
 		raw := lines[j]
 		if j == markedIdx {
 			highlighted = len(options)
@@ -373,9 +409,9 @@ func findUnnumberedClaudeMenu(lines []string) (menuStart, menuEnd, highlighted i
 		}
 	}
 	if len(options) < 2 {
-		return 0, 0, 0, nil, menuFooterInfo{}, false
+		return 0, 0, nil, false
 	}
-	return menuStart, menuEnd, highlighted, options, footer, true
+	return optStart, highlighted, options, true
 }
 
 func hasQuestionHeadingAbove(lines []string, menuStart int, prompt string) bool {
@@ -473,7 +509,10 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 		return ClaudeMenu{}, false
 	}
 	if highlighted >= len(options) {
-		highlighted = 0
+		if !numbered {
+			return ClaudeMenu{}, false
+		}
+		highlighted = -1
 	}
 
 	// Extract the prompt and optional detail block above menuStart.
