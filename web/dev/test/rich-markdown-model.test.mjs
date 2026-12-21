@@ -338,5 +338,26 @@ test('Markdown round trips and local editing', async (t) => {
     const reparsedNested = parseRichMarkdown(nestedOut);
     assert.equal(reparsedNested.doc.childCount, 1, `all lines must remain inside outer blockquote: ${nestedOut}`);
     assert.equal(reparsedNested.doc.firstChild.type.name, 'blockquote');
+
+    // Emptying a marked text span (`**bold**` -> ``) removes the mark cleanly instead of leaving orphaned `****`, and typing `]` inside `[link](url)` escapes `\]`.
+    const boldModel = parseRichMarkdown('keep **drop** end\n');
+    const boldState = EditorState.create({ doc: boldModel.doc });
+    const boldDeleted = boldState.tr.delete(6, 10).doc;
+    assert.equal(boldModel.serialize(boldDeleted), 'keep  end\n');
+    const linkModel = parseRichMarkdown('see [label](https://example.com) now\n');
+    const linkEdited = linkModel.serialize(replaceText(linkModel, 'label', 'a]b'));
+    assert.equal(parseRichMarkdown(linkEdited).doc.firstChild.textContent, 'see a]b now');
+
+    // New multi-paragraph item in ordered list (`10. `) widens continuation lines so the second paragraph stays inside the item.
+    const ordModel = parseRichMarkdown('9. nine\n');
+    const ordList = ordModel.doc.firstChild;
+    const newItem = richSchema.node('list_item', { checked: null }, [
+      richSchema.node('paragraph', null, richSchema.text('ten first')),
+      richSchema.node('paragraph', null, richSchema.text('ten second')),
+    ]);
+    const ordOut = ordModel.serialize(ordModel.doc.copy(Fragment.from(ordList.copy(Fragment.fromArray([ordList.firstChild, newItem])))));
+    const ordReparsed = parseRichMarkdown(ordOut);
+    assert.equal(ordReparsed.doc.childCount, 1, `second paragraph must stay inside item 10: ${ordOut}`);
+    assert.equal(ordReparsed.doc.firstChild.childCount, 2);
   });
 });

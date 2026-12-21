@@ -297,8 +297,12 @@ export class MarkdownDocument {
         if (indent && this._patchUsedCanonical.has(item)) value = value.replace(/\r?\n/g, this.eol + indent);
       } else {
         const nextMarker = /^\d/.test(style) ? `${(node.attrs.order || 1) + i}${style.at(-1)}` : style;
-        value = this.canonical(item).replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextMarker + (marker?.[2] || ' '));
-        value = value.replace(/\r?\n/g, this.eol + indent);
+        const nextPrefix = nextMarker + (marker?.[2] || ' ');
+        const canon = this.canonical(item);
+        const oldWidth = (/^(?:\d+[.)]|[-*+])[ \t]+/.exec(canon)?.[0] || '').length;
+        const extra = nextPrefix.length > oldWidth ? ' '.repeat(nextPrefix.length - oldWidth) : '';
+        value = canon.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextPrefix);
+        value = value.replace(/\r?\n/g, (m) => `${this.eol}${indent}${extra}`);
       }
       out += gap + value;
     }
@@ -362,12 +366,17 @@ export class MarkdownDocument {
       const a = span.ast;
       if (a.type !== 'text') continue;
       const now = inline.content.cut(span.from, span.to + delta), old = previous.content.cut(span.from, span.to);
+      if (now.childCount === 0) continue;
       const sameMarks = children({ childCount: now.childCount, child: (i) => now.child(i) }).every((n) => n.isText && n.sameMarkup(old.firstChild));
       if (!sameMarks) continue;
       const raw = this.source.slice(a.position.start.offset, a.position.end.offset);
       let value = now.textBetween(0, now.size);
-      if (raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
-        const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
+      const hasMarks = (old.firstChild?.marks?.length || 0) > 0;
+      if (hasMarks && /[[\]*_~`\\$<>]/.test(value)) continue;
+      const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
+      const touchesLineStart = (span.from === 0 && from === 0) || (from > 0 && a.value[from - 1] === '\n') || value.includes('\n');
+      const blockTriggerAtLineStart = touchesLineStart && /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|>\s?|\d{1,9}[.)][ \t]|`{3,}|~{3,}|[-*_]{3,}[ \t]*$))/m.test(value);
+      if (!blockTriggerAtLineStart && raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
         const inserted = value.slice(from, newTo);
         // Give the serializer the surrounding word context: a space typed at
         // the end of a heading is not a leading space of a fresh paragraph.

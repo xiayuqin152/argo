@@ -1,11 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm, { SourceTextModule, SyntheticModule } from 'node:vm';
 import { createDOM } from './support/overlay-dom.mjs';
 
-const read = (file) => fs.readFileSync(new URL(`../../js/${file}`, import.meta.url), 'utf8');
+const JS_DIR = fileURLToPath(new URL('../../js', import.meta.url));
+const read = (file) => fs.readFileSync(path.join(JS_DIR, file), 'utf8');
 const noop = () => {};
+
+async function loadInVm(entryFile, { stubs = {}, globals = {} } = {}) {
+  const context = vm.createContext({
+    Set, Map, Promise, Object, Array, String, Boolean, Number, Date, Math, Error, JSON, URLSearchParams,
+    setTimeout: () => 1, clearTimeout: noop, setInterval: () => 1, clearInterval: noop,
+    ...globals,
+  });
+  const cache = new Map();
+  function link(specifier, owner) {
+    if (Object.hasOwn(stubs, specifier)) {
+      if (!cache.has(specifier)) {
+        const vals = stubs[specifier];
+        cache.set(specifier, new SyntheticModule(Object.keys(vals), function () {
+          for (const [k, v] of Object.entries(vals)) this.setExport(k, v);
+        }, { context, identifier: specifier }));
+      }
+      return cache.get(specifier);
+    }
+    const file = path.resolve(path.dirname(owner.identifier), specifier);
+    if (!cache.has(file)) {
+      cache.set(file, new SourceTextModule(fs.readFileSync(file, 'utf8'), { context, identifier: file }));
+    }
+    return cache.get(file);
+  }
+  const abs = path.join(JS_DIR, entryFile);
+  const mod = new SourceTextModule(fs.readFileSync(abs, 'utf8'), { context, identifier: abs });
+  await mod.link(link);
+  await mod.evaluate();
+  return { mod, cache };
+}
 
 function makeH(document) {
   return function h(spec, ...args) {
@@ -64,18 +97,9 @@ test('delegates-panel routes cross-host/cross-workspace show-delegates via open-
     void req.then?.();
   });
 
-  const context = vm.createContext({
-    document: dom.document,
-    Set, Map, Promise, Object, Array, String, Boolean, Number, Date, Math,
-    setTimeout: () => 1, clearTimeout: noop, setInterval: () => 1, clearInterval: noop,
-  });
-  const synth = (specifier, exportsObj) => new SyntheticModule(Object.keys(exportsObj), function () {
-    for (const [k, v] of Object.entries(exportsObj)) this.setExport(k, v);
-  }, { context, identifier: specifier });
   let currentFocused = { id: 't-other', hostID: 'host-a', ws: 'ws-a' };
   const stubMap = {
     './util.js': { h, bus, icon: () => h('svg') },
-    './ime.js': await import('../../js/ime.js'),
     './state.js': { app },
     './api.js': { apiFor: () => ({}) },
     './caps.js': { CAP: {}, hasCap: () => true },
@@ -86,11 +110,8 @@ test('delegates-panel routes cross-host/cross-workspace show-delegates via open-
       openTerminal: async (id, opts) => { openedTerminals.push([id, opts]); return true; },
     },
     './bgtasks.js': { bgTasks: () => [], bgTasksMore: () => false },
-    './agent-chat-delegation-model.js': await import('../../js/agent-chat-delegation-model.js'),
   };
-  const mod = new SourceTextModule(read('delegates-panel.js'), { context, identifier: 'delegates-panel.js' });
-  await mod.link(async (spec) => synth(spec, stubMap[spec]));
-  await mod.evaluate();
+  const { mod, cache } = await loadInVm('delegates-panel.js', { stubs: stubMap, globals: { document: dom.document } });
 
   const panel = h('div');
   mod.namespace.initDelegatesPanel(panel);
@@ -110,6 +131,7 @@ test('delegates-panel routes cross-host/cross-workspace show-delegates via open-
   bus.emit('show-delegates', { hostID: 'host-b', ws: 'ws-b', terminal: 'hc-same' });
   await new Promise((r) => setImmediate(r));
   assert.equal(openedTerminals.length, 1, 'same terminal id on another host must not skip openTerminal');
+  assert.ok(cache.size > 0);
 });
 
 test('agent-chat-delegation routes cross-workspace floating pane buttons through open-in-workspace', async () => {
@@ -127,13 +149,6 @@ test('agent-chat-delegation routes cross-workspace floating pane buttons through
     req.then?.();
   });
 
-  const context = vm.createContext({
-    document: dom.document,
-    Set, Map, Promise, Object, Array, String, Boolean, Number, Date, Math,
-  });
-  const synth = (specifier, exportsObj) => new SyntheticModule(Object.keys(exportsObj), function () {
-    for (const [k, v] of Object.entries(exportsObj)) this.setExport(k, v);
-  }, { context, identifier: specifier });
   const stubMap = {
     './util.js': { h, bus, icon: () => h('svg') },
     './api.js': { apiFor: () => ({}) },
@@ -141,11 +156,9 @@ test('agent-chat-delegation routes cross-workspace floating pane buttons through
     './host-client.js': { activeHostID: () => curHost },
     './bgtasks.js': { bgTasks: () => [], openBgTask: (t) => bgOpened.push(t) },
     './agent-chat-tools-model.js': { chatElapsed: () => '1s' },
-    './agent-chat-delegation-model.js': await import('../../js/agent-chat-delegation-model.js'),
   };
-  const mod = new SourceTextModule(read('agent-chat-delegation.js'), { context, identifier: 'agent-chat-delegation.js' });
-  await mod.link(async (spec) => synth(spec, stubMap[spec]));
-  await mod.evaluate();
+  const { cache } = await loadInVm('agent-chat-delegation.js', { stubs: stubMap, globals: { document: dom.document } });
+  assert.ok(cache.size > 0);
 
   const src = read('agent-chat-delegation.js');
   assert.match(src, /openDelegateSide\(e,\s*this\.chat\?\.p/);

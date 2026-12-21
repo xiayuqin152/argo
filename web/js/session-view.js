@@ -398,9 +398,20 @@ registerPaneType('session', { create: (leaf, ctx) => (leaf.engine && leaf.sid ? 
 // markTerms wraps the query terms in <mark> inside one message.
 function markTerms(root, terms) {
   if (!root || !terms?.length) return;
+  const shouldSkipText = (t) => {
+    for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+      if (cur.hidden) return true;
+      const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+      if (tag === 'svg' || tag === 'style' || tag === 'script') return true;
+      if (cur.classList?.contains?.('sv-mermaid-diagram') || cur.classList?.contains?.('sv-code-head')) return true;
+    }
+    return false;
+  };
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts = [];
-  while (walker.nextNode()) texts.push(walker.currentNode);
+  while (walker.nextNode()) {
+    if (!shouldSkipText(walker.currentNode)) texts.push(walker.currentNode);
+  }
   for (const node of texts) {
     const ranges = textRanges(node.data, terms);
     if (!ranges.length) continue;
