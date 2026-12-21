@@ -259,6 +259,11 @@ export class MarkdownDocument {
   canonical(node) {
     const cached = this._canonicalCache.get(node);
     if (cached !== undefined) return cached;
+    const colWidth = (s, startCol = 0) => {
+      let col = startCol;
+      for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
+      return col - startCol;
+    };
     const ast = asAST(node);
     let text;
     if (node.type.name === 'list_item') {
@@ -266,9 +271,12 @@ export class MarkdownDocument {
       const ordered = !!marker && /^\d/.test(marker[1]);
       text = print({ type: 'list', ordered, start: ordered ? parseInt(marker[1], 10) : null, children: [ast] }, ordered ? { bulletOrdered: marker[1].at(-1) } : { bullet: marker?.[1] || '-' });
       if (marker) {
+        const lineStart = this.source.lastIndexOf('\n', r.start - 1) + 1;
+        const leadCols = colWidth(this.source.slice(lineStart, r.start));
         const width = /^(?:\d+[.)]|[-*+])[ \t]+/.exec(text)[0].length;
+        const wantCols = colWidth(marker[0], leadCols);
         text = text.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, marker[0]);
-        if (marker[0].length > width) text = text.replace(/\n/g, '\n' + ' '.repeat(marker[0].length - width));
+        if (wantCols > width) text = text.replace(/\n/g, '\n' + ' '.repeat(wantCols - width));
       }
     } else text = print(ast);
     const out = node.type.name === 'source_block' ? text : text.replace(/\r?\n/g, this.eol);
@@ -276,10 +284,17 @@ export class MarkdownDocument {
     return out;
   }
   patchList(node, r) {
+    const prefixCols = (s, startCol = 0) => {
+      let col = startCol;
+      for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
+      return col - startCol;
+    };
     const old = children(r.node), positions = new Map(old.map((n, i) => [n.attrs.origin, i]));
     const first = this.records.get(old[0].attrs.origin);
     const raw = this.source.slice(first.start, first.end), marker = /^(\d+[.)]|[-*+])([ \t]+)/.exec(raw);
-    const indent = ' '.repeat(r.ast.position.start.column - 1), used = new Set();
+    const listLineStart = this.source.lastIndexOf('\n', r.start - 1) + 1;
+    const indentCols = prefixCols(this.source.slice(listLineStart, r.start));
+    const indent = ' '.repeat(indentCols), used = new Set();
     const style = marker ? marker[1] : '-';
     let out = '';
     for (const [i, item] of children(node).entries()) {
@@ -296,17 +311,12 @@ export class MarkdownDocument {
         if (own) value = value.replace(/^(\d+[.)]|[-*+])([ \t]+)/, own[0]);
         if (indent && this._patchUsedCanonical.has(item)) value = value.replace(/\r?\n/g, this.eol + indent);
       } else {
-        const prefixCols = (s, startCol = 0) => {
-          let col = startCol;
-          for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
-          return col - startCol;
-        };
         const nextMarker = /^\d/.test(style) ? `${(node.attrs.order || 1) + i}${style.at(-1)}` : style;
         const nextPrefix = nextMarker + (marker?.[2] || ' ');
         const canon = this.canonical(item);
         const oldPrefix = /^(?:\d+[.)]|[-*+])[ \t]+/.exec(canon)?.[0] || '';
-        const oldCols = prefixCols(oldPrefix, indent.length);
-        const nextCols = prefixCols(nextPrefix, indent.length);
+        const oldCols = prefixCols(oldPrefix, indentCols);
+        const nextCols = prefixCols(nextPrefix, indentCols);
         const extra = nextCols > oldCols ? ' '.repeat(nextCols - oldCols) : '';
         value = canon.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextPrefix);
         value = value.replace(/\r?\n/g, () => `${this.eol}${indent}${extra}`);
@@ -381,10 +391,12 @@ export class MarkdownDocument {
       const hasMarks = (old.firstChild?.marks?.length || 0) > 0;
       if (hasMarks && (/[[\]*_~`\\$<>]/.test(value) || /^\s|\s$/.test(value))) continue;
       const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
-      const hasLineStart = span.from === 0 || a.value.includes('\n') || value.includes('\n');
+      const atSecondaryLine = a.position.start.line > r.ast.position.start.line;
+      const hasLineStart = a.position.start.column === 1 || span.from === 0 || a.value.includes('\n') || value.includes('\n');
       const blockTriggerAtLineStart = hasLineStart && (
-        /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]|>\s?|\d{1,9}[.)][ \t]|`{3,}|~{3,}|[-*_]{3,}[ \t]*$))/m.test(value)
+        /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|>\s?|`{3,}|~{3,}|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$))/m.test(value)
         || /\n {0,3}(?:=+|-+)[ \t]*$/m.test(value)
+        || (atSecondaryLine && /^ {0,3}(?:=+|-+)[ \t]*$/m.test(value))
       );
       if (!blockTriggerAtLineStart && raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
         const inserted = value.slice(from, newTo);

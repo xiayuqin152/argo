@@ -822,6 +822,18 @@ func wrapperEnvVars(path string) wrapperEnv {
 		}
 		for _, inv := range unwrapped {
 			switch inv.word {
+			case "export", "readonly", "declare", "typeset", "local":
+				args := inv.args
+				for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+					args = args[1:]
+				}
+				for _, a := range args {
+					if assignmentWord(a) {
+						vars.assignWords([]string{a})
+						cmdVars.assignWords([]string{a})
+					}
+				}
+				continue
 			case "unset":
 				for _, a := range inv.args {
 					if strings.HasPrefix(a, "-") || !shellName(a) {

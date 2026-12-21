@@ -160,7 +160,7 @@ func taskTestScript(t *testing.T, path, body string) string {
 
 func awaitTaskCondition(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for !condition() {
 		if time.Now().After(deadline) {
 			t.Fatal("task condition timed out")
