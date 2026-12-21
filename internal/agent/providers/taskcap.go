@@ -1075,6 +1075,11 @@ func callerTaskCap() (level, from string, fromAgent bool, err error) {
 			if err := applyManifest(pr.run, pr.manifest); err != nil {
 				return "", "", false, err
 			}
+			// Also apply any manifest in callerStateDir for pr.run so neither
+			// source can weaken the other's autonomy cap.
+			if err := applyRun(pr.run, true); err != nil {
+				return "", "", false, err
+			}
 			continue
 		}
 		if err := applyRun(pr.run, false); err != nil {
@@ -1190,6 +1195,9 @@ func callerIdentityReadOnly(pid int, claimedTask, claimedRun string) (CallerIden
 		seenRuns[pr.run] = true
 		if pr.hasManifest {
 			if err := applyManifest(pr.run, pr.manifest); err != nil {
+				return CallerIdentity{}, err
+			}
+			if _, err := applyRun(pr.run, true); err != nil {
 				return CallerIdentity{}, err
 			}
 			continue
@@ -2138,6 +2146,54 @@ func inspectTermScopeStateDir(stateDir, termID string) ([]resolvedAgentRun, term
 	return runs, manifestInfo, nil
 }
 
+// stateDirVerifiedByPTYD reports whether stateDir's ptyd-v1-terminals.json is a
+// regular file naming a live same-UID ptyd process that actually serves stateDir
+// (holding its exclusive ptyd-v1.sock.lock or carrying stateDir in its env).
+func stateDirVerifiedByPTYD(stateDir string) bool {
+	if stateDir == "" {
+		return false
+	}
+	path := filepath.Join(stateDir, "ptyd-v1-terminals.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		PID int `json:"pid"`
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.PID <= 0 {
+		return false
+	}
+	return isLivePTYDProcessForStateDir(doc.PID, stateDir)
+}
+
+// mergeManifestAutonomy combines two manifests observed for the same run ID so
+// neither state directory can weaken the other's autonomy cap. Any non-empty
+// invalid autonomy is preserved so applyManifest fails closed.
+func mergeManifestAutonomy(prev, next model.Manifest) model.Manifest {
+	if prev.Autonomy != "" && !ValidAutonomy(prev.Autonomy) {
+		return prev
+	}
+	if next.Autonomy != "" && !ValidAutonomy(next.Autonomy) {
+		return next
+	}
+	pa := prev.Autonomy
+	if pa == "" {
+		pa = AutonomyFull
+	}
+	na := next.Autonomy
+	if na == "" {
+		na = AutonomyFull
+	}
+	merged := prev
+	merged.Autonomy = stricterAutonomy(pa, na)
+	return merged
+}
+
 func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (ancestorDirs, passwdDirs []string, scopeParentReadable bool) {
 	topIdx := -1
 	for i, a := range ancestors {
@@ -2156,19 +2212,24 @@ func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (
 		}
 		return true
 	}
-	addFromProcess := func(dst *[]string, a procid.Info) bool {
+	envStateDir := func(a procid.Info) (string, bool) {
 		if a.PID <= 1 || a.UID != uid || !allowAncestor(a) || isHerdrCoreProcess(a) {
-			return false
+			return "", false
 		}
 		env, ok := procid.Env(a.PID, a.Start, "XDG_STATE_HOME", "HOME")
 		if !ok {
-			return false
+			return "", false
 		}
 		dir, err := stateDirFromEnv(env)
 		if err != nil || dir == "" {
+			return "", false
+		}
+		return canonicalPath(dir), true
+	}
+	addCanon := func(dst *[]string, canon string) bool {
+		if canon == "" {
 			return false
 		}
-		canon := canonicalPath(dir)
 		if !seen[canon] {
 			seen[canon] = true
 			*dst = append(*dst, canon)
@@ -2178,15 +2239,19 @@ func termScopeAuthoritativeStateDirs(ancestors []procid.Info, termUnit string) (
 	if topIdx >= 0 && topIdx+1 < len(ancestors) {
 		parent := ancestors[topIdx+1]
 		if !isSystemdUserManager(parent) && !isHerdrCoreProcess(parent) {
-			scopeParentReadable = addFromProcess(&ancestorDirs, parent)
+			if canon, ok := envStateDir(parent); ok {
+				scopeParentReadable = addCanon(&ancestorDirs, canon)
+			}
 		}
 	}
 	self := os.Getpid()
-	for i := topIdx; i >= 1; i-- {
-		if ancestors[i].PID == self {
-			continue
+	// Never collect arbitrary caller-spawned intermediate subshells inside
+	// termUnit (ancestors[1..topIdx-1]); only inspect topScopedAncestor
+	// (ancestors[topIdx]) when verified by live ptyd lock/env ownership.
+	if topIdx >= 1 && ancestors[topIdx].PID != self {
+		if canon, ok := envStateDir(ancestors[topIdx]); ok && stateDirVerifiedByPTYD(canon) {
+			addCanon(&ancestorDirs, canon)
 		}
-		addFromProcess(&ancestorDirs, ancestors[i])
 	}
 	if termScopeUsePasswdHome() {
 		if u, err := termScopeLookupUID(strconv.Itoa(os.Getuid())); err == nil && u != nil && u.HomeDir != "" && filepath.IsAbs(u.HomeDir) {
@@ -2349,16 +2414,20 @@ func agentRunsFromPeerResolved(peer int, readOnly bool) ([]resolvedAgentRun, err
 				return ierr
 			}
 			livePlainByDir[d] = extManifest.livePlainUser
-			// When orphaned, an ancestor inside termUnit may have been spawned
-			// by the caller with a forged XDG_STATE_HOME. Only accept runs from
-			// d when !orphanedSelf or d itself is unforgeable (passwd HomeDir,
-			// scopeParent outside termUnit, or owned by a live ptyd serving d).
-			dirTrusted := !orphanedSelf || fromPasswd || fromScopeParent || extManifest.ptydVerified
+			// Only accept runs from verified authoritative directories (passwd
+			// HomeDir, scopeParent outside termUnit, or a state dir owned by a
+			// live ptyd). Never trust arbitrary in-scope subshell XDG_STATE_HOME
+			// even when !orphanedSelf.
+			dirTrusted := fromPasswd || fromScopeParent || extManifest.ptydVerified
 			if !dirTrusted {
 				return nil
 			}
 			for _, r := range extRuns {
-				authManifestByRun[r.run] = r.manifest
+				if prev, ok := authManifestByRun[r.run]; ok {
+					authManifestByRun[r.run] = mergeManifestAutonomy(prev, r.manifest)
+				} else {
+					authManifestByRun[r.run] = r.manifest
+				}
 				authMatchedRuns[r.run] = true
 			}
 			return nil

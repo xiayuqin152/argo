@@ -593,9 +593,10 @@ func resolveInvocation(word, scriptPath string, dirs []string) string {
 // the name unknown, and an invocation through an unknown name stays
 // unrecognised rather than guessed.
 type scriptVars struct {
-	env     map[string]string // known launch context, below script assignments
-	vals    map[string]string
-	unknown map[string]bool
+	env            map[string]string // known launch context, below script assignments
+	vals           map[string]string
+	unknown        map[string]bool
+	strictExternal bool // when true, ${UNSET:-default}/${UNSET-default} fails for unknown external vars
 }
 
 func newScriptVars() *scriptVars {
@@ -700,14 +701,15 @@ func (v *scriptVars) expand(word string) (string, bool) {
 			if !shellName(name) {
 				return "", false
 			}
-			if val, ok := v.lookup(name); ok && (val != "" || !hasDef) {
+			val, ok := v.lookup(name)
+			if ok && (val != "" || !hasDef) {
 				b.WriteString(val)
 				continue
 			}
-			if !hasDef {
+			if !hasDef || (v.strictExternal && !ok) {
 				return "", false
 			}
-			val, ok := v.expand(def)
+			val, ok = v.expand(def)
 			if !ok {
 				return "", false
 			}

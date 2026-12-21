@@ -260,13 +260,18 @@ func TestTermScopeReleasedAgentForgedXDGStateHomeV148(t *testing.T) {
 			termID = "term-v148-rt"
 			runID  = "run-v148-ws"
 		)
+		// topScopedAncestor inside termUnit is trusted only when verified by a
+		// live ptyd owning that state dir. Leave terminals empty so recovery
+		// still comes strictly from sessions/<run>/runtime.json TerminalID.
+		realPTYD := spawnFakePTYDProcessForStateDir(t, realXDG, filepath.Dir(realXDG), realState)
+		writePTYDManifestAt(t, realState, realPTYD, []map[string]any{})
 		writeSessionFixtureAt(t, realState, model.Manifest{
 			Version: 2, ID: runID, Autonomy: AutonomyWorkspace, CWD: dir, Created: now,
 		}, model.Runtime{
 			PID: 999994, ProcessStart: "dead", TerminalID: termID, Started: now.Add(-time.Minute), Exited: &exited, ExitCode: &code,
 		})
 
-		runViaParentShell(t, "recover-rt-ws", realXDG, forgedXDG, termID, 0, true)
+		runViaParentShell(t, "recover-rt-ws", realXDG, forgedXDG, termID, realPTYD, true)
 	})
 
 	t.Run("forged-xdg-fails-closed-without-authoritative-live-plain-terminal-record", func(t *testing.T) {

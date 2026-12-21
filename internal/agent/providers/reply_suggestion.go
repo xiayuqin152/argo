@@ -158,13 +158,184 @@ func (w wrapperEnv) isUnknown(k string) bool {
 	return w.unknown[k]
 }
 
+func isSuggestionRoutingEnvKey(name string) bool {
+	switch name {
+	case "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR":
+		return true
+	}
+	return false
+}
+
+// scanEnvWithFlags scans one shell line for `env` invocations carrying flags
+// (e.g. `env -u FOO ANTHROPIC_BASE_URL=...`, `env -i ...`, `env -S ...`) which
+// lineCommandsFromTokens does not parse as transparent env prefixes. Any
+// variable assigned/unset through flagged `env` (and all routing variables when
+// `-i`/`-`/`-S` clears or splits the environment) is marked unknown.
+func scanEnvWithFlags(line string, markUnknown func(string), markAllRouting func()) {
+	toks := shellTokens(line)
+	command := true
+	var leadingAssign []string
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		switch {
+		case t == "":
+			continue
+		case isSeparator(t):
+			leadingAssign = nil
+			command = true
+			continue
+		case strings.HasSuffix(t, ";") && len(t) > 1:
+			toks[i] = strings.TrimSuffix(t, ";")
+			i--
+			leadingAssign = nil
+			command = true
+			continue
+		case t == "then" || t == "do" || t == "else" || t == "elif":
+			leadingAssign = nil
+			command = true
+			continue
+		case t == "if" || t == "while" || t == "until" || t == "for" || t == "case" || t == "esac" || t == "fi" || t == "done":
+			continue
+		case isRedirect(t):
+			if i+1 < len(toks) && !isSeparator(toks[i+1]) {
+				i++
+			}
+			continue
+		}
+		if !command {
+			continue
+		}
+		if assignmentWord(t) {
+			name, _, _ := strings.Cut(t, "=")
+			leadingAssign = append(leadingAssign, name)
+			continue
+		}
+		if t == "!" {
+			continue
+		}
+		if launcherWord(t) {
+			if filepath.Base(t) != "env" {
+				continue
+			}
+			if i+1 >= len(toks) || isSeparator(toks[i+1]) || !strings.HasPrefix(toks[i+1], "-") {
+				continue
+			}
+			for _, name := range leadingAssign {
+				markUnknown(name)
+			}
+			leadingAssign = nil
+			envClearsOrOpaque := false
+			j := i + 1
+			for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
+				flag := toks[j]
+				j++
+				if flag == "--" {
+					break
+				}
+				if flag == "-" || flag == "-i" || flag == "--ignore-environment" {
+					envClearsOrOpaque = true
+					continue
+				}
+				if flag == "-S" || flag == "--split-string" {
+					envClearsOrOpaque = true
+					if j < len(toks) && !isSeparator(toks[j]) {
+						j++
+					}
+					continue
+				}
+				if strings.HasPrefix(flag, "--split-string=") {
+					envClearsOrOpaque = true
+					continue
+				}
+				if flag == "-u" || flag == "--unset" {
+					if j < len(toks) && !isSeparator(toks[j]) {
+						markUnknown(toks[j])
+						j++
+					}
+					continue
+				}
+				if name, ok := strings.CutPrefix(flag, "--unset="); ok {
+					markUnknown(name)
+					continue
+				}
+				if flag == "-C" || flag == "--chdir" || flag == "-a" || flag == "--argv0" || flag == "-P" {
+					if j < len(toks) && !isSeparator(toks[j]) {
+						j++
+					}
+					continue
+				}
+				if !strings.HasPrefix(flag, "--") && len(flag) > 1 {
+					for k := 1; k < len(flag); k++ {
+						switch flag[k] {
+						case 'i':
+							envClearsOrOpaque = true
+						case 'u':
+							if k+1 < len(flag) {
+								markUnknown(flag[k+1:])
+							} else if j < len(toks) && !isSeparator(toks[j]) {
+								markUnknown(toks[j])
+								j++
+							}
+							k = len(flag)
+						case 'S':
+							envClearsOrOpaque = true
+							if k+1 == len(flag) && j < len(toks) && !isSeparator(toks[j]) {
+								j++
+							}
+							k = len(flag)
+						case 'C', 'a', 'P':
+							if k+1 == len(flag) && j < len(toks) && !isSeparator(toks[j]) {
+								j++
+							}
+							k = len(flag)
+						}
+					}
+				}
+			}
+			if envClearsOrOpaque {
+				markAllRouting()
+			}
+			sawCommand := false
+			for j < len(toks) && !isSeparator(toks[j]) {
+				tok := toks[j]
+				semi := false
+				if strings.HasSuffix(tok, ";") && len(tok) > 1 {
+					tok = strings.TrimSuffix(tok, ";")
+					semi = true
+				}
+				if assignmentWord(tok) {
+					name, _, _ := strings.Cut(tok, "=")
+					if !sawCommand || isSuggestionRoutingEnvKey(name) {
+						markUnknown(name)
+					}
+				} else if !isRedirect(tok) {
+					sawCommand = true
+				}
+				j++
+				if semi {
+					command = true
+					break
+				}
+			}
+			i = j - 1
+			if j == len(toks) || !strings.HasSuffix(toks[j-1], ";") {
+				command = false
+			}
+			continue
+		}
+		leadingAssign = nil
+		command = false
+	}
+}
+
 // wrapperEnvVars reads static environment assignments from a shell wrapper
 // script using the same non-executing parser as wrapper detection. Only pure
 // script variable assignments and command-prefix assignments on actual CLI
-// handoff invocations are collected; conflicting, unset, or unexpandable
-// assignments are marked unknown and excluded so values from different branches
-// or helper commands can never leak across origins or fall back to public
-// official defaults.
+// handoff invocations are collected; conflicting, unset, external-default,
+// flagged-env, chained-wrapper, or unexpandable assignments are marked unknown
+// and excluded so values from different branches, helper commands, or inner
+// wrappers can never leak across origins or fall back to public official
+// defaults.
 func wrapperEnvVars(path string) wrapperEnv {
 	f, err := os.Open(path)
 	if err != nil {
@@ -191,7 +362,23 @@ func wrapperEnvVars(path string) wrapperEnv {
 	nonWrapper := map[string]bool{}
 
 	vars := newScriptVars()
+	vars.strictExternal = true
+	cmdVars := newScriptVars()
 	cmdEnv := map[string]string{}
+	markUnknown := func(name string) {
+		if !shellName(name) {
+			return
+		}
+		delete(vars.vals, name)
+		delete(cmdEnv, name)
+		vars.unknown[name] = true
+	}
+	markRoutingVarsUnknown := func() {
+		markUnknown("ANTHROPIC_BASE_URL")
+		markUnknown("OPENAI_BASE_URL")
+		markUnknown("CODEX_HOME")
+		markUnknown("CLAUDE_CONFIG_DIR")
+	}
 	recordCmdEnv := func(assignments []string) {
 		for _, t := range assignments {
 			if !assignmentWord(t) {
@@ -214,9 +401,11 @@ func wrapperEnvVars(path string) wrapperEnv {
 	}
 
 	for _, line := range shellLines(string(text)) {
+		scanEnvWithFlags(line, markUnknown, markRoutingVarsUnknown)
 		for _, inv := range lineCommands(line) {
 			if inv.word == "" {
 				vars.assignWords(inv.env)
+				cmdVars.assignWords(inv.env)
 				continue
 			}
 			switch inv.word {
@@ -228,6 +417,7 @@ func wrapperEnvVars(path string) wrapperEnv {
 				for _, a := range args {
 					if assignmentWord(a) {
 						vars.assignWords([]string{a})
+						cmdVars.assignWords([]string{a})
 					}
 				}
 				continue
@@ -236,18 +426,20 @@ func wrapperEnvVars(path string) wrapperEnv {
 					if strings.HasPrefix(a, "-") || !shellName(a) {
 						continue
 					}
-					delete(vars.vals, a)
-					delete(cmdEnv, a)
-					vars.unknown[a] = true
+					markUnknown(a)
+					delete(cmdVars.vals, a)
+					cmdVars.unknown[a] = true
 				}
 				continue
 			}
-			if len(inv.env) == 0 {
-				continue
-			}
-			expanded := vars.invocation(inv)
-			if _, _, ok := invocationEngine(expanded, path, dirs, 0, seen, nonWrapper); ok {
-				recordCmdEnv(inv.env)
+			expanded := cmdVars.invocation(inv)
+			if _, source, ok := invocationEngine(expanded, path, dirs, 0, seen, nonWrapper); ok {
+				if source == "chain" {
+					markRoutingVarsUnknown()
+				}
+				if len(inv.env) > 0 {
+					recordCmdEnv(inv.env)
+				}
 			}
 		}
 	}
@@ -448,6 +640,18 @@ func mergeAnthropicSources(primary, secondary func(string) string, topModel stri
 	return buildAnthropicEndpoint(merged, topModel)
 }
 
+func claudeSettingsHasCustomBaseURL(env map[string]string) bool {
+	raw := strings.TrimSpace(env["ANTHROPIC_BASE_URL"])
+	if raw == "" {
+		return false
+	}
+	endpointURL, ok := buildAnthropicMessagesURL(raw)
+	if !ok {
+		return true
+	}
+	return endpointURL != officialAnthropicMessagesEndpointURL
+}
+
 func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
 	var wenv wrapperEnv
 	var profileHome string
@@ -500,26 +704,42 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		loaded = append(loaded, homeSettings{home: h, env: env, topModel: top})
 	}
 
+	// If the wrapper omits ANTHROPIC_BASE_URL, never default its ANTHROPIC_API_KEY
+	// to public https://api.anthropic.com when CLAUDE_CONFIG_DIR is unknown or any
+	// matching Claude home declares a custom non-official ANTHROPIC_BASE_URL.
+	wrapperAllowsOfficialDefault := !wenv.isUnknown("CLAUDE_CONFIG_DIR")
+	if wrapperAllowsOfficialDefault {
+		for _, hs := range loaded {
+			if wrapperMatchesClaudeHome(hs.home) && claudeSettingsHasCustomBaseURL(hs.env) {
+				wrapperAllowsOfficialDefault = false
+				break
+			}
+		}
+	}
+
 	// 1. Wrapper script environment (highest priority for wrapper-configured profiles).
 	// If ANTHROPIC_BASE_URL is dynamic/conflicting, refuse to build or merge any
 	// endpoint from the wrapper's credentials so a private key can never default
 	// to https://api.anthropic.com.
 	if len(wenv.vals) > 0 && !wenv.isUnknown("ANTHROPIC_BASE_URL") {
 		wrapGet := wenv.get
-		if ep, ok := buildAnthropicEndpoint(wrapGet, wrapTopModel); ok {
-			return ep, true
-		}
-		for _, hs := range loaded {
-			if len(hs.env) == 0 || !wrapperMatchesClaudeHome(hs.home) {
-				continue
-			}
-			settingsGet := func(k string) string { return hs.env[k] }
-			if ep, ok := mergeAnthropicSources(wrapGet, settingsGet, firstNonEmpty(hs.topModel, wrapTopModel)); ok {
+		hasExplicitBase := strings.TrimSpace(wrapGet("ANTHROPIC_BASE_URL")) != ""
+		if hasExplicitBase || wrapperAllowsOfficialDefault {
+			if ep, ok := buildAnthropicEndpoint(wrapGet, wrapTopModel); ok {
 				return ep, true
 			}
-		}
-		if ep, ok := mergeAnthropicSources(wrapGet, os.Getenv, wrapTopModel); ok {
-			return ep, true
+			for _, hs := range loaded {
+				if len(hs.env) == 0 || !wrapperMatchesClaudeHome(hs.home) {
+					continue
+				}
+				settingsGet := func(k string) string { return hs.env[k] }
+				if ep, ok := mergeAnthropicSources(wrapGet, settingsGet, firstNonEmpty(hs.topModel, wrapTopModel)); ok {
+					return ep, true
+				}
+			}
+			if ep, ok := mergeAnthropicSources(wrapGet, os.Getenv, wrapTopModel); ok {
+				return ep, true
+			}
 		}
 	}
 
@@ -666,19 +886,47 @@ func mergeOpenAISources(primary, secondary func(string) string, modelOverride st
 	return buildOpenAIEndpoint(merged, modelOverride)
 }
 
+func wrapperMatchesCodexHome(home string, wenv wrapperEnv) bool {
+	if wenv.isUnknown("CODEX_HOME") {
+		return false
+	}
+	if wh := strings.TrimSpace(wenv.get("CODEX_HOME")); wh != "" {
+		whHomes := appendUniqueHome(nil, wh)
+		return len(whHomes) == 1 && whHomes[0] == home
+	}
+	return true
+}
+
+func codexHomeHasCustomProvider(home string) bool {
+	cfg, hasCfg := readCodexConfigForSuggestion(home)
+	if !hasCfg {
+		return false
+	}
+	providerID := strings.TrimSpace(cfg.ModelProvider)
+	if providerID == "" {
+		return false
+	}
+	if prov, ok := cfg.ModelProviders[providerID]; ok {
+		baseURL := strings.TrimSpace(prov.BaseURL)
+		if baseURL == "" {
+			return !strings.EqualFold(providerID, "openai")
+		}
+		endpointURL, ok := buildOpenAIChatURL(baseURL)
+		if !ok {
+			return true
+		}
+		return endpointURL != officialOpenAIChatEndpointURL
+	}
+	return !strings.EqualFold(providerID, "openai")
+}
+
 func resolveOpenAIFromCodexHome(home string, wenv wrapperEnv) (SuggestionEndpoint, bool) {
 	cfg, hasCfg := readCodexConfigForSuggestion(home)
 	authVars := readCodexAuthForSuggestion(home)
 	if !hasCfg && len(authVars) == 0 {
 		return SuggestionEndpoint{}, false
 	}
-	wrapperMatchesHome := !wenv.isUnknown("CODEX_HOME")
-	if wrapperMatchesHome {
-		if wh := strings.TrimSpace(wenv.get("CODEX_HOME")); wh != "" {
-			whHomes := appendUniqueHome(nil, wh)
-			wrapperMatchesHome = len(whHomes) == 1 && whHomes[0] == home
-		}
-	}
+	wrapperMatchesHome := wrapperMatchesCodexHome(home, wenv)
 	wrapperAllowsBaseURL := !wenv.isUnknown("OPENAI_BASE_URL")
 
 	modelName := strings.TrimSpace(cfg.Model)
@@ -778,16 +1026,32 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 		homes = appendUniqueHome(homes, defHome)
 	}
 
+	// If the wrapper omits OPENAI_BASE_URL, never default its OPENAI_API_KEY to
+	// public https://api.openai.com when CODEX_HOME is unknown or any matching
+	// Codex home's config.toml declares a custom non-official provider/base_url.
+	wrapperAllowsOfficialDefault := !wenv.isUnknown("CODEX_HOME")
+	if wrapperAllowsOfficialDefault {
+		for _, h := range homes {
+			if wrapperMatchesCodexHome(h, wenv) && codexHomeHasCustomProvider(h) {
+				wrapperAllowsOfficialDefault = false
+				break
+			}
+		}
+	}
+
 	// 1. Wrapper script environment (strictly self-contained or exact-origin match).
 	// If OPENAI_BASE_URL is dynamic/conflicting, refuse wrapper credentials so a
 	// private key can never default to https://api.openai.com.
 	if len(wenv.vals) > 0 && !wenv.isUnknown("OPENAI_BASE_URL") {
 		wrapGet := wenv.get
-		if ep, ok := buildOpenAIEndpoint(wrapGet, ""); ok {
-			return ep, true
-		}
-		if ep, ok := mergeOpenAISources(wrapGet, os.Getenv, ""); ok {
-			return ep, true
+		hasExplicitBase := strings.TrimSpace(wrapGet("OPENAI_BASE_URL")) != ""
+		if hasExplicitBase || wrapperAllowsOfficialDefault {
+			if ep, ok := buildOpenAIEndpoint(wrapGet, ""); ok {
+				return ep, true
+			}
+			if ep, ok := mergeOpenAISources(wrapGet, os.Getenv, ""); ok {
+				return ep, true
+			}
 		}
 	}
 
