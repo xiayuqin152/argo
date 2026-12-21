@@ -174,7 +174,8 @@ for (const scope of ['host', 'workspace', 'run', 'dispose']) {
     else p.dispose();
     f.state.agent = async () => ({ ...f.detail(), run: p.run, ws: f.app.wsId });
     await f.clock.advance(500);
-    if (scope !== 'dispose') {
+    if (scope !== 'run') assert.ok(p.disposed, 'a different workspace or host retires this dialog');
+    else {
       const expected = `${f.state.hostID}:${f.app.wsId}\0${p.run}`;
       assert.equal(p.detailScope, expected, 'cross-scope timer takes load(), not the member-only fast path');
       assert.equal(p.member.scope, expected);

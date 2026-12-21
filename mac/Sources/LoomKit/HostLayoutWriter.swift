@@ -28,6 +28,7 @@ public final class HostLayoutWriter: @unchecked Sendable {
     private enum Item {
         case save(host: UUID, payload: Payload, merge: Bool)
         case pageState(host: UUID, key: String, value: String?, at: Int64)
+        case forget(host: UUID)
         case barrier((Bool) -> Void)
     }
 
@@ -120,6 +121,44 @@ public final class HostLayoutWriter: @unchecked Sendable {
         enqueue(.barrier(completion))
     }
 
+    /// Retires queued layout and page-state writes for `hostID` and schedules
+    /// clearing its in-memory draft, cache and failure state on `queue` so a
+    /// deleted host never leaves `barrier` reporting failure.
+    public func forget(hostID: UUID) {
+        lock.lock()
+        pending.removeAll { item in
+            switch item {
+            case .save(let host, _, _), .pageState(let host, _, _, _), .forget(let host):
+                return host == hostID
+            case .barrier:
+                return false
+            }
+        }
+        pending.insert(.forget(host: hostID), at: 0)
+        let start = !draining
+        draining = true
+        lock.unlock()
+        if start { queue.async { self.drain() } }
+    }
+
+    /// Retires queued writes for `hostID`, clears its draft, cache and failure
+    /// state on `queue`, and removes its layout file on `queue` after any
+    /// in-flight batch completes so `Layouts/<hostID>.json` cannot resurrect.
+    public func delete(hostID: UUID) throws {
+        forget(hostID: hostID)
+        try queue.sync {
+            try store.delete(hostID: hostID)
+        }
+    }
+
+    /// Serializes `HostLayoutStore.delete(hostID:)` onto the process-wide
+    /// layout writer queue so host deletion cannot race an in-flight drain.
+    public static func delete(hostID: UUID, from store: HostLayoutStore, queue: DispatchQueue = HostLayoutWriter.queue) throws {
+        try queue.sync {
+            try store.delete(hostID: hostID)
+        }
+    }
+
     private func enqueue(_ item: Item) {
         lock.lock()
         pending.append(item)
@@ -200,6 +239,13 @@ public final class HostLayoutWriter: @unchecked Sendable {
             switch item {
             case .pageState(let host, let key, let value, let at):
                 pageWrites[host, default: []].append((key, value, at))
+            case .forget(let host):
+                work[host] = nil
+                dirty.remove(host)
+                dirtyWorkspaces[host] = nil
+                pageWrites[host] = nil
+                cached[host] = nil
+                failures[host] = nil
             case .barrier(let completion):
                 flush()
                 let ok = failures.isEmpty

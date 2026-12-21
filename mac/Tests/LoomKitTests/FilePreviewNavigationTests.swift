@@ -46,12 +46,12 @@ final class FilePreviewNavigationTests: XCTestCase {
         XCTAssertFalse(allows(blob, pageOrigin: page + "/"))
     }
 
-    func testDelegateKeepsEditorAndDownloadBoundariesBeforeThePreviewException() throws {
+    func testDelegateChecksLocalNavigationAndDownloadsBeforeBlobPreview() throws {
         let source = try LoomSource.read("LoomWindow.swift")
         let policy = try LoomSource.slice(source, from: "    func webView(_ webView: WKWebView, decidePolicyFor action:",
                                          to: "    func webView(_ webView: WKWebView, navigationAction:")
         let preview = try XCTUnwrap(policy.range(of: "if FilePreviewNavigation.allowsBlobFrame("))
-        for boundary in ["if let sourceEditor", "if let currentEditor", "{ return .download }"] {
+        for boundary in ["WorkspaceOrigin.allowsAboutFrame(", "NativeApprovalDocument.allowsNavigation(", "{ return .download }"] {
             XCTAssertLessThan(try XCTUnwrap(policy.range(of: boundary)).lowerBound, preview.lowerBound)
         }
         let call = try LoomSource.slice(policy, from: "if FilePreviewNavigation.allowsBlobFrame(", to: "if [\"http\", \"https\"]")

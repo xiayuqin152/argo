@@ -4,6 +4,7 @@
 // stores the pick (settings.js saves, term-scheme.js repaints every open
 // terminal), Esc drops the preview. The catalog is terminal-themes.js's.
 import { h, put } from './util.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { THEME_SOURCES, TERM_THEME_DEFAULTS, TERM_THEME_KEYS, themesFor } from './terminal-themes.js';
 import { fontFamilyFor, clampFont } from './termfont.js';
 
@@ -108,27 +109,40 @@ export function termThemeRow(mode, label, desc, s, onChange, { inUse = false, ui
   let previewTheme = savedTheme;
   const nodes = new Map();
 
+  const searchIme = createImeGuard();
   const search = h(`input.scheme-search#scheme-search-${key}`, {
     type: 'text', placeholder: '按名字搜索配色', 'aria-label': `搜索${label}`, spellcheck: 'false', autocomplete: 'off',
-    oninput: (e) => { if (!e.isComposing) applyQuery(e.target.value); },
-    oncompositionend: (e) => applyQuery(e.target.value),
-    onkeydown: (e) => {
-      if (e.isComposing) return;
-      if (e.key === 'ArrowDown' || e.key === 'Enter') {
-        // Into the list, not a pick: Enter here would save a scheme the user
-        // has only seen on screen.
-        if (!visible.length) return;
+  });
+  bindImeGuard(search, searchIme);
+  search.addEventListener('input', (e) => {
+    if (!e.isComposing && !searchIme.composing) applyQuery(e.target.value);
+  });
+  search.addEventListener('compositionend', (e) => applyQuery(e.target.value));
+  search.addEventListener('keydown', (e) => {
+    if (searchIme.ownsKeyDown(e)) {
+      if (e.key === 'Escape') e.stopPropagation?.();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      // Into the list, not a pick: Enter here would save a scheme the user
+      // has only seen on screen.
+      if (!visible.length) return;
+      e.preventDefault();
+      const first = visible.find((t) => t.id === focusId) || visible[0];
+      focusOption(first);
+      show(first);
+    } else if (e.key === 'Escape') {
+      // Cancel search or active preview first; idle Escape closes 设置.
+      if (search.value) {
         e.preventDefault();
-        const first = visible.find((t) => t.id === focusId) || visible[0];
-        focusOption(first);
-        show(first);
-      } else if (e.key === 'Escape') {
-        // The page would close on the settings shell's Escape; cancel first.
+        applyQuery('');
+        return;
+      }
+      if (previewTheme !== savedTheme) {
         e.preventDefault();
-        if (search.value) { applyQuery(''); return; }
         cancel();
       }
-    },
+    }
   });
   search.value = query;
   const count = h('span.scheme-count', { role: 'status' });
@@ -199,7 +213,10 @@ export function termThemeRow(mode, label, desc, s, onChange, { inUse = false, ui
     show(next);
   }
   function onKey(e, t) {
-    if (e.isComposing) return;
+    if (isImeOwned(e)) {
+      if (e.key === 'Escape') e.stopPropagation?.();
+      return;
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowRight') move(e, 1);
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') move(e, -1);
     else if (e.key === 'Home' || e.key === 'End') {
@@ -209,15 +226,18 @@ export function termThemeRow(mode, label, desc, s, onChange, { inUse = false, ui
       focusOption(next);
       show(next);
     } else if (e.key === 'Escape') {
-      // Not a pick: put the preview back and keep 设置 open.
-      e.preventDefault();
-      cancel();
+      const canRefocusSaved = t.id !== savedTheme.id && nodes.has(savedTheme.id);
+      if (previewTheme !== savedTheme || canRefocusSaved) {
+        // Not a pick: put the preview back and keep 设置 open; idle Escape closes 设置.
+        e.preventDefault();
+        cancel();
+      }
     }
     // Enter and Space are the button's own click: pick(t) saves.
   }
   function cancel() {
     show(savedTheme);
-    focusOption(savedTheme);
+    if (nodes.has(savedTheme.id)) focusOption(savedTheme);
   }
   function pick(t) {
     if (s[key] === t.id) return;

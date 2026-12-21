@@ -1,10 +1,12 @@
 package restore
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,43 +45,64 @@ func TestEndedListCarriesMemoryOnlyForKilledAgents(t *testing.T) {
 	}
 }
 
-// A killed Agent's exited terminal is still in ptyd. Reopening its run closes
-// it first, so the run ends up with one (live) terminal; a launch that fails
-// in between leaves the run offered, and the retry still ends with one.
+// A failed restart leaves the killed Agent's old output replayable. A
+// successful retry leaves just the new terminal for that run.
 func TestReopenKilledAgentClosesItsExitedTerminal(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	f := newEndedFixture(t)
 	f.run(t, "a-kill", f.ws.ID, "claude", "sid-a", model.EndOOM, time.Hour, 1)
 	pty := f.s.o.PTY()
-	meta := func(run string) json.RawMessage {
-		b, _ := json.Marshal(agentMeta{Run: run, Engine: "claude"})
+	meta := func(run, launch string) json.RawMessage {
+		b, _ := json.Marshal(agentMeta{Run: run, Launch: launch, Engine: "claude"})
 		return b
 	}
-	dead, err := pty.Create(ptyd.CreateSpec{WS: f.ws.ID, CWD: f.root, Command: []string{"/bin/true"}, Cols: 80, Rows: 24, Agent: meta("a-kill")})
+	dead, err := pty.Create(ptyd.CreateSpec{WS: f.ws.ID, CWD: f.root, Command: []string{"/bin/sh", "-c", "echo old-agent-output"}, Cols: 80, Rows: 24, Agent: meta("a-kill", "L-a-kill")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := pty.Create(ptyd.CreateSpec{WS: f.ws.ID, CWD: f.root, Command: []string{"/bin/true"}, Cols: 80, Rows: 24, Agent: meta("b-other")})
+	other, err := pty.Create(ptyd.CreateSpec{WS: f.ws.ID, CWD: f.root, Command: []string{"/bin/true"}, Cols: 80, Rows: 24, Agent: meta("b-other", "L-b-other")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitExited(t, pty, dead.ID, other.ID)
 	fail := true
 	f.s.o.Launch = func(m model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		command := []string{"/bin/sleep", "30"}
 		if fail {
-			return ptyd.Info{}, errors.New("ptyd 没有响应")
+			command = []string{filepath.Join(f.root, "missing-agent")}
 		}
-		return pty.Create(ptyd.CreateSpec{WS: ws, CWD: cwd, Command: []string{"/bin/sleep", "30"}, Cols: 80, Rows: 24, Agent: meta(m.ID)})
+		return pty.Create(ptyd.CreateSpec{WS: ws, CWD: cwd, Command: command, Cols: 80, Rows: 24, Agent: meta(m.ID, m.LaunchID)})
 	}
-	if res := postEnded(t, f, map[string]any{"ws": f.ws.ID}); len(res.Failed) != 1 {
+	if res := postEnded(t, f, map[string]any{"ws": f.ws.ID}); len(res.Failed) != 1 || len(res.Restored) != 0 || res.Failed[0].Code != "exec_not_found" {
 		t.Fatalf("failed launch: %+v", res)
 	}
-	if v := getEnded(t, f); v.Count != 1 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, _, err := pty.AttachWithContext(ctx, dead.ID, ptyd.AttachOptions{})
+	if err != nil {
+		t.Fatalf("attach to old replay after failed launch: %v", err)
+	}
+	defer stream.Close()
+	var replay strings.Builder
+	for {
+		data, event, err := stream.Next()
+		if err != nil {
+			t.Fatalf("read old replay after failed launch: %v", err)
+		}
+		replay.Write(data)
+		if event != nil && event.Type == "exit" {
+			break
+		}
+	}
+	if !strings.Contains(replay.String(), "old-agent-output") {
+		t.Fatalf("old replay after failed launch: %q", replay.String())
+	}
+	if v := getEnded(t, f); v.Count != 1 || v.Agents[0].TerminalFrom != dead.ID {
 		t.Fatalf("offered after the failed launch: %+v", v)
 	}
 	fail = false
 	res := postEnded(t, f, map[string]any{"ws": f.ws.ID})
-	if len(res.Restored) != 1 {
+	if len(res.Restored) != 1 || len(res.Failed) != 0 || res.Restored[0].TerminalFrom != dead.ID {
 		t.Fatalf("retry: %+v", res)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -104,6 +127,30 @@ func TestReopenKilledAgentClosesItsExitedTerminal(t *testing.T) {
 			t.Fatalf("terminals of the reopened run: %v (new %s)", ids["a-kill"], res.Restored[0].ID)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestCloseExitedOnlyForRestoredRuns(t *testing.T) {
+	restored := json.RawMessage(`{"run":"restored"}`)
+	failed := json.RawMessage(`{"run":"failed"}`)
+	before := []ptyd.Info{
+		{ID: "old-restored", WS: "ws", Agent: restored},
+		{ID: "old-failed", WS: "ws", Agent: failed},
+		{ID: "live-restored", WS: "ws", Agent: restored, Alive: true},
+		{ID: "outside-ws", WS: "other", Agent: restored},
+	}
+	var closed []string
+	kill := func(id string) error {
+		closed = append(closed, id)
+		return nil
+	}
+	closeExited("ws", before, nil, kill)
+	if len(closed) != 0 {
+		t.Fatalf("closed terminals without a successful restart: %v", closed)
+	}
+	closeExited("ws", before, map[string]bool{"restored": true}, kill)
+	if len(closed) != 1 || closed[0] != "old-restored" {
+		t.Fatalf("closed terminals after a partial restart: %v", closed)
 	}
 }
 

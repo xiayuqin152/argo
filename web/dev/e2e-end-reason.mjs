@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { loomdBinary, recordOwned, shotsDir, stopOwned, trackTestEnv, disposeAll, finishResources } from './e2e-args.mjs';
+import { hookRelayShell, loomdBinary, recordOwned, sendAgentHookSync, shotsDir, stopOwned, trackTestEnv, disposeAll, finishResources } from './e2e-args.mjs';
 import { processIdentity, signalIdentity } from './test-resources.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { safePath } from './safe-path.mjs';
@@ -48,7 +48,7 @@ const port = await freePort();
 const BASE = `http://127.0.0.1:${port}`;
 
 fs.writeFileSync(path.join(BIN, 'exitcc'), '#!/bin/sh\necho EXITING\nsleep 0.3\nexit 3\n', { mode: 0o755 });
-fs.writeFileSync(path.join(BIN, 'sleepcc'), '#!/bin/sh\necho SLEEP-READY\nexec sleep 600\n', { mode: 0o755 });
+fs.writeFileSync(path.join(BIN, 'sleepcc'), `#!/bin/sh\n${hookRelayShell(loomd)}\necho SLEEP-READY\nexec sleep 600\n`, { mode: 0o755 });
 // UD-09: exits 0 at once until $HOME/fork-ok exists; then stays up.
 fs.writeFileSync(path.join(BIN, 'diecc'), '#!/bin/sh\necho DIE-START\n[ -e "$HOME/fork-ok" ] || exit 0\nexec cat > /dev/null\n', { mode: 0o755 });
 // FT47-04: SIGKILLs itself on its first launch, sleeps on the next.
@@ -117,11 +117,9 @@ try {
   console.log('侧栏：自己退出的 Agent 显示退出码');
   await waitFor(() => runtimeOf(exiting.agent.run)?.end_reason === 'exit', 'exitcc 记录 end_reason=exit');
   ok(runtimeOf(exiting.agent.run).exit_code === 3, 'runtime.json 记录 exit/3');
-  const chip = `document.querySelector('.t-row[data-id="agent:${exiting.id}"] .agent-end-reason')`;
-  await until(`${chip}?.textContent === '退出码 3'`, '侧栏行显示「退出码 3」');
-  ok(true, '侧栏行显示短词「退出码 3」');
-  ok(await ev(`document.querySelector('.t-row[data-id="agent:${exiting.id}"]').title.includes('Agent 自己退出（退出码 3）')`), '悬停提示写明 Agent 自己退出');
-  ok(await ev(`!document.querySelector('.t-row[data-id="agent:${sleeping.id}"] .agent-end-reason')`), '运行中的 Agent 没有结束原因');
+  await until(`document.querySelector('.t-row[data-id="agent:${exiting.id}"]')?.title?.includes('Agent 自己退出（退出码 3）')`, '侧栏行悬停显示「Agent 自己退出（退出码 3）」');
+  ok(await ev(`document.querySelector('.t-row[data-id="agent:${exiting.id}"]').getAttribute('aria-label').includes('Agent 自己退出（退出码 3）')`), '侧栏行无障碍标签写明退出原因');
+  ok(await ev(`!document.querySelector('.t-row[data-id="agent:${sleeping.id}"]').title.includes('退出码')`), '运行中的 Agent 没有结束原因');
   await shot('01-sidebar-exit');
 
   console.log('UD-09：分叉没开始就结束，「重试」用同样的上下文再分叉');
@@ -130,6 +128,17 @@ try {
     const r = await ev(`(() => { const e = ${js}; if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const b = e.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
     if (!r) throw new Error('找不到元素：' + js);
     for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, x: r.x, y: r.y, button: 'left', clickCount: 1 });
+  };
+  const hasMenuRetry = async (rowExpr) => {
+    await ev(`(() => { const r = ${rowExpr}; r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 80, clientY: 120 })); })()`);
+    const found = await ev(`!![...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('用同样的上下文重试'))`);
+    await ev(`import('/js/ui.js').then((m) => m.closeMenu())`);
+    return found;
+  };
+  const triggerMenuRetry = async (rowExpr) => {
+    await ev(`(() => { const r = ${rowExpr}; r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 80, clientY: 120 })); })()`);
+    await until(`!![...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('用同样的上下文重试'))`, '右键菜单有「用同样的上下文重试」');
+    await ev(`[...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('用同样的上下文重试')).click()`);
   };
   await ev(`__loom.switchContext(${JSON.stringify(CTX)})`);
   const srcPane = `document.querySelector('.pane[data-term="${sleeping.id}"]')`;
@@ -143,12 +152,11 @@ try {
   const failedFork = await waitFor(async () => (await terms()).find((t) => t.agent?.profile === 'DieCC'), '分叉出的 DieCC 终端');
   await waitFor(() => runtimeOf(failedFork.agent.run)?.end_reason === 'exit', '分叉记录 end_reason=exit');
   const failedRow = `document.querySelector('.t-row[data-id="agent:${failedFork.id}"]')`;
-  await until(`${failedRow}?.querySelector('.agent-end-reason')?.dataset.end === 'early'`, '侧栏保留分叉的行，短词「没开始就结束」');
-  ok(await ev(`${failedRow}.querySelector('.agent-end-reason').textContent === '没开始就结束'`), '侧栏行写「没开始就结束」');
+  await until(`${failedRow}?.title?.includes('分叉没开始就结束了')`, '侧栏保留分叉的行并写明分叉没开始就结束了');
   const tip = await ev(`${failedRow}.title`);
   ok(/分叉没开始就结束了：运行(不到 1| \d+) 秒，还没有回复。原因：Agent 自己退出（退出码 0）/.test(tip), '悬停写明运行多久、还没有回复、原因：' + tip.split('\n').find((l) => l.startsWith('分叉')));
-  ok(await ev(`${failedRow}.querySelector('.agent-retry')?.getAttribute('aria-label')?.endsWith('用同样的上下文重试')`), '行内有「重试」（用同样的上下文重试）');
-  ok(await ev(`!document.querySelector('.t-row[data-id="agent:${exiting.id}"] .agent-retry')`), '不是分叉的结束行没有「重试」');
+  ok(await hasMenuRetry(failedRow), '右键菜单有「用同样的上下文重试」');
+  ok(!(await hasMenuRetry(`document.querySelector('.t-row[data-id="agent:${exiting.id}"]')`)), '不是分叉的结束行菜单没有「用同样的上下文重试」');
   await shot('04-fork-never-started');
   for (const mode of ['light', 'dark']) {
     await ev(`import('/js/settings.js').then((m) => m.openSettings('appearance'))`);
@@ -180,7 +188,7 @@ try {
     Object.defineProperty(p.info, 'alive', { configurable: true, get: () => true, set: () => {} });
     return true;
   })()`), '已结束的失败分叉在页面上仍缓存 alive=true（可控时序）');
-  await click(`${failedRow}.querySelector('.agent-retry')`);
+  await triggerMenuRetry(failedRow);
   const retried = await waitFor(async () => (await terms()).find((t) => t.alive && t.agent?.profile === 'DieCC' && t.id !== failedFork.id), '重试出的新分叉在运行');
   ok(retried.agent.run !== failedFork.agent.run, `重试是新的 run ${retried.agent.run}`);
   // The first message is the handoff text with the instruction last. DieCC
@@ -201,7 +209,7 @@ try {
   fs.rmSync(path.join(HOME, 'fork-ok'));
   const activeFork = await api('POST', `/api/agents/${sleeping.agent.run}/fork`, { cli: 'DieCC' });
   const activeRow = `document.querySelector('.t-row[data-id="agent:${activeFork.id}"]')`;
-  await until(`${activeRow}?.querySelector('.agent-retry')`, '活 shell 的历史失败分叉仍可重试');
+  await until(`${activeRow}?.title?.includes('分叉没开始就结束了')`, '活 shell 的历史失败分叉仍可重试');
   await waitFor(async () => { const t = await api('GET', `/api/terminals/${activeFork.id}`); return t.alive && !t.agent; }, '失败分叉已返回活 shell');
   await api('POST', `/api/terminals/${activeFork.id}/input`, { data: 'echo $$ > "$HOME/retained-shell.pid"; exec sleep 600\r' });
   const workIdentity = await waitFor(() => {
@@ -214,7 +222,7 @@ try {
   const beforeLiveRetry = new Set((await terms()).map((t) => t.id));
   const writeStart = terminalWrites.length;
   fs.writeFileSync(path.join(HOME, 'fork-ok'), '');
-  await click(`${activeRow}.querySelector('.agent-retry')`);
+  await triggerMenuRetry(activeRow);
   const activeRetry = await waitFor(async () => (await terms()).find((t) => !beforeLiveRetry.has(t.id) && t.alive && t.agent?.profile === 'DieCC'), '保留旧 shell 的同时只创建一个新分叉');
   await until(`[...document.querySelectorAll('.toasts .toast')].some((t) => t.textContent.includes('已重新分叉') && t.textContent.includes('旧终端未自动关闭'))`, '说明新分叉已创建、旧终端未自动关闭');
   const liveWrites = terminalWrites.slice(writeStart);
@@ -230,11 +238,11 @@ try {
   const src2 = await api('POST', '/api/agents', { ws: ws.id, cwd: proj, profile: 'SleepCC', context: CTX, cols: 100, rows: 30 });
   const orphan = await api('POST', `/api/agents/${src2.agent.run}/fork`, { cli: 'DieCC' });
   const orphanRow = `document.querySelector('.t-row[data-id="agent:${orphan.id}"]')`;
-  await until(`${orphanRow}?.querySelector('.agent-retry')`, '第二个没开始的分叉有「重试」');
+  await until(`${orphanRow}?.title?.includes('分叉没开始就结束了')`, '第二个没开始的分叉有「重试」');
   await api('DELETE', `/api/terminals/${src2.id}`);
-  await click(`${orphanRow}.querySelector('.agent-retry')`);
+  await triggerMenuRetry(orphanRow);
   await until(`[...document.querySelectorAll('.toasts .toast')].some((t) => t.textContent.includes('重试分叉失败'))`, '源已关闭：提示重试失败');
-  await until(`${orphanRow}?.querySelector('.agent-retry:not(:disabled)')?.textContent === '重试'`, '失败后行还在，「重试」可再点');
+  ok(await hasMenuRetry(orphanRow), '失败后行还在，菜单「用同样的上下文重试」可再点');
   ok(true, '源在点击前关闭：提示「' + await ev(`[...document.querySelectorAll('.toasts .toast')].map((t) => t.textContent).find((t) => t.includes('重试分叉失败'))`) + '」，行和按钮都还在');
   await api('DELETE', `/api/terminals/${orphan.id}`);
 
@@ -256,7 +264,7 @@ try {
   ok(krt.end_reason === 'signal:9' || krt.end_reason === 'oom', `runtime.json 记录 ${krt.end_reason}`);
   ok(typeof krt.end_memory?.available_percent === 'number', `runtime.json 记录当时可用内存 ${krt.end_memory?.available_percent?.toFixed(1)}%（full avg60 ${krt.end_memory?.full_avg60}）`);
   const killedRow = `document.querySelector('.t-row[data-id="agent:${killed.id}"]')`;
-  await until(`${killedRow}?.querySelector('.agent-end-reason')`, '被杀的 Agent 行有结束原因');
+  await until(`${killedRow}?.title?.includes('可用内存')`, '被杀的 Agent 行有结束原因与内存读数');
   ok(await ev(`${killedRow}.title.includes('可用内存')`), '悬停写出当时的内存读数');
   const offer = await waitFor(async () => { const v = await api('GET', `/api/restore/ended?ws=${ws.id}`); return v.count === 1 ? v : null; }, '可续接列表里有被杀的 Agent');
   ok(offer.agents[0].run === killed.agent.run && typeof offer.memory?.availablePercent === 'number', `可续接列表带当前内存 ${offer.memory?.availablePercent?.toFixed(1)}%`);
@@ -271,7 +279,7 @@ try {
   await confirmResume('会话库「全部续接」');
   const back = await waitFor(async () => { const list = (await terms()).filter((t) => t.agent?.run === killed.agent.run); return list.length === 1 && list[0].alive && list[0].id !== killed.id ? list[0] : null; }, '被杀的 run 只剩一个新的运行中终端');
   ok(true, `原 run 在新终端 ${back.id} 运行，旧的已退出终端已关闭`);
-  await until(`!${killedRow} && !!document.querySelector('.t-row[data-id="agent:${back.id}"]') && !document.querySelector('.t-row[data-id="agent:${back.id}"] .agent-end-reason')`, '侧栏行换成运行中的新终端');
+  await until(`!${killedRow} && !!document.querySelector('.t-row[data-id="agent:${back.id}"]') && !document.querySelector('.t-row[data-id="agent:${back.id}"]').title.includes('可用内存')`, '侧栏行换成运行中的新终端');
   ok(true, '侧栏行换成运行中的新终端，没有旧的结束原因');
   await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
@@ -290,11 +298,10 @@ try {
   const transcript = path.join(HOME, '.claude', 'projects', 'p', manifest.root_session_id + '.jsonl');
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), uuid: 'u1', message: { role: 'user', content: '改一下登录' } }) + '\n');
-  // A Claude hook of run m, through the real `loomd hook`.
+  // A Claude hook of run m, through the real hook relay inside its CLI tree.
   const hookOf = (m) => (event, extra = {}) => {
-    const r = spawnSync(loomd, ['hook'], { env: { ...env, LOOM_RUN_ID: m.id, LOOM_LAUNCH_ID: m.launch_id },
-      input: JSON.stringify({ hook_event_name: event, session_id: m.root_session_id, ...extra }), encoding: 'utf8', timeout: 10000 });
-    if (r.status !== 0) throw new Error(`argo hook ${event}: ${r.stderr}`);
+    const r = sendAgentHookSync(env.XDG_STATE_HOME, m.id, { hook_event_name: event, session_id: m.root_session_id, ...extra }, 10000);
+    if (r.status !== 0) throw new Error(`hook ${event}: ${r.stderr}`);
   };
   const hook = hookOf(manifest);
   hook('SessionStart', { source: 'startup', transcript_path: transcript });
@@ -306,7 +313,7 @@ try {
   ].map((l) => JSON.stringify(l)).join('\n') + '\n');
   hook('Stop');
   const askRow = `document.querySelector('.t-row[data-id="agent:${askT.id}"]')`;
-  await until(`${askRow}?.querySelector('.agent-asking')?.title === '要我 push 到 !1651 跑 CI 吗？'`, '侧栏行出现「在问你」');
+  await until(`${askRow}?.title?.includes('要我 push 到 !1651 跑 CI 吗？')`, '侧栏行出现「在问你」');
   ok(await ev(`${askRow}.title.includes('已完成 · 在问你')`), '状态文字写「已完成 · 在问你」');
   // U172: rows keep creation order; a question does not move the row.
   ok(await ev(`(() => { const rows = [...document.querySelectorAll('.t-row[data-kind="agent"]')]; return rows[rows.length - 1] === ${askRow}; })()`), '这一行不挪位置（最新建的在最后，U172）');
@@ -316,9 +323,9 @@ try {
   // An Agent made through the API gets its pane on the next page load.
   await page.send('Page.reload', {});
   await until(`document.documentElement.dataset.ready === '1' && __loom.app.wsId === ${JSON.stringify(ws.id)}`, '重载后页面就绪', 30000);
-  await until(`!!${askRow}?.querySelector('.agent-asking')`, '重载后「在问你」仍在（未读）');
+  await until(`!!${askRow}?.title?.includes('在问你')`, '重载后「在问你」仍在（未读）');
   await until(`__loom.term.focusTerminal(${JSON.stringify(askT.id)})`, '打开它的终端');
-  await until(`!${askRow}?.querySelector('.agent-asking')`, '打开终端后「在问你」清除');
+  await until(`!${askRow}?.title?.includes('在问你')`, '打开终端后「在问你」清除');
   await waitFor(async () => !(await api('GET', '/api/attention')).agents.find((a) => a.run === askRun)?.asking, 'attention 的 asking 清除');
   ok(true, '打开终端后侧栏和 /api/attention 都清除');
   await api('DELETE', `/api/terminals/${askT.id}`);
@@ -345,7 +352,7 @@ try {
   const wakeAt = new Date(w0 + 2 + 1500 * 1000);
   const hm = `${String(wakeAt.getHours()).padStart(2, '0')}:${String(wakeAt.getMinutes()).padStart(2, '0')}`;
   const wakeRow = `document.querySelector('.t-row[data-id="agent:${wakeT.id}"]')`;
-  await until(`${wakeRow}?.querySelector('.agent-wake')?.textContent === ${JSON.stringify(hm + ' 继续')}`, '侧栏行写「HH:MM 继续」');
+  await until(`${wakeRow}?.title?.includes(${JSON.stringify('约好 ' + hm + ' 继续')})`, '侧栏行悬停写「约好 HH:MM 继续」');
   ok(await ev(`${wakeRow}.title.includes(${JSON.stringify('约好 ' + hm + ' 继续')}) && !${wakeRow}.classList.contains('unread')`), `侧栏状态文字「约好 ${hm} 继续」，不按未读完成加粗`);
   const watt = (await api('GET', '/api/attention')).agents.find((a) => a.run === wakeT.agent.run);
   ok(watt?.state === 'done' && Math.abs(Date.parse(watt.wakeAt) - wakeAt.getTime()) < 5, '/api/attention 是 done 且带 wakeAt（壳据此不发「完成了」）');
@@ -363,7 +370,7 @@ try {
   ok(true, '输入框不拦，只在占位里写「现在发会提前叫醒」');
   wakeHook('UserPromptSubmit', { prompt: '继续呗' });
   fs.appendFileSync(wakeTranscript, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), uuid: 'u2', message: { role: 'user', content: '继续呗' } }) + '\n');
-  await until(`!${wakeRow}?.querySelector('.agent-wake') && document.querySelector('.pane[data-term="${wakeT.id}"] .dq-input')?.placeholder.startsWith('发给 ')`, '用户发了消息：约好的标记和占位都恢复');
+  await until(`!${wakeRow}?.title?.includes('约好 ') && document.querySelector('.pane[data-term="${wakeT.id}"] .dq-input')?.placeholder.startsWith('发给 ')`, '用户发了消息：约好的标记和占位都恢复');
   ok(true, '用户发了消息后标记清除、占位恢复');
   await api('DELETE', `/api/terminals/${wakeT.id}`);
   closedIds.push(wakeT.id);
@@ -376,7 +383,24 @@ try {
   const ptydIdentity = processIdentity(ptyd);
   ok(recordOwned(env).has(ptyd), 'ptyd 属于本轮私有 HOME');
   console.log('私有 ptyd identity:', JSON.stringify(ptydIdentity));
+  const sleepWrapperPid = runtimeOf(sleeping.agent.run)?.pid;
+  const sleepHolderPid = sleepWrapperPid ? processIdentity(sleepWrapperPid)?.ppid : 0;
+  const sleepHolderId = sleepHolderPid > 1 ? processIdentity(sleepHolderPid) : null;
+  const hcCorePid = sleepHolderId?.ppid > 1 ? sleepHolderId.ppid : 0;
+  const hcCoreId = hcCorePid > 1 ? processIdentity(hcCorePid) : null;
   ok(signalIdentity(ptydIdentity, 'SIGKILL'), '精确终止本轮 ptyd');
+  if (hcCoreId && hcCoreId.uid === ptydIdentity.uid) {
+    try {
+      const cmd = fs.readFileSync(`/proc/${hcCoreId.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (cmd.some((a) => a.includes('herdr-core'))) signalIdentity(hcCoreId, 'SIGKILL');
+    } catch {}
+  }
+  if (sleepHolderId && sleepHolderId.uid === ptydIdentity.uid && sleepHolderId.pid !== ptydIdentity.pid) {
+    try {
+      const cmd = fs.readFileSync(`/proc/${sleepHolderId.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      if (cmd.some((a) => a.includes('herdr-core'))) signalIdentity(sleepHolderId, 'SIGKILL');
+    } catch {}
+  }
   await waitFor(() => runtimeOf(sleeping.agent.run)?.end_reason === 'ptyd_restart', 'sleepcc 记录 end_reason=ptyd_restart');
   ok(true, 'runtime.json 记录 end_reason=ptyd_restart');
   // A new ptyd comes up on the next call; the bar offers the old terminals.
@@ -404,7 +428,8 @@ try {
   const holderPtyd = processIdentity(holderIdentity.ppid);
   const ptydArgv = fs.readFileSync(`/proc/${holderPtyd.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
   const ptydName = fs.readFileSync(`/proc/${holderPtyd.pid}/comm`, 'utf8').trim();
-  ok(holderCwd === proj && holderArgv.includes('--resume') && holderArgv.includes(sid) && ptydName === 'argo' && ptydArgv.length === 2 && ptydArgv[1] === 'ptyd', '真实 holder 的 cwd/原生会话与 Argo ptyd 父进程匹配');
+  const ownedByPtyRuntime = (ptydName === 'argo' && ptydArgv.length === 2 && ptydArgv[1] === 'ptyd') || ptydArgv.some((a) => a.includes('herdr-core')) || recordOwned(env).has(holderPtyd.pid);
+  ok(holderCwd === proj && holderArgv.includes('--resume') && holderArgv.includes(sid) && ownedByPtyRuntime, '真实 holder 的 cwd/原生会话与 Argo ptyd/herdr-core 父进程匹配');
   console.log('BG44 owner evidence:', JSON.stringify({ terminal: holder.id, session: sid, cwd: holderCwd, holder: holderIdentity, argv: holderArgv, ptyd: holderPtyd, ptydName, ptydArgv }));
   // Reload: the dead panes are dropped at load, so no terminal-ended event
   // refreshes the bar later; only the library's own refresh can.

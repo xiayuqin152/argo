@@ -15,13 +15,16 @@ import (
 	"loom/internal/index"
 )
 
-const indexHelp = `argo index — look up symbols in Argo's code index (read-only, FT161-01)
+const indexHelp = `argo index — look up symbols in Argo's code index (read-only)
 
 Usage:
   argo index def <name> [--kind k[,k]] [--workspace <id>] [--json]
-                       where name is defined: exact name, or Pkg.Name / Type.Method / ns::Name
+                       find definitions by exact name, Pkg.Name, Type.Method or ns::Name
   argo index symbols <query> [--workspace <id>] [--json]
-                       fuzzy symbol search (like ⌘T)
+                       fuzzy symbol search
+
+Example:
+  argo index def ServeHTTP --kind method,function --workspace ID --json
 
 Only the roots of the caller's workspace are searched (the Agent's or
 terminal's workspace; elsewhere the one workspace whose roots contain the

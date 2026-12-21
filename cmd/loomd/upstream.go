@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -21,19 +25,34 @@ const upstreamHelp = `argo upstream — 被动上游健康（不调用模型）
                        可派时退出码 0；暂缓时说明原因，等待超时退出码 1
 `
 
+func fetchUpstreamGateRaw() (json.RawMessage, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	var raw json.RawMessage
+	err := control.CallWithoutClaims(ctx, "task.upstream-gate", nil, &raw)
+	if err != nil {
+		if isUnknownControlMethod(err, "task.upstream-gate") {
+			return argoRequest("GET", "/api/upstream/gate", nil)
+		}
+		return nil, err
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, &control.Error{Msg: "task.upstream-gate 返回空响应，上游闸门状态未知", Code: control.CodeFailed}
+	}
+	return raw, nil
+}
+
 // installUpstreamGateClient gives standalone argo/argo-cli task processes the
-// same admission decision as serve. Default-off needs no daemon; an enabled
-// gate fails explicitly when its API cannot be reached.
+// same admission decision as serve. admission.upstreamStatus() short-circuits
+// on authoritative TaskLimits.Upstream before invoking this callback; when
+// enabled, it queries the read-only task.upstream-gate control method directly
+// (failing explicitly when the daemon cannot be reached, and falling back to
+// cli.request only for legacy pre-task.upstream-gate daemons).
 func installUpstreamGateClient() {
 	providers.SetUpstreamGate(func() (providers.UpstreamGate, error) {
-		limits, err := providers.LoadTaskLimits()
-		if err != nil {
-			return providers.UpstreamGate{}, err
-		}
-		if !limits.Upstream {
-			return providers.UpstreamGate{Allowed: true, Mode: providers.UpstreamOpen, Limit: limits.Total}, nil
-		}
-		raw, err := argoRequest("GET", "/api/upstream/gate", nil)
+		raw, err := fetchUpstreamGateRaw()
 		if err != nil {
 			return providers.UpstreamGate{}, err
 		}
@@ -114,7 +133,7 @@ func upstreamGateCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	deadline := time.Now().Add(*wait)
 	for {
-		raw, err := argoRequest("GET", "/api/upstream/gate", nil)
+		raw, err := fetchUpstreamGateRaw()
 		if err != nil {
 			return err
 		}

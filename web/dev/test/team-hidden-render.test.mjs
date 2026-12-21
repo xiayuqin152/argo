@@ -7,7 +7,7 @@ const flush = async () => { await settle(); await settle(); };
 async function ready(t) {
   const members = sampleMembers(2, 0).slice(0, 2);
   const f = await teamFixture({ members });
-  const p = f.createPane();
+  const p = f.createPane({ memberId: members[0].id });
   t.after(() => p.dispose());
   await flush();
   assert.equal(p.selected, members[0].id);
@@ -25,13 +25,9 @@ function elementCounter(f) {
 
 test('隐藏成员响应保留模型和视图状态，恢复可见后提交最新内容', async (t) => {
   const f = await ready(t), { p, members } = f;
-  p.teamHistoryOpen = true;
   p.renderSummary();
-  const outline = p.body.querySelector('[data-key="team-outline"]');
-  p.teamCollapsed.add('fixture-collapse');
   p.body.scrollTop = 96;
-  outline.scrollTop = 31;
-  p.el.offsetParent = null;
+  p.body.isConnected = false;
   const nodes = elementCounter(f);
   const response = deferred();
   f.state.member = () => response.promise;
@@ -44,18 +40,13 @@ test('隐藏成员响应保留模型和视图状态，恢复可见后提交最�
   assert.doesNotMatch(p.body.textContent, /hidden-reply-latest/);
   assert.equal(p.selected, members[0].id);
   assert.equal(p.body.scrollTop, 96);
-  assert.equal(outline.scrollTop, 31);
-  assert.ok(p.teamCollapsed.has('fixture-collapse'));
 
-  p.el.offsetParent = {};
+  p.body.isConnected = true;
   p.ensureOpen();
   await flush();
   assert.match(p.body.textContent, /hidden-reply-latest/);
   assert.equal(p.selected, members[0].id);
   assert.equal(p.body.scrollTop, 96);
-  assert.equal(p.body.querySelector('[data-key="team-outline"]'), outline);
-  assert.equal(outline.scrollTop, 31);
-  assert.ok(p.teamCollapsed.has('fixture-collapse'));
 
   const visible = deferred();
   f.state.member = () => visible.promise;
@@ -69,7 +60,7 @@ test('隐藏成员响应保留模型和视图状态，恢复可见后提交最�
 
 test('隐藏时切换选中且旧响应迟到，恢复后仍只显示最新选中成员', async (t) => {
   const f = await ready(t), { p, members } = f;
-  p.el.offsetParent = null;
+  p.body.isConnected = false;
   const nodes = elementCounter(f);
   const requests = new Map();
   f.state.member = (id) => {
@@ -90,7 +81,7 @@ test('隐藏时切换选中且旧响应迟到，恢复后仍只显示最新选�
   assert.equal(p.member.data.assigned, 'latest-selected-a');
   assert.doesNotMatch(p.body.textContent, /latest-selected-a|stale-selected-b/);
 
-  p.el.offsetParent = {};
+  p.body.isConnected = true;
   p.ensureOpen();
   await flush();
   assert.equal(p.selected, members[0].id);

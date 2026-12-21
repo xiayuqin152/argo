@@ -130,7 +130,7 @@ function groupCloseLifecycleFixture(options) {
     tabOf: () => null, forgetTerminal: noop, termCtx: new Map(), spaces: new Map(),
     ctxUi: () => ({ tabs: [] }), renderContext: noop, cur: () => null, bus: { emit: noop },
     document: { activeElement: null }, workspace: 'w1', tabs: [], groups: [{ id: 'g1', ws: 'w1' }],
-    tabsSig: null, catalogWarning: null, showCatalogWarning: noop, known: new Set(),
+    tabsSig: null, catalogWarning: null, showCatalogWarning: noop, known: new Set(), activity: new Map(),
     histories: new Map(), zooms: new Map(), loadErrors: new Map(), assistance: new Map(), snapshots: new Map(),
     pushed: false, revision: 10, host: null, syncTakeoverControl: noop,
     restoreBorrowedDefaults: noop, renderAll: noop, scheduleFrames: noop,

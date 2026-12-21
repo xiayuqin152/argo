@@ -69,7 +69,7 @@ function chat() {
   const storage = { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value) };
   let host = 'host', next = 0;
   const context = { window: { localStorage: storage }, document: { querySelector: () => true },
-    cleanText, draftKey, loadDrafts, setDraft, isImageType, capChatReceipts, chatReceiptStatus, quoteDraftFits,
+    cleanText, draftKey, loadDrafts, setDraft, isImageType, preview: M.preview, capChatReceipts, chatReceiptStatus, quoteDraftFits,
     checkFiles, mention, safeForTerminal, pastedImages, unsupportedImagesText, messageQuote, MAX_CODE_CONTEXTS, FormData, AbortController,
     pasteImageHint: M.pasteImageHint, bus: { emit() {} }, h: element, icon: () => element(),
     activeHostID: () => host, newAttemptID: () => `attempt-${++next}`, LINK_WAIT_MS: 1,
@@ -83,7 +83,7 @@ function chat() {
     identity: { engine: 'claude', session: 'one', run: 'run' },
     input: Object.assign(element(), { value: 'inspect this image', selectionStart: 0, selectionEnd: 0 }),
     attachments: [{ label: 'one.png', title: '/uploads/one.png', text: '请用 Read查看图片：@/uploads/one.png' }], pending: [],
-    sendBtn: element(), notice: element(), draftWarning: element(), receipts: element(), receiptStatus: element(), receiptCount: element(), receiptList: element(),
+    sendBtn: element(), notice: element(), draftWarning: element(), receipts: element(), receiptStatus: element(), receiptPreview: element(), receiptCount: element(), receiptList: element(),
     attachmentList: element(), composer: element(),
     updateComposer() {}, resizeInput() {}, bottom() {}, focus() {}, poll() {},
     syncNodes(parent, items, make) { parent.replaceChildren(...items.map(item => make(item))); },

@@ -9,12 +9,12 @@ import { activeClient, activeHostID, pageHostID, HostScopedMap, HostScopedSet } 
 import { BrowserConnection } from './browser-client.js';
 import { inNativeShell, post as nativePost, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import { mention } from './drop-format.js';
-import { isHttpUrl } from './link-actions.js';
-import { contextMenu, toast, toastError, modal, confirmDialog } from './ui.js';
+import { isHttpUrl, linkDestinations } from './link-actions.js';
+import { contextMenu, toast, toastError, modal, confirmDialog, registerDialog, menuOpen } from './ui.js';
 import { register, shortcutOf } from './commands.js';
-import { api, apiFor } from './api.js';
+import { apiFor } from './api.js';
 import { hostView, multiHost } from './hosts.js';
-import { loopbackOpenPlan } from './host-egress-model.js';
+import { isLoopbackUrl, loopbackOpenPlan } from './host-egress-model.js';
 import { openSystem, refuseLoopback } from './link-actions.js';
 import { offerSystemBrowserUrl } from './ports.js';
 import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
@@ -38,6 +38,7 @@ import { REASON_TEXT, reasonText } from './browser-reasons.js';
 import { openSettings, settingsOpen, focusSettingsSearch } from './settings.js';
 import { deferRender } from './press.js';
 import { count } from './perf.js';
+import { trackPointer } from './pointer-drag.js';
 import { publishBrowserDark, toggleBrowserDarkException } from './browser-dark.js';
 import { browserDarkExceptionItem } from './browser-dark-model.js';
 import { noteBrowserControl, setBrowserTakeoverControl, resetBrowserControl } from './control-activity.js';
@@ -167,9 +168,10 @@ const syncTakeoverControl = () => setBrowserTakeoverControl(tabs.some((t) => t.t
 function applyTakeover(m) {
   const t = tabById(m.tab);
   if (!t) return;
+  const was = !!t.takeover;
   t.takeover = !!m.active;
-  if (t.takeover) for (const p of bpanes.values()) {
-    if (p.ws === workspace && p.st.group === t.group && p.st.autoBrowser) p.retain();
+  if (t.takeover && !was) for (const p of bpanes.values()) {
+    if (p.ws === workspace && p.st.group === t.group && (p.st.autoBrowser || p.compact)) p.retain();
   }
   if (!t.takeover) t.agentWaiting = false;
   syncTakeoverControl();
@@ -640,10 +642,16 @@ class BrowserPane {
     this.netLoading = false;
     this.netSticky = false;
     this.downloadBar = h('div.bw-downloads', { hidden: true, 'aria-label': '网页下载' });
-    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.view);
-    for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => { if (event.isTrusted) this.retain(); }, true);
-    this.el.addEventListener('focusin', () => { notePaneFocus(this.key); this.sendFrame(true); });
-    this.el.addEventListener('mousedown', () => { notePaneFocus(this.key); this.sendFrame(true); });
+    if (!this.st.terminal && this.st.run && typeof agentInfo === 'function') {
+      this.st.terminal = agentInfo(this.st.run)?.terminal || null;
+    }
+    if (this.st.terminal) this.makePreview();
+    this.el = h('div.pane.bw-pane', { dataset: { pane: this.key, browser: this.id } }, this.head, this.bar, this.assistBar, this.agentBar, this.connectionState, this.netHint, this.downloadBar, this.previewBar, this.view, this.previewResize);
+    for (const type of ['pointerdown', 'keydown']) this.el.addEventListener(type, (event) => {
+      if (event.isTrusted && !this.previewBar?.contains(event.target) && !this.previewResize?.contains(event.target)) this.retain();
+    }, true);
+    this.el.addEventListener('focusin', () => { if (!this.isPreviewing()) notePaneFocus(this.key); this.sendFrame(true); });
+    this.el.addEventListener('mousedown', () => { if (!this.isPreviewing()) notePaneFocus(this.key); this.sendFrame(true); });
     this.ro = new ResizeObserver(() => { count('browser.resize'); scheduleFrames(); });
     this.ro.observe(this.view);
     this.agentBarSig = null;
@@ -663,10 +671,290 @@ class BrowserPane {
   cur() { return tabById(this.st.tab); }
   group() { return groups.find((g) => g.id === this.st.group); }
   pageTabs() { return M.paneTabs(tabs, this.st.group); }
+  makePreview() {
+    this.previewSite = h('span.bw-preview-site');
+    this.previewAction = h('span.bw-preview-action');
+    this._previewDragMoved = false;
+    const expand = h('button.bw-preview-open', {
+      type: 'button', title: '拖动移动小窗；点击展开浏览器', 'aria-label': '展开浏览器',
+      onclick: (e) => {
+        if (this._previewDragMoved) {
+          this._previewDragMoved = false;
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        this.expandPreview();
+      },
+      onkeydown: (e) => {
+        const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+        if (!delta || !this.previewBar?.offsetHeight) return;
+        const b = this.previewBounds();
+        if (!b) return;
+        e.preventDefault();
+        const step = e.shiftKey ? 40 : 12;
+        const x = Math.min(b.maxX, Math.max(b.minX, (b.sr.left - b.pr.left) + delta[0] * step));
+        const y = Math.min(b.maxY, Math.max(b.minY, (b.sr.top - b.pr.top) + delta[1] * step));
+        this.setPreviewCoords(b, x, y);
+        saveUiNow();
+        scheduleFrames();
+      },
+    }, globe(), this.previewSite, this.previewAction);
+    const take = this.previewTake = h('button.bw-preview-take', { type: 'button', hidden: !this.native, title: '展开网页，暂停 Agent 的写操作',
+      onclick: () => { if (this.cur()?.takeover) this.releaseTakeover(); else this.expandPreview(true); } }, '接管');
+    this.previewBar = h('div.bw-preview-bar', expand, take,
+      h('button.icon-btn', { type: 'button', title: '展开浏览器', 'aria-label': '并排查看网页', onclick: () => this.expandPreview() }, icon('maximize')),
+      h('button.icon-btn', { type: 'button', title: '收起浏览器，网页在后台保持打开', 'aria-label': '收起浏览器', onclick: () => void this.hidePane() }, icon('chevronDown')));
+    this.previewBar.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.previewBar?.offsetHeight) return;
+      if (e.target?.closest?.('.bw-preview-take, .icon-btn')) return;
+      const b0 = this.previewBounds();
+      if (!b0) return;
+      this.endPreviewDrag?.();
+      const startX = b0.sr.left - b0.pr.left;
+      const startY = b0.sr.top - b0.pr.top;
+      const downX = e.clientX, downY = e.clientY;
+      const handle = e.target?.closest?.('.bw-preview-open') || this.previewBar;
+      let moved = false, frame = 0, latest = null;
+      const applyMove = (dx, dy) => {
+        const b = this.previewBounds() || b0;
+        const x = Math.min(b.maxX, Math.max(b.minX, startX + dx));
+        const y = Math.min(b.maxY, Math.max(b.minY, startY + dy));
+        this.setPreviewCoords(b, x, y);
+        scheduleFrames();
+      };
+      this.endPreviewDrag = trackPointer(handle, e, {
+        move: (ev) => {
+          const dx = (ev.clientX ?? downX) - downX;
+          const dy = (ev.clientY ?? downY) - downY;
+          if (!moved) {
+            if (Math.hypot(dx, dy) < 4) return;
+            moved = true;
+            this._previewDragMoved = true;
+            this.previewBar.classList.add('dragging');
+            document.body?.classList?.add('dragging');
+          }
+          latest = { dx, dy };
+          if (typeof requestAnimationFrame !== 'function') { applyMove(dx, dy); return; }
+          if (!frame) frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (latest && !this.disposed) applyMove(latest.dx, latest.dy);
+          });
+        },
+        end: () => {
+          if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+          frame = 0;
+          if (moved && latest && !this.disposed) applyMove(latest.dx, latest.dy);
+          this.previewBar.classList.remove('dragging');
+          document.body?.classList?.remove('dragging');
+          this.endPreviewDrag = null;
+          if (moved) {
+            saveUiNow();
+            scheduleFrames();
+            setTimeout(() => { this._previewDragMoved = false; }, 0);
+          }
+        },
+      });
+    });
+    this.previewResize = h('button.bw-preview-resize', {
+      type: 'button', tabindex: '-1', title: '拖动调整小窗大小', 'aria-label': '调整浏览器小窗大小',
+      onclick: (e) => { e.preventDefault(); e.stopPropagation(); },
+    });
+    this.previewResize.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.previewBar?.offsetHeight) return;
+      const b0 = this.previewBounds();
+      if (!b0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.endPreviewDrag?.();
+      const startX = b0.sr.left - b0.pr.left;
+      const startY = b0.sr.top - b0.pr.top;
+      const startW = b0.sr.width;
+      const startH = b0.sr.height;
+      const downX = e.clientX, downY = e.clientY;
+      let frame = 0, latest = null;
+      const applySize = (dx, dy) => {
+        const pr = b0.pair.getBoundingClientRect();
+        const maxW = Math.max(240, Math.min(720, pr.width - startX - 8));
+        const maxH = Math.max(168, Math.min(540, pr.height - startY - 8));
+        const w = Math.round(Math.min(maxW, Math.max(240, startW + dx)));
+        const h = Math.round(Math.min(maxH, Math.max(168, startH + dy)));
+        this.st.previewSize = { w, h };
+        b0.slot.style.setProperty('--bw-preview-width', `${w}px`);
+        b0.slot.style.setProperty('--bw-preview-height', `${h}px`);
+        const b = this.previewBounds();
+        if (b) this.setPreviewCoords(b, Math.min(b.maxX, Math.max(b.minX, startX)), Math.min(b.maxY, Math.max(b.minY, startY)));
+        scheduleFrames();
+      };
+      document.body?.classList?.add('dragging');
+      this.endPreviewDrag = trackPointer(this.previewResize, e, {
+        move: (ev) => {
+          latest = { dx: (ev.clientX ?? downX) - downX, dy: (ev.clientY ?? downY) - downY };
+          if (typeof requestAnimationFrame !== 'function') { applySize(latest.dx, latest.dy); return; }
+          if (!frame) frame = requestAnimationFrame(() => {
+            frame = 0;
+            if (latest && !this.disposed) applySize(latest.dx, latest.dy);
+          });
+        },
+        end: () => {
+          if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+          frame = 0;
+          if (latest && !this.disposed) applySize(latest.dx, latest.dy);
+          document.body?.classList?.remove('dragging');
+          this.endPreviewDrag = null;
+          if (latest) {
+            saveUiNow();
+            scheduleFrames();
+          }
+        },
+      });
+    });
+    this.previewToggle = h('button.icon-btn.bw-preview-toggle', { type: 'button', title: '缩至会话小窗', 'aria-label': '缩至会话小窗',
+      onclick: () => {
+        this.compact = true;
+        this.st.compact = true;
+        if (this.st.terminal) notePaneFocus('terminal:' + this.st.terminal);
+        saveUiNow();
+        this.renderPreview(this.cur());
+        this.syncPreviewPosition();
+        this.previewBar.querySelector('button').focus({ preventScroll: true });
+      } }, icon('restore'));
+    this.bar.append(this.previewToggle);
+    this.compact = typeof this.st.compact === 'boolean' ? this.st.compact : !!this.st.autoBrowser;
+  }
+  isPreviewing() {
+    return !!this.compact && !!this.el?.classList?.contains('bw-previewing')
+      && (!this.previewBar || this.previewBar.offsetHeight !== 0);
+  }
+  previewBounds() {
+    const slot = this.el?.parentElement;
+    const pair = slot?.classList?.contains('split-child') ? slot.parentElement : null;
+    if (!pair?.classList?.contains('browser-pair')) return null;
+    const pr = pair.getBoundingClientRect();
+    const sr = slot.getBoundingClientRect();
+    if (!(pr.width > 0 && pr.height > 0 && sr.width > 0 && sr.height > 0)) return null;
+    const head = pair.querySelector(':scope > .split-child:first-child > .pane-term > .pane-head');
+    const headH = head && head.offsetHeight > 0 ? head.offsetHeight : 36;
+    const minX = 8;
+    const maxX = Math.max(minX, pr.width - sr.width - 8);
+    const minY = Math.min(headH + 8, Math.max(8, pr.height - sr.height - 8));
+    const maxY = Math.max(minY, pr.height - sr.height - 8);
+    return { slot, pair, pr, sr, minX, maxX, minY, maxY };
+  }
+  setPreviewCoords(b, x, y) {
+    const rx = b.maxX > b.minX ? (x - b.minX) / (b.maxX - b.minX) : 1;
+    const ry = b.maxY > b.minY ? (y - b.minY) / (b.maxY - b.minY) : 0;
+    this.st.previewPos = { rx: Math.min(1, Math.max(0, rx)), ry: Math.min(1, Math.max(0, ry)) };
+    this.applyPreviewSlotStyle(b.slot, Math.round(x), Math.round(y));
+  }
+  applyPreviewSlotStyle(slot, x, y) {
+    if (!slot?.style) return;
+    if (this.previewSlot && this.previewSlot !== slot) this.clearPreviewSlotStyle(this.previewSlot);
+    const prev = this._placedPreview;
+    if (this.previewSlot === slot && prev && prev.x === x && prev.y === y) return;
+    this.previewSlot = slot;
+    this._placedPreview = { x, y };
+    slot.style.setProperty('--bw-preview-left', `${x}px`);
+    slot.style.setProperty('--bw-preview-top', `${y}px`);
+    slot.style.setProperty('--bw-preview-right', 'auto');
+  }
+  clearPreviewSlotStyle(slot = this.previewSlot) {
+    if (slot?.style) {
+      slot.style.removeProperty('--bw-preview-left');
+      slot.style.removeProperty('--bw-preview-top');
+      slot.style.removeProperty('--bw-preview-right');
+      slot.style.removeProperty('--bw-preview-width');
+      slot.style.removeProperty('--bw-preview-height');
+    }
+    if (!slot || this.previewSlot === slot) {
+      this.previewSlot = null;
+      this._placedPreview = null;
+    }
+  }
+  syncPreviewPosition() {
+    const pos = this.st?.previewPos;
+    const size = this.st?.previewSize;
+    const slot = this.el?.parentElement;
+    if (this.previewSlot && this.previewSlot !== slot) this.clearPreviewSlotStyle(this.previewSlot);
+    if (!this.el?.classList?.contains('bw-previewing')) {
+      if (this.previewSlot) this.clearPreviewSlotStyle(slot);
+      return;
+    }
+    if (size && Number.isFinite(size.w) && Number.isFinite(size.h) && slot?.style) {
+      const pr = slot.parentElement?.getBoundingClientRect?.();
+      const w = Math.round(Math.min(Math.max(240, (pr?.width || 800) - 16), Math.max(240, size.w)));
+      const h = Math.round(Math.min(Math.max(168, (pr?.height || 600) - 52), Math.max(168, size.h)));
+      this.previewSlot = slot;
+      slot.style.setProperty('--bw-preview-width', `${w}px`);
+      slot.style.setProperty('--bw-preview-height', `${h}px`);
+    }
+    if (!pos || !Number.isFinite(pos.rx) || !Number.isFinite(pos.ry)) {
+      if (!size && this.previewSlot) this.clearPreviewSlotStyle(slot);
+      return;
+    }
+    const b = this.previewBounds();
+    if (!b) return;
+    const rx = Math.min(1, Math.max(0, pos.rx));
+    const ry = Math.min(1, Math.max(0, pos.ry));
+    this.applyPreviewSlotStyle(b.slot, Math.round(b.minX + rx * (b.maxX - b.minX)), Math.round(b.minY + ry * (b.maxY - b.minY)));
+  }
+  expandPreview(take = false) {
+    const t = this.cur();
+    if (!t || this.disposed || this.ws !== app.wsId || this.hostID !== activeHostID()) return;
+    this.compact = false;
+    this.retain();
+    this.renderPreview(t);
+    if (take) nativeBrowser('takeover', { tab: t.id });
+    this.focus();
+  }
+  renderPreview(t) {
+    const enabled = !!t && this.connectionState.hidden && app.settings.browserPreview
+      && !assistance.has(t.id) && !loadErrors.has(t.id)
+      && !this.findUI.state.open && recording?.pane !== this.key && picking !== t.id && !this.st.detached;
+    if (this.previewToggle.hidden !== !enabled) this.previewToggle.hidden = !enabled;
+    const previewing = enabled && this.compact;
+    this.el.classList.toggle('bw-previewing', previewing);
+    if (previewing) queueMicrotask(() => { if (!this.disposed) this.syncPreviewPosition(); });
+    else this.clearPreviewSlotStyle();
+    if (!previewing) return;
+    // Only a host and a verb are needed here. Keep URLs, selectors and typed
+    // values out of the card and its accessible labels.
+    const taken = !!t.takeover;
+    const canTake = this.native && (taken || t.owner !== 'user');
+    if (this.previewTake) {
+      if (this.previewTake.hidden !== !canTake) this.previewTake.hidden = !canTake;
+      if (canTake) {
+        const takeLabel = taken ? '交还' : '接管';
+        const takeTitle = taken ? '交还给 Agent 继续操作' : '展开网页，暂停 Agent 的写操作';
+        if (this.previewTake.textContent !== takeLabel) this.previewTake.textContent = takeLabel;
+        if (this.previewTake.title !== takeTitle) this.previewTake.title = takeTitle;
+      }
+    }
+    const act = activity.get(this.st.run || this.st.session || this.st.terminal);
+    const live = !taken && M.busyActivity(act) && act.tab === t.id;
+    const site = domainOf(t.url) || '浏览器';
+    const action = taken ? (t.agentWaiting ? '等交还' : '已接管') : live ? M.actionText(act.op) : t.loading ? '加载中' : '已打开';
+    if (this.previewSite.textContent !== site) this.previewSite.textContent = site;
+    if (this.previewAction.textContent !== action) this.previewAction.textContent = action;
+    this.previewBar.classList.toggle('is-busy', live);
+  }
   retain() {
-    if (!this.st.autoBrowser) return;
-    delete this.st.autoBrowser;
-    saveUiNow();
+    let dirty = false;
+    if (this.compact) {
+      this.compact = false;
+      this.el.classList.remove('bw-previewing');
+      this.clearPreviewSlotStyle?.();
+      scheduleFrames();
+    }
+    if (this.st.compact !== false) {
+      this.st.compact = false;
+      dirty = true;
+    }
+    if (this.st.autoBrowser) {
+      delete this.st.autoBrowser;
+      dirty = true;
+    }
+    if (dirty) saveUiNow();
   }
   canCloseEmpty() {
     const owner = this.st.autoBrowser, group = this.group();
@@ -695,10 +983,12 @@ class BrowserPane {
     return this.creatingGroup;
   }
   async rename(name) {
+    if (this.disposed || this.ws !== workspace || this.hostID !== workspaceHost) return;
     this.retain();
     const group = await this.ensureGroup();
-    if (!group) return;
+    if (!group || this.disposed || this.ws !== workspace || this.hostID !== workspaceHost) return;
     await apiFor(this.hostID).renameBrowserGroup(this.ws, group, name);
+    if (this.disposed || this.ws !== workspace || this.hostID !== workspaceHost || this.st.group !== group) return;
     if (this.group()) this.group().name = name;
     this.st.name = name;
     saveUiNow();
@@ -843,7 +1133,7 @@ class BrowserPane {
   refit() { this.syncHideBtn(); scheduleFrames(); }
   focus() {
     if (this._updateDirty) { this._updateDirty = false; this.render(); }
-    if (this.st.autoBrowser) this.retain();
+    if (this.st.autoBrowser || this.isPreviewing?.()) this.retain();
     notePaneFocus(this.key);
     // Automatic pane focus (new pane, layout, outer tab refresh) must not take
     // the keyboard from an open find query (S1). The user's own Esc or ⌘L moves
@@ -1011,7 +1301,10 @@ class BrowserPane {
     const visible = !this.disposed && this.ws === app.wsId && !!t && this.native && !document.hidden &&
       !loadErrors.has(t.id) &&
       this.view.isConnected && this.view.offsetParent !== null && b.width > 0 && b.height > 0;
-    return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible };
+    // A compact request may be a full pane after switching to terminal mode
+    // or zooming the split. Only shrink the native surface in a visible card.
+    const preview = visible && this.previewBar?.offsetHeight > 0;
+    return { tab: t ? t.id : null, rect: { x: b.left, y: b.top, width: b.width, height: b.height }, visible, preview };
   }
   applyToolbarForWidth(barWidth) {
     this.lastBarWidth = barWidth;
@@ -1045,10 +1338,10 @@ class BrowserPane {
   commitFrame(force = false) {
     const f = this.frame();
     if (recording?.pane === this.key && !f.visible && !overlayOpen() && !document.hidden) stopRecording();
-    const key = `${f.tab}|${f.visible}|${f.rect.x},${f.rect.y},${f.rect.width},${f.rect.height}`;
+    const key = `${f.tab}|${f.visible}|${!!f.preview}|${f.rect.x},${f.rect.y},${f.rect.width},${f.rect.height}`;
     if (!force && key === this.sentFrame) { count('browser.frameSkipped'); return f; }
     this.sentFrame = key;
-    nativeAction({ type: 'browserFrame', hostID: this.hostID, pane: this.key, ws: this.ws, tab: f.tab, rect: f.rect, visible: f.visible });
+    nativeAction({ type: 'browserFrame', hostID: this.hostID, pane: this.key, ws: this.ws, tab: f.tab, rect: f.rect, visible: f.visible, ...(f.preview && { preview: true }) });
     // B-01: which tab is on screen decides whether a browser ask-user is being read.
     const shown = `${f.tab}|${f.visible}`;
     if (shown !== this.shownKey) { this.shownKey = shown; bus.emit('browser-shown'); }
@@ -1090,8 +1383,8 @@ class BrowserPane {
     if (page?.group) this.st.group = page.group;
     if (this.st.tab !== id) {
       if (recording?.pane === this.key) stopRecording();
-      closeHistoryPopover();
-      if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
+      if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+      if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
       this.findUI.close(false);
       this.closeSuggestions();
       this.st.tab = id;
@@ -1109,6 +1402,8 @@ class BrowserPane {
     this.creatingGroup = null;
     if (this.st.autoBrowser) this.retain();
     if (recording?.pane === this.key) stopRecording();
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
     this.findUI.close(false);
     this.closeSuggestions();
     this.st.tab = null;
@@ -1302,7 +1597,7 @@ class BrowserPane {
       this.agentBar.replaceChildren(globe('bw-fav'),
         h('span.t', { title: '这个页面是你交给它们的；换到别的网站后自动收回' }, `已交给 ${grantNames.map((n) => `「${n}」`).join('')}`),
         ...grants.map((r, i) => h('button.btn.sm', { type: 'button', dataset: { revokeGrant: r }, title: `收回「${grantNames[i]}」对这个页面的操作权限`,
-          'aria-label': `收回交给「${grantNames[i]}」的页面`, onclick: () => revokeGrant(t, r) }, grants.length > 1 ? `撤销「${grantNames[i]}」` : '撤销')));
+          'aria-label': `收回交给「${grantNames[i]}」的页面`, onclick: () => revokeGrant(t, r, this.hostID, this.ws) }, grants.length > 1 ? `撤销「${grantNames[i]}」` : '撤销')));
     } else {
       const act = run ? activity.get(run) : null;
       const live = M.busyActivity(act) && act.tab === t.id;
@@ -1330,6 +1625,7 @@ class BrowserPane {
     // 「允许 Agent」 control already says so, so the banner only reports problems.
     const hidden = !feedRetry && !feedStopped && this.native && host?.connected && host?.ready && !host?.stale;
     if (this.connectionState.hidden !== hidden) this.connectionState.hidden = hidden;
+    if (this.previewBar) this.renderPreview(this.cur());
     if (hidden) {
       if (this.connSig === 'hidden') return;
       this.connSig = 'hidden';
@@ -1457,13 +1753,31 @@ class BrowserPane {
     closeHistoryPopover();
     const t = this.cur(), entries = t && histories.get(t.id);
     if (!entries?.length) return;
-    const pop = h('div.menu.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
-    const close = () => {
+    const pop = h('div.bw-history-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': 'Agent 操作记录', tabindex: '-1' });
+    let closed = false;
+    let dialog = null;
+    const close = (restore = false) => {
+      if (closed) return;
+      closed = true;
+      dialog?.remove();
       pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
-      historyPopover = null; this.historyBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      closeHistoryPopover = () => {}; historyPopover = null; this.historyBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      if (restore && this.historyBtn?.isConnected) this.historyBtn.focus();
     };
-    const outside = e => { if (!pop.contains(e.target) && !this.historyBtn.contains(e.target)) close(); };
-    const escape = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.historyBtn.focus(); } };
+    dialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => close(false),
+      onShortcut: (id) => { if (id === 'closeTab') close(true); },
+    }) : null;
+    const outside = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (!pop.contains(e.target) && !this.historyBtn.contains(e.target)) close(false);
+    };
+    const escape = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
+    };
+    close.pane = this.key;
+    close.tab = t.id;
     closeHistoryPopover = close;
     historyPopover = pop;
     const list = h('div.bw-history-list');
@@ -1476,7 +1790,7 @@ class BrowserPane {
       !e.ok ? h('span', e.error) : null, h('span', e.url)));
     }
     pop.append(h('div.bw-history-head', h('strong', 'Agent 操作记录'), h('button.btn.sm', { type:'button', onclick:() => { close(); nativeBrowser('historySave',{tab:t.id,ws:t.ws}); } }, '存为演示')), list);
-    document.body.append(pop);
+    (document.getElementById('overlays') || document.body).append(pop);
     const position = () => {
       const anchor = this.historyBtn.getBoundingClientRect();
       pop.style.left=Math.max(8,Math.min(anchor.right-pop.offsetWidth,innerWidth-pop.offsetWidth-8))+'px';
@@ -1512,13 +1826,31 @@ class BrowserPane {
     const t = this.cur();
     if (!t || t.id !== ev.tab) return;
     const entries = Array.isArray(ev.entries) ? ev.entries.filter((e) => e && (e.kind === 'console' || e.kind === 'network')) : [];
-    const pop = h('div.menu.bw-history-popover.bw-problems-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '网页报错', tabindex: '-1' });
-    const close = () => {
+    const pop = h('div.bw-history-popover.bw-problems-popover', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '网页报错', tabindex: '-1' });
+    let closed = false;
+    let dialog = null;
+    const close = (restore = false) => {
+      if (closed) return;
+      closed = true;
+      dialog?.remove();
       pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
       closeProblemsPopover = () => {}; this.problemsBtn.setAttribute('aria-expanded', 'false'); scheduleFrames();
+      if (restore && this.problemsBtn?.isConnected) this.problemsBtn.focus();
     };
-    const outside = (e) => { if (!pop.contains(e.target) && !this.problemsBtn.contains(e.target)) close(); };
-    const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); this.problemsBtn.focus(); } };
+    dialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => close(false),
+      onShortcut: (id) => { if (id === 'closeTab') close(true); },
+    }) : null;
+    const outside = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (!pop.contains(e.target) && !this.problemsBtn.contains(e.target)) close(false);
+    };
+    const escape = (e) => {
+      if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
+    };
+    close.pane = this.key;
+    close.tab = t.id;
     closeProblemsPopover = close;
     const picks = entries.map(() => h('input', { type: 'checkbox', checked: true }));
     const list = h('div.bw-history-list');
@@ -1535,7 +1867,7 @@ class BrowserPane {
     const more = ev.total > entries.length ? `（共 ${ev.total} 条，显示最近 ${entries.length} 条）` : '';
     pop.append(h('div.bw-history-head', h('strong', `网页报错${more}`), sendBtn),
       entries.length ? list : h('p.bw-problem-empty', '这个网页现在没有记录到报错'));
-    document.body.append(pop);
+    (document.getElementById('overlays') || document.body).append(pop);
     const position = () => {
       const anchor = this.problemsBtn.getBoundingClientRect();
       pop.style.left = Math.max(8, Math.min(anchor.right - pop.offsetWidth, innerWidth - pop.offsetWidth - 8)) + 'px';
@@ -1792,14 +2124,24 @@ class BrowserPane {
       }
     }, 9000);
   }
+  deactivate() {
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
+    if (typeof liveSteps !== 'undefined' && liveSteps?.pane === this.key) liveSteps.close();
+    this.closeSuggestions();
+  }
   dispose({ closed = false, automatic = false } = {}) {
+    this.endPreviewDrag?.();
+    this.clearPreviewSlotStyle?.();
     this.groupCloseRequest?.cancel(new Error('浏览器窗格已销毁，请刷新核对关闭结果'));
     this.cancelReloadHold();
     if (this.netTimer) clearTimeout(this.netTimer);
     this.netTimer = null;
+    if (this.barTimer) clearTimeout(this.barTimer);
+    this.barTimer = 0;
     if (this.disposed) return;
-    closeHistoryPopover();
-    if (typeof closeProblemsPopover === 'function') closeProblemsPopover();
+    if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === this.key) closeHistoryPopover();
+    if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === this.key) closeProblemsPopover();
     this.findUI.close(false);
     if (typeof liveSteps !== 'undefined' && liveSteps?.pane === this.key) liveSteps.close();
     if (recording?.pane === this.key) stopRecording();
@@ -1879,6 +2221,9 @@ function flushFrames() {
   }
   // Phase 2 (WRITE): apply toolbar visibility/labels across all panes.
   for (const item of items) if (item.toolbar) item.pane.applyToolbarForWidth(item.barWidth);
+  for (const p of bpanes.values()) {
+    if (!p.disposed && (p.st?.previewPos || p.st?.previewSize) && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
+  }
   // Phase 3 (READ + POST): measure each pane view once and pass active rects directly to publishOverlay.
   const paneRects = [];
   for (const item of items) {
@@ -1927,6 +2272,13 @@ function onTabs(ev) {
   if (ev.host) host = ev.host;
   snapshots.set(workspace, { ...ev, tabs: next, groups, host });
   for (const t of next) known.add(t.id);
+  // A newly opened tab can be announced before it enters the directory.
+  // Replay just the latest pending activity for this session, once.
+  for (const a of activity.values()) {
+    if (!a.awaitingTab || !nextIds.has(a.tab)) continue;
+    a.awaitingTab = false;
+    if (M.isActive(a)) applyActivity(a);
+  }
   let moved = false;
   for (const p of bpanes.values()) {
     if (p.ws !== workspace) continue;
@@ -1974,9 +2326,11 @@ function onTabs(ev) {
     if (p.st.tab !== before) {
       // The directory moved this pane to another tab (or to the start page).
       // Do what a user's tab switch does in show(): the old document's find
-      // bar and address list must not survive onto the new one.
+      // bar, popovers and address list must not survive onto the new one.
       p.navigationRequest = null;
       p.creatingGroup = null;
+      if (typeof closeHistoryPopover === 'function' && closeHistoryPopover.pane === p.key) closeHistoryPopover();
+      if (typeof closeProblemsPopover === 'function' && closeProblemsPopover.pane === p.key) closeProblemsPopover();
       p.findUI.close(false);
       p.closeSuggestions();
       moved = true;
@@ -2121,7 +2475,7 @@ function onDownloadSent(ev) {
   if (typeof ev.path !== 'string' || !ev.path) return;
   if (ev.mode === 'path') { toast(`已在远程：${ev.path}（路径已复制）`); return; }
   const target = pickTarget(tab);
-  if (target && draftInsert(target.id, mention(ev.path) + ' ')) toast(`已放进「${target.label()}」的输入框；写好要做什么再发送`);
+  if (target && draftInsert(target.id, mention(ev.path) + ' ', target.hostID)) toast(`已放进「${target.label()}」的输入框；写好要做什么再发送`);
   else toast(`已在远程：${ev.path}；没有可见的 Agent 终端，打开一个 Agent 后再发给它`, 'warn');
 }
 // The subscribe snapshot replaces this workspace's rows with the server's
@@ -2146,7 +2500,7 @@ function onPick(ev) {
   else if (picking === ev.tab) picking = null;
   renderAll();
   if (ev.error) toast(ev.error, 'warn');
-  if (ev.selection && typeof ev.selection.pageRef === 'string') void sendPick(ev.selection);
+  if (ev.selection && typeof ev.selection.pageRef === 'string') void sendPick(ev.selection, ev);
 }
 function onDemo(ev) {
   const hostID = ev.hostID || workspaceHost || activeHostID();
@@ -2194,7 +2548,7 @@ function showLiveSteps(pane) {
   if (!recording || recording.pane !== pane.key || (recording.hostID && recording.hostID !== pane.hostID)) return;
   const anchor = pane.demoStepsBtn;
   const list = h('ol.bw-history-list.bw-demo-steps');
-  const pop = h('div.menu.bw-history-popover.bw-demo-live', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '已录的演示步骤', tabindex: '-1' },
+  const pop = h('div.bw-history-popover.bw-demo-live', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '已录的演示步骤', tabindex: '-1' },
     h('div.bw-history-head', h('strong', '已录的演示步骤'), h('span.bw-demo-hint', '删掉点错的步骤；停止后还能再改')), list);
   const position = () => {
     const r = anchor.getBoundingClientRect();
@@ -2202,11 +2556,27 @@ function showLiveSteps(pane) {
     pop.style.top = (r.bottom + 5) + 'px';
     pop.style.maxHeight = Math.max(120, innerHeight - r.bottom - 16) + 'px';
   };
-  const outside = (e) => { if (!pop.contains(e.target) && !anchor.contains(e.target)) close(); };
-  const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); anchor.focus(); } };
-  const close = () => {
+  let closed = false;
+  let dialog = null;
+  const close = (restore = false) => {
+    if (closed) return;
+    closed = true;
+    dialog?.remove();
     pop.remove(); window.removeEventListener('resize', position); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true);
     anchor.setAttribute('aria-expanded', 'false'); liveSteps = null; scheduleFrames();
+    if (restore && anchor?.isConnected !== false) anchor.focus();
+  };
+  dialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => close(false),
+    onShortcut: (id) => { if (id === 'closeTab') close(true); },
+  }) : null;
+  const outside = (e) => {
+    if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+    if (!pop.contains(e.target) && !anchor.contains(e.target)) close(false);
+  };
+  const escape = (e) => {
+    if ((dialog && !dialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || (typeof isImeOwned === 'function' && isImeOwned(e))) return;
+    if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); close(true); }
   };
   const paint = () => {
     if (!recording) { close(); return; }
@@ -2222,7 +2592,7 @@ function showLiveSteps(pane) {
     list.scrollTop = list.scrollHeight;
   };
   liveSteps = { pane: pane.key, close, paint };
-  document.body.append(pop);
+  (document.getElementById('overlays') || document.body).append(pop);
   paint(); position(); window.addEventListener('resize', position);
   anchor.setAttribute('aria-expanded', 'true');
   document.addEventListener('pointerdown', outside, true); document.addEventListener('keydown', escape, true);
@@ -2295,8 +2665,8 @@ async function sendDemo() {
     }
     if (!hostFocused(hostID) || app.wsId !== item.ws) { toast('页面已切换，演示已保存；回到原主机和工作区后继续', 'warn'); return; }
     const text = demoDraft(item.saved.markdown, item.saved.json);
-    const target = item.mode === 'copy' ? null : item.target && paneOf(item.target.id) === item.target && visiblePane(item.target.key) ? item.target : pickTarget(tabById(item.tab));
-    if (target && draftInsert(target.id, text)) toast(`演示「${item.saved.name}」已存进演示库，并放进「${target.label()}」的输入框；补充说明后发送`);
+    const target = item.mode === 'copy' ? null : item.target && paneOf(item.target.id, hostID) === item.target && visiblePane(item.target.key) ? item.target : pickTarget(tabById(item.tab));
+    if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${item.saved.name}」已存进演示库，并放进「${target.label()}」的输入框；补充说明后发送`);
     else { await navigator.clipboard.writeText(text); toast(item.mode === 'copy' ? `演示「${item.saved.name}」已存进演示库，引用已复制` : '没有可见的 Agent；演示已存进演示库，引用已复制，粘贴给 Agent 即可'); }
     const own = pendingDemos.bound(hostID);
     if (own.get(item.ws) === item) own.delete(item.ws);
@@ -2305,24 +2675,32 @@ async function sendDemo() {
 }
 // FT127-02 ②: this workspace's recent demos, from the ▾ beside ●.
 async function demoLibrary(pane) {
+  const hostID = pane.hostID || activeHostID();
   const ws = pane.ws;
+  const hostApi = apiFor(hostID);
+  const current = () => !pane.disposed && hostFocused(hostID) && app.wsId === ws && pane.demoLibBtn?.isConnected !== false;
   let list;
-  try { list = (await api.listDemos(ws)).demos || []; } catch (e) { toastError('读不到演示库：', e, { kind: 'warn' }); return; }
+  try { list = (await hostApi.listDemos(ws)).demos || []; }
+  catch (e) { if (hostFocused(hostID) && app.wsId === ws) toastError('读不到演示库：', e, { kind: 'warn' }); return; }
+  if (!current()) return;
   const r = pane.demoLibBtn.getBoundingClientRect();
   const items = list.slice(0, 20).map((d) => ({ label: d.name, sub: `${d.steps} 步`, title: d.url, onClick: () => {
+    if (!current()) return;
     contextMenu(r.left, r.bottom + 4, [
       { header: d.name },
       { label: '交给当前 Agent', onClick: () => {
+        if (!current()) return;
         const target = pickTarget(pane.cur());
         const text = demoDraft(d.markdown, d.json);
-        if (target && draftInsert(target.id, text)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
+        if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
         else toast('没有可见的 Agent 终端；先打开一个 Agent', 'warn');
       } },
       { label: '复制回放命令', onClick: () => navigator.clipboard.writeText(replayCommand(`demo:${d.id}`, d.vars || [])).then(() => toast('回放命令已复制'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) },
       '-',
       { label: '删除', danger: true, onClick: async () => {
         if (!(await confirmDialog('删除演示', `删除演示「${d.name}」？已经引用它的 Agent 将无法再回放。`, { ok: '删除', danger: true }))) return;
-        try { await api.deleteDemo(ws, d.id); toast(`已删除演示「${d.name}」`); } catch (e) { toastError('删除失败：', e, { kind: 'warn' }); }
+        try { await hostApi.deleteDemo(ws, d.id); if (hostFocused(hostID)) toast(`已删除演示「${d.name}」`); }
+        catch (e) { if (hostFocused(hostID)) toastError('删除失败：', e, { kind: 'warn' }); }
       } },
     ], { wide: true, anchor: pane.demoLibBtn, label: `演示「${d.name}」` });
   } }));
@@ -2336,9 +2714,11 @@ function pickTarget(tab) {
   const own = run && paneOf(app.agents.get(run)?.terminal);
   return own?.agent && visiblePane(own.key) ? own : codeReferenceTarget();
 }
-async function sendPick(sel) {
-  const target = pickTarget(tabById(sel.tab));
-  const hostID = activeHostID();
+async function sendPick(sel, ev = null) {
+  const tab = tabById(sel.tab);
+  const target = pickTarget(tab);
+  const hostID = ev?.hostID || workspaceHost || activeHostID();
+  const ws = ev?.ws || tab?.ws || app.wsId;
   const hostApi = apiFor(hostID);
   try {
     const upload = async (blob, name) => {
@@ -2348,16 +2728,17 @@ async function sendPick(sel) {
     };
     const shot = sel.png ? await upload(new Blob([Uint8Array.from(atob(sel.png), (c) => c.charCodeAt(0))], { type: 'image/png' }), 'element.png') : '';
     const details = await upload(new Blob([M.pickDetails(sel, { shot })], { type: 'text/markdown' }), 'element.md');
-    if (!hostFocused(hostID)) {
-      toast('页面已切换到另一台远程，这次选取没有插入；请回到那台远程重新选取', 'warn');
+    if (!hostFocused(hostID) || app.wsId !== ws) {
+      toast('页面已切换，这次选取没有插入；请回到原主机和工作区重新选取', 'warn');
       return;
     }
     const text = M.pickDraft(sel, [details, shot].filter(Boolean));
-    if (target && draftInsert(target.id, text)) {
+    const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tabById(sel.tab));
+    if (liveTarget && draftInsert(liveTarget.id, text, liveTarget.hostID || hostID)) {
       // The user handed this page to the Agent that received the pick; only
       // that run may drive it (the element.md command uses --tab).
-      grantPageTo(target, sel.tab, tabById(sel.tab)?.ws || app.wsId);
-      const t = toast(`已放进「${target.label()}」的输入框；写好问题再发送`, '', 8000);
+      grantPageTo(liveTarget, sel.tab, ws, hostID);
+      const t = toast(`已放进「${liveTarget.label()}」的输入框；写好问题再发送`, '', 8000);
       // FT42-03: the table itself, for a spreadsheet or a message. The click is the gesture the clipboard needs.
       if (sel.table?.tsv && t) t.append(h('button.btn.sm', { type: 'button', onclick: () => navigator.clipboard.writeText(sel.table.tsv).then(() => toast('表格已复制为 TSV'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) }, '复制为 TSV'));
       return;
@@ -2365,7 +2746,9 @@ async function sendPick(sel) {
     await navigator.clipboard.writeText(text);
     toast('没有可见的 Agent 终端；元素引用已复制，粘贴给 Agent 即可');
   } catch (e) {
-    toastError('元素没有发给 Agent：', e, { kind: 'warn', suffix: target ? '' : '（先打开一个 Agent 终端再选取）' });
+    if (hostFocused(hostID) && app.wsId === ws) {
+      toastError('元素没有发给 Agent：', e, { kind: 'warn', suffix: target ? '' : '（先打开一个 Agent 终端再选取）' });
+    }
   }
 }
 // FT42-02: 「把选中文字引用给 Agent」 from the palette, the 选取元素 menu or
@@ -2394,6 +2777,7 @@ quoteRoutes.push({ active: () => inShell() && !!shortcutBrowser(), run: () => qu
 // quote (U158), and are never sent by themselves.
 function onQuote(ev) {
   if (ev.error) { toast(ev.error, 'warn'); return; }
+  const hostID = ev.hostID || workspaceHost || activeHostID();
   const tab = tabById(ev.tab);
   const ws = ev.ws || tab?.ws;
   const r = webQuote({ kind: ev.kind, text: ev.text, title: ev.title, url: ev.url, tab: ev.tab, ws });
@@ -2403,21 +2787,29 @@ function onQuote(ev) {
   if (addQuote(target.id, r.quote)) {
     // The user handed the page to this Agent; the quote text promises
     // `loomd browser --tab`, which needs the grant for exactly this run.
-    grantPageTo(target, ev.tab, ws);
+    grantPageTo(target, ev.tab, ws, hostID);
     toast(`已放进「${target.label()}」的输入框；写好问题再发送`);
   }
 }
 // FT119-01: the chosen errors as one plain-text block in the Agent's input
 // box, masked by loomd's shared rules first (D79); never sent by itself.
 async function sendProblems(tab, chosen, ev) {
+  const hostID = ev?.hostID || workspaceHost || activeHostID();
+  const ws = tab?.ws || app.wsId;
+  const hostApi = apiFor(hostID);
   const target = pickTarget(tab);
   try {
-    const { text } = await api.redact(M.problemsText(chosen, { url: typeof ev.url === 'string' ? ev.url : '', title: typeof ev.title === 'string' ? ev.title : '' }));
-    if (target && draftInsert(target.id, text)) { toast(`已放进「${target.label()}」的输入框；补充说明后发送`); return; }
+    const { text } = await hostApi.redact(M.problemsText(chosen, { url: typeof ev?.url === 'string' ? ev.url : '', title: typeof ev?.title === 'string' ? ev.title : '' }));
+    if (!hostFocused(hostID) || app.wsId !== ws) {
+      toast('页面已切换，报错没有插入；请回到原主机和工作区重试', 'warn');
+      return;
+    }
+    const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tab);
+    if (liveTarget && draftInsert(liveTarget.id, text, liveTarget.hostID || hostID)) { toast(`已放进「${liveTarget.label()}」的输入框；补充说明后发送`); return; }
     await navigator.clipboard.writeText(text);
     toast('没有可见的 Agent 终端；报错已复制，粘贴给 Agent 即可');
   } catch (e) {
-    toastError('报错没有发给 Agent：', e, { kind: 'warn' });
+    if (hostFocused(hostID) && app.wsId === ws) toastError('报错没有发给 Agent：', e, { kind: 'warn' });
   }
 }
 function latestTabOf(run) {
@@ -2460,8 +2852,10 @@ function flashAgents() {
 }
 // The user takes a page back from an Agent run it was handed to; the tab list
 // that follows says it is done.
-function revokeGrant(tab, run) {
-  api.revokeBrowserPage(tab.ws || workspace, tab.id, run).catch((e) => toastError('没有收回页面：', e, { kind: 'warn' }));
+function revokeGrant(tab, run, hostID = workspaceHost || activeHostID(), ws = tab?.ws || workspace) {
+  const targetHost = hostID || workspaceHost || activeHostID();
+  apiFor(targetHost).revokeBrowserPage(ws || tab?.ws || workspace, tab.id, run)
+    .catch((e) => { if (hostFocused(targetHost)) toastError('没有收回页面：', e, { kind: 'warn' }); });
 }
 function onActivity(m) {
   const a = M.activityFrom(m);
@@ -2469,6 +2863,12 @@ function onActivity(m) {
   noteBrowserControl(m);
   activity.set(a.run || a.session || a.terminal, a);
   armExpiry();
+  a.awaitingTab = !!a.tab && a.op !== 'close' && !tabById(a.tab);
+  if (!a.awaitingTab) applyActivity(a);
+  renderAll();
+  badges();
+}
+function applyActivity(a) {
   const now = Date.now();
   for (const p of bpanes.values()) {
     const match = a.group
@@ -2497,8 +2897,6 @@ function onActivity(m) {
   }
   if (app.settings.browserAutoOpen && !activityDismissed(a)) autoOpen(a);
   if (a.claim && openedClaims.delete(a.claim)) showClaimed(a);
-  renderAll();
-  badges();
 }
 // The tab the shell opened for a link this window sent `loomd ui url` for
 // (claim): it is in its caller's own group, shown by that group's pane (made
@@ -2510,7 +2908,7 @@ function showClaimed(a) {
   let p = findPane((x) => x.st.group === a.group);
   if (!p) { autoOpen(a); p = findPane((x) => x.st.group === a.group); }
   if (!p) return;
-  if (p.st.autoBrowser) p.retain();
+  if (p.st.autoBrowser || p.compact) p.retain();
   p.show(a.tab);
   revealPane(p.key, { focus: false });
 }
@@ -2553,8 +2951,10 @@ function autoOpen(a) {
   const tp = paneOf(a.terminal || ag?.terminal);
   if (!tp?.ctx && !a.group) return;
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: tp?.id || a.terminal || null, session: a.session, group: a.group || null,
-    autoBrowser: group?.session ? { hostID: workspaceHost, ws: workspace, group: group.id, session: group.session } : null });
+  const terminalId = tp?.id || a.terminal || ag?.terminal || null;
+  const autoOwner = group?.session ? { hostID: workspaceHost, ws: workspace, group: group.id, session: group.session } : null;
+  Object.assign(paneState(leaf.id), { tab: tab.id, run: a.run || null, terminal: terminalId, session: a.session, group: a.group || null,
+    autoBrowser: autoOwner, ...(terminalId && autoOwner ? { compact: true } : {}) });
   if (state.state === 'open' && paneState(leaf.id).autoBrowser) observedAutoBrowsers.add(paneState(leaf.id).autoBrowser);
   addSessionBrowser(leaf, tp);
 }
@@ -2566,9 +2966,9 @@ export function openAgentTab(run, { focus = true } = {}) {
   const session = groups.find((g) => g.id === group)?.session || `${workspace}/run/${run}`;
   undismiss({ run, group, session, terminal: tp?.id || ag?.terminal });
   const p = findPane((x) => group ? x.st.group === group : x.st.run === run);
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run, group: group || null, terminal: tp?.id || null });
+  Object.assign(paneState(leaf.id), { tab, run, group: group || null, terminal: tp?.id || ag?.terminal || null, compact: false });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus });
   if (typeof badges === 'function') badges();
@@ -2582,9 +2982,9 @@ export function openTerminalTab(terminal, { focus = true } = {}) {
   const session = groups.find((g) => g.id === group)?.session || `${workspace}/terminal/${terminal}`;
   undismiss({ group: group || '', session, terminal });
   const p = findPane((x) => !x.disposed && (!x.ws || x.ws === workspace) && (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === terminal));
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; if (tab) p.show(tab); revealPane(p.key, { focus }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session });
+  Object.assign(paneState(leaf.id), { tab, run: null, group: group || null, terminal, session, compact: false });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus });
   if (typeof badges === 'function') badges();
@@ -2657,39 +3057,39 @@ function badges(sidebar = true) {
     if (typeof refreshAgentExtras === 'function') refreshAgentExtras();
   }
 }
-function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签', terminal = '' } = {}) {
+function busyBadge(run, text, { kind = 'busy', title = '点击打开它正在用的标签', terminal = '', iconOnly = false } = {}) {
   const cls = kind === 'hidden' ? 'button.bw-busy.idle' : 'button.bw-busy';
   const who = run ? agentName(run) : terminalLabel(terminal);
-  return h(cls, { type: 'button', dataset: run ? { run } : { terminal }, title, 'aria-label': `${who} ${text}`,
-    onclick: (e) => { e.stopPropagation(); if (run) openAgentTab(run); else openTerminalTab(terminal); }, onmousedown: (e) => e.stopPropagation() }, globe(), text);
+  return h(cls, { type: 'button', dataset: run ? { run } : { terminal }, title: iconOnly ? `${text} · ${title}` : title, 'aria-label': `${who} ${text}`,
+    onclick: (e) => { e.stopPropagation(); if (run) openAgentTab(run); else openTerminalTab(terminal); }, onmousedown: (e) => e.stopPropagation() }, globe(), iconOnly ? null : text);
 }
 addAgentRowExtra((a) => {
   if (!a || (a.ws && a.ws !== workspace)) return null;
   if (a.run) {
     // B-01: waiting in ask-user is the Agent waiting for you, not using the browser.
-    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
+    const open = findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentRun?.() || bp.st?.run) === a.run);
     const model = M.agentBadgeModel({
       ask: M.browserAsk(a),
       busy: M.busyActivity(activity.get(a.run)),
       tabCount: M.agentTabCount(tabs, a.run),
-      paneOpen: open,
+      paneOpen: !!open,
     });
-    if (!model) return null;
+    if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge(a.run, model.tab), { tabIndex: -1 }), label: '等你在浏览器里操作' };
-    return { node: Object.assign(busyBadge(a.run, model.label, { kind: model.kind, title: model.title }), { tabIndex: -1 }), label: model.terminalLabel };
+    return { node: Object.assign(busyBadge(a.run, model.terminalLabel, { kind: model.kind, title: model.title, iconOnly: true }), { tabIndex: -1 }), label: model.terminalLabel };
   }
   if (a.terminal) {
     const groupList = typeof groups !== 'undefined' ? groups : [];
-    const open = !!findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentTerminal?.() || (!bp.agentRun?.() && !bp.st?.run && bp.st?.terminal)) === a.terminal);
+    const open = findPane((bp) => !bp.disposed && bp.ws === workspace && (bp.agentTerminal?.() || (!bp.agentRun?.() && !bp.st?.run && bp.st?.terminal)) === a.terminal);
     const model = M.agentBadgeModel({
       ask: M.browserAsk(a),
       busy: M.busyActivity(activity.get(a.terminal)) || M.busyActivity(activity.get(`${workspace}/terminal/${a.terminal}`)),
       tabCount: typeof M.terminalTabCount === 'function' ? M.terminalTabCount(tabs, a.terminal, groupList) : 0,
-      paneOpen: open,
+      paneOpen: !!open,
     });
-    if (!model) return null;
+    if (!model || (model.kind === 'busy' && open && visiblePane(open.key))) return null;
     if (model.kind === 'ask') return { node: Object.assign(askBadge('', model.tab, undefined, { terminal: a.terminal }), { tabIndex: -1 }), label: '等你在浏览器里操作' };
-    return { node: Object.assign(busyBadge('', model.label, { kind: model.kind, title: model.title, terminal: a.terminal }), { tabIndex: -1 }), label: model.terminalLabel };
+    return { node: Object.assign(busyBadge('', model.terminalLabel, { kind: model.kind, title: model.title, terminal: a.terminal, iconOnly: true }), { tabIndex: -1 }), label: model.terminalLabel };
   }
   return null;
 }, { nav: true });
@@ -2722,9 +3122,9 @@ export async function showTab(tab, { run = null, terminal = null, focus = true, 
     || (run && findPane((x) => x.st.run === run))
     || (termId && findPane((x) => (group ? x.st.group === group : (x.agentTerminal?.() || x.st.terminal) === termId)))
     || findPane((x) => x.cur()?.id === tab);
-  if (p) { if (p.st.autoBrowser) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
+  if (p) { if (p.st.autoBrowser || p.compact) p.retain(); p.userLockedTab = null; p.show(tab); revealPane(p.key, { focus, intent, valid: current }); if (typeof badges === 'function') badges(); return true; }
   const leaf = { k: 'browser', id: newId() };
-  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, ...(session ? { session } : {}) });
+  Object.assign(paneState(leaf.id), { tab, run: run || null, group, terminal: tp?.id || termId || null, compact: false, ...(session ? { session } : {}) });
   const np = addSessionBrowser(leaf, tp);
   if (np) revealPane(np.key, { focus, intent, valid: current });
   if (typeof badges === 'function') badges();
@@ -2761,7 +3161,10 @@ function openClaimed(url, claim, { reuse = false } = {}) {
 function openInLoom(url, { ctx, key, claim, reuse } = {}) {
   if (claim && inShell()) return openClaimed(url, claim, { reuse });
   const c = ctx && contextExists(app.ws, ctx) ? ctx : app.ui.ctx;
-  let p = findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c && x.frame().visible) || findPane((x) => !x.st.run && !x.group()?.session && x.ctx === c);
+  // Closing a native group is asynchronous. A pane awaiting its receipt
+  // rejects navigation, so a new link needs another destination.
+  const reusable = x => x.ctx === c && !x.groupCloseRequest && !x.serverClosed && !x.st.run && !x.group()?.session;
+  let p = findPane(x => reusable(x) && x.frame().visible) || findPane(reusable);
   if (!p) {
     const leaf = { k: 'browser', id: newId() };
     Object.assign(paneState(leaf.id), { tab: null, run: null });
@@ -2780,29 +3183,47 @@ function openInLoom(url, { ctx, key, claim, reuse } = {}) {
 // The Argo browser opens it only when that browser really egresses through the
 // remote host; otherwise the shell's tunnel (system browser) is the only path,
 // and a plain Web page cannot reach it at all. Never this Mac's port.
-const linkPlan = (url, want) => loopbackOpenPlan({ url, want, view: hostView(activeHostID()), hostID: activeHostID(), pageHostID: pageHostID(), inShell: inNativeShell() });
-function openArgo(url, { ctx, key, claim, reuse } = {}) {
-  const plan = linkPlan(url, 'argo');
-  if (plan === 'refuse') { refuseLoopback(url); return; }
-  if (plan === 'offer-system') { offerSystemBrowserUrl(url); return; }
+const linkPlan = (url, want, hostID = activeHostID()) => loopbackOpenPlan({ url, want, view: hostView(hostID), hostID, pageHostID: pageHostID(), inShell: inNativeShell() });
+function openArgo(url, { ctx, key, hostID, claim, reuse } = {}) {
+  const targetHost = hostID || activeHostID();
+  const plan = linkPlan(url, 'argo', targetHost);
+  if (plan === 'refuse') { refuseLoopback(url, targetHost); return; }
+  if (plan === 'offer-system') { offerSystemBrowserUrl(url, targetHost); return; }
+  if (isLoopbackUrl(url) && targetHost !== activeHostID()) {
+    if (plan === 'argo') { offerSystemBrowserUrl(url, targetHost); return; }
+    if (plan === 'open') { openSystem(url, targetHost); return; }
+  }
   openInLoom(url, { ctx, key, claim, reuse });
 }
-bus.on('open-url', ({ url, ev, force, ctx, key, claim, reuse }) => {
+bus.on('open-url', ({ url, ev, force, ctx, key, hostID, claim, reuse }) => {
   if (!isHttpUrl(url)) return;
   // Link actions always use the raw destination string; never re-normalize or
   // decode it. `force:'argo'` comes from the link menu's Argo row, a modifier
   // click, and a program's link the user opened (link-actions.js), all in the
   // context the user is in or chose.
-  if (force === 'argo') { openArgo(url, { ctx, key, claim, reuse }); return; }
+  if (force === 'argo') { openArgo(url, { ctx, key, hostID, claim, reuse }); return; }
+  if (force === 'primary') {
+    const dest = linkDestinations({ native: inNativeShell(), mac: isMac, swap: !!app.settings.browserLinkSwap }).primary;
+    if (dest.kind === 'argo') openArgo(url, { ctx, key, hostID, claim, reuse });
+    else openSystem(url, hostID);
+    return;
+  }
   const act = M.linkAction({ meta: !!ev?.metaKey, ctrl: !!ev?.ctrlKey, shift: !!ev?.shiftKey }, { mac: isMac, swap: !!app.settings.browserLinkSwap });
-  if (act === 'external') { openSystem(url); }
-  else if (act === 'loom') openArgo(url, { ctx, key });
+  if (act === 'external') { openSystem(url, hostID); }
+  else if (act === 'loom') openArgo(url, { ctx, key, hostID });
 });
 
 register('newBrowser', { title: '新建浏览器窗格', run: () => newBrowserPane(), icon: 'link', category: '浏览器', enabled: () => !!app.ui.ctx });
 // ⌘= ⌘- ⌘0 act on the focused native browser pane and on nothing else (the key is left alone
 // elsewhere); the shell applies the level and answers with a `zoom` event.
-const focusedBrowser = () => { const p = focusedPane(); return p?.kind === 'browser' && p.native && p.cur() ? p : null; };
+const focusedBrowser = () => {
+  if (typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  )) return null;
+  const p = focusedPane();
+  return p?.kind === 'browser' && p.native && p.cur() ? p : null;
+};
 // The new keys (⌘F/⌘L/⌘R/⌘[/⌘]) must act only on the pane that really has the
 // keyboard: DOM focus inside that pane, or the native view whose focus the
 // shell injected for this tab — and the pane must be visible. `focusedPane()`
@@ -2852,12 +3273,34 @@ register('find', {
   title: '查找', icon: 'search', category: '浏览器', key: isMac ? 'Mod+F' : 'Mod+Shift+F',
   // Strict: the browser pane that really has the keyboard, or a terminal with
   // its own search. A stale tab.focus browser pane must not swallow the key.
-  enabled: () => { if (settingsOpen()) return true; const b = shortcutBrowser(); if (b) return true; const p = focusedPane(); return !!p?.canFindMember?.() || (!!p?.term && !!p?.searchAddon); },
+  enabled: () => {
+    const p = focusedPane();
+    if (p?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal')) {
+      return !!p.chat?.active || !!p.canFindMember?.() || (!!p.term && !!p.searchAddon);
+    }
+    if (settingsOpen()) return true;
+    const ov = typeof document !== 'undefined' && document.getElementById?.('overview');
+    if (ov && !ov.hidden) return !!ov.querySelector?.('input[type="search"], .ov-filter');
+    const b = shortcutBrowser();
+    if (b) return true;
+    return !!p?.canFindMember?.() || (!!p?.term && !!p?.searchAddon);
+  },
   run: () => {
+    const p = focusedPane();
+    if (p?.floating && typeof document !== 'undefined' && document.activeElement?.closest?.('.floating-terminal')) {
+      if (p.canFindMember?.()) return p.openFind();
+      if (p.chat?.active) { p.chat.navigation.open('search'); return true; }
+      return openTerminalSearch(p);
+    }
     if (settingsOpen()) return focusSettingsSearch();
+    const ov = typeof document !== 'undefined' && document.getElementById?.('overview');
+    if (ov && !ov.hidden) {
+      const f = ov.querySelector?.('input[type="search"], .ov-filter');
+      if (f) { f.focus(); f.select?.(); return true; }
+      return false;
+    }
     const b = shortcutBrowser();
     if (b) return b.openFind();
-    const p = focusedPane();
     if (p?.canFindMember?.()) return p.openFind();
     if (p?.chat?.active) { p.chat.navigation.open('search'); return true; }
     return p ? openTerminalSearch(p) : false;
@@ -2873,7 +3316,14 @@ register('browserInspect', {
 const findingPane = () => { const p = shortcutBrowser(); return p?.findUI?.state.open ? p : null; };
 // TM-13: without a browser find bar the same keys go on with the focused
 // terminal's search (Mac only: elsewhere Ctrl+G belongs to the shell).
-const findingTerminal = () => { if (!isMac) return null; const p = focusedPane(); return canStepTerminalSearch(p) ? p : null; };
+const findingTerminal = () => {
+  if (!isMac) return null;
+  const p = focusedPane();
+  if (!p) return null;
+  if (!p.floating && (settingsOpen() || (typeof document !== 'undefined' && !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)))) return null;
+  if (p.floating && typeof document !== 'undefined' && !document.activeElement?.closest?.('.floating-terminal')) return null;
+  return canStepTerminalSearch(p) ? p : null;
+};
 const findStep = (dir) => () => {
   const b = inShell() && findingPane();
   if (b) return !!b.findUI.step(dir);
@@ -2881,7 +3331,7 @@ const findStep = (dir) => () => {
   return t ? stepTerminalSearch(t, dir) : false;
 };
 register('browserFindNext', { title: '查找下一个', icon: 'search', category: '浏览器', key: 'Mod+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(1) });
-register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', key: 'Mod+Shift+G', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
+register('browserFindPrevious', { title: '查找上一个', icon: 'search', category: '浏览器', enabled: () => (inShell() && !!findingPane()) || !!findingTerminal(), run: findStep(-1) });
 register('browserFocusAddress', { title: '聚焦地址栏', icon: 'link', category: '浏览器', key: 'Mod+L', enabled: shortcutEnabled, run: () => !!shortcutBrowser()?.focusAddress() });
 // F8: ⌘R always reloads. The toolbar button keeps its refresh/stop toggle.
 register('browserReload', { title: '刷新网页', icon: 'refresh', category: '浏览器', key: 'Mod+R', enabled: shortcutEnabled, run: () => { const p = shortcutBrowser(); if (!p) return false; p.nav('reload'); return true; } });
@@ -2970,10 +3420,10 @@ function syncWorkspace() {
   clearTimeout(expiryTimer); expiryTimer = 0;
   for (const t of tabs) known.add(t.id);
   closedWeb = [];
+  problems.clear(); closeProblemsPopover(); problemListWanted = null;
   if (typeof scheduleBadges === 'function') scheduleBadges();
   if (!workspace) return;
   if (inShell() && shellHas(SHELL_CAP.browserReopen)) nativeBrowser('closedTabs');
-  problems.clear(); closeProblemsPopover(); problemListWanted = null;
   if (inShell() && shellHas(SHELL_CAP.browserProblems)) nativeBrowser('problems', { action: 'state' });
   const ws = workspace, hostID = workspaceHost;
   const mine = () => workspace === ws && workspaceHost === hostID;
@@ -3089,7 +3539,12 @@ export function initBrowser() {
     if (e.target?.closest?.('.bw-addr-wrap, .bw-find, .bw-view')) return;
     nativeAction({ type: 'browser', hostID: workspaceHost || activeHostID(), op: 'keyboard', target: 'cancel', ws: app.wsId });
   }, true);
-  window.addEventListener('resize', () => { scheduleFrames(); });
+  window.addEventListener('resize', () => {
+    for (const p of bpanes.values()) {
+      if (!p.disposed && p.st?.previewPos && p.el?.classList?.contains('bw-previewing')) p.syncPreviewPosition?.();
+    }
+    scheduleFrames();
+  });
   const scrollAffectsBrowser = (target) => {
     if (!(target instanceof Element)) return true;
     if (target.closest('.xterm')) return false;
@@ -3109,7 +3564,7 @@ export function initBrowser() {
   // Esc in Argo's own UI also ends a pick (the page overlay handles its own).
   document.addEventListener('keydown', (e) => { if (picking && e.key === 'Escape' && !isImeOwned(e)) nativeBrowser('pick', { tab: picking, on: false }); }, true);
   document.addEventListener('visibilitychange', scheduleFrames);
-  for (const ev of ['context', 'code-visibility', 'terminals-changed']) bus.on(ev, scheduleFrames);
+  for (const ev of ['context', 'terminals-changed']) bus.on(ev, scheduleFrames);
   bus.on('pane-zoom', () => {
     const canCheckVisible = typeof visiblePane === 'function';
     for (const p of bpanes.values()) {
@@ -3125,6 +3580,14 @@ export function initBrowser() {
   // terminal panes whose headers carry browser badges; coalesce bursts once.
   for (const ev of ['agents', 'terminals-changed', 'context']) bus.on(ev, scheduleBadges);
   bus.on('settings', (s, meta) => { publishBrowserDark(meta?.persisted !== false); renderAll(); });
+  const closeOrphanPopovers = (force = false) => {
+    const canVis = typeof visiblePane === 'function';
+    if (closeHistoryPopover.pane && (force || (canVis && !visiblePane(closeHistoryPopover.pane)))) closeHistoryPopover();
+    if (closeProblemsPopover.pane && (force || (canVis && !visiblePane(closeProblemsPopover.pane)))) closeProblemsPopover();
+    if (liveSteps?.pane && (force || (canVis && !visiblePane(liveSteps.pane)))) liveSteps.close();
+  };
+  for (const ev of ['context', 'terminals-changed', 'pane-zoom']) bus.on(ev, () => closeOrphanPopovers(false));
+  bus.on('host', () => closeOrphanPopovers(true));
   bus.on('manual-reconnect', () => { sock?.retry(); });
   bus.on('browser-open', ({ url }) => { if (M.isWebUrl(url)) openInLoom(url); });
   window.addEventListener('pagehide', () => {
@@ -3167,7 +3630,7 @@ export function onNativeBrowser(ev) {
   if (ev?.type === 'history') {
     if (ev.ws !== workspace) return false;
     histories.set(ev.tab, Array.isArray(ev.entries) ? ev.entries.slice(0,200) : []);
-    if (!histories.get(ev.tab).length) closeHistoryPopover();
+    if (!histories.get(ev.tab).length && typeof closeHistoryPopover === 'function' && closeHistoryPopover.tab === ev.tab) closeHistoryPopover();
     renderAll(); return true;
   }
   if (ev?.type === 'historyError') { if(ev.ws===workspace) toast(ev.message, 'warn'); return true; }

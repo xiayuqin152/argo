@@ -83,8 +83,13 @@ func (s *Server) startRace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Run != "" {
-		if _, err := store.Manifest(body.Run); err != nil {
+		m, err := store.ManifestReadOnly(body.Run)
+		if err != nil {
 			fail(w, invalid("没有这个 Agent：%s", body.Run))
+			return
+		}
+		if m.WorkspaceID != ws.ID {
+			writeError(w, http.StatusForbidden, errors.New("该团队不属于当前工作区"))
 			return
 		}
 	}
@@ -95,7 +100,7 @@ func (s *Server) startRace(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, err := providers.StartRace(providers.RaceSpec{
 		Name: body.Name, CLIs: body.CLIs, Role: body.Role, Count: body.Count, Workdir: roots[0].Path, Prompt: body.Prompt,
-		Base: body.Base, Check: body.Check, CheckTimeout: body.CheckTimeout, Autonomy: body.Autonomy, Run: body.Run,
+		Base: body.Base, Check: body.Check, CheckTimeout: body.CheckTimeout, Autonomy: body.Autonomy, Run: body.Run, WorkspaceID: ws.ID,
 	}, install.StablePath(exe))
 	if err != nil {
 		raceFail(w, err)

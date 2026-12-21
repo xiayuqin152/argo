@@ -2,6 +2,7 @@ package drift
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -31,15 +32,19 @@ func (f fakeID) Same(pid int) bool {
 func (f fakeID) Executable(pid int) (string, bool) { return f.paths[pid], f.gone[pid] }
 
 type fakeRestart struct {
-	idle    bool
-	waiting string
-	runs    int
-	fail    error
-	after   func() // runs inside Run, e.g. to make the component current
+	idle      bool
+	waiting   string
+	idleCalls int
+	runs      int
+	fail      error
+	after     func() // runs inside Run, e.g. to make the component current
 }
 
 func (r *fakeRestart) restarter() *Restarter {
-	return &Restarter{Why: "重启看护进程", Idle: func() (bool, string) { return r.idle, r.waiting },
+	return &Restarter{Why: "重启看护进程", Idle: func() (bool, string) {
+		r.idleCalls++
+		return r.idle, r.waiting
+	},
 		Run: func(context.Context) error {
 			r.runs++
 			if r.after != nil {
@@ -63,7 +68,7 @@ func TestListShowsStaleComponentsFirstWithTheirBuild(t *testing.T) {
 		Source{Name: "supervise", Label: "看护进程", PIDs: pids(101), Restart: r.restarter()},
 		Source{Name: "ptyd", Label: "终端守护进程", PIDs: pids(100), Why: "重启会结束终端"},
 		Source{Name: "agents", Label: "Agent 包装", PIDs: pids(2, 100, 102), Why: "续接后用新版本"},
-		Source{Name: "vscode", Label: "编辑器", PIDs: pids()},
+		Source{Name: "stopped", Label: "未运行", PIDs: pids()},
 	)
 	got := b.List()
 	var names []string
@@ -130,21 +135,70 @@ func TestRestartWaitsForIdleAndRechecksBeforeRunning(t *testing.T) {
 func TestFailedRestartIsRetriedThenGivenUp(t *testing.T) {
 	id := fakeID{t: t, paths: map[int]string{100: "/x/0.1.0-11111111/argo"}}
 	r := &fakeRestart{idle: true, fail: errors.New("看护进程 10 秒内没有退出")}
-	b := New(id, "new", Source{Name: "vscode", Label: "编辑器", PIDs: pids(100), Restart: r.restarter()})
-	b.Request("vscode")
-	for range MaxAttempts + 2 {
+	b := New(id, "new", Source{Name: "supervise", Label: "看护进程", PIDs: pids(100), Restart: r.restarter()})
+	b.Request("supervise")
+
+	// After one failed attempt (< MaxAttempts), it remains pending and not given up.
+	b.Tick(context.Background())
+	if c := b.List()[0]; r.runs != 1 || !c.Pending || c.GaveUp || c.Error == "" {
+		t.Fatalf("after first failure: runs %d %+v", r.runs, c)
+	}
+
+	// Exhaust remaining attempts plus extra ticks.
+	for range MaxAttempts + 1 {
 		b.Tick(context.Background())
 	}
+	r.idle, r.waiting = false, "2 个 Agent 在工作"
+	idleBefore := r.idleCalls
 	c := b.List()[0]
-	if r.runs != MaxAttempts || !c.Pending || !strings.Contains(c.Error, "已放弃") {
-		t.Fatalf("runs %d %+v", r.runs, c)
+	if r.runs != MaxAttempts || c.Pending || !c.GaveUp || !strings.Contains(c.Error, "已放弃") || c.Waiting != "" {
+		t.Fatalf("after giving up: runs %d %+v", r.runs, c)
 	}
-	// Asking again after the board gave up starts over.
-	r.fail = nil
-	b.Request("vscode")
+	if r.idleCalls != idleBefore {
+		t.Fatalf("List called Idle() %d times while GaveUp=true, want 0", r.idleCalls-idleBefore)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["gaveUp"] != true {
+		t.Fatalf("wire JSON gaveUp = %v, want true (%s)", wire["gaveUp"], raw)
+	}
+	if _, hasPending := wire["pending"]; hasPending {
+		t.Fatalf("wire JSON should omit pending when gaveUp=true (%s)", raw)
+	}
+
+	// Asking again after the board gave up resets attempts/error and starts fresh.
+	r.idle, r.waiting, r.fail = true, "", nil
+	if err := b.Request("supervise"); err != nil {
+		t.Fatal(err)
+	}
+	if c := b.List()[0]; !c.Pending || c.GaveUp || c.Error != "" {
+		t.Fatalf("immediately after retry Request: %+v", c)
+	}
 	b.Tick(context.Background())
-	if r.runs != MaxAttempts+1 || b.List()[0].Pending {
-		t.Fatalf("retry after cancel: runs %d %+v", r.runs, b.List()[0])
+	if c := b.List()[0]; r.runs != MaxAttempts+1 || c.Pending || c.GaveUp || c.Error != "" {
+		t.Fatalf("after retry succeeded: runs %d %+v", r.runs, c)
+	}
+
+	// Cancel also clears a gave-up entry.
+	r.fail = errors.New("still failing")
+	if err := b.Request("supervise"); err != nil {
+		t.Fatal(err)
+	}
+	for range MaxAttempts {
+		b.Tick(context.Background())
+	}
+	if c := b.List()[0]; !c.GaveUp || c.Pending || c.Error == "" {
+		t.Fatalf("second give-up: %+v", c)
+	}
+	b.Cancel("supervise")
+	if c := b.List()[0]; c.GaveUp || c.Pending || c.Error != "" {
+		t.Fatalf("after cancel on gave-up entry: %+v", c)
 	}
 }
 
@@ -187,6 +241,11 @@ func TestHelperSleep(t *testing.T) {
 	if os.Getenv("DRIFT_HELPER") != "1" {
 		t.Skip("helper")
 	}
+	if ready := os.Getenv("DRIFT_READY_FILE"); ready != "" {
+		if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	time.Sleep(30 * time.Second)
 }
 
@@ -199,13 +258,21 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := func(exe string) *exec.Cmd {
+		t.Helper()
+		readyFile := filepath.Join(t.TempDir(), "ready")
 		cmd := exec.Command(exe, "-test.run=^TestHelperSleep$")
-		cmd.Env = append(os.Environ(), "DRIFT_HELPER=1")
+		cmd.Env = append(os.Environ(), "DRIFT_HELPER=1", "DRIFT_READY_FILE="+readyFile)
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-		return cmd
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if b, err := os.ReadFile(readyFile); err == nil && string(b) == "ready" {
+				return cmd
+			}
+		}
+		t.Fatalf("helper %s (pid %d) did not signal readiness within 10s", exe, cmd.Process.Pid)
+		return nil
 	}
 	self := start(os.Args[0])
 	// Started through a symlink (~/.local/bin/loomd → the version), still
@@ -227,7 +294,6 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := start(copyPath)
-	time.Sleep(200 * time.Millisecond) // both exec'd
 	if !p.Same(self.Process.Pid) || !p.Same(viaLink.Process.Pid) || p.Same(other.Process.Pid) {
 		t.Fatalf("same: self %v link %v other %v", p.Same(self.Process.Pid), p.Same(viaLink.Process.Pid), p.Same(other.Process.Pid))
 	}
@@ -253,7 +319,6 @@ func TestProcIdentityWithRealProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeSwitch := start(installLink)
-	time.Sleep(200 * time.Millisecond)
 	os.Remove(installLink)
 	if err := os.Symlink(os.Args[0], installLink); err != nil {
 		t.Fatal(err)

@@ -7,5 +7,8 @@ import "embed"
 // are embedded: web/dev/ (mocks, e2e scripts, fixtures and *.test.mjs) must
 // never ship in loomd. assets_test.go guards this list.
 //
-//go:embed web/index.html web/favicon.svg web/css web/js web/vendor web/docs
+//go:embed web/index.html web/favicon.svg web/css web/js web/docs
+//go:embed web/vendor/VERSIONS.md web/vendor/fonts web/vendor/icons web/vendor/terminal-themes web/vendor/xterm
+//go:embed web/vendor/code-editor/dist web/vendor/code-editor/LICENSES.txt
+//go:embed web/vendor/rich-markdown/diff3.mjs web/vendor/rich-markdown/rich-markdown.mjs web/vendor/rich-markdown/LICENSES.txt
 var Web embed.FS

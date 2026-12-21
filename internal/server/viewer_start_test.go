@@ -15,6 +15,7 @@ import (
 )
 
 func TestViewerPendingIntentSurvivesReloadWithExplicitVersion(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	s := &Server{agents: &agentHub{}}
 	h := newLaunchHub(s)
 	for _, protected := range []bool{false, true} {
@@ -23,7 +24,8 @@ func TestViewerPendingIntentSurvivesReloadWithExplicitVersion(t *testing.T) {
 			cwd = "/fixture/viewer"
 		}
 		w := httptest.NewRecorder()
-		h.add(w, agentRequest{CWD: cwd, AwaitViewer: protected, Prompt: "opening message"}, model.Profile{Name: "Codex", Engine: "codex"}, worktreesetup.Status{Worktree: cwd, State: worktreesetup.StatePending})
+		launch := resolvedAgent{profile: model.Profile{Name: "Codex", Engine: "codex"}, checkoutID: "fixture"}
+		h.add(w, agentRequest{CWD: cwd, AwaitViewer: protected, Prompt: "opening message"}, launch, worktreesetup.Status{Worktree: cwd, State: worktreesetup.StatePending})
 		if w.Code != 202 {
 			t.Fatal(w.Code, w.Body.String())
 		}
@@ -35,17 +37,14 @@ func TestViewerPendingIntentSurvivesReloadWithExplicitVersion(t *testing.T) {
 		if got == nil || got.Request.AwaitViewer != rec.Request.AwaitViewer || got.Request.Prompt != "opening message" {
 			t.Fatal("pending intent/content lost", got)
 		}
-		want := pendingLaunchVersion
-		if rec.Request.AwaitViewer {
-			want = pendingViewerVersion
-		}
-		if got.Version != want {
-			t.Fatal("unsafe pending format", got.Version, want)
+		if got.Version != pendingCheckoutVersion || got.CheckoutID != "fixture" {
+			t.Fatal("unsafe pending format", got)
 		}
 	}
 }
 
 func TestViewerFailedStartKeepsQueueHeld(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	m := model.Manifest{ID: store.NewID(), Version: 1, Created: time.Now()}
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
@@ -53,11 +52,12 @@ func TestViewerFailedStartKeepsQueueHeld(t *testing.T) {
 	s := &Server{ctx: context.Background(), PTY: &ptyd.Client{Socket: "/missing-viewer-test-socket"}}
 	q := &runQueue{loaded: true, doc: queueDoc{Items: []queueItem{{ID: "opening", Text: "keep this opening message", Submit: true}}}}
 	s.queue = &queueHub{s: s, runs: map[string]*runQueue{m.ID: q}, kickCh: make(chan string, 1)}
-	if err := s.holdViewerStart("term", m, ""); err != nil {
+	if err := q.beginStart(m.ID, queueItem{}); err != nil {
 		t.Fatal(err)
 	}
+	s.watchQueueStart("term", m, q, false)
 	s.bg.Wait()
-	if !q.starting || len(q.doc.Items) != 1 || q.doc.Items[0].Text != "keep this opening message" || len(s.queue.kickCh) != 0 {
+	if !q.starting || !q.startWaitDone || len(q.doc.Items) != 1 || q.doc.Items[0].Text != "keep this opening message" || len(s.queue.kickCh) != 0 {
 		t.Fatal("failure released or lost queued content")
 	}
 	// Info's hold also protects a server that reloaded the persisted queue.
@@ -94,7 +94,7 @@ func TestViewerFirstMessageBudgetBeginsAtActualStart(t *testing.T) {
 }
 
 // Reuse the review's framed Unix socket approach. Only transport/output is
-// scripted; production Attach, waitReady, holdViewerStart and queue.kick run.
+// scripted; production Attach, waitReady and the queue's startup watcher run.
 func viewerBoundaryWire(t *testing.T, info ptyd.Info, script func(net.Conn, <-chan struct{})) *ptyd.Client {
 	t.Helper()
 	socket := fmt.Sprintf("@argo-start-boundary-%d-%d", os.Getpid(), time.Now().UnixNano())
@@ -135,6 +135,7 @@ func viewerBoundaryWire(t *testing.T, info ptyd.Info, script func(net.Conn, <-ch
 
 func viewerBoundaryQueue(t *testing.T, client *ptyd.Client, ctx context.Context) (*Server, *runQueue, model.Manifest) {
 	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	m := model.Manifest{ID: store.NewID(), LaunchID: "current-launch", Version: 1, Created: time.Now(), Profile: model.Profile{Engine: "codex"}}
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
@@ -142,6 +143,9 @@ func viewerBoundaryQueue(t *testing.T, client *ptyd.Client, ctx context.Context)
 	q := &runQueue{loaded: true, doc: queueDoc{Items: []queueItem{{ID: "opening", Text: "keep this first message", Submit: true}}}}
 	s := &Server{ctx: ctx, PTY: client}
 	s.queue = &queueHub{s: s, runs: map[string]*runQueue{m.ID: q}, kickCh: make(chan string, 4)}
+	if err := q.beginStart(m.ID, queueItem{}); err != nil {
+		t.Fatal(err)
+	}
 	return s, q, m
 }
 
@@ -187,9 +191,7 @@ func TestViewerNativeOutputBoundary(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
 		defer cancel()
 		s, q, m := viewerBoundaryQueue(t, client, ctx)
-		if err := s.holdViewerStart("term", m, ""); err != nil {
-			t.Fatal(err)
-		}
+		s.watchQueueStart("term", m, q, false)
 		<-started
 		<-marker
 		select {
@@ -236,7 +238,7 @@ func TestViewerNativeOutputBoundary(t *testing.T) {
 		s := &Server{PTY: client}
 		done := make(chan error, 1)
 		go func() {
-			done <- s.waitReady(ctx, "term", model.Manifest{LaunchID: "current-launch", Profile: model.Profile{Engine: "codex"}})
+			done <- s.waitReady(ctx, "term", model.Manifest{LaunchID: "current-launch", Profile: model.Profile{Engine: "codex"}}, false)
 		}()
 		<-output
 		select {
@@ -268,7 +270,7 @@ func TestViewerNativeOutputBoundary(t *testing.T) {
 		defer cancel()
 		s := &Server{PTY: client}
 		at := time.Now()
-		if err := s.waitReady(ctx, "term", model.Manifest{LaunchID: "current-launch", Profile: model.Profile{Engine: "codex"}}); err != nil {
+		if err := s.waitReady(ctx, "term", model.Manifest{LaunchID: "current-launch", Profile: model.Profile{Engine: "codex"}}, false); err != nil {
 			t.Fatal(err)
 		}
 		if time.Since(at) < forkIdle {
@@ -287,9 +289,7 @@ func TestViewerNativeOutputBoundary(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		s, q, m := viewerBoundaryQueue(t, client, ctx)
-		if err := s.holdViewerStart("term", m, ""); err != nil {
-			t.Fatal(err)
-		}
+		s.watchQueueStart("term", m, q, false)
 		s.bg.Wait()
 		viewerBoundaryHeld(t, q, s.queue)
 	})
@@ -304,7 +304,7 @@ func TestViewerNativeOutputBoundary(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), forkIdle+time.Second)
 			defer cancel()
 			s := &Server{PTY: client}
-			if err := s.waitReady(ctx, "term", model.Manifest{Profile: model.Profile{Engine: "codex"}}); err != nil {
+			if err := s.waitReady(ctx, "term", model.Manifest{Profile: model.Profile{Engine: "codex"}}, false); err != nil {
 				t.Fatal(err)
 			}
 		})

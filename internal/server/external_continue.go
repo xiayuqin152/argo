@@ -47,17 +47,6 @@ func (c *continueEngine) observeHostedErrors(now time.Time) {
 		log.Printf("external auto-continue workspaces: %v", err)
 		return
 	}
-	items, err := c.s.wakes.snapshot()
-	if err != nil {
-		log.Printf("external auto-continue receipts: %v", err)
-		return
-	}
-	previous := map[string]bool{}
-	for _, it := range items {
-		if it.Destination.Kind == "tmux" && it.Source == terminalContinueSource && !it.Retry.Settled {
-			previous[it.Terminal] = true
-		}
-	}
 	for _, row := range rep.Sessions {
 		if !row.Live || !strings.HasPrefix(row.Host, "tmux:") {
 			continue
@@ -67,44 +56,51 @@ func (c *continueEngine) observeHostedErrors(now time.Time) {
 			log.Printf("external auto-continue %s: %v", row.ID, err)
 			continue
 		}
-		if !previous[externalRun(row.Engine, row.ID)] && (lead.Status != model.Failed || !lead.Upstream || lead.Quota) {
+		// Check the same receipt and native evidence as the writer before
+		// resolving a host. An earlier discarded retry must not keep either
+		// this row or a quiet copy of its ID polling tmux after settlement.
+		key := externalRun(row.Engine, row.ID)
+		if !terminalRetryable(&lead) && !c.s.wakes.hasHistory(key) {
+			continue
+		}
+		record, bound := row.RecordCandidate()
+		if !bound {
+			continue
+		}
+		expected := hostedRowExpectation(row)
+		if expected == nil {
+			continue
+		}
+		selection := sessions.Selection{Source: sessions.SessionSource(record)}
+		st := externalTurnState(lead, row.Status, row.StatusAt, now)
+		u := &terminalUnmanaged{identity: expected.Origin, Engine: row.Engine, State: string(st.State)}
+		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
+		info := ptyd.Info{ID: key, Alive: true}
+		observed := deliveryDestination{Kind: "tmux", SessionSource: selection.Source, Native: expected.Native}
+		need, err := c.s.wakes.needsContinueObserve(info, u, native, observed)
+		if err != nil {
+			log.Printf("external auto-continue receipts: %v", err)
+			return
+		}
+		if !need {
 			continue
 		}
 		for _, ws := range workspaces {
 			if newSessionScope(ws).context(row.CWD) == "" {
 				continue
 			}
-			var selection sessions.Selection
-			if row.Transcript != "" {
-				home := row.Home
-				if home == "" {
-					home = providers.RunSessionHome(model.Manifest{Profile: model.Profile{Engine: row.Engine}, Transcript: row.Transcript})
-				}
-				if home != "" {
-					selection.Source = sessions.SessionSource(sessions.Session{Engine: row.Engine, ID: row.ID, Home: home, Transcript: row.Transcript})
-				}
-			}
 			_, origin, destination, err := c.s.hostedSession(ws.ID, row.Engine, row.ID, selection)
 			if err != nil {
 				break
 			}
-			expected := hostedRowExpectation(row)
-			if expected == nil || !expected.matches(origin, destination) {
+			if !expected.matches(origin, destination) {
 				log.Printf("external auto-continue %s: 会话身份或原生来源已变化，没有安排自动续跑", row.ID)
 				break
 			}
-			st := externalTurnState(lead, row.Status, row.StatusAt, now)
-			u := &terminalUnmanaged{identity: origin, Engine: row.Engine, State: string(st.State)}
-			native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
-			info := ptyd.Info{ID: externalRun(row.Engine, row.ID), Alive: true, WS: ws.ID}
-			c.errorClaims.RLock()
-			curSettings, serr := c.settingsSnapshot()
-			if serr == nil && curSettings.Errors {
-				if err := c.s.wakes.observeContinueAt(info, u, native, now, destination); err != nil {
-					log.Printf("external auto-continue %s: %v", row.ID, err)
-				}
+			info.WS = ws.ID
+			if err := c.recordObservedRetry(info, u, native, now, destination); err != nil {
+				log.Printf("external auto-continue %s: %v", row.ID, err)
 			}
-			c.errorClaims.RUnlock()
 			break
 		}
 	}

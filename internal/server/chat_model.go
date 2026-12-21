@@ -7,6 +7,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
+	"loom/internal/restore"
 )
 
 const modelSwitchHold = "正在切换模型并恢复原会话，请稍后重试发送"
@@ -16,32 +17,33 @@ const modelSwitchHold = "正在切换模型并恢复原会话，请稍后重试�
 // A state mark, not a mutex across callbacks: restore/launch must be able to
 // initialize the same queue's independent viewer-start hold.
 func (s *Server) holdModelSwitch(m model.Manifest, expected *terminalAgentIdentity) (func(), error) {
-	return s.holdModelSwitchWith(m, expected, false)
+	release, _, err := s.holdModelSwitchWith(m, expected, false)
+	return release, err
 }
 
-func (s *Server) holdModelSwitchWith(m model.Manifest, expected *terminalAgentIdentity, fresh bool) (func(), error) {
+func (s *Server) holdModelSwitchWith(m model.Manifest, expected *terminalAgentIdentity, fresh bool) (func(), restore.SessionKey, error) {
 	run := m.ID
 	if !fresh {
 		if expected == nil || expected.Run != run || !expected.Valid() {
-			return nil, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
+			return nil, restore.SessionKey{}, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
 		}
 	} else if expected != nil {
 		if (expected.Run != "" && expected.Run != run) || (expected.Engine != "" && expected.Engine != m.Profile.Engine) {
-			return nil, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
+			return nil, restore.SessionKey{}, invalid("切换模型需要当前聊天会话标识，请重新打开模型选择")
 		}
 		if expected.Session != "" {
-			return nil, errHeld{"原聊天会话已变化，请重新打开模型选择"}
+			return nil, restore.SessionKey{}, errHeld{"原聊天会话已变化，请重新打开模型选择"}
 		}
 	}
 	q, err := s.queue.get(run)
 	if err != nil {
-		return nil, err
+		return nil, restore.SessionKey{}, err
 	}
 	q.mu.Lock()
 	if pendingCount(q.doc.Items)+len(q.later) > 0 || q.nativeUnknownHold() != "" || q.interrupting || q.starting || q.switchingModel {
 		q.mu.Unlock()
 		s.queue.release(run, q)
-		return nil, errHeld{"有待发或刚送出的消息，请等它们处理完或撤回后再切换模型"}
+		return nil, restore.SessionKey{}, errHeld{"有待发或刚送出的消息，请等它们处理完或撤回后再切换模型"}
 	}
 	q.switchingModel = true
 	q.mu.Unlock()
@@ -54,11 +56,14 @@ func (s *Server) holdModelSwitchWith(m model.Manifest, expected *terminalAgentId
 	}
 	// Agent state reads take the agent mutex. Never nest those under q.mu:
 	// automatic resume uses the established agent -> queue lock order.
+	var session restore.SessionKey
 	check := func() error {
 		if !fresh {
-			if !expected.Matches(managedOrigin(m)) {
+			origin, binding := managedBinding(m)
+			if !expected.Matches(origin) {
 				return errHeld{"原聊天会话已变化，请重新打开模型选择"}
 			}
+			session = restore.BoundSession(m, binding)
 		} else {
 			if s.AgentResumable(m) || providers.BindExplicit(m).SessionID != "" || providers.LiveCodexThread(m) != "" {
 				return errHeld{"原聊天会话已变化，请重新打开模型选择"}
@@ -114,7 +119,7 @@ func (s *Server) holdModelSwitchWith(m model.Manifest, expected *terminalAgentId
 	}
 	if err := check(); err != nil {
 		release()
-		return nil, err
+		return nil, restore.SessionKey{}, err
 	}
-	return release, nil
+	return release, session, nil
 }

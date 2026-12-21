@@ -356,3 +356,80 @@ func TestDemoURLMatches(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayNonObservePopupRespectsAgentTabLimit(t *testing.T) {
+	e, f := sessionBrowser(t)
+	c := Caller{WS: "w1", Run: "r1", Terminal: "term1"}
+	var ids []string
+	for _, u := range []string{"https://r.test/1", "https://r.test/2", "https://r.test/3"} {
+		reply, op := openReply(t, e, f, c, u, true)
+		if op != "open" {
+			t.Fatalf("seed page op=%s", op)
+		}
+		ids = append(ids, reply["tab"].(Tab).ID)
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Make ids[2] current and ids[0] least recently used.
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: ids[1]}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: ids[2]}); err != nil {
+		t.Fatal(err)
+	}
+
+	demo := ReplayArgs{Demo: Demo{
+		Version: 1,
+		URL:     "https://r.test/3",
+		Steps: []DemoStep{
+			{Action: "popup", URL: "https://r.test/pop", Observe: false},
+		},
+	}}
+	args, _ := json.Marshal(demo)
+	done := make(chan map[string]any, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		out, err := e.h.Do(context.Background(), c, Params{Op: "replay", Tab: ids[2], Args: args})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- out.(map[string]any)
+	}()
+
+	// Step sequence: initial goto on ids[2], snapshot on ids[2], then popup open
+	// hits AgentTabLimit and moves LRU ids[0] via goto instead of opening a 4th tab.
+	expected := []struct {
+		op  string
+		tab string
+	}{
+		{"goto", ids[2]},
+		{"snapshot", ids[2]},
+		{"goto", ids[0]},
+	}
+	for _, want := range expected {
+		cmd := f.nextCommand()
+		if cmd.Op != want.op || messageTabID(cmd.Tab) != want.tab {
+			t.Fatalf("replay command = (%s, %s), want (%s, %s)", cmd.Op, messageTabID(cmd.Tab), want.op, want.tab)
+		}
+		if cmd.Op == "goto" {
+			replySessionPage(f, cmd)
+		} else {
+			f.reply(idOf(t, cmd), map[string]any{"snapshot": "+ page"})
+		}
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("replay failed: %v", err)
+	case out := <-done:
+		if out["ok"] != true || out["tab"] != ids[0] {
+			t.Fatalf("replay popup result = %v, want ok=true tab=%s", out, ids[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replay timed out")
+	}
+	if n := len(ownTabs(e, c)); n != DefaultTabLimit {
+		t.Fatalf("own tabs after replay popup = %d, want %d", n, DefaultTabLimit)
+	}
+}

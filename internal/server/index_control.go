@@ -5,19 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"loom/internal/agent/providers"
 	"loom/internal/control"
 	"loom/internal/index"
 )
 
 // index.def / index.symbols (FT161-01): `loomd index def|symbols` give an
 // Agent the code index the VS Code bridge already answers from, read-only.
-// They only see the roots of the caller's workspace (CallerWorkspace: run,
-// terminal or --workspace; an unbound caller such as a task worker falls
-// back to the one workspace whose roots contain its cwd). A root whose first
-// index is not built yet is reported as 「索引还在建（N%）」; nothing falls
-// back to grep.
+// They only see the roots of the caller's workspace (CallerWorkspace for run,
+// task run, terminal; verified workspace scope for standalone tasks and
+// external hosted Agents; unresolved Agent scopes fail closed; only a genuine
+// unbound shell outside Argo falls back to --workspace or the one workspace
+// whose roots contain its cwd). A root whose first index is not built yet is
+// reported as 「索引还在建（N%）」; nothing falls back to grep.
 
 type indexParams struct {
 	Name  string   `json:"name,omitempty"`  // index.def
@@ -48,7 +51,7 @@ type indexRootError struct {
 }
 
 // maxIndexQuery bounds a name or query (the bridge's limit).
-const maxIndexQuery = 256
+const maxIndexQuery = index.MaxQueryBytes
 
 // RegisterIndexControl adds index.def and index.symbols to the control socket.
 func (s *Server) RegisterIndexControl(c *control.Server) {
@@ -88,7 +91,9 @@ func (s *Server) indexQuery(ctx context.Context, req control.Request, def bool) 
 	if err != nil {
 		return nil, err
 	}
-	s.settleIndex(ctx, roots)
+	if err := s.settleIndex(ctx, roots, false); err != nil {
+		return nil, err
+	}
 	var out indexReply
 	if def {
 		out.Matches, out.Total, err = s.index.Lookup(ctx, q, kinds, roots)
@@ -108,13 +113,38 @@ func (s *Server) indexQuery(ctx context.Context, req control.Request, def bool) 
 
 // indexRoots are the roots of the caller's workspace.
 func (s *Server) indexRoots(ctx context.Context, req control.Request, p indexParams) ([]string, error) {
-	caller := control.Caller{Run: req.Run, Terminal: req.Terminal}
+	caller := control.Caller{Run: req.Run, Terminal: req.Terminal, TaskRun: req.TaskRun}
 	var ws string
 	var err error
-	if caller.Run == "" && caller.Terminal == "" && p.WS == "" {
-		ws, err = s.workspaceOfDir(p.Cwd)
-	} else if ws, err = s.CallerWorkspace(ctx, caller, p.WS); err != nil {
-		err = indexUsage("%v", err)
+	switch {
+	case caller.Run != "" || caller.Terminal != "" || caller.TaskRun != "":
+		if ws, err = s.CallerWorkspace(ctx, caller, p.WS); err != nil {
+			err = indexUsage("%v", err)
+		}
+	case req.Task != "":
+		ws, err = s.standaloneIndexWorkspace(req.Task, p)
+	case req.Agent:
+		return nil, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+	default:
+		if s.WS != nil && req.Peer > 0 {
+			if ext := s.externalPeer(req.Peer); ext != nil {
+				if ext.Workspace == "" {
+					return nil, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+				}
+				if p.WS != "" && p.WS != ext.Workspace {
+					return nil, indexUsage("workspace 与可信 caller 元数据不一致")
+				}
+				ws = ext.Workspace
+				break
+			} else if _, ok := providers.PeerDescendsFromAgentCLI(req.Peer); ok {
+				return nil, &control.Error{Msg: "Agent 调用方没有可信的工作区绑定", Code: control.CodeFailed}
+			}
+		}
+		if p.WS == "" {
+			ws, err = s.workspaceOfDir(p.Cwd)
+		} else if ws, err = s.CallerWorkspace(ctx, caller, p.WS); err != nil {
+			err = indexUsage("%v", err)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -128,6 +158,47 @@ func (s *Server) indexRoots(ctx context.Context, req control.Request, p indexPar
 		roots[i] = filepath.Clean(r.Path)
 	}
 	return roots, nil
+}
+
+func (s *Server) standaloneIndexWorkspace(taskID string, p indexParams) (string, error) {
+	wsIDs, _, err := s.standaloneReviewWorkspaces(taskID)
+	if err != nil {
+		return "", err
+	}
+	if p.WS != "" {
+		if !slices.Contains(wsIDs, p.WS) {
+			return "", indexUsage("workspace 与可信 caller 元数据不一致")
+		}
+		if _, err := s.workspaceOf(p.WS); err != nil {
+			return "", indexUsage("%v", err)
+		}
+		return p.WS, nil
+	}
+	if len(wsIDs) == 1 {
+		if _, err := s.workspaceOf(wsIDs[0]); err != nil {
+			return "", indexUsage("%v", err)
+		}
+		return wsIDs[0], nil
+	}
+	if filepath.IsAbs(p.Cwd) {
+		var matched []string
+		for _, id := range wsIDs {
+			w, err := s.workspaceOf(id)
+			if err != nil {
+				continue
+			}
+			if _, err := w.Resolve(p.Cwd); err == nil {
+				matched = append(matched, id)
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0], nil
+		}
+		if len(matched) > 1 {
+			return "", indexUsage("当前目录属于 %d 个工作区（%s）；用 --workspace <id> 指定", len(matched), strings.Join(matched, "、"))
+		}
+	}
+	return "", indexUsage("当前任务属于 %d 个工作区（%s）；用 --workspace <id> 指定", len(wsIDs), strings.Join(wsIDs, "、"))
 }
 
 // workspaceOfDir is the one workspace with a root containing dir.
@@ -156,18 +227,26 @@ func (s *Server) workspaceOfDir(dir string) (string, error) {
 
 // settleIndex starts every root and gives roots without a complete index a
 // short while (Timing.IndexSettle) to load their cache or finish a small
-// build, so the first query after loomd starts is not needlessly partial.
-func (s *Server) settleIndex(ctx context.Context, roots []string) {
+// build. Editor queries also wait for pending saves in already built roots.
+func (s *Server) settleIndex(ctx context.Context, roots []string, waitForRefresh bool) error {
 	for _, root := range roots {
-		_ = s.index.Ensure(root) // a bad root fails the query itself
+		if err := s.index.EnsureContext(ctx, root); err != nil {
+			return err
+		}
 	}
-	building, _ := indexReadiness(s.index.Status(roots))
-	if building == nil {
-		return
+	if !waitForRefresh {
+		building, _ := indexReadiness(s.index.Status(roots))
+		if building == nil {
+			return nil
+		}
+		roots = building.Roots
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timing.IndexSettle)
+	wait, cancel := context.WithTimeout(ctx, s.timing.IndexSettle)
 	defer cancel()
-	_ = s.index.Wait(ctx, building.Roots...) // running out of time is the 「还在建」 answer
+	if err := s.index.Wait(wait, roots...); err != nil && wait.Err() == nil {
+		return err
+	}
+	return ctx.Err() // only the settle timeout gives the 「还在建」 answer
 }
 
 // indexReadiness splits statuses into roots without a complete index (never

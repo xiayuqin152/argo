@@ -73,7 +73,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     app, apiFor, hostFocused, stampHost, HostScopedMap, activeHostID, workspaceKey, agentsEtags: new Map(), autoResumeNote, prepareAgentMembers,
     keepUnread: (list) => keepUnread(new Map(), list), catalogOf: () => ({ workspaces: app.workspaces }),
     autoLimitNotified: new HostScopedMap(), SWITCH_CLI_LABEL: '换 CLI 接着做…',
-    allPanes: () => [], confirmAgents() {}, scheduleExpiry() {}, updateBadge() {}, bus: { emit() {} },
+    inspector: null, allPanes: () => [], confirmAgents() {}, scheduleExpiry() {}, updateBadge() {}, bus: { emit() {} },
     toast: (...args) => warnings.push(args), agentNotice: (...args) => notices.push(args),
   });
   const term = vm.runInNewContext(cut(source('terminals.js'), 'export function focusTerminal(', '// N7: a press on a sidebar row')
@@ -114,7 +114,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     attachBackgroundSession: attachBackground, openSessionView() {}, overview: { openOverview() {} }, openSessions() {},
     browser: { showTab }, openForkDialog, toast: (...args) => warnings.push(args),
   };
-  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n});') + '\n  }),';
+  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n}') + '\n  }),';
   const attention = vm.runInNewContext('let userMoved = false;\n'
     + cut(main, 'async function openWorkspace(', '\n// U133 P2:')
     + '\n' + cut(main, 'const attentionIO = {', '\ninstallKeys({')
@@ -138,6 +138,7 @@ function page({ showTab = async () => false, attachBackground = async () => fals
     + 'const moveSuperseded = (seq) => seq !== moveSeq && seq !== committedSeq;\n'
     + cut(main, 'async function focusHost(', '\nlet routerWarnedAt =') + '\nfocusHost;', {
     app, beginNavigation, navigationIntent, activeHostID, setActiveHost, HostScopedMap, clearTimeout,
+    pageHostID: () => A, boot: { capabilities: [] },
     readRouter, warnRouterProblem() {}, hostDirectory: () => new Map([[A, {}], [B, {}]]),
     hostView: (id) => ({ id, online: true, capabilities: [] }), saveUiNow() {}, listsRead: new Set(), noteCatalog() {},
     catalogOf: () => ({ projects: [], workspaces: [{ id: target.ws }, { id: 'other-ws' }, { id: 'user-ws' }] }),
@@ -589,7 +590,7 @@ function contextNavigation(p) {
   const switchContext = vm.runInNewContext(cut(source('main.js'), 'function switchContext(', '\nfunction cycleContext(') + '\nswitchContext;', {
     app, beginNavigation, closeSettingsForNavigation() {}, contextExists: () => true, focusHere() {},
     performance, saveUiNow() {}, touchMru() {}, term: { showContext() {} }, code: { show() {} }, sidebar: { render() {} },
-    contextLabel: () => ({ name: 'Source' }), setTitle() {}, titlebar: {}, bus: { emit() {} },
+    contextLabel: () => ({ name: 'Source' }), setTitle() {}, bus: { emit() {} },
     watchContext() {}, refreshIndex() {}, window: {},
   });
   return switchContext;
@@ -621,7 +622,7 @@ test('owned context changes and passive redraws keep the originating navigation 
 
 test('real user input cancels pending focus while programmatic input keeps its own intent', () => {
   const handlers = new Map();
-  vm.runInNewContext('let userMoved = false;\n' + cut(source('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities, home directory'), {
+  vm.runInNewContext('let userMoved = false;\n' + cut(source('main.js'), "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities and home directory'), {
     beginNavigation, window: { addEventListener: (type, handler) => handlers.set(type, handler) },
   });
   for (const type of ['pointerdown', 'keydown']) {
@@ -647,7 +648,7 @@ test('UX-35: cycleContext passes { focus: true } to switchContext and invokes fo
     term: { showContext(ctx) { calls.push(ctx); } }, code: { show() {} },
     sidebar: { currentTree: () => ({}), render() {} },
     visibleOrder: () => order,
-    contextLabel: (_ws, ctx) => ({ name: ctx }), setTitle() {}, titlebar: {}, bus: { emit() {} },
+    contextLabel: (_ws, ctx) => ({ name: ctx }), setTitle() {}, bus: { emit() {} },
     watchContext() {}, refreshIndex() {}, window: {},
   });
   assert.equal(cycleContext(1), true);

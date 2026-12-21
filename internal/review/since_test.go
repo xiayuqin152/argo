@@ -94,6 +94,97 @@ func TestSinceLastReview(t *testing.T) {
 	}
 }
 
+// A's snapshot is ready but its mark is not saved yet. The next review
+// point must keep the version of A the user saw, even when B starts now.
+func TestConcurrentReviewPoints(t *testing.T) {
+	const a, b = "README.md", "src/app.go"
+	for _, next := range []string{"first", "remark", "fix"} {
+		t.Run(next, func(t *testing.T) {
+			e := newRootEnv(t)
+			mark := func(repo, path string) int {
+				return e.do(t, "POST", "/api/review/viewed", map[string]any{
+					"ws": e.ws.ID, "repo": repo, "path": path, "viewed": true,
+				}, nil)
+			}
+			if next != "first" {
+				if mark(e.pack, a) != 200 {
+					t.Fatal("initial mark failed")
+				}
+				write(t, filepath.Join(e.pack, a), "reviewed edit\n")
+			}
+			if next == "remark" {
+				if mark(e.pack, b) != 200 {
+					t.Fatal("initial mark of B failed")
+				}
+				write(t, filepath.Join(e.pack, b), "second edit\n")
+			}
+			reviewB := func() int { return mark(e.pack, b) }
+			want, why := "", SinceViewed
+			if next == "fix" {
+				var note Note
+				if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+					"ws": e.ws.ID, "repo": e.pack, "path": b, "startLine": 1, "endLine": 1, "body": "fix",
+				}, &note); code != 201 {
+					t.Fatal(code)
+				}
+				why = SinceFix
+				req := SendRequest{WS: e.ws.ID, IDs: []string{note.ID}, Mode: SendFix, RequestID: "fix"}
+				reviewB = func() int { return e.do(t, "POST", "/api/review/notes/send", req, nil) }
+			}
+			viewed := run(t, e.pack, "hash-object", "--", a)
+			blobB := run(t, e.pack, "hash-object", "--", b)
+			ready, resume := make(chan struct{}), make(chan struct{})
+			original := snapshotCommit
+			defer func() { snapshotCommit = original }()
+			snapshotCommit = func(ctx context.Context, repo string, marks map[string]string) (string, error) {
+				id, err := original(ctx, repo, marks)
+				if repo == e.pack && marks[b] != blobB {
+					close(ready)
+					select {
+					case <-resume:
+					case <-time.After(5 * time.Second):
+						t.Error("GET or another repository blocked on A's snapshot")
+					}
+				}
+				return id, err
+			}
+			first, second := make(chan int, 1), make(chan int, 1)
+			go func() { first <- mark(e.pack, a) }()
+			select {
+			case <-ready:
+			case code := <-first:
+				t.Fatalf("A returned %d without taking a snapshot", code)
+			}
+			if next == "first" {
+				write(t, filepath.Join(e.pack, a), "unseen edit\n")
+				want = "M " + a
+			}
+			go func() { second <- reviewB() }()
+			// Readers and writes in another repository can finish during A's scan.
+			query := q("ws", e.ws.ID, "repo", e.pack)
+			read := e.do(t, "GET", "/api/review/viewed?"+query, nil, nil)
+			other := mark(e.style, b)
+			close(resume)
+			if x, y := <-first, <-second; x != 200 || y != 200 || read != 200 || other != 200 {
+				t.Fatalf("A=%d B=%d GET=%d other=%d", x, y, read, other)
+			}
+			if next == "fix" {
+				if code := e.do(t, "POST", "/api/review/notes/send/confirm", map[string]string{"ws": e.ws.ID, "requestId": "fix"}, nil); code != 200 {
+					t.Fatal(code)
+				}
+			}
+			var res filesResponse
+			if code := e.do(t, "GET", "/api/review/files?"+query+"&kind=since", nil, &res); code != 200 || res.Compare.Since == nil || res.Compare.Since.Why != why {
+				t.Fatalf("since: %d %+v", code, res.Compare.Since)
+			}
+			base := run(t, e.pack, "rev-parse", res.Compare.Base+":"+a)
+			if got := strings.Join(statusList(res.Files), ","); got != want || base != viewed {
+				t.Errorf("%s since=[%s] want=[%s] base=%.8s viewed=%.8s", next, got, want, base, viewed)
+			}
+		})
+	}
+}
+
 // RV-01: 让 Agent 改 is a review point too.
 func TestFixSendIsAReviewPoint(t *testing.T) {
 	e := newTestEnv(t)
@@ -262,9 +353,6 @@ func TestFileListsWriteNoObjects(t *testing.T) {
 	fakeSnapshots(t, map[string]model.Snapshot{"run-o": {Agents: []model.Agent{{Status: model.Active,
 		UserTurns: []model.Entry{{Time: time.Now().Add(-time.Minute)}},
 		Changes:   []model.Change{{Path: filepath.Join(e.repo, "src/app.go")}}}}}})
-	// The first comparison may write git's empty blob once (the intent-to-add
-	// entries of the private index); after that nothing more.
-	e.files(t, KindSince)
 	before := looseObjects(t, e.repo)
 	for i := range 5 {
 		write(t, filepath.Join(e.repo, "src/app.go"), "package app\n\nfunc A() { /* "+strings.Repeat("x", i+1)+" */ }\n")

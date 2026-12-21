@@ -83,6 +83,11 @@ bus.on('workspace-lists', confirmLists);
 // catalog can never be persisted under its boot snapshot key.
 let shownWs = null;
 bus.on('host', () => { resetHostConfirmations(activeHostID()); });
+bus.on('hosts-removed', (ids) => {
+  if (Array.isArray(ids) && (ids.includes(confirmed.host) || ids.includes(activeHostID()))) {
+    resetHostConfirmations(activeHostID());
+  }
+});
 // `workspace` also fires for list changes that keep the current workspace
 // (a workspace created or removed elsewhere); only an actual switch withdraws
 // the confirmations, including a return to a workspace confirmed earlier.

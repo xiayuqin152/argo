@@ -395,6 +395,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
       chat.notice.textContent = res.message
         ? `模型未切换：${res.message}`
         : `未能确认切换到 ${picked}，请检查终端输出`;
+      if (isClaude) chat.showTerminalDialogCard?.({ message: res.message || `请在下方确认或取消切换到 ${picked}` });
       return;
     }
     if (chat.failedModelSwitch?.context.identity === context.identity) chat.failedModelSwitch = null;

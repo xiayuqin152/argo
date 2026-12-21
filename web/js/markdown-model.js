@@ -2,7 +2,7 @@
 // (FT2-01) and the read-only session page (sessions_ux S1, which defined it;
 // moved here unchanged so both share one parser). Callers build text nodes
 // from these tokens and never inject HTML from a transcript.
-import './path-tokens.js';
+import { codePath } from './path-tokens.js';
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
@@ -150,6 +150,7 @@ export function parseMarkdown(text, options = {}) {
       const endLine = closed ? i : lines.length - 1;
       if (includeRaw && tryReuse('code', startLine, endLine, closed)) continue;
       const block = { type: 'code', lang: fence[2] || '', text: body.join('\n') };
+      if (!closed) block.unclosed = true;
       if (includeRaw) attachMeta(block, startLine, endLine, closed);
       blocks.push(block);
       continue;
@@ -288,7 +289,7 @@ export function relativeDest(dest) {
   const s = String(dest || '');
   if (!s || s.length > 2048 || /[\x00-\x1f]/.test(s)) return '';
   if (/^[a-z][\w+.-]*:/i.test(s)) {
-    const file = globalThis.loomPathTokens.codePath(s);
+    const file = codePath(s);
     if (!file || /^[a-z][\w+.-]*:/i.test(file.path)) return '';
   }
   if (s.startsWith('//')) return '';

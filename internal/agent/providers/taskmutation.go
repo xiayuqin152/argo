@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/binname"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 	"loom/internal/slots"
 )
 
@@ -93,6 +95,100 @@ type TaskMutation struct {
 
 const maxMutationPaths = 100
 
+// taskMutationMarkerPrefix marks an active detached `task _mutate` runner as a
+// regular dotfile inside TasksDir so another process's taskCapIndex (e.g. ptyd)
+// observes the TasksDir stamp change and re-probes the settled ended task's
+// meta.json without keeping every ended task in reprobe.
+const taskMutationMarkerPrefix = ".mutation-"
+
+func taskMutationMarkerPath(tasksDir, id string) string {
+	return filepath.Join(tasksDir, taskMutationMarkerPrefix+id)
+}
+
+func touchTaskMutationMarker(tasksDir, id string) error {
+	f, err := os.CreateTemp(tasksDir, ".tmp-mutation-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, taskMutationMarkerPath(tasksDir, id)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func removeTaskMutationMarkerIfOwned(id string, runnerPID int, runnerStart string) {
+	dir, err := taskDir(id)
+	if err != nil {
+		return
+	}
+	_ = removeTaskMutationMarkerInDirIfOwned(filepath.Dir(dir), id, runnerPID, runnerStart)
+}
+
+func removeTaskMutationMarkerInDirIfOwned(tasksDir, id string, runnerPID int, runnerStart string) bool {
+	tDir := filepath.Join(tasksDir, id)
+	if _, err := os.Stat(tDir); errors.Is(err, os.ErrNotExist) {
+		rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+		return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+	} else if err != nil {
+		return false
+	}
+	lockPath := filepath.Join(tDir, "lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	lockMode := syscall.LOCK_EX
+	if runnerPID == 0 {
+		lockMode |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), lockMode); err != nil {
+		return false
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	metaBytes, err := os.ReadFile(filepath.Join(tDir, "meta.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		if _, dirErr := os.Stat(tDir); errors.Is(dirErr, os.ErrNotExist) {
+			rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+			return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+		}
+		return false
+	}
+	if err != nil {
+		return false
+	}
+	var cur TaskMeta
+	if err := json.Unmarshal(metaBytes, &cur); err != nil {
+		return false
+	}
+	if cur.Mutation != nil && cur.Mutation.State == MutationRunning {
+		if runnerPID == 0 {
+			if taskMutationPIDAncestryActive(cur) {
+				return true
+			}
+		} else if cur.Mutation.RunnerPID != runnerPID || (runnerStart != "" && cur.Mutation.RunnerStart != runnerStart) {
+			return true
+		}
+	}
+	rmErr := os.Remove(taskMutationMarkerPath(tasksDir, id))
+	return rmErr == nil || errors.Is(rmErr, os.ErrNotExist)
+}
+
+func sweepDeadTaskMutationMarker(tasksDir, id string) bool {
+	return removeTaskMutationMarkerInDirIfOwned(tasksDir, id, 0, "")
+}
+
 // mutationTestPath reports a test file by its repository path: the guard's
 // test file names (_test.*, *.test.*, test_*.py) or anything under a tests/
 // or Go testdata/ directory. The path is git's, so a symlink is judged by
@@ -124,7 +220,7 @@ func MutationUnavailable(t TaskMeta) string {
 	switch cmd, _ := mutationCommand(t); {
 	case cmd == "":
 		return "这个任务没有 check（task start --check，或仓库 / 角色的默认 check）"
-	case t.Worktree == nil || t.Worktree.BaseCommit == "":
+	case t.Worktree == nil || (t.Worktree.BaseCommit == "" && (!t.Worktree.Adopted || t.Worktree.Base == "")):
 		return "不是 Argo 工作树任务，没有 base 可以恢复"
 	case !t.Ended():
 		return "任务还在运行，结束后再做"
@@ -136,11 +232,53 @@ func MutationUnavailable(t TaskMeta) string {
 
 // mutationBranchCommit is the commit the task's branch points at now.
 func mutationBranchCommit(w *TaskWorktree) (string, error) {
-	out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", w.Branch+"^{commit}")
+	out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", "refs/heads/"+w.Branch+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("读不到分支 %s：%w", w.Branch, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// mutationBaseCommit resolves the base commit for a mutation check against the
+// already-resolved branch commit SHA. Non-adopted worktrees stay strictly
+// pinned to w.BaseCommit; adopted worktrees resolve live merge-base against
+// w.Base in w.Repo (falling back to w.BaseCommit only when live base resolution
+// fails, e.g. a deleted base ref).
+func mutationBaseCommit(w *TaskWorktree, commit string) (string, error) {
+	if w == nil {
+		return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
+	}
+	if !w.Adopted {
+		if w.BaseCommit == "" {
+			return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
+		}
+		return w.BaseCommit, nil
+	}
+	var mbErr error
+	if w.Base != "" {
+		baseRef := resolveBaseRef(w.Repo, w.Base)
+		out, err := gitx.Run(context.Background(), w.Repo, nil, "merge-base", "--end-of-options", baseRef, commit)
+		if err == nil {
+			if sha := strings.TrimSpace(string(out)); sha != "" {
+				return sha, nil
+			}
+		} else {
+			mbErr = err
+		}
+	}
+	if w.BaseCommit != "" {
+		out, err := gitx.Run(context.Background(), w.Repo, nil, "rev-parse", "--verify", "--end-of-options", w.BaseCommit+"^{commit}")
+		if err == nil {
+			if sha := strings.TrimSpace(string(out)); sha != "" {
+				return sha, nil
+			}
+		}
+		return "", fmt.Errorf("读不到基线提交 %s：%w", shortCommit(w.BaseCommit), err)
+	}
+	if mbErr != nil {
+		return "", fmt.Errorf("读不到基线 %s 的共同祖先：%w", w.Base, mbErr)
+	}
+	return "", errors.New("不是 Argo 工作树任务，没有 base 可以恢复")
 }
 
 // MutationOffer is what the confirmation dialog shows: the command and the
@@ -163,7 +301,11 @@ func OfferMutation(t TaskMeta) MutationOffer {
 	if err != nil {
 		return MutationOffer{Reason: err.Error()}
 	}
-	return MutationOffer{Command: cmd, Commit: commit, Base: t.Worktree.BaseCommit, Branch: t.Worktree.Branch}
+	base, err := mutationBaseCommit(t.Worktree, commit)
+	if err != nil {
+		return MutationOffer{Reason: err.Error()}
+	}
+	return MutationOffer{Command: cmd, Commit: commit, Base: base, Branch: t.Worktree.Branch}
 }
 
 // ErrMutationRefused is a start the task's state no longer allows (HTTP 409):
@@ -202,21 +344,27 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 		if commit != now {
 			return refuse("分支 %s 在确认后有了新提交（%s），请重新打开再确认", t.Worktree.Branch, shortCommit(now))
 		}
+		base, err := mutationBaseCommit(t.Worktree, commit)
+		if err != nil {
+			return refuse("%v", err)
+		}
 		logPath := filepath.Join(dir, "mutation.log")
 		log, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			return err
 		}
 		defer log.Close()
+		prevMutation := t.Mutation
 		runner := exec.Command(executable, "task", "_mutate", t.ID)
-		runner.Dir = t.Workdir
+		runner.Env = detachedTaskRunnerEnv(os.Environ())
+		runner.Dir = t.Worktree.Repo
 		runner.Stdout, runner.Stderr = log, log
 		runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := runner.Start(); err != nil {
 			return err
 		}
 		t.Mutation = &TaskMutation{
-			State: MutationRunning, Command: cmd, Commit: commit, Base: t.Worktree.BaseCommit, Queued: time.Now().UTC(),
+			State: MutationRunning, Command: cmd, Commit: commit, Base: base, Queued: time.Now().UTC(),
 			Reverted: []string{}, Tests: []string{}, Tail: []string{}, Log: logPath,
 			RunnerPID: runner.Process.Pid, RunnerStart: runnerStartToken(runner.Process.Pid),
 		}
@@ -225,7 +373,20 @@ func StartTaskMutation(id, command, commit, executable string) (TaskMeta, error)
 			_, _ = runner.Process.Wait()
 			return err
 		}
-		go func() { _, _ = runner.Process.Wait() }()
+		tasksDir := filepath.Dir(dir)
+		runnerPID := runner.Process.Pid
+		runnerStart := t.Mutation.RunnerStart
+		if err := touchTaskMutationMarker(tasksDir, id); err != nil {
+			_ = runner.Process.Kill()
+			_, _ = runner.Process.Wait()
+			t.Mutation = prevMutation
+			_ = writeTask(t)
+			return err
+		}
+		go func() {
+			_, _ = runner.Process.Wait()
+			_ = removeTaskMutationMarkerInDirIfOwned(tasksDir, id, runnerPID, runnerStart)
+		}()
 		result = t
 		return nil
 	})
@@ -247,16 +408,17 @@ func RunTaskMutation(id string) error {
 		return err
 	}
 	m := t.Mutation
-	if m == nil || m.State != MutationRunning || m.RunnerPID != os.Getpid() {
+	if m == nil || m.State != MutationRunning || !matchesCurrentRunner(m.RunnerPID, m.RunnerStart) {
 		return fmt.Errorf("task %s has no mutation check for this process", id)
 	}
+	defer removeTaskMutationMarkerIfOwned(id, m.RunnerPID, m.RunnerStart)
 	tree, err := TaskFile(id, "mutation-tree")
 	if err != nil {
 		return err
 	}
 	record := func(change func(*TaskMutation)) {
 		if _, err := updateTask(id, func(cur *TaskMeta) bool {
-			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID {
+			if cur.Mutation == nil || cur.Mutation.RunnerPID != m.RunnerPID || (m.RunnerStart != "" && cur.Mutation.RunnerStart != m.RunnerStart) {
 				return false // a newer run owns the record
 			}
 			change(cur.Mutation)
@@ -454,7 +616,7 @@ func runMutationCheck(t TaskMeta, tree, command string, timeout time.Duration, l
 	}
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	inScope(cmd, taskScopeUnit(t.ID, "mutation"))
+	inScope(cmd, taskRunScopeUnit(t.ID, "mutation"))
 	if err := cmd.Start(); err != nil {
 		return MutationError, nil, err.Error()
 	}
@@ -492,16 +654,11 @@ func runMutationCheck(t TaskMeta, tree, command string, timeout time.Duration, l
 
 // mutationDir is the task's directory inside tree. Both sides are resolved
 // first: a worktree recorded through a symlink (macOS /tmp) and a workdir
-// recorded resolved are still the same place.
+// recorded resolved are still the same place, even after the worktree itself
+// has been removed.
 func mutationDir(t TaskMeta, tree string) (string, error) {
-	root, err := filepath.EvalSymlinks(t.Worktree.Path)
-	if err != nil {
-		root = filepath.Clean(t.Worktree.Path) // removed since: the recorded path
-	}
-	work, err := filepath.EvalSymlinks(t.Workdir)
-	if err != nil {
-		work = filepath.Clean(t.Workdir)
-	}
+	root := paths.Canonical(t.Worktree.Path)
+	work := paths.Canonical(t.Workdir)
 	rel, err := filepath.Rel(root, work)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return "", fmt.Errorf("任务目录 %s 不在它的工作树 %s 里", t.Workdir, t.Worktree.Path)

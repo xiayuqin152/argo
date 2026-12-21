@@ -132,7 +132,7 @@ async function guideCheck(how, open, wantKey, mac) {
   const view = await ev(`(() => { const d = ${guide}; return {
     rows: [...d.querySelectorAll('.guide-keys tr')].map((r) => [r.cells[0].textContent, r.cells[1].textContent]),
     text: d.textContent, sections: d.querySelectorAll('section h3').length, figure: d.querySelector('.guide-figure')?.getAttribute('aria-hidden') }; })()`);
-  ok(view.rows.length === 10 && view.rows.every(([t, k]) => t && k), `10 个常用快捷键都有名字和按键（${view.rows.map((r) => r.join(' ')).join('，')}）`);
+  ok(view.rows.length === 11 && view.rows.every(([t, k]) => t && k), `11 个常用快捷键都有名字和按键（${view.rows.map((r) => r.join(' ')).join('，')}）`);
   ok(view.rows.find(([t]) => t === '切换上下文…')?.[1] === wantKey, `切换上下文显示 ${wantKey}`);
   ok(view.sections === 4 && view.figure === 'true', '四节，概念图对读屏隐藏（定义列表承载同样内容）');
   ok(!view.text.includes('开发机') && view.text.includes('「Argo › 体检…」'), '没有「开发机」，体检入口写明菜单');

@@ -32,6 +32,8 @@ const (
 // does not stop the send; the threads then get no mark and the previous
 // review point stays. Nothing is recorded until delivery is confirmed.
 func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sentFix {
+	unlock := s.lockReviewPoint(repo)
+	at := s.Notes.now().UTC() // order by snapshot, even if confirmation comes later
 	marks, marksErr := s.Notes.Viewed(repo)
 	var sent, point string
 	var err, overErr error
@@ -44,9 +46,10 @@ func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sent
 		sent, err = snapshotCommit(ctx, repo, nil)
 		point = sent
 	}
+	unlock()
 	if err != nil {
 		log.Printf("review: send snapshot of %s: %v", repo, err)
-		return nil
+		return &sentFix{} // clear the previous fix's lines; only an ask keeps them
 	}
 	if overErr != nil {
 		log.Printf("review: review point of %s: %v", repo, overErr)
@@ -54,7 +57,7 @@ func (s *Service) fixPoint(ctx context.Context, repo string, notes []Note) *sent
 	}
 	fix := &sentFix{base: sent, lines: map[string]*Lines{}}
 	if point != "" {
-		fix.point = SincePoint{Commit: point, At: s.Notes.now().UTC(), Why: SinceFix}
+		fix.point = SincePoint{Commit: point, At: at, Why: SinceFix}
 	}
 	files := map[string][]string{}
 	for _, n := range notes {
@@ -94,7 +97,7 @@ func (h hunk) touches(l Lines) bool {
 	return h.start <= l.EndLine && h.start+h.count-1 >= l.StartLine
 }
 
-var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@`)
+var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 // changedHunks are the hunks of path between commit and the working tree,
 // read through env's private index. A binary change is one hunk over the
@@ -262,7 +265,7 @@ func sentIndex(ctx context.Context, repo, commit string, paths []string) (env []
 	env = []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
 	entries, err := git(ctx, repo, append([]string{"ls-tree", "-r", "-z", "--full-tree", commit, "--"}, paths...)...)
 	if err == nil {
-		_, err = gitx.RunEnv(ctx, repo, env, entries, "update-index", "-z", "--index-info")
+		_, err = gitx.RunEnv(ctx, repo, env, entries, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info")
 	}
 	if err != nil {
 		done()

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 164" fill="none">
+  <defs>
+    <linearGradient id="sail" x1="228" y1="33" x2="280" y2="109" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#f6f6f6"/><stop offset="1" stop-color="#afafaf"/>
+    </linearGradient>
+    <linearGradient id="jib" x1="229" y1="55" x2="184" y2="115" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#d7d7d7"/><stop offset="1" stop-color="#6c6c6c"/>
+    </linearGradient>
+    <linearGradient id="sea">
+      <stop stop-color="#838383" stop-opacity="0"/><stop offset=".42" stop-color="#838383"/>
+      <stop offset=".7" stop-color="#bcbcbc"/><stop offset="1" stop-color="#838383" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#d9d9d9" stop-opacity=".22"/><stop offset="1" stop-color="#cdcdcd" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#e9e9e9"/><stop offset="1" stop-color="#afafaf"/>
+    </linearGradient>
+  </defs>
+  <circle cx="291" cy="85" r="75" fill="url(#halo)"/>
+  <circle cx="291" cy="85" r="17" fill="url(#sun)"/>
+  <g stroke="url(#sea)" stroke-linecap="round">
+    <path d="M0 120Q61 118 86 119T166 118L208 121L289 117L390 119L420 117"/>
+    <path opacity=".48" d="M8 119L55 108L74 110L133 95L164 109L186 111L193 115M260 114L281 110L291 104L299 106L324 91L335 94L362 89L417 107"/>
+    <path opacity=".27" d="M20 113L67 103L88 105L112 98L123 100L142 92L177 102M305 95L332 86L352 89L369 81L412 95"/>
+    <path opacity=".34" d="M50 119L91 117L123 111L160 118M279 118L333 105L361 108L402 106"/>
+    <path opacity=".56" d="M38 125Q90 122 132 126T223 125L278 123L376 125M100 132L177 130L211 133L274 129L353 132"/>
+    <path opacity=".33" d="M137 140L190 136L213 139L237 136L312 138M163 145L196 146L228 143L280 145M183 152L244 150"/>
+  </g>
+  <g stroke="#a9a9a9" stroke-linecap="round" opacity=".58">
+    <path d="M277 121h22M289 125h19M281 129h15M291 133h10"/>
+  </g>
+  <g stroke="#949494" stroke-linecap="round">
+    <path d="M79 96C113 14 268 -9 372 69" stroke-dasharray="2 5" opacity=".62"/>
+    <path d="M105 54Q111 53 114 57Q114 51 120 50M131 67Q136 67 138 70Q140 65 143 65M325 52h10m-5-5v10M191 23h7m-3.5-3.5v7"/>
+    <circle cx="152" cy="37" r="3.5" fill="#cccccc" stroke="none"/>
+  </g>
+  <path d="M229 22L229 113" stroke="#868686" stroke-width="1.5"/>
+  <path d="M227 25L206 32L227 34Z" fill="#bababa"/>
+  <path d="M233 30Q268 69 264 103L234 110Q247 71 233 30Z" fill="url(#sail)"/>
+  <path d="M226 45Q202 83 181 110L225 105Q215 79 226 45Z" fill="url(#jib)"/>
+  <path d="M226 46L225 105L210 106Q211 80 226 46Z" fill="#7a7a7a" opacity=".55"/>
+  <path d="M233 30Q258 77 248 107L234 110Q247 71 233 30Z" fill="#f0f0f0" opacity=".49"/>
+  <path d="M172 114L271 109L255 121L191 123Z" fill="#878787"/>
+  <path d="M172 114L271 109L262 114L184 118Z" fill="url(#sail)"/>
+  <path d="M186 127L259 124L248 130L200 131ZM199 135L241 133L231 142L212 144Z" fill="#949494" opacity=".25"/>
+</svg>

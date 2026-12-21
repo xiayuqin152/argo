@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,19 +48,22 @@ func (f *frames) all() []Frame {
 	return append([]Frame(nil), f.list...)
 }
 
-func (f *frames) waitFor(t *testing.T, what string, ok func(Frame) bool) Frame {
+func (f *frames) waitFor(t *testing.T, what string, ok func(Frame) bool) {
 	t.Helper()
+	if !await(func() bool { return slices.ContainsFunc(f.all(), ok) }) {
+		t.Fatalf("no frame %s; got %+v", what, f.all())
+	}
+}
+
+func await(ready func() bool) bool {
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, fr := range f.all() {
-			if ok(fr) {
-				return fr
-			}
+	for !ready() {
+		if time.Now().After(deadline) {
+			return false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("no frame %s; got %+v", what, f.all())
-	return Frame{}
+	return true
 }
 
 type rig struct {
@@ -136,9 +140,6 @@ func TestTailFollowsWritesOnlyWhileSubscribed(t *testing.T) {
 	if after := r.svc.Stats(); after.BytesRead != before.BytesRead || after.Ticks != before.Ticks {
 		t.Fatalf("idle service did work: %+v → %+v", before, after)
 	}
-	if n := len(got.all()); n == 0 {
-		t.Fatal("no frames")
-	}
 }
 
 // New transcripts (a new session) are picked up from the watch, without a
@@ -150,11 +151,14 @@ func TestTailPicksUpNewTranscripts(t *testing.T) {
 	cancel := r.svc.Subscribe(got.send)
 	defer cancel()
 	got.waitFor(t, "initial", func(Frame) bool { return true })
+	watched := r.hub.Watched()
 	dir := filepath.Join(r.home, "projects", "-work-new")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond) // the hub adds the new directory's watch
+	if !await(func() bool { return r.hub.Watched() > watched }) {
+		t.Fatalf("no watch added for %s", dir)
+	}
 	write(t, filepath.Join(dir, "n.jsonl"), user(0), assistant(10, "n1", "claude-opus-5-5", 2000, 0))
 	got.waitFor(t, "from the new transcript", func(f Frame) bool { return f.Rate == 200 })
 }
@@ -171,15 +175,18 @@ func TestFramesOnlyOnChange(t *testing.T) {
 	got.waitFor(t, "100", func(f Frame) bool { return f.Rate == 100 })
 	r.clock.set(at(25))
 	got.waitFor(t, "0", func(f Frame) bool { return f.Rate == 0 })
-	n := len(got.all())
-	time.Sleep(200 * time.Millisecond) // about 10 more ticks
-	if list := got.all(); len(list) != n {
-		t.Fatalf("frames while idle: %+v", list[n:])
+	ticks := r.svc.Stats().Ticks
+	if !await(func() bool { return r.svc.Stats().Ticks >= ticks+10 }) {
+		t.Fatalf("tail stopped ticking: %+v", r.svc.Stats())
 	}
-	if list := got.all(); len(list) != 2 {
-		t.Fatalf("frames: %+v", list)
+	list := got.all()
+	if len(list) != 2 {
+		t.Fatalf("want two frames after ten idle ticks, got %+v", list)
 	}
-	b, _ := json.Marshal(got.all()[0])
+	b, err := json.Marshal(list[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(b) > 150 {
 		t.Fatalf("frame is %d bytes: %s", len(b), b)
 	}
@@ -224,6 +231,66 @@ func TestBackfillReadsRecentTailOnly(t *testing.T) {
 	}
 }
 
+type cancelAfterReadAt struct {
+	*strings.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterReadAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, off)
+	r.cancel()
+	return n, err
+}
+
+func TestBackfillCancelDuringProbe(t *testing.T) {
+	data := strings.Repeat("x", 2<<20) + "\n"
+	for _, name := range []string{"timestamp", "model"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := cancelAfterReadAt{strings.NewReader(data), cancel}
+			var n int64
+			var err error
+			if name == "timestamp" {
+				_, n, err = recentOffset(ctx, r, r.Size(), t0)
+			} else {
+				_, n, err = lastCodexModelBefore(ctx, r, r.Size())
+			}
+			if !errors.Is(err, context.Canceled) || n != probeSize {
+				t.Fatalf("read=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestBackfillLargeRecords(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path := r.path("big.jsonl")
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	// Both timestamps follow large payloads. Samples inside those lines
+	// cannot advance the start or require a second full read.
+	for _, id := range []string{"first", "second"} {
+		row := assistant(5, id, "A", 7, 0)
+		row["message"].(line)["content"] = strings.Repeat("x", 2<<20)
+		write(t, path, row)
+	}
+	size := fileSize(t, path)
+	h := r.svc.History(t.Context(), q)
+	stats := r.svc.Stats()
+	if h.Stats.Requests != 2 || stats.BytesRead < size || stats.BytesRead > size+(1<<20) {
+		t.Fatalf("large cold read: size=%d stats=%+v calls=%d", size, stats, h.Stats.Requests)
+	}
+	// A large line in the *old* part must not pull the whole suffix into
+	// the forward scan when the cutoff can be found near the tail.
+	old := strings.Repeat(`{"timestamp":"2026-11-01T10:00:00Z"}`+"\n", 30000)
+	data := old + `{"content":"` + strings.Repeat("x", 2<<20) + `"}` + "\n" + old
+	start, read, err := recentOffset(t.Context(), strings.NewReader(data), int64(len(data)), t0.Add(-Retention))
+	if err != nil || start <= 0 || int64(len(data))-start+read > 1<<20 || data[start-1] != '\n' {
+		t.Fatalf("old middle: start=%d read=%d err=%v", start, read, err)
+	}
+}
+
 // A transcript truncated or replaced is read again; what it contributed
 // before is dropped, never counted twice.
 func TestResetFileRebuilds(t *testing.T) {
@@ -252,6 +319,58 @@ func TestResetFileRebuilds(t *testing.T) {
 	write(t, path, assistant(10, "c", "claude-opus-5-5", 300, 0))
 	if h := r.svc.History(t.Context(), q); h.Stats.Output != 300 || h.Stats.Requests != 1 {
 		t.Fatalf("after truncate: %+v", h.Stats)
+	}
+}
+
+// A copied message counts once. If its owner goes away, use the copy's
+// full counters and discard the calls that only existed on the owner.
+func TestHistorySurvivingFork(t *testing.T) {
+	for _, mode := range []string{"discover", "watch", "truncate"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newRig(t, 20*time.Millisecond)
+			original, fork := r.path("a.jsonl"), r.path("b.jsonl")
+			shared := assistant(4, "shared", "A", 100, 30)
+			write(t, original, user(0), shared, user(4), assistant(8, "only-original", "A", 60, 0))
+			write(t, fork, user(0), shared, assistant(4, "shared", "A", 120, 30),
+				user(4), assistant(10, "only-fork", "B", 80, 10))
+			r.clock.set(at(10))
+			q := HistoryQuery{Range: time.Minute, Since: at(0), Step: time.Minute, Models: true}
+			h := r.svc.History(t.Context(), q)
+			if h.Usage.Output[0] != 240 || h.Usage.Requests[0] != 3 {
+				t.Fatalf("initial fork deduplication: %+v", h.Usage)
+			}
+			var got frames
+			if mode == "watch" {
+				cancel := r.svc.Subscribe(got.send)
+				defer cancel()
+				got.waitFor(t, "before deletion", func(f Frame) bool { return f.Rate == 24 })
+			}
+			bytes := r.svc.Stats().BytesRead
+			if mode == "truncate" {
+				if err := os.Truncate(original, 0); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(original); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "watch" {
+				got.waitFor(t, "after deletion", func(f Frame) bool { return f.Rate == 20 })
+			}
+			h = r.svc.History(t.Context(), q)
+			u := h.Usage
+			if u.Requests[0] != 2 || u.Output[0] != 200 || u.Input[0] != 20 || u.CacheRead[0] != 40 || u.CacheWrite[0] != 14 || h.Rate.Rate != 20 {
+				t.Fatalf("surviving fork history: %+v rate=%+v", u, h.Rate)
+			}
+			if h.ByModel == nil || len(*h.ByModel) != 2 || (*h.ByModel)[0].Model != "A" || (*h.ByModel)[0].Usage.Output[0] != 120 || (*h.ByModel)[1].Usage.Output[0] != 80 {
+				t.Fatalf("surviving models: %+v", h.ByModel)
+			}
+			if got := r.svc.Sources(time.Minute); len(got) != 1 || got[0].Source != fork || got[0].Requests != 2 {
+				t.Fatalf("surviving sources: %+v", got)
+			}
+			if after := r.svc.Stats().BytesRead; after != bytes {
+				t.Fatalf("re-read %d bytes on owner loss", after-bytes)
+			}
+		})
 	}
 }
 
@@ -308,6 +427,236 @@ func TestHistoryWithoutSubscriber(t *testing.T) {
 	waitStopped(t, r.svc)
 }
 
+func TestHistoryCancelledDiscovery(t *testing.T) {
+	r := newRig(t, time.Second)
+	s := r.svc
+	homes := s.opts.Homes
+	s.opts.Homes = func() []usagestats.Home { t.Fatal("discovered homes"); return nil }
+	s.opts.Agents = func(map[string]usagestats.Home) (map[string]AgentRef, error) {
+		t.Fatal("looked up agents")
+		return nil, nil
+	}
+	entry, cancel := context.WithCancel(t.Context())
+	cancel()
+	h := s.History(entry, HistoryQuery{Range: time.Hour, Dim: DimAgent, Models: true})
+	if !reflect.DeepEqual(h, History{}) || s.Stats() != (TailStats{}) {
+		t.Fatalf("cancelled query: %+v, %+v", h, s.Stats())
+	}
+
+	s.opts.Homes = homes
+	r.clock.set(at(10))
+	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	initial, before := s.History(t.Context(), q), s.Stats()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.now = func() time.Time { cancel(); return r.clock.now() }
+	s.History(ctx, q)
+	s.now = r.clock.now
+	if h := s.History(t.Context(), q); !reflect.DeepEqual(h, initial) || s.Stats() != before {
+		t.Fatalf("cancelled discovery lost a cursor: %+v -> %+v", before, s.Stats())
+	}
+}
+
+// Cancel at an observed scanner boundary without sleeps or physical IO timing.
+type cancelOnProgress struct {
+	context.Context
+	check func()
+}
+
+func (c cancelOnProgress) Err() error {
+	if c.Context.Err() == nil {
+		c.check()
+	}
+	return c.Context.Err()
+}
+
+func TestHistoryCancelAndResume(t *testing.T) {
+	for _, stage := range []string{"cold", "append", "replace"} {
+		t.Run(stage, func(t *testing.T) {
+			r := newRig(t, time.Second)
+			r.clock.set(at(10))
+			s := r.svc
+			path, other := r.path("a.jsonl"), r.path("b.jsonl")
+			q := HistoryQuery{Range: time.Minute, Since: at(0), Step: time.Minute, Models: true}
+			if stage == "replace" {
+				write(t, path, user(0), assistant(1, "old", "old", 999, 0))
+				s.History(t.Context(), q)
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(t, path, user(-4010))
+			if stage == "append" {
+				s.History(t.Context(), q)
+			}
+			// The first split starts outside retention. Its later line moves
+			// completion into the window but only the first has the maximum.
+			write(t, path, assistant(-4000, "first", "A", 7, 0))
+			prefix := fileSize(t, path)
+			big := assistant(2, "first", "A", 5, 0)
+			big["message"].(line)["content"] = strings.Repeat("x", 2<<20)
+			write(t, path, big, user(3), assistant(7, "second", "B", 13, 3), stop(7))
+			write(t, other, user(4), assistant(9, "last", "A", 17, 0))
+			size := fileSize(t, path)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			before := s.Stats()
+			s.History(cancelOnProgress{ctx, func() {
+				if tf := s.files[path]; tf != nil && tf.scanner != nil && tf.scanner.BytesRead() > 256<<10 {
+					cancel()
+				}
+			}}, q)
+			partial := s.Stats()
+			if ctx.Err() == nil || partial.Reads != before.Reads+1 || partial.BytesRead-before.BytesRead >= size ||
+				s.files[path].scanner.Offset() != prefix || s.meter.Len() != 1 {
+				t.Fatalf("interrupted: %v stats=%+v file=%d prefix=%d requests=%d", ctx.Err(), partial, size, prefix, s.meter.Len())
+			}
+			h := s.History(t.Context(), q)
+			after := s.Stats()
+			if got, want := after.BytesRead-partial.BytesRead, size-prefix+fileSize(t, other); got != want || after.Reads != partial.Reads+2 {
+				t.Fatalf("resume read %d, want %d bytes, stats=%+v", got, want, after)
+			}
+			fresh := New(s.opts)
+			defer fresh.Close()
+			want := fresh.History(t.Context(), q)
+			if h.Usage.Output[0] != 37 || h.Usage.Requests[0] != 3 || !reflect.DeepEqual(h, want) {
+				t.Fatalf("resumed history differs from full read: %+v vs %+v", h.Usage, want.Usage)
+			}
+			if !reflect.DeepEqual(s.History(t.Context(), q), h) || s.Stats() != after {
+				t.Fatalf("unchanged query read or applied data again: %+v", s.Stats())
+			}
+		})
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+func TestHistoryConcurrentUpdates(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path := r.path("s.jsonl")
+	q := HistoryQuery{Range: time.Minute, Step: time.Minute, Since: at(0), Models: true}
+	check := func(wantOutput, wantRequests, wantBytes int64) {
+		t.Helper()
+		before := r.svc.Stats()
+		const readers = 8
+		start := make(chan struct{})
+		results := make(chan History, readers)
+		for range readers {
+			go func() {
+				<-start
+				results <- r.svc.History(t.Context(), q)
+			}()
+		}
+		close(start)
+		for range readers {
+			h := <-results
+			if h.Usage == nil || h.Usage.Output[0] != wantOutput || h.Usage.Requests[0] != wantRequests {
+				t.Errorf("concurrent query: got %+v, want %d output and %d requests", h.Usage, wantOutput, wantRequests)
+			}
+		}
+		if got := r.svc.Stats().BytesRead - before.BytesRead; got != wantBytes {
+			t.Fatalf("%d readers read %d bytes, want %d", readers, got, wantBytes)
+		}
+	}
+	write(t, path, user(0), assistant(2, "split", "A", 7, 0))
+	size := fileSize(t, path)
+	check(7, 1, size)
+	write(t, path, assistant(4, "split", "A", 11, 0), user(5))
+	next := fileSize(t, path)
+	check(11, 1, next-size)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	row, err := json.Marshal(assistant(7, "new", "B", 13, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(row, '\r')); err != nil {
+		t.Fatal(err)
+	}
+	check(11, 1, int64(len(row)+1))
+	check(11, 1, 0)
+	if _, err := f.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	check(24, 2, int64(len(row)+2))
+	check(24, 2, 0)
+}
+
+func TestHistoryCancelWaitingForReader(t *testing.T) {
+	r := newRig(t, time.Second)
+	s := r.svc
+	s.opts.Watch = nil
+	s.opts.Agents = func(map[string]usagestats.Home) (map[string]AgentRef, error) {
+		t.Error("cancelled agent lookup started")
+		return nil, nil
+	}
+	write(t, r.path("s.jsonl"), user(0), assistant(2, "one", "A", 7, 0))
+	// Hold a real history reader after it has serialized transcript IO.
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var first sync.Once
+	s.now = func() time.Time {
+		first.Do(func() { close(started); <-release })
+		return at(10)
+	}
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	owner := make(chan History, 1)
+	go func() { owner <- s.History(t.Context(), q) }()
+	<-started
+	wait := func(query HistoryQuery) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		waiter := make(chan History, 1)
+		go func() { waiter <- s.History(ctx, query) }()
+		select {
+		case h := <-waiter:
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !reflect.DeepEqual(h, History{}) {
+				t.Errorf("waiter: %+v err=%v", h, ctx.Err())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelled waiter blocked behind the owner")
+		}
+	}
+	wait(q)
+	// With a live subscriber the agent lookup also needs the file list.
+	stop := s.Subscribe(func(Frame) { t.Error("cancelled tail emitted a frame") })
+	wait(HistoryQuery{Dim: DimAgent})
+	stop()
+	waitStopped(t, s)
+	unblock()
+	if h := <-owner; h.Stats.Output != 7 || s.Stats().Reads != 1 {
+		t.Fatalf("owner was interrupted: %+v, %+v", h.Stats, s.Stats())
+	}
+}
+
+func historyHTTP(t *testing.T, mux *http.ServeMux, query string) History {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/tps/history"+query, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history %s: HTTP %d: %s", query, rec.Code, rec.Body.String())
+	}
+	var h History
+	if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
+		t.Fatalf("history %s: %v", query, err)
+	}
+	return h
+}
+
 // Drive the real scanner, meter and HTTP response together: the same native
 // model can occur in different CLIs; missing identities stay separate.
 func TestHistoryModelUsageHTTP(t *testing.T) {
@@ -334,20 +683,11 @@ func TestHistoryModelUsageHTTP(t *testing.T) {
 	r.svc.Register(mux)
 	get := func(models bool) History {
 		t.Helper()
-		rec := httptest.NewRecorder()
-		query := "/api/tps/history?range=1h&step=60s&dim=model&since=" + ts(0)
+		query := "?range=1h&step=60s&dim=model&since=" + ts(0)
 		if models {
 			query += "&models=1"
 		}
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", query, nil))
-		var h History
-		if rec.Code != http.StatusOK {
-			t.Fatalf("history HTTP %d: %s", rec.Code, rec.Body.String())
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
-			t.Fatal(err)
-		}
-		return h
+		return historyHTTP(t, mux, query)
 	}
 	h := get(true)
 	if h.ByModel == nil || len(*h.ByModel) != 3 || (*h.ByModel)[0].Model != "" || (*h.ByModel)[1].Model != "vendor/model-a" || (*h.ByModel)[2].Model != "vendor/model-b" {
@@ -429,15 +769,7 @@ func TestHistoryCodexNormalizedUsageHTTP(t *testing.T) {
 			r.clock.set(at(65))
 			mux := http.NewServeMux()
 			r.svc.Register(mux)
-			response := httptest.NewRecorder()
-			mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/tps/history?range=1h&step=60s&models=1", nil))
-			var history History
-			if response.Code != http.StatusOK {
-				t.Fatalf("HTTP %d: %s", response.Code, response.Body.String())
-			}
-			if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
-				t.Fatal(err)
-			}
+			history := historyHTTP(t, mux, "?range=1h&step=60s&models=1")
 			last := len(history.Total) - 1
 			got := history.Usage
 			if got.Input[last] != 100 || got.CacheRead[last] != 400 || got.Output[last] != 300 || got.Input[last]+got.CacheRead[last]+got.Output[last] != 800 {
@@ -450,6 +782,163 @@ func TestHistoryCodexNormalizedUsageHTTP(t *testing.T) {
 				t.Fatalf("output rate changed: %+v", history.Rate)
 			}
 			waitStopped(t, r.svc)
+		})
+	}
+}
+
+func TestHistoryTranscriptAliases(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	homes := []usagestats.Home{{Path: a, Engine: "codex", Label: "A"}, {Path: b, Engine: "codex", Label: "B"}}
+	svc := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(20) }})
+	defer svc.Close()
+	for _, home := range homes {
+		if err := os.Mkdir(filepath.Join(home.Path, "sessions"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const sid = "aaaaaaaa-0000-0000-0000-000000000012"
+	original := filepath.Join(a, "sessions", "rollout-"+sid+".jsonl")
+	snapshot := codex(19, "event_msg", line{"type": "token_count", "info": line{
+		"last_token_usage": line{"input_tokens": 10, "output_tokens": 7}, "total_token_usage": line{"total_tokens": 17}}})
+	write(t, original, snapshot)
+	write(t, filepath.Join(b, "sessions", "rollout-independent.jsonl"), snapshot)
+	alias := filepath.Join(b, "sessions", "alias.jsonl")
+	if err := os.Symlink(original, alias); err != nil {
+		t.Fatal(err)
+	}
+	q := HistoryQuery{Range: time.Minute, Step: time.Minute}
+	check := func(h History) {
+		t.Helper()
+		if h.Stats.Requests != 2 || h.Stats.Output != 14 || svc.Stats().Files != 2 {
+			t.Errorf("aliased history: %+v, files=%d", h.Stats, svc.Stats().Files)
+		}
+	}
+	check(svc.History(t.Context(), q))
+	link := filepath.Join(b, "sessions", "link.jsonl")
+	if err := os.Link(original, link); err != nil {
+		t.Fatal(err)
+	}
+	svc.catchUp(t.Context(), homes, false, []string{alias, link})
+	check(svc.meter.History(at(-40), at(20), time.Minute, "", nil))
+	// A new enumeration order must not hide the native session name.
+	homes[0], homes[1] = homes[1], homes[0]
+	check(svc.History(t.Context(), q))
+	if svc.files[original] == nil {
+		t.Errorf("aliases displaced the native session path")
+	}
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	svc.catchUp(t.Context(), homes, false, []string{original})
+	check(svc.meter.History(at(-40), at(20), time.Minute, "", nil))
+	check(svc.History(t.Context(), q))
+}
+
+func TestHistoryNamespacesNativeRequestIDs(t *testing.T) {
+	home := t.TempDir()
+	claudeHome := usagestats.Home{Path: home, Engine: "claude", Label: "Shared label"}
+	codexHome := usagestats.Home{Path: home, Engine: "codex", Label: "Shared label"}
+	forkHome := usagestats.Home{Path: t.TempDir(), Engine: "claude", Label: "Fork label"}
+	for _, h := range []usagestats.Home{claudeHome, forkHome} {
+		dir := filepath.Join(h.Path, "projects", "-work")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "session.jsonl"), user(10), assistant(19, "same", "C", 13, 5))
+	}
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "rollout-session.jsonl"),
+		codex(10, "event_msg", line{"type": "task_started", "turn_id": "one"}),
+		codex(14, "token_usage_record", line{"response_id": "same", "turn_id": "one",
+			"thread_token_usage": line{"total_tokens": 17},
+			"usage": line{"input_tokens": 10, "cached_input_tokens": 5, "cache_write_input_tokens": 2,
+				"output_tokens": 7, "total_tokens": 17}}))
+
+	for _, homes := range [][]usagestats.Home{{claudeHome, codexHome, forkHome}, {codexHome, claudeHome, forkHome}} {
+		t.Run(homes[0].Engine, func(t *testing.T) {
+			svc := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(20) }})
+			t.Cleanup(svc.Close)
+			h := svc.History(t.Context(), HistoryQuery{Range: 20 * time.Second, Step: time.Minute})
+			u := h.Usage
+			if got, want := [5]int64{u.Input[0], u.Output[0], u.CacheRead[0], u.CacheWrite[0], u.Requests[0]},
+				[5]int64{13, 20, 10, 9, 2}; got != want {
+				t.Fatalf("usage=%v, want=%v", got, want)
+			}
+			if h.Stats.Output != 20 || h.Stats.Requests != 2 {
+				t.Fatalf("stats=%+v, want 20 output and 2 requests", h.Stats)
+			}
+		})
+	}
+}
+
+func TestHistoryCodexResponseKeepsLaterDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		replay bool
+		late   bool
+	}{
+		{name: "exact_replay", replay: true},
+		{name: "late_response_id"},
+		{name: "replayed_with_new_timestamp", replay: true, late: true},
+		{name: "late_id_with_new_timestamp", late: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := usagestats.Home{Path: t.TempDir(), Engine: "codex", Label: "Codex"}
+			svc := New(Options{
+				Homes: func() []usagestats.Home { return []usagestats.Home{home} },
+				Now:   func() time.Time { return at(20) },
+			})
+			t.Cleanup(svc.Close)
+			dir := filepath.Join(home.Path, "sessions")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "rollout-replay.jsonl")
+			usage := line{"input_tokens": 10, "cached_input_tokens": 5, "cache_write_input_tokens": 2,
+				"output_tokens": 7, "total_tokens": 17}
+			total := line{"total_tokens": 17}
+			response := codex(14, "token_usage_record", line{"response_id": "first", "turn_id": "one",
+				"thread_token_usage": total, "usage": usage})
+			write(t, path,
+				codex(10, "turn_context", line{"model": "A"}),
+				codex(10, "event_msg", line{"type": "task_started", "turn_id": "one"}))
+			if tc.replay {
+				write(t, path, response)
+			}
+			write(t, path,
+				codex(14, "event_msg", line{"type": "token_count", "turn_id": "one",
+					"info": line{"last_token_usage": usage, "total_token_usage": total}}),
+				codex(15, "event_msg", line{"type": "thread_settings_applied", "thread_settings": line{"model": "B"}}),
+				codex(16, "event_msg", line{"type": "task_started", "turn_id": "two"}))
+			query := HistoryQuery{Range: 20 * time.Second, Step: time.Minute, Models: true}
+			before := svc.History(t.Context(), query)
+			if before.Rate.InFlight != 1 || before.Stats.Output != 7 || before.Stats.Requests != 1 {
+				t.Fatalf("before response: %+v", before)
+			}
+
+			if tc.late {
+				response["timestamp"] = at(18).Format(time.RFC3339Nano)
+			}
+			write(t, path, response)
+			if after := svc.History(t.Context(), query); !reflect.DeepEqual(before, after) {
+				t.Fatalf("earlier response changed history: rate=%+v stats=%+v", after.Rate, after.Stats)
+			}
+
+			write(t, path, codex(19, "event_msg", line{"type": "token_count", "turn_id": "two",
+				"info": line{"last_token_usage": usage, "total_token_usage": line{"total_tokens": 34}}}))
+			h := svc.History(t.Context(), query)
+			if h.Rate.InFlight != 0 || h.Stats.Output != 14 || h.Stats.Requests != 2 {
+				t.Fatalf("after second call: %+v", h)
+			}
+			for _, speed := range h.Speeds {
+				if speed.Model == "B" && speed.Requests == 1 && speed.Rate == 2.3 {
+					return
+				}
+			}
+			t.Fatalf("speeds=%+v, want model B with 7 output over 3 seconds", h.Speeds)
 		})
 	}
 }
@@ -489,16 +978,7 @@ func TestHistoryCodexTotalOnly(t *testing.T) {
 				r.svc.Register(mux)
 				get := func() History {
 					t.Helper()
-					response := httptest.NewRecorder()
-					mux.ServeHTTP(response, httptest.NewRequest("GET", "/api/tps/history?range=1h&step=60s&models=1", nil))
-					var history History
-					if response.Code != 200 {
-						t.Fatalf("HTTP %d: %s", response.Code, response.Body.String())
-					}
-					if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
-						t.Fatal(err)
-					}
-					return history
+					return historyHTTP(t, mux, "?range=1h&step=60s&models=1")
 				}
 				checkUsage := func(usage *TokenUsage, input, read, output, requests int64) {
 					t.Helper()
@@ -552,6 +1032,44 @@ func TestHistoryCodexTotalOnly(t *testing.T) {
 				waitStopped(t, r.svc)
 			})
 		}
+	}
+}
+
+func TestServiceSetGatewaySettingsUpdatesGatewayAndClearsHealth(t *testing.T) {
+	// Nil service and service without a Gateway are safe no-ops.
+	var nilSvc *Service
+	nilSvc.SetGatewaySettings(GatewaySettings{MetricsURL: "https://gw.example.com/metrics"})
+	noGW := New(Options{Homes: func() []usagestats.Home { return nil }})
+	defer noGW.Close()
+	noGW.SetGatewaySettings(GatewaySettings{MetricsURL: "https://gw.example.com/metrics"})
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer badSrv.Close()
+
+	clk := newClock(t0)
+	gw := NewGateway(GatewaySettings{MetricsURL: badSrv.URL + "/metrics"}, badSrv.Client(), clk.now)
+	healthChanges := 0
+	gw.HealthChanged = func() { healthChanges++ }
+	svc := New(Options{Gateway: gw, Homes: func() []usagestats.Home { return nil }, Now: clk.now})
+	defer svc.Close()
+
+	gw.Speeds(t.Context())
+	if len(gw.HealthWarnings()) != 1 || healthChanges != 1 {
+		t.Fatalf("expected active gateway warning before update: warnings=%+v changes=%d", gw.HealthWarnings(), healthChanges)
+	}
+
+	const nextURL = "https://gw.example.com/metrics"
+	svc.SetGatewaySettings(GatewaySettings{MetricsURL: nextURL})
+	if got := gw.Settings(); got.MetricsURL != nextURL {
+		t.Fatalf("gateway settings = %+v, want %q", got, nextURL)
+	}
+	if warnings := gw.HealthWarnings(); len(warnings) != 0 {
+		t.Fatalf("gateway warnings not cleared after SetGatewaySettings: %+v", warnings)
+	}
+	if healthChanges != 2 {
+		t.Fatalf("healthChanges = %d, want 2", healthChanges)
 	}
 }
 
@@ -645,15 +1163,22 @@ func TestHistoryNamesAgentsBySession(t *testing.T) {
 	const sid = "0f8e9a2b-1c3d-4e5f-8a9b-0c1d2e3f4a5b"
 	for _, tc := range []struct {
 		name    string
-		agents  func() (map[string]AgentRef, error)
+		agents  func(files map[string]usagestats.Home) (map[string]AgentRef, error)
 		key     string
 		run     string
 		failure bool
 	}{
-		{"managed", func() (map[string]AgentRef, error) {
-			return map[string]AgentRef{AgentKey("claude", sid): {Name: "修复登录", Run: "20261106-101500-a1b2c3"}}, nil
+		{"managed", func(files map[string]usagestats.Home) (map[string]AgentRef, error) {
+			runs := usagestats.RunsForTranscripts([]usagestats.Run{{ID: "20261106-101500-a1b2c3", Title: "修复登录", Engine: "claude", Sessions: []string{sid}}}, files)
+			refs := map[string]AgentRef{}
+			for path, run := range runs {
+				refs[path] = AgentRef{Name: run.Title, Run: run.ID}
+			}
+			return refs, nil
 		}, "修复登录", "20261106-101500-a1b2c3", false},
-		{"records unreadable", func() (map[string]AgentRef, error) { return nil, errors.New("manifest 损坏") },
+		{"records unreadable", func(files map[string]usagestats.Home) (map[string]AgentRef, error) {
+			return nil, errors.New("manifest 损坏")
+		},
 			"Claude Code · work/a", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -691,16 +1216,8 @@ func TestHistoryFutureSinceHTTPAndNoDeadlock(t *testing.T) {
 		{"plus1h_60s", now.Add(time.Hour), "60s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			url := "/api/tps/history?range=1h&step=" + tc.step + "&models=1&since=" + tc.since.Format(time.RFC3339Nano)
-			mux.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
-			}
-			var h History
-			if err := json.Unmarshal(rec.Body.Bytes(), &h); err != nil {
-				t.Fatal(err)
-			}
+			query := "?range=1h&step=" + tc.step + "&models=1&since=" + tc.since.Format(time.RFC3339Nano)
+			h := historyHTTP(t, mux, query)
 			if len(h.Total) != 1 || h.Usage == nil || len(h.Usage.Output) != 1 {
 				t.Fatalf("len(total)=%d usage=%+v, want 1 bucket", len(h.Total), h.Usage)
 			}
@@ -745,5 +1262,291 @@ func TestHistoryFutureSinceHTTPAndNoDeadlock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Service.mu deadlocked after History panic")
+	}
+}
+
+func TestHistoryDropsRetiredHomes(t *testing.T) {
+	for _, mode := range []string{"removed", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			homes := []usagestats.Home{{Path: t.TempDir(), Engine: "claude", Label: "A"}, {Path: t.TempDir(), Engine: "claude", Label: "B"}}
+			var paths []string
+			for _, h := range homes {
+				dir := filepath.Join(h.Path, "projects", "-w")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, "s.jsonl")
+				write(t, path, user(0), assistant(5, "shared", "M", 100, 0), user(5), assistant(10, h.Label, "M", 50, 0))
+				paths = append(paths, path)
+			}
+			svc := New(Options{Now: func() time.Time { return at(10) }, Homes: func() []usagestats.Home { return homes }})
+			defer svc.Close()
+			q := HistoryQuery{Range: time.Minute, Step: time.Second, Dim: DimCLI}
+			if h := svc.History(t.Context(), q); h.Stats.Output != 200 || h.Stats.Requests != 3 {
+				t.Fatalf("both homes: %+v", h.Stats)
+			}
+			before := svc.Stats().BytesRead
+			if mode == "removed" {
+				homes = homes[1:]
+			} else {
+				old := at(10).Add(-2 * Retention)
+				if err := os.Chtimes(paths[0], old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := svc.History(t.Context(), q)
+			if h.Stats.Output != 150 || h.Stats.Requests != 2 || len(h.Lines) != 1 || h.Lines[0].Key != "B" || svc.Stats().BytesRead != before {
+				t.Fatalf("retired home still billed: %+v, lines=%+v", h.Stats, h.Lines)
+			}
+			homes[len(homes)-1].Label = "renamed"
+			if h := svc.History(t.Context(), q); len(h.Lines) != 1 || h.Lines[0].Key != "renamed" || svc.Stats().BytesRead != before {
+				t.Errorf("stale CLI label or reread after rename: %+v", h.Lines)
+			}
+			homes = nil
+			if h := svc.History(t.Context(), q); h.Stats.Requests != 0 || svc.Stats().Files != 0 {
+				t.Fatalf("empty home list: %+v, files=%d", h.Stats, svc.Stats().Files)
+			}
+		})
+	}
+}
+
+func TestBackfillCodexModelContext(t *testing.T) {
+	for _, tc := range []struct {
+		kind    string
+		payload line
+	}{
+		{"session_meta", line{"model": "M"}},
+		{"event_msg", line{"type": "thread_settings_applied", "thread_settings": line{"model": "M"}}},
+		{"turn_context", line{"model": "M"}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.Mkdir(filepath.Join(home, "sessions"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(home, "sessions", "rollout.jsonl")
+			meta := codex(-7200, tc.kind, tc.payload)
+			if tc.kind == "session_meta" {
+				// Model metadata needs no timestamp. Usage still does.
+				delete(meta, "timestamp")
+			}
+			write(t, path, meta)
+			if tc.kind == "turn_context" {
+				// A later picker event can change only reasoning effort.
+				write(t, path, codex(-7190, "event_msg", line{"type": "thread_settings_applied", "thread_settings": line{"effort": "high"}}))
+			}
+			old := codex(-7100, "response_item", line{"output": strings.Repeat("p", 8192)})
+			for range 90 {
+				write(t, path, old)
+			}
+			write(t, path, codex(0, "event_msg", line{"type": "task_started"}),
+				codex(10, "token_usage_record", line{"response_id": "response", "usage": line{"output_tokens": 50}}))
+			svc := New(Options{Now: func() time.Time { return at(10) }, Homes: func() []usagestats.Home {
+				return []usagestats.Home{{Engine: "codex", Path: home}}
+			}})
+			defer svc.Close()
+			h := svc.History(t.Context(), HistoryQuery{Range: time.Minute, Step: time.Second, Models: true})
+			if h.ByModel == nil || len(*h.ByModel) != 1 || (*h.ByModel)[0].Model != "M" || h.Stats.Output != 50 {
+				t.Fatalf("missing model after backfill: %+v", h.ByModel)
+			}
+		})
+	}
+}
+
+func TestTailSkipsNamedPipe(t *testing.T) {
+	r := newRig(t, time.Second)
+	r.clock.set(at(10))
+	path := r.path("replaced.jsonl")
+	write(t, path, user(0), assistant(4, "a", "A", 25, 0))
+	s := r.svc
+	s.catchUp(t.Context(), s.opts.Homes(), true, nil)
+	if s.Stats().Files != 1 {
+		t.Fatal("no initial transcript")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.catchUp(t.Context(), s.opts.Homes(), false, []string{path})
+	if s.Stats().Files != 0 || s.meter.Len() != 0 {
+		t.Fatalf("retained a replaced transcript: %+v", s.Stats())
+	}
+	s.catchUp(t.Context(), s.opts.Homes(), true, nil)
+	if s.Stats().Files != 0 {
+		t.Fatalf("tailing named pipe: %+v", s.Stats())
+	}
+}
+
+func TestBackfillCodexModelWindow(t *testing.T) {
+	first := `{"type":"session_meta","payload":{"model":"old"}}` + "\n"
+	current := `{"type": "turn_context","payload":{"extra":"` + strings.Repeat("a", 150<<10) + `","model_name":"current"}}` + "\n"
+	tool := `{"type":"response_item","payload":{"model":"irrelevant"}}` + "\n"
+	data := first + current + tool
+	check := func(want, maxRead int64) {
+		t.Helper()
+		r := strings.NewReader(data)
+		start, read, err := lastCodexModelBefore(t.Context(), r, r.Size())
+		if err != nil || start != want || read > maxRead {
+			t.Fatalf("context at %d, %d bytes read, err=%v, want %d within %d bytes", start, read, err, want, maxRead)
+		}
+	}
+	check(int64(len(first)), int64(len(data)))
+	data += `{"type":"response_item","payload":{"output":"` + strings.Repeat("x", contextSearch) + `"}}` + "\n"
+	check(-1, contextSearch)
+	start := int64(len(data))
+	data += `{"type":"turn_context","payload":{"model":"latest"}}` + "\n"
+	check(start, 64<<10)
+}
+
+func TestTailLinkedStorageRoot(t *testing.T) {
+	r := newRig(t, 20*time.Millisecond)
+	r.clock.set(at(10))
+	alias := usagestats.Home{Engine: "claude", Path: t.TempDir(), Label: "moved"}
+	root := usagestats.TranscriptRoot(alias.Engine, alias.Path)
+	if err := os.Symlink(usagestats.TranscriptRoot("claude", r.home), root); err != nil {
+		t.Fatal(err)
+	}
+	r.svc.opts.Homes = func() []usagestats.Home {
+		return []usagestats.Home{alias, {Engine: "claude", Path: r.home}}
+	}
+	watch := r.svc.opts.Watch
+	var watched []string
+	r.svc.opts.Watch = func(roots []string, changed func([]string)) (func(), error) {
+		watched = roots
+		return watch(roots, changed)
+	}
+	write(t, r.path("a.jsonl"), user(0))
+	var got frames
+	cancel := r.svc.Subscribe(got.send)
+	defer cancel()
+	got.waitFor(t, "initial dispatch", func(f Frame) bool { return f.InFlight == 1 })
+	if len(watched) != 1 || watched[0] != root {
+		t.Fatalf("watched roots = %v", watched)
+	}
+	write(t, r.path("a.jsonl"), assistant(10, "m1", "A", 100, 0))
+	got.waitFor(t, "append through storage root", func(f Frame) bool { return f.Rate == 10 })
+	if st := r.svc.Stats(); st.Files != 1 || st.Reads != 2 {
+		t.Fatalf("shared storage read more than once: %+v", st)
+	}
+	if sources := r.svc.Sources(time.Minute); len(sources) != 1 || sources[0].Source != filepath.Join(root, "-work-a", "a.jsonl") {
+		t.Fatalf("lost logical transcript path: %+v", sources)
+	}
+}
+
+func TestHistoryStorageRootsMerge(t *testing.T) {
+	homes := []usagestats.Home{{Path: t.TempDir(), Engine: "claude"}, {Path: t.TempDir(), Engine: "claude"}}
+	roots := []string{filepath.Join(homes[0].Path, "projects"), filepath.Join(homes[1].Path, "projects")}
+	for i, root := range roots {
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(root, "a.jsonl"), user(0), assistant(5, root, "A", int64(7+i), 0))
+	}
+	s := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(10) }})
+	defer s.Close()
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	if got := s.History(t.Context(), q); got.Stats.Output != 15 {
+		t.Fatalf("independent roots: %+v", got.Stats)
+	}
+	// A failed listing, unlike a merge, must preserve the known file.
+	if err := os.Chmod(roots[1], 0100); err != nil {
+		t.Fatal(err)
+	}
+	paused := s.History(t.Context(), q)
+	if err := os.Chmod(roots[1], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if paused.Stats.Output != 15 || s.Stats().Files != 2 {
+		t.Fatalf("lost unreadable root: %+v, %+v", paused.Stats, s.Stats())
+	}
+	if err := os.Rename(roots[1], roots[1]+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(roots[0], roots[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.History(t.Context(), q); got.Stats.Output != 7 || s.Stats().Files != 1 {
+		t.Fatalf("stale contribution after roots merged: %+v, %+v", got.Stats, s.Stats())
+	}
+}
+
+func TestHiddenOwnerHasReadableHardlink(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	homes := []usagestats.Home{{Path: a, Engine: "codex"}, {Path: b, Engine: "codex"}}
+	root, other := filepath.Join(a, "sessions"), filepath.Join(b, "sessions")
+	for _, name := range []string{root, other} {
+		if err := os.Mkdir(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	main := filepath.Join(root, "a.jsonl")
+	write(t, main, codex(5, "event_msg", line{"type": "token_count", "info": line{
+		"last_token_usage": line{"output_tokens": 7}, "total_token_usage": line{"total_tokens": 7}}}))
+	if err := os.Link(main, filepath.Join(other, "b.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{Homes: func() []usagestats.Home { return homes }, Now: func() time.Time { return at(10) }})
+	defer svc.Close()
+	q := HistoryQuery{Range: time.Minute, Step: time.Second}
+	if h := svc.History(t.Context(), q); h.Stats.Output != 7 {
+		t.Fatal(h.Stats)
+	}
+	if err := os.Chmod(root, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if h := svc.History(t.Context(), q); h.Stats.Output != 7 || svc.Stats().Files != 1 {
+		t.Fatalf("unreadable alias duplicate: %+v %+v", h.Stats, svc.Stats())
+	}
+}
+
+func TestNamedAliasTargetReplaced(t *testing.T) {
+	for _, mode := range []string{"discovery", "link first", "target first"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newRig(t, time.Second)
+			r.clock.set(at(10))
+			s := r.svc
+			if mode != "discovery" {
+				s.catchUp(t.Context(), s.opts.Homes(), true, nil)
+			}
+			// The session name wins even if the watcher reports the target first.
+			alias, target := r.path("aaaaaaaa-0000-0000-0000-000000000012.jsonl"), r.path("b.jsonl")
+			write(t, target, user(0), assistant(5, "old", "A", 7, 0))
+			if err := os.Symlink(target, alias); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{alias, target}
+			if mode == "target first" {
+				paths[0], paths[1] = target, alias
+			}
+			s.catchUp(t.Context(), s.opts.Homes(), mode == "discovery", paths)
+			check := func(want int64) {
+				t.Helper()
+				got := s.meter.History(at(0), at(10), time.Minute, DimNone, nil)
+				if got.Stats.Output != want || got.Stats.Requests != 1 || s.Stats().Files != 1 || s.files[alias] == nil {
+					t.Fatalf("expected one session with output %d: %+v stats=%+v", want, got.Stats, s.Stats())
+				}
+			}
+			check(7)
+			// A same-length rewrite without an inode change must also reach the owner.
+			if err := os.Truncate(target, 0); err != nil {
+				t.Fatal(err)
+			}
+			write(t, target, user(0), assistant(5, "mid", "A", 6, 0))
+			if err := os.Chtimes(target, at(8), at(8)); err != nil {
+				t.Fatal(err)
+			}
+			s.catchUp(t.Context(), s.opts.Homes(), false, []string{target})
+			check(6)
+			// Only the target is notified, although both names change identity.
+			write(t, target+".new", user(0), assistant(5, "new", "A", 5, 0))
+			if err := os.Rename(target+".new", target); err != nil {
+				t.Fatal(err)
+			}
+			s.catchUp(t.Context(), s.opts.Homes(), false, []string{target})
+			check(5)
+		})
 	}
 }

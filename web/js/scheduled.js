@@ -3,18 +3,19 @@ import { onCapsReady } from './caps.js';
 // editor, command palette entry, and the same notice surface as automation.
 // There is deliberately no permanent panel: everything lives in 设置 → 定时任务.
 import { h, bus, store, icon, timeTag, asset, ensureStylesheet } from './util.js';
-import { api, apiFor, LiveSocket } from './api.js';
+import { apiFor, LiveSocket } from './api.js';
 import { activeClient, activeHostID } from './host-client.js';
 import { storageSlot } from './host-storage.js';
 import { hasCap, CAP } from './caps.js';
 import { settingsCategories, openSettings, closeSettings } from './settings.js';
 import { toast, pickFolder, modal, confirmDialog, keyboardFocusIn, toastError, contextMenu } from './ui.js';
-import { app } from './state.js';
+import { app, hostFocused, stillFocused } from './state.js';
 import { notify as nativeNotify } from './bridge.js';
 import { register } from './commands.js';
 import { AUTONOMY, AUTONOMY_FIELD, LAST_AUTONOMY_KEY, autonomyLabel, initialAutonomy, rememberAutonomy } from './autonomy.js';
 import { showError, errorView } from './error-detail.js';
 import { levelBlocked } from './clis.js';
+import { beginNavigation } from './navigation.js';
 import {
   CONTINUE_LABEL, CRON_PRESETS, MODE_OPTIONS, NOTIFY_OPTIONS, ScheduledNotices,
   continueOffer, cronLabel, demoReplayItem, formProblem, hostPrecheckFailure, itemTags, precheckSummary, readOnlyText, modeLabel, nextRunText, runLabel, runTarget, runText, runTone, targetLabel, scheduleProfile,
@@ -48,7 +49,7 @@ function precheckPanel(result) {
 }
 
 function showPrecheckMenu(anchor, result, { retry = null, recheck = null } = {}) {
-  if (!anchor) return;
+  if (!panelVisible(anchor)) return;
   const items = [];
   if (recheck) items.push({ id: 'recheck', label: '重新预检', onClick: recheck });
   if (retry) items.push({ id: 'retry', label: '修复后重新运行', onClick: retry });
@@ -82,7 +83,8 @@ export function scheduledSection(box) {
   ensureStylesheet('scheduled', asset('/css/scheduled.css'));
   // The section reads and edits the host it was opened for, even when a
   // request is still on its way after the page moved to another host (L1).
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
   const err = h('p.error-text', { role: 'alert', hidden: true });
   const paused = h('p.sched-paused', { role: 'status', hidden: true });
   const list = h('div.sched-list', h('div.sched-empty', '正在读取…'));
@@ -91,7 +93,7 @@ export function scheduledSection(box) {
   const head = h('div.sched-head',
     h('p.settings-desc', '按本地时区运行 cron 表达式。新建后默认停用；上一轮还在运行时跳过本轮。'),
     h('div.sched-head-actions',
-      api.listDemos ? h('button.btn.sm', { type: 'button', title: '把演示库里的一段演示挂成定时冒烟检查', onclick: () => pickDemo() }, icon('clock'), '定时回放演示…') : null,
+      hostApi.listDemos ? h('button.btn.sm', { type: 'button', title: '把演示库里的一段演示挂成定时冒烟检查', onclick: () => pickDemo() }, icon('clock'), '定时回放演示…') : null,
       create));
   box.append(h('h2.settings-h', '定时任务'), head, err, paused, list, editor);
 
@@ -200,10 +202,12 @@ export function scheduledSection(box) {
       result = await hostApi.precheckScheduledTask(item.id);
     } catch (e) {
       result = hostPrecheckFailure(e);
-      if (!result) { toastError('预检失败：', e); button.disabled = false; return null; }
+      if (!result) { if (hostFocused(hostID)) toastError('预检失败：', e); button.disabled = false; return null; }
     }
     item.precheck = result;
+    if (!box.isConnected) return result;
     renderList();
+    if (!panelVisible(box)) return result;
     const anchor = actionButton(item.id, '只读检查目录、CLI、主机和凭据');
     showPrecheckMenu(anchor, result, { recheck: () => checkNow(item, anchor) });
     return result;
@@ -215,7 +219,7 @@ export function scheduledSection(box) {
       // loomd checks and dispatches atomically with respect to edits: a failed
       // check returns the full result and never appends a running round.
       const run = await hostApi.runScheduledTask(item.id);
-      toast(`预检通过，已开始运行「${item.name}」`);
+      if (hostFocused(hostID)) toast(`预检通过，已开始运行「${item.name}」`);
       await load();
       return run;
     } catch (e) {
@@ -224,11 +228,11 @@ export function scheduledSection(box) {
       if (result) {
         const current = data.items.find((x) => x.id === item.id) || item;
         current.precheck = result;
-        renderList();
-        const anchor = actionButton(item.id, '预检通过后立即运行一次');
-        showPrecheckMenu(anchor, result, { retry: () => runNow(current, anchor) });
-        if (!anchor) toastError('预检未通过：', e);
-      } else {
+        if (box.isConnected) renderList();
+        const anchor = panelVisible(box) ? actionButton(item.id, '预检通过后立即运行一次') : null;
+        if (anchor) showPrecheckMenu(anchor, result, { retry: () => runNow(current, anchor) });
+        else if (hostFocused(hostID)) toastError('预检未通过：', e);
+      } else if (hostFocused(hostID)) {
         toastError('运行失败：', e);
       }
       return null;
@@ -544,7 +548,8 @@ export function scheduledSection(box) {
   async function openRuns(item) {
     let runs = [];
     try { runs = (await hostApi.scheduledRuns(item.id, 50)).runs || []; }
-    catch (e) { toastError('读取运行记录失败：', e); return; }
+    catch (e) { if (hostFocused(hostID)) toastError('读取运行记录失败：', e); return; }
+    if (!panelVisible(box)) return;
     const rows = runs.length ? runs.map((r) => h('button.sched-run', {
       type: 'button', dataset: { tone: runTone(r.status) },
       title: runTarget(r) ? '点击打开对应的任务或终端' : undefined,
@@ -569,6 +574,7 @@ export function scheduledSection(box) {
     if (target.kind === 'terminal') return openTerminal(run, item);
     try {
       const t = await hostApi.taskTranscript(target.id, 0, 0);
+      if (!panelVisible(box) || !hostFocused(hostID)) return;
       const offer = continueOffer(t);
       const picked = await modal({
         title: `任务 ${target.id}`,
@@ -581,54 +587,62 @@ export function scheduledSection(box) {
           offer.hint ? h('p.hint', offer.hint) : null),
         buttons: taskButtons(offer),
       });
-      if (picked === 'continue') await continueTask(target.id, run.ws || item?.workspaceId);
+      if (picked === 'continue' && hostFocused(hostID)) await continueTask(target.id, run.ws || item?.workspaceId, hostID);
     } catch (e) {
-      toastError('读取任务失败：', e);
+      if (hostFocused(hostID)) toastError('读取任务失败：', e);
     }
   }
 
   async function openTerminal(run, item) {
-    const ws = run.ws || item?.workspaceId;
-    try {
-      const main = await import('./main.js');
-      if (ws) await main._debug.switchWorkspace(ws);
-      const term = await import('./terminals.js');
-      if (!term.focusTerminal(run.terminalId)) toast('该次运行的终端已清理', 'warn');
-    } catch (e) {
-      toastError('打开终端失败：', e);
-    }
+    return focusScheduledTerminal(run.terminalId, run.ws || item?.workspaceId, hostID);
   }
 
   // ---------- demo replay (FT127-03) ----------
   async function pickDemo() {
-    let current = '';
-    try { current = (await import('./main.js'))._debug?.currentWorkspace?.() || ''; } catch { /* page without a workspace */ }
-    const wsSel = h('select', { 'aria-label': '工作区' }, workspaces.map((w) => h('option', { value: w.id, selected: w.id === current }, w.name)));
+    const current = hostFocused(hostID) ? (app.wsId || '') : '';
+    const initialWs = workspaces.some((w) => w.id === current) ? current : (workspaces[0]?.id || '');
+    const wsSel = h('select', { 'aria-label': '工作区' }, workspaces.map((w) => h('option', { value: w.id, selected: w.id === initialWs }, w.name)));
+    if (initialWs) wsSel.value = initialWs;
     const rows = h('div.sched-runs');
     const note = h('p.sched-warning', { role: 'alert', hidden: true });
     let close = () => {};
+    let fillSeq = 0;
     const fill = async () => {
+      const seq = ++fillSeq;
+      const ws = wsSel.value;
       note.hidden = true;
+      if (!ws) {
+        rows.replaceChildren(h('div.sched-empty', '还没有工作区。'));
+        return;
+      }
+      rows.replaceChildren(h('div.sched-empty', '正在读取…'));
       let demos = [];
-      try { demos = (await api.listDemos(wsSel.value)).demos || []; }
-      catch (e) { rows.replaceChildren(h('div.sched-empty', '读取演示库失败：' + e.message)); return; }
+      try { demos = (await hostApi.listDemos(ws)).demos || []; }
+      catch (e) {
+        if (seq !== fillSeq) return;
+        rows.replaceChildren(h('div.sched-empty', '读取演示库失败：' + e.message));
+        return;
+      }
+      if (seq !== fillSeq) return;
       rows.replaceChildren(...(demos.length ? demos.map((d) => h('button.sched-run', {
         type: 'button', onclick: () => {
-          if (scheduleDemoReplay(wsSel.value, d, (msg) => { note.textContent = msg; note.hidden = false; })) close();
+          if (!panelVisible(box) || !hostFocused(hostID)) { close(); return; }
+          if (scheduleDemoReplay(ws, d, (msg) => { note.textContent = msg; note.hidden = false; })) close();
         },
       }, h('span.sched-run-main', h('span', d.name || d.id), h('span.sched-run-sum',
         `${d.steps ?? '?'} 步` + (d.vars?.length ? ` · 需要变量 ${d.vars.join('、')}` : '')))))
         : [h('div.sched-empty', '这个工作区的演示库是空的。在浏览器里录一段演示并交出后，它会出现在这里。')]));
     };
     wsSel.addEventListener('change', fill);
-    if (!wsSel.value && workspaces[0]) wsSel.value = workspaces[0].id;
     await fill();
+    if (!panelVisible(box) || !hostFocused(hostID)) return;
     await modal({
       title: '定时回放演示',
-      body: h('div.sched-demo-pick', h('div.sched-row', h('div.lbl', '工作区'), h('div.sched-ctrl', wsSel)), note, rows,
+      body: h('div.sched-demo-pick', { dataset: { draft: 'off' } }, h('div.sched-row', h('div.lbl', '工作区'), h('div.sched-ctrl', wsSel)), note, rows,
         h('p.hint', '用 Shell 方式在后台终端里运行 argo browser replay，任一步失败即退出码非 0；默认「只在失败时」通知。')),
       buttons: [{ label: '取消', value: null }],
       init: (ctl) => { close = () => ctl.close(null); },
+      onDispose: () => { fillSeq++; },
     });
   }
 
@@ -658,7 +672,7 @@ export function scheduleDemoReplay(ws, demo, refuse = (msg) => toast(msg, 'warn'
   return openSettings('schedule');
 }
 
-settingsCategories.push({ id: 'schedule', label: '定时任务', icon: 'clock', after: 'automation', render: scheduledSection });
+settingsCategories.push({ id: 'schedule', label: '定时任务', after: 'automation', render: scheduledSection });
 
 // ---------- command palette ----------
 register('scheduledTasks', {
@@ -670,9 +684,10 @@ register('scheduledTasks', {
 // The message is a button (A-07); the last notice stays reachable from the
 // palette after its toast is gone.
 let lastNotice = null;
-function clickableToast(n) {
-  lastNotice = n;
-  const t = toast(n.title + '：' + n.body, '', { ms: 7000, open: () => openNotice(n) });
+function clickableToast(n, hostID = activeHostID()) {
+  const notice = n?.hostID ? n : { ...n, hostID };
+  lastNotice = notice;
+  const t = toast(notice.title + '：' + notice.body, '', { ms: 7000, open: () => openNotice(notice) });
   if (t) t.title = '点击打开对应的任务或终端';
 }
 register('openLastNotice', {
@@ -681,35 +696,104 @@ register('openLastNotice', {
   run: () => { openNotice(lastNotice); return true; },
 });
 
+async function focusScheduledTerminal(terminalId, ws, hostID = activeHostID()) {
+  if (ws) {
+    bus.emit('open-in-workspace', {
+      hostID,
+      ws,
+      then: async () => {
+        try {
+          const term = await import('./terminals.js');
+          if (!stillFocused({ hostID, wsID: ws })) return;
+          closeSettings({ focus: false });
+          if (!term.focusTerminal(terminalId)) toast('该次运行的终端已清理', 'warn');
+        } catch (e) { toastError('打开终端失败：', e); }
+      },
+    });
+    return;
+  }
+  try {
+    if (hostID && hostID !== activeHostID()) {
+      const main = await import('./main.js');
+      await main._debug.focusHost(hostID);
+      if (!hostFocused(hostID)) return;
+    }
+    const term = await import('./terminals.js');
+    if (!hostFocused(hostID)) return;
+    closeSettings({ focus: false });
+    if (!term.focusTerminal(terminalId)) toast('该次运行的终端已清理', 'warn');
+  } catch (e) {
+    toastError('打开终端失败：', e);
+  }
+}
+
+let noticeOpenSeq = 0;
+const removedHostEpoch = new Map();
+const inFlightNotices = new Map();
+
 async function openNotice(n) {
-  const hostApi = apiFor(activeHostID());
+  if (!n) return;
+  const hostID = n?.hostID || activeHostID();
+  const originHost = activeHostID();
+  const epoch = removedHostEpoch.get(hostID) || 0;
+  const hostApi = apiFor(hostID);
   if (n.taskId) {
+    const dedupeKey = `${hostID}\0${n.runId || ''}\0${n.taskId}`;
+    const existing = inFlightNotices.get(dedupeKey);
+    if (existing && existing()) return;
+    const seq = ++noticeOpenSeq;
+    const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
+    const stillValid = () => seq === noticeOpenSeq && intent()
+      && (typeof hostFocused !== 'function' || hostFocused(originHost))
+      && (removedHostEpoch.get(hostID) || 0) === epoch;
+    inFlightNotices.set(dedupeKey, stillValid);
     ensureStylesheet('scheduled', asset('/css/scheduled.css'));
     try {
       const run = n.runId ? await hostApi.scheduledRun(n.runId) : null;
-      return openRunFromNotice(run || { taskId: n.taskId, status: 'done' }, n);
-    } catch (e) { toastError('读取任务失败：', e); }
+      if (!stillValid()) return;
+      return await openRunFromNotice(run || { taskId: n.taskId, status: 'done' }, n, hostID, { intent, stillValid });
+    } catch (e) {
+      if (stillValid()) toastError('读取任务失败：', e);
+      return;
+    } finally {
+      if (inFlightNotices.get(dedupeKey) === stillValid) inFlightNotices.delete(dedupeKey);
+    }
   }
   if (n.terminalId) {
+    return focusScheduledTerminal(n.terminalId, n.ws, hostID);
+  }
+  const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
+  if (hostID !== activeHostID()) {
     try {
       const main = await import('./main.js');
-      if (n.ws) await main._debug.switchWorkspace(n.ws);
-      const term = await import('./terminals.js');
-      if (!term.focusTerminal(n.terminalId)) toast('该次运行的终端已清理', 'warn');
+      await main._debug.focusHost(hostID, { intent });
+      if (!intent() || !hostFocused(hostID) || (removedHostEpoch.get(hostID) || 0) !== epoch) return;
+    } catch (e) {
+      if (intent() && (removedHostEpoch.get(hostID) || 0) === epoch) toastError('切换主机失败：', e);
       return;
-    } catch (e) { toastError('打开终端失败：', e); }
+    }
+  } else if (!intent() || (removedHostEpoch.get(hostID) || 0) !== epoch) {
+    return;
   }
   openSettings('schedule');
 }
 
-async function openRunFromNotice(run, n) {
+async function openRunFromNotice(run, n, hostID = n?.hostID || activeHostID(), guard = null) {
   ensureStylesheet('scheduled', asset('/css/scheduled.css'));
-  const hostApi = apiFor(activeHostID());
+  const originHost = activeHostID();
+  const epoch = removedHostEpoch.get(hostID) || 0;
+  const intent = guard?.intent || (typeof beginNavigation === 'function' ? beginNavigation() : () => true);
+  const stillValid = guard?.stillValid || (() => intent()
+    && (typeof hostFocused !== 'function' || hostFocused(originHost))
+    && (removedHostEpoch.get(hostID) || 0) === epoch);
+  const hostApi = apiFor(hostID);
   try {
     const t = await hostApi.taskTranscript(n.taskId, 0, 0);
+    if (!stillValid()) return;
     const offer = continueOffer(t);
     const picked = await modal({
       title: n.title,
+      navigationIntent: intent,
       body: h('div.sched-task',
         h('div.sched-task-head', h('span.sched-run-state', { dataset: { tone: runTone(run.status) } }, runLabel(run)),
           h('span', t.status || ''), h('span.sched-run-sum', n.body)),
@@ -717,9 +801,9 @@ async function openRunFromNotice(run, n) {
         offer.hint ? h('p.hint', offer.hint) : null),
       buttons: taskButtons(offer),
     });
-    if (picked === 'continue') await continueTask(n.taskId, n.ws || run?.ws);
+    if (picked === 'continue' && stillValid()) await continueTask(n.taskId, n.ws || run?.ws, hostID);
   } catch (e) {
-    toastError('读取任务失败：', e);
+    if (stillValid()) toastError('读取任务失败：', e);
   }
 }
 
@@ -731,22 +815,36 @@ const taskButtons = (offer) => [
 // FT55-03: an interactive Agent forked from the round's session, in the
 // round's workspace; loomd takes the directory, CLI and permission level
 // from the task record. The new terminal gets the focus, its input empty.
-async function continueTask(taskId, ws) {
-  const hostApi = apiFor(activeHostID());
-  try {
-    if (ws && ws !== app.wsId) {
-      const main = await import('./main.js');
-      await main._debug.switchWorkspace(ws);
-      if (app.wsId !== ws) return;
-    }
+async function continueTask(taskId, ws, hostID = activeHostID()) {
+  const hostApi = apiFor(hostID);
+  const runInCurrent = async () => {
     const here = app.wsId;
+    const focus = { hostID, wsID: here };
+    if (!stillFocused(focus)) return;
     const info = await hostApi.continueTask(taskId, { ws: here });
-    if (app.wsId !== here) return;
+    if (!stillFocused(focus)) return;
     const term = await import('./terminals.js');
+    if (!stillFocused(focus)) return;
     const pane = term.adoptTerminal(info);
     if (!pane) return;
     closeSettings({ focus: false }); // the runs list lives on the settings page
     term.revealPane(pane.key, { focus: true });
+  };
+  if (ws && (hostID !== activeHostID() || ws !== app.wsId)) {
+    bus.emit('open-in-workspace', {
+      hostID,
+      ws,
+      then: () => runInCurrent().catch((e) => toastError('接着问失败：', e)),
+    });
+    return;
+  }
+  try {
+    if (!ws && hostID !== activeHostID()) {
+      const main = await import('./main.js');
+      await main._debug.focusHost(hostID);
+      if (!hostFocused(hostID)) return;
+    }
+    await runInCurrent();
   } catch (e) {
     toastError('接着问失败：', e);
   }
@@ -761,7 +859,7 @@ function noticesFor(hostID) {
     const key = storageSlot('loom.scheduled.notices', hostID);
     notices = new ScheduledNotices({
       seen: store.get(key, []),
-      notify: (n) => { clickableToast(n); nativeNotify(n.title, n.body, n.id, hostID); },
+      notify: (n) => { clickableToast(n, hostID); nativeNotify(n.title, n.body, n.id, hostID); },
       save: (ids) => store.set(key, ids),
       warn: () => toast('浏览器拒绝保存通知去重记录（存储空间不足或被禁用），刷新前仍会去重', 'err'),
     });
@@ -778,5 +876,16 @@ function connectNotices() {
 }
 onCapsReady(connectNotices);
 bus.on('host', connectNotices);
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    removedHostEpoch.set(id, (removedHostEpoch.get(id) || 0) + 1);
+    noticesByHost.delete(id);
+    if (lastNotice?.hostID === id) lastNotice = null;
+    if (socket && socketHost === id) { socket.close(); socket = null; socketHost = null; }
+    for (const k of [...inFlightNotices.keys()]) {
+      if (k.startsWith(id + '\0')) inFlightNotices.delete(k);
+    }
+  }
+});
 window.addEventListener('pagehide', () => { socket?.close(); socket = null; });
 window.addEventListener('pageshow', (e) => { if (e.persisted) connectNotices(); });

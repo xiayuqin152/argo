@@ -39,7 +39,7 @@ test('the Bash suite awaits resources on success, timeout and cancellation', { t
     const fake = path.join(dir, 'fake-argo');
     fs.writeFileSync(fake, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
     const env = { ...process.env, TMPDIR: dir, E2E_LOGDIR: path.join(dir, 'logs'), E2E_TIMEOUT: mode === 'timeout' ? '8' : '90', LOOM_CHROME: fake };
-    for (const key of ['ARGO_E2E_RUN', 'ARGO_E2E_SUITE_RUN', 'ARGO_E2E_REGISTRY', 'ARGO_E2E_SUITE_OWNER', 'ARGO_E2E_SUITE_ROOT', 'ARGO_E2E_SUITE_PORT_CHUNK', 'ARGO_E2E_HARNESS_COPY', 'ARGO_E2E_SOURCE_DIR', 'ARGO_E2E_RESOURCE_RECEIPT', 'NODE_TEST_CONTEXT']) delete env[key];
+    for (const key of ['ARGO_E2E_RUN', 'ARGO_E2E_SUITE_RUN', 'ARGO_E2E_REGISTRY', 'ARGO_E2E_SUITE_OWNER', 'ARGO_E2E_SUITE_ROOT', 'ARGO_E2E_HARNESS_COPY', 'ARGO_E2E_SOURCE_DIR', 'ARGO_E2E_RESOURCE_RECEIPT', 'NODE_TEST_CONTEXT']) delete env[key];
     if (!['normal', 'queued', 'startup-KILL'].includes(mode)) env.ARGO_RESOURCE_RUNNER_PROBE = dir;
     const probe = path.join(dir, 'parallel.mjs');
     if (mode === 'queued') fs.writeFileSync(probe, `
@@ -75,10 +75,6 @@ registerProcess(child,process.env);await once(child,'exit');
         assert.equal(ready.phase, 'resources-ready');
         captured = descendants(owner);
         for (const identity of ready.processes) if (!captured.some(known => same(known, identity))) captured.push(identity);
-        const journal = json(path.join(suite.root, 'owner.json'));
-        paths.push(...(journal.suiteClaims || []).filter(claim => {
-          try { return fs.readlinkSync(claim.lock) === claim.target; } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-        }).map(claim => claim.lock));
         if (mode !== 'timeout') assert.ok(signalIdentity(owner, mode === 'KILL' ? 'SIGKILL' : 'SIGTERM'));
       }
       const status = await exited;

@@ -14,7 +14,7 @@ func TestTaskCardAfterProjection(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	newEnv(t)
+	taskMetadataEnv(t)
 	after := []string{"t1115-000000-aaaaaaaa", "t1115-000000-bbbbbbbb"}
 	target := providers.TaskMeta{
 		ID: "after-target", TaskID: "after-family", ProtocolVersion: providers.TaskProtocolVersion,

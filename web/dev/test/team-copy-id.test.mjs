@@ -2,16 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { teamFixture, settle } from '../team-workspace-fixture.mjs';
 
-const byKey = (p, key) => p.body.querySelector(`[data-key="${key}"]`);
-
-test('member detail heading shows the execution ID with a labelled copy button', async () => {
+test('member detail shows the execution ID with a labelled copy button', async () => {
   const f = await teamFixture();
   const p = f.createPane({ memberId: 'task:fixture-0' });
   await settle(); await settle();
-  const heading = byKey(p, 'team-selection').querySelector('.team-detail-heading');
-  const text = heading.querySelector('.team-detail-id-text');
-  const button = heading.querySelector('.team-id-copy');
-  assert.equal(text.textContent, 'fixture-0');
+  const button = p.body.querySelector('.tc-execution').querySelector('.team-id-copy');
+  assert.equal(button.textContent, 'fixture-0');
   assert.equal(button.tagName, 'button');
   assert.equal(button.getAttribute('type'), 'button');
   assert.equal(button.getAttribute('title'), '复制执行 ID');

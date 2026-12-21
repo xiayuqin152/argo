@@ -17,8 +17,6 @@ import (
 //   - a background task owns its runner's tree (RunnerPID + RunnerStart), or
 //     the CLI's (PID + ProcessStart) when the runner is gone; its workspace is
 //     the leader run's, else the deepest workspace root holding its workdir;
-//   - VS Code's supervisor tree is one shared row: the server serves every
-//     workspace and does not split its processes by folder;
 //   - ptyd itself and loomd itself (with any child nothing else claimed) are
 //     shared rows.
 //
@@ -60,7 +58,7 @@ type OwnerTask struct {
 // one core busy, like top); nil without a baseline or where the platform does
 // not report process CPU time.
 type ProcItem struct {
-	Kind      string   `json:"kind"` // terminal, agent, task, vscode, ptyd, loomd
+	Kind      string   `json:"kind"` // terminal, agent, task, ptyd, loomd
 	ID        string   `json:"id,omitempty"`
 	Run       string   `json:"run,omitempty"`
 	WS        string   `json:"ws,omitempty"`
@@ -186,7 +184,7 @@ func (t *tree) claim(root int, start string, claimed map[int]bool) []int {
 
 // attribute builds the tab from one scan. prev holds the previous scan's
 // ticks by process identity; span is the seconds between the two.
-func attribute(t *tree, o ProcOwners, self, ptyd, vscode int, prev map[procKey]uint64, span float64) Processes {
+func attribute(t *tree, o ProcOwners, self, ptyd int, prev map[procKey]uint64, span float64) Processes {
 	claimed := map[int]bool{}
 	item := func(kind, id, name string, pids []int) ProcItem {
 		it := ProcItem{Kind: kind, ID: id, Name: name, Processes: len(pids)}
@@ -255,7 +253,6 @@ func attribute(t *tree, o ProcOwners, self, ptyd, vscode int, prev map[procKey]u
 			shared.Items = append(shared.Items, it)
 		}
 	}
-	add(item("vscode", "", "VS Code（所有工作区共用）", t.claim(vscode, "", claimed)))
 	// ptyd itself only: its children are the terminals above.
 	if _, ok := t.get(ptyd); ok && !claimed[ptyd] {
 		claimed[ptyd] = true
@@ -346,7 +343,7 @@ func (m *Module) Processes(o ProcOwners) (Processes, error) {
 	if prev == nil || span <= 0 || now.Sub(prevAt) > procBaselineTTL {
 		span = 0
 	}
-	out := attribute(t, o, m.o.LoomdPID, pidOf(m.o.PTYD), pidOf(m.o.VSCode), prev, span)
+	out := attribute(t, o, m.o.LoomdPID, pidOf(m.o.PTYD), prev, span)
 	next := make(map[procKey]uint64, len(t.procs))
 	for pid, p := range t.procs {
 		if p.hasTicks {

@@ -136,7 +136,8 @@ type searchTarget struct {
 	session   Session
 	assistant []SearchMatch
 	user      []SearchMatch
-	seen      map[string]bool
+	seen      map[messageKey]bool
+	pairs     *codexPairs
 	// found marks the query terms seen in this session's messages; it is
 	// listed only once every term was found (S4: words are ANDed per session).
 	found []bool
@@ -144,6 +145,68 @@ type searchTarget struct {
 	// session already had its snippets from user prompts.
 	lookahead      int
 	identitiesOnly bool
+}
+
+// rg opens paths independently of the index. A cached Vault search can
+// overlap a refresh or a home move. In that case a captured Claude row
+// must identify its session and directory, never a replacement file.
+func (s Session) checkSearchHit(line []byte, browse bool) error {
+	if s.record.stamp == (providers.TranscriptStamp{}) {
+		return nil
+	}
+	info, err := os.Stat(s.Transcript)
+	if err == nil {
+		if providers.StampTranscript(info).Identity != s.record.stamp.Identity {
+			return ErrSourceChanged
+		}
+		err = s.CheckRecord(nil, info)
+	}
+	if !browse || s.Engine != "claude" || !errors.Is(err, ErrSourceChanged) && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var row struct{ SessionID, CWD string }
+	if json.Unmarshal(line, &row) == nil && row.SessionID != "" && row.SessionID == s.ID && row.CWD != "" && row.CWD == s.CWD {
+		return nil
+	}
+	return ErrSourceChanged
+}
+
+func (t *searchTarget) replay(ctx context.Context, m providers.SearchMessage, offset, end int64) (bool, error) {
+	key := searchKey(m)
+	if key.id == "" && m.Answer.Source != "" && !t.identitiesOnly && len(t.assistant) < maxSearchMatches {
+		// rg may have skipped context records. Resolve the native ID before
+		// adding the snippet, even when the named half follows this hit.
+		f, stamp, err := t.session.openRecord(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer f.Close()
+		if t.pairs == nil {
+			t.pairs = &codexPairs{}
+		}
+		if end > stamp.Size {
+			return false, ErrSourceChanged
+		}
+		limit := min(stamp.Size, end+providers.NativeTurnBytes)
+		err = t.pairs.scan(ctx, f, false, max(0, offset-providers.NativeTurnBytes), end, limit, maxSearchLine, func(at int64, k messageKey) {
+			if at == offset {
+				key = k
+			}
+		})
+		t.pairs.prev = t.pairs.prev.Compact()
+		if err != nil {
+			return false, err
+		}
+		if err := checkSnapshot(f, stamp); err != nil {
+			return false, err
+		}
+	}
+	if key.id == "" {
+		return false, nil
+	}
+	seen := t.seen[key]
+	t.seen[key] = true
+	return seen, nil
 }
 
 // done reports that the session's snippets are final: three Agent answers,
@@ -271,7 +334,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if _, dup := targets[s.Transcript]; dup {
 			continue
 		}
-		targets[s.Transcript] = &searchTarget{session: s, seen: map[string]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
+		targets[s.Transcript] = &searchTarget{session: s, seen: map[messageKey]bool{}, found: make([]bool, len(q.terms)), identitiesOnly: opt.IdentitiesOnly}
 		paths = append(paths, s.Transcript)
 	}
 	if len(paths) == 0 {
@@ -294,7 +357,12 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 	base = append(base, "--")
 	var headBuf [4096]byte
 	var lineBuf []byte
+	var replayErr error
+	browse := opt.Cached && opt.Candidates == nil && !opt.IdentitiesOnly
 	handle := func(ev rgEvent) {
+		if replayErr != nil {
+			return
+		}
 		target := targets[ev.Data.Path.Text]
 		if target == nil || target.done() {
 			return
@@ -324,24 +392,32 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		if !ok {
 			return
 		}
-		if message.ID != "" {
-			if target.seen[message.ID] {
-				return
-			}
-			target.seen[message.ID] = true
+		replayed, err := target.replay(ctx, message, ev.Data.AbsoluteOffset, ev.Data.AbsoluteOffset+int64(len(line)))
+		if err != nil {
+			replayErr = err
+			return
 		}
+		if replayed {
+			return
+		}
+		newTerm := false
 		for i, term := range q.terms {
 			if !target.found[i] && term.MatchString(message.Text) {
 				target.found[i] = true
+				newTerm = true
 			}
 		}
-		if opt.IdentitiesOnly {
-			return
+		var snippet string
+		var ranges [][2]int
+		if !opt.IdentitiesOnly && len(target.assistant) < maxSearchMatches && (message.Role == "assistant" || len(target.user) < maxSearchMatches) {
+			snippet, ranges = searchSnippet(message.Text, q.any, q.maxLiteralRunes)
 		}
-		if message.Role != "assistant" && len(target.user) >= maxSearchMatches {
-			return
+		if newTerm || len(ranges) > 0 {
+			if err := target.session.checkSearchHit(lineBuf, browse); err != nil {
+				replayErr = err
+				return
+			}
 		}
-		snippet, ranges := searchSnippet(message.Text, q.any, q.maxLiteralRunes)
 		if snippet == "" || len(ranges) == 0 {
 			return
 		}
@@ -381,6 +457,9 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			break
 		}
 		batchAllDone := func() bool {
+			if replayErr != nil {
+				return true
+			}
 			for _, p := range batch {
 				if t := targets[p]; t != nil && !t.done() {
 					return false
@@ -449,6 +528,9 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			}
 			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
 		}
+	}
+	if replayErr != nil && !errors.Is(replayErr, ctx.Err()) {
+		return result, replayErr
 	}
 	if ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -867,10 +949,16 @@ func compileSearch(opt SearchOptions) (searchQuery, error) {
 	}
 	var exprs []string
 	if opt.Regex {
+		if opt.Query == "" {
+			return q, fmt.Errorf("%w：搜索词不能为空", ErrBadPattern)
+		}
 		q.patterns = []string{opt.Query}
 		exprs = []string{opt.Query}
 	} else {
 		q.patterns = searchTerms(opt.Query)
+		if len(q.patterns) == 0 {
+			return q, fmt.Errorf("%w：搜索词不能为空", ErrBadPattern)
+		}
 		for _, t := range q.patterns {
 			if n := utf8.RuneCountInString(t); n > q.maxLiteralRunes {
 				q.maxLiteralRunes = n

@@ -58,7 +58,7 @@ func TestLiveExternalCodexWithSubagentProjectsBusyWaitingIdle(t *testing.T) {
 	oldBind := bindSession
 	bindSession = func(engine string, fg []providers.ForegroundProcess) (providers.ManualSession, bool) {
 		if engine == "codex" {
-			return providers.ManualSession{Engine: "codex", ID: rootID, CWD: "/work/repo", Transcript: rootPath, Binding: "process-fd"}, true
+			return providers.ManualSession{Engine: "codex", ID: rootID, PID: 500, CWD: "/work/repo", Transcript: rootPath, Binding: "process-fd"}, true
 		}
 		return providers.ManualSession{}, false
 	}
@@ -504,7 +504,7 @@ func TestLiveExternalCanceledDuringLockFreePhasesReleasesColdTouch(t *testing.T)
 		oldBind := bindSession
 		bindSession = func(engine string, fg []providers.ForegroundProcess) (providers.ManualSession, bool) {
 			if engine == "codex" {
-				return providers.ManualSession{Engine: "codex", ID: cid, CWD: "/work/cx", Transcript: cpath, Binding: "process-fd"}, true
+				return providers.ManualSession{Engine: "codex", ID: cid, PID: 710, CWD: "/work/cx", Transcript: cpath, Binding: "process-fd"}, true
 			}
 			return providers.ManualSession{}, false
 		}

@@ -59,6 +59,7 @@ func (s *Server) CallerWorkspace(ctx context.Context, c control.Caller, explicit
 		if err != nil {
 			return "", fmt.Errorf("读取 caller terminal：%w", err)
 		}
+		term = s.resolveExternalTerminal(term, ws)
 		if err = bind(term.WS); err != nil {
 			return "", err
 		}
@@ -380,6 +381,7 @@ func (s *Server) resolveScreenshotSaveTarget(ctx context.Context, c browser.Call
 	if c.Terminal != "" && s.PTY != nil {
 		info, err := s.PTY.GetContext(ctx, c.Terminal)
 		if err == nil {
+			info = s.resolveExternalTerminal(info, ws.ID)
 			if info.WS != ws.ID {
 				return screenshotSaveTarget{}, forbidden("终端不属于当前 workspace，拒绝保存截图：" + path)
 			}

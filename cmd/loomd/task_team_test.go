@@ -11,6 +11,8 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/control"
+	"loom/internal/statefile"
 )
 
 func writeTeamTask(t *testing.T, task providers.TaskMeta) {
@@ -19,14 +21,11 @@ func writeTeamTask(t *testing.T, task providers.TaskMeta) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
 	b, err := json.Marshal(task)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, b, 0600); err != nil {
+	if err := statefile.WriteAtomic(path, b); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -108,5 +107,71 @@ func TestTaskCLIMessagesVerifyCallerBeforeRunClaim(t *testing.T) {
 	t.Setenv("LOOM_TASK_ID", "")
 	if _, err := capture(t, func() error { return taskAck([]string{"target", "--through", q.ID, "--run", "team-b"}) }); err != nil {
 		t.Fatalf("human explicit run refused: %v", err)
+	}
+}
+
+func TestTaskCLIEventsVerifyCallerTeam(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, caller := range []string{"agent", "task", "task-without-run", "terminal"} {
+		t.Run(caller, func(t *testing.T) {
+			state := inboxEnvironment(t)
+			original := model.Manifest{ID: "original", WorkspaceID: "workspace", Created: time.Now().Add(-time.Hour),
+				Profile: model.Profile{Engine: "codex"}, NativeHome: state, RootSessionID: "native", Transcript: filepath.Join(state, "native.jsonl")}
+			resumed, fork := original, original
+			resumed.ID, resumed.Resume, resumed.Created = "resumed", true, time.Now()
+			fork.ID, fork.RootSessionID, fork.Created = "fork", "fork-native", time.Now()
+			for _, run := range []model.Manifest{original, resumed, fork} {
+				if err := store.Create(run); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pid := os.Getpid()
+			start := providers.ProcessStart(pid)
+			switch caller {
+			case "agent":
+				if err := store.Write(resumed.ID, "runtime.json", model.Runtime{PID: pid, ProcessStart: start, Started: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			case "task", "task-without-run":
+				task := inboxRecord("caller", resumed.ID)
+				if caller == "task-without-run" {
+					task.Run = ""
+				}
+				task.Status, task.PID, task.ProcessStart = providers.TaskRunning, pid, start
+				writeTeamTask(t, task)
+			}
+			t.Setenv("LOOM_RUN_ID", fork.ID)
+			t.Setenv("LOOM_TASK_ID", "worker-"+fork.ID)
+			for _, run := range []string{original.ID, resumed.ID, fork.ID, ""} {
+				id := "worker-" + run
+				message := inboxMessage(id, "result", 1)
+				message.Report = &providers.TaskReport{Status: "partial", Summary: id + " result"}
+				target := inboxRecord(id, run, message)
+				allowed := caller == "terminal" || caller == "task-without-run" && run == "" ||
+					(caller == "agent" || caller == "task") && (run == resumed.ID || run == original.ID)
+				if !allowed {
+					// An unauthorized observation must not even refresh a lost runner.
+					target.Status, target.Created = providers.TaskStarting, time.Now().Add(-time.Hour)
+				}
+				writeTeamTask(t, target)
+				out, err := capture(t, func() error { return taskCommand([]string{"events", id, "--json", "--wait", "--timeout", "20ms"}) })
+				if !allowed {
+					if control.ExitCode(err) != control.CodeFailed || out != "" || !strings.Contains(err.Error(), "caller's team") {
+						t.Errorf("foreign execution %q: output=%q err=%v", run, out, err)
+					}
+					if got, err := providers.ReadTaskReadOnly(id); err != nil || got.Status != providers.TaskStarting {
+						t.Errorf("foreign execution refreshed: status=%s err=%v", got.Status, err)
+					}
+					continue
+				}
+				var view providers.TaskEvents
+				if err != nil || json.Unmarshal([]byte(out), &view) != nil || view.ID != id || len(view.Messages) != 1 ||
+					view.Messages[0].Report == nil || view.Messages[0].Report.Summary != message.Report.Summary {
+					t.Errorf("events for %q: output=%q err=%v", run, out, err)
+				}
+			}
+		})
 	}
 }

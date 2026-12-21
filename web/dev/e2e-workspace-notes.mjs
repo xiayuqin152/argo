@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // WN E2E: 「工作区详情」——Markdown 备注 + 需求/MR/文档链接。真实私有 loomd +
-// 假 extcli（绝不碰真实 Codebase），Playwright Chromium / WebKit。
+// 本地 MR 状态源，Playwright Chromium / WebKit。
 // 覆盖：
 //   - 侧栏工作区菜单「工作区详情…」打开贴入口的弹层（不是屏幕中间模态）；
 //   - 备注：编辑、保存、按 file-markdown.js 渲染、侧栏出现备注标记、API 读回；
 //   - 链接：添加需求/MR/文档，内部 MR 复用侧栏徽标状态（检查失败→红色），
-//     点开走现有 MR 详情；移除；非法链接留在弹层里报错；
-//   - 不新增请求风暴：每次打开每个 MR 链接最多一次 `codebase mr get`，停留、
+//     移除；非法链接留在弹层里报错；
+//   - 不新增请求风暴：每次打开每个 MR 链接最多一次 状态读取，停留、
 //     重新打开（30 秒缓存内）都不再读；
 //   - 重载后仍在；总览分组头与卡片菜单的入口；删除工作区后 404，恢复备份后
 //     备注与链接原样回来；
@@ -31,7 +31,7 @@ fs.mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const runtime = await startExtRuntime(argv);
-const { roots, fake, info, base: BASE } = runtime;
+const { roots, info, base: BASE } = runtime;
 const AUTH = { Authorization: 'Bearer ' + info.token, 'Content-Type': 'application/json', Origin: BASE };
 const api = async (method, p, body, ifMatch = '') => {
   const r = await fetch(BASE + p, { method, headers: { ...AUTH, ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -47,13 +47,10 @@ const apiStatus = async (p) => {
 
 const NOTE = '# 结账改造\n\n- 等 **SCM** 合并\n- 需求与文档见链接';
 const MR_URL = 'https://code.example.com/demo/svc-api/merge_requests/11';
-const MR_READS = () => fake.calls().filter((a) => a.join(' ').includes('codebase mr get')).length;
 
 let failed = null;
 const errors = [];
 try {
-  // Internal MR badges need the adapter switch on (the fixture's extcli is fake).
-  await runtime.pageApi('POST', '/api/ext/example/switch', { ext: true });
   const fixture = (p, body, method) => api(method || 'POST', p, body);
 
   for (const engine of ENGINES) {
@@ -80,6 +77,7 @@ try {
         })();`,
       });
       const ev = (js) => page.evaluate(js);
+      const readCount = () => ev('window.__mrReads');
       const until = async (js, msg, timeout = 20000) => {
         const t0 = Date.now();
         let last;
@@ -132,8 +130,19 @@ try {
       };
       const openFromSidebar = () => openWorkspaceRow(row);
 
-      await page.send('Page.navigate', { url: `${BASE}/?t=${info.token}` });
-      await until(`document.documentElement.dataset.ready === '1' && document.documentElement.dataset.ext === 'on'`, '页面就绪且 ext 打开', 30000);
+      const openPage = async () => {
+        await page.send('Page.navigate', { url: `${BASE}/?t=${info.token}` });
+        await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 30000);
+        await ev(`import('/js/workspace-notes.js').then(m => {
+          window.__mrReads = 0;
+          m.initWorkspaceNotes({ mr: { facts: async url => {
+            if (url !== ${JSON.stringify(MR_URL)}) throw Error('unexpected MR');
+            window.__mrReads++;
+            return { label: '检查失败', state: '失败', tone: 'failed' };
+          } } });
+        })`);
+      };
+      await openPage();
       await until(`!!${q(row)}`, '侧栏画出工作区行');
 
       // 1. 入口：贴入口的弹层，不是屏幕中间模态。
@@ -163,25 +172,23 @@ try {
       await fill('链接类型', 'mr');
       await fill('链接标题', '账单 MR 汇总');
       await fill('链接地址', MR_URL);
-      const readsBefore = MR_READS();
+      const readsBefore = await readCount();
       await click(`${pop}.querySelector('.ws-link-form .btn.primary')`, '添加 MR 链接');
       await until(`!!${pop}.querySelector('.ws-link[data-kind="mr"]')`, 'MR 链接行出现');
       await until(`!!${pop}.querySelector('.ws-link[data-kind="mr"] .ws-link-state')`, 'MR 徽标读到状态', 30000);
       ok(await ev(`${pop}.querySelector('.ws-link[data-kind="mr"] .ws-link-state').dataset.tone === 'failed'`), '内部 MR 复用徽标状态（检查失败）');
-      // The loomd-side read cache can already hold this MR (the other engine
-      // read it moments ago), so at most one new extcli read is the bound.
-      ok(MR_READS() - readsBefore <= 1, '添加一条内部 MR 链接最多读一次 MR');
+      ok(await readCount() - readsBefore === 1, '添加一条内部 MR 链接最多读一次 MR');
       await shot('details-mr');
 
       // 停留不轮询；缓存期内重新打开也不再读。
-      const readsAfterBadge = MR_READS();
+      const readsAfterBadge = await readCount();
       await sleep(2200);
-      ok(MR_READS() === readsAfterBadge, '弹层停留不轮询 MR');
+      ok(await readCount() === readsAfterBadge, '弹层停留不轮询 MR');
       await key('Escape');
       ok(await ev(`!${pop}`), 'Esc 关闭弹层');
       await openFromSidebar();
       await until(`!!${pop}.querySelector('.ws-link[data-kind="mr"] .ws-link-state')`, '重开后徽标仍在');
-      ok(MR_READS() === readsAfterBadge, '缓存期内重新打开不新增 MR 请求');
+      ok(await readCount() === readsAfterBadge, '缓存期内重新打开不新增 MR 请求');
 
       // 4. 需求与文档链接；非法链接留在弹层里报错、不发写请求。
       const addLink = async (kind, title, url) => {
@@ -197,7 +204,7 @@ try {
       await addLink('requirement', '账单 PRD', 'https://examplecorp.docs.example.com/docx/prd-7001');
       await addLink('doc', '技术方案', 'https://examplecorp.docs.example.com/docx/tech-7001');
       ok(await ev(`[...${pop}.querySelectorAll('.ws-link')].length === 3`), '需求、MR、文档三条链接都在');
-      ok(MR_READS() === readsAfterBadge, '添加非 MR 链接不读 MR');
+      ok(await readCount() === readsAfterBadge, '添加非 MR 链接不读 MR');
       // A visibly invalid URL is refused in the popover, with no request.
       await click(`${pop}.querySelector('.ws-link-add-toggle')`, '添加链接');
       await fill('链接类型', 'doc');
@@ -210,8 +217,7 @@ try {
       await shot('details-links');
 
       // 5. 重载后仍在。
-      await page.send('Page.navigate', { url: `${BASE}/?t=${info.token}` });
-      await until(`document.documentElement.dataset.ready === '1'`, '重载后页面就绪', 30000);
+      await openPage();
       await until(`!!${q(row)}`, '重载后侧栏行');
       await openFromSidebar();
       await until(`!!${pop}.querySelector('.ws-notes-md .fmd-h1')`, '重载后备注');

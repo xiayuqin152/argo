@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Non-Git worktree cleanup protection, against a real private loomd and its
-// actual VS Code bridge socket. Chromium + WebKit drive the same review UI.
+// Worktree cleanup with real file drafts, review notes and a private loomd.
 //   node web/dev/e2e-cleanup-protection.mjs [--engine chromium|webkit|both] [--shots DIR] [--loomd PATH]
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,7 +19,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 for (const engine of engines) {
   const runtime = await startExtRuntime(argv);
-  const { roots, fake, api, pageApi, base, info } = runtime;
+  const { roots, api, base, info } = runtime;
   const git = (cwd, ...args) => {
     const r = spawnSync('git', ['-C', cwd, ...args], { env: {
       ...runtime.env,
@@ -32,10 +31,8 @@ for (const engine of engines) {
   };
   let browser = null;
   const errors = [];
-  const removeRequests = [];
+  const removeRequests = [], mrRequests = [];
   try {
-    await pageApi('POST', '/api/ext/example/switch', { ext: true });
-    await pageApi('POST', '/api/ext/example/switch', { tracker: true });
     const fixture = (p, body, method) => api(method || 'POST', p, body);
     const ws = await createProjectFixture(fixture, '清理保护验收', [roots.api], { focus: [roots.api] });
     await api('POST', `/api/workspaces/${ws.id}/tasks`, { name: 'cleanup-task', repos: [roots.api], base: 'master' });
@@ -48,23 +45,12 @@ for (const engine of engines) {
     git(roots.api, 'worktree', 'add', '-q', '-b', 'cleanup-moved', moved);
     const projectID = (await api('GET', '/api/projects')).find((p) => p.name === '清理保护验收').id;
     for (const p of [plain, moved]) await api('POST', `/api/projects/${projectID}/roots`, { path: p });
-    await api('POST', '/api/ext/example/tracker/bind', { ws: ws.id, task: 'cleanup-task', project: 'TTMP', id: '42', name: '清理保护需求' });
     await api('POST', '/api/review/notes', { ws: ws.id, repo: protectedWT, path: 'README.md', startLine: 1, endLine: 1, body: '还没发给 Agent 的评论' });
-    fake.patch((state) => {
-      const merged = state.mrs.find((m) => m.Number === 11);
-      merged.Status = 'merged';
-      state.mrs.push({
-        Id: 'cleanup-mr-77', Number: 77, Status: 'open', SourceBranchName: 'cleanup-task', TargetBranchName: 'master',
-        Title: 'feat: 清理保护', CreatedBy: { Id: '1', Username: 'loom', DisplayName: { Content: '织机' } },
-        URL: 'https://code.example.com/demo/svc-api/merge_requests/77', TargetRepository: { Path: 'demo/svc-api' },
-        CheckRunSummaryStatus: 'passed', ReviewStatus: null, Reviewers: null, Draft: false,
-        UpdatedAt: '2026-11-10T08:00:00Z', MergeInProgress: false, MergeError: '', _reviewer: false,
-      });
-    });
 
     browser = await launchEngine(engine);
     const page = await browser.connect();
     const recordRequest = (url, method, body) => {
+      if (new URL(url).pathname.includes('/mr/')) mrRequests.push(url);
       if (method === 'POST' && /\/worktrees\/remove$/.test(new URL(url).pathname)) removeRequests.push(JSON.parse(body));
     };
     if (engine === 'webkit') browser.browser.contexts()[0].pages()[0].on('request', (r) => recordRequest(r.url(), r.method(), r.postData()));
@@ -95,44 +81,29 @@ for (const engine of engines) {
     await page.send('Page.navigate', { url: `${base}/?t=${info.token}` });
     await until(`document.documentElement?.dataset.ready === "1" && window.__loom`, '页面就绪');
     await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)}, ${JSON.stringify('root:' + protectedWT)})`);
-    await sleep(300);
-    // Saved, ended terminal context + the logical editor tab are existing page
-    // data. No live terminal is created, so Running does not mask this facet.
+    await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '目标工作区');
+    // Open a real Markdown draft and retain an ended terminal in the layout.
     await ev(`(() => {
       const ctx = ${JSON.stringify('root:' + protectedWT)}, root = ${JSON.stringify(protectedWT)};
       __loom.app.ui.ctx = ctx;
       __loom.app.ui.contexts[ctx] = { tabs: [{ id: 'ended-terminal', tree: { k: 'agent-session', id: 'ended-session' }, focus: 'ended-session' }], active: 'ended-terminal', lastRoot: root };
-      __loom.app.ui.editorTabs = { tabs: [{ id: 'cleanup-editor', title: 'cleanup-task', context: ctx, roots: [root] }], active: 'cleanup-editor', manual: true };
-      __loom.app.ui.codeHidden = false;
-      __loom.app.settings.rightPanel = 'editor';
-      import('/js/util.js').then(({ bus }) => bus.emit('editor-show', { ctx, root }));
     })()`);
-    const scope = await until(`(() => {
-      const f = [...document.querySelectorAll('.code-frame')].find((f) => !f.hidden && f.dataset.ctx === ${JSON.stringify('root:' + protectedWT)});
-      const src = f?.querySelector('iframe')?.src;
-      return src && new URL(src).searchParams.get('workspace');
-    })()`, '实际编辑器 iframe scope').catch(async (e) => {
-      console.error(await ev(`(async()=>({ caps: (await import('/js/caps.js')).boot, roots: __loom.app.ws?.roots, ctx: __loom.app.ui.ctx, hidden: __loom.app.ui.codeHidden, frames: [...document.querySelectorAll('.code-frame')].map((f) => ({ ctx: f.dataset.ctx, hidden: f.hidden, html: f.innerHTML.slice(0, 300) })) }))()`));
-      throw e;
-    });
-    await runtime.connectBridge(ws.id, protectedWT, scope);
-    const answered = new Set();
-    const statusTimer = setInterval(() => {
-      for (const m of runtime.bridgeLog) {
-        if (m.type !== 'editor_status' || m.id === undefined || answered.has(m.id)) continue;
-        answered.add(m.id);
-        runtime.sendBridge({ id: m.id, result: {
-          dirty: 1,
-          dirtyFiles: [{ path: protectedWT + '/README.md', label: 'README.md', active: true, dirty: true }],
-          recentFiles: [{ path: protectedWT + '/README.md', label: 'README.md', active: true, dirty: true }],
-        } });
-      }
-    }, 5);
-    try {
-      await until(`window.__cleanupBadge !== undefined || (async()=>{const m=await import('/js/ext/mr.js');window.__mr=m;window.__cleanupBadge=!!m.badgeForPath(${JSON.stringify(protectedWT)})?.mr;return window.__cleanupBadge})()`, '预读侧栏 MR 徽标');
-      await ev(`window.__mr.refreshBadges()`);
-      await until(`window.__mr.badgeForPath(${JSON.stringify(protectedWT)})?.mr?.number === 77`, 'cleanup-task 的 MR !77');
-      const callsBefore = fake.calls().filter((c) => c.args?.includes('mr') && c.args?.includes('list')).length;
+    await ev(`import('/js/file-view.js').then(m => {
+      window.__cleanupFile = m.openFileView({ ws: __loom.app.wsId, path: ${JSON.stringify(protectedWT + '/README.md')} }, { focus: false });
+    })`);
+    await until(`!!window.__cleanupFile?.edit`, '文件可编辑');
+    await ev(`window.__cleanupFile.setDraft(window.__cleanupFile.text + '未保存')`);
+    {
+      // The public build has no private provider. Supply its read-only
+      // badge cache at the same integration point used by the sidebar.
+      await ev(`Promise.all([import('/js/worktrees.js'), import('/js/file-view.js')]).then(([m, files]) => {
+        const mr = new Map([
+          [${JSON.stringify(protectedWT)}, { number: 77, status: 'open', title: '清理保护' }],
+          [${JSON.stringify(roots.apiWt)}, { number: 11, status: 'merged' }],
+        ]);
+        m.initWorktreeProtection({ mr: { available: () => true, info: p => ({ mr: mr.get(p) }) }, drafts: files.fileDrafts });
+      })`);
+      const callsBefore = mrRequests.length;
       await ev(`import('/js/worktrees.js').then((m) => m.openWorktrees({ projectId: ${JSON.stringify(projectID)} }))`);
       await until(`document.querySelector('.wt-table tbody tr[data-path=${JSON.stringify(protectedWT)}]')`, '工作树管理列表');
       const initial = await api('GET', `/api/worktrees?project=${encodeURIComponent(projectID)}`);
@@ -142,9 +113,8 @@ for (const engine of engines) {
       const individual = [protectedWT, plain, moved, roots.apiWt].some((p) => initialFor(p).occupantsUnknown);
       await until(`document.querySelector('.wt-table tbody tr[data-path=${JSON.stringify(protectedWT)}] .wt-badge')?.textContent === ${JSON.stringify(initialFor(protectedWT).occupantsUnknown ? '占用情况未知' : '需复核')}`, '受保护行按实际占用显示复核状态');
       const rowText = await ev(`document.querySelector('.wt-table tbody tr[data-path=${JSON.stringify(protectedWT)}]')?.textContent`);
-      for (const text of ['未保存的编辑器修改', '未解决审阅评论', 'Tracker 需求', '最近打开']) ok(rowText.includes(text), `列表显示保留原因：${text}`);
-      const callsAfter = fake.calls().filter((c) => c.args?.includes('mr') && c.args?.includes('list')).length;
-      ok(callsAfter === callsBefore, '打开清理页没有新增 Codebase MR 查询');
+      for (const text of ['未保存的文件', '未解决审阅评论', '最近打开']) ok(rowText.includes(text), `列表显示保留原因：${text}`);
+      ok(mrRequests.length === callsBefore, '打开清理页没有新增 Codebase MR 查询');
 
       const openRow = async (p) => {
         const entry = (await api('GET', `/api/worktrees?project=${encodeURIComponent(projectID)}`)).worktrees.find((e) => e.path === p);
@@ -197,7 +167,7 @@ for (const engine of engines) {
         ok(review.mergedChecked && review.mergedGroups.length === 0, 'merged MR 不产生保留原因，也不影响默认勾选');
       }
       for (const kind of ['editor', 'review', 'link', 'context']) ok(review.groups.includes(kind), `复核分组 ${kind}`);
-      for (const text of ['README.md', '未发送', '!77', 'TTMP story#42', 'ended-terminal', '编辑器标签']) ok(review.text.includes(text), `复核证据 ${text}`);
+      for (const text of ['README.md', '未发送', '!77', 'ended-terminal', '未保存的文件']) ok(review.text.includes(text), `复核证据 ${text}`);
       await shot('01-review-1280');
       await page.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 820, deviceScaleFactor: 1, mobile: false });
       await sleep(250);
@@ -239,6 +209,15 @@ for (const engine of engines) {
       }
       ok(fs.existsSync(moved) && fs.existsSync(protectedWT) && !fs.existsSync(plain) && !fs.existsSync(roots.apiWt), 'HEAD 变化树和受保护树都在，确认过的干净树与 merged MR 树已删除');
 
+      // The same file changes after the review was opened. Even though
+      // the path and number of drafts match, no deletion may be submitted.
+      await openRow(protectedWT);
+      const beforeEdit = removeRequests.length;
+      await ev(`window.__cleanupFile.setDraft(window.__cleanupFile.text + '再编辑')`);
+      await ev(`document.querySelector('.dialog.wt-review-dialog footer .danger').click()`);
+      await until(`!document.querySelector('.dialog.wt-review-dialog') && document.querySelector('.toasts')?.textContent.includes('文件草稿')`, '过期草稿需要重新复核');
+      ok(removeRequests.length === beforeEdit && fs.existsSync(protectedWT), '编辑后旧确认不删除工作树');
+
       // Explicitly choose only the protected row. No other remaining row is
       // included in this review, so the moved tree stays.
       let protectedEntry;
@@ -263,7 +242,7 @@ for (const engine of engines) {
       ok(!fs.existsSync(protectedWT) && fs.existsSync(moved), '只有显式勾选的受保护树被删除');
       if (individual) checkRequest(protectedEntry, beforeProtectedRequest);
       ok(errors.length === 0, '页面没有脚本错误：' + errors.join(' | '));
-    } finally { clearInterval(statusTimer); }
+    }
   } finally {
     fs.writeFileSync(path.join(SHOTS, `${engine}-remove-requests.json`), JSON.stringify(removeRequests, null, 2));
     if (browser) await browser.close();

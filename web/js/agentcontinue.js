@@ -2,7 +2,9 @@
 // server owns the state; this module only turns `agent.continue` into the
 // short text the existing status rows show and into the drawer block.
 import { h, bus } from './util.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
+import { hostFocused } from './state.js';
 import { toastError } from './ui.js';
 import { autoRecords } from './agentrail-model.js';
 
@@ -39,12 +41,13 @@ export function continueBlock(a, d) {
   if ((p.status === 'failed' || p.status === 'queued') && p.reason) row.append(h('div.dc-note', { role: 'status' }, p.reason));
   if (auto) row.append(auto);
 
+  const hostID = a?.hostID || activeHostID();
   function update(on) {
-    api.setAgentContinue(run, { plan: on }).then((v) => {
+    apiFor(hostID).setAgentContinue(run, { plan: on }).then((v) => {
       a.continue = v;
       if (d) d.continue = v;
-      bus.emit('agents');
-    }).catch((e) => toastError('保存自动续跑设置失败：', e));
+      if (hostFocused(hostID)) bus.emit('agents');
+    }).catch((e) => { if (hostFocused(hostID)) toastError('保存自动续跑设置失败：', e); });
   }
   return row;
 }
