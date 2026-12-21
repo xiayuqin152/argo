@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -10,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/argocli"
+	"loom/internal/control"
 )
 
 // TestArgoCLIRecipe drives `argo-cli recipe list|run` against a private
@@ -181,6 +187,198 @@ func TestArgoCLIRecipe(t *testing.T) {
 	if help, err := call("recipe", "--help"); err != nil || !strings.Contains(help, "argo-cli recipe run") {
 		t.Fatalf("help: %v %s", err, help)
 	}
+}
+
+func TestArgoCLIRecipeListResolvesBoundWorkspace(t *testing.T) {
+	setup := func(t *testing.T, onContext func() (any, error), onRequest func(argocli.Request) (argocli.Response, error)) {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "rcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		t.Setenv("XDG_STATE_HOME", dir)
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		srv := control.NewServer()
+		srv.Handle("cli.context", func(context.Context, control.Request) (any, error) {
+			return onContext()
+		})
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			return onRequest(p)
+		})
+		sock, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(sock); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { srv.Close() })
+	}
+
+	t.Run("bound session without --workspace includes project recipes before global", func(t *testing.T) {
+		ctxCalls := 0
+		var reqPaths []string
+		setup(t,
+			func() (any, error) {
+				ctxCalls++
+				return map[string]any{"workspace": "ws-1"}, nil
+			},
+			func(p argocli.Request) (argocli.Response, error) {
+				reqPaths = append(reqPaths, p.Path)
+				switch p.Path {
+				case "/api/workspaces":
+					return argocli.Response{
+						Status: http.StatusOK,
+						Body:   json.RawMessage(`[{"id":"ws-1","projectId":"proj/a+b","name":"Work","path":"/tmp/work"}]`),
+					}, nil
+				case "/api/quick-commands?projectId=proj%2Fa%2Bb":
+					return argocli.Response{
+						Status: http.StatusOK,
+						Body: json.RawMessage(`{
+							"global":[
+								{"id":"g1","name":"Global Recipe","kind":"agent","cli":"Codex","prompt":"check {workspace}"},
+								{"id":"g-shell","name":"Shell Only","kind":"shell","command":"ls"}
+							],
+							"project":[
+								{"id":"p1","name":"Project Recipe","kind":"agent","cli":"Claude","prompt":"fix {branch}"}
+							]
+						}`),
+					}, nil
+				default:
+					return argocli.Response{Status: http.StatusNotFound, Body: json.RawMessage(`{"error":"unexpected path"}`)}, nil
+				}
+			},
+		)
+
+		var out, errb strings.Builder
+		if err := argoCLI([]string{"recipe", "list", "--json"}, nil, &out, &errb); err != nil {
+			t.Fatalf("recipe list --json: %v (stderr: %s)", err, errb.String())
+		}
+		if ctxCalls != 1 {
+			t.Fatalf("cli.context calls = %d, want 1", ctxCalls)
+		}
+		wantPaths := []string{"/api/workspaces", "/api/quick-commands?projectId=proj%2Fa%2Bb"}
+		if strings.Join(reqPaths, "|") != strings.Join(wantPaths, "|") {
+			t.Fatalf("request paths = %v, want %v", reqPaths, wantPaths)
+		}
+		var rows []struct {
+			ID    string `json:"id"`
+			Scope string `json:"scope"`
+		}
+		if err := json.Unmarshal([]byte(out.String()), &rows); err != nil {
+			t.Fatalf("decode json %q: %v", out.String(), err)
+		}
+		if len(rows) != 2 || rows[0].ID != "p1" || rows[0].Scope != "project" || rows[1].ID != "g1" || rows[1].Scope != "global" {
+			t.Fatalf("rows = %+v, want [p1/project, g1/global]", rows)
+		}
+	})
+
+	t.Run("outside session falls back to global-only list without error", func(t *testing.T) {
+		ctxCalls := 0
+		var reqPaths []string
+		setup(t,
+			func() (any, error) {
+				ctxCalls++
+				return map[string]any{"run": "", "terminal": "", "task": ""}, nil
+			},
+			func(p argocli.Request) (argocli.Response, error) {
+				reqPaths = append(reqPaths, p.Path)
+				if p.Path != "/api/quick-commands" {
+					return argocli.Response{Status: http.StatusNotFound, Body: json.RawMessage(`{"error":"unexpected path"}`)}, nil
+				}
+				return argocli.Response{
+					Status: http.StatusOK,
+					Body:   json.RawMessage(`{"global":[{"id":"g1","name":"Global","kind":"agent","cli":"Codex","prompt":"hi"}],"project":[]}`),
+				}, nil
+			},
+		)
+
+		var out strings.Builder
+		if err := argoCLI([]string{"recipe", "list", "--json"}, nil, &out, io.Discard); err != nil {
+			t.Fatalf("recipe list outside session: %v", err)
+		}
+		if ctxCalls != 1 {
+			t.Fatalf("cli.context calls = %d, want 1", ctxCalls)
+		}
+		if len(reqPaths) != 1 || reqPaths[0] != "/api/quick-commands" {
+			t.Fatalf("request paths = %v, want [/api/quick-commands]", reqPaths)
+		}
+		var rows []struct {
+			ID    string `json:"id"`
+			Scope string `json:"scope"`
+		}
+		if err := json.Unmarshal([]byte(out.String()), &rows); err != nil || len(rows) != 1 || rows[0].ID != "g1" || rows[0].Scope != "global" {
+			t.Fatalf("rows = %+v (err %v), want [g1/global]", rows, err)
+		}
+	})
+
+	t.Run("explicit --workspace with empty projectId skips cli.context and omits projectId query", func(t *testing.T) {
+		ctxCalls := 0
+		var reqPaths []string
+		setup(t,
+			func() (any, error) {
+				ctxCalls++
+				return map[string]any{"workspace": "ws-other"}, nil
+			},
+			func(p argocli.Request) (argocli.Response, error) {
+				reqPaths = append(reqPaths, p.Path)
+				switch p.Path {
+				case "/api/workspaces":
+					return argocli.Response{
+						Status: http.StatusOK,
+						Body:   json.RawMessage(`[{"id":"ws-solo","projectId":"","name":"Solo","path":"/tmp/solo"}]`),
+					}, nil
+				case "/api/quick-commands":
+					return argocli.Response{
+						Status: http.StatusOK,
+						Body:   json.RawMessage(`{"global":[{"id":"g1","name":"Global","kind":"agent","cli":"Codex","prompt":"hi"}],"project":[]}`),
+					}, nil
+				default:
+					return argocli.Response{Status: http.StatusNotFound, Body: json.RawMessage(`{"error":"unexpected path"}`)}, nil
+				}
+			},
+		)
+
+		var out strings.Builder
+		if err := argoCLI([]string{"recipe", "list", "--workspace", "ws-solo", "--json"}, nil, &out, io.Discard); err != nil {
+			t.Fatalf("recipe list --workspace ws-solo: %v", err)
+		}
+		if ctxCalls != 0 {
+			t.Fatalf("cli.context calls = %d, want 0 when --workspace is explicit", ctxCalls)
+		}
+		if strings.Join(reqPaths, "|") != "/api/workspaces|/api/quick-commands" {
+			t.Fatalf("request paths = %v, want [/api/workspaces /api/quick-commands]", reqPaths)
+		}
+	})
+
+	t.Run("cli.context error is propagated", func(t *testing.T) {
+		reqCalls := 0
+		setup(t,
+			func() (any, error) {
+				return nil, errors.New("context unavailable")
+			},
+			func(argocli.Request) (argocli.Response, error) {
+				reqCalls++
+				return argocli.Response{Status: http.StatusOK, Body: json.RawMessage(`{}`)}, nil
+			},
+		)
+
+		var out strings.Builder
+		err := argoCLI([]string{"recipe", "list", "--json"}, nil, &out, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "context unavailable") {
+			t.Fatalf("err = %v, want context unavailable", err)
+		}
+		if reqCalls != 0 {
+			t.Fatalf("cli.request calls = %d, want 0 after cli.context failure", reqCalls)
+		}
+	})
 }
 
 func waitFor(t *testing.T, file string, ok func(string) bool, label string) {

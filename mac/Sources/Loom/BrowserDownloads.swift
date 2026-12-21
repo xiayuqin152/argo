@@ -18,6 +18,8 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let agent: String?
         /// BG75-01: the page that started it, named in the executable question.
         let origin: URL?
+        let promptTag = UUID()
+        var cancelled = false
         var name = ""
         var expected: Int64 = 0
         var started = false
@@ -38,24 +40,33 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     }
 
     private weak var window: NSWindow?
+    private let sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>
+    private let promptTag = UUID()
+    private let inheritedPromptTags: Set<UUID>
+    private var promptEpoch: UInt = 0
     private var active: [ObjectIdentifier: Entry] = [:]
-    private var panels: [ObjectIdentifier: NSSavePanel] = [:]
-    private var alerts: [ObjectIdentifier: NSAlert] = [:]
     private var closed = false
     private var sequence = 0
     private var timer: Timer?
     private let onEvent: ((BrowserDownloadNotice) -> Void)?
-    private let onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)?
+    private let onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)?
     /// Finished Agent downloads being streamed to the dev machine.
-    private var uploads: [String: (workspace: String, task: Task<Void, Never>)] = [:]
+    private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]
+    /// Agent uploads cancelled explicitly via the user's 「取消」 action.
+    private var cancelledUploads: Set<String> = []
     /// B-07: no save panel unless the user asked for one; B-08: where each
     /// finished user download is, for the row's actions.
     private let settings = BrowserDownloadSettings()
     private(set) var finished = BrowserFinishedDownloads()
 
-    init(window: NSWindow?, onEvent: ((BrowserDownloadNotice) -> Void)? = nil,
-         onAgentFile: ((BrowserDownloadNotice, URL) async throws -> Void)? = nil) {
+    init(window: NSWindow?,
+         sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>,
+         promptTags: Set<UUID> = [],
+         onEvent: ((BrowserDownloadNotice) -> Void)? = nil,
+         onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)? = nil) {
         self.window = window
+        self.sheetPrompts = sheetPrompts
+        self.inheritedPromptTags = promptTags
         self.onEvent = onEvent
         self.onAgentFile = onAgentFile
         super.init()
@@ -110,16 +121,23 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "仍要下载")
         alert.alertStyle = .warning
-        alerts[key] = alert
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                self?.alerts[key] = nil
-                guard let self, !self.closed, response == .alertSecondButtonReturn, let current = self.active[key] else {
-                    completionHandler(nil)
-                    return
-                }
-                self.userDestination(key, current, completionHandler)
+        let entryTag = entry.promptTag
+        let startEpoch = promptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed,
+                  self.promptEpoch == startEpoch,
+                  let activeEntry = self.active[key], !activeEntry.cancelled else {
+                completionHandler(nil)
+                return
             }
+            let response = await self.presentAlert(alert, on: window, tag: entryTag)
+            guard !self.closed, self.promptEpoch == startEpoch,
+                  response == .alertSecondButtonReturn,
+                  let current = self.active[key], !current.cancelled else {
+                completionHandler(nil)
+                return
+            }
+            self.userDestination(key, current, completionHandler)
         }
     }
 
@@ -135,20 +153,23 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = entry.name
         panel.canCreateDirectories = true
-        panels[key] = panel
-        panel.beginSheetModal(for: window) { [weak self] result in
-            Task { @MainActor in
-                guard let self else {
-                    completionHandler(nil)
-                    return
-                }
-                self.panels[key] = nil
-                guard !self.closed, result == .OK, let url = panel.url, let current = self.active[key] else {
-                    completionHandler(nil)
-                    return
-                }
-                self.start(key, current, target: url, replacing: true, completionHandler)
+        let entryTag = entry.promptTag
+        let startEpoch = promptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed,
+                  self.promptEpoch == startEpoch,
+                  let activeEntry = self.active[key], !activeEntry.cancelled else {
+                completionHandler(nil)
+                return
             }
+            let result = await self.presentSavePanel(panel, on: window, tag: entryTag)
+            guard !self.closed, self.promptEpoch == startEpoch,
+                  result == .OK, let url = panel.url,
+                  let current = self.active[key], !current.cancelled else {
+                completionHandler(nil)
+                return
+            }
+            self.start(key, current, target: url, replacing: true, completionHandler)
         }
     }
 
@@ -204,6 +225,20 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         let progress = download.progress
         let received = max(0, progress.completedUnitCount), total = max(entry.expected, progress.totalUnitCount)
         stopTimerIfIdle()
+        if let aborted = BrowserAgentDownload.abortedFinishDisposition(
+            isAgent: entry.agent != nil,
+            cancelled: entry.cancelled,
+            failure: entry.failure
+        ) {
+            sheetPrompts.abort(tag: entry.promptTag)
+            if entry.agent != nil {
+                Self.removeDir(entry.dir)
+            } else if let partial = entry.file {
+                try? FileManager.default.removeItem(at: partial)
+            }
+            emit(entry, state: aborted.state, received: received, total: total, error: aborted.error)
+            return
+        }
         if let workspace = entry.agent, let file = entry.file {
             finishAgent(entry, workspace: workspace, file: file, received: received, total: total)
             return
@@ -226,7 +261,16 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
 
     /// The row's 「取消」 for a download still running.
     func cancel(id: String) {
-        for entry in active.values where entry.id == id { entry.download.cancel { _ in } }
+        for (key, var entry) in active where entry.id == id {
+            entry.cancelled = true
+            active[key] = entry
+            sheetPrompts.abort(tag: entry.promptTag)
+            entry.download.cancel { _ in }
+        }
+        if let upload = uploads.removeValue(forKey: id) {
+            cancelledUploads.insert(id)
+            upload.task.cancel()
+        }
     }
 
     /// The row's ✕: the page forgets it; so does this list.
@@ -236,35 +280,51 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     /// it as completed; a failure is reported here. The temp directory goes
     /// either way.
     private func finishAgent(_ entry: Entry, workspace: String, file: URL, received: Int64, total: Int64) {
+        let dir = entry.dir
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? received
         if let reason = BrowserAgentDownload.overLimit(expected: 0, received: size) {
-            removeDir(entry.dir)
+            Self.removeDir(dir)
             emit(entry, state: "failed", received: size, total: total, error: reason)
             return
         }
         let notice = BrowserDownloadNotice(id: entry.id, tab: entry.tab, name: entry.name, state: "inProgress",
                                            received: size, total: size, agent: true)
         let task = Task { @MainActor [weak self] in
+            defer { Self.removeDir(dir) }
             var failure: String?
+            var cancelled = false
             do {
+                try Task.checkCancellation()
                 guard let upload = self?.onAgentFile else { throw LoomError.message("本地浏览器连接已结束") }
-                try await upload(notice, file)
+                try await upload(notice, file, workspace)
             } catch is CancellationError {
-                failure = BrowserAgentDownload.revoked
+                cancelled = true
             } catch {
-                failure = Task.isCancelled ? BrowserAgentDownload.revoked : "传到远程失败：\(error.localizedDescription)"
+                if Task.isCancelled {
+                    cancelled = true
+                } else {
+                    failure = "传到远程失败：\(error.localizedDescription)"
+                }
             }
             guard let self else { return }
-            self.removeDir(entry.dir)
             self.uploads[entry.id] = nil
+            let userCancelled = self.cancelledUploads.remove(entry.id) != nil
+            if cancelled {
+                failure = BrowserAgentDownload.uploadCancellationError(userCancelled: userCancelled)
+            }
             if let failure { self.emit(entry, state: "failed", received: size, total: size, error: failure) }
         }
-        uploads[entry.id] = (workspace, task)
+        uploads[entry.id] = (workspace, dir, task)
     }
 
-    private func removeDir(_ dir: URL?) {
+    private static func removeDir(_ dir: URL?) {
         guard let dir else { return }
         do { try FileManager.default.removeItem(at: dir) } catch {
+            let nsError = error as NSError
+            if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError)
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXError.ENOENT.rawValue)) {
+                return
+            }
             NSLog("Argo: Agent 下载临时目录清理失败 %@: %@", dir.path, error.localizedDescription)
         }
     }
@@ -272,10 +332,11 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         let key = ObjectIdentifier(download)
         let entry = active.removeValue(forKey: key)
+        if let entry { sheetPrompts.abort(tag: entry.promptTag) }
         stopTimerIfIdle()
         if let entry, entry.agent != nil {
-            removeDir(entry.dir)
-            let cancelled = (error as NSError).code == NSURLErrorCancelled
+            Self.removeDir(entry.dir)
+            let cancelled = entry.cancelled || (error as NSError).code == NSURLErrorCancelled
             emit(entry, state: "failed", received: max(0, entry.download.progress.completedUnitCount),
                  total: max(entry.expected, entry.download.progress.totalUnitCount),
                  error: entry.failure ?? (cancelled ? "下载已取消" : "网页下载失败：\(error.localizedDescription)"))
@@ -293,20 +354,20 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             emit(entry, state: "canceled", received: max(0, entry.download.progress.completedUnitCount),
                  total: max(entry.expected, entry.download.progress.totalUnitCount))
         }
-        guard (error as NSError).code != NSURLErrorCancelled, let window else { return }
+        guard entry?.cancelled != true, (error as NSError).code != NSURLErrorCancelled, let window else { return }
         let alert = NSAlert()
         alert.messageText = "网页下载失败"
         alert.informativeText = error.localizedDescription
-        alert.beginSheetModal(for: window)
+        let startEpoch = promptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed, self.promptEpoch == startEpoch else { return }
+            _ = await self.presentAlert(alert, on: window)
+        }
     }
 
     func cancelPrompts() {
-        for panel in panels.values { panel.cancel(nil) }
-        panels.removeAll()
-        for alert in alerts.values {
-            if let sheet = alert.window.sheetParent { sheet.endSheet(alert.window, returnCode: .abort) }
-        }
-        alerts.removeAll()
+        promptEpoch &+= 1
+        sheetPrompts.abort(tag: promptTag)
     }
 
     func close() {
@@ -315,12 +376,16 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         cancelPrompts()
         for entry in active.values {
             entry.download.cancel { _ in }
-            removeDir(entry.dir)
+            Self.removeDir(entry.dir)
             if entry.agent == nil, let partial = entry.file { try? FileManager.default.removeItem(at: partial) }
         }
         active.removeAll()
-        for upload in uploads.values { upload.task.cancel() }
+        for upload in uploads.values {
+            upload.task.cancel()
+            Self.removeDir(upload.dir)
+        }
         uploads.removeAll()
+        cancelledUploads.removeAll()
     }
 
     private func startTimer() {
@@ -380,6 +445,54 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         onEvent?(BrowserDownloadNotice(id: entry.id, tab: entry.tab, name: entry.name,
                                        state: state, received: received, total: total,
                                        agent: entry.agent != nil, error: error))
+    }
+
+    private func promptTags(_ extra: UUID? = nil) -> Set<UUID> {
+        var tags = inheritedPromptTags
+        tags.insert(promptTag)
+        if let extra { tags.insert(extra) }
+        return tags
+    }
+
+    private func presentAlert(_ alert: NSAlert, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
+        await sheetPrompts.run(
+            tags: promptTags(tag),
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                alert.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak window, weak alert] in
+                guard let sheet = alert?.window else { return }
+                if let parent = sheet.sheetParent ?? window {
+                    parent.endSheet(sheet, returnCode: .abort)
+                }
+            }
+        )
+    }
+
+    private func presentSavePanel(_ panel: NSSavePanel, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
+        await sheetPrompts.run(
+            tags: promptTags(tag),
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                panel.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak panel] in
+                panel?.cancel(nil)
+            }
+        )
     }
 }
 

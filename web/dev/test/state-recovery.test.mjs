@@ -30,7 +30,8 @@ test('ordinary folder setup is informational and never opens a save form', async
   const context = vm.createContext({
     hasCap: () => true, CAP: {}, register: () => {},
     app: { ws: {}, ui: { ctx: 'folder' } }, contextRoots: () => [],
-    api: { worktreeSetup: async () => ({ supported: false, reason: 'not_git_repository', message: '这个目录不是 Git 仓库。' }) },
+    activeHostID: () => 'self',
+    apiFor: () => ({ worktreeSetup: async () => ({ supported: false, reason: 'not_git_repository', message: '这个目录不是 Git 仓库。' }) }),
     toast: (...a) => notices.push(a),
     h: () => { throw new Error('an unsupported folder must not create a settings form'); },
   });

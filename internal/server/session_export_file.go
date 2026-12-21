@@ -61,7 +61,7 @@ func (s *Server) writeExportFile(w http.ResponseWriter, r *http.Request) {
 	sweepExports(dir, time.Now())
 	// Masked again: the page sends what it previewed, which came masked,
 	// but a file that leaves the host gets the rule whatever the client did.
-	path, err := createExport(dir, exportName(req.Name), redact.Text(req.Text))
+	path, err := createExport(dir, exportName(redact.Text(req.Name)), redact.Text(req.Text))
 	if err != nil {
 		fail(w, err)
 		return
@@ -94,7 +94,11 @@ func (s *Server) deleteExportFile(w http.ResponseWriter, r *http.Request) {
 
 // exportName is a safe Markdown file name from the page's suggestion.
 func exportName(raw string) string {
-	name := strings.TrimSuffix(paths.FileName(raw), ".md")
+	name := paths.FileName(redact.Text(raw))
+	if m := redact.Text(name); m != name {
+		name = paths.FileName(m)
+	}
+	name = strings.TrimSuffix(name, ".md")
 	name = strings.TrimLeft(name, ".")
 	if name == "" || name == "file" {
 		name = "会话"

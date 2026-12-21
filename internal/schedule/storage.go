@@ -120,6 +120,7 @@ func (s *Service) saveLocked(next savedState) error {
 		return err
 	}
 	s.doc = next
+	s.targetDirty = false
 	return nil
 }
 

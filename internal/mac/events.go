@@ -85,20 +85,24 @@ func (h *Hub) serveEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.subs[s] = struct{}{}
-	control, controlHost, controlChanged := h.syncPhoneControlLocked(s.owner, s)
+	controlHost, controlChanged := h.syncPhoneControlLocked(s.owner, s)
 	first, _ := json.Marshal(hostEvent{Type: "host", Connected: h.host != nil})
 	// Calls already running come right after: taken under the same lock that
 	// makes this page visible to begin/end, so none is missed or doubled.
 	running := h.inflightLocked()
 	phoneControl := h.phoneControlByOwner[s.owner]
 	h.mu.Unlock()
-	h.sendPhoneControlHost(control, controlHost, controlChanged)
+	if controlChanged && controlHost != nil {
+		h.syncPhoneControlHost(controlHost)
+	}
 	defer func() {
 		h.mu.Lock()
 		delete(h.subs, s)
-		control, controlHost, controlChanged := h.syncPhoneControlLocked(s.owner, nil)
+		controlHost, controlChanged := h.syncPhoneControlLocked(s.owner, nil)
 		h.mu.Unlock()
-		h.sendPhoneControlHost(control, controlHost, controlChanged)
+		if controlChanged && controlHost != nil {
+			h.syncPhoneControlHost(controlHost)
+		}
 	}()
 	if write(ctx, conn, first) != nil {
 		return
@@ -135,10 +139,11 @@ func write(ctx context.Context, conn *websocket.Conn, b []byte) error {
 	return conn.Write(ctx, websocket.MessageText, b)
 }
 
-func (h *Hub) publish(v any) {
+// publishLocked sends v to all current subscribers; h.mu is held.
+func (h *Hub) publishLocked(v any) {
 	b, err := json.Marshal(v)
 	if err == nil {
-		h.send(b)
+		h.sendLocked(b)
 	}
 }
 
@@ -197,15 +202,17 @@ func (h *Hub) SetPhoneControl(owner string, active bool) {
 	} else {
 		delete(h.phoneControlDesired, owner)
 	}
-	control, hs, changed := h.syncPhoneControlLocked(owner, nil)
+	hs, changed := h.syncPhoneControlLocked(owner, nil)
 	h.mu.Unlock()
-	h.sendPhoneControlHost(control, hs, changed)
+	if changed && hs != nil {
+		h.syncPhoneControlHost(hs)
+	}
 }
 
 // syncPhoneControlLocked publishes one owner's effective transition only to
 // that owner's pages (except the new subscriber getting an initial snapshot).
 // The returned host transition is the deduplicated union of every owner.
-func (h *Hub) syncPhoneControlLocked(owner string, except *sub) (hostPhoneControl, *host, bool) {
+func (h *Hub) syncPhoneControlLocked(owner string, except *sub) (*host, bool) {
 	if h.phoneControlByOwner == nil {
 		h.phoneControlByOwner = map[string]bool{}
 	}
@@ -247,12 +254,71 @@ func (h *Hub) syncPhoneControlLocked(owner string, except *sub) (hostPhoneContro
 			}
 		}
 	}
-	return hostPhoneControl{Type: "phoneControl", Active: global}, h.host, beforeGlobal != global
+	return h.host, beforeGlobal != global
 }
 
-func (h *Hub) sendPhoneControlHost(control hostPhoneControl, hs *host, changed bool) {
-	if changed && hs != nil {
-		_ = hs.send(context.Background(), control)
+func (h *Hub) syncPhoneControlHost(hs *host) {
+	if hs == nil {
+		return
+	}
+	if err := hs.wmu.Acquire(context.Background(), 1); err != nil {
+		return
+	}
+	defer hs.wmu.Release(1)
+	h.mu.Lock()
+	active := h.host == hs
+	want := h.phoneControl
+	h.mu.Unlock()
+	if !active || want == hs.sentPhoneControl {
+		return
+	}
+	if err := hs.write(context.Background(), hostPhoneControl{Type: "phoneControl", Active: want}); err == nil {
+		hs.sentPhoneControl = want
+	}
+}
+
+func (h *Hub) sendHostActivityStart(hs *host, a hostActivity) {
+	if hs == nil {
+		return
+	}
+	if err := hs.wmu.Acquire(context.Background(), 1); err != nil {
+		return
+	}
+	defer hs.wmu.Release(1)
+	h.mu.Lock()
+	active := h.host == hs
+	_, stillInflight := h.inflight[a.ID]
+	h.mu.Unlock()
+	if !active || !stillInflight || hs.sentActivity[a.ID] {
+		return
+	}
+	if err := hs.write(context.Background(), a); err == nil {
+		hs.sentActivity[a.ID] = true
+	}
+}
+
+func (h *Hub) sendHostActivityDone(hs *host, done ...hostActivity) {
+	if hs == nil || len(done) == 0 {
+		return
+	}
+	if err := hs.wmu.Acquire(context.Background(), 1); err != nil {
+		return
+	}
+	defer hs.wmu.Release(1)
+	h.mu.Lock()
+	active := h.host == hs
+	h.mu.Unlock()
+	if !active {
+		return
+	}
+	for _, a := range done {
+		if !hs.sentActivity[a.ID] {
+			continue
+		}
+		if err := hs.write(context.Background(), a); err != nil {
+			break
+		}
+		delete(hs.sentActivity, a.ID)
 	}
 }
 
@@ -280,11 +346,7 @@ func (h *Hub) EndRunActivity(run string) {
 	}
 	hs := h.host
 	h.mu.Unlock()
-	for _, done := range hostDone {
-		if hs != nil {
-			_ = hs.send(context.Background(), done)
-		}
-	}
+	h.sendHostActivityDone(hs, hostDone...)
 }
 
 func (h *Hub) beginActivity(a activity, toHost bool) activity {
@@ -299,7 +361,7 @@ func (h *Hub) beginActivity(a activity, toHost bool) activity {
 	h.mu.Unlock()
 	if toHost && hs != nil {
 		// A host that connects later gets it from serveHost's snapshot instead.
-		hs.send(context.Background(), hostActivity{Type: "activity", ID: a.ID, Op: a.Op})
+		h.sendHostActivityStart(hs, hostActivity{Type: "activity", ID: a.ID, Op: a.Op})
 	}
 	return a
 }
@@ -318,7 +380,7 @@ func (h *Hub) endActivity(a activity) {
 	hs := h.host
 	h.mu.Unlock()
 	if ok && started.host && hs != nil {
-		hs.send(context.Background(), hostActivity{Type: "activity", ID: a.ID, Op: a.Op, Done: true})
+		h.sendHostActivityDone(hs, hostActivity{Type: "activity", ID: a.ID, Op: a.Op, Done: true})
 	}
 }
 
@@ -332,10 +394,16 @@ func (h *Hub) inflightLocked() []inflightActivity {
 	return list
 }
 
-func (h *Hub) send(b []byte) {
+// sendFromHost broadcasts raw to page subscribers only while hs is still the
+// active host, atomically under h.mu with serveHost's host replacement.
+func (h *Hub) sendFromHost(hs *host, raw []byte) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sendLocked(b)
+	if h.closed || h.host != hs {
+		return false
+	}
+	h.sendLocked(append([]byte(nil), raw...))
+	return true
 }
 
 func (h *Hub) sendLocked(b []byte) {

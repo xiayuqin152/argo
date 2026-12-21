@@ -148,14 +148,12 @@ func TestPTYReceiptSaveFailureNeverReplays(t *testing.T) {
 				waitCard(t, e, ws, manifest.ID, func(c agentCard) bool { return c.State == state.Working })
 				stubScreen(t, idleScreen, nil)
 				if stage == "paste-held" {
-					old := resumeScreen
-					t.Cleanup(func() { resumeScreen = old })
-					resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+					t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 						if injected.Load() {
 							return permissionScreen, nil
 						}
 						return idleScreen, nil
-					}
+					}))
 				}
 				const text = "synthetic crash-boundary PTY instruction"
 				base := "/api/agents/" + manifest.ID + "/queue"

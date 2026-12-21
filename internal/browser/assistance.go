@@ -106,10 +106,16 @@ func (h *Hub) askUser(ctx context.Context, c Caller, tab string, args map[string
 		h.mu.Unlock()
 		return nil, err
 	}
+	// Only the current page owner or grantee may interrupt pending writes.
+	if _, err := h.commandPageLocked(c, tab, "ask-user"); err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
 	if h.asks == nil {
 		h.asks = map[string]bool{}
 	}
 	h.asks[tab] = true
+	h.cancelInvalidCallsLocked()
 	h.mu.Unlock()
 	defer func() { h.mu.Lock(); delete(h.asks, tab); h.mu.Unlock() }()
 	duration := time.Duration(args["timeout"].(float64)) * time.Second

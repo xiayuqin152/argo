@@ -491,3 +491,42 @@ func TestPublishCommandFailedDoesNotKickPersist(t *testing.T) {
 		t.Fatal("title event must kick manifest persistence")
 	}
 }
+
+func TestCreateFlushesManifestSynchronously(t *testing.T) {
+	t.Parallel()
+	dir := shortTemp(t)
+	sock := filepath.Join(dir, SocketName)
+	srv := NewServer()
+	srv.backend = &detachTestBackend{}
+	if err := srv.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	servedDone := make(chan struct{})
+	go func() {
+		defer close(servedDone)
+		_ = srv.Serve()
+	}()
+	t.Cleanup(func() {
+		srv.Close()
+		<-servedDone
+	})
+
+	cl := &Client{Socket: sock}
+	info, err := cl.Create(CreateSpec{WS: "w1", CWD: dir, Title: "sync-create", Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Without waiting for manifestDelay, ptyd-v1-terminals.json must already record
+	// the newly created terminal with this daemon's PID.
+	f, err := readManifest(PathsFor(sock).Manifest)
+	if err != nil {
+		t.Fatalf("readManifest immediately after Create: %v", err)
+	}
+	if f.PID != os.Getpid() {
+		t.Fatalf("manifest PID = %d, want %d", f.PID, os.Getpid())
+	}
+	if ids(f.Terminals) != info.ID {
+		t.Fatalf("manifest terminals = %q, want %q", ids(f.Terminals), info.ID)
+	}
+}
+

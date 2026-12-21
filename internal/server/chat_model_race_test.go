@@ -10,6 +10,7 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
+	"loom/internal/restore"
 )
 
 // The native binding can move after the model dialog's initial identity check
@@ -19,6 +20,11 @@ func TestChatModelRestartRechecksSessionBeforeRelaunch(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	t.Run("another-session", func(t *testing.T) { checkChatModelRebind(t, false) })
+	t.Run("same-session-another-home", func(t *testing.T) { checkChatModelRebind(t, true) })
+}
+
+func checkChatModelRebind(t *testing.T, changeHome bool) {
 	a := startRestartAgent(t, false)
 	a.resumable(t)
 	m, err := store.Manifest(a.run)
@@ -27,9 +33,12 @@ func TestChatModelRestartRechecksSessionBeforeRelaunch(t *testing.T) {
 	}
 	expected := managedOrigin(m)
 	real := a.reopenModel
-	a.reopenModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
-		const other = "native-other"
-		transcript := providers.ClaudeTranscriptPath(providers.NativeHome(m), m.CWD, other)
+	a.reopenModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
+		home, other := providers.NativeHome(m), "native-other"
+		if changeHome {
+			home, other = t.TempDir(), expected.Session
+		}
+		transcript := providers.ClaudeTranscriptPath(home, m.CWD, other)
 		write(t, transcript, `{"type":"user","cwd":"`+m.CWD+`"}`+"\n")
 		if err := store.Write(a.run, "binding.json", providers.Binding{SessionID: other, Transcript: transcript}); err != nil {
 			t.Fatal(err)

@@ -38,6 +38,17 @@ var geminiDialogText = []string{"allow execution of", "allow once", "allow for t
 // would be NORMAL-mode keys or a shell command there.
 const geminiPlaceholder = "type your message or @path/to/file"
 
+func isGeminiCommandOrPath(c string) bool {
+	if c == "" {
+		return false
+	}
+	spec, ok := agentCommandSpec(filepath.Base(c))
+	if !ok {
+		spec, ok = agentPackageSpec(c)
+	}
+	return ok && spec.ID == "gemini"
+}
+
 // ComposerKind names the prompt recogniser for a profile's CLI: "claude",
 // "codex", "gemini", or "" when Loom cannot recognise its empty input box
 // (BG14-01: such a CLI is never typed into by Loom). A CLI of another engine
@@ -49,14 +60,28 @@ func ComposerKind(p model.Profile) string {
 		return p.Engine
 	}
 	for _, c := range []string{p.Command, p.Path} {
-		if c == "" {
-			continue
+		if isGeminiCommandOrPath(c) {
+			return "gemini"
 		}
-		spec, ok := agentCommandSpec(filepath.Base(c))
-		if !ok {
-			spec, ok = agentPackageSpec(c)
-		}
-		if ok && spec.ID == "gemini" {
+	}
+	return ""
+}
+
+// SkillCLI returns the canonical CLI identifier ("claude", "codex", or
+// "gemini") for default native-home resolution and skill discovery/selection,
+// or "" for unknown "other" CLIs so callers remain fail-closed. Real Gemini
+// CLI profiles carry Engine "other" (because validateProfiles accepts only
+// claude, codex, or other) and are matched via Command, Path, or Links.
+func SkillCLI(p model.Profile) string {
+	switch p.Engine {
+	case "claude", "codex", "gemini":
+		return p.Engine
+	}
+	if kind := ComposerKind(p); kind != "" {
+		return kind
+	}
+	for _, link := range p.Links {
+		if isGeminiCommandOrPath(link) {
 			return "gemini"
 		}
 	}
@@ -246,8 +271,8 @@ func isModalOverlayHint(row string) bool {
 		containsFoldASCII(row, "tab/arrow keys to navigate")
 }
 
-func isClaudeTranscriptRow(line, trimmed string) bool {
-	return strings.HasPrefix(line, "● ") ||
+func isClaudeTranscriptRow(_, trimmed string) bool {
+	return strings.HasPrefix(trimmed, "● ") ||
 		strings.HasPrefix(trimmed, "⏺ ") ||
 		strings.HasPrefix(trimmed, "⎿")
 }
@@ -470,7 +495,8 @@ func ClaudeInputBoxEmpty(lines []string) bool {
 
 // ClaudeInputBoxEmptyWithDim is ClaudeInputBoxEmpty that also recognises faint/dim
 // ghost prompt suggestions (including wrapped ghost text on narrow PTYs) recorded
-// in dimRows.
+// in dimRows, as well as Claude Code's built-in idle and queued-message composer
+// placeholders even when dimRows is nil or empty.
 func ClaudeInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
 	prompt, end, ok := claudeInputBoxBounds(lines)
 	if !ok {
@@ -480,27 +506,120 @@ func ClaudeInputBoxEmptyWithDim(lines []string, dimRows []int) bool {
 	if !found {
 		return false
 	}
-	trimmed := strings.TrimSpace(afterPrompt)
+	sideBordered := hasLeadingBoxEdge(lines[prompt])
+	trimmed := claudeBoxRowText(afterPrompt, sideBordered, false)
 	promptDim := slices.Contains(dimRows, prompt)
-	if trimmed != "" && !promptDim {
-		return false
-	}
 	if end == prompt+1 {
-		return true
+		return trimmed == "" || promptDim || isClaudeEmptyPlaceholder(trimmed)
 	}
-	// Multi-row box is empty only when wrapped dim ghost text occupies extra rows;
-	// a multi-line blank Shift+Enter draft has no dim rows and stays non-empty.
+	// Multi-row box: first check the wrapped dim ghost-text case. A multi-line
+	// blank Shift+Enter draft has no dim rows and stays non-empty; a dim first
+	// line followed by non-dim user text also stays non-empty.
+	allDimOK := trimmed == "" || promptDim
 	anyDim := promptDim
+	hasBlankCont := false
+	hasNonDimCont := false
 	for i := prompt + 1; i < end; i++ {
+		row := claudeBoxRowText(lines[i], sideBordered, true)
 		if slices.Contains(dimRows, i) {
 			anyDim = true
 			continue
 		}
-		if strings.TrimSpace(lines[i]) != "" {
+		if row == "" {
+			hasBlankCont = true
+			continue
+		}
+		allDimOK = false
+		hasNonDimCont = true
+	}
+	if allDimOK && anyDim {
+		return true
+	}
+	// Built-in placeholder wrapped across multiple rows when dimRows is nil/empty
+	// or cell 0 uses non-faint attributes (e.g. focused reverse-video cursor on
+	// an older ptyd). Reject empty line 1, dim line 1 + non-dim continuation,
+	// blank continuation rows (Shift+Enter), or extra trailing user lines.
+	if trimmed == "" || (promptDim && hasNonDimCont) || hasBlankCont {
+		return false
+	}
+	return isClaudeJoinedPlaceholderRows(lines, prompt, end, trimmed, sideBordered)
+}
+
+func hasLeadingBoxEdge(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "│") || strings.HasPrefix(trimmed, "┃")
+}
+
+func claudeBoxRowText(s string, sideBordered, stripLeading bool) string {
+	if sideBordered {
+		return stripSuggestionRowBorders(s, stripLeading)
+	}
+	return strings.TrimSpace(s)
+}
+
+func isClosedTryPlaceholder(trimmed string) bool {
+	for _, pair := range [4][2]string{
+		{`try "`, `"`},
+		{"try “", "”"},
+		{"try '", "'"},
+		{"try ‘", "’"},
+	} {
+		if hasPrefixFoldASCII(trimmed, pair[0]) {
+			return strings.Contains(trimmed[len(pair[0]):], pair[1])
+		}
+	}
+	return false
+}
+
+func isCompleteClaudePlaceholder(trimmed string) bool {
+	if isClosedTryPlaceholder(trimmed) {
+		return true
+	}
+	return equalFoldASCII(trimmed, "press up to edit queued messages") ||
+		equalFoldASCII(trimmed, "press up to edit queued messages, enter to send them now") ||
+		equalFoldASCII(trimmed, "press up to select a queued message, then enter to edit it") ||
+		equalFoldASCII(trimmed, "press up to select a queued message to edit, or enter to send them now") ||
+		equalFoldASCII(trimmed, "press enter to edit the selected message") ||
+		equalFoldASCII(trimmed, "taking your message back") ||
+		equalFoldASCII(trimmed, "taking your message back...") ||
+		equalFoldASCII(trimmed, "taking your message back…")
+}
+
+func hasPrefixOrIsPrefixFoldASCII(s, lowerPrefix string) bool {
+	n := min(len(s), len(lowerPrefix))
+	for i := 0; i < n; i++ {
+		if toLowerASCII(s[i]) != lowerPrefix[i] {
 			return false
 		}
 	}
-	return anyDim
+	return n > 0
+}
+
+func mayStartClaudePlaceholder(trimmed string) bool {
+	return hasPrefixOrIsPrefixFoldASCII(trimmed, "press ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "taking ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "try ") ||
+		hasPrefixOrIsPrefixFoldASCII(trimmed, "message @")
+}
+
+func isClaudeJoinedPlaceholderRows(lines []string, prompt, end int, trimmed string, sideBordered bool) bool {
+	if !mayStartClaudePlaceholder(trimmed) {
+		return false
+	}
+	var b strings.Builder
+	b.WriteString(trimmed)
+	for i := prompt + 1; i < end; i++ {
+		row := claudeBoxRowText(lines[i], sideBordered, true)
+		if row == "" {
+			continue
+		}
+		if isCompleteClaudePlaceholder(b.String()) {
+			return false
+		}
+		b.WriteByte(' ')
+		b.WriteString(row)
+	}
+	return isClaudeEmptyPlaceholder(b.String())
 }
 
 func codexInputBoxBounds(lines []string) (prompt, end int, ok bool) {
@@ -591,10 +710,57 @@ func isTopBoxBorder(row string) bool {
 	if row == "" {
 		return false
 	}
-	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") {
+	if ruleRow(row) || (utf8.RuneCountInString(row) >= 10 && strings.Trim(row, "─━") == "") || isLabeledTopRule(row) {
 		return true
 	}
 	return strings.HasPrefix(row, "╭") && strings.HasSuffix(row, "╮") && strings.Trim(row, "╭╮─") == ""
+}
+
+// isLabeledTopRule recognises Claude Code's top input border with an inline
+// right-aligned mode label (e.g. "──────────...───ultracode─"): at least 10
+// leading ─/━ runes, a non-empty no-space mode label, and 1..4 trailing ─/━
+// runes. Zero-alloc for hot composer screen checks.
+func isLabeledTopRule(row string) bool {
+	lead, pos := 0, 0
+	for pos < len(row) {
+		r, size := utf8.DecodeRuneInString(row[pos:])
+		if r != '─' && r != '━' {
+			break
+		}
+		lead++
+		pos += size
+	}
+	if lead < 10 || pos >= len(row) {
+		return false
+	}
+	trail, end := 0, len(row)
+	for end > pos {
+		r, size := utf8.DecodeLastRuneInString(row[:end])
+		if r != '─' && r != '━' {
+			break
+		}
+		trail++
+		end -= size
+	}
+	if trail == 0 || trail > 4 || end <= pos {
+		return false
+	}
+	labelRunes := 0
+	for i := pos; i < end; {
+		r, size := utf8.DecodeRuneInString(row[i:end])
+		if r == '─' || r == '━' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' || r == ':' || r == '/' || r == '+') {
+			return false
+		}
+		labelRunes++
+		if labelRunes > 32 {
+			return false
+		}
+		i += size
+	}
+	return labelRunes > 0
 }
 
 var (
@@ -647,6 +813,24 @@ func equalFoldASCII(s, lower string) bool {
 
 func isCodexEmptyPlaceholder(trimmed string) bool {
 	return equalFoldASCII(trimmed, "ask codex to do anything") || equalFoldASCII(trimmed, "ask codex anything")
+}
+
+func isClaudeEmptyPlaceholder(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if hasPrefixFoldASCII(trimmed, "press up to edit queued messages") ||
+		hasPrefixFoldASCII(trimmed, "press up to select a queued message") ||
+		hasPrefixFoldASCII(trimmed, "press enter to edit the selected message") ||
+		hasPrefixFoldASCII(trimmed, "taking your message back") ||
+		hasPrefixFoldASCII(trimmed, `try "`) ||
+		hasPrefixFoldASCII(trimmed, "try “") ||
+		hasPrefixFoldASCII(trimmed, "try '") ||
+		hasPrefixFoldASCII(trimmed, "try ‘") {
+		return true
+	}
+	return hasPrefixFoldASCII(trimmed, "message @") &&
+		(strings.HasSuffix(trimmed, "…") || strings.HasSuffix(trimmed, "..."))
 }
 
 func hasPrefixFoldASCII(s, lowerPrefix string) bool {
@@ -715,15 +899,52 @@ func isCodexFooterRow(row string) bool {
 	return containsFoldASCII(row, "% left") || containsFoldASCII(row, "context left")
 }
 
+var (
+	claudeTokenCounterRe  = regexp.MustCompile(`(?i)(?:^|\(|·\s*)[↓↑]\s*\d[0-9.,kKmM]*\s+tokens?\b`)
+	claudeSpinnerVerbRe   = regexp.MustCompile(`^[✢✳✶✻✽]\s+[A-Za-z][A-Za-z0-9'’_-]*(?:\s+[A-Za-z][A-Za-z0-9'’_-]*){0,2}(?:…|\.\.\.)(?:\s|$)`)
+	claudeSpinnerClauseRe = regexp.MustCompile(`(?i)^[*·✢✳✶✻✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+[A-Za-z][A-Za-z0-9'’_-]*(?:\s+[A-Za-z][A-Za-z0-9'’_-]*){0,2}(?:…|\.\.\.)\s+\([^)]*(?:\b\d+[hms]\b|\bthinking\b|\btokens?\b|[↓↑]\s*\d)`)
+)
+
+func isClaudeSpinnerStatusRow(row string) bool {
+	s := strings.TrimSpace(row)
+	if s == "" {
+		return false
+	}
+	if (strings.ContainsRune(s, '↓') || strings.ContainsRune(s, '↑')) && containsFoldASCII(s, "token") {
+		if claudeTokenCounterRe.MatchString(s) {
+			return true
+		}
+	}
+	r, _ := utf8.DecodeRuneInString(s)
+	switch r {
+	case '✢', '✳', '✶', '✻', '✽':
+		if claudeSpinnerVerbRe.MatchString(s) {
+			return true
+		}
+		if strings.ContainsRune(s, '(') && claudeSpinnerClauseRe.MatchString(s) {
+			return true
+		}
+	case '*', '·', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏':
+		if strings.ContainsRune(s, '(') && claudeSpinnerClauseRe.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func isComposerStatusRow(row string) bool {
 	if row == "" {
 		return false
 	}
-	if isInterruptBanner(row) {
+	if isInterruptBanner(row) || isClaudeSpinnerStatusRow(row) {
 		return true
 	}
-	bulleted := strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ")
-	trimmed := strings.TrimLeft(row, "•●✻*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
+	s := strings.TrimSpace(row)
+	if s == "" {
+		return false
+	}
+	bulleted := strings.HasPrefix(s, "• ") || strings.HasPrefix(s, "● ")
+	trimmed := strings.TrimLeft(s, "•●✻*·✢✳✶✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
 	for _, p := range composerStatusPrefixes {
 		if hasPrefixFoldASCII(trimmed, p) {
 			return true
@@ -1074,6 +1295,10 @@ const (
 	// ("Switch model?" / "Yes, switch to <model>" focused / "No, go back"),
 	// safe to confirm with Enter after an explicit user-initiated model switch.
 	ModelSwitchPromptConfirmCache
+	// ModelSwitchPromptConfirmCacheYN is Claude Code's screen-reader mode
+	// cache-invalidation prompt ("y. Yes, switch to <model>" / "n. No, go back"
+	// / "Enter y/n:"), confirmed with "y\r".
+	ModelSwitchPromptConfirmCacheYN
 	// ModelSwitchPromptHookAsk is a PreModelSwitch hook explicitly asking for
 	// user confirmation; never bypassed automatically.
 	ModelSwitchPromptHookAsk
@@ -1081,6 +1306,378 @@ const (
 	// never confirmed automatically.
 	ModelSwitchPromptConsent
 )
+
+const (
+	nbspRune        = rune(0x00a0)
+	dialogTrimChars = " \t" + string(nbspRune) + "│┃"
+)
+
+func normalizeDialogLine(line string) string {
+	return strings.Join(strings.Fields(strings.Trim(line, dialogTrimChars)), " ")
+}
+
+func isModelSwitchReceipt(norm string) bool {
+	return containsFoldASCII(norm, "set model to") || containsFoldASCII(norm, "kept model")
+}
+
+func hasModelSwitchCacheNotice(text string) bool {
+	return containsFoldASCII(text, "cached for the current") ||
+		containsFoldASCII(text, "slower and use more tokens") ||
+		containsFoldASCII(text, "full history gets re-read")
+}
+
+func hasModelSwitchConfirmFooter(text string) bool {
+	return containsFoldASCII(text, "enter to confirm") ||
+		containsFoldASCII(text, "esc to cancel") ||
+		containsFoldASCII(text, "not answered yet") ||
+		containsFoldASCII(text, "enter y/n:")
+}
+
+func hasYNChoice(norm string, key byte, phrase string) bool {
+	rest := norm
+	if r, size := utf8.DecodeRuneInString(rest); size > 0 && (strings.ContainsRune(selectionMarks, r) || r == '>') {
+		rest = strings.TrimSpace(rest[size:])
+	}
+	prefix := string([]byte{key, '.', ' '}) + phrase
+	return len(rest) >= len(prefix) && equalFoldASCII(rest[:len(prefix)], prefix)
+}
+
+func hasClaudeUnnumberedSelectionRow(line string) bool {
+	trimmed := strings.TrimLeft(line, dialogTrimChars)
+	r, size := utf8.DecodeRuneInString(trimmed)
+	if size == 0 || (r != '❯' && r != '>') {
+		return false
+	}
+	rest := trimmed[size:]
+	if rest == "" {
+		return false
+	}
+	nr, _ := utf8.DecodeRuneInString(rest)
+	if nr != ' ' && nr != '\t' && nr != nbspRune {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return rest != "" && !numberedChoice(rest)
+}
+
+func isClaudePermissionWording(text string) bool {
+	return containsFoldASCII(text, "do you want to") ||
+		containsFoldASCII(text, "allow execution") ||
+		containsFoldASCII(text, "allow once")
+}
+
+// activeHidesPromptComposerBox validates that the rows between lastChoiceIdx
+// and a hidesPrompt:false composer box starting at promptIdx-1 contain only
+// blank lines and strict dialog footer lines (with an explicit confirmation
+// footer), and that the composer box itself is empty with no later prompt rows.
+func activeHidesPromptComposerBox(lines []string, lastChoiceIdx, promptIdx int) bool {
+	if lastChoiceIdx < 0 || promptIdx <= lastChoiceIdx+1 || !isTopBoxBorder(lines[promptIdx-1]) {
+		return false
+	}
+	boxStart := promptIdx - 1
+	var footerParts []string
+	for k := lastChoiceIdx + 1; k < boxStart; k++ {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := normalizeDialogLine(raw)
+		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(raw, trimmed) ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+			isTopBoxBorder(raw) || isBoxBorder(raw) || isDashedBorder(raw) ||
+			promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) {
+			return false
+		}
+		if !isDialogFooterContinuation(norm) && !containsFoldASCII(norm, "enter y/n:") {
+			return false
+		}
+		footerParts = append(footerParts, norm)
+	}
+	joinedFooter := strings.Join(footerParts, " ")
+	if len(footerParts) == 0 || len(footerParts) > 3 ||
+		isModelSwitchReceipt(joinedFooter) || isInterruptBanner(joinedFooter) ||
+		!hasModelSwitchConfirmFooter(joinedFooter) {
+		return false
+	}
+	boxSlice := lines[boxStart:]
+	if lastPromptRow("❯", boxSlice) != 1 || !ClaudeInputBoxEmptyWithDim(boxSlice, nil) {
+		return false
+	}
+	closeIdx := boxedDraftEnd("claude", boxSlice, 1)
+	if closeIdx < 0 {
+		return false
+	}
+	return !hasInvalidComposerBoxTail(boxSlice[closeIdx+1:])
+}
+
+func parseNumberedConsentOptionBlock(lines []string, minStart, optEnd int) (optStart int, options []string, ok bool) {
+	if optEnd < 1 || optEnd >= len(lines) {
+		return 0, nil, false
+	}
+	type numberedEntry struct {
+		num    int
+		marked bool
+		label  string
+		start  int
+	}
+	floor := max(minStart, optEnd-14)
+	var entries []numberedEntry
+	var cont []string
+	for k := optEnd; k >= floor; k-- {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedDivider(trimmed) || isClaudeTranscriptRow(raw, trimmed) {
+			break
+		}
+		norm := normalizeDialogLine(raw)
+		marked := hasLeadingSelectionMark(raw)
+		rest := norm
+		if marked {
+			if _, size := utf8.DecodeRuneInString(rest); size > 0 {
+				rest = strings.TrimSpace(rest[size:])
+			}
+		}
+		if numberedChoice(rest) {
+			dot := strings.IndexAny(rest, ".)")
+			if dot <= 0 || dot > 9 {
+				break
+			}
+			n := 0
+			for d := 0; d < dot; d++ {
+				if rest[d] < '0' || rest[d] > '9' {
+					n = -1
+					break
+				}
+				n = n*10 + int(rest[d]-'0')
+			}
+			if n < 0 {
+				break
+			}
+			label := strings.TrimSpace(rest[dot+1:])
+			for i := len(cont) - 1; i >= 0; i-- {
+				label += " " + cont[i]
+			}
+			cont = nil
+			entries = append(entries, numberedEntry{num: n, marked: marked, label: label, start: k})
+			continue
+		}
+		if strings.HasPrefix(raw, "     ") {
+			cont = append(cont, trimmed)
+			continue
+		}
+		break
+	}
+	if len(entries) < 2 || len(cont) > 0 {
+		return 0, nil, false
+	}
+	slices.Reverse(entries)
+	anyMarked := false
+	for i, e := range entries {
+		if i > 0 && e.num != entries[i-1].num+1 {
+			return 0, nil, false
+		}
+		anyMarked = anyMarked || e.marked
+		options = append(options, e.label)
+	}
+	if !anyMarked {
+		return 0, nil, false
+	}
+	return entries[0].start, options, true
+}
+
+func claudeUsageCreditsConsent(lines []string, winStart, lastNonBlank int) bool {
+	if menu, ok := ClaudeDialogMenu(lines); ok {
+		dialogText := menu.Prompt + " " + menu.Detail + " " + strings.Join(menu.Options, " ")
+		if isClaudePermissionWording(dialogText) {
+			return false
+		}
+		if containsFoldASCII(dialogText, "usage credits") {
+			return true
+		}
+		if !containsFoldASCII(menu.Prompt, "switch") {
+			return false
+		}
+	}
+
+	// Locate a hidesPrompt:false composer box below the dialog (ignoring any
+	// earlier composer box that has dialog rows below its closing border).
+	boxStart := -1
+	for i := lastNonBlank; i >= winStart; i-- {
+		if isTopBoxBorder(lines[i]) && i+1 <= lastNonBlank && promptRow("❯>", strings.TrimLeft(lines[i+1], dialogTrimChars)) {
+			end := boxedDraftEnd("claude", lines, i+1)
+			hasDialogBelow := false
+			if end >= 0 {
+				for k := end + 1; k <= lastNonBlank; k++ {
+					norm := normalizeDialogLine(lines[k])
+					if isDialogFooterLine(norm) || hasClaudeUnnumberedSelectionRow(lines[k]) || isSelectionChoiceRow(lines[k]) {
+						hasDialogBelow = true
+						break
+					}
+				}
+			}
+			if !hasDialogBelow {
+				boxStart = i
+			}
+			break
+		}
+	}
+
+	footerLimit := lastNonBlank
+	if boxStart >= 0 {
+		boxSlice := lines[boxStart:]
+		if lastPromptRow("❯", boxSlice) != 1 || !ClaudeInputBoxEmptyWithDim(boxSlice, nil) {
+			return false
+		}
+		closeIdx := boxedDraftEnd("claude", boxSlice, 1)
+		if closeIdx < 0 || hasInvalidComposerBoxTail(boxSlice[closeIdx+1:]) {
+			return false
+		}
+		footerLimit = boxStart - 1
+	}
+	if footerLimit < winStart+1 {
+		return false
+	}
+
+	// Locate a contiguous strict dialog footer block immediately above the
+	// composer box (or at the bottom of the screen).
+	footerStart := -1
+	var footerParts []string
+	for i := footerLimit; i >= max(winStart, footerLimit-5); i-- {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			if footerStart >= 0 {
+				break
+			}
+			continue
+		}
+		if hasClaudeUnnumberedSelectionRow(raw) || isSelectionChoiceRow(raw) {
+			break
+		}
+		norm := normalizeDialogLine(raw)
+		if isModelSwitchReceipt(norm) || isClaudeTranscriptRow(raw, trimmed) ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+			isTopBoxBorder(raw) || isBoxBorder(raw) || isDashedBorder(raw) {
+			break
+		}
+		if !isDialogFooterContinuation(norm) && !containsFoldASCII(norm, "enter y/n:") {
+			if footerStart < 0 && boxStart < 0 && isClaudeBottomStatusRow(trimmed) {
+				footerLimit = i - 1
+				continue
+			}
+			break
+		}
+		if len(footerParts) >= 3 {
+			break
+		}
+		footerParts = append([]string{norm}, footerParts...)
+		footerStart = i
+	}
+	hasExplicitFooter := footerStart >= 0 && hasModelSwitchConfirmFooter(strings.Join(footerParts, " "))
+	if boxStart >= 0 && !hasExplicitFooter {
+		return false
+	}
+
+	optEnd := footerLimit
+	if hasExplicitFooter {
+		optEnd = footerStart - 1
+	}
+	for optEnd >= winStart && strings.TrimSpace(lines[optEnd]) == "" {
+		optEnd--
+	}
+	if optEnd < winStart+1 {
+		return false
+	}
+
+	optStart, _, options, ok := parseUnnumberedOptionBlock(lines, winStart, optEnd)
+	if !ok {
+		optStart, options, ok = parseNumberedConsentOptionBlock(lines, winStart, optEnd)
+	}
+	if !ok {
+		return false
+	}
+
+	var tailParts []string
+	for i := optStart; i <= lastNonBlank; i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) || isClaudeTranscriptRow(lines[i], trimmed) {
+			return false
+		}
+		if norm := normalizeDialogLine(lines[i]); norm != "" {
+			if isModelSwitchReceipt(norm) {
+				return false
+			}
+			tailParts = append(tailParts, norm)
+		}
+	}
+	joinedTail := strings.Join(tailParts, " ")
+	if isModelSwitchReceipt(joinedTail) || isInterruptBanner(joinedTail) {
+		return false
+	}
+
+	// Collect the explicit consent dialog heading directly above optStart,
+	// stopping at any border, divider, transcript row, or prompt row.
+	maxBlanks := 0
+	if hasExplicitFooter {
+		maxBlanks = 2
+	}
+	var headingLines []string
+	blanks := 0
+	for k := optStart - 1; k >= max(winStart, optStart-10); k-- {
+		raw := lines[k]
+		trimmed := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
+		if trimmed == "" {
+			blanks++
+			if (len(headingLines) == 0 && blanks > 1) || (len(headingLines) > 0 && blanks > maxBlanks) {
+				break
+			}
+			continue
+		}
+		norm := normalizeDialogLine(raw)
+		if isDashedDivider(trimmed) || isBoxBorder(raw) || isTopBoxBorder(raw) ||
+			isClaudeTranscriptRow(raw, trimmed) || promptRow("❯>", strings.TrimLeft(raw, dialogTrimChars)) ||
+			isSelectionChoiceRow(raw) || isDialogFooterLine(norm) {
+			break
+		}
+		if isModelSwitchReceipt(norm) {
+			return false
+		}
+		headingLines = append([]string{norm}, headingLines...)
+	}
+	if len(headingLines) == 0 {
+		return false
+	}
+	headingText := strings.Join(headingLines, " ")
+	optionsText := strings.Join(options, " ")
+	if isClaudePermissionWording(headingText) || isClaudePermissionWording(optionsText) {
+		return false
+	}
+	hasCredits := containsFoldASCII(headingText, "usage credits") || containsFoldASCII(optionsText, "usage credits")
+	if !hasCredits {
+		return false
+	}
+	hasSwitchHeading := containsFoldASCII(headingText, "switch to ") ||
+		containsFoldASCII(headingText, "switch model?") ||
+		containsFoldASCII(headingText, "switch models?")
+	if hasExplicitFooter {
+		return hasSwitchHeading || containsFoldASCII(headingText, "usage credits")
+	}
+	return hasSwitchHeading
+}
+
+func leadingDialogIndent(raw string) int {
+	n := 0
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if r != ' ' && r != nbspRune {
+			break
+		}
+		n++
+		i += size
+	}
+	return n
+}
 
 // ClaudeModelSwitchPrompt inspects the active bottom dialog on a Claude Code
 // screen to distinguish the cache re-read confirmation dialog from hook asks,
@@ -1097,76 +1694,167 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 	if lastNonBlank < 0 {
 		return ModelSwitchPromptNone
 	}
-	winStart := max(0, lastNonBlank-22)
+	winStart := max(0, lastNonBlank-30)
 
 	// Locate the last "Switch model?" heading inside the bottom window.
 	titleIdx := -1
 	for i := lastNonBlank; i >= winStart; i-- {
-		if containsFoldASCII(lines[i], "switch model?") {
+		if containsFoldASCII(normalizeDialogLine(lines[i]), "switch model?") {
 			titleIdx = i
 			break
 		}
 	}
 	if titleIdx < 0 {
 		// Check for Claude Code's usage-credits consent dialog when switching to
-		// an overage/credits-gated model.
-		hasCredits, hasChoice := false, false
-		for i := winStart; i <= lastNonBlank; i++ {
-			if containsFoldASCII(lines[i], "usage credits") {
-				hasCredits = true
-			}
-			if isSelectionChoiceRow(lines[i]) || containsFoldASCII(lines[i], "enter to confirm") {
-				hasChoice = true
-			}
-		}
-		if hasCredits && hasChoice {
+		// an overage/credits-gated model (including Kxn hideIndexes:true menus
+		// and Ph.drops() "Not answered yet" footers).
+		if claudeUsageCreditsConsent(lines, winStart, lastNonBlank) {
 			return ModelSwitchPromptConsent
 		}
 		return ModelSwitchPromptNone
 	}
 
-	// Only inspect lines from the dialog heading down to the bottom of the screen.
-	var hasYes, yesFocused, hasNo, noFocused, hasHookAsk, hasCredits, hasCacheNotice, hasConfirmFooter bool
+	// Any model-switch receipt after titleIdx means the dialog was already
+	// answered and is now stale scrollback.
+	var tailParts []string
+	for i := titleIdx + 1; i <= lastNonBlank; i++ {
+		if norm := normalizeDialogLine(lines[i]); norm != "" {
+			if isModelSwitchReceipt(norm) {
+				return ModelSwitchPromptNone
+			}
+			tailParts = append(tailParts, norm)
+		}
+	}
+	if isModelSwitchReceipt(strings.Join(tailParts, " ")) {
+		return ModelSwitchPromptNone
+	}
+
+	// Only inspect lines from the dialog heading down to the bottom of the screen
+	// (stopping at an active hidesPrompt:false composer box below the footer).
+	var hasYes, yesFocused, hasNo, noFocused bool
+	var hasYNYes, hasYNNo, hasYNPrompt bool
+	var hasHookAsk, hasCredits, hasCacheNotice, hasConfirmFooter bool
+	var dialogParts []string
+	lastChoiceIdx := -1
+	choicesClosed := false
+	hasNumberedChoice := false
+	promptBelowIdx := -1
 	for i := titleIdx; i <= lastNonBlank; i++ {
 		line := lines[i]
 		trimmed := strings.TrimSpace(line)
-		// If an empty prompt row appears below the choices, the dialog is stale scrollback.
-		if i > titleIdx && hasYes && hasNo && promptRow("❯", line) {
+		norm := normalizeDialogLine(line)
+		// If a prompt row appears below the choices (or inside a composer box),
+		// stop collecting dialog body and validate the hidesPrompt:false footer
+		// and empty composer box below.
+		if i > titleIdx && promptRow("❯>", strings.TrimLeft(line, dialogTrimChars)) &&
+			(isTopBoxBorder(lines[i-1]) || (hasYes && hasNo) || (hasYNYes && hasYNNo) ||
+				(lastChoiceIdx >= 0 && choicesClosed) || hasNumberedChoice) {
+			promptBelowIdx = i
+			break
+		}
+		if i > titleIdx && (isClaudeTranscriptRow(line, trimmed) ||
+			isInterruptBanner(trimmed) ||
+			isComposerStatusRow(trimmed)) {
 			return ModelSwitchPromptNone
 		}
-		if containsFoldASCII(trimmed, "do you want to") || containsFoldASCII(trimmed, "allow execution") || containsFoldASCII(trimmed, "allow once") {
+		if isClaudePermissionWording(norm) {
 			return ModelSwitchPromptNone
 		}
-		if containsFoldASCII(trimmed, "premodelswitch") {
+		if containsFoldASCII(norm, "premodelswitch") {
 			hasHookAsk = true
 		}
-		if containsFoldASCII(trimmed, "usage credits") {
+		if containsFoldASCII(norm, "usage credits") {
 			hasCredits = true
 		}
-		if containsFoldASCII(trimmed, "cached for the current") || containsFoldASCII(trimmed, "slower and use more tokens") || containsFoldASCII(trimmed, "full history gets re-read") {
+		if hasModelSwitchCacheNotice(norm) {
 			hasCacheNotice = true
 		}
-		if containsFoldASCII(trimmed, "enter to confirm") || containsFoldASCII(trimmed, "esc to cancel") {
+		if hasModelSwitchConfirmFooter(norm) {
 			hasConfirmFooter = true
 		}
-		if containsFoldASCII(trimmed, "yes, switch to") {
+		if containsFoldASCII(norm, "enter y/n:") {
+			hasYNPrompt = true
+			hasConfirmFooter = true
+		}
+		isChoice := false
+		if hasYNChoice(norm, 'y', "yes, switch to") {
+			hasYNYes = true
+			isChoice = true
+		}
+		if hasYNChoice(norm, 'n', "no, go back") {
+			hasYNNo = true
+			isChoice = true
+		}
+		if containsFoldASCII(norm, "yes, switch to") {
 			hasYes = true
+			isChoice = true
 			if hasLeadingSelectionMark(line) {
 				yesFocused = true
 			}
 		}
-		if containsFoldASCII(trimmed, "no, go back") {
+		if containsFoldASCII(norm, "no, go back") {
 			hasNo = true
+			isChoice = true
 			if hasLeadingSelectionMark(line) {
 				noFocused = true
 			}
 		}
+		if !isChoice && !choicesClosed && !(hasYes && hasNo) && !(hasYNYes && hasYNNo) &&
+			(isSelectionChoiceRow(line) || claudeMenuOption.MatchString(trimmed)) {
+			isChoice = true
+		}
+		if isChoice {
+			if isSelectionChoiceRow(line) || claudeMenuOption.MatchString(trimmed) {
+				hasNumberedChoice = true
+			}
+			lastChoiceIdx = i
+			choicesClosed = false
+		} else if lastChoiceIdx == i-1 && !choicesClosed && norm != "" && strings.HasPrefix(line, "     ") &&
+			!isDialogFooterContinuation(norm) && !containsFoldASCII(norm, "enter y/n:") {
+			lastChoiceIdx = i
+		} else if lastChoiceIdx >= 0 && trimmed != "" {
+			choicesClosed = true
+		}
+		if norm != "" && !isTopBoxBorder(line) && !isBoxBorder(line) {
+			dialogParts = append(dialogParts, norm)
+		}
 	}
-	if hasCredits {
+	if promptBelowIdx >= 0 {
+		if lastChoiceIdx < 0 || !activeHidesPromptComposerBox(lines, lastChoiceIdx, promptBelowIdx) {
+			if claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank) {
+				return ModelSwitchPromptConsent
+			}
+			return ModelSwitchPromptNone
+		}
+	}
+	joined := strings.Join(dialogParts, " ")
+	if isClaudePermissionWording(joined) || isInterruptBanner(joined) {
+		return ModelSwitchPromptNone
+	}
+	if containsFoldASCII(joined, "premodelswitch") {
+		hasHookAsk = true
+	}
+	if containsFoldASCII(joined, "usage credits") {
+		hasCredits = true
+	}
+	if hasModelSwitchCacheNotice(joined) {
+		hasCacheNotice = true
+	}
+	if hasModelSwitchConfirmFooter(joined) {
+		hasConfirmFooter = true
+	}
+	if containsFoldASCII(joined, "enter y/n:") {
+		hasYNPrompt = true
+		hasConfirmFooter = true
+	}
+	if hasCredits && ((hasYes && hasNo) || (hasYNYes && hasYNNo && hasYNPrompt) || claudeUsageCreditsConsent(lines, titleIdx, lastNonBlank)) {
 		return ModelSwitchPromptConsent
 	}
 	if hasHookAsk && (hasYes || hasNo) {
 		return ModelSwitchPromptHookAsk
+	}
+	if hasYNYes && hasYNNo && hasYNPrompt && !noFocused {
+		return ModelSwitchPromptConfirmCacheYN
 	}
 	if hasYes && hasNo && yesFocused && !noFocused && (hasCacheNotice || hasConfirmFooter) {
 		return ModelSwitchPromptConfirmCache
@@ -1175,9 +1863,23 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 }
 
 func hasLeadingSelectionMark(line string) bool {
-	trimmed := strings.TrimLeft(line, " \t│┃")
+	trimmed := strings.TrimLeft(line, dialogTrimChars)
 	r, size := utf8.DecodeRuneInString(trimmed)
-	return size > 0 && strings.ContainsRune(selectionMarks, r)
+	if size == 0 {
+		return false
+	}
+	if strings.ContainsRune(selectionMarks, r) {
+		return true
+	}
+	if r == '>' {
+		rest := trimmed[size:]
+		if rest == "" {
+			return false
+		}
+		nr, _ := utf8.DecodeRuneInString(rest)
+		return nr == ' ' || nr == '\t' || nr == nbspRune || (nr >= '0' && nr <= '9')
+	}
+	return false
 }
 
 func isGeminiTopEdge(line string) bool {
@@ -1347,7 +2049,9 @@ func lineVisualWidth(line string) int {
 // terminal soft-wrap continuation of lines[i-1] (e.g. a long single-line paste
 // wrapping at column 0 in a raw/hosted terminal without gutter indentation).
 func isSoftWrappedDraftRow(engine, prevLine, line, row, trimmedPrompt string) bool {
-	if trimmedPrompt == "" || (engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt)) {
+	if trimmedPrompt == "" ||
+		(engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt)) ||
+		(engine == "claude" && isClaudeEmptyPlaceholder(trimmedPrompt)) {
 		return false
 	}
 	if isClaudeTranscriptRow(line, row) || strings.HasPrefix(row, "• ") || strings.HasPrefix(row, "● ") {
@@ -1378,7 +2082,8 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 		return false
 	}
 	_, afterPrompt, _ := strings.Cut(lines[prompt], markerStr)
-	trimmedPrompt := strings.TrimSpace(afterPrompt)
+	sideBordered := engine == "claude" && hasLeadingBoxEdge(lines[prompt])
+	trimmedPrompt := claudeBoxRowText(afterPrompt, sideBordered, false)
 	if y == prompt {
 		col := promptVisualCol(marker, lines[prompt])
 		if x <= col+2 {
@@ -1393,6 +2098,19 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 		if engine == "codex" && isCodexEmptyPlaceholder(trimmedPrompt) {
 			return false
 		}
+		if engine == "claude" {
+			if _, end, ok := claudeInputBoxBounds(lines); ok {
+				if end == prompt+1 {
+					if isClaudeEmptyPlaceholder(trimmedPrompt) {
+						return false
+					}
+				} else if ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+					return false
+				}
+			} else if isClaudeEmptyPlaceholder(trimmedPrompt) {
+				return false
+			}
+		}
 		return true
 	}
 	// Continuation rows: indented (or soft-wrapped) non-border/non-footer text,
@@ -1400,10 +2118,11 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 	if y-prompt > 10 {
 		return false
 	}
-	allDim := slices.Contains(dimRows, prompt) || trimmedPrompt == ""
+	promptDim := slices.Contains(dimRows, prompt)
+	allDim := promptDim || trimmedPrompt == ""
 	for i := prompt + 1; i <= y; i++ {
 		line := lines[i]
-		row := strings.TrimSpace(line)
+		row := claudeBoxRowText(line, sideBordered, true)
 		if row == "" || isBoxBorder(row) || isTopBoxBorder(row) || isDashedBorder(row) ||
 			isCodexFooterRow(row) || isComposerStatusRow(row) || isModalOverlayHint(row) ||
 			isSelectionChoiceRow(line) ||
@@ -1418,5 +2137,219 @@ func composerDraft(engine string, lines []string, x, y int, cursorHidden bool, d
 	if allDim {
 		return false
 	}
+	if engine == "claude" {
+		if _, _, ok := claudeInputBoxBounds(lines); ok {
+			if ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+				return false
+			}
+		} else if trimmedPrompt != "" && !promptDim && isClaudeJoinedPlaceholderRows(lines, prompt, y+1, trimmedPrompt, sideBordered) {
+			return false
+		}
+	}
 	return true
+}
+
+const maxPromptSuggestionRunes = 200
+
+var staticPromptPlaceholderPrefixes = []string{
+	`try "`,
+	`try “`,
+	`try '`,
+	`try ‘`,
+	"press up to edit queued messages",
+	"press up to select a queued message",
+	"press enter to edit the selected message",
+	"press enter to edit",
+	"taking your message back",
+	"message @",
+	"type your message",
+	"write a message",
+	"ask anything",
+	"ask claude",
+	"ask codex",
+	"? for shortcuts",
+	"tab to accept",
+	"↵ send",
+	"⏎ send",
+	"enter to send",
+	"esc to cancel",
+	"esc to interrupt",
+}
+
+var trailingPromptHints = []string{
+	"tab to accept · ↵ send",
+	"tab to accept · ⏎ send",
+	"tab to accept · enter to send",
+	"tab to accept",
+	"↵ send",
+	"⏎ send",
+	"enter to send",
+}
+
+// PromptSuggestion extracts a dim ghost prompt suggestion from an idle, empty
+// Claude Code or Codex input box, returning "" when no dynamic suggestion is
+// shown, the box contains a user draft, a turn/dialog is active, or the ghost
+// text is a static non-suggestion placeholder.
+func PromptSuggestion(engine string, lines []string, dimRows []int) string {
+	var (
+		resolvedEngine string
+		marker         string
+		prompt, end    int
+		ok             bool
+	)
+	switch engine {
+	case "claude", "":
+		if !ClaudeInputBoxEmptyWithDim(lines, dimRows) {
+			return ""
+		}
+		prompt, end, ok = claudeInputBoxBounds(lines)
+		resolvedEngine, marker = "claude", "❯"
+	case "codex":
+		if !CodexInputBoxEmptyWithDim(lines, dimRows) {
+			return ""
+		}
+		prompt, end, ok = codexInputBoxBounds(lines)
+		resolvedEngine, marker = "codex", "›"
+	default:
+		return ""
+	}
+	if !ok || !slices.Contains(dimRows, prompt) {
+		return ""
+	}
+	if ComposerBusy(resolvedEngine, lines) {
+		return ""
+	}
+	_, afterPrompt, found := strings.Cut(lines[prompt], marker)
+	if !found {
+		return ""
+	}
+	joined := stripTrailingPromptHint(stripSuggestionRowBorders(afterPrompt, false))
+	for i := prompt + 1; i < end; i++ {
+		if !slices.Contains(dimRows, i) {
+			continue
+		}
+		chunk := stripTrailingPromptHint(stripSuggestionRowBorders(lines[i], true))
+		if chunk == "" {
+			continue
+		}
+		joined = joinWrappedSuggestion(joined, chunk)
+	}
+	text := collapseSuggestionWhitespace(joined)
+	if text == "" || utf8.RuneCountInString(text) > maxPromptSuggestionRunes {
+		return ""
+	}
+	if isStaticPromptPlaceholder(text) {
+		return ""
+	}
+	return text
+}
+
+func stripSuggestionRowBorders(s string, stripLeading bool) string {
+	s = strings.TrimSpace(s)
+	if stripLeading {
+		if strings.HasPrefix(s, "│") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "│"))
+		} else if strings.HasPrefix(s, "┃") {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "┃"))
+		}
+	}
+	if strings.HasSuffix(s, "│") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "│"))
+	} else if strings.HasSuffix(s, "┃") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "┃"))
+	}
+	return s
+}
+
+func hasSuffixFoldASCII(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+	off := len(s) - len(lowerSuffix)
+	for i := 0; i < len(lowerSuffix); i++ {
+		if toLowerASCII(s[off+i]) != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stripTrailingPromptHint(s string) string {
+	s = strings.TrimSpace(s)
+	for s != "" {
+		matched := ""
+		for _, hint := range trailingPromptHints {
+			if hasSuffixFoldASCII(s, hint) {
+				matched = hint
+				break
+			}
+		}
+		if matched == "" {
+			return s
+		}
+		prefix := s[:len(s)-len(matched)]
+		if prefix == "" {
+			return ""
+		}
+		spaces := 0
+		i := len(prefix)
+		for i > 0 {
+			r, size := utf8.DecodeLastRuneInString(prefix[:i])
+			if r != ' ' && r != ' ' {
+				break
+			}
+			spaces++
+			i -= size
+		}
+		if spaces < 2 {
+			return s
+		}
+		s = strings.TrimSpace(prefix[:i])
+	}
+	return ""
+}
+
+func joinWrappedSuggestion(prev, next string) string {
+	if prev == "" {
+		return next
+	}
+	if next == "" {
+		return prev
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(prev)
+	firstRune, _ := utf8.DecodeRuneInString(next)
+	if lastRune == '-' || lastRune == '/' || runeVisualWidth(lastRune) == 2 || runeVisualWidth(firstRune) == 2 {
+		return prev + next
+	}
+	return prev + " " + next
+}
+
+func collapseSuggestionWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	return b.String()
+}
+
+func isStaticPromptPlaceholder(text string) bool {
+	if isCodexEmptyPlaceholder(text) || isClaudeEmptyPlaceholder(text) {
+		return true
+	}
+	for _, prefix := range staticPromptPlaceholderPrefixes {
+		if hasPrefixFoldASCII(text, prefix) {
+			return true
+		}
+	}
+	return false
 }

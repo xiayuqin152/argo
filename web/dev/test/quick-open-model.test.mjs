@@ -196,10 +196,15 @@ test('WPBV-02: bounded-heap rankFiles matches reference full-sort across ASCII, 
   // Verify 20,000-file rankFiles('s', ...) stays fast well within one 60fps frame.
   const big = Array.from({ length: 20000 }, (_, i) => entryOfSorted(`/repo/pkg${i % 50}/sub${i % 20}/svc${i % 100}/file_${i}.ts`, sorted, prefixes));
   for (let w = 0; w < 3; w++) rankFiles('s', big);
-  const t0 = performance.now();
-  const res = rankFiles('s', big);
-  const dt = performance.now() - t0;
-  assert.equal(res.total, 20000);
-  assert.equal(res.items.length, 100);
-  assert.ok(dt < 12, `20k rankFiles('s') should stay well below 16ms frame budget, got ${dt.toFixed(2)}ms`);
+  // Use a median so a single preemption by another Node test does not
+  // stand in for the cost of scoring every keypress.
+  const samples = Array.from({ length: 7 }, () => {
+    const t0 = performance.now();
+    const res = rankFiles('s', big);
+    const elapsed = performance.now() - t0;
+    assert.equal(res.total, 20000);
+    assert.equal(res.items.length, 100);
+    return elapsed;
+  }).sort((a,b) => a - b);
+  assert.ok(samples[3] < 12, `20k rankFiles('s') should stay below 12ms, median was ${samples[3].toFixed(2)}ms`);
 });

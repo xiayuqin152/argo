@@ -55,7 +55,7 @@ export function trackFields(root) {
   const base = new Map(); // field → baseline value
   const touched = new Set();
   for (const el of fieldsOf(root)) base.set(el, valueOf(el));
-  const field = (t) => (t && base.has(t) ? t : fieldsOf(root).includes(t) ? t : null);
+  const field = (t) => (t && !t.closest?.('[data-draft="off"]') && (base.has(t) || fieldsOf(root).includes(t)) ? t : null);
   const rebase = (e) => {
     const el = field(e.target);
     if (el && !touched.has(el)) base.set(el, valueOf(el));
@@ -68,7 +68,7 @@ export function trackFields(root) {
   };
   const on = [['focusin', rebase], ['pointerdown', rebase], ['input', touch], ['change', touch]];
   for (const [t, fn] of on) root.addEventListener(t, fn, true);
-  const changed = () => [...touched].filter((el) => el.isConnected !== false && root.contains(el) && valueOf(el) !== base.get(el));
+  const changed = () => [...touched].filter((el) => el.isConnected !== false && root.contains(el) && !el.closest?.('[data-draft="off"]') && valueOf(el) !== base.get(el));
   return {
     dirty: () => changed().length > 0,
     changes() {

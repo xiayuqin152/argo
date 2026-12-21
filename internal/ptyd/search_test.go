@@ -201,6 +201,20 @@ func TestAltScreenModesAtOffset(t *testing.T) {
 	}
 }
 
+func TestSearchPreservesExplicitWorkspace(t *testing.T) {
+	s := &Server{terms: map[string]*terminal{}}
+	for _, meta := range []Info{{ID: "unbound", External: true}, {ID: "bound", External: true, WS: "A"}, {ID: "local"}} {
+		term := newTestTerminal(nil, meta, 1024)
+		term.replay.Write([]byte("match\r\n"))
+		s.terms[meta.ID] = term
+	}
+	// The directory snapshot predates an explicit binding on reconnect.
+	r := s.search(t.Context(), Request{WS: "B", IncludeIDs: []string{"unbound", "bound", "local"}, Query: "match"})
+	if !r.OK || len(r.Search) != 1 || r.Search[0].ID != "unbound" || r.Search[0].WS != "B" {
+		t.Fatalf("stale search scope: %+v", r)
+	}
+}
+
 func TestServerSearchFilteringExitedAndAlt(t *testing.T) {
 	t.Parallel()
 	c, _ := startDaemon(t)

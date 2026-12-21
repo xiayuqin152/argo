@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // UD-01: a private daemon/registry/transcript and Chromium or WebKit
 // (--engine, default chromium). The initial page does not subscribe; expanding
-// the sidebar group observes external sessions, opening a row reads a
+// the command opens an external terminal list, opening a row reads a
 // transcript, and an occupied resume cannot stop its CLI. F2 (uxload1): a row
 // bubbling to the front reorders the list in place and keeps the user's row
 // where it was on screen.
@@ -36,14 +36,8 @@ fs.mkdirSync(config, { recursive: true });
 fs.writeFileSync(`${runtime}/bin/fake-cc`, '#!/bin/sh\nif [ "$1" = --version ]; then echo "2.1.289 (Claude Code)"; exit; fi\nexec sleep 600\n', { mode: 0o700 });
 fs.writeFileSync(`${config}/config.json`, JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, ext: false, profiles: [{ name: 'Fixture Claude', command: 'fake-cc', engine: 'claude' }] }), { mode: 0o600 });
 fs.writeFileSync(`${runtime}/bin/tmux`, '#!/bin/sh\nprintf "fixture.2.1\\n"\n', { mode: 0o700 });
-// This scenario never launches rg or VSCode. Satisfy their readiness probes
-// with private placeholders so the real daemon never downloads optional tools.
+// Use the private placeholder for the unused rg dependency.
 fs.writeFileSync(`${runtime}/bin/rg`, `#!/bin/sh\nexit 0\n`, { mode: 0o700 });
-const vscodeInstall = `${env.XDG_DATA_HOME}/loom/vscode/openvscode-server-v1.109.5-linux-x64`;
-for (const [file, mode] of [[`${vscodeInstall}/bin/openvscode-server`, 0o700], [`${vscodeInstall}/node`, 0o700], [`${vscodeInstall}/out/server-main.js`, 0o600]]) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '# fixture only: optional editor is not exercised\n', { mode });
-}
 const token = 'c'.repeat(64), tokenFile = `${runtime}/token`;
 fs.writeFileSync(tokenFile, token, { mode: 0o600 });
 const port = await freePort(), base = `http://127.0.0.1:${port}`, socket = `${env.XDG_STATE_HOME}/loom/ptyd-v1.sock`;
@@ -177,14 +171,14 @@ try {
   ` });
   await page.send('Page.navigate', { url: `${base}/?t=${token}` });
   const ev = (js) => page.evaluate(js);
-  await wait(() => ev(`document.documentElement.dataset.ready === '1' && document.querySelector('.external-sessions')`), 'page ready');
+  await wait(() => ev(`document.documentElement.dataset.ready === '1' && !!window.loom`), 'page ready');
   await sleep(300);
-  ok(await ev(`!document.querySelector('.external-sessions').open && externalFrames.length === 0`), 'default collapsed: no external subscription');
+  ok(await ev(`!document.querySelector('.external-sessions') && externalFrames.length === 0`), 'no sidebar entry or external subscription on startup');
   ok((await api('GET', '/api/terminals')).length === 0, 'default view starts no terminal');
-  await ev(`document.querySelector('.external-sessions > summary').click()`);
+  await ev(`window.loom.command('externalSessions')`);
   const row = `.external-session-row[data-session="${id}"]`;
   await wait(() => ev(`!!document.querySelector(${JSON.stringify(row)})`), 'external row');
-  ok(await ev(`externalFrames.filter((m) => m.type === 'subscribe').length === 1`), 'expanding subscribes once');
+  ok(await ev(`externalFrames.filter((m) => m.type === 'subscribe').length === 1`), 'opening the command subscribes once');
   ok(await ev(`document.querySelector(${JSON.stringify(row)}).dataset.key.startsWith('self\0external\0')`), 'row identity includes host');
   ok(await ev(`document.querySelector(${JSON.stringify(row)}).textContent.includes('运行中')`), 'busy row displays CLI, directory and state');
   ok(await ev(`/tmux:(fixture\.2\.1|4\.%9)/.test(document.querySelector(${JSON.stringify(row)}).textContent)`), 'private tmux environment displays its pane identity (name or numeric socket fallback)');
@@ -220,7 +214,7 @@ try {
 
   const cachedAttention = await api('GET', '/api/attention');
   const cachedAgent = cachedAttention.agents.find((a) => a.run === `external:${JSON.stringify(['claude', secondary[0].id])}`);
-  ok(cachedAgent?.cacheTokens === 412000 && cachedAgent?.cacheTTLSeconds === 300 && cachedAgent.cacheExpiresAt === cacheUntil, 'needs-you snapshot carries inferred expiry and input size');
+  ok(cachedAgent?.cacheTokens === 412000 && cachedAgent?.cacheTTLSeconds === 300 && Date.parse(cachedAgent.cacheExpiresAt) === Date.parse(cacheUntil), 'needs-you snapshot carries inferred expiry and input size');
   await ev(`window.keptExternalRow = document.querySelector(${JSON.stringify(row)}); keptExternalRow.click()`);
   await wait(() => ev(`document.querySelector('.session-view-pane')?.textContent.includes('EXTERNAL_TRANSCRIPT_VISIBLE')`), 'read-only transcript');
   ok(await ev(`document.querySelector('.session-view-pane').textContent.includes('其他会话 · 只读') && !document.querySelector('.session-view-pane textarea, .session-view-pane input')`), 'row opens read-only transcript without an input');
@@ -243,7 +237,7 @@ try {
   ok(again.waiting.find((q) => q.run === run)?.questionID === question.questionID, 'same waiting question retains notification identity');
   register(undefined);
   await wait(() => ev(`document.querySelector(${JSON.stringify(row)})?.dataset.state === 'unknown'`), 'unreported state');
-  ok(await ev(`keptExternalRow.textContent.includes('状态未知') && !document.querySelector('.external-sessions > summary').textContent.includes('运行中')`), 'unreported state stays unknown and does not inflate the busy count');
+  ok(await ev(`keptExternalRow.textContent.includes('状态未知') && !document.querySelector('.external-head').textContent.includes('运行中')`), 'unreported state stays unknown and does not inflate the busy count');
   const unknown = await api('GET', '/api/attention');
   ok(unknown.agents.find((a) => a.run === run)?.state === 'unknown' && !unknown.waiting.some((q) => q.run === run) && unknown.working === 0, 'sidebar and notification agree on unknown state without keep-awake');
   // F2 (uxload1): a sooner cache expiry moves its live session to the front.
@@ -357,19 +351,19 @@ try {
   ok(!processStart(outside.pid), 'confirmed resume opens a new private terminal without reviving the exited process');
   const shot = await page.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(`${out}/external-sessions.png`, Buffer.from(shot.data, 'base64'));
-  await ev(`document.querySelector('.external-sessions > summary').click()`);
-  await wait(() => ev(`externalFrames.at(-1)?.type === 'unsubscribe'`), 'collapse unsubscribes');
+  await ev(`document.querySelector('.external-head button').click()`);
+  await wait(() => ev(`externalFrames.at(-1)?.type === 'unsubscribe'`), 'returning to history unsubscribes');
   const subscribed = await ev(`externalFrames.filter((m) => m.type === 'subscribe').length`);
   await sleep(1000);
-  ok(await ev(`externalFrames.filter((m) => m.type === 'subscribe').length === ${subscribed}`), 'collapsed group has no page polling timer');
+  ok(await ev(`externalFrames.filter((m) => m.type === 'subscribe').length === ${subscribed}`), 'history does not poll external sessions timer');
   // The real host bus closes and restores only this opt-in subscription on
   // page visibility changes; neither transition changes managed Agent state.
-  await ev(`document.querySelector('.external-sessions > summary').click()`);
+  await ev(`window.loom.command('externalSessions')`);
   await wait(() => ev(`externalFrames.at(-1)?.type === 'subscribe'`), 'reopen subscription');
   await ev(`Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange'));`);
   await wait(() => ev(`externalFrames.at(-1)?.type === 'unsubscribe'`), 'hidden page unsubscribes');
   await ev(`Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange'));`);
-  await wait(() => ev(`externalFrames.at(-1)?.type === 'subscribe'`), 'visible expanded page subscribes again');
+  await wait(() => ev(`externalFrames.at(-1)?.type === 'subscribe'`), 'visible external list subscribes again');
   ok(errors.length === 0, 'no JavaScript exceptions: ' + errors.join('\n'));
 } catch (e) {
   failed = e; console.error(e.stack || e);

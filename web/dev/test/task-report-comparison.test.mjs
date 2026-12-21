@@ -179,12 +179,12 @@ test('a manually opened comparison can finish while hidden without building DOM 
   let created = 0;
   const create = f.context.document.createElement;
   f.context.document.createElement = (...args) => { created++; return create(...args); };
-  f.p.el.offsetParent = null;
+  f.p.body.isConnected = false;
   const data = pair(); data.current.report.summary = 'HIDDEN_COMPARISON_RESULT';
   pending.resolve(data); await settle(); await settle();
   assert.equal(created, 0);
   assert.doesNotMatch(f.p.body.textContent, /HIDDEN_COMPARISON_RESULT/);
-  f.p.el.offsetParent = {}; f.p.ensureOpen(); await settle(); await settle();
+  f.p.body.isConnected = true; f.p.ensureOpen(); await settle(); await settle();
   assert.match(panel(f.p).textContent, /HIDDEN_COMPARISON_RESULT/);
   assert.equal(reads(f).length, 1);
 });

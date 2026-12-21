@@ -3,6 +3,7 @@ package notify
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -83,9 +84,11 @@ func outboxWriteService(t *testing.T, f *fakeEndpoint) (*Service, Options, Targe
 	}
 	s.mu.Lock()
 	tg := s.cfg.Targets[0]
-	s.stopWorkerLocked(tg.ID)
+	done := s.stopWorkerLocked(tg.ID)
 	s.mu.Unlock()
-	s.workers.Wait()
+	if done != nil {
+		<-done
+	}
 	return s, o, tg
 }
 
@@ -384,9 +387,11 @@ func TestOutboxBackupRestoreAcrossInstallations(t *testing.T) {
 	}
 	a.mu.Lock()
 	tg := a.cfg.Targets[0]
-	a.stopWorkerLocked(tg.ID)
+	done := a.stopWorkerLocked(tg.ID)
 	a.mu.Unlock()
-	a.workers.Wait()
+	if done != nil {
+		<-done
+	}
 	a.enqueue(tg, Message{Event: EventAgentQuestion, Title: "主机 A 的问题"})
 	old := a.History("", "", 0, time.Time{})
 	a.Close()
@@ -442,6 +447,79 @@ func outboxOptions(dir string, client *http.Client) Options {
 			return AgentInfo{WS: "ws1", WSName: "演示工作区", Run: run, Title: "完成登录页", Terminal: "term-" + run, Question: "要继续吗？"}, true
 		},
 		External: nil,
+	}
+}
+
+type agentNoticeTransport func(*http.Request) (*http.Response, error)
+
+func (f agentNoticeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAgentWaitingHistoryDoesNotNotifyAfterRestart(t *testing.T) {
+	var deliveries atomic.Int32
+	client := &http.Client{Transport: agentNoticeTransport(func(*http.Request) (*http.Response, error) {
+		deliveries.Add(1)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	first := newHarness(t, func(o *Options) { o.Client = client })
+	first.targets(t, "", target("http://127.0.0.1/hook", KindJSON, EventAgentQuestion))
+	q1 := first.now()
+	first.s.HandleAgentState("ws", "agent-a", "waiting", q1)
+	original := waitOutbox(t, first.s, 1, outboxSent)[0]
+	first.s.Close()
+
+	first.advance(time.Minute)
+	restarted, err := New(first.s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	for _, tc := range []struct {
+		run string
+		at  time.Time
+	}{
+		{"agent-a", q1}, // already delivered before shutdown
+		{"agent-b", restarted.started.Add(-time.Second)}, // started during the outage
+	} {
+		restarted.HandleAgentState("ws", tc.run, "working", tc.at.Add(-time.Second))
+		restarted.HandleAgentState("ws", tc.run, "waiting", tc.at)
+	}
+	if got := restarted.History("", "", 0, time.Time{}); got.Total != 1 || got.Records[0].EventID != original.EventID {
+		t.Fatalf("historical waits created %d new outbox records, want 0", got.Total-1)
+	}
+
+	first.advance(time.Second)
+	activeAt := first.now()
+	for _, run := range []string{"agent-a", "agent-b"} {
+		restarted.HandleAgentState("ws", run, "working", restarted.started)
+		restarted.HandleAgentState("ws", run, "waiting", activeAt)
+		restarted.HandleAgentState("ws", run, "waiting", activeAt)
+	}
+	records := waitOutbox(t, restarted, 3, outboxSent)
+	counts := map[string]int{}
+	for _, r := range records {
+		counts[r.Payload.Run]++
+	}
+	if counts["agent-a"] != 2 || counts["agent-b"] != 1 || deliveries.Load() != 3 {
+		t.Fatalf("fresh waits did not deliver once per agent: records=%v deliveries=%d", counts, deliveries.Load())
+	}
+	// A late startup observation cannot rearm a duplicate after the time
+	// window. A real transition with current evidence still rearms it.
+	first.advance(restarted.opts.DedupWindow + time.Second)
+	restarted.HandleAgentState("ws", "agent-a", "working", q1)
+	restarted.HandleAgentState("ws", "agent-a", "waiting", activeAt)
+	// Observing a live timestamp in the baseline state also ends startup.
+	restarted.HandleAgentState("ws", "agent-c", "waiting", q1)
+	restarted.HandleAgentState("ws", "agent-c", "waiting", activeAt)
+	restarted.HandleAgentState("ws", "agent-c", "working", q1)
+	restarted.HandleAgentState("ws", "agent-c", "waiting", activeAt)
+	if got := restarted.History("", "", 0, time.Time{}); got.Total != 3 {
+		t.Fatalf("late startup snapshot created %d new outbox records, want 0", got.Total-3)
+	}
+	restarted.HandleAgentState("ws", "agent-a", "working", first.now())
+	restarted.HandleAgentState("ws", "agent-a", "waiting", first.now())
+	waitOutbox(t, restarted, 4, outboxSent)
+	if got := deliveries.Load(); got != 4 {
+		t.Fatalf("webhook received %d deliveries, want 4", got)
 	}
 }
 
@@ -763,6 +841,7 @@ func TestOutboxEventIDIsStableHostScopedAndSecretFree(t *testing.T) {
 		Events: []string{EventAgentQuestion}, IncludeBody: &yes, OnlyWhenAway: ptr(false), Enabled: &yes}}); err != nil {
 		t.Fatal(err)
 	}
+	at = time.Now()
 	third.HandleAgentState("ws1", "run9", "working", at)
 	third.HandleAgentState("ws1", "run9", "waiting", at)
 	select {
@@ -1179,4 +1258,102 @@ func TestStatusAndHealthWarningsRaceWithTargetDeletionNoZombie(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("notification stranded after re-adding target with same ID")
+}
+
+func TestStopAndRestartWorkerIsolatesInstances(t *testing.T) {
+	srv, client, started, unblock := blockingEndpoint(t)
+	o := outboxOptions(t.TempDir(), client)
+	s, err := New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	yes, no := true, false
+	if _, err := s.SetTargets(nil, []TargetRequest{{
+		ID: "t1", Name: "群", Kind: KindJSON, URL: srv.URL,
+		Events: []string{EventAgentQuestion}, IncludeBody: &yes, OnlyWhenAway: &no, Enabled: &yes,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.dispatch(Message{Event: EventAgentQuestion, Title: "msg1", WS: "ws1", Run: "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first worker did not start delivery")
+	}
+
+	// Stop worker 1 while it is mid-request and immediately start worker 2 on
+	// the same target ID before worker 1 exits.
+	s.mu.Lock()
+	rt := s.runtime["t1"]
+	done1 := s.stopWorkerLocked("t1")
+	s.startWorkerLocked("t1")
+	done2 := rt.done
+	s.mu.Unlock()
+	if done1 == nil || done2 == nil || done1 == done2 {
+		t.Fatalf("workers did not get distinct done channels: done1=%v done2=%v", done1, done2)
+	}
+	select {
+	case <-done1:
+		t.Fatal("worker 1 closed done while still in-flight")
+	default:
+	}
+
+	unblock()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 1 did not exit after unblock")
+	}
+	select {
+	case <-done2:
+		t.Fatal("stopping worker 1 closed replacement worker 2's done channel")
+	default:
+	}
+
+	waitOutbox(t, s, 1, outboxSent)
+	// Replacement worker 2 must not duplicate msg1 and must deliver msg2.
+	if err := s.dispatch(Message{Event: EventAgentQuestion, Title: "msg2", WS: "ws1", Run: "run2"}); err != nil {
+		t.Fatal(err)
+	}
+	waitOutbox(t, s, 2, outboxSent)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement worker 2 did not deliver msg2")
+	}
+	select {
+	case <-started:
+		t.Fatal("duplicate delivery observed across worker replacement")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	// Stopping worker 2 and waiting on done2 guarantees it cannot deliver msg3
+	// until a fresh worker is explicitly started.
+	s.mu.Lock()
+	stopped2 := s.stopWorkerLocked("t1")
+	s.mu.Unlock()
+	if stopped2 != done2 {
+		t.Fatalf("stopWorkerLocked returned unexpected channel: got=%v want=%v", stopped2, done2)
+	}
+	select {
+	case <-stopped2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker 2 did not exit after stop")
+	}
+	if err := s.dispatch(Message{Event: EventAgentQuestion, Title: "msg3", WS: "ws1", Run: "run3"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+		t.Fatal("stopped worker delivered msg3")
+	case <-time.After(25 * time.Millisecond):
+	}
+	s.mu.Lock()
+	s.startWorkerLocked("t1")
+	s.mu.Unlock()
+	waitOutbox(t, s, 3, outboxSent)
 }

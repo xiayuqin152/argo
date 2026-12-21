@@ -78,10 +78,15 @@ func TestResolveContextPreservesWorkspaceAuthorization(t *testing.T) {
 	if _, err := w.Resolve(root); err != nil {
 		t.Fatal(err)
 	}
-	for checkpoint := 1; checkpoint <= 40; checkpoint++ {
+	missing := root + "/" + strings.Repeat("x/", 100)
+	counted := &countingErrContext{Context: context.Background()}
+	if _, err := w.ResolveContext(counted, missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing ancestor: %v", err)
+	}
+	for checkpoint, checks := 1, int(counted.checks.Load()); checkpoint <= checks; checkpoint++ {
 		ctx, cancel := context.WithCancel(context.Background())
 		c := &resolveCancelContext{Context: ctx, cancel: cancel, left: checkpoint}
-		_, err := w.ResolveContext(c, root+"/"+strings.Repeat("x/", 100))
+		_, err := w.ResolveContext(c, missing)
 		cancel()
 		if !errors.Is(err, context.Canceled) || (c.left > 0 || c.left < -3) {
 			t.Fatalf("missing ancestor ignored cancellation at %d: checkpoints=%d err=%v", checkpoint, c.left, err)

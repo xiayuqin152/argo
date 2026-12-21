@@ -187,7 +187,6 @@ try {
     await page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
     await sleep(450);
   };
-  const paneExpr = `__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(runID)})`;
 
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
   await until('__loom && __loom.app.workspaces.length > 0', '页面载入工作区');
@@ -195,7 +194,7 @@ try {
   await sleep(600);
   await ev(`__loom.agents.refreshWs(${JSON.stringify(ws.id)})`);
   await sleep(300);
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(runID)})`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)})`);
   await until(`document.querySelector('.ledger-pill')?.textContent.includes('待办 2')`, '团队卡片显示待办 2');
 
   for (const width of [1280, 900]) {
@@ -204,7 +203,7 @@ try {
     await shot(page, `${width}-team-pill`);
     await ev('document.querySelector(".ledger-pill").click()');
     await until('document.querySelector(".dialog .ledger-list")?.children.length === 2', '台账弹层两条');
-    const dialogText = await ev('document.querySelector(".dialog").textContent');
+    const dialogText = await ev('document.querySelector(".dialog:has(.ledger-list)").textContent');
     ok(dialogText.includes('先实现订单导出，再补测试') && dialogText.includes('待办 2'), `${width}px 台账弹层显示原话摘要与待办数`);
     const compact = await ev(`(() => {
       const rows = [...document.querySelectorAll('.dialog .ledger-row')];
@@ -219,15 +218,15 @@ try {
     })()`);
     ok(compact.lines === 2 && compact.noCurrent && compact.noSave && compact.titled && compact.ellipsis, `${width}px 台账每项单行：序号/摘要省略/状态下拉，无保存按钮与重复状态`);
     await shot(page, `${width}-ledger-popup`);
-    await ev('document.querySelector(".dialog header button")?.click()');
+    await ev('document.querySelector(".dialog:has(.ledger-list) .dlg-close").click()');
     await sleep(250);
 
-    await ev(`${paneExpr}.openMember(${JSON.stringify('task:' + taskID)})`);
-    await until(`[...document.querySelectorAll('.agent-session-body button')].some((b) => b.textContent.includes('查看改动'))`, '成员卡片查看改动入口');
-    ok(true, `${width}px 成员卡片显示「查看改动」`);
+    await ev(`__loom.agents.openDrawer(${JSON.stringify(runID)}, { member: ${JSON.stringify('task:' + taskID)} })`);
+    await until(`[...document.querySelectorAll('.agent-session-body button')].some((b) => b.textContent.includes('查看登记工作树改动'))`, '成员卡片查看改动入口');
+    ok(true, `${width}px 成员卡片可查看登记工作树改动`);
     ok(await ev(`[...document.querySelectorAll('.tc-badge')].some((b) => b.title === '任务选择的模型' && b.textContent === 'claude-sonnet-5-5')`), `${width}px 团队详情显示任务选择的模型`);
     await shot(page, `${width}-member-diff`);
-    await ev(`${paneExpr}.back()`);
+    await ev(`document.querySelector('.session-info [data-key="member-back"]').click()`);
     await sleep(250);
   }
   // Compact editing contract: done needs evidence; empty blur shows an inline
@@ -286,7 +285,7 @@ try {
   const dismissed = ledgerNow.items.find((x) => x.id === '2');
   ok(dismissed?.status === 'dismissed' && dismissed.reason && ledgerNow.open === 1, '「不是需求」一步保存并带原因，待办减为 1');
   await until('document.querySelector(".dialog .team-msg")?.textContent.includes("待办 1 项")', '弹层计数更新为待办 1');
-  await ev('document.querySelector(".dialog header button")?.click()');
+  await ev('document.querySelector(".dialog:has(.ledger-list) .dlg-close").click()');
 
   ok(errors.length === 0, '页面无异常/console error/log error' + (errors.length ? '：' + errors.join(' | ') : ''));
 } catch (e) {

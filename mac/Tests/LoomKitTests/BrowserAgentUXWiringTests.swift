@@ -104,6 +104,29 @@ final class BrowserGlobalGrantWiringTests: XCTestCase {
         XCTAssertTrue(snap.contains("config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true"),
                       "occluded / screen-asleep snapshots must not wait for WindowServer presentation commits")
     }
+
+    func testHostNotReadyGrantRejectionPreservesHandshakeAndRetriesOnlyAfterNewerReady() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+        XCTAssertTrue(host.contains("private var pendingGrant: (token: String, workspace: String, readyRevision: Int)?"))
+
+        let allow = try LoomSource.slice(host, from: "private func allowGrant(", to: "private func revokeGrant(")
+        XCTAssertTrue(allow.contains("pendingGrant = (token, ws, handshake.readySentRevision)"), allow)
+
+        let grantState = try LoomSource.slice(host, from: "private func handleGrantState(", to: "private func handleHeartbeatAck(")
+        XCTAssertTrue(grantState.contains("handshake.observeGrantState(active: active)"), grantState)
+        XCTAssertFalse(grantState.contains("handshake.settleInitial()"),
+                       "inactive grantState (including host_not_ready) must never settle initial handshake")
+        let shouldRetryIdx = try XCTUnwrap(grantState.range(of: "handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: $0.readyRevision)")).lowerBound
+        let clearIdx = try XCTUnwrap(grantState.range(of: "clearGrant(reason: shouldRetry ? \"\" : reason, sendToServer: false)")).lowerBound
+        let retryIdx = try XCTUnwrap(grantState.range(of: "reconcileGrant(requested: supportsAll ? nil : rejectedPending.workspace)")).lowerBound
+        XCTAssertLessThan(shouldRetryIdx, clearIdx)
+        XCTAssertLessThan(clearIdx, retryIdx, "must clear rejected pendingGrant before re-reconciling")
+
+        let uiResult = try LoomSource.slice(host, from: "private func handleUIResult(", to: "private func handleRollback(")
+        XCTAssertTrue(uiResult.contains("handshake.observeUIResult(ok: ok, code:"), uiResult)
+        XCTAssertFalse(uiResult.contains("handshake.settleInitial()"),
+                       "pre-ready client_unavailable/usage uiResult must never settle initial handshake")
+    }
 }
 
 /// BG5-01 call sites: what the user starts in a tab stays the user's.
@@ -250,6 +273,61 @@ final class BrowserUserDownloadWiringTests: XCTestCase {
         XCTAssertTrue(fail.contains("if let partial = entry?.file { try? FileManager.default.removeItem(at: partial) }"))
         XCTAssertTrue(fail.contains("if let entry, let failure = entry.failure {"), "the mark failure is what the row says")
         XCTAssertTrue(try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()").contains("if entry.agent == nil, let partial = entry.file { try? FileManager.default.removeItem(at: partial) }"))
+    }
+
+    func testAgentUploadTempDirCleanedOnDeallocAndClose() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private var uploads: [String: (workspace: String, dir: URL?, task: Task<Void, Never>)] = [:]"))
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        let deferCleanup = try XCTUnwrap(finishAgent.range(of: "defer { Self.removeDir(dir) }"))
+        let guardSelf = try XCTUnwrap(finishAgent.range(of: "guard let self else { return }"))
+        XCTAssertLessThan(deferCleanup.lowerBound, guardSelf.lowerBound,
+                          "finishAgent must register defer { Self.removeDir(dir) } before guard let self else { return }")
+        XCTAssertFalse(finishAgent.contains("self.removeDir("), "temp dir cleanup must not depend on self staying alive")
+        XCTAssertTrue(finishAgent.contains("uploads[entry.id] = (workspace, dir, task)"))
+
+        let removeDir = try LoomSource.slice(dl, from: "private static func removeDir(", to: "func download(_ download: WKDownload, didFailWithError")
+        XCTAssertTrue(removeDir.contains("NSCocoaErrorDomain") && removeDir.contains("NSFileNoSuchFileError"))
+        XCTAssertTrue(removeDir.contains("NSPOSIXErrorDomain") && removeDir.contains("POSIXError.ENOENT.rawValue"))
+
+        let close = try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()")
+        let cancelUpload = try XCTUnwrap(close.range(of: "upload.task.cancel()"))
+        let removeUploadDir = try XCTUnwrap(close.range(of: "Self.removeDir(upload.dir)"))
+        XCTAssertLessThan(cancelUpload.lowerBound, removeUploadDir.lowerBound,
+                          "close() must remove in-flight upload temp directories after cancelling their tasks")
+    }
+
+    func testCancelStopsInFlightUploadsAndFinishGuardsCancelledOrFailedState() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private var cancelledUploads: Set<String> = []"))
+
+        let finish = try LoomSource.slice(dl, from: "func downloadDidFinish(", to: "/// The row's 「取消」")
+        let guardAborted = try XCTUnwrap(finish.range(of: "BrowserAgentDownload.abortedFinishDisposition("))
+        let finishAgentCall = try XCTUnwrap(finish.range(of: "finishAgent(entry,"))
+        let keepCall = try XCTUnwrap(finish.range(of: "MacFileDownload.keep("))
+        XCTAssertLessThan(guardAborted.lowerBound, finishAgentCall.lowerBound,
+                          "downloadDidFinish must reject cancelled/failed entries before starting finishAgent upload")
+        XCTAssertLessThan(guardAborted.lowerBound, keepCall.lowerBound,
+                          "downloadDidFinish must reject cancelled/failed entries before keeping/overwriting user files")
+        XCTAssertTrue(finish.contains("Self.removeDir(entry.dir)"), finish)
+        XCTAssertTrue(finish.contains("FileManager.default.removeItem(at: partial)"), finish)
+        XCTAssertTrue(finish.contains("emit(entry, state: aborted.state, received: received, total: total, error: aborted.error)"), finish)
+
+        let cancel = try LoomSource.slice(dl, from: "func cancel(id: String)", to: "func forget(id: String)")
+        let removeUpload = try XCTUnwrap(cancel.range(of: "if let upload = uploads.removeValue(forKey: id)"))
+        let markCancelled = try XCTUnwrap(cancel.range(of: "cancelledUploads.insert(id)"))
+        let cancelTask = try XCTUnwrap(cancel.range(of: "upload.task.cancel()"))
+        XCTAssertLessThan(removeUpload.lowerBound, markCancelled.lowerBound)
+        XCTAssertLessThan(markCancelled.lowerBound, cancelTask.lowerBound,
+                          "cancel(id:) must mark the upload as user-cancelled before cancelling its task")
+
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        XCTAssertTrue(finishAgent.contains("try Task.checkCancellation()"), finishAgent)
+        XCTAssertTrue(finishAgent.contains("let userCancelled = self.cancelledUploads.remove(entry.id) != nil"), finishAgent)
+        XCTAssertTrue(finishAgent.contains("BrowserAgentDownload.uploadCancellationError(userCancelled: userCancelled)"), finishAgent)
+
+        let close = try LoomSource.slice(dl, from: "func close() {", to: "private func startTimer()")
+        XCTAssertTrue(close.contains("cancelledUploads.removeAll()"), close)
     }
 }
 
@@ -462,7 +540,13 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         XCTAssertLessThan(dropIdx, assignIdx, "adopt must drop any pre-created view before assigning views[tab.id]")
         XCTAssertTrue(adopt.contains("drop(existing)"))
         XCTAssertTrue(adopt.contains("lastState[tab.id] = nil"))
-        XCTAssertTrue(adopt.contains("if replacedExisting { refresh(view, trigger: .resync) }"))
+        let loadIdx = try XCTUnwrap(adopt.range(of: "loadInitial(view, tab: tab)")).lowerBound
+        let refreshIdx = try XCTUnwrap(adopt.range(of: "refresh(view, trigger: .resync)")).lowerBound
+        let pushIdx = try XCTUnwrap(adopt.range(of: "pushTabs()")).lowerBound
+        XCTAssertLessThan(loadIdx, refreshIdx, "adopt must unconditionally resync provisional view state after loadInitial")
+        XCTAssertLessThan(refreshIdx, pushIdx)
+        XCTAssertFalse(adopt.contains("if replacedExisting"),
+                       "newly adopted provisional and popup tabs must not skip refresh(view, trigger: .resync)")
 
         let prepare = try LoomSource.slice(tabs, from: "func prepareAgentOpen(", to: "func closeAgentTab(")
         let prepDropIdx = try XCTUnwrap(prepare.range(of: "if let existing = views.removeValue(forKey: meta.id), existing !== view")).lowerBound
@@ -491,5 +575,279 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
         let askGuard = try XCTUnwrap(ask.range(of: "guard !closed, views[tab] != nil else { return nil }")).lowerBound
         let askSeq = try XCTUnwrap(ask.range(of: "remoteChooserSeq += 1")).lowerBound
         XCTAssertLessThan(askGuard, askSeq, "remoteChooser must bail out before arming timeout/continuation when closed")
+    }
+
+    func testDemoCleanupHandlesSharedContentControllerDialogsTimeoutAndStartRace() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+
+        // 1) Shared WKUserContentController script cleanup when closing a tab (views already removed before drop).
+        XCTAssertTrue(tabs.contains("private weak var demoContentController: WKUserContentController?"))
+        XCTAssertTrue(tabs.contains("private static let demoScriptMarker = \"// loom-demo-active\\n\""))
+
+        let drop = try LoomSource.slice(tabs, from: "private func drop(_ view: LoomBrowserView) {", to: "private func release(")
+        XCTAssertTrue(drop.contains("if demoStartingTab == view.tabID { cancelPendingDemoStart() }"),
+                      "dropping a tab cancels any pending demo start for it")
+        XCTAssertTrue(drop.contains("if demo?.tab == view.tabID { stopDemo(closingView: view) }"),
+                      "dropping the recording tab passes closingView so stopDemo strips the shared WKUserContentController")
+
+        let stop = try LoomSource.slice(tabs, from: "private func stopDemo(", to: "// MARK: Quote to an Agent")
+        let cancelIdx = try XCTUnwrap(stop.range(of: "cancelPendingDemoStart()")).lowerBound
+        let sessionGuardIdx = try XCTUnwrap(stop.range(of: "guard let session = demo else { return }")).lowerBound
+        XCTAssertLessThan(cancelIdx, sessionGuardIdx, "stopDemo must cancel a pending demo start before checking demo != nil")
+        XCTAssertTrue(stop.contains("closingView?.configuration.userContentController"))
+        XCTAssertTrue(stop.contains("?? demoContentController"))
+        XCTAssertTrue(stop.contains("stripDemoUserScript(from: content)"))
+        XCTAssertTrue(stop.contains("if demoStopping {\n            if closingView != nil || closed {\n                finishDemoStop(session: session, error: error ?? demoStopError)\n            }\n            return\n        }"),
+                      "closing a tab or shutting down while stopDemo is already in flight must finalize immediately instead of wedging")
+        XCTAssertTrue(stop.contains("let view = closingView == nil ? views[session.tab] : nil"),
+                      "closing a tab must skip page JS teardown on the dying view")
+
+        // 2) Dialog-blocked and timeout-bounded stopDemo finalization.
+        XCTAssertTrue(stop.contains("pendingDialog(session.tab)?.blocksScript != true"),
+                      "stopDemo must not await callAsyncJavaScript while a blocking JS dialog is open")
+        XCTAssertTrue(stop.contains("view.modals == 0"),
+                      "stopDemo must not await callAsyncJavaScript while a native modal dialog is open")
+        XCTAssertTrue(stop.contains("demoStopTimeout = Task { @MainActor [weak self] in"),
+                      "stopDemo must race JS teardown against an unstructured timeout task")
+        XCTAssertTrue(stop.contains("Task.sleep(for: .seconds(Self.demoStopTimeoutDuration))"))
+        XCTAssertFalse(stop.contains("withTaskGroup") || stop.contains("withThrowingTaskGroup"),
+                       "stopDemo must not use a task group because WKWebView callAsyncJavaScript ignores Task cancellation")
+
+        let finish = try LoomSource.slice(tabs, from: "private func finishDemoStop(", to: "private func stopDemo(")
+        XCTAssertTrue(finish.contains("guard demo === session else { return }"), "finalizer must be idempotent per session")
+        XCTAssertTrue(finish.contains("demoStopTimeout?.cancel()"))
+        XCTAssertTrue(finish.contains("demo = nil"))
+        XCTAssertTrue(finish.contains("demoStopping = false"))
+
+        // 3) demoStarting generation token, cancellation hooks, and post-await mutual-exclusion re-checks.
+        XCTAssertTrue(tabs.contains("private var demoStartingTab: String?"))
+        XCTAssertTrue(tabs.contains("private var demoStartGen: UInt64 = 0"))
+        XCTAssertTrue(tabs.contains("private var demoStarting: Bool { demoStartingTab != nil }"))
+
+        let start = try LoomSource.slice(tabs, from: "private func startDemo(", to: "private func armDemo(")
+        let awaitAgent = try XCTUnwrap(start.range(of: "let source = await BrowserResources.agent()")).lowerBound
+        let postAwait = String(start[awaitAgent...])
+        XCTAssertTrue(postAwait.contains("guard self.demoStartGen == gen, !self.closed else { return }"),
+                      "cancelled or closed startDemo must bail out silently after awaiting BrowserResources.agent()")
+        for check in ["self.demo == nil", "!self.demoStopping", "self.pick == nil", "self.assistance.request(tab) == nil",
+                      "self.views[tab] === view", "!view.parked", "view.window != nil",
+                      "self.catalog.tab(tab)?.ws == self.visibleWorkspace"] {
+            XCTAssertTrue(postAwait.contains(check), "startDemo must re-check \(check) after await")
+        }
+        XCTAssertTrue(start.contains("if self.demoStartGen == gen {\n                    self.demoStartingTab = nil\n                }"),
+                      "defer must not clear demoStartingTab for a newer generation")
+        XCTAssertTrue(start.contains("self.demoContentController = content"))
+
+        let pick = try LoomSource.slice(tabs, from: "private func startPick(", to: "private func stopPick(")
+        XCTAssertTrue(pick.contains("cancelPendingDemoStart()"), "startPick must cancel any in-flight demo start")
+
+        let activate = try LoomSource.slice(tabs, from: "case \"activate\":", to: "case \"reorder\":")
+        XCTAssertTrue(activate.contains("demo?.tab ?? demoStartingTab"),
+                      "activating another tab must also cancel an in-flight demo start")
+
+        let sleep = try LoomSource.slice(tabs, from: "private func sleepFacts(", to: "private func sleepCheck(")
+        XCTAssertTrue(sleep.contains("demoStartingTab == id"),
+                      "sleepFacts must keep a tab awake while demo recording is starting")
+    }
+
+    func testFailedUploadDiscardsOnlyItsStagingDirAndPreservesWebKitAcceptedUploads() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let stage = try LoomSource.slice(tabs, from: "func stageUpload(", to: "func armUpload(")
+        XCTAssertTrue(stage.contains("async throws -> (dir: URL, urls: [URL])"), stage)
+        XCTAssertTrue(stage.contains("return (dir, urls)"), stage)
+
+        let discard = try LoomSource.slice(tabs, from: "func discardStagedUpload(", to: "private func removeStaging(")
+        XCTAssertTrue(discard.contains("uploadDirs[tab]?.removeAll { $0 == dir }"), discard)
+        XCTAssertTrue(discard.contains("if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }"), discard)
+        XCTAssertTrue(discard.contains("removeStaging(dir)"), discard)
+        XCTAssertFalse(discard.contains("removeUploadDirs("), "must remove only the failed staging dir, not earlier uploads")
+
+        let answer = try LoomSource.slice(tabs, from: "private func remoteChooserAnswer(", to: "final class LoomBrowserView")
+        XCTAssertTrue(answer.contains("let (dir, urls) = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)"), answer)
+        XCTAssertTrue(answer.contains("self.discardStagedUpload(tab: waiting.tab, dir: dir)"), answer)
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let upload = try LoomSource.slice(auto, from: "private func upload(", to: "// MARK: Drag")
+        let stageIdx = try XCTUnwrap(upload.range(of: "let (dir, urls) = try await tabs.stageUpload(")).lowerBound
+        let deferSlice = try LoomSource.slice(upload, from: "defer {", to: "try check(view)")
+        let disarmIdx = try XCTUnwrap(deferSlice.range(of: "if let armed { tabs.disarmUpload(tab: id, armed) }")).lowerBound
+        let guardIdx = try XCTUnwrap(deferSlice.range(of: "if !handedToWebKit && armed?.outcome != \"\"")).lowerBound
+        let discardIdx = try XCTUnwrap(deferSlice.range(of: "tabs.discardStagedUpload(tab: id, dir: dir)")).lowerBound
+        XCTAssertLessThan(disarmIdx, guardIdx, "must disarm before checking outcome so runOpenPanelWith cannot accept later")
+        XCTAssertLessThan(guardIdx, discardIdx, "must preserve staging dir once WebKit accepted URLs")
+        XCTAssertFalse(upload.contains("removeUploadDirs("), "failed upload must never wipe earlier uploads on the same tab")
+
+        let fulfillCall = try XCTUnwrap(upload.range(of: "try tabs.fulfillChooser(tab: id, urls: urls)")).lowerBound
+        let chooserHanded = try XCTUnwrap(upload[fulfillCall...].range(of: "handedToWebKit = true")).lowerBound
+        XCTAssertLessThan(stageIdx, fulfillCall)
+        XCTAssertLessThan(fulfillCall, chooserHanded, "chooser path marks handedToWebKit only after fulfillChooser succeeds")
+
+        let armCall = try XCTUnwrap(upload.range(of: "let upload = try tabs.armUpload(tab: id, urls: urls)")).lowerBound
+        let assignArmed = try XCTUnwrap(upload[armCall...].range(of: "armed = upload")).lowerBound
+        let outcomeCheck = try XCTUnwrap(upload[assignArmed...].range(of: "guard outcome.isEmpty else")).lowerBound
+        let armedHanded = try XCTUnwrap(upload[outcomeCheck...].range(of: "handedToWebKit = true")).lowerBound
+        XCTAssertLessThan(armCall, assignArmed)
+        XCTAssertLessThan(outcomeCheck, armedHanded)
+    }
+
+    func testConcurrentSameTabUploadIsRejectedBeforeStagingAndAtArmUpload() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("private var uploadReservations = BrowserUploadReservations()"))
+
+        let begin = try LoomSource.slice(tabs, from: "func beginUpload(", to: "func stageUpload(")
+        XCTAssertTrue(begin.contains("guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }"), begin)
+        XCTAssertTrue(begin.contains("return try uploadReservations.reserve(tab)"), begin)
+        XCTAssertTrue(begin.contains("uploadReservations.release(tab, token: token)"), begin)
+
+        // stageUpload itself must stay free of Agent uploadReservations so remoteChooserAnswer works normally.
+        let stage = try LoomSource.slice(tabs, from: "func stageUpload(", to: "func armUpload(")
+        XCTAssertFalse(stage.contains("uploadReservations"), "remoteChooserAnswer shares stageUpload without Agent upload reservation")
+
+        let arm = try LoomSource.slice(tabs, from: "func armUpload(", to: "func discardStagedUpload(")
+        XCTAssertTrue(arm.contains("func armUpload(tab: String, urls: [URL]) throws -> BrowserArmedUpload"), arm)
+        XCTAssertTrue(arm.contains("guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }"), arm)
+        XCTAssertTrue(arm.contains("if armedUploads[tab] === armed { armedUploads[tab] = nil }"), arm)
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let upload = try LoomSource.slice(auto, from: "private func upload(", to: "// MARK: Drag")
+        let beginIdx = try XCTUnwrap(upload.range(of: "let reservation = try tabs.beginUpload(tab: id)")).lowerBound
+        let stageIdx = try XCTUnwrap(upload.range(of: "let (dir, urls) = try await tabs.stageUpload(")).lowerBound
+        XCTAssertLessThan(beginIdx, stageIdx, "per-tab upload reservation must be acquired before stageUpload downloads files")
+
+        let deferSlice = try LoomSource.slice(upload, from: "defer {", to: "try check(view)")
+        let disarmIdx = try XCTUnwrap(deferSlice.range(of: "if let armed { tabs.disarmUpload(tab: id, armed) }")).lowerBound
+        let endIdx = try XCTUnwrap(deferSlice.range(of: "tabs.endUpload(tab: id, token: reservation)")).lowerBound
+        XCTAssertLessThan(disarmIdx, endIdx, "defer must disarm armedUploads before releasing the per-tab reservation")
+    }
+
+    func testClosedTabAgentDownloadUploadsWithCapturedWorkspaceAndForwardsTerminalErrors() throws {
+        let dl = try LoomSource.read("BrowserDownloads.swift")
+        XCTAssertTrue(dl.contains("private let onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)?"))
+        XCTAssertTrue(dl.contains("onAgentFile: ((BrowserDownloadNotice, URL, String) async throws -> Void)? = nil)"))
+        let finishAgent = try LoomSource.slice(dl, from: "private func finishAgent(", to: "private static func removeDir(")
+        XCTAssertTrue(finishAgent.contains("try await upload(notice, file, workspace)"), finishAgent)
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let attach = try LoomSource.slice(tabs, from: "func attach(container: NSView) {", to: "private func syncSleepTimer()")
+        XCTAssertTrue(attach.contains("BrowserAgentDownload.shouldForwardEvent(agent: notice.agent, state: notice.state, tabExists: self.catalog.tab(notice.tab) != nil)"), attach)
+        XCTAssertTrue(attach.contains("onAgentFile: { [weak self] notice, file, workspace in"), attach)
+        XCTAssertTrue(attach.contains("let ws = BrowserAgentDownload.uploadWorkspace(tabWorkspace: self.catalog.tab(notice.tab)?.ws, capturedWorkspace: workspace)"), attach)
+        XCTAssertTrue(attach.contains("try await upload(notice, file, ws)"), attach)
+    }
+
+    func testProvisionalPopupCloseBeforeAdoptEmitsWebCloseAndBlocksPendingCloseWebViewAllocation() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("private var closedProvisionals = BrowserClosedProvisionals()"))
+
+        // webViewDidClose records pre-adopt close before dropping the provisional view.
+        let didClose = try LoomSource.slice(tabs, from: "func webViewDidClose(_ webView: WKWebView) {", to: "func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage")
+        let markIdx = try XCTUnwrap(didClose.range(of: "closedProvisionals.markClosed(view.tabID)")).lowerBound
+        let dropIdx = try XCTUnwrap(didClose.range(of: "drop(pending)")).lowerBound
+        XCTAssertLessThan(markIdx, dropIdx)
+
+        // adopt validates !closed && epoch == self.epoch before consuming closedProvisionals,
+        // drops any pre-existing view from an early catalog race, ensures catalog membership,
+        // and submits userClose(..., reason: "web_close") without allocating a WKWebView.
+        let adopt = try LoomSource.slice(tabs, from: "func adopt(provisional pid: String", to: "func rejectProvisional(")
+        let epochGuardIdx = try XCTUnwrap(adopt.range(of: "guard !closed, epoch == self.epoch else")).lowerBound
+        let consumeIdx = try XCTUnwrap(adopt.range(of: "closedProvisionals.consumeForAdopt(pid, closed: closed, epochMatches: epoch == self.epoch)")).lowerBound
+        let closeIdx = try XCTUnwrap(adopt.range(of: "userClose(tab.id, reason: \"web_close\")")).lowerBound
+        let pushIdx = try XCTUnwrap(adopt.range(of: "pushTabs()")).lowerBound
+        XCTAssertLessThan(epochGuardIdx, consumeIdx)
+        XCTAssertLessThan(consumeIdx, closeIdx)
+        XCTAssertLessThan(closeIdx, pushIdx)
+        let closedBranch = String(adopt[consumeIdx..<closeIdx])
+        XCTAssertTrue(closedBranch.contains("if let existing = views.removeValue(forKey: tab.id)"), closedBranch)
+        XCTAssertTrue(closedBranch.contains("drop(existing)"), closedBranch)
+        XCTAssertFalse(closedBranch.contains("pushTabs()"), "early-return closed-provisional branch must not call pushTabs()")
+
+        // rejectProvisional clears closedProvisionals BEFORE checking provisional[pid] so adoptError
+        // for an already-closed popup never leaks or displays a spurious alert.
+        let reject = try LoomSource.slice(tabs, from: "func rejectProvisional(", to: "func prepareAgentOpen(")
+        let clearIdx = try XCTUnwrap(reject.range(of: "closedProvisionals.clear(pid)")).lowerBound
+        let removeIdx = try XCTUnwrap(reject.range(of: "guard let view = provisional.removeValue(forKey: pid) else { return }")).lowerBound
+        XCTAssertLessThan(clearIdx, removeIdx)
+
+        // webView(for:) refuses tabs in pendingClose so in-flight catalog/browserFrame/Agent calls
+        // during closed -> closedAck cannot allocate a fresh WKWebView and reload the URL a second time.
+        let webViewFor = try LoomSource.slice(tabs, from: "func webView(for id: String, load: Bool = true)", to: "private func loadInitial(")
+        XCTAssertTrue(webViewFor.contains("!groupClosures.contains(id)"), webViewFor)
+        XCTAssertTrue(webViewFor.contains("!pendingClose.contains(id)"), webViewFor)
+
+        // Lifecycle cleanup clears closedProvisionals on shutdown, hostStopped, and epochChanged.
+        let shutdown = try LoomSource.slice(tabs, from: "func shutdown() {", to: "// No `closed` frame here")
+        XCTAssertTrue(shutdown.contains("closedProvisionals.clearAll()"), shutdown)
+        let stopped = try LoomSource.slice(tabs, from: "func hostStopped(reason: String) {", to: "abandonUncommitted()")
+        XCTAssertTrue(stopped.contains("closedProvisionals.clearAll()"), stopped)
+        let apply = try LoomSource.slice(tabs, from: "func applyCatalog(_ next: BrowserCatalog", to: "for source in next.tabs where oldWSByID[source.id]")
+        XCTAssertTrue(apply.contains("if epochChanged { idleReported.removeAll() }"), apply)
+        XCTAssertTrue(apply.contains("if epochChanged { closedProvisionals.clearAll() }"), apply)
+    }
+
+    func testHelloAndCatalogSendReadyBeforeCatalogAppliedAndStateResync() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+
+        let hello = try LoomSource.slice(host, from: "private func handleHello(", to: "private func handleCatalog(")
+        let helloApplyIdx = try XCTUnwrap(hello.range(of: "let applied = apply(catalog) {")).lowerBound
+        let helloStartIdx = try XCTUnwrap(hello.range(of: "let readyRevision = handshake.start(revision: catalog.revision)")).lowerBound
+        let helloReadyIdx = try XCTUnwrap(hello.range(of: "send([\"type\": \"ready\"")).lowerBound
+        let helloGuardIdx = try XCTUnwrap(hello.range(of: "guard applied else { return }")).lowerBound
+        let helloReconcileIdx = try XCTUnwrap(hello.range(of: "reconcileGrant()")).lowerBound
+        XCTAssertLessThan(helloApplyIdx, helloStartIdx, "handleHello must not mark handshake ready before apply(catalog)")
+        XCTAssertLessThan(helloStartIdx, helloReadyIdx)
+        XCTAssertLessThan(helloReadyIdx, helloGuardIdx)
+        XCTAssertLessThan(helloGuardIdx, helloReconcileIdx)
+
+        let catalog = try LoomSource.slice(host, from: "private func handleCatalog(", to: "private func apply(")
+        let catApplyIdx = try XCTUnwrap(catalog.range(of: "let applied = apply(catalog) {")).lowerBound
+        let catHandshakeIdx = try XCTUnwrap(catalog.range(of: "if let readyRevision = handshake.catalog(revision: catalog.revision)")).lowerBound
+        let catReadyIdx = try XCTUnwrap(catalog.range(of: "send([\"type\": \"ready\"")).lowerBound
+        let catGuardIdx = try XCTUnwrap(catalog.range(of: "guard applied else { return }")).lowerBound
+        let catResyncIdx = try XCTUnwrap(catalog.range(of: "tabs.resyncLiveTabs()")).lowerBound
+        XCTAssertLessThan(catApplyIdx, catHandshakeIdx)
+        XCTAssertLessThan(catHandshakeIdx, catReadyIdx)
+        XCTAssertLessThan(catReadyIdx, catGuardIdx)
+        XCTAssertLessThan(catGuardIdx, catResyncIdx, "stale-hello reconciliation must resync live tab state after sending ready")
+
+        let apply = try LoomSource.slice(host, from: "private func apply(_ catalog:", to: "private func pruneOpenTabs()")
+        let applyTabsIdx = try XCTUnwrap(apply.range(of: "tabs.applyCatalog(catalog, epoch: epoch)")).lowerBound
+        let beforeReceiptIdx = try XCTUnwrap(apply.range(of: "beforeReceipt()")).lowerBound
+        let receiptIdx = try XCTUnwrap(apply.range(of: "\"type\": \"catalogApplied\"")).lowerBound
+        let pruneIdx = try XCTUnwrap(apply.range(of: "pruneOpenTabs()")).lowerBound
+        let setHostIdx = try XCTUnwrap(apply.range(of: "tabs.setHostState(connected: true, ready: true")).lowerBound
+        XCTAssertLessThan(applyTabsIdx, beforeReceiptIdx, "local catalog application must precede ready")
+        XCTAssertLessThan(beforeReceiptIdx, receiptIdx, "ready must precede catalogApplied on the wire")
+        XCTAssertLessThan(receiptIdx, pruneIdx)
+        XCTAssertLessThan(pruneIdx, setHostIdx, "becameReady state resync must run after ready and catalogApplied")
+
+        let sendState = try LoomSource.slice(host, from: "private func sendState(", to: "private func sendClosed(")
+        XCTAssertTrue(sendState.contains("guard !stopped, ready, !epoch.isEmpty else { return }"),
+                      "sendState must guard on ready so synchronous KVO during applyCatalog cannot emit pre-ready state frames")
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let resync = try LoomSource.slice(tabs, from: "func resyncLiveTabs()", to: "private func pushTabs()")
+        XCTAssertTrue(resync.contains("guard !closed, hostConnected, hostReady else { return }"), resync)
+        XCTAssertTrue(resync.contains("refresh(view, trigger: .resync)"), resync)
+    }
+
+    func testClosedAckObserveReadinessAndPreReadyCloseNeverWedgesPendingClose() throws {
+        let host = try LoomSource.read("BrowserHost.swift")
+        let closedAck = try LoomSource.slice(host, from: "private func handleClosedAck(", to: "private func handleUIResult(")
+        XCTAssertTrue(closedAck.contains("handshake.observeClosedAck(ok: ok, code:"), closedAck)
+        XCTAssertFalse(closedAck.contains("handshake.settleInitial()"),
+                       "pre-ready closedAck(client_unavailable) must never settle initial handshake")
+
+        let sendClosed = try LoomSource.slice(host, from: "private func sendClosed(", to: "private func sendDialog(")
+        XCTAssertTrue(sendClosed.contains("guard !stopped, ready, !epoch.isEmpty, task != nil else"), sendClosed)
+        XCTAssertTrue(sendClosed.contains("tabs.closedAck(tab: tab, ok: false, error: BrowserError.hostNotReady.message)"),
+                      "early-returning sendClosed must clear pendingClose via closedAck(ok: false)")
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        let userClose = try LoomSource.slice(tabs, from: "private func userClose(", to: "/// Server ack for a user/web close.")
+        let readyGuardIdx = try XCTUnwrap(userClose.range(of: "guard hostConnected, hostReady, let onUserClose else")).lowerBound
+        let insertIdx = try XCTUnwrap(userClose.range(of: "pendingClose.insert(id)")).lowerBound
+        let callIdx = try XCTUnwrap(userClose.range(of: "onUserClose(id, reason)")).lowerBound
+        XCTAssertLessThan(readyGuardIdx, insertIdx, "userClose must require hostConnected && hostReady && onUserClose before inserting pendingClose")
+        XCTAssertLessThan(insertIdx, callIdx, "pendingClose.insert must precede onUserClose so synchronous closedAck(ok: false) cleans up cleanly")
     }
 }

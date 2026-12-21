@@ -564,8 +564,9 @@ func relTo(root, path string) (string, bool) {
 
 // pinRef is one file a recovery hint sent the user to this snapshot for.
 type pinRef struct {
-	Root Root   `json:"root"`
-	Rel  string `json:"rel"`
+	Root         Root   `json:"root"`
+	Rel          string `json:"rel"`
+	BrokenSHA256 string `json:"brokenSha256,omitempty"`
 }
 
 func readPins(dir string) []pinRef {
@@ -580,16 +581,66 @@ func readPins(dir string) []pinRef {
 // usable again: a hint names it, so it must still be there when the user
 // gets to it (BG81-01). There is no cap; each pin is one broken file.
 func pin(d Dirs, s Snapshot, root Root, rel string) {
+	var brokenSHA256 string
+	if b, err := os.ReadFile(filepath.Join(d.root(root), filepath.FromSlash(rel))); err == nil {
+		sum := sha256.Sum256(b)
+		brokenSHA256 = hex.EncodeToString(sum[:])
+	}
 	refs := readPins(s.Dir)
-	for _, r := range refs {
-		if r.Root == root && r.Rel == rel {
-			return
+	updated := false
+	for i := range refs {
+		if refs[i].Root == root && refs[i].Rel == rel {
+			if refs[i].BrokenSHA256 == brokenSHA256 {
+				return
+			}
+			refs[i].BrokenSHA256 = brokenSHA256
+			updated = true
+			break
 		}
 	}
-	b, err := json.Marshal(append(refs, pinRef{root, rel}))
+	if !updated {
+		refs = append(refs, pinRef{Root: root, Rel: rel, BrokenSHA256: brokenSHA256})
+	}
+	b, err := json.Marshal(refs)
 	if err == nil {
 		WriteAtomic(filepath.Join(s.Dir, pinFile), b) //nolint:errcheck // without the pin the hint still names the snapshot
 	}
+}
+
+// usableBytes reports whether b is a valid document this build can read (or
+// migrate in memory) for k, with no disk I/O or global snapshot lookups.
+func (k *Kind) usableBytes(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return k != nil && k.EmptyOK
+	}
+	v, err := versionOf(trimmed)
+	if err != nil {
+		return false
+	}
+	if k == nil {
+		return true
+	}
+	switch {
+	case v == k.Current:
+		return true
+	case v > k.Current:
+		return k.Passthrough
+	case v < k.Min():
+		return false
+	}
+	up := trimmed
+	for _, s := range k.Steps[v-k.Min():] {
+		next, err := s.Up(up)
+		if err == nil {
+			next, err = withVersion(next, s.From+1)
+		}
+		if err != nil {
+			return false
+		}
+		up = next
+	}
+	return true
 }
 
 // releasePinsInPlace drops the pins whose files all read again (restored or
@@ -606,10 +657,18 @@ func releasePinsInPlace(d Dirs, list []Snapshot) {
 		for _, r := range refs {
 			ok, cached := okCache[r]
 			if !cached {
-				b, err := os.ReadFile(filepath.Join(d.root(r.Root), filepath.FromSlash(r.Rel)))
-				b = bytes.TrimSpace(b)
-				_, verr := versionOf(b)
-				ok = err == nil && verr == nil && len(b) > 0
+				p := filepath.Join(d.root(r.Root), filepath.FromSlash(r.Rel))
+				b, err := os.ReadFile(p)
+				if err == nil {
+					stillBroken := false
+					if r.BrokenSHA256 != "" {
+						sum := sha256.Sum256(b)
+						stillBroken = hex.EncodeToString(sum[:]) == r.BrokenSHA256
+					}
+					if !stillBroken {
+						ok = KindOf(r.Root, r.Rel).usableBytes(b)
+					}
+				}
 				if okCache == nil {
 					okCache = make(map[pinRef]bool)
 				}

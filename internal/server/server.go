@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/user"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +44,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/quickcommands"
 	"loom/internal/restore"
+	"loom/internal/review"
 	"loom/internal/rgdist"
 	"loom/internal/schedule"
 	"loom/internal/sessions"
@@ -53,7 +53,6 @@ import (
 	"loom/internal/statefile"
 	"loom/internal/tpsmeter"
 	"loom/internal/usagestats"
-	"loom/internal/vscode"
 	"loom/internal/watch"
 	"loom/internal/workspace"
 	"loom/internal/worktrees"
@@ -105,32 +104,29 @@ type mediaSSEProvider interface {
 	MediaSSEPaths() []string
 }
 
-// Embedded is the path prefix of the embedded VS Code: loomd adds no CSP to
-// its responses, leaves their caching headers alone and lets the page frame
-// them (X-Frame-Options SAMEORIGIN). It is the same prefix the desktop guard
-// marks, so both guards treat the workbench's editor key alike.
-const Embedded = desktop.Embedded
-
 // Server holds the daemon's state.
 type Server struct {
 	ledgerDispatchMu sync.Mutex                                                   // one selection's start + association, not a task queue
 	startLedgerTask  func(providers.TaskSpec, string) (providers.TaskMeta, error) // nil: native task engine
-	wsDeleteMu          sync.Mutex // one workspace deletion or restore at a time
+	wsDeleteMu          sync.RWMutex // starts may overlap each other, never deletion or restore
 	taskLocks           keyedLocks // per-project/name/repo task locks (tasks.go)
 	terminalRenameLocks keyedLocks // per-terminal rename serialization (terminals.go)
 	retiredMu           sync.Mutex // serializes retired task name file access (tasks.go)
 	tasks            taskIndex                                                    // GET /api/tasks record cache
 	races            raceWatch                                                    // FT56-03: race settle state for /api/attention
-	taskAgents       providers.TaskAgents                                         // task.stuck transcripts (FT129-02)
+	taskAgents          providers.TaskAgents                                      // task.stuck transcripts (FT129-02)
+	wakeQueueExecutable string                                                    // test hook for task.wake-queue; empty uses install-resolved daemon executable
 	quickFiles       quickListCache                                               // mode=quick file lists, per workspace root
 	completeCache    completeListCache                                            // @ autocomplete file lists, bounded short-TTL cache
+	replySuggestMu   sync.Mutex
+	replySuggestions *providers.Predictor // Tier 2 model-predicted post-turn reply suggestions
 	uploadSweeper    sync.Once
 	StartupWarnings  []statefile.Warning
 	// RaceUsage reads a race member's session usage (FT56-04); nil leaves
 	// the comparison without it.
 	RaceUsage func(t providers.TaskMeta) (*providers.RaceUsage, error)
-	// UsageProfilesChanged refreshes model attribution after action=models;
-	// nil leaves it to the usage service's next background scan.
+	// UsageProfilesChanged refreshes model attribution after action=models or
+	// profile import; nil leaves it to the usage service's next background scan.
 	UsageProfilesChanged func()
 	// UpstreamAttention returns the current multi-session upstream burst from
 	// cached native transcripts; nil omits it from the attention snapshot.
@@ -165,7 +161,7 @@ type Server struct {
 	TerminalEnv func() []string
 	// TerminalSplit dispatches the shell-creating UI split after the shared
 	// creation route applied caller scope and any required user approval.
-	TerminalSplit func(context.Context, control.Caller, string, string) (any, error)
+	TerminalSplit func(context.Context, control.Caller, string, string, string) (any, error)
 	// TerminalNew dispatches an admitted UI new request, preserving focus/title.
 	TerminalNew func(context.Context, control.Caller, string, string, string, bool) (any, error)
 	// PathPrefix is the directory TerminalEnv puts in front of PATH (the adb
@@ -175,6 +171,9 @@ type Server struct {
 	// internal/loginenv): the base of a new Agent's environment, so rc
 	// changes apply without a ptyd restart. nil or an error keeps ptyd's.
 	LoginEnv func() ([]string, error)
+	// LoginPathReady closes after the first login PATH check. A valid
+	// synchronous seed (or a server without a watcher) needs no wait.
+	LoginPathReady <-chan struct{}
 	// LoginEnvLast is LoginEnv's latest result without running the shell
 	// (the session info's environment line, FT64-04); nil: none.
 	LoginEnvLast func() ([]string, bool)
@@ -192,6 +191,10 @@ type Server struct {
 	// environment. Errors are logged and the agent runs without it; nil
 	// disables IDE integration.
 	AgentIDE func(run string, engine string, ws, context, cwd string) ([]string, error)
+	// StopAgentIDE ends any active IDE session for run without closing browser
+	// tabs or ending Mac run activity (used on restart post-exit cleanup and
+	// launch/attach failure rollback). Idempotent; nil disables it.
+	StopAgentIDE func(run string)
 	// AgentEnv adds launch-scoped overrides (v1.26: local OTLP exporter).
 	AgentEnv func(model.Manifest) ([]string, error)
 	// UserZone is the user's timezone (usertz): times loomd writes for
@@ -228,7 +231,7 @@ type Server struct {
 	ReopenAgentWithContext func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentModel also pins the native session confirmed by Chat through
 	// the old process exit and the restore transaction's manifest commit.
-	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error)
+	ReopenAgentModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error)
 	// ReopenAgentFreshModel restarts a verified 0-turn fresh run (Codex before
 	// its first message) with a new launch model/profile.
 	ReopenAgentFreshModel func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, viewer ...bool) (ptyd.Info, bool, error)
@@ -260,7 +263,7 @@ type Server struct {
 	// BudgetCost prices a run's live telemetry with the user's price table
 	// (budget guard). nil, an empty model or an unpriced model leaves the
 	// cost threshold inert; the panel then shows tokens only.
-	BudgetCost func(model string, input, output, cacheRead, cacheWrite int64) (amount float64, currency string, ok bool)
+	BudgetCost func(parts model.UsageByModel) (amount float64, currency string, ok bool)
 	// OnAgentBudget reports a threshold crossing to the off-machine notifier
 	// (Feishu/Webhook). nil disables that channel; the page and the Mac shell
 	// read the same notice from the Agent card / /api/attention.
@@ -318,12 +321,13 @@ type Server struct {
 	external  *externalWatch // UD-01: observed only while a page group is expanded
 	// sessionSearchSlots bounds concurrent ripgrep children (v1.38).
 	sessionSearchSlots chan struct{}
-	sessionHomesOnce   sync.Once
+	aliasRefreshMu     sync.Mutex
 	// portScanner discovers listening TCP ports of this workspace's terminals.
 	portScanner *ports.Scanner
 	// signalWatch holds the program-status readers (program_status.go).
 	signalMu    sync.Mutex
 	signalWatch map[string]*signalWatch
+	signalFinal []finalSignals
 	// remotes remembers each plain terminal's last ssh/mosh/… session (remote.go).
 	remotes remoteMemo
 	// submitLocks: one submit lock per terminal (lockSubmit); adopting: the
@@ -357,7 +361,7 @@ type Server struct {
 	apiMux         *http.ServeMux // exact API patterns, shared with the CLI transport
 	dependencyMu   sync.Mutex
 	dependencyOnce sync.Once
-	dependencies   map[string]DependencyInstallation
+	rgInstall      DependencyInstallation
 
 	// timing is fixed at construction: tests shorten it through newServer,
 	// nothing writes it afterwards, so background loops read it race-free.
@@ -486,17 +490,71 @@ func (s *Server) goBG(fn func()) bool {
 	return true
 }
 
+// contextMutex is a zero-value mutex for run, queue and terminal operations.
+// A canceled waiter leaves without interrupting the current writer.
+type contextMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *contextMutex) gate() chan struct{} {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	return m.held
+}
+
+func (m *contextMutex) Lock()   { m.gate() <- struct{}{} }
+func (m *contextMutex) Unlock() { <-m.held }
+
+func (m *contextMutex) TryLock() bool {
+	select {
+	case m.gate() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *contextMutex) LockContext(ctx context.Context) error {
+	select {
+	case m.gate() <- struct{}{}:
+		// Cancellation and the previous writer's release can race.
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // sleep waits d, or less when the Server closes; it reports whether the full
 // time passed.
 func (s *Server) sleep(d time.Duration) bool {
+	return s.sleepContext(context.Background(), d) == nil
+}
+
+// sleepContext also ends the delay when the originating request goes away.
+func (s *Server) sleepContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
+	var serverDone <-chan struct{}
+	if s != nil && s.ctx != nil {
+		serverDone = s.ctx.Done()
+	}
 	select {
 	case <-t.C:
-		return true
-	case <-s.ctx.Done():
-		return false
+	case <-ctx.Done():
+	case <-serverDone:
 	}
+	// A cancellation and the timer may both be ready.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s != nil && s.ctx != nil && s.ctx.Err() != nil {
+		return errors.New("Argo 正在退出")
+	}
+	return nil
 }
 
 // New returns a server. extras add their routes to the same mux, behind the
@@ -506,24 +564,14 @@ func New(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, exe str
 	return newServer(DefaultTiming(), token, ws, pty, web, exe, extras...)
 }
 
-// NewLocal adds the native-owned desktop router and isolated editor origins.
+// NewLocal adds the native-owned desktop router.
 // Ordinary New keeps the desktop namespace absent, including its subpaths.
 func NewLocal(token string, ws *workspace.Store, pty *ptyd.Client, web fs.FS, exe string, extras ...Registrar) (*Server, error) {
 	s, err := New(token, ws, pty, web, exe, extras...)
 	if err != nil {
 		return nil, err
 	}
-	opts := desktop.Options{Token: token, Capabilities: CurrentCapabilities, MediaSSE: s.mediaSSEPaths()}
-	// Test entry: an e2e can shorten the editor credential lifetime to observe
-	// one renewal without waiting five minutes. Invalid or non-positive values
-	// keep the production default.
-	if raw := os.Getenv("LOOM_EDITOR_TTL_MS"); raw != "" {
-		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
-			opts.EditorTTL = time.Duration(ms) * time.Millisecond
-		}
-	}
-	s.desktop = desktop.New(opts)
-	s.static.desktop = true
+	s.desktop = desktop.New(desktop.Options{Token: token, Capabilities: CurrentCapabilities, MediaSSE: s.mediaSSEPaths()})
 	return s, nil
 }
 
@@ -556,7 +604,7 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	}
 	timing = timing.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{timing: timing, ctx: ctx, cancel: cancel, Token: token, BrowserSessions: auth.MemorySessions(token), WS: ws, PTY: pty, Web: web, Exe: exe, Started: time.Now(), RG: FindRG, index: idx, static: static, extras: extras, Native: NewCodexDeliverer(), quick: quick}
+	s := &Server{timing: timing, ctx: ctx, cancel: cancel, Token: token, BrowserSessions: auth.MemorySessions(token), WS: ws, PTY: pty, Web: web, Exe: exe, Started: time.Now(), RG: FindRG, index: idx, static: static, extras: extras, Native: NewCodexDeliverer(), quick: quick, replySuggestions: providers.NewPredictor(nil)}
 	for _, ex := range extras {
 		if rs, ok := ex.(*restore.Service); ok {
 			s.ReopenAgentFreshModel = rs.ReopenFreshModel
@@ -572,8 +620,10 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		s.StartupWarnings = append(s.StartupWarnings, statefile.Warning{Component: "index", Reason: "config",
 			Message: "生成代码目录没有纳入索引：" + includeErr.Error()})
 	}
-	s.dependencies = make(map[string]DependencyInstallation)
-	static.boot = s.pageBootBase
+	static.boot = func() map[string]any {
+		boot, _ := s.pageBootBase()
+		return boot
+	}
 	// The page refreshes on demand; a two-second cache keeps the status bar's
 	// 4 s/10 s ticks from turning into continuous /proc scanning.
 	s.loadEvery.Store(int64(timing.LoadEvery))
@@ -593,10 +643,10 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 	s.queue = newQueueHub(s)
 	s.attempts = newAttemptCache()
 	s.launches = newLaunchHub(s)
-	s.launches.start()
-	s.watches = watch.NewHub()
+	s.initWatches()
 	s.events = events.New()
 	s.events.Add("watch", watchFeed{s}, events.Options{Queue: watchQueue})
+	s.events.Add("chat", chatFeed{s}, events.Options{Window: true})
 	s.events.Add("background", backgroundFeed{s}, events.Options{Queue: backgroundQueue})
 	s.events.Add("external", externalFeed{s}, events.Options{Queue: backgroundQueue})
 	s.events.Add("agents", agentsFeed{s}, events.Options{Queue: agentsQueue, Window: true})
@@ -618,18 +668,6 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		return nil, err
 	}
 	s.events.Add("review-debates", debateFeed{s.debates}, events.Options{Window: true})
-	s.gitCache = newGitStatusCache()
-	s.headCache = newGitHeadCache()
-	s.watches.OnGit = func(root string) {
-		idx.Invalidate(root)
-		s.gitCache.invalidate(root)
-		s.headCache.invalidate(root)
-		s.linked.touch(root)
-	}
-	s.watches.OnFiles = func(root string, paths []string) { s.gitCache.invalidate(root); s.linked.filesChanged(root) }
-	s.linked = newLinkedWorktrees(ws, s.watches)
-	s.linked.onRefresh = s.headCache.invalidateAll
-	s.watches.OnWorktrees = s.linked.refresh
 	sessionsIdx := s.sessions
 	s.goBG(func() {
 		for {
@@ -682,11 +720,12 @@ func (s *Server) Close() error {
 	s.continues.Close()
 	s.agents.close()
 	s.queue.close()
+	// Watch callbacks can be waiting on a linked worktree list.
+	s.linked.close()
 	var watchErr error
 	if s.watches != nil {
 		watchErr = s.watches.Close()
 	}
-	s.linked.close()
 	s.bg.Wait()
 	return errors.Join(watchErr, s.index.Close())
 }
@@ -701,27 +740,11 @@ func (s *Server) StartAutoContinue() { s.continues.Start() }
 // (WorkspaceRoots, discover.ParseRoots).
 func (s *Server) Index() *index.Manager { return s.index }
 
-// RootInfo is one root of a workspace, for the feature packages.
-type RootInfo struct {
-	Path     string
-	Name     string
-	Repo     string
-	Kind     string // main | worktree | repo | folder
-	Worktree string // worktree (task) name of kind "worktree"
-}
-
 // WorkspaceRoots lists the roots of workspace ws in order; the error wraps
 // workspace.ErrNotFound for an unknown id.
-func (s *Server) WorkspaceRoots(ws string) ([]RootInfo, error) {
+func (s *Server) WorkspaceRoots(ws string) ([]workspace.Root, error) {
 	w, err := s.workspaceOf(ws)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]RootInfo, len(w.Roots))
-	for i, r := range w.Roots {
-		out[i] = RootInfo{Path: r.Path, Name: r.Name, Repo: r.Repo, Kind: r.Kind, Worktree: r.Worktree}
-	}
-	return out, nil
+	return w.Roots, err
 }
 
 // FindRG locates ripgrep: on PATH, then ~/.local/bin/rg. "" when missing.
@@ -729,7 +752,14 @@ func FindRG() string { return rgdist.Find() }
 
 // Handler is the full API behind the auth guard; it is built once.
 func (s *Server) Handler() http.Handler {
-	s.handlerOnce.Do(func() { s.handler = s.build() })
+	s.handlerOnce.Do(func() {
+		s.handler = s.build()
+		// Only a daemon owns pending launches. The login snapshot and
+		// launch callbacks are installed before the API becomes available.
+		if s.launches != nil {
+			s.launches.start()
+		}
+	})
 	return s.handler
 }
 
@@ -754,12 +784,22 @@ func (s *Server) build() http.Handler {
 	mux.Handle("/", s.static)
 	s.events.Register(mux)
 	for _, x := range s.extras {
+		if rv, ok := x.(*review.Service); ok {
+			rv.CheckSendTarget = s.checkReviewTarget
+		}
 		x.Register(mux)
 		if f, ok := x.(EventFeeder); ok {
 			f.Feed(s.events)
 		}
 	}
-	leaf := auth.New(s.Token, s.BrowserSessions).Embed(Embedded).AllowMediaSSE(s.mediaSSEPaths()...).Wrap(mux)
+	guard := auth.New(s.Token, s.BrowserSessions).AllowMediaSSE(s.mediaSSEPaths()...)
+	leaf := guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if desktop.IsRetiredPath(r.URL.Path) {
+			writeError(w, http.StatusNotFound, errors.New("没有这个接口"))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	if s.desktop != nil {
 		return s.desktop.Handler(s.BrowserSessions, leaf)
 	}
@@ -772,23 +812,39 @@ func (s *Server) build() http.Handler {
 	})
 }
 
+// Check the run and pane against the same listing. After a reconnect an
+// old pane can still be listed even though the run now targets another one.
+func (s *Server) checkReviewTarget(ctx context.Context, ws string, to review.SentTo) error {
+	list, _, err := s.agents.list(ctx)
+	if err != nil {
+		return err
+	}
+	var target ptyd.Info
+	if to.Run != "" {
+		target = latestAgentTerminals(list)[to.Run]
+		if AgentRunOf(target) != to.Run || to.Terminal != "" && target.ID != to.Terminal {
+			return review.ErrSendTarget
+		}
+	} else {
+		for _, info := range list {
+			if info.ID == to.Terminal {
+				target = info
+				break
+			}
+		}
+	}
+	if !target.Alive || s.resolveExternalTerminal(target, ws).WS != ws {
+		return review.ErrSendTarget
+	}
+	return nil
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		log.Printf("write response: %v", err)
 	}
-}
-
-const (
-	conditionalJSONInitCap = 16 << 10 // 16 KiB initial buffer covers typical summary/list polls without regrowth
-	conditionalJSONMaxCap  = 1 << 20  // 1 MiB cap bounds retained pool memory
-)
-
-var conditionalJSONBufPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, conditionalJSONInitCap))
-	},
 }
 
 func formatStrongETag(sum [sha256.Size]byte) string {
@@ -817,24 +873,31 @@ func writeConditionalJSONBytes(w http.ResponseWriter, r *http.Request, b []byte,
 // complete encoded body, sets private cache headers, and serves it with
 // conditional request handling (If-None-Match -> 304).
 func writeConditionalJSON(w http.ResponseWriter, r *http.Request, v any) {
-	body := conditionalJSONBufPool.Get().(*bytes.Buffer)
-	body.Reset()
-	defer func() {
-		// net/http.ServeContent spawns an unsynchronized goroutine for
-		// multi-range requests (len(ranges) > 1) that can outlive ServeContent
-		// on early writer errors. Only recycle buffers when no Range header
-		// was sent so ServeContent is strictly synchronous.
-		if body.Cap() <= conditionalJSONMaxCap && r.Header.Get("Range") == "" {
-			body.Reset()
-			conditionalJSONBufPool.Put(body)
-		}
-	}()
-	if err := json.NewEncoder(body).Encode(v); err != nil {
+	if err := json.NewEncoder(&conditionalJSONResponse{w: w, r: r}).Encode(v); err != nil {
 		fail(w, err)
-		return
 	}
-	b := body.Bytes()
-	writeConditionalJSONBytes(w, r, b, formatStrongETag(sha256.Sum256(b)))
+}
+
+// json.Encoder terminates a compact value with a newline. Hash the complete
+// representation even on a 304, and use the bytes only while Write owns them.
+type conditionalJSONResponse struct {
+	w      http.ResponseWriter
+	r      *http.Request
+	prefix []byte // only needed if the encoder splits its write
+}
+
+func (dst *conditionalJSONResponse) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 || p[n-1] != '\n' {
+		dst.prefix = append(dst.prefix, p...)
+		return n, nil
+	}
+	// Multipart ranges may still be reading after ServeContent returns.
+	if dst.prefix != nil || dst.r.Header.Get("Range") != "" {
+		p = append(dst.prefix, p...)
+	}
+	writeConditionalJSONBytes(dst.w, dst.r, p, formatStrongETag(sha256.Sum256(p)))
+	return n, nil
 }
 
 const (
@@ -847,9 +910,10 @@ const (
 )
 
 func effectiveUserTurnsCacheLimits() (maxEntries, maxEntry, maxTotal int) {
-	return perfmode.Pick(userTurnsCacheMaxEntries, ecoUserTurnsCacheMaxEntries),
-		perfmode.Pick(userTurnsCacheMaxEntry, ecoUserTurnsCacheMaxEntry),
-		perfmode.Pick(userTurnsCacheMaxTotal, ecoUserTurnsCacheMaxTotal)
+	if perfmode.IsEco() {
+		return ecoUserTurnsCacheMaxEntries, ecoUserTurnsCacheMaxEntry, ecoUserTurnsCacheMaxTotal
+	}
+	return userTurnsCacheMaxEntries, userTurnsCacheMaxEntry, userTurnsCacheMaxTotal
 }
 
 type userTurnsCacheKey struct {
@@ -869,10 +933,32 @@ type userTurnsCacheEntry struct {
 // userTurnsCache is a zero-value-safe bounded LRU cache of immutable JSON
 // response bodies and strong ETags for /api/terminals/{id}/user-turns.
 type userTurnsCache struct {
-	mu    sync.Mutex
-	items map[userTurnsCacheKey]*userTurnsCacheEntry
-	order list.List
-	total int
+	mu       sync.Mutex
+	items    map[userTurnsCacheKey]*userTurnsCacheEntry
+	order    list.List
+	total    int
+	maxEntry int
+}
+
+func (c *userTurnsCache) remove(ent *userTurnsCacheEntry) {
+	c.total -= len(ent.body)
+	c.order.Remove(ent.elem)
+	delete(c.items, ent.key)
+}
+
+// Apply a smaller mode's limits even if every subsequent poll is a hit.
+func (c *userTurnsCache) trim(maxEntries, maxEntry, maxTotal int) {
+	if maxEntry < c.maxEntry {
+		for _, ent := range c.items {
+			if len(ent.body) > maxEntry {
+				c.remove(ent)
+			}
+		}
+	}
+	c.maxEntry = maxEntry
+	for len(c.items) > maxEntries || c.total > maxTotal {
+		c.remove(c.order.Back().Value.(*userTurnsCacheEntry))
+	}
 }
 
 func (c *userTurnsCache) get(origin terminalAgentIdentity, path string, transcript, auto fileStamp) ([]byte, string, bool) {
@@ -883,6 +969,7 @@ func (c *userTurnsCache) get(origin terminalAgentIdentity, path string, transcri
 	key := userTurnsCacheKey{origin: origin, path: path}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.trim(effectiveUserTurnsCacheLimits())
 	ent, ok := c.items[key]
 	if !ok || ent.transcript != transcript || ent.auto != auto {
 		return nil, "", false
@@ -900,29 +987,15 @@ func (c *userTurnsCache) put(origin terminalAgentIdentity, path string, transcri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, ok := c.items[key]; ok {
-		c.total -= len(existing.body)
-		c.order.Remove(existing.elem)
-		delete(c.items, key)
+		c.remove(existing)
 	}
 	maxEntries, maxEntry, maxTotal := effectiveUserTurnsCacheLimits()
+	defer c.trim(maxEntries, maxEntry, maxTotal)
 	if len(body) > maxEntry {
 		return
 	}
 	if c.items == nil {
 		c.items = map[userTurnsCacheKey]*userTurnsCacheEntry{}
-	}
-	for len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
-		back := c.order.Back()
-		if back == nil {
-			break
-		}
-		ev := back.Value.(*userTurnsCacheEntry)
-		c.total -= len(ev.body)
-		c.order.Remove(back)
-		delete(c.items, ev.key)
-	}
-	if len(c.items) >= maxEntries || c.total+len(body) > maxTotal {
-		return
 	}
 	ent := &userTurnsCacheEntry{
 		key:        key,
@@ -984,7 +1057,9 @@ func isNotSent(err error) bool {
 		return false
 	}
 	var notSent errNotSent
-	return errors.As(err, &notSent)
+	// A failed handshake for a later part only rules out that part.
+	var pasted postPasteErr
+	return errors.As(err, &notSent) && !errors.As(err, &pasted)
 }
 
 // writeError is the one error body of the server package: {error, detail,
@@ -1186,27 +1261,26 @@ func (s *Server) SetExtensionWeb(imports map[string]string, styles []ExtWebStyle
 // pageBootBase is the part of GET /api/health the page needs before its first
 // paint, excluding extension boot entries (which staticFiles pairs atomically
 // with the /index.html template in pageFile). Every value is local and cheap:
-// no ptyd ping, no network.
-func (s *Server) pageBootBase() map[string]any {
+// no ptyd ping, no network. Only health uses the live rg probe separately.
+func (s *Server) pageBootBase() (map[string]any, bool) {
 	host, _ := os.Hostname()
-	vs, vsErr := vscode.DefaultLayout()
+	rg, rgReady := s.rgStatus()
 	return map[string]any{
 		"version":       Version,
 		"commit":        Commit,
 		"build":         Build,
 		"host":          host,
-		"vscode":        vsErr == nil && vs.Ready(),
-		"installations": s.dependencyStatuses(),
+		"installations": map[string]DependencyInstallation{"rg": rg},
 		// v1.10: clients switch features on capabilities, never on versions.
 		"capabilities": s.healthCapabilities(),
 		"warnings":     s.warnings(),
-	}
+	}, rgReady
 }
 
-// pageBoot is pageBootBase plus the active extension boot entries, used by
-// GET /api/health.
+// pageBoot adds the rg flag and active extension boot entries for GET /api/health.
 func (s *Server) pageBoot() map[string]any {
-	boot := s.pageBootBase()
+	boot, rgReady := s.pageBootBase()
+	boot["rg"] = rgReady
 	if s.static != nil {
 		if entries := s.static.extensionBoot(); len(entries) > 0 {
 			boot["extensions"] = entries
@@ -1232,11 +1306,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if u, err := user.Current(); err == nil {
 		name = u.Username
 	}
-	_, pingErr := s.PTY.PingWithin(healthPTYDWait, healthPTYDWait)
+	_, pingErr := s.PTY.PingWithinContext(r.Context(), healthPTYDWait, healthPTYDWait)
+	if r.Context().Err() != nil {
+		return
+	}
 	out := s.pageBoot()
 	out["api"] = apiproto.Version
 	out["uptime"] = int64(time.Since(s.Started).Seconds())
-	out["rg"] = s.RG() != ""
 	out["ptyd"] = pingErr == nil
 	out["user"] = name
 	out["components"] = s.components()

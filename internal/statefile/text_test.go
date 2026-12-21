@@ -87,3 +87,105 @@ func TestWithTextLockNestsTheOwnersLocks(t *testing.T) {
 		t.Fatalf("after unregistering: %v %v", during, err)
 	}
 }
+
+func TestKindLivePath(t *testing.T) {
+	races := &Kind{Name: "t-races", Glob: "races/*.json"}
+	fixed := &Kind{Name: "t-fixed", Glob: "workspaces.json"}
+	noExt := &Kind{Name: "t-noext", Glob: "runs/*/state"}
+
+	for name, tc := range map[string]struct {
+		kind *Kind
+		in   string
+		want string
+	}{
+		"live file unchanged": {
+			races, "/s/races/r-1.json", "/s/races/r-1.json",
+		},
+		"pre-v copy stripped": {
+			races, "/s/races/r-1.json.pre-v1-20261104T100000.123Z-abc", "/s/races/r-1.json",
+		},
+		"invalid copy stripped": {
+			races, "/s/races/r-1.json.invalid-20261104T100000.123Z-abc", "/s/races/r-1.json",
+		},
+		"invalid-items copy stripped": {
+			races, "/s/races/r-1.json.invalid-items-20261104T100000.123Z-abc", "/s/races/r-1.json",
+		},
+		"relative copy stripped": {
+			races, "r-1.json.pre-v2-test", "r-1.json",
+		},
+		"id containing pre-v live preserved": {
+			races, "/s/races/a.pre-v1-test.json", "/s/races/a.pre-v1-test.json",
+		},
+		"id containing pre-v copy stripped": {
+			races, "/s/races/a.pre-v1-test.json.pre-v1-20261104T100000Z-abc", "/s/races/a.pre-v1-test.json",
+		},
+		"id containing invalid live preserved": {
+			races, "/s/races/a.invalid-test.json", "/s/races/a.invalid-test.json",
+		},
+		"id containing invalid copy stripped": {
+			races, "/s/races/a.invalid-test.json.invalid-20261104T100000Z-abc", "/s/races/a.invalid-test.json",
+		},
+		"id containing json live preserved": {
+			races, "/s/races/a.json.b.json", "/s/races/a.json.b.json",
+		},
+		"id containing json copy stripped": {
+			races, "/s/races/a.json.b.json.pre-v1-20261104T100000Z-abc", "/s/races/a.json.b.json",
+		},
+		"non-copy suffix unchanged": {
+			races, "/s/races/r-1.json.bak", "/s/races/r-1.json.bak",
+		},
+		"infix before copy suffix unchanged": {
+			races, "/s/races/r-1.json.other.pre-v1-test", "/s/races/r-1.json.other.pre-v1-test",
+		},
+		"other extension unchanged": {
+			races, "/s/races/a.pre-v1-test.txt", "/s/races/a.pre-v1-test.txt",
+		},
+		"fixed glob copy stripped": {
+			fixed, "/c/workspaces.json.pre-v5-test", "/c/workspaces.json",
+		},
+		"fixed glob invalid-items stripped": {
+			fixed, "/c/workspaces.json.invalid-items-test", "/c/workspaces.json",
+		},
+		"fixed glob mismatched base unchanged": {
+			fixed, "/c/other.json.pre-v5-test", "/c/other.json.pre-v5-test",
+		},
+		"extensionless glob live unchanged": {
+			noExt, "/s/runs/r1/state", "/s/runs/r1/state",
+		},
+		"extensionless glob copy stripped": {
+			noExt, "/s/runs/r1/state.pre-v2-test", "/s/runs/r1/state",
+		},
+		"extensionless glob mismatched base unchanged": {
+			noExt, "/s/runs/r1/other.pre-v2-test", "/s/runs/r1/other.pre-v2-test",
+		},
+		"nil receiver unchanged": {
+			nil, "/s/races/r-1.json.pre-v1-test", "/s/races/r-1.json.pre-v1-test",
+		},
+		"empty glob unchanged": {
+			&Kind{Name: "t-noglob"}, "/s/races/r-1.json.pre-v1-test", "/s/races/r-1.json.pre-v1-test",
+		},
+		"empty path unchanged": {
+			races, "", "",
+		},
+		"trailing slash unchanged": {
+			races, "/s/races/r-1.json.pre-v1-test/", "/s/races/r-1.json.pre-v1-test/",
+		},
+	} {
+		if got := tc.kind.LivePath(tc.in); got != tc.want {
+			t.Errorf("%s: LivePath(%q) = %q, want %q", name, tc.in, got, tc.want)
+		}
+	}
+
+	for _, rel := range []string{
+		"tlpk/a.pre-v1-x.json",
+		"tlpk/a.pre-v1-x.json.pre-v1-20261104T100000Z-abc",
+		"tlpk/a.invalid-x.json",
+		"tlpk/a.invalid-x.json.invalid-items-20261104T100000Z-abc",
+	} {
+		if got := KindOf(StateRoot, rel); got != testLivePathKind {
+			t.Errorf("KindOf(%q) = %v, want %v", rel, got, testLivePathKind)
+		}
+	}
+}
+
+var testLivePathKind = Register(Kind{Text: NoText, Name: "t-livepath-kindof", Class: "tlpk", Label: "测试副本路径", Root: StateRoot, Glob: "tlpk/*.json", Current: 1, Legacy: 1})

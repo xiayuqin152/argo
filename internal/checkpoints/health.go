@@ -17,27 +17,27 @@ func (s *Service) healthChanged() {
 // so nothing is warned.
 func (s *Service) HealthWarnings() []health.Warning {
 	s.mu.Lock()
-	on := s.settings.Auto
-	errs := make(map[string]AutoError, len(s.settings.AutoErrors))
-	for ws, e := range s.settings.AutoErrors {
-		errs[ws] = e
-	}
-	s.mu.Unlock()
-	if !on {
+	if !s.settings.Auto || len(s.settings.AutoErrors) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
-	var out []health.Warning
-	for ws, e := range errs {
-		name := ws
-		if w, err := s.ws.Get(ws); err == nil {
-			name = w.Name
-		}
+	out := make([]health.Warning, 0, len(s.settings.AutoErrors))
+	for ws, e := range s.settings.AutoErrors {
 		out = append(out, health.Warning{
 			Key:      ws,
-			Message:  fmt.Sprintf("工作区「%s」的自动检查点创建失败：%s", name, e.Message),
+			Message:  e.Message,
 			Retry:    "立即再创建一次",
 			Settings: "agent",
 		})
+	}
+	s.mu.Unlock()
+	for i := range out {
+		w := &out[i]
+		name, err := s.ws.WorkspaceName(w.Key)
+		if err != nil {
+			name = w.Key
+		}
+		w.Message = fmt.Sprintf("工作区「%s」的自动检查点创建失败：%s", name, w.Message)
 	}
 	return out
 }

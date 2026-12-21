@@ -91,7 +91,7 @@ func MergeTree(ctx context.Context, repo, a, b string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		common = strings.TrimSpace(string(out))
+		common = strings.TrimSuffix(string(out), "\n")
 	}
 	tmp, err := os.MkdirTemp("", "loom-merge-tree-")
 	if err != nil {

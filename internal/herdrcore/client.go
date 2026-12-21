@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,8 +75,9 @@ const (
 )
 
 var (
-	requiredGenerationVal = uint32(RequiredGeneration)
-	emptyStringMap        = map[string]string{}
+	requiredGenerationVal     = uint32(RequiredGeneration)
+	emptyStringMap            = map[string]string{}
+	hotRestartShutdownTimeout = 5 * time.Second
 )
 
 // CoreInfo identifies a herdr-core instance.
@@ -242,6 +245,16 @@ type RunParams struct {
 	Timeout       *float64          `json:"timeout,omitempty"`
 }
 
+// Initialize Argo's unread flag at creation, before a peer can see the
+// terminal. Placement cannot safely initialize it later without a label CAS.
+func (p RunParams) withInitialSeen() RunParams {
+	if _, set := p.Labels[LabelHerdrSeen]; !set && p.Labels["argo.owned"] == "1" {
+		p.Labels = maps.Clone(p.Labels)
+		p.Labels[LabelHerdrSeen] = "0"
+	}
+	return p
+}
+
 // ListParams are the parameters to terminal.list.
 type ListParams struct {
 	All    bool              `json:"all,omitempty"`
@@ -295,8 +308,8 @@ type AttachParams struct {
 	Terminal            string   `json:"terminal"`
 	Cols                uint16   `json:"cols"`
 	Rows                uint16   `json:"rows"`
-	History             uint     `json:"history,omitempty"`
-	Observe             bool     `json:"observe,omitempty"`
+	History             uint     `json:"history"`           // zero requests no scrollback
+	Observe             bool     `json:"observe,omitempty"` // read-only viewer, sends only CREDIT and CLOSE
 	ResizeNotifications bool     `json:"resize_notifications,omitempty"`
 	Resumed             bool     `json:"resumed,omitempty"`
 	Display             *Display `json:"display,omitempty"`
@@ -828,7 +841,7 @@ func shouldStripForServerStart(key, val string, owned bool) bool {
 		upper == "LOOM_TERMINAL_ID" || upper == "LOOM_CONTEXT" || upper == "LOOM_USER_ZDOTDIR" {
 		return true
 	}
-	if hostenv.Inherited(key, val) {
+	if hostenv.Inherited(key, val) || slices.Contains(hostenv.WorktreeKeys(), key) {
 		return true
 	}
 	if upper == "HC_TERMINAL_ID" || upper == "HC_TERMINAL_SOCKET" || upper == "HC_SCOPE" || upper == "ARGO_HC_SOCKET" {
@@ -1066,6 +1079,14 @@ func (c *Client) ServerRestart(ctx context.Context, environment map[string]strin
 	return &out, nil
 }
 
+func sameLiveProcess(pid int, start string) bool {
+	if pid <= 0 || start == "" {
+		return false
+	}
+	info, ok := procid.StatMeta(pid)
+	return ok && !info.Zombie && info.Start == start
+}
+
 // HotRestart performs a planned zero-drop restart of a running herdr-core on
 // c.Socket: sends server.restart so screens/holders are preserved, then spawns
 // `<bin> server start --json` to adopt all live terminals immediately.
@@ -1087,17 +1108,22 @@ func (c *Client) HotRestart(ctx context.Context, newBin string) (bool, error) {
 	}
 	defer unlock()
 
-	// Capture the live server's session name and XDG/HC env BEFORE stopping it
-	// so the replacement core starts against the exact same holder state dir.
+	// Capture the live server's session name, PID/start identity, and XDG/HC env
+	// BEFORE stopping it so the replacement core starts against the exact same
+	// holder state dir and we can verify the old incarnation actually exited.
 	var preservedEnv map[string]string
 	var hasPreservedEnv bool
 	var liveSession string
+	var oldPID uint32
+	var oldStart string
 	var st StatusResult
 	if serr := c.callWithAutoStart(ctx, defaultCallTimeout, false, "server.status", struct{}{}, &st); serr == nil {
 		liveSession = strings.TrimSpace(st.Core.Name)
-		if st.PID > 0 {
-			if start := procid.Start(int(st.PID)); start != "" {
-				if env, ok := procid.Env(int(st.PID), start,
+		oldPID = st.PID
+		if oldPID > 0 {
+			oldStart = procid.Start(int(oldPID))
+			if oldStart != "" {
+				if env, ok := procid.Env(int(oldPID), oldStart,
 					"HOME", "HC_SOCKET", "HC_SESSION", "HC_LAUNCHD_DIRECT",
 					"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
 				); ok {
@@ -1106,6 +1132,16 @@ func (c *Client) HotRestart(ctx context.Context, newBin string) (bool, error) {
 				}
 			}
 		}
+	}
+
+	sameOldCore := func(pid uint32) bool {
+		if oldPID == 0 || pid != oldPID {
+			return false
+		}
+		if oldStart == "" {
+			return true
+		}
+		return sameLiveProcess(int(pid), oldStart)
 	}
 
 	// Send server.restart without AutoStart.
@@ -1117,16 +1153,88 @@ func (c *Client) HotRestart(ctx context.Context, newBin string) (bool, error) {
 		return false, err
 	}
 
-	// Wait briefly for the old core to release its socket/lock before launching the replacement.
-	for range 40 {
-		if _, err := c.Probe(ctx); errors.Is(err, ErrNoSocket) {
+	// Wait for the old core to release its socket and exit before launching the
+	// replacement, respecting caller cancellation and detecting external
+	// supervisor auto-restart.
+	shutdownTimeout := hotRestartShutdownTimeout
+	waitCtx, waitCancel := context.WithTimeout(ctx, shutdownTimeout)
+	defer waitCancel()
+
+	oldStopped := false
+	alreadyReplaced := false
+	var pollTimer *time.Timer
+	defer func() {
+		if pollTimer != nil {
+			pollTimer.Stop()
+		}
+	}()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		_, err := c.Probe(waitCtx)
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		oldAlive := sameLiveProcess(int(oldPID), oldStart)
+		if errors.Is(err, ErrNoSocket) && !oldAlive {
+			oldStopped = true
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		if err == nil && oldPID > 0 && oldStart != "" && !oldAlive {
+			var curSt StatusResult
+			if serr := c.callWithAutoStart(waitCtx, defaultCallTimeout, false, "server.status", struct{}{}, &curSt); serr == nil {
+				if curSt.PID > 0 && !sameOldCore(curSt.PID) {
+					alreadyReplaced = true
+					break
+				}
+			}
+		}
+		if waitCtx.Err() != nil {
+			break
+		}
+		if pollTimer == nil {
+			pollTimer = time.NewTimer(15 * time.Millisecond)
+		} else {
+			if !pollTimer.Stop() {
+				select {
+				case <-pollTimer.C:
+				default:
+				}
+			}
+			pollTimer.Reset(15 * time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-waitCtx.Done():
+			goto waitDone
+		case <-pollTimer.C:
+		}
+	}
+waitDone:
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !oldStopped && !alreadyReplaced {
+		return false, fmt.Errorf("herdr-core did not shut down within %s after server.restart", shutdownTimeout)
 	}
 
-	if err := c.spawnServerWithEnv(ctx, newBin, preservedEnv, hasPreservedEnv, liveSession); err != nil {
-		return false, err
+	if !alreadyReplaced {
+		if err := c.spawnServerWithEnv(ctx, newBin, preservedEnv, hasPreservedEnv, liveSession); err != nil {
+			return false, err
+		}
+	}
+
+	if oldPID > 0 {
+		var newSt StatusResult
+		if err := c.callWithAutoStart(ctx, defaultCallTimeout, false, "server.status", struct{}{}, &newSt); err != nil {
+			return false, fmt.Errorf("verify restarted herdr-core status: %w", err)
+		}
+		if sameOldCore(newSt.PID) {
+			return false, fmt.Errorf("herdr-core restart verification failed: old daemon pid %d is still serving", oldPID)
+		}
 	}
 	return true, nil
 }
@@ -1147,7 +1255,7 @@ func (c *Client) TerminalRun(ctx context.Context, params RunParams) (*Terminal, 
 		timeout = time.Duration(*params.Timeout*float64(time.Second)) + 10*time.Second
 	}
 	var out Terminal
-	if err := c.Call(ctx, timeout, "terminal.run", params, &out); err != nil {
+	if err := c.Call(ctx, timeout, "terminal.run", params.withInitialSeen(), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1155,11 +1263,16 @@ func (c *Client) TerminalRun(ctx context.Context, params RunParams) (*Terminal, 
 
 // TerminalList calls terminal.list.
 func (c *Client) TerminalList(ctx context.Context, params ListParams) (*ListResult, error) {
-	var out ListResult
+	var out *ListResult
 	if err := c.Call(ctx, defaultListTimeout, "terminal.list", params, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	// Startup and shutdown use an empty list as evidence that nothing is
+	// alive. Missing/null RPC results provide no such evidence.
+	if out == nil {
+		return nil, errors.New("herdr-core terminal.list: missing result")
+	}
+	return out, nil
 }
 
 // TerminalGet calls terminal.get.

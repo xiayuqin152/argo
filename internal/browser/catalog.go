@@ -294,6 +294,7 @@ func (h *Hub) saveLocked() (err error) {
 		return err
 	}
 	h.saved = b
+	h.cancelInvalidCallsLocked()
 	return nil
 }
 
@@ -306,14 +307,31 @@ func (h *Hub) findLocked(id string) *Tab {
 	return nil
 }
 
-func (h *Hub) tabsForWSLocked(ws string) []Tab {
-	out := make([]Tab, 0)
-	for _, t := range h.state.Tabs {
-		if t.WS != ws {
-			continue
+// Size the snapshot for this workspace alone, avoiding repeated copies of
+// large tabs and groups under the hub lock. Only rescan the matching range.
+func workspaceRows[T any](rows []T, inWorkspace func(*T) bool) []T {
+	first, last, n := len(rows), -1, 0
+	for i := range rows {
+		if inWorkspace(&rows[i]) {
+			first = min(first, i)
+			last = i
+			n++
 		}
-		t.Active = h.state.Active[ws] == t.ID
-		out = append(out, t)
+	}
+	out := make([]T, 0, n)
+	for i := first; i <= last; i++ {
+		if inWorkspace(&rows[i]) {
+			out = append(out, rows[i])
+		}
+	}
+	return out
+}
+
+func (h *Hub) tabsForWSLocked(ws string) []Tab {
+	out := workspaceRows(h.state.Tabs, func(t *Tab) bool { return t.WS == ws })
+	active := h.state.Active[ws]
+	for i := range out {
+		out[i].Active = out[i].ID == active
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
 	return out
@@ -340,12 +358,6 @@ func (h *Hub) removeTabLocked(id string) bool {
 			continue
 		}
 		if h.host != nil {
-			for callID, pending := range h.host.pending {
-				if pending.tab == id && pending.op == "ask-user" {
-					delete(h.host.pending, callID)
-					pending.ch <- hostReply{ID: callID, Code: "client_unavailable", Error: "浏览器当前不可用：标签已关闭"}
-				}
-			}
 			delete(h.host.seq, id)
 			delete(h.host.idle, id)
 		}

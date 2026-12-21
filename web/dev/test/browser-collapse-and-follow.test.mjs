@@ -244,7 +244,7 @@ test('unbound personal browser pane does not steal collapsed Agent run or hide �
 test('scheduleBadges coalesces syncWorkspace, agents, terminals-changed, and context to restore terminal header badges', () => {
   const browser = read('js/browser.js');
   const syncSrc = section(browser, 'const scheduleBadges =', '\nexport function initBrowser()');
-  const initTail = section(browser, "  for (const ev of ['context', 'code-visibility', 'terminals-changed'])", '\n  bus.on(\'settings\'');
+  const initTail = section(browser, "  for (const ev of ['context', 'terminals-changed'])", '\n  bus.on(\'settings\'');
 
   const listeners = new Map();
   const timers = [];
@@ -527,7 +527,7 @@ test('unmanaged terminal browser shows collapse button, collapses cleanly, rende
       remove() { if (this._parent) this._parent.children = this._parent.children.filter((x) => x !== this); },
     }),
     busyBadge: (run, label, opts) => ({
-      _cls: 'bw-busy', kind: opts?.kind, run, label, terminal: opts?.terminal || '', dataset: {},
+      _cls: 'bw-busy', kind: opts?.kind, run, label, iconOnly: opts?.iconOnly, terminal: opts?.terminal || '', dataset: {},
       remove() { if (this._parent) this._parent.children = this._parent.children.filter((x) => x !== this); },
       click() { if (opts?.terminal) env.openTerminalTab(opts.terminal); },
     }),
@@ -580,7 +580,7 @@ test('unmanaged terminal browser shows collapse button, collapses cleanly, rende
   assert.equal(dismissed.has('terminal:t-manual'), true);
   assert.equal(env.activityDismissed({ group: 'g-manual', session: 'w1/terminal/t-manual', terminal: 't-manual' }), true);
 
-  // 3. Collapsed unmanaged terminal gets 展开浏览器 (2) in .pane-head and 浏览器 · 2 in sidebar row.
+  // 3. Collapsed unmanaged terminal gets 展开浏览器 (2) in .pane-head and a named globe button in its sidebar row.
   const termBadge = head.querySelector('.bw-busy');
   assert.ok(termBadge, 'collapsed unmanaged terminal shows expand badge in .pane-head');
   assert.equal(termBadge.label, '展开浏览器 (2)');
@@ -588,7 +588,8 @@ test('unmanaged terminal browser shows collapse button, collapses cleanly, rende
 
   const rowBadge = registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' });
   assert.ok(rowBadge, 'collapsed unmanaged terminal shows badge on sidebar row');
-  assert.equal(rowBadge.node.label, '浏览器 · 2');
+  assert.equal(rowBadge.node.iconOnly, true);
+  assert.equal(rowBadge.node.label, '展开浏览器 (2)');
   assert.equal(rowBadge.label, '展开浏览器 (2)');
   assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w2' }), null, 'other workspace must not borrow badge');
 
@@ -608,7 +609,7 @@ test('unmanaged terminal browser shows collapse button, collapses cleanly, rende
   env.activity.set('w1/terminal/t-manual', M.activityFrom({ type: 'browserActivity', terminal: 't-manual', session: 'w1/terminal/t-manual', group: 'g-manual', tab: 't147', op: 'eval' }));
   env.badges(true);
   assert.equal(head.querySelector('.bw-busy')?.label, '正在用浏览器');
-  assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' })?.node.label, '浏览器');
+  assert.equal(registeredExtra({ run: '', terminal: 't-manual', unmanaged: true, ws: 'w1' })?.node.label, '正在用浏览器');
   env.activity.clear();
   env.badges(true);
   assert.equal(head.querySelector('.bw-busy')?.label, '展开浏览器 (2)');

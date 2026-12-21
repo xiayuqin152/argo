@@ -252,7 +252,11 @@ func TestManualClaudeProcessRecordAndDescriptorMustAgree(t *testing.T) {
 	}
 	defer f.Close()
 	cmd := exec.Command("sleep", "30")
-	cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, append(os.Environ(), "CLAUDE_CONFIG_DIR="+config), []*os.File{f}
+	alias := filepath.Join(t.TempDir(), "config")
+	if err := os.Symlink(config, alias); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Dir, cmd.Env, cmd.ExtraFiles = cwd, append(os.Environ(), "CLAUDE_CONFIG_DIR="+alias), []*os.File{f}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -774,6 +778,34 @@ func TestDetectManualCodexSessionFromProcessFD(t *testing.T) {
 	}
 }
 
+func TestManualCodexSameIDInDifferentHomes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	cwd := t.TempDir()
+	a := filepath.Join(t.TempDir(), "sessions", "rollout-same.jsonl")
+	b := filepath.Join(t.TempDir(), "sessions", "rollout-same.jsonl")
+	for _, path := range []string{a, b} {
+		writeLines(t, path, object{"type": "session_meta", "payload": object{"id": "same", "cwd": cwd}})
+	}
+	alias := filepath.Join(t.TempDir(), "alias.jsonl")
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	prev := observeProcessFDs
+	t.Cleanup(func() { observeProcessFDs = prev })
+	procs := []ForegroundProcess{{PID: 42, Name: "codex", Start: "fixture"}}
+	for _, files := range [][]string{{a, b}, {b, a}, {a, a}, {alias, a}, {a, alias}} {
+		observeProcessFDs = func(int) (string, string, []string, bool, bool) {
+			return "fixture", cwd, files, true, true
+		}
+		s, ok := BindManualSession("codex", procs)
+		if ok != sameFile(files[0], files[1]) || ok && s.Transcript != paths.Canonical(a) {
+			t.Fatalf("files %q: bound %q, ok=%v", files, s.Transcript, ok)
+		}
+	}
+}
+
 func TestDetectManualSessionRejectsChangedStartIdentity(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
@@ -866,6 +898,23 @@ func TestManualClaudeArgvIdMustMatchTheTranscript(t *testing.T) {
 	}
 }
 
+func TestManualClaudeClearRequiresLaunch(t *testing.T) {
+	config, cwd := t.TempDir(), t.TempDir()
+	pid := manualConfigProcess(t, cwd, config, "")
+	const launch = "11111111-aaaa-4aaa-8aaa-111111111111"
+	procs := []ForegroundProcess{{PID: pid, Name: "claude", CWD: cwd, Argv: []string{"claude", "--session-id", launch}}}
+	time.Sleep(50 * time.Millisecond) // separate the process start tick from file birth
+	manualTranscript(t, config, cwd, "22222222-bbbb-4bbb-8bbb-222222222222")
+	if m, ok := BindManualSession("claude", procs); ok {
+		t.Errorf("bound %s before the launch transcript existed", m.ID)
+	}
+	time.Sleep(50 * time.Millisecond)
+	manualTranscript(t, config, cwd, launch)
+	if m, ok := BindManualSession("claude", procs); !ok || m.ID != launch || m.Binding != "argv-session" {
+		t.Errorf("an older transcript displaced the launch, got %s via %s", m.ID, m.Binding)
+	}
+}
+
 // A /clear in a manual Claude moves it to a new session.
 func TestManualClaudeFollowsClearToTheNewSession(t *testing.T) {
 	if isolate(t) {
@@ -897,7 +946,7 @@ func TestManualClaudeFollowsClearToTheNewSession(t *testing.T) {
 	}
 	// Starting a managed reviewer in the same cwd creates a second native
 	// transcript too. Proven ownership excludes it from /clear discovery.
-	if s, ok := DetectManualSession("claude", procs, second); !ok || s.ID != first || s.Binding != "argv-session" {
+	if s, ok := DetectManualSession("claude", procs, ArgoSession{Engine: "claude", ID: second, Home: config}); !ok || s.ID != first || s.Binding != "argv-session" {
 		t.Fatalf("reviewer transcript stole author: %+v %v", s, ok)
 	}
 }
@@ -1097,7 +1146,7 @@ func TestProcessClassifierCacheInvalidationAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := strings.Join(CLIDirs(), string(filepath.ListSeparator)) + "|" + cachePath
+	key := cliDetectionKey(CLIDirs(), cachePath, aliasHints())
 	detector.Lock()
 	detector.key = key
 	detector.clis = []CLI{{Name: "Wrap", Command: "wrap-cli", Engine: "claude", Links: []string{"link-one"}}}
@@ -1278,6 +1327,27 @@ func TestClaudeTranscriptCWDsProbesAndFallback(t *testing.T) {
 	if id, head, tail, ok := claudeTranscriptCWDs(noTailCWD); !ok || id != "s-fallback" || head != "/head-initial" || tail != "/head-later" {
 		t.Fatalf("noTailCWD fallback = id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
 	}
+
+	// The new ID of a fork can be the only identity field in the tail.
+	b.WriteString(`{"type":"ai-title","sessionId":"fork"}` + "\n")
+	fork := filepath.Join(dir, "fork.jsonl")
+	if err := os.WriteFile(fork, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id, head, tail, ok := claudeTranscriptCWDs(fork); !ok || id != "fork" || head != "/head-initial" || tail != "/head-later" {
+		t.Fatalf("fork inherited source ID: id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
+	}
+
+	// The newest cwd can be in the small probe while the new ID lies
+	// in the wider tail window, before a large progress event.
+	b.WriteString(`{"type":"progress","data":"` + pad + pad + `"}` + "\n")
+	b.WriteString(`{"type":"assistant","cwd":"/after-fork"}` + "\n")
+	if err := os.WriteFile(fork, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id, head, tail, ok := claudeTranscriptCWDs(fork); !ok || id != "fork" || head != "/head-initial" || tail != "/after-fork" {
+		t.Fatalf("fork ID outside small tail: id=%q head=%q tail=%q ok=%v", id, head, tail, ok)
+	}
 }
 
 func TestManualClaudeProcessRecordDerivesCanonicalTranscriptPath(t *testing.T) {
@@ -1404,5 +1474,286 @@ func TestManualSessionEffortExtraction(t *testing.T) {
 	xsCold := EnrichManualSession(ManualSession{Engine: "codex", ID: "x-cold", Transcript: codexColdPath}, true)
 	if xsCold.Effort != "high" || xsCold.Usage.Model != "gpt-6-astra" {
 		t.Fatalf("cold codex effort = %q model = %q, want high / gpt-6-astra", xsCold.Effort, xsCold.Usage.Model)
+	}
+}
+
+func TestManualClaudeRegistryDoesNotReopenRejectedRecords(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const id = "11111111-2222-4333-8444-555555555555"
+	root, config := t.TempDir(), t.TempDir()
+	cwd := filepath.Join(root, "a", "b", "repo")
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pid := manualConfigProcess(t, cwd, config, "")
+	writeLines(t, filepath.Join(config, "sessions", fmt.Sprint(pid)+".json"),
+		object{"pid": pid, "procStart": claudeRecordStart(t, pid), "sessionId": id, "cwd": cwd})
+	procs := []ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "claude"}}
+	expected := filepath.Join(config, "projects", ClaudeProjectPath(cwd), id+".jsonl")
+	check := func(want string) {
+		t.Helper()
+		s, ok := DetectManualSession("claude", procs)
+		if !ok || s.ID != id || s.Binding != "process-session-file" || s.Transcript != want || s.Title == "foreign" {
+			t.Fatalf("registration bound %+v, ok=%t, want path %q", s, ok, want)
+		}
+	}
+	write := func(dir, actualID string) {
+		writeLines(t, filepath.Join(config, "projects", ClaudeProjectPath(dir), id+".jsonl"),
+			object{"type": "user", "sessionId": actualID, "cwd": dir},
+			object{"type": "custom-title", "sessionId": actualID, "customTitle": "foreign"})
+	}
+	write(filepath.Join(root, "other", "repo"), id)
+	check(expected) // the registered transcript has not been created
+	writeLines(t, expected, object{"type": "system", "subtype": "local_command", "content": "<local-command-stdout>Set model to Sonnet</local-command-stdout>"})
+	check(expected)
+	writeLines(t, expected, object{"type": "system", "subtype": "local_command", "sessionId": "different"})
+	check("")
+	writeLines(t, expected, object{"type": "assistant", "message": object{"role": "assistant"}, "cwd": root})
+	check("")
+	writeLines(t, expected, object{"type": "user", "message": object{"content": "unidentified"}})
+	check("")
+	collision := filepath.Join(root, "a-b", "repo")
+	if ClaudeProjectPath(collision) != ClaudeProjectPath(cwd) {
+		t.Fatal("fixture needs colliding project paths")
+	}
+	write(collision, id)
+	check("")
+	write(cwd, "another-id")
+	check("")
+	manualTranscript(t, config, cwd, id)
+	check(expected)
+}
+
+func TestManualClaudeDescriptorsDisagreeWithRegistration(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const id = "11111111-2222-4333-8444-555555555555"
+	cwd, config := t.TempDir(), t.TempDir()
+	a := manualTranscript(t, config, cwd, id)
+	b := manualTranscript(t, t.TempDir(), cwd, id)
+	alias := filepath.Join(t.TempDir(), "alias.jsonl")
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	pid := manualConfigProcess(t, cwd, config, "")
+	start := procid.Start(pid)
+	writeLines(t, filepath.Join(config, "sessions", fmt.Sprint(pid)+".json"),
+		object{"pid": pid, "procStart": claudeRecordStart(t, pid), "sessionId": id, "cwd": cwd})
+	old := observeProcessFDs
+	t.Cleanup(func() { observeProcessFDs = old })
+	procs := []ForegroundProcess{{PID: pid, Start: start, Name: "claude"}}
+	for _, files := range [][]string{{a, alias}, {alias, a}, {a, b}, {b, a}, {b}} {
+		observeProcessFDs = func(int) (string, string, []string, bool, bool) {
+			return start, cwd, files, true, true
+		}
+		s, ok, degraded := BindManualSessionProbe("claude", procs)
+		if degraded || ok != (len(files) == 2 && sameFile(files[0], files[1])) || ok && !sameFile(s.Transcript, a) {
+			t.Fatalf("files %q bound %q, ok=%t degraded=%t", files, s.Transcript, ok, degraded)
+		}
+	}
+}
+
+func TestManualCodexArgvRequiresUniqueRoot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const id = "11111111-2222-4333-8444-555555555555"
+	home, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	rollout := func(day, recordID, dir string) string {
+		path := filepath.Join(home, "sessions", "2026", "12", day, "rollout-"+id+".jsonl")
+		writeLines(t, path, native("session_meta", object{"id": recordID, "cwd": dir}, 1))
+		return path
+	}
+	a := rollout("01", id, cwd)
+	rollout("02", id, cwd)
+	pid := manualConfigProcess(t, cwd, "", home)
+	procs := []ForegroundProcess{{PID: pid, Start: procid.Start(pid), Name: "codex", Argv: []string{"codex", "resume", id}}}
+	if s, ok := BindManualSession("codex", procs); ok {
+		t.Fatalf("chose a copy without file evidence: %+v", s)
+	}
+	rollout("02", id, t.TempDir())
+	rollout("03", "wrong-id", cwd)
+	if s, ok := BindManualSession("codex", procs); !ok || s.Binding != "argv-session" || !sameFile(a, s.Transcript) {
+		t.Fatalf("unique matching root = %+v, %v", s, ok)
+	}
+}
+
+func TestNativeTranscriptCWDThroughParentOfLink(t *testing.T) {
+	home, local, other := t.TempDir(), t.TempDir(), t.TempDir()
+	child := filepath.Join(other, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(local, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	cwd := link + "/.."
+	const id = "original"
+	claude := filepath.Join(home, "projects", ClaudeProjectPath(local), id+".jsonl")
+	writeLines(t, claude, object{"sessionId": id, "cwd": cwd, "type": "user"})
+	codex := Binding{SessionID: id, Transcript: filepath.Join(home, "sessions", "rollout-"+id+".jsonl")}
+	writeLines(t, codex.Transcript, native("session_meta", object{"id": id, "cwd": cwd}, 1))
+	for dir, want := range map[string]bool{local: false, other: true} {
+		if got := verifyClaudeTranscript(claude, id, dir); got != want {
+			t.Errorf("Claude used lexical cwd: matched %s = %t, want %t", dir, got, want)
+		}
+		if got := CodexRootBinding(home, dir, codex).SessionID == id; got != want {
+			t.Errorf("Codex used lexical cwd: matched %s = %t, want %t", dir, got, want)
+		}
+	}
+}
+
+func TestManualProcessHomeThroughParentOfLink(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	const id = "11111111-2222-4333-8444-555555555555"
+	cwd, target := t.TempDir(), t.TempDir()
+	child := filepath.Join(target, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(cwd, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{cwd, target} {
+		home := filepath.Join(dir, "config")
+		manualConfigTranscript(t, home, cwd, id, "title", "model")
+		writeLines(t, filepath.Join(home, "sessions", "2026", "12", "01", "rollout-"+id+".jsonl"),
+			native("session_meta", object{"id": id, "cwd": cwd}, 1))
+	}
+	for _, spelling := range []string{"link/../config", cwd + "/link/../config"} {
+		t.Setenv("CODEX_HOME", spelling)
+		pid := manualConfigProcess(t, cwd, spelling, cwd)
+		for _, engine := range []string{"claude", "codex"} {
+			flag := "--resume"
+			if engine == "codex" {
+				flag = "resume"
+			}
+			p := ForegroundProcess{PID: pid, Start: procid.Start(pid), Name: engine, Argv: []string{engine, flag, id}}
+			s, ok := BindManualSession(engine, []ForegroundProcess{p})
+			if !ok || s.ID != id || !paths.SameDir(s.NativeHome(), filepath.Join(target, "config")) {
+				t.Errorf("%s bound a different home for %q: %q, ok=%t", engine, spelling, s.Transcript, ok)
+			}
+		}
+	}
+}
+
+func TestManualClaudeEnrichmentIgnoresSidechainAPIErrorAndSynthetic(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	rootAt := time.Date(2026, 12, 18, 10, 0, 1, 0, time.UTC)
+
+	rootRecords := []any{
+		object{"type": "user", "sessionId": "c-root", "cwd": dir, "timestamp": "2026-12-18T10:00:00Z", "message": object{"role": "user", "content": "implement fix"}},
+		object{"type": "ai-title", "timestamp": "2026-12-18T10:00:00.5Z", "aiTitle": "Root AI Title"},
+		object{"type": "assistant", "timestamp": rootAt.Format(time.RFC3339Nano), "effort": "high",
+			"message": object{"role": "assistant", "model": "claude-opus-4-6",
+				"usage": object{"input_tokens": 100000.0, "cache_creation_input_tokens": 20000.0, "cache_read_input_tokens": 40000.0}}},
+	}
+	poisonRecords := []any{
+		// (a) sidechain and parent_tool_use_id assistant & local_command records
+		object{"type": "assistant", "isSidechain": true, "timestamp": "2026-12-18T10:00:02Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "claude-haiku-4-5", "usage": object{"input_tokens": 4000.0}}},
+		object{"type": "assistant", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:03Z", "effort": "medium",
+			"message": object{"role": "assistant", "model": "claude-sonnet-4-6", "usage": object{"input_tokens": 8000.0}}},
+		object{"type": "system", "subtype": "local_command", "isSidechain": true, "timestamp": "2026-12-18T10:00:04Z",
+			"content": "<local-command-stdout>Set effort level to low</local-command-stdout>"},
+		object{"type": "user", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:05Z",
+			"message": object{"role": "user", "content": "<local-command-stdout>Set effort level to low</local-command-stdout>"}},
+		// (b) isApiErrorMessage:true records (both <synthetic> and non-synthetic model)
+		object{"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-18T10:00:06Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "<synthetic>", "usage": object{"input_tokens": 111.0}}},
+		object{"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-18T10:00:07Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "claude-sonnet-4-6", "usage": object{"input_tokens": 222.0}}},
+		// (c) non-error model:"<synthetic>" record with non-zero usage and effort
+		object{"type": "assistant", "timestamp": "2026-12-18T10:00:08Z", "effort": "low",
+			"message": object{"role": "assistant", "model": "<synthetic>", "usage": object{"input_tokens": 333.0}}},
+		// (d) sidechain custom-title, ai-title, and summary records
+		object{"type": "custom-title", "isSidechain": true, "timestamp": "2026-12-18T10:00:09Z", "customTitle": "Sidechain Custom"},
+		object{"type": "ai-title", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:10Z", "aiTitle": "Subagent AI"},
+		object{"type": "summary", "isSidechain": true, "timestamp": "2026-12-18T10:00:11Z", "summary": "Sidechain Summary"},
+		// (e) sidechain system/compact_boundary records
+		object{"type": "system", "subtype": "compact_boundary", "isSidechain": true, "timestamp": "2026-12-18T10:00:12Z"},
+		object{"type": "system", "subtype": "compact_boundary", "parent_tool_use_id": "toolu_1", "timestamp": "2026-12-18T10:00:13Z"},
+	}
+
+	assertUnpoisoned := func(t *testing.T, label string, s ManualSession) {
+		t.Helper()
+		if !s.HasUsage || s.Usage.Model != "claude-opus-4-6" || s.Usage.Context != 160000 || !s.Usage.At.Equal(rootAt) ||
+			s.Effort != "high" || s.Usage.Compactions != 0 || s.Title != "Root AI Title" || s.TitleManual {
+			t.Fatalf("%s poisoned: model=%q context=%d at=%v effort=%q compactions=%d title=%q manual=%t hasUsage=%t",
+				label, s.Usage.Model, s.Usage.Context, s.Usage.At, s.Effort, s.Usage.Compactions, s.Title, s.TitleManual, s.HasUsage)
+		}
+	}
+
+	// Cold read with all poison records already present.
+	coldPath := filepath.Join(dir, "cold.jsonl")
+	all := append(append([]any{}, rootRecords...), poisonRecords...)
+	writeLines(t, coldPath, all...)
+	cold := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-cold", Transcript: coldPath}, true)
+	assertUnpoisoned(t, "cold EnrichManualSession", cold)
+
+	rawAll, err := os.ReadFile(coldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := usageFromRecords("claude", rawAll); !ok || u.Model != "claude-opus-4-6" || u.Context != 160000 || !u.At.Equal(rootAt) {
+		t.Fatalf("usageFromRecords poisoned: %+v ok=%t", u, ok)
+	}
+	if got := manualClaudeTitle(coldPath); got != "Root AI Title" {
+		t.Fatalf("manualClaudeTitle = %q, want %q", got, "Root AI Title")
+	}
+
+	// Incremental delta append: read clean root first, then append poison records.
+	deltaPath := filepath.Join(dir, "delta.jsonl")
+	writeLines(t, deltaPath, rootRecords...)
+	initial := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	assertUnpoisoned(t, "initial delta EnrichManualSession", initial)
+
+	f, err := os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	for _, rec := range poisonRecords {
+		if err := enc.Encode(rec); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterDelta := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	assertUnpoisoned(t, "after-append EnrichManualSession", afterDelta)
+
+	// A genuine root custom-title and root compact_boundary appended later still apply.
+	f, err = os.OpenFile(deltaPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc = json.NewEncoder(f)
+	for _, rec := range []any{
+		object{"type": "custom-title", "timestamp": "2026-12-18T10:00:14Z", "customTitle": "Root Manual Title"},
+		object{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-18T10:00:15Z"},
+	} {
+		if err := enc.Encode(rec); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final := EnrichManualSession(ManualSession{Engine: "claude", ID: "c-delta", Transcript: deltaPath}, true)
+	if final.Title != "Root Manual Title" || !final.TitleManual || final.Usage.Compactions != 1 ||
+		final.Usage.Model != "claude-opus-4-6" || final.Usage.Context != 160000 || final.Effort != "high" {
+		t.Fatalf("final root update = %+v", final)
 	}
 }

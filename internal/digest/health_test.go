@@ -85,3 +85,52 @@ func TestReviewWarningEndsWithSwitchOrEmptyDay(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryHealthMidnightRoundUsesPreviousDayWindow(t *testing.T) {
+	now := at(t, "2026-11-02T23:30:00+08:00")
+	send := &fakeSender{results: []DeliveryState{{Target: "t1", Name: "群", OK: false, Status: 500, Error: "boom"}}}
+	var windows []Window
+	build := func(w Window, ws string, _ map[string]string) (Report, error) {
+		windows = append(windows, w)
+		return Build(Input{
+			Window: w,
+			Agents: []Agent{{
+				ID:      "a1",
+				Title:   "昨日完成",
+				Kind:    KindAgent,
+				State:   StateDone,
+				Started: at(t, "2026-11-02T10:00:00+08:00"),
+				Ended:   at(t, "2026-11-02T11:00:00+08:00"),
+			}},
+		}, w.To), nil
+	}
+	svc := newTestService(t, &now, build, send)
+	if _, err := svc.Save(Config{Enabled: true, Time: "00:00", Targets: []string{"t1"}, OnlyWhenContent: true}); err != nil {
+		t.Fatal(err)
+	}
+	svc.Tick(at(t, "2026-11-03T00:00:00+08:00"))
+	if len(svc.HealthWarnings()) != 1 {
+		t.Fatalf("warnings = %+v, want 1", svc.HealthWarnings())
+	}
+
+	send.results = nil
+	windows = nil
+	now = at(t, "2026-11-03T09:00:00+08:00")
+	if err := svc.RetryHealth("daily"); err != nil {
+		t.Fatalf("RetryHealth: %v", err)
+	}
+	if send.count() != 2 {
+		t.Fatalf("send count = %d, want 2 (retry must not skip as empty)", send.count())
+	}
+	wantFrom := at(t, "2026-11-02T00:00:00+08:00")
+	wantTo := at(t, "2026-11-03T00:00:00+08:00")
+	if len(windows) != 1 || !windows[0].From.Equal(wantFrom) || !windows[0].To.Equal(wantTo) {
+		t.Fatalf("retry window = %+v, want [%v, %v)", windows, wantFrom, wantTo)
+	}
+	if windows[0].MultiDay() {
+		t.Fatalf("retry midnight window must stay single-day: %+v", windows[0])
+	}
+	if w := svc.HealthWarnings(); len(w) != 0 {
+		t.Fatalf("still warned after retry: %+v", w)
+	}
+}

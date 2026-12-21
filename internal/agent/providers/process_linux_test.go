@@ -140,6 +140,12 @@ func TestCodexBindingUsesOnlyCurrentProcessUniqueRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if b := ObserveCodexBinding(m, Binding{SessionID: "previous"}); b.SessionID != "root" || b.Transcript != wantTranscript {
+		t.Fatalf("read-only process binding: %+v", b)
+	}
+	if _, err := ReadBinding(m.ID); !os.IsNotExist(err) {
+		t.Fatalf("observing the current thread wrote a binding: %v", err)
+	}
 	b, err := discoverCodexProcess(m)
 	if err != nil || b.SessionID != "root" || b.Transcript != wantTranscript {
 		t.Fatalf("exact process binding failed: %v %v", b, err)

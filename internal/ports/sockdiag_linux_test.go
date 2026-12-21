@@ -158,3 +158,128 @@ func TestDecodeSockDiagMsg(t *testing.T) {
 		t.Fatalf("non-listener decoded: %+v", out)
 	}
 }
+
+func nlmsgErrorPacket(code int32) []byte {
+	pkt := make([]byte, unix.NLMSG_HDRLEN+4)
+	binary.NativeEndian.PutUint32(pkt[0:], uint32(len(pkt)))
+	binary.NativeEndian.PutUint16(pkt[4:], unix.NLMSG_ERROR)
+	binary.NativeEndian.PutUint32(pkt[8:], 1)
+	binary.NativeEndian.PutUint32(pkt[unix.NLMSG_HDRLEN:], uint32(code))
+	return pkt
+}
+
+// TestParseSockDiagPacketsWrapsNLMSGError ensures NLMSG_ERROR errnos are
+// wrapped with %w so callers can match them via errors.Is.
+func TestParseSockDiagPacketsWrapsNLMSGError(t *testing.T) {
+	for _, want := range []unix.Errno{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT, unix.ENOENT, unix.EPERM} {
+		var interrupted bool
+		done, err := parseSockDiagPackets(nlmsgErrorPacket(-int32(want)), unix.AF_INET6, map[uint64]Listen{}, &interrupted)
+		if done || err == nil {
+			t.Fatalf("errno %v: done=%v err=%v, want wrapped error", want, done, err)
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("errno %v: errors.Is(%v, %v) = false", want, err, want)
+		}
+	}
+
+	var interrupted bool
+	done, err := parseSockDiagPackets(nlmsgErrorPacket(0), unix.AF_INET6, map[uint64]Listen{}, &interrupted)
+	if !done || err != nil {
+		t.Fatalf("ACK: done=%v err=%v, want done=true err=nil", done, err)
+	}
+
+	short := make([]byte, unix.NLMSG_HDRLEN)
+	binary.NativeEndian.PutUint32(short[0:], uint32(len(short)))
+	binary.NativeEndian.PutUint16(short[4:], unix.NLMSG_ERROR)
+	if done, err := parseSockDiagPackets(short, unix.AF_INET6, map[uint64]Listen{}, &interrupted); done || err == nil {
+		t.Fatalf("short NLMSG_ERROR: done=%v err=%v, want error", done, err)
+	}
+}
+
+// TestSockDiagListenersIgnoresIPv6UnsupportedNLMSGError verifies that on
+// IPv6-disabled Linux hosts, AF_INET6 NLMSG_ERROR replies for EAFNOSUPPORT,
+// EPROTONOSUPPORT, and ENOENT keep the AF_INET listeners without falling back
+// to /proc/net/tcp, while unexpected errors such as EPERM still fail.
+func TestSockDiagListenersIgnoresIPv6UnsupportedNLMSGError(t *testing.T) {
+	oldDiag, oldFallback, oldFamily := sockDiagFn, readProcNetFn, sockDiagFamilyFn
+	t.Cleanup(func() {
+		sockDiagFn = oldDiag
+		readProcNetFn = oldFallback
+		sockDiagFamilyFn = oldFamily
+	})
+
+	sockDiagFn = sockDiagListeners
+	v4 := Listen{Port: 8080, Address: "127.0.0.1", Loopback: true}
+
+	for _, ignored := range []unix.Errno{unix.EAFNOSUPPORT, unix.EPROTONOSUPPORT, unix.ENOENT} {
+		t.Run("ipv6_"+ignored.Error(), func(t *testing.T) {
+			fallbackCalls := 0
+			readProcNetFn = func() (map[uint64]Listen, error) {
+				fallbackCalls++
+				return map[uint64]Listen{99: {Port: 9999}}, nil
+			}
+			sockDiagFamilyFn = func(family uint8, out map[uint64]Listen) error {
+				if family == unix.AF_INET {
+					out[42] = v4
+					return nil
+				}
+				var interrupted bool
+				_, err := parseSockDiagPackets(nlmsgErrorPacket(-int32(ignored)), family, map[uint64]Listen{}, &interrupted)
+				return err
+			}
+
+			got, err := listeningSockets()
+			if err != nil {
+				t.Fatalf("listeningSockets failed: %v", err)
+			}
+			if fallbackCalls != 0 {
+				t.Fatalf("procfs fallback calls=%d, want 0", fallbackCalls)
+			}
+			if len(got) != 1 || got[42] != v4 {
+				t.Fatalf("got %+v, want only AF_INET listener %+v", got, v4)
+			}
+		})
+	}
+
+	t.Run("ipv6_eperm_fails_and_falls_back", func(t *testing.T) {
+		fallbackCalls := 0
+		readProcNetFn = func() (map[uint64]Listen, error) {
+			fallbackCalls++
+			return map[uint64]Listen{99: {Port: 9999, Address: "127.0.0.1", Loopback: true}}, nil
+		}
+		sockDiagFamilyFn = func(family uint8, out map[uint64]Listen) error {
+			if family == unix.AF_INET {
+				out[42] = v4
+				return nil
+			}
+			var interrupted bool
+			_, err := parseSockDiagPackets(nlmsgErrorPacket(-int32(unix.EPERM)), family, map[uint64]Listen{}, &interrupted)
+			return err
+		}
+
+		if _, err := sockDiagListeners(); !errors.Is(err, unix.EPERM) {
+			t.Fatalf("sockDiagListeners err=%v, want EPERM", err)
+		}
+		got, err := listeningSockets()
+		if err != nil {
+			t.Fatalf("listeningSockets fallback failed: %v", err)
+		}
+		if fallbackCalls != 1 {
+			t.Fatalf("procfs fallback calls=%d, want 1", fallbackCalls)
+		}
+		if l, ok := got[99]; !ok || l.Port != 9999 {
+			t.Fatalf("fallback result=%+v", got)
+		}
+	})
+
+	t.Run("ipv4_eafnosupport_not_ignored", func(t *testing.T) {
+		sockDiagFamilyFn = func(family uint8, out map[uint64]Listen) error {
+			var interrupted bool
+			_, err := parseSockDiagPackets(nlmsgErrorPacket(-int32(unix.EAFNOSUPPORT)), family, map[uint64]Listen{}, &interrupted)
+			return err
+		}
+		if _, err := sockDiagListeners(); !errors.Is(err, unix.EAFNOSUPPORT) {
+			t.Fatalf("sockDiagListeners err=%v, want EAFNOSUPPORT", err)
+		}
+	})
+}

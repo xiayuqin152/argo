@@ -29,7 +29,7 @@ type budgetView struct {
 	// (input + output + cache write), the usage panel's default caliber.
 	TokensTotal int64 `json:"tokensTotal"`
 	TokensKnown bool  `json:"tokensKnown"`
-	// CostUsed is absent when this model has no price; CostKnown says
+	// CostUsed is absent when any consumed tokens lack a price; CostKnown says
 	// whether an amount exists at all. CostUnknown names why it does not
 	// (noTokens, noModel, noPrice, noPriceTable), so the panel never
 	// promises a cost budget that could fire when no amount can be measured.
@@ -63,40 +63,14 @@ func (s *Server) budgetProgress(b *model.Budget, u usageView, now time.Time) *bu
 	}
 	v := &budgetView{Minutes: b.Minutes, Tokens: b.Tokens, Cost: b.Cost, Since: b.Since,
 		ElapsedSeconds: b.ElapsedSeconds(now)}
-	var in, out, cacheRead, cacheWrite int64
 	if t := u.Telemetry; t != nil {
-		in, out, cacheRead, cacheWrite = t.InputTokens, t.OutputTokens, t.CacheReadTokens, t.CacheCreationTokens
 		v.TokensKnown = true
-		v.TokensUsed = in + out + cacheWrite
-		v.TokensTotal = in + out + cacheRead + cacheWrite
+		v.TokensUsed = t.InputTokens + t.OutputTokens + t.CacheCreationTokens
+		v.TokensTotal = v.TokensUsed + t.CacheReadTokens
 	}
 	v.Model = u.Model
-	// Price the live counters even without a cost threshold: the panel shows
-	// the estimate while the user decides what to set. No price means no
-	// amount, never a zero that looks like a real cost.
-	priced := false
-	if s.BudgetCost != nil && u.Model != "" {
-		amount, currency, ok := s.BudgetCost(u.Model, in, out, cacheRead, cacheWrite)
-		priced = ok
-		v.Currency = currency
-		if v.TokensKnown && priced {
-			v.CostKnown = true
-			v.CostUsed = &amount
-		}
-	}
-	// Without live tokens there is nothing to price at all, before any price
-	// table question; only the time budget can measure anything then.
-	switch {
-	case v.CostKnown:
-	case !v.TokensKnown:
-		v.CostUnknown = "noTokens"
-	case s.BudgetCost == nil:
-		v.CostUnknown = "noPriceTable"
-	case u.Model == "":
-		v.CostUnknown = "noModel"
-	case !priced:
-		v.CostUnknown = "noPrice"
-	}
+	v.CostUsed, v.Currency, v.CostUnknown = s.budgetAmount(u)
+	v.CostKnown = v.CostUsed != nil
 	measure := model.BudgetMeasurement{ElapsedSeconds: v.ElapsedSeconds, Tokens: v.TokensUsed,
 		TokensKnown: v.TokensKnown, Cost: valueOf(v.CostUsed), CostKnown: v.CostKnown}
 	for _, c := range b.Crossed(measure) {
@@ -110,6 +84,40 @@ func (s *Server) budgetProgress(b *model.Budget, u usageView, now time.Time) *bu
 			Currency: firstNonEmpty(n.Currency, v.Currency), Text: n.BudgetText()}
 	}
 	return v
+}
+
+// Price the live counters even without a cost threshold. A partial bill
+// must never be compared with the limit or shown as the run's total.
+func (s *Server) budgetAmount(u usageView) (*float64, string, string) {
+	t := u.Telemetry
+	if t == nil {
+		var currency string
+		if s.BudgetCost != nil && u.Model != "" {
+			_, currency, _ = s.BudgetCost(nil)
+		}
+		return nil, currency, "noTokens"
+	}
+	if s.BudgetCost == nil {
+		return nil, "", "noPriceTable"
+	}
+	parts := u.byModel
+	if len(parts) == 0 {
+		parts = model.UsageByModel{{Model: u.Model, Input: t.InputTokens, Output: t.OutputTokens,
+			CacheRead: t.CacheReadTokens, CacheWrite: t.CacheCreationTokens}}
+	}
+	for _, part := range parts {
+		if part.Model == "" {
+			return nil, "", "noModel"
+		}
+	}
+	amount, currency, ok := s.BudgetCost(parts)
+	if !ok {
+		if currency == "" {
+			return nil, "", "noPriceTable"
+		}
+		return nil, currency, "noPrice"
+	}
+	return &amount, currency, ""
 }
 
 func valueOf(p *float64) float64 {

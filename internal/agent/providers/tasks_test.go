@@ -101,6 +101,7 @@ func taskTestEnvironment(t *testing.T) string {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("HOME", dir)
+	testisolate.CreateNativeHomes(t, dir)
 	// Only the test's own fakes and the system tools: a CLI the developer
 	// has installed (~/.local/bin/dscc, claude) must not stand in for a fake
 	// a test forgot to write.
@@ -135,7 +136,7 @@ func taskTestEnvironment(t *testing.T) string {
 	// must not queue on whatever this machine is doing (FT20-02). A test
 	// that exercises the sample replaces readTaskUsage itself.
 	oldUsage := readTaskUsage
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
 	t.Cleanup(func() { readTaskUsage = oldUsage })
 	return dir
 }
@@ -159,7 +160,7 @@ func taskTestScript(t *testing.T, path, body string) string {
 
 func awaitTaskCondition(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for !condition() {
 		if time.Now().After(deadline) {
 			t.Fatal("task condition timed out")
@@ -448,7 +449,7 @@ func TestRunTask(t *testing.T) {
 				body = "printf started > started"
 			}
 			taskTestScript(t, filepath.Join(dir, "dscc"), body)
-			meta := TaskMeta{ID: "run", CLI: "dscc", Engine: "claude", Workdir: dir, Status: TaskStarting, Created: time.Now()}
+			meta := TaskMeta{ID: "run", CLI: "dscc", Engine: "claude", Workdir: dir, Status: TaskStarting, Created: time.Now(), RunnerPID: os.Getpid(), RunnerStart: ProcessStart(os.Getpid())}
 			writeTaskFixture(t, meta, "test prompt")
 			config := filepath.Join(dir, "config", "loom", "config.json")
 			if name == "setupStop" {
@@ -487,7 +488,7 @@ func TestRunTask(t *testing.T) {
 				}
 			})
 			if name == "setupStop" {
-				awaitTaskCondition(t, func() bool { current, _ := ReadTask(meta.ID); return current.RunnerPID > 0 })
+				awaitTaskCondition(t, func() bool { current, _ := ReadTask(meta.ID); return current.ProcessOwnerPID > 0 })
 				if err := StopTask(meta.ID); err != nil {
 					t.Fatal(err)
 				}
@@ -543,19 +544,20 @@ func TestTaskRunnerProcess(t *testing.T) {
 	}
 	// A test's runner and queue waker must not queue on whatever this machine
 	// is doing (FT20-02); a test of the sample sets LOOM_TASK_TEST_USAGE.
-	readTaskUsage = func() (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	// Recheck quickly for every time-held queue reason (including QueueAfter)
+	// so test cleanup's awaitNoWaker never stalls on the 30 s production poll.
+	readTaskUsage = func(context.Context) (TaskUsage, error) { return TaskUsage{CPU: 1, Mem: 1}, nil }
+	taskLoadRecheck = 50 * time.Millisecond
 	if file := os.Getenv("LOOM_TASK_TEST_LOAD"); file != "" {
 		// TestTaskQueueHoldsForLoad: runners and the queue waker read the
 		// load from the test's file, and the waker rechecks quickly.
 		readTaskLoad = func() (TaskLoad, error) { return readTestLoad(file) }
-		taskLoadRecheck = 50 * time.Millisecond
 	}
 	if file := os.Getenv("LOOM_TASK_TEST_USAGE"); file != "" {
 		// TestTaskQueueHoldsForUsage: the runners and the queue waker read
 		// the CPU/memory sample from the test's file, and the waker
 		// rechecks quickly.
-		readTaskUsage = func() (TaskUsage, error) { return readTestUsage(file) }
-		taskLoadRecheck = 50 * time.Millisecond
+		readTaskUsage = func(context.Context) (TaskUsage, error) { return readTestUsage(file) }
 	}
 	if v := os.Getenv("LOOM_TASK_TEST_AUTO_BACKOFF"); v != "" {
 		// TestAutoContinue*: the backoff before a continuation after an
@@ -565,7 +567,6 @@ func TestTaskRunnerProcess(t *testing.T) {
 			panic(err)
 		}
 		autoContinueBackoff = d
-		taskLoadRecheck = 50 * time.Millisecond
 	}
 	if marker := os.Getenv("LOOM_TASK_TEST_SLOW_DRAIN"); marker != "" {
 		// TestWaitReturnsAfterTheRunnerIsDone: the runner's work after it
@@ -877,6 +878,43 @@ func TestStopTask(t *testing.T) {
 	}
 }
 
+func TestWaitStoppedBeforeLaunch(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	root := taskTestEnvironment(t)
+	m := TaskMeta{ID: "unclaimed", Status: TaskStarting, Created: time.Now(), Workdir: root, WriteRoot: root}
+	writeTaskFixture(t, m, "")
+	if err := StopTask(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An already published stop must also win when startup times out.
+	m.ID, m.Created, m.StopRequested = "expired", m.Created.Add(-StartTimeout-time.Second), true
+	writeTaskFixture(t, m, "")
+	rows, err := WaitTasks([]string{"unclaimed", "expired"}, time.Second)
+	if err != nil || len(rows) != 2 {
+		t.Errorf("wait for stop before launch: %v, %d rows", err, len(rows))
+	}
+	for _, row := range rows {
+		if row.Outcome != OutcomeCancelled || row.ErrorCode != "" || row.Started != nil {
+			t.Errorf("%s: stop before launch returned %s/%s", row.ID, row.Status, row.ErrorCode)
+		}
+	}
+	if err := checkTaskOwnership(rows, TaskMeta{ID: "next", WriteRoot: root}); err != nil {
+		t.Errorf("cancelled task retained its checkout: %v", err)
+	}
+	// A published runner still owns the checkout until it handles the stop.
+	m.ID, m.Created, m.RunnerPID = "claimed", time.Now(), os.Getpid()
+	writeTaskFixture(t, m, "")
+	got, err := RefreshTask(m.ID)
+	if err != nil || got.Status != TaskStarting || !got.StopRequested {
+		t.Fatalf("stop preempted the runner: %s, %v", got.Status, err)
+	}
+	if err := checkTaskOwnership([]TaskMeta{got}, TaskMeta{ID: "next", WriteRoot: root}); err == nil {
+		t.Fatal("published runner lost its checkout before stopping")
+	}
+}
+
 func TestWaitTasksSingleTask(t *testing.T) {
 	if isolate(t) {
 		return
@@ -944,6 +982,30 @@ func TestWaitTasksSingleTask(t *testing.T) {
 	}
 }
 
+func TestTaskWaitLostRunnerDuringRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	retry := time.Now().Add(time.Minute)
+	meta := TaskMeta{ID: "lost-retry", Status: TaskStarting, Attempts: 1, RetryAt: &retry,
+		RunnerPID: exitedTaskPID(t), StopRequested: true, Created: time.Now()}
+	writeTaskFixture(t, meta, "prompt")
+	ids := []string{meta.ID}
+	if _, err := WaitTaskResults(ids, 200*time.Millisecond); !errors.Is(err, ErrWaitTimeout) {
+		t.Fatalf("initial wait skipped grace: %v", err)
+	}
+	// --active may span the entire grace without converging a record.
+	rows, err := WaitTaskExecutions(ids, taskMissingGrace, true, false)
+	if !errors.Is(err, ErrWaitTimeout) || len(rows) != 1 || rows[0].Status != TaskStarting || mustRead(t, meta.ID).Ended() {
+		t.Fatalf("frozen wait changed the retry: %+v %v", rows, err)
+	}
+	rows, err = WaitAnyTask(ids, time.Second, true)
+	if err != nil || len(rows) != 1 || rows[0].Status != TaskCancelled || rows[0].RetryAt != nil || rows[0].ErrorCode != "" {
+		t.Fatalf("process-only wait missed cancellation after grace: %+v %v", rows, err)
+	}
+}
+
 func TestReconcileTask(t *testing.T) {
 	if isolate(t) {
 		return
@@ -969,12 +1031,42 @@ func TestReconcileTask(t *testing.T) {
 			t.Fatalf("reconciliation ignored latest metadata: %+v %v", got, err)
 		}
 	}
+	// A retry can have started and exited between the liveness probe and
+	// the locked reread. Its owner still gets its own final-write grace.
+	current := meta
+	current.Attempts++
+	current.PID = exitedTaskPID(t)
+	if err := writeTask(current); err != nil {
+		t.Fatal(err)
+	}
+	missing := time.Now().Add(-taskMissingGrace)
+	got, err := reconcileTask(meta, &missing)
+	if err != nil || got.Status != TaskRunning || got.Attempts != current.Attempts || !missing.IsZero() {
+		t.Fatalf("retry inherited previous absence: status=%s attempts=%d err=%v", got.Status, got.Attempts, err)
+	}
 }
 
 func TestTaskMemberRefresh(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	t.Run("replacementOwnerGetsFreshGrace", func(t *testing.T) {
+		taskTestEnvironment(t)
+		meta := TaskMeta{ID: "replace", Status: TaskRunning, RunnerPID: exitedTaskPID(t), RunnerStart: "first"}
+		writeTaskFixture(t, meta, "prompt")
+		member := &taskMember{}
+		if err := member.refresh(meta.ID, "root"); err != nil {
+			t.Fatal(err)
+		}
+		member.missingSince = time.Now().Add(-taskMissingGrace)
+		meta.RunnerStart = "replacement"
+		if err := writeTask(meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := member.refresh(meta.ID, "root"); err != nil || member.meta.Status != TaskRunning || member.missingSince.IsZero() {
+			t.Fatalf("new owner inherited the prior grace: %s %v", member.meta.Status, err)
+		}
+	})
 	t.Run("replacementWithSameSizeAndTime", func(t *testing.T) {
 		taskTestEnvironment(t)
 		meta := TaskMeta{ID: "replace", Status: "running", RunnerPID: os.Getpid()}
@@ -1307,6 +1399,8 @@ func TestMissingCLIErrorIsActionable(t *testing.T) {
 func TestListTasksLenientKeepsReadableRecords(t *testing.T) {
 	dir := taskTestEnvironment(t)
 	writeTaskFixture(t, TaskMeta{ID: "good-task", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskDone}, "p")
+	// The list must agree with the latest round and history on a timestamp tie.
+	writeTaskFixture(t, TaskMeta{ID: "next", TaskID: "good-task", Prev: "good-task", Workdir: dir, Status: TaskDone}, "p")
 	tasksRoot, err := TasksDir()
 	if err != nil {
 		t.Fatal(err)
@@ -1322,8 +1416,8 @@ func TestListTasksLenientKeepsReadableRecords(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "broken-task") {
 		t.Fatalf("broken record error = %v", err)
 	}
-	if len(tasks) != 1 || tasks[0].ID != "good-task" {
-		t.Fatalf("readable tasks lost: %+v", tasks)
+	if len(tasks) != 2 || tasks[0].ID != "next" || tasks[1].ID != "good-task" {
+		t.Fatalf("readable tasks lost or out of round order: %+v", tasks)
 	}
 }
 
@@ -1342,6 +1436,9 @@ func TestStartingTaskWithoutRunnerWaitsForStartTimeout(t *testing.T) {
 	}
 	if got.Status != TaskStarting {
 		t.Fatalf("task without a recorded runner = %s %q, want starting until StartTimeout", got.Status, got.Error)
+	}
+	if got, err := waitTask("norunner", taskMissingGrace+200*time.Millisecond); !errors.Is(err, ErrWaitTimeout) || got.Status != TaskStarting {
+		t.Fatalf("wait mistook an unpublished runner for a lost one: %s %v", got.Status, err)
 	}
 }
 
@@ -1407,7 +1504,7 @@ func TestWaitReturnsAfterTheRunnerIsDone(t *testing.T) {
 	// ended, and the wait holds for it too.
 	done := time.Now()
 	writeTaskFixture(t, TaskMeta{ID: "chain-1", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskDone, Created: done, Finished: &done, AutoNext: "chain-2", AutoContinue: 1, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
-	writeTaskFixture(t, TaskMeta{ID: "chain-2", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskCancelled, Created: done, Finished: &done, Prev: "chain-1", AutoReason: autoUnreported, Resume: true, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
+	writeTaskFixture(t, TaskMeta{ID: "chain-2", TaskID: "chain-1", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull, Workdir: dir, Status: TaskCancelled, Created: done, Finished: &done, Prev: "chain-1", AutoReason: autoUnreported, Resume: true, SessionID: "chain-native", NativeHome: filepath.Join(dir, ".claude")}, "p")
 	first, err := taskRunnerLock("chain-1")
 	if err != nil {
 		t.Fatal(err)

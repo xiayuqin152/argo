@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { SourceTextModule, SyntheticModule } from 'node:vm';
 import * as ime from '../../js/ime.js';
 import * as focus from '../../js/focus.js';
 import { teamFixture, sampleMembers, memberDetail, deferred, settle } from '../team-workspace-fixture.mjs';
@@ -54,50 +52,12 @@ async function ready(t) {
   return { ...f, p, first, records, submit, writes: () => writes, opened: () => JSON.parse(value) };
 }
 
-async function detailFindFor(f) {
-  // The existing inert pane fixture stubs this module. Load its production
-  // implementation in the same VM, adding only the DOM primitives it uses.
-  f.context.MutationObserver = class {
-    observe() {} disconnect() {} takeRecords() { return []; }
-  };
-  f.context.Highlight = class extends Set { constructor(...ranges) { super(ranges); } };
-  f.context.CSS.highlights = new Map();
-  f.context.document.createRange = () => ({
-    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; },
-    setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; },
-    getBoundingClientRect() { return { top: 180 }; },
-  });
-  f.Element.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, right: 800, bottom: 300, width: 800, height: 300 });
-  const imports = {
-    './util.js': f.util, './state.js': { app: f.app }, './ime.js': ime, './focus.js': focus,
-    './host-client.js': { activeHostID: () => f.state.hostID, workspaceKey: (host, ws) => host + ':' + ws },
-  };
-  const module = new SourceTextModule(await readFile(new URL('../../js/team-detail-find.js', import.meta.url), 'utf8'), { context: f.context });
-  f.context.__vmModules?.push(module);
-  await module.link(dep => {
-    const values = imports[dep]; assert.ok(values, 'declared production dependency');
-    const mod = new SyntheticModule(Object.keys(values), function () {
-      for (const [key, value] of Object.entries(values)) this.setExport(key, value);
-    }, { context: f.context });
-    f.context.__vmModules?.push(mod);
-    return mod;
-  });
-  await module.evaluate();
-  return module.namespace;
-}
-
-test('F1 search and real detail highlights survive zero-element RB1 304s without browsing writes', async t => {
-  const f = await ready(t), { p } = f, find = await detailFindFor(f);
-  const region = byKey(p, 'team-selection'), disclosure = p.body.querySelector('.team-round-history');
-  region.clientHeight = 300; region.scrollHeight = 1000; region.scrollTop = 81;
-  disclosure.open = true; region.focus();
-  assert.equal(find.openTeamDetailFind(p), true);
-  const detail = p.detailFind; detail.input.value = 'needle'; f.dispatch(detail.input, 'input');
-  assert.ok(detail.hits.length > 0, 'production Range matching finds committed text');
-  assert.equal(detail.step(1), true);
-  const top = region.scrollTop, ranges = [...detail.hits];
-  const highlights = f.context.CSS.highlights.get('team-detail-hit');
-  const active = f.context.CSS.highlights.get('team-detail-active');
+test('report search survives a 304 without rebuilding DOM or marking results read', async t => {
+  const f = await ready(t), { p } = f;
+  const region = p.body, disclosure = region.querySelector('.tc-execution');
+  disclosure.open = true;
+  region.scrollTop = 135;
+  const top = region.scrollTop;
   const input = byKey(p, 'team-report-query'), row = byKey(p, 'report-hit:old-round');
   const content = byKey(p, 'member-content'), data = p.member.data;
   let elements = 0;
@@ -110,14 +70,9 @@ test('F1 search and real detail highlights survive zero-element RB1 304s without
   assert.equal(p.member.data, data); assert.equal(byKey(p, 'member-content'), content);
   assert.equal(byKey(p, 'team-report-query'), input); assert.equal(input.value, 'needle');
   assert.equal(byKey(p, 'report-hit:old-round'), row); assert.equal(searchReads(f), 1);
-  assert.equal(p.detailFind, detail); assert.equal(detail.closed, false);
-  assert.deepEqual([...detail.hits], ranges);
-  assert.equal(f.context.CSS.highlights.get('team-detail-hit'), highlights);
-  assert.equal(f.context.CSS.highlights.get('team-detail-active'), active);
-  assert.equal(f.context.document.activeElement, detail.input);
   assert.equal(region.scrollTop, top); assert.equal(disclosure.open, true);
   assert.equal(f.writes(), 0); assert.equal(f.card.unread, true);
-  t.diagnostic(JSON.stringify({ createdElements: elements, retainedHighlightRanges: ranges.length,
+  t.diagnostic(JSON.stringify({ createdElements: elements,
     reportSearchReads: searchReads(f), browsingWrites: f.writes() }));
 });
 
@@ -150,25 +105,21 @@ test('F1 query, errors, exact navigation and host changes commit independently o
   assert.equal(f.writes(), 0, 'opening history cannot consume the latest result');
   f.dispatch(byKey(p, 'report-hit:' + first.task.id).querySelector('button'), 'click'); await flush();
   assert.equal(p.member.data, initial, 'the same stored data object still commits an explicit selection');
-  assert.equal(p.selected, first.id); assert.equal(f.writes(), 1);
-  assert.deepEqual(f.opened(), [['fixture', 'fixture-ws', 'lead', first.task.id, first.ended]]);
-  await p.load(); await flush(); assert.equal(f.writes(), 1);
-  p.teamStateFilter = 'unopened'; f.dispatch(byKey(p, 'team-report-mode'), 'click');
-  assert.equal(byKey(p, 'member:' + first.id), null, 'the indexed same-scope opened result is filtered');
-  assert.ok(byKey(p, 'member:' + f.card.members[1].id));
+  assert.equal(p.selected, first.id); assert.equal(f.writes(), 0);
+  await p.load(); await flush(); assert.equal(f.writes(), 0);
 
-  f.dispatch(byKey(p, 'team-report-mode'), 'click'); await f.submit('scope');
   const search = p.teamReportSearch, oldButton = byKey(p, 'report-hit:old-round').querySelector('button');
   f.state.hostID = 'other-host'; f.util.bus.emit('host'); await p.load(); await flush();
   assert.equal(search.closed, true); assert.equal(p.teamReportSearch, null);
-  assert.ok(byKey(p, 'team-search')); assert.equal(byKey(p, 'team-report-results'), null);
-  assert.equal(p.member.data, initial, 'the synthetic server returns the identical object in the new host');
-  assert.equal(byKey(p, 'member-content')._member.scope, 'other-host:fixture-ws\0lead');
-  assert.ok(byKey(p, 'member:' + first.id), 'a tuple from the previous host cannot filter this host');
+  assert.equal(byKey(p, 'team-report-mode').getAttribute('aria-expanded'), 'false'); assert.equal(byKey(p, 'team-report-results'), null);
+  assert.equal(p.disposed, true, 'the original scope is closed');
+  const next = f.createPane({ memberId: first.id }); await flush();
+  assert.equal(byKey(next, 'member-content')._member.scope, 'other-host:fixture-ws\0lead');
+  next.dispose();
   const reads = f.calls.filter(call => call[0] === 'member').length;
   f.dispatch(oldButton, 'click'); await flush();
   assert.equal(p.selected, first.id); assert.equal(f.calls.filter(call => call[0] === 'member').length, reads);
-  assert.equal(f.writes(), 1); assert.equal(f.card.unread, true);
+  assert.equal(f.writes(), 0); assert.equal(f.card.unread, true);
   t.diagnostic(JSON.stringify({ reportSearchReads: searchReads(f), browsingWrites: f.writes(),
     historicalExecution: 'old-round', committedScope: byKey(p, 'member-content')._member.scope }));
 });

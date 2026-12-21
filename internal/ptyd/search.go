@@ -177,13 +177,16 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		if opts.ID != "" && t.meta.ID != opts.ID {
 			continue
 		}
-		if opts.WS != "" && t.meta.WS != opts.WS && !includeSet[t.meta.ID] {
+		// The directory snapshot can predate a binding on reconnect.
+		inferred := t.meta.External && t.meta.WS == "" && includeSet[t.meta.ID]
+		if opts.WS != "" && t.meta.WS != opts.WS && !inferred {
 			continue
 		}
 		list = append(list, t)
 	}
 	s.mu.Unlock()
 
+	sortTerminals(list)
 	infos := make([]Info, 0, len(list))
 	for _, t := range list {
 		// Search only needs static/in-memory terminal metadata (ID, WS, Title,
@@ -192,7 +195,6 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		infos = append(infos, t.infoLocked())
 		t.mu.Unlock()
 	}
-	sortInfos(infos)
 	byID := make(map[string]*terminal, len(list))
 	for _, t := range list {
 		byID[t.meta.ID] = t

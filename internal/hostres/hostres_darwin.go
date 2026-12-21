@@ -269,101 +269,23 @@ func readRSSDarwin(pid int) (uint64, error) {
 	return info.ResidentSize, nil
 }
 
-// readProcessTree mirrors the Linux semantics: the root must be a visible
-// same-user process; an exited or zombie process is not running; permission or
-// an unreadable live process is an explicit error. It reads kinfo_proc directly
-// without touching kern.procargs2.
-func readProcessTree(_ string, pid int, tree bool) (rss uint64, count int, running bool, err error) {
-	if pid <= 0 {
-		return 0, 0, false, nil
+// readProcessRSS reads one live, same-user process without touching kern.procargs2.
+func readProcessRSS(_ string, pid int) (rss uint64, running bool, err error) {
+	k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || k == nil || k.Proc.P_stat == statZombie {
+		return 0, false, nil
 	}
-	uid := uint32(os.Getuid())
-	if !tree {
-		k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-		if err != nil || k == nil {
-			return 0, 0, false, nil
-		}
-		if k.Proc.P_stat == statZombie {
-			return 0, 0, false, nil
-		}
-		if k.Eproc.Ucred.Uid != uid {
-			return 0, 0, false, fmt.Errorf("进程 %d 属于其他用户，无法读取", pid)
-		}
-		rss, err = readRSSDarwin(pid)
-		if err != nil {
-			if errors.Is(err, unix.ESRCH) {
-				return 0, 0, false, nil
-			}
-			return 0, 0, false, fmt.Errorf("读取进程 %d 内存失败：%w", pid, err)
-		}
-		return rss, 1, true, nil
-	}
-
-	list, err := unix.SysctlKinfoProcSlice("kern.proc.all")
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("读取进程 %d 子进程失败：%w", pid, err)
-	}
-	byPID := make(map[int]*unix.KinfoProc, len(list))
-	children := make(map[int][]int, len(list))
-	for i := range list {
-		k := &list[i]
-		p := int(k.Proc.P_pid)
-		if p <= 0 {
-			continue
-		}
-		if _, dup := byPID[p]; dup {
-			continue
-		}
-		byPID[p] = k
-		ppid := int(k.Eproc.Ppid)
-		children[ppid] = append(children[ppid], p)
-	}
-	root, ok := byPID[pid]
-	if !ok {
-		return 0, 0, false, nil
-	}
-	if root.Proc.P_stat == statZombie {
-		return 0, 0, false, nil
-	}
-	if root.Eproc.Ucred.Uid != uid {
-		return 0, 0, false, fmt.Errorf("进程 %d 属于其他用户，无法读取", pid)
+	if k.Eproc.Ucred.Uid != uint32(os.Getuid()) {
+		return 0, false, fmt.Errorf("进程 %d 属于其他用户，无法读取", pid)
 	}
 	rss, err = readRSSDarwin(pid)
 	if err != nil {
 		if errors.Is(err, unix.ESRCH) {
-			return 0, 0, false, nil
+			return 0, false, nil
 		}
-		return 0, 0, false, fmt.Errorf("读取进程 %d 内存失败：%w", pid, err)
+		return 0, false, fmt.Errorf("读取进程 %d 内存失败：%w", pid, err)
 	}
-	count = 1
-	seen := map[int]bool{pid: true}
-	queue := append([]int(nil), children[pid]...)
-	for len(queue) > 0 {
-		child := queue[0]
-		queue = queue[1:]
-		if child <= 0 || seen[child] {
-			continue
-		}
-		seen[child] = true
-		queue = append(queue, children[child]...)
-		ck := byPID[child]
-		if ck == nil || ck.Proc.P_stat == statZombie || ck.Eproc.Ucred.Uid != uid {
-			continue
-		}
-		childRSS, err := readRSSDarwin(child)
-		if err != nil {
-			if errors.Is(err, unix.ESRCH) {
-				continue
-			}
-			return rss, count, true, fmt.Errorf("读取子进程 %d 内存失败：%w", child, err)
-		}
-		if childRSS > ^uint64(0)-rss {
-			return rss, count, true, fmt.Errorf("进程树 %d 的 RSS 溢出", pid)
-		}
-		rss += childRSS
-		count++
-	}
-	return rss, count, true, nil
+	return rss, true, nil
 }
 
 // unsupported lists the Point fields Darwin does not report: there is no I/O

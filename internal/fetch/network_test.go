@@ -95,6 +95,9 @@ func TestNetworkValidationAndSecretHandling(t *testing.T) {
 		{"mode", NetworkSettings{Mode: "sometimes"}, "代理模式"},
 		{"custom empty", NetworkSettings{Mode: NetworkModeCustom}, "自定义模式需要"},
 		{"scheme", NetworkSettings{Mode: NetworkModeCustom, Proxy: "ftp://proxy.test:21"}, "协议只能"},
+		{"empty host", NetworkSettings{Mode: NetworkModeCustom, Proxy: "http://:8080"}, "代理地址"},
+		{"zero port", NetworkSettings{Mode: NetworkModeCustom, Proxy: "http://proxy.test:0"}, "端口"},
+		{"large port", NetworkSettings{Mode: NetworkModeCustom, Proxy: "socks5h://proxy.test:65536"}, "端口"},
 		{"noProxyMode", NetworkSettings{Mode: NetworkModeEnv, NoProxyMode: "both"}, "append 或 replace"},
 		{"cidr", NetworkSettings{Mode: NetworkModeEnv, NoProxy: []string{"198.51.100.0/99"}}, "CIDR"},
 		{"port", NetworkSettings{Mode: NetworkModeEnv, NoProxy: []string{"host.test:99999"}}, "端口"},
@@ -128,9 +131,11 @@ func TestNetworkValidationAndSecretHandling(t *testing.T) {
 		t.Fatalf("changing the account kept a stale/masked password: %q", changed)
 	}
 	// A validation error must not leak the submitted password.
-	_, err := NormalizeNetworkSettings(NetworkSettings{Mode: NetworkModeCustom, Proxy: "http://user:supersecret@"})
-	if err == nil || strings.Contains(err.Error(), "supersecret") {
-		t.Fatalf("validation leaked a password: %v", err)
+	for _, proxy := range []string{"http://user:supersecret@", "http://user:supersecret@proxy.test:bad"} {
+		_, err := NormalizeNetworkSettings(NetworkSettings{Mode: NetworkModeCustom, Proxy: proxy})
+		if err == nil || strings.Contains(err.Error(), "supersecret") {
+			t.Fatalf("validation leaked a password: %v", err)
+		}
 	}
 }
 

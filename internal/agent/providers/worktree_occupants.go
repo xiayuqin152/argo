@@ -72,6 +72,13 @@ func infoText(list []OccupantInfo) string {
 	return strings.Join(parts, "、")
 }
 
+// TaskOccupantExclude names the verified managed process trees of one task so
+// external-process scanners do not report Argo's own task processes as outside
+// occupants. A pid is excluded only while its start identity still matches.
+func TaskOccupantExclude(t TaskMeta) []int {
+	return taskOccupantExclude(t)
+}
+
 // taskOccupantExclude names the managed process trees of one task. A pid is
 // excluded only while its start identity still matches the record: a reused
 // pid belongs to somebody else and must be reported, not hidden.

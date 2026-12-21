@@ -661,6 +661,104 @@ final class BrowserHandshakeTests: XCTestCase {
         XCTAssertEqual(handshake.start(revision: 9), 9)
         XCTAssertFalse(handshake.initialReadySettled)
     }
+
+    func testInactiveGrantStateAndPreReadyUIResultDoNotSettleInitialHandshake() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+
+        // Inactive grantState frames (host_not_ready, usage, workspace_not_found, expired)
+        // can arrive while loomd still has !hs.ready and must never settle initial handshake.
+        handshake.observeGrantState(active: false)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // uiResult with client_unavailable / usage / empty code can arrive before !hs.ready clears.
+        handshake.observeUIResult(ok: false, code: "client_unavailable")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeUIResult(ok: false, code: "usage")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeUIResult(ok: false, code: "")
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Subsequent catalog revisions continue emitting ready until server proves readiness.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Active grantState proves hs.ready == true on loomd.
+        handshake.observeGrantState(active: true)
+        XCTAssertTrue(handshake.initialReadySettled)
+        XCTAssertNil(handshake.catalog(revision: 45))
+
+        // Post-ready uiResult (ok: true, or a post-ready domain error) also settles initial readiness.
+        var byOK = BrowserHandshake()
+        _ = byOK.start(revision: 10)
+        byOK.observeUIResult(ok: true, code: "")
+        XCTAssertTrue(byOK.initialReadySettled)
+
+        var byPostReadyError = BrowserHandshake()
+        _ = byPostReadyError.start(revision: 10)
+        byPostReadyError.observeUIResult(ok: false, code: "tab_not_found")
+        XCTAssertTrue(byPostReadyError.initialReadySettled)
+    }
+
+    func testPreReadyClosedAckDoesNotSettleInitialHandshakeWhilePostReadyAckDoes() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+
+        // Pre-ready client_unavailable / usage / empty code must not settle initial handshake.
+        handshake.observeClosedAck(ok: false, code: "client_unavailable")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeClosedAck(ok: false, code: "usage")
+        XCTAssertFalse(handshake.initialReadySettled)
+        handshake.observeClosedAck(ok: false, code: "")
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Stale-hello reconciliation still emits ready for subsequent catalog revisions.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertFalse(handshake.initialReadySettled)
+
+        // Post-ready ok: true settles initial readiness.
+        handshake.observeClosedAck(ok: true, code: "")
+        XCTAssertTrue(handshake.initialReadySettled)
+        XCTAssertNil(handshake.catalog(revision: 45))
+
+        // Post-ready domain error (e.g. failed persistence) also proves readiness.
+        var byFailed = BrowserHandshake()
+        _ = byFailed.start(revision: 10)
+        byFailed.observeClosedAck(ok: false, code: "failed")
+        XCTAssertTrue(byFailed.initialReadySettled)
+    }
+
+    func testShouldRetryPendingGrantGuardsAgainstSpinLoopAndRetriesAfterNewerReady() {
+        var handshake = BrowserHandshake()
+        XCTAssertEqual(handshake.start(revision: 42), 42)
+        let firstIssuedAt = handshake.readySentRevision
+        XCTAssertEqual(firstIssuedAt, 42)
+
+        // If host_not_ready arrives before a newer catalog advanced readySentRevision,
+        // do not retry immediately (wait for catalog -> ready -> reconcileGrant to avoid spin loop).
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: firstIssuedAt))
+
+        // Normal loomd wire order: catalog(43) -> ready(43) precedes grantState(host_not_ready) for rev 42's grant.
+        XCTAssertEqual(handshake.catalog(revision: 43), 43)
+        XCTAssertTrue(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: firstIssuedAt))
+
+        // Non-host_not_ready rejections never trigger an automatic retry.
+        for reason in ["expired", "usage", "workspace_not_found", "user", ""] {
+            XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: firstIssuedAt), reason)
+        }
+
+        // Retried grant issued at rev 43 does not spin before rev 44, and retries after rev 44.
+        let secondIssuedAt = handshake.readySentRevision
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+        XCTAssertEqual(handshake.catalog(revision: 44), 44)
+        XCTAssertTrue(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+
+        // Disconnected handshake never retries.
+        handshake.disconnected()
+        XCTAssertFalse(handshake.shouldRetryPendingGrant(reason: "host_not_ready", issuedAtReadyRevision: secondIssuedAt))
+    }
 }
 
 final class BrowserReconnectPolicyTests: XCTestCase {
@@ -685,7 +783,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertEqual(p.transportClosed(code: 4000), .stopped, "replacement is always terminal")
     }
 
-    func testOnlyStableLinkOrManualRetryResetsTheBudgets() {
+    func testStableLinkResetsFailuresAndManualRetryRevivesExhaustion() {
         let p = BrowserReconnectPolicy(queue: DispatchQueue(label: "browser-reset"))
         _ = p.transportClosed(code: nil)
         _ = p.transportClosed(code: nil)
@@ -697,7 +795,7 @@ final class BrowserReconnectPolicyTests: XCTestCase {
         XCTAssertTrue(p.isExhausted)
         p.stop()
         p.stableLink()
-        XCTAssertTrue(p.isExhausted, "replacing the transport or a stale ready timer cannot revive exhaustion")
+        XCTAssertTrue(p.isExhausted, "socket teardown and a stale ready timer cannot revive exhaustion")
         XCTAssertEqual(p.failureCount, 3)
         p.manualRetry()
         XCTAssertFalse(p.isExhausted)
@@ -847,6 +945,18 @@ final class BrowserPaneModelTests: XCTestCase {
                        width: Double = 900, height: Double = 700) -> [String: Any] {
         ["type": "browserFrame", "pane": pane, "ws": ws, "tab": tab, "visible": visible,
          "rect": ["x": x, "y": y, "width": width, "height": height]]
+    }
+
+    func testPreviewModeChangesEvenWhenTheFrameHasNotMoved() {
+        var model = BrowserPaneModel()
+        var body = frame()
+        XCTAssertEqual(model.apply(body), .changed)
+        body["preview"] = true
+        XCTAssertEqual(model.apply(body), .changed)
+        XCTAssertEqual(model.apply(body), .unchanged)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, true)
+        XCTAssertEqual(model.apply(frame()), .changed)
+        XCTAssertEqual(model.shownPane(for: "t1", ws: "w1")?.preview, false)
     }
 
     func testWebFrameParsesAndSideBySideFocusStaysVisible() {
@@ -1201,6 +1311,42 @@ final class BrowserEgressTests: XCTestCase {
             }
             XCTAssertEqual(target.port, url.port ?? (url.scheme == "https" ? 443 : 80))
         }
+    }
+
+    func testClosedProvisionalsTrackPreAdoptClosesAndGuardEpochAndShutdown() {
+        var tracker = BrowserClosedProvisionals()
+        XCTAssertTrue(tracker.isEmpty)
+
+        // Normal pre-adopt close: consumed once when open and epoch matches.
+        tracker.markClosed("p1")
+        XCTAssertTrue(tracker.contains("p1"))
+        XCTAssertTrue(tracker.consumeForAdopt("p1", closed: false, epochMatches: true))
+        XCTAssertFalse(tracker.contains("p1"))
+        XCTAssertFalse(tracker.consumeForAdopt("p1", closed: false, epochMatches: true))
+
+        // Unknown provisional ID never authorizes a close.
+        XCTAssertFalse(tracker.consumeForAdopt("p99", closed: false, epochMatches: true))
+
+        // Epoch mismatch or shutdown must NOT authorize sending `closed`, and still clears the ID.
+        tracker.markClosed("p2")
+        XCTAssertFalse(tracker.consumeForAdopt("p2", closed: false, epochMatches: false))
+        XCTAssertFalse(tracker.contains("p2"))
+
+        tracker.markClosed("p3")
+        XCTAssertFalse(tracker.consumeForAdopt("p3", closed: true, epochMatches: true))
+        XCTAssertFalse(tracker.contains("p3"))
+
+        // Explicit rejection clears the ID without authorizing close.
+        tracker.markClosed("p4")
+        XCTAssertTrue(tracker.clear("p4"))
+        XCTAssertFalse(tracker.clear("p4"))
+        XCTAssertFalse(tracker.consumeForAdopt("p4", closed: false, epochMatches: true))
+
+        // Disconnect / epoch change / shutdown clears all tracked IDs.
+        tracker.markClosed("p5")
+        tracker.markClosed("p6")
+        tracker.clearAll()
+        XCTAssertTrue(tracker.isEmpty)
     }
 }
 

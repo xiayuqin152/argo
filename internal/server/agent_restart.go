@@ -88,22 +88,22 @@ func (e errBusy) Error() string { return e.msg }
 
 // switchTarget is the profile a restart of m asks for: nil for the run's own
 // (no profile named, or its own), else the checked one.
-func switchTarget(m model.Manifest, name string) (*model.Profile, error) {
-	if name == "" {
-		return nil, nil
+func switchTarget(m model.Manifest, name string, env []string) (*model.Profile, error) {
+	p := m.Profile
+	if name != "" {
+		selected, err := findProfile(name)
+		if err != nil {
+			return nil, err
+		}
+		if selected.Name != m.Profile.Name {
+			p = selected
+		}
 	}
-	p, err := findProfile(name)
-	if err != nil {
-		return nil, err
+	if err := providers.CheckSwitchProfile(m, p, env); err != nil {
+		return nil, invalid("%s", err.Error())
 	}
 	if p.Name == m.Profile.Name {
 		return nil, nil
-	}
-	if err := providers.CheckSwitchProfile(m, p); err != nil {
-		return nil, invalid("%s", err.Error())
-	}
-	if _, err := profileExecutable(p); err != nil {
-		return nil, invalid("%s 未安装或不在 PATH 中", p.Command)
 	}
 	return &p, nil
 }
@@ -144,23 +144,34 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 	} else if !s.AgentResumable(m) {
 		return restartResult{}, errHeld{"这个 Agent 没有可以续接的原生会话（还没收到第一条消息，或不是 Claude Code / Codex），没有重启"}
 	}
-	to, err := switchTarget(m, profile)
-	if err != nil {
-		return restartResult{}, err
+	var to *model.Profile
+	if !fresh || profile != "" {
+		env, _ := s.agentEnv(m.CWD)
+		if to, err = switchTarget(m, profile, env); err != nil {
+			return restartResult{}, err
+		}
+	} else if err := providers.CheckInPlaceResume(m); err != nil {
+		return restartResult{}, invalid("%s", err)
 	}
+	// Even the current CLI may have disappeared since launch. Check it
+	// before ending the old terminal, including on a fresh model switch.
+	target := m.Profile
+	if to != nil {
+		target = *to
+	}
+	if _, err := profileExecutable(target); err != nil {
+		return restartResult{}, invalid("%s 未安装或不在 PATH 中", target.Command)
+	}
+	var expectedSession restore.SessionKey
 	if selected != "" {
 		if force {
 			return restartResult{}, invalid("切换模型只能在空闲时进行，不支持强制重启")
 		}
-		p := m.Profile
-		if to != nil {
-			p = *to
-		}
-		p, err = providers.WithModel(p, selected)
+		target, err = providers.WithModel(target, selected)
 		if err != nil {
 			return restartResult{}, invalid("%s", err)
 		}
-		to = &p
+		to = &target
 		if fresh {
 			if s.ReopenAgentFreshModel == nil {
 				return restartResult{}, errors.New("这个 Argo 不支持 0 轮 Codex 模型切换")
@@ -170,17 +181,16 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		}
 		// Serialize the idle check and restart against Argo queue writes. No
 		// pending message is reassigned a model or discarded by this operation.
-		release, err := s.holdModelSwitchWith(m, expected, fresh)
+		release, session, err := s.holdModelSwitchWith(m, expected, fresh)
 		if err != nil {
 			return restartResult{}, err
 		}
 		defer release()
+		expectedSession = session
 	}
 	if update.Present {
 		checked := m
-		if to != nil {
-			checked.Profile = *to
-		}
+		checked.Profile = target
 		if err := update.Apply(&checked); err != nil {
 			return restartResult{}, invalid("%s", err)
 		}
@@ -188,20 +198,12 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 			return restartResult{}, errors.New("这个 Argo 不支持修改 Codex LD 上下文选项")
 		}
 	}
-	engine := m.Profile.Engine
-	if to != nil {
-		engine = to.Engine
-	}
-	awaitViewer, err := s.viewerIntent(engine, len(viewer) > 0 && viewer[0])
+	awaitViewer, err := s.viewerIntent(target.Engine, len(viewer) > 0 && viewer[0])
 	if err != nil {
 		return restartResult{}, err
 	}
 	if awaitViewer && !fresh && s.ReopenAgentWithContext == nil {
 		return restartResult{}, errors.New("这个 Argo 不支持等待页面就绪的重启，没有结束旧终端")
-	}
-	expectedSession := ""
-	if selected != "" && !fresh && expected != nil {
-		expectedSession = expected.Session
 	}
 	info, err := s.agentViewTerminal(run)
 	if err != nil {
@@ -212,6 +214,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		// new one is retried here; anything else is reopened from 最近关闭.
 		if !s.canRetryRestart(m) {
 			return restartResult{}, errNoAgent
+		}
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(run)
 		}
 		return s.relaunchMode(m, to, "", "", "", cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
@@ -241,6 +246,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		// keep it open and start the resumed Agent beside it. No old terminal
 		// is named, so the page opens a new tab instead of swapping the shell
 		// out of its pane.
+		if s.StopAgentIDE != nil {
+			s.StopAgentIDE(run)
+		}
 		return s.relaunchMode(m, to, "", info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 	}
 	if err := s.PTY.Kill(info.ID); err != nil {
@@ -259,6 +267,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		}
 	}
 	s.ends.settle(run)
+	if s.StopAgentIDE != nil {
+		s.StopAgentIDE(run)
+	}
 	return s.relaunchMode(m, to, info.ID, info.Context, title, cols, rows, update, expectedSession, fresh, awaitViewer)
 }
 
@@ -280,18 +291,18 @@ func (s *Server) restartingTerminal(run string) (ptyd.Info, bool) {
 	return info, info.ID != ""
 }
 
-func (s *Server) relaunch(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (restartResult, error) {
+func (s *Server) relaunch(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (restartResult, error) {
 	return s.relaunchMode(m, to, old, context, title, cols, rows, update, expectedSession, false, viewer...)
 }
 
-func (s *Server) relaunchMode(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession string, fresh bool, viewer ...bool) (restartResult, error) {
+func (s *Server) relaunchMode(m model.Manifest, to *model.Profile, old, context, title string, cols, rows int, update model.CodexContextUpdate, expectedSession restore.SessionKey, fresh bool, viewer ...bool) (restartResult, error) {
 	var info ptyd.Info
 	var resumed bool
 	var err error
 	awaitViewer := len(viewer) > 0 && viewer[0]
 	if fresh {
 		info, resumed, err = s.ReopenAgentFreshModel(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, awaitViewer)
-	} else if expectedSession != "" {
+	} else if expectedSession.ID != "" {
 		info, resumed, err = s.ReopenAgentModel(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, expectedSession, awaitViewer)
 	} else if update.Present || awaitViewer {
 		info, resumed, err = s.ReopenAgentWithContext(m.WorkspaceID, m.ID, context, title, cols, rows, to, update, awaitViewer)
@@ -300,7 +311,10 @@ func (s *Server) relaunchMode(m model.Manifest, to *model.Profile, old, context,
 	}
 	if err != nil {
 		if errors.Is(err, restore.ErrSessionChanged) {
-			return restartResult{}, errHeld{"原聊天会话已变化，请重新打开模型选择"}
+			if expectedSession.ID != "" || fresh {
+				return restartResult{}, errHeld{"原聊天会话已变化，请重新打开模型选择"}
+			}
+			return restartResult{}, errHeld{"原聊天会话已变化，请确认当前会话后重试"}
 		}
 		return restartResult{}, errors.New("旧终端已结束，但没能重新启动：" + err.Error() + "；可以再点一次「重启」")
 	}
@@ -344,6 +358,7 @@ func (s *Server) agentProfileSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows := []switchRow{}
+	login := s.loginEnvSnapshot()
 	for run := range terms {
 		m, err := store.Manifest(run)
 		if err != nil || m.Profile.Engine != target.Engine || m.Profile.Name == target.Name {
@@ -352,7 +367,7 @@ func (s *Server) agentProfileSwitch(w http.ResponseWriter, r *http.Request) {
 		row := switchRow{Run: run, From: m.Profile.Name, OK: true}
 		if !s.AgentResumable(m) {
 			row.OK, row.Why = false, "还没有可以续接的原生会话（还没收到第一条消息）"
-		} else if err := providers.CheckSwitchProfile(m, target); err != nil {
+		} else if err := providers.CheckSwitchProfile(m, target, login); err != nil {
 			row.OK, row.Why = false, err.Error()
 		}
 		rows = append(rows, row)

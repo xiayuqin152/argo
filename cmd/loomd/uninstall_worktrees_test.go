@@ -80,6 +80,13 @@ func checkouts(t *testing.T, home, data string) (repo, dirty, clean, alone strin
 func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	home, data := privateHome(t)
 	repo, dirty, clean, alone := checkouts(t, home, data)
+	// The owned directory itself can be a checkout, for instance a
+	// version-controlled configuration directory.
+	config := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom")
+	writeFile(t, filepath.Join(config, "settings"), "mine", 0600)
+	git(t, config, "init", "-q")
+	cache := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "loom")
+	writeFile(t, filepath.Join(cache, "index"), "cached", 0600)
 
 	var out bytes.Buffer
 	if err := uninstallCommand([]string{"--dry-run"}, strings.NewReader(""), &out); err != nil {
@@ -107,7 +114,8 @@ func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dirty, "a.go")); err != nil || string(b) != "package a // edited by an Agent\n" {
 		t.Fatalf("uncommitted change lost: %q %v", b, err)
 	}
-	for _, p := range []string{filepath.Join(dirty, "new.go"), filepath.Join(clean, "a.go"), filepath.Join(alone, "b")} {
+	for _, p := range []string{filepath.Join(dirty, "new.go"), filepath.Join(clean, "a.go"), filepath.Join(alone, "b"),
+		filepath.Join(config, ".git"), filepath.Join(config, "settings")} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("%s lost: %v", p, err)
 		}
@@ -115,10 +123,12 @@ func TestUninstallKeepsCheckoutsInTheDataDirectory(t *testing.T) {
 	if list := git(t, repo, "worktree", "list", "--porcelain"); strings.Contains(list, "prunable") || !strings.Contains(list, dirty) {
 		t.Fatalf("main repository lost its worktrees:\n%s", list)
 	}
-	if _, err := os.Stat(filepath.Join(data, "bin")); !os.IsNotExist(err) {
-		t.Fatalf("Argo's own data stayed: %v", err)
+	for _, path := range []string{filepath.Join(data, "bin"), cache} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("Argo's own data stayed at %s: %v", path, err)
+		}
 	}
-	if !strings.Contains(out.String(), "保留了 3 个工作树/仓库") {
+	if !strings.Contains(out.String(), "保留了 4 个工作树/仓库") {
 		t.Fatalf("output:\n%s", out.String())
 	}
 }
@@ -183,9 +193,12 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 			home, data := privateHome(t)
 			repo, _, _, _ := checkouts(t, home, data)
 			late := filepath.Join(data, "worktrees", "repo-1234abcd", "late")
+			trace := filepath.Join(t.TempDir(), "git.trace")
+			writeFile(t, trace, "", 0600)
 			in := &onRead{r: strings.NewReader(c.answer), fn: func() {
 				git(t, repo, "worktree", "add", "-q", "-b", "late", late)
 				writeFile(t, filepath.Join(late, "wip"), "wip", 0600)
+				t.Setenv("GIT_TRACE", trace)
 			}}
 			var out bytes.Buffer
 			err := uninstallCommand(c.args, in, &out)
@@ -194,6 +207,16 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(late, "wip")); err != nil {
 				t.Fatalf("late worktree lost: %v", err)
+			}
+			b, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(c.args) == 0 && len(b) > 0 {
+				t.Fatalf("default uninstall reran Git after confirmation:\n%s", b)
+			}
+			if len(c.args) != 0 && !bytes.Contains(b, []byte("git status ")) {
+				t.Fatalf("delete mode did not recheck worktree status:\n%s", b)
 			}
 		})
 	}
@@ -204,7 +227,8 @@ func TestUninstallRescansCheckoutsAfterTheConfirmation(t *testing.T) {
 func TestUninstallRetriesAfterAPartialFailure(t *testing.T) {
 	home, data := privateHome(t)
 	_, dirty, _, _ := checkouts(t, home, data)
-	locked := filepath.Join(data, "vscode", "locked")
+	bin := filepath.Join(data, "bin")
+	locked := filepath.Join(bin, "locked")
 	writeFile(t, filepath.Join(locked, "f"), "x", 0600)
 	if err := os.Chmod(locked, 0500); err != nil {
 		t.Fatal(err)
@@ -224,8 +248,8 @@ func TestUninstallRetriesAfterAPartialFailure(t *testing.T) {
 	if err := uninstallCommand(nil, strings.NewReader("yes\n"), &out); err != nil {
 		t.Fatalf("rerun: %v\n%s", err, out.String())
 	}
-	if _, err := os.Stat(filepath.Join(data, "vscode")); !os.IsNotExist(err) {
-		t.Fatalf("rerun left vscode: %v", err)
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("rerun left %s: %v", bin, err)
 	}
 	if _, err := os.Stat(filepath.Join(dirty, "new.go")); err != nil {
 		t.Fatalf("worktree lost on rerun: %v", err)
@@ -257,21 +281,20 @@ func TestUninstallRemovesOnlyTheLinkOfASymlinkedDataDirectory(t *testing.T) {
 	}
 }
 
-// BG97-03: from a shell whose ancestor runs out of Argo's directories (the
-// built-in VS Code's terminal), and with another such process running, the
-// uninstall refuses before stopping anything.
+// BG97-03: refuse before stopping anything when the calling shell or
+// another process runs from Argo's directories.
 func TestE2EUninstallRefusesBeforeStoppingWhenArgoProgramsWouldStay(t *testing.T) {
 	e := newE2E(t)
 	e.env = append(e.env, fakeAutostartTools(t, e.base, "")...)
 	e.startDaemon()
 	serve := e.servePID()
 	data := filepath.Join(e.base, "home", ".local", "share", "loom")
-	node := filepath.Join(data, "vscode", "bin", "node")
+	shell := filepath.Join(data, "bin", "sh")
 	sh, err := os.ReadFile("/bin/sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, node, string(sh), 0700)
+	writeFile(t, shell, string(sh), 0700)
 
 	run := func(name string, args ...string) (string, error) {
 		cmd := exec.Command(name, args...)
@@ -280,15 +303,15 @@ func TestE2EUninstallRefusesBeforeStoppingWhenArgoProgramsWouldStay(t *testing.T
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
-	out, err := run(node, "-c", strconv.Quote(e.bin)+" uninstall")
-	if err == nil || !strings.Contains(out, "这个终端运行在 Argo 目录里的 "+node+" 下") {
-		t.Fatalf("ran from a VS Code terminal: %v\n%s", err, out)
+	out, err := run(shell, "-c", strconv.Quote(e.bin)+" uninstall")
+	if err == nil || !strings.Contains(out, "这个终端运行在 Argo 目录里的 "+shell+" 下。请在 Argo 之外的 SSH 终端里执行 argo uninstall") {
+		t.Fatalf("uninstall from a shell in Argo's data directory: %v\n%s", err, out)
 	}
 	if syscall.Kill(serve, 0) != nil {
 		t.Fatal("serve stopped before the refusal")
 	}
 
-	sleeper := exec.Command(node, "-c", "sleep 30")
+	sleeper := exec.Command(shell, "-c", "sleep 30")
 	sleeper.Env = e.env
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)

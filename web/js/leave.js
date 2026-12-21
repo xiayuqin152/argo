@@ -13,11 +13,12 @@
 // parts are in leave-model.js.
 import { whenText } from './time-text.js';
 import { h, bus, store, cliLabel } from './util.js';
-import { api } from './api.js';
-import { app, hostIdentity } from './state.js';
+import { apiFor } from './api.js';
+import { app, hostIdentity, hostFocused } from './state.js';
+import { activeHostID, hostDirectory } from './host-client.js';
 import { modal, toast } from './ui.js';
 import { inNativeShell, post, shellHas, SHELL_CAP } from './bridge.js';
-import { reportLeave, reportBack } from './uievents.js';
+import { reportLeave, reportBack, syncLeaveState } from './uievents.js';
 import { holdAway, showSince } from './away.js';
 import { leavePrefs, defaultTargets, noteResult, isReturn, restoreLeave, leaveKey, NOTE_MAX } from './leave-model.js';
 import { isDeliveryUnknown } from './delivery-model.js';
@@ -25,18 +26,20 @@ import { isDeliveryUnknown } from './delivery-model.js';
 const PREFS = 'loom.leave.prefs';
 const ACTIVE = 'loom.leave.active';
 // Per host (BG41-01): null while the host is not known yet.
-const keyOf = (base) => leaveKey(base, hostIdentity());
-const read = (base) => { const k = keyOf(base); return k ? store.get(k, null) : null; };
+const keyFor = (base, hostID = activeHostID()) => leaveKey(base, hostIdentity(hostID));
+const read = (base, hostID = activeHostID()) => { const k = keyFor(base, hostID); return k ? store.get(k, null) : null; };
 
 let leftAt = 0;
 let leftKey = null; // where this departure is kept, fixed when it started
+let leftHostID = null;
 let notified = false; // ① was chosen: presence is held
 
 export const leaving = () => !!leftAt;
 
 export async function openLeave() {
   if (leftAt) return; // already away; any key or click here is the return
-  const prefs = leavePrefs(read(PREFS));
+  const hostID = activeHostID();
+  const prefs = leavePrefs(read(PREFS, hostID));
   const cards = [...app.agentsByWs.values()].flat();
   const wsName = (id) => app.workspaces.find((w) => w.id === id)?.name || '';
   const chosen = new Set(defaultTargets(cards));
@@ -69,30 +72,55 @@ export async function openLeave() {
     }) }],
     init: () => setTimeout(() => notify.input.focus(), 0),
   });
-  if (!v) return;
+  if (!v || !hostFocused(hostID) || !hostDirectory().has(hostID)) return;
   const saved = leavePrefs(v);
-  const prefsKey = keyOf(PREFS);
+  const prefsKey = keyFor(PREFS, hostID);
   if (prefsKey) store.set(prefsKey, { notify: v.notify, awake: awake ? v.awake : prefs.awake, note: v.note, text: saved.text });
   const at = Date.now();
-  enter(at, v.notify);
-  if (inNativeShell()) post({ type: 'away', on: true, notify: v.notify, keepAwake: v.awake });
+  enter(at, v.notify, hostID);
+  if (inNativeShell()) post({ type: 'away', hostID, on: true, notify: v.notify, keepAwake: v.awake });
   if (v.note && v.runs.length) {
     // The cards may have changed while the dialog was open: a run that is gone
     // fails here and is reported, nothing is retried behind the user's back.
-    const results = await Promise.all(v.runs.map((run) => api.enqueue(run, { text: saved.text, submit: true, source: 'away', when: 'queue' })
+    const hostApi = apiFor(hostID);
+    const results = await Promise.all(v.runs.map((run) => hostApi.enqueue(run, { text: saved.text, submit: true, source: 'away', when: 'queue' })
       .then((receipt) => ({ ok: true, unknown: isDeliveryUnknown(receipt) || !!receipt.item?.native && receipt.item.native.state !== 'accepted' }), (e) => ({ ok: false, error: e?.message }))));
     toast(noteResult(results), results.every((r) => r.ok) ? '' : 'warn');
   }
 }
 
-function enter(at, notify) {
+function enter(at, notify, hostID = activeHostID(), { persist = true } = {}) {
   if (leftAt) return;
   leftAt = at;
+  leftHostID = hostID;
   notified = notify;
-  leftKey = keyOf(ACTIVE);
-  if (leftKey) store.set(leftKey, { at, notify });
+  leftKey = keyFor(ACTIVE, hostID);
+  if (persist && leftKey) store.set(leftKey, { at, notify });
   if (notify) reportLeave();
   holdAway(true);
+  bus.emit('leave');
+}
+
+function reconcileHostLeave() {
+  const hostID = activeHostID();
+  const key = keyFor(ACTIVE, hostID);
+  const raw = key ? store.get(key, null) : null;
+  const saved = raw ? restoreLeave(raw, Date.now()) : null;
+  if (saved) {
+    leftAt = saved.at;
+    leftHostID = hostID;
+    leftKey = key;
+    notified = raw.notify !== false;
+    syncLeaveState(notified);
+    holdAway(true);
+  } else {
+    leftAt = 0;
+    leftHostID = null;
+    leftKey = null;
+    notified = false;
+    syncLeaveState(false);
+    holdAway(false);
+  }
   bus.emit('leave');
 }
 
@@ -100,9 +128,11 @@ function enter(at, notify) {
 export function comeBack({ fromShell = false } = {}) {
   if (!leftAt) return;
   const at = leftAt;
+  const hostID = leftHostID || activeHostID();
   leftAt = 0;
-  if (leftKey) store.set(leftKey, null);
+  if (leftKey) store.remove(leftKey);
   leftKey = null;
+  leftHostID = null;
   if (notified) reportBack();
   notified = false;
   holdAway(false);
@@ -110,7 +140,7 @@ export function comeBack({ fromShell = false } = {}) {
   bus.emit('leave');
   // After the input that ended it has been dispatched, so that key or click
   // is not taken as the next Agent operation that closes the summary.
-  setTimeout(() => showSince(at), 0);
+  setTimeout(() => { if (hostFocused(hostID)) showSince(at); }, 0);
 }
 
 export function leaveItem() {
@@ -125,16 +155,36 @@ export function initLeave() {
   window.addEventListener('loom:native', (e) => {
     const d = e.detail;
     if (d?.type !== 'away') return;
-    if (d.on) enter(Date.now(), d.notify !== false);
+    if (d.on) enter(Date.now(), d.notify !== false, activeHostID());
     else comeBack({ fromShell: true });
+  });
+  bus.on('host', () => reconcileHostLeave());
+  bus.on('hosts-removed', (ids = []) => {
+    if (!Array.isArray(ids) || !leftHostID || !ids.includes(leftHostID)) return;
+    const wasNotified = notified;
+    leftAt = 0;
+    leftKey = null;
+    leftHostID = null;
+    notified = false;
+    if (wasNotified) syncLeaveState(false);
+    holdAway(false);
+    const now = Date.now();
+    const anyRemainingAway = hostDirectory().list().some((h) => {
+      const k = keyFor(ACTIVE, h.id);
+      const raw = k ? store.get(k, null) : null;
+      return !!restoreLeave(raw, now);
+    });
+    if (inNativeShell() && !anyRemainingAway) post({ type: 'away', on: false });
+    bus.emit('leave');
   });
   // A reload while away (reconnect, upgrade) keeps the departure. Outside
   // the shell the host is known once /api/health answered (caps follow it).
   const restore = () => {
-    if (leftAt || !keyOf(ACTIVE)) return false;
-    const raw = read(ACTIVE);
+    const hostID = activeHostID();
+    if (leftAt || !keyFor(ACTIVE, hostID)) return false;
+    const raw = read(ACTIVE, hostID);
     const saved = restoreLeave(raw, Date.now());
-    if (saved) enter(saved.at, raw.notify !== false);
+    if (saved) enter(saved.at, raw.notify !== false, hostID, { persist: false });
     return true;
   };
   if (!restore()) {

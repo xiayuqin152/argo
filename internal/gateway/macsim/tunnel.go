@@ -96,6 +96,14 @@ type OpenRecord struct {
 	Concurrent int `json:"concurrent"`
 }
 
+func (r *OpenRecord) fail(err error) {
+	r.Err = err.Error()
+	var oe *OpenError
+	if errors.As(err, &oe) {
+		r.Phase, r.Code = oe.Phase, oe.Code
+	}
+}
+
 // ServeRecord is one local connection and how long it waited for a stream.
 type ServeRecord struct {
 	AtMS   float64 `json:"atMs"`
@@ -157,7 +165,7 @@ type Tunnel struct {
 	downs    int
 	fails    int
 	exhaust  bool
-	halted   bool
+	haltErr  error // fatal control error, returned to all subsequent opens
 	hello    chan struct{}
 	helloMsg map[string]any
 	control  *Stream
@@ -183,6 +191,11 @@ func (t *Tunnel) Start() error {
 	if err != nil {
 		return err
 	}
+	t.start(ln)
+	return nil
+}
+
+func (t *Tunnel) start(ln net.Listener) {
 	t.ln = ln
 	t.wg.Add(2)
 	go func() { defer t.wg.Done(); t.accept() }()
@@ -190,7 +203,6 @@ func (t *Tunnel) Start() error {
 	if t.pool != nil {
 		t.pool.start()
 	}
-	return nil
 }
 
 // Addr is the local port pages connect to.
@@ -252,7 +264,7 @@ func (t *Tunnel) Stats() Stats {
 	defer t.mu.Unlock()
 	st := Stats{
 		Opens: append([]OpenRecord(nil), t.opens...), Events: append([]Event(nil), t.events...), Serves: append([]ServeRecord(nil), t.serves...), LocalAccepted: t.accepted, PeakOpening: t.peak,
-		ControlUps: t.ups, ControlDowns: t.downs, ControlFailures: t.fails, Exhausted: t.exhaust, Halted: t.halted,
+		ControlUps: t.ups, ControlDowns: t.downs, ControlFailures: t.fails, Exhausted: t.exhaust, Halted: t.haltErr != nil,
 		Generation: t.gen.Load(),
 	}
 	if t.pool != nil {
@@ -280,6 +292,10 @@ func (t *Tunnel) open(ctx context.Context, header map[string]any) (*Stream, erro
 	rec := OpenRecord{Op: header["op"].(string)}
 	rec.Warm, _ = header["warm"].(bool)
 	t.mu.Lock()
+	if err := t.haltErr; err != nil {
+		t.mu.Unlock()
+		return nil, err
+	}
 	rec.AtMS = ms(time.Since(t.t0))
 	t.opening++
 	rec.Concurrent = t.opening
@@ -289,23 +305,25 @@ func (t *Tunnel) open(ctx context.Context, header map[string]any) (*Stream, erro
 	t.mu.Unlock()
 	start := time.Now()
 	s, err := Open(ctx, t.cfg.Endpoint, t.cfg.Creds, header, t.cfg.OpenTimeout, t.cache, t.cfg.Dial)
-	if err == nil && t.gen.Load() != g && rec.Op != "control" {
-		s.Close()
-		err = &OpenError{Phase: "generation", Err: errors.New("已断开")}
-		s = nil
-	}
 	rec.OpenMS = ms(time.Since(start))
+	if err != nil {
+		rec.fail(err)
+	}
+	// A halt can overtake an open even after the last generation change.
+	// Check it under the same lock that publishes the completed open.
+	t.mu.Lock()
+	if err == nil && rec.Op != "control" && (t.haltErr != nil || t.gen.Load() != g) {
+		defer s.Close()
+		s = nil
+		err = t.haltErr
+		if err == nil {
+			err = &OpenError{Phase: "generation", Err: errors.New("已断开")}
+		}
+		rec.fail(err)
+	}
 	if s != nil {
 		rec.TCPMS, rec.TLSMS, rec.ReplyMS = ms(s.Timing.TCP), ms(s.Timing.TLS), ms(s.Timing.Reply)
 	}
-	if err != nil {
-		rec.Err = err.Error()
-		var oe *OpenError
-		if errors.As(err, &oe) {
-			rec.Phase, rec.Code = oe.Phase, oe.Code
-		}
-	}
-	t.mu.Lock()
 	t.opening--
 	t.opens = append(t.opens, rec)
 	t.mu.Unlock()
@@ -378,7 +396,7 @@ func splice(local net.Conn, s *Stream) {
 	go func() {
 		defer wg.Done()
 		io.Copy(local, s)
-		if tc, ok := local.(*net.TCPConn); ok {
+		if tc, ok := local.(interface{ CloseWrite() error }); ok {
 			tc.CloseWrite()
 		} else {
 			local.Close()
@@ -429,7 +447,10 @@ func (t *Tunnel) controlLoop() {
 		fatal := errors.As(err, &oe) && oe.Fatal()
 		if fatal || failures >= t.cfg.MaxFailures {
 			t.mu.Lock()
-			t.exhaust, t.halted = true, fatal
+			t.exhaust = true
+			if fatal {
+				t.haltErr = err
+			}
 			t.mu.Unlock()
 			return
 		}
@@ -451,7 +472,10 @@ func (t *Tunnel) runControl(s *Stream) error {
 	s.Write(append(cli, '\n'))
 	lines := make(chan []byte)
 	errc := make(chan error, 1)
+	done := make(chan struct{})
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		r := bufio.NewReaderSize(s, 64<<10)
 		for {
 			line, err := r.ReadBytes('\n')
@@ -459,8 +483,17 @@ func (t *Tunnel) runControl(s *Stream) error {
 				errc <- err
 				return
 			}
-			lines <- line
+			select {
+			case lines <- line:
+			case <-done:
+				return
+			}
 		}
+	}()
+	defer func() {
+		close(done)
+		s.Close()
+		<-readerDone
 	}()
 	last := time.Now()
 	helloBy := time.NewTimer(10 * time.Second)

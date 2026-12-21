@@ -134,9 +134,34 @@ func TestChatModelManualSourceWire(t *testing.T) {
 				e.api(http.MethodPost, endpoint+"/input", map[string]any{"data": "quit\n"}, nil)
 				waitNotUnmanaged(t, e, term.ID)
 			}
-			w := e.do(http.MethodGet, endpoint+"/chat", nil, bearer)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"waiting"`) || strings.Contains(w.Body.String(), `"source"`) {
-				t.Fatalf("unbound chat must omit source: %d %s", w.Code, w.Body)
+			for _, route := range []string{"/chat", "/chat?identity=1", "/chat?bounded=1", "/chat/navigation"} {
+				w := e.do(http.MethodGet, endpoint+route, nil, bearer)
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"waiting"`) || strings.Contains(w.Body.String(), `"source"`) {
+					t.Fatalf("unbound chat must omit source: %d %s", w.Code, w.Body)
+				}
+				var history struct {
+					Identity terminalAgentIdentity
+					Source   string
+					Exited   bool
+					Alive    bool
+					Items    []providers.ChatItem
+				}
+				sep := "?"
+				if strings.Contains(route, "?") {
+					sep = "&"
+				}
+				e.api(http.MethodGet, endpoint+route+sep+"session="+id, nil, &history)
+				if !history.Identity.Matches(previous) || !history.Exited || history.Alive {
+					t.Fatalf("lost read-only history for B on %s: %+v", route, history)
+				}
+				if route == "/chat?bounded=1" {
+					// Bounded pages identify the record by the body and cursor.
+					if len(history.Items) != 1 || history.Items[0].Text != "history-B" {
+						t.Fatalf("bounded history read the wrong record: %+v", history)
+					}
+				} else if history.Source != previousSource {
+					t.Fatalf("wrong history source on %s: %+v", route, history)
+				}
 			}
 		})
 	}

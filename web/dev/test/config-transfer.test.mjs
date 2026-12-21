@@ -34,6 +34,9 @@ test('page import writes new items, and different ones only when overwriting', (
 // Merge of a11y-more with TM-09/TM-10/FT18-02: the terminal values travel as the page stores them.
 test('terminal page values: what the settings page offers is carried, anything else skipped', () => {
   for (const [key, ok, bad] of [
+    ['chatWidth', 'full', 'narrow'],
+    ['chatTextSize', 'large', 100],
+    ['chatFoldPrompts', false, 'no'],
     ['termOptionMeta', 'left', true],
     ['termScrollback', 20000, 1234],
     ['termFontFamily', '"MesloLGS NF"', 'Menlo; color: red'],
@@ -54,7 +57,7 @@ test('every page setting is a page default, and the argo-owned switches stay out
   for (const k of carried) assert.ok(defaults.includes(k), k);
   // These are written through loomd (the host's sections), never from the page.
   assert.deepEqual(defaults.filter((k) => !carried.includes(k)).sort(),
-    ['autoManageCLI', 'browserAgentTabLimit', 'browserAgentTools', 'checkpointAuto', 'checkpointAutoError', 'checkpointKeep', 'continuePlan', 'continuePlanLimit', 'fastForwardLocalMain', 'phoneAgentTools', 'uiAgentTools']);
+    ['autoManageCLI', 'autoResume', 'browserAgentTabLimit', 'browserAgentTools', 'checkpointAuto', 'checkpointAutoError', 'checkpointKeep', 'continuePlan', 'continuePlanLimit', 'fastForwardLocalMain', 'phoneAgentTools', 'uiAgentTools']);
 });
 
 test('customShortcuts: a valid override map is carried, a malformed one is skipped', () => {
