@@ -315,8 +315,17 @@ func claudeArgsOverrideSettings(args []string) bool {
 	return false
 }
 
-func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown func(string), markAllRouting func()) (invocation, int, bool) {
+func peelFlaggedLaunchers(toks []string, start int, replaces bool, leadingAssign []string, markUnknown func(string), markAllRouting func()) (invocation, int, bool) {
 	j := start
+	flaggedOrOpaque := false
+	chainAssigns := append([]string(nil), leadingAssign...)
+	markChainAssigns := func() {
+		for _, name := range chainAssigns {
+			markUnknown(name)
+		}
+		chainAssigns = nil
+	}
+
 	for j < len(toks) && !isSeparator(toks[j]) {
 		tok := toks[j]
 		if tok == "" {
@@ -332,7 +341,11 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 		}
 		if assignmentWord(tok) {
 			name, _, _ := strings.Cut(tok, "=")
-			markUnknown(name)
+			if flaggedOrOpaque {
+				markUnknown(name)
+			} else {
+				chainAssigns = append(chainAssigns, name)
+			}
 			j++
 			continue
 		}
@@ -345,6 +358,7 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
 					flag := toks[j]
 					j++
+					flaggedOrOpaque = true
 					if flag == "--" {
 						break
 					}
@@ -408,6 +422,9 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 						}
 					}
 				}
+				if flaggedOrOpaque {
+					markChainAssigns()
+				}
 				if envClearsOrOpaque {
 					markAllRouting()
 				}
@@ -417,6 +434,7 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
 					flag := toks[j]
 					j++
+					flaggedOrOpaque = true
 					markAllRouting()
 					if flag == "--" {
 						break
@@ -438,8 +456,72 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 						}
 					}
 				}
+				if flaggedOrOpaque {
+					markChainAssigns()
+				}
+				continue
+			case "command":
+				queryOnly := false
+				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
+					flag := toks[j]
+					j++
+					flaggedOrOpaque = true
+					if flag == "--" {
+						break
+					}
+					if flag == "-v" || flag == "-V" {
+						queryOnly = true
+						continue
+					}
+					if !strings.HasPrefix(flag, "--") && len(flag) > 1 && strings.ContainsAny(flag[1:], "vV") {
+						queryOnly = true
+					}
+				}
+				if queryOnly {
+					for j < len(toks) && !isSeparator(toks[j]) {
+						j++
+					}
+					if j < len(toks) && isSeparator(toks[j]) {
+						return invocation{}, j, true
+					}
+					return invocation{}, j - 1, false
+				}
+				if flaggedOrOpaque {
+					markChainAssigns()
+				}
+				continue
+			case "time":
+				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
+					flag := toks[j]
+					j++
+					flaggedOrOpaque = true
+					if flag == "--" {
+						break
+					}
+					if flag == "-f" || flag == "--format" || flag == "-o" || flag == "--output" {
+						if j < len(toks) && !isSeparator(toks[j]) {
+							j++
+						}
+						continue
+					}
+					if !strings.HasPrefix(flag, "--") && len(flag) > 1 {
+						for k := 1; k < len(flag); k++ {
+							if flag[k] == 'f' || flag[k] == 'o' {
+								if k+1 == len(flag) && j < len(toks) && !isSeparator(toks[j]) {
+									j++
+								}
+								break
+							}
+						}
+					}
+				}
+				if flaggedOrOpaque {
+					markChainAssigns()
+				}
 				continue
 			case "sudo", "doas":
+				flaggedOrOpaque = true
+				markChainAssigns()
 				markAllRouting()
 				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
 					flag := toks[j]
@@ -448,9 +530,24 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 						break
 					}
 					switch flag {
-					case "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U":
+					case "-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host",
+						"-p", "--prompt", "-r", "--role", "-t", "--type", "-T", "--command-timeout",
+						"-U", "--other-user", "-D", "--chdir", "-R", "--chroot", "-a", "--auth-type",
+						"-c", "--login-class":
 						if j < len(toks) && !isSeparator(toks[j]) {
 							j++
+						}
+					default:
+						if !strings.HasPrefix(flag, "--") && len(flag) > 1 {
+							for k := 1; k < len(flag); k++ {
+								switch flag[k] {
+								case 'u', 'g', 'C', 'h', 'p', 'r', 't', 'T', 'U', 'D', 'R', 'a', 'c':
+									if k+1 == len(flag) && j < len(toks) && !isSeparator(toks[j]) {
+										j++
+									}
+									k = len(flag)
+								}
+							}
 						}
 					}
 				}
@@ -459,9 +556,13 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 				for j < len(toks) && !isSeparator(toks[j]) && strings.HasPrefix(toks[j], "-") {
 					flag := toks[j]
 					j++
+					flaggedOrOpaque = true
 					if flag == "--" {
 						break
 					}
+				}
+				if flaggedOrOpaque {
+					markChainAssigns()
 				}
 				continue
 			}
@@ -470,7 +571,7 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 		cmdIdx := j
 		sepIdx := cmdIdx + 1
 		for sepIdx < len(toks) && !isSeparator(toks[sepIdx]) {
-			if assignmentWord(toks[sepIdx]) {
+			if flaggedOrOpaque && assignmentWord(toks[sepIdx]) {
 				name, _, _ := strings.Cut(toks[sepIdx], "=")
 				if isSuggestionRoutingEnvKey(name) {
 					markUnknown(name)
@@ -491,14 +592,13 @@ func peelFlaggedLaunchers(toks []string, start int, replaces bool, markUnknown f
 	return invocation{}, j - 1, false
 }
 
-// scanEnvWithFlags scans one shell line for `env` invocations carrying flags
-// (e.g. `env -u FOO ANTHROPIC_BASE_URL=...`, `env -i ...`, `env -S ...`, or
-// chained `env -u FOO env -u BAR ...`) and flagged `exec` invocations
-// (`exec -c`, `exec -a`, ...), which lineCommandsFromTokens does not parse as
-// transparent prefixes. Any variable assigned/unset through flagged `env` (and
-// all routing variables when `-i`/`-`/`-S` or flagged `exec` clears/alters
-// execution) is marked unknown, and any unwrapped target command invocation
-// after chained launchers/`env` tokens is returned for handoff inspection.
+// scanEnvWithFlags scans one shell line for launcher prefixes (`exec`, `env`,
+// `command`, `sudo`, `doas`, `nohup`, `time`, `builtin`) — whether flagged or
+// unflagged — that lineCommandsFromTokens cannot parse transparently. Any
+// variable assigned/unset through a flagged/privileged launcher chain (and all
+// routing variables when `env -i`/`-`/`-S`, flagged `exec`, `sudo`, or `doas`
+// clears/alters execution) is marked unknown, and any unwrapped target command
+// invocation is returned for handoff inspection.
 func scanEnvWithFlags(line string, markUnknown func(string), markAllRouting func()) []invocation {
 	toks := shellTokens(line)
 	var unwrapped []invocation
@@ -547,38 +647,8 @@ func scanEnvWithFlags(line string, markUnknown func(string), markAllRouting func
 			continue
 		}
 		if launcherWord(t) {
-			base := filepath.Base(t)
-			if base == "exec" || base == "\"exec\"" {
-				replaces = true
-				if i+1 < len(toks) && !isSeparator(toks[i+1]) && strings.HasPrefix(toks[i+1], "-") {
-					for _, name := range leadingAssign {
-						markUnknown(name)
-					}
-					leadingAssign = nil
-					markAllRouting()
-					inv, nextIdx, resetCmd := peelFlaggedLaunchers(toks, i, replaces, markUnknown, markAllRouting)
-					if inv.word != "" {
-						unwrapped = append(unwrapped, inv)
-					}
-					i = nextIdx
-					command = resetCmd
-					if resetCmd {
-						replaces = false
-					}
-				}
-				continue
-			}
-			if base != "env" {
-				continue
-			}
-			if i+1 >= len(toks) || isSeparator(toks[i+1]) || !strings.HasPrefix(toks[i+1], "-") {
-				continue
-			}
-			for _, name := range leadingAssign {
-				markUnknown(name)
-			}
+			inv, nextIdx, resetCmd := peelFlaggedLaunchers(toks, i, replaces, leadingAssign, markUnknown, markAllRouting)
 			leadingAssign = nil
-			inv, nextIdx, resetCmd := peelFlaggedLaunchers(toks, i, replaces, markUnknown, markAllRouting)
 			if inv.word != "" {
 				unwrapped = append(unwrapped, inv)
 			}
@@ -751,6 +821,21 @@ func wrapperEnvVars(path string) wrapperEnv {
 			inspectHandoff(inv, true)
 		}
 		for _, inv := range unwrapped {
+			switch inv.word {
+			case "unset":
+				for _, a := range inv.args {
+					if strings.HasPrefix(a, "-") || !shellName(a) {
+						continue
+					}
+					markUnknown(a)
+					delete(cmdVars.vals, a)
+					cmdVars.unknown[a] = true
+				}
+				continue
+			case "source", ".", "eval":
+				markRoutingVarsUnknown()
+				continue
+			}
 			inspectHandoff(inv, false)
 		}
 	}
@@ -1003,40 +1088,29 @@ func mergeAnthropicSources(primary, secondary func(string) string, topModel stri
 	return buildAnthropicEndpoint(merged, topModel)
 }
 
+func isOfficialAnthropicBaseURL(raw string) bool {
+	endpointURL, ok := buildAnthropicMessagesURL(raw)
+	return ok && endpointURL == officialAnthropicMessagesEndpointURL
+}
+
+func isOfficialOpenAIBaseURL(raw string) bool {
+	endpointURL, ok := buildOpenAIChatURL(raw)
+	return ok && endpointURL == officialOpenAIChatEndpointURL
+}
+
 func claudeSettingsHasCustomBaseURL(env map[string]string) bool {
 	raw := strings.TrimSpace(env["ANTHROPIC_BASE_URL"])
-	if raw == "" {
-		return false
-	}
-	endpointURL, ok := buildAnthropicMessagesURL(raw)
-	if !ok {
-		return true
-	}
-	return endpointURL != officialAnthropicMessagesEndpointURL
+	return raw != "" && !isOfficialAnthropicBaseURL(raw)
 }
 
 func processEnvHasCustomAnthropicBaseURL() bool {
 	raw := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
-	if raw == "" {
-		return false
-	}
-	endpointURL, ok := buildAnthropicMessagesURL(raw)
-	if !ok {
-		return true
-	}
-	return endpointURL != officialAnthropicMessagesEndpointURL
+	return raw != "" && !isOfficialAnthropicBaseURL(raw)
 }
 
 func processEnvHasCustomOpenAIBaseURL() bool {
 	raw := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
-	if raw == "" {
-		return false
-	}
-	endpointURL, ok := buildOpenAIChatURL(raw)
-	if !ok {
-		return true
-	}
-	return endpointURL != officialOpenAIChatEndpointURL
+	return raw != "" && !isOfficialOpenAIBaseURL(raw)
 }
 
 func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
@@ -1056,6 +1130,9 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	claudeHomeUnresolvable := wrapperHomeUnresolvable(wenv, "CLAUDE_CONFIG_DIR")
 	claudeSettingsOverride := wenv.claudeSettingsOverride || claudeArgsOverrideSettings(profileArgs)
 	processEnvCustomBase := processEnvHasCustomAnthropicBaseURL()
+	wrapperAnthropicBase := strings.TrimSpace(wenv.get("ANTHROPIC_BASE_URL"))
+	wrapperBlocksOfficialDefault := wenv.isUnknown("ANTHROPIC_BASE_URL") ||
+		(wrapperAnthropicBase != "" && !isOfficialAnthropicBaseURL(wrapperAnthropicBase))
 
 	var homes []string
 	homes = appendUniqueHome(homes, nativeHome)
@@ -1139,7 +1216,7 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	}
 
 	// 2. Candidate Claude homes' settings.json / settings.local.json in priority order.
-	settingsAllowOfficialDefault := !processEnvCustomBase && !claudeSettingsOverride
+	settingsAllowOfficialDefault := !processEnvCustomBase && !claudeSettingsOverride && !wrapperBlocksOfficialDefault
 	for _, hs := range loaded {
 		if len(hs.env) == 0 {
 			continue
@@ -1152,13 +1229,15 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		if ep, ok := buildAnthropicEndpoint(settingsGet, hs.topModel); ok {
 			return ep, true
 		}
-		if ep, ok := mergeAnthropicSources(settingsGet, os.Getenv, hs.topModel); ok {
-			return ep, true
+		if settingsAllowOfficialDefault || strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) != "" {
+			if ep, ok := mergeAnthropicSources(settingsGet, os.Getenv, hs.topModel); ok {
+				return ep, true
+			}
 		}
 	}
 
 	// 3. Process environment.
-	if claudeSettingsOverride && strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) == "" {
+	if (claudeSettingsOverride || wrapperBlocksOfficialDefault) && strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) == "" {
 		return SuggestionEndpoint{}, false
 	}
 	return buildAnthropicEndpoint(os.Getenv, firstTopModel)
@@ -1548,6 +1627,9 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 	codexHomeUnresolvable := wrapperHomeUnresolvable(wenv, "CODEX_HOME")
 	codexArgsBlockOfficial := wenv.codexRoutingArgs || codexArgsOverrideRouting(profileArgs)
 	processEnvCustomBase := processEnvHasCustomOpenAIBaseURL()
+	wrapperOpenAIBase := strings.TrimSpace(wenv.get("OPENAI_BASE_URL"))
+	wrapperBlocksOfficialDefault := wenv.isUnknown("OPENAI_BASE_URL") ||
+		(wrapperOpenAIBase != "" && !isOfficialOpenAIBaseURL(wrapperOpenAIBase))
 
 	var homes []string
 	homes = appendUniqueHome(homes, nativeHome)
@@ -1591,7 +1673,7 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 	}
 
 	// 2. Candidate Codex homes (config.toml / auth.json) with strict origin affinity.
-	homeAllowsOfficialDefault := !processEnvCustomBase && !codexArgsBlockOfficial
+	homeAllowsOfficialDefault := !processEnvCustomBase && !codexArgsBlockOfficial && !wrapperBlocksOfficialDefault
 	for _, h := range homes {
 		if ep, ok := resolveOpenAIFromCodexHome(h, wenv, homeAllowsOfficialDefault, !codexArgsBlockOfficial); ok {
 			return ep, true
@@ -1599,7 +1681,7 @@ func resolveOpenAISuggestionEndpoint(profileName, nativeHome string) (Suggestion
 	}
 
 	// 3. Process environment (strictly self-contained).
-	if codexArgsBlockOfficial && strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")) == "" {
+	if (codexArgsBlockOfficial || wrapperBlocksOfficialDefault) && strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")) == "" {
 		return SuggestionEndpoint{}, false
 	}
 	return buildOpenAIEndpoint(os.Getenv, "")
