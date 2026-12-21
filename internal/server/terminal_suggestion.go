@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,7 +8,6 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
-	"loom/internal/configfile"
 	"loom/internal/ptyd"
 	"loom/internal/sessions"
 )
@@ -21,22 +19,6 @@ func (s *Server) replySuggestionPredictor() *providers.Predictor {
 		s.replySuggestions = providers.NewPredictor(nil)
 	}
 	return s.replySuggestions
-}
-
-func replySuggestionSettingsEnabled() bool {
-	cfg, ok, err := configfile.Read()
-	if err != nil || !ok {
-		return true
-	}
-	raw, exists := cfg["replySuggestionEnabled"]
-	if !exists {
-		return true
-	}
-	var enabled bool
-	if err := json.Unmarshal(raw, &enabled); err != nil {
-		return true
-	}
-	return enabled
 }
 
 func suggestionTurnsFromPage(page sessions.Page) []providers.SuggestionTurn {
@@ -89,10 +71,12 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	engine := ""
+	var fgProcs []providers.ForegroundProcess
 	if m := agentOf(info); m != nil && m.Engine != "" {
 		engine = m.Engine
 	} else if info.PID > 0 {
-		engine, _ = providers.UnmanagedProcessEngine(s.terminalObservations.foreground(info, chatForegroundProcesses))
+		fgProcs = s.terminalObservations.foreground(info, chatForegroundProcesses)
+		engine, _ = providers.UnmanagedProcessEngine(fgProcs)
 	}
 	if engine != "claude" && engine != "codex" {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
@@ -155,9 +139,23 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 	}
 	// Tier 2: transcript-backed model prediction (works for Claude + Codex,
 	// managed + unmanaged, and even when DimRows is nil).
-	if providers.ReplySuggestionDisabled() || !replySuggestionSettingsEnabled() {
+	rsCfg := readReplySuggestionConfigBestEffort()
+	if providers.ReplySuggestionDisabled() || !rsCfg.Enabled {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return
+	}
+	var overrideEP *providers.SuggestionEndpoint
+	if rsCfg.Mode == "custom" {
+		if strings.TrimSpace(rsCfg.Model) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+			return
+		}
+		ep, cerr := providers.BuildCustomSuggestionEndpoint(rsCfg.Protocol, rsCfg.BaseURL, rsCfg.Model, rsCfg.APIKey)
+		if cerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
+			return
+		}
+		overrideEP = &ep
 	}
 	origin, path, lc, liveEngine, _, cleared, cerr := s.chatSourceFromTerminal(info, "")
 	if cerr != nil || !lc.Alive || cleared || liveEngine == "" || !origin.Valid() || path == "" {
@@ -179,22 +177,38 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profileName := ""
-	nativeHome := providers.TranscriptHome(origin.Engine, path)
-	if m := agentOf(info); m != nil && m.Run != "" && s.agents != nil {
-		if manifest, merr := s.agents.manifest(m.Run); merr == nil {
-			profileName = firstNonEmpty(manifest.Profile.Name, manifest.Profile.Command)
-			if h := firstNonEmpty(manifest.NativeHome, manifest.Profile.NativeHome); h != "" {
-				nativeHome = h
+	nativeHome := ""
+	settingsFile := ""
+	cacheKey := fmt.Sprintf("%s|%s|%d|auto", info.ID, origin.Session, page.End)
+	if overrideEP != nil {
+		cacheKey = fmt.Sprintf("%s|%s|%d|custom|%s|%s|%s", info.ID, origin.Session, page.End, overrideEP.Kind, overrideEP.URL, overrideEP.Model)
+	} else {
+		nativeHome = providers.TranscriptHome(origin.Engine, path)
+		fallbackCWD := firstNonEmpty(info.CwdNow, info.CWD)
+		if m := agentOf(info); m != nil && m.Run != "" && s.agents != nil {
+			if manifest, merr := s.agents.manifest(m.Run); merr == nil {
+				profileName = firstNonEmpty(manifest.Profile.Name, manifest.Profile.Command)
+				if h := firstNonEmpty(manifest.NativeHome, manifest.Profile.NativeHome); h != "" {
+					nativeHome = h
+				}
+				fallbackCWD = firstNonEmpty(fallbackCWD, manifest.CWD)
 			}
 		}
+		if engine == "claude" {
+			if len(fgProcs) == 0 && info.PID > 0 {
+				fgProcs = s.terminalObservations.foreground(info, chatForegroundProcesses)
+			}
+			settingsFile = providers.UnmanagedClaudeSettingsFile(fgProcs, fallbackCWD)
+		}
 	}
-	cacheKey := fmt.Sprintf("%s|%s|%d", info.ID, origin.Session, page.End)
 	text := s.replySuggestionPredictor().Suggest(ctx, providers.SuggestionRequest{
-		CacheKey:    cacheKey,
-		Engine:      engine,
-		ProfileName: profileName,
-		NativeHome:  nativeHome,
-		Turns:       turns,
+		CacheKey:         cacheKey,
+		Engine:           engine,
+		ProfileName:      profileName,
+		NativeHome:       nativeHome,
+		SettingsFile:     settingsFile,
+		Turns:            turns,
+		OverrideEndpoint: overrideEP,
 	})
 	if ctx.Err() != nil {
 		fail(w, ctx.Err())

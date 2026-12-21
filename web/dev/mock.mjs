@@ -1016,6 +1016,7 @@ const gitSettingsView = () => ({ ...gitSettings, defaults: { fastForwardLocalMai
 const autoManageSettings = { enabled: true }; // GET/PUT /api/agents/auto-manage/settings
 const autoManageSettingsView = () => ({ ...autoManageSettings, defaults: { enabled: true } });
 const tpsSettings = { gatewayMetricsURL: '' }; // GET/PUT /api/tps/settings
+const replySuggestionMock = { enabled: true, mode: 'auto', protocol: 'anthropic', baseURL: '', model: '', hasAPIKey: false, apiKeyHint: '' };
 let manualZone = '', observedZone = ''; // PUT /api/timezone; the page's last reported zone
 async function api(req, res, url) {
   const m = req.method;
@@ -1188,6 +1189,23 @@ async function api(req, res, url) {
   const q = (k) => url.searchParams.get(k);
   let mm;
   if (p === '/api/runtime/herdr-core' && m === 'GET') return sendJSON(res, 200, { running: true, version: '0.1.22', owned: true });
+  if (p === '/api/settings/reply-suggestion' && m === 'GET') return sendJSON(res, 200, replySuggestionMock);
+  if (p === '/api/settings/reply-suggestion' && m === 'PUT') {
+    const b = await readBody(req);
+    Object.assign(replySuggestionMock, {
+      enabled: b.enabled !== false,
+      mode: b.mode === 'custom' ? 'custom' : 'auto',
+      protocol: b.protocol === 'openai' ? 'openai' : 'anthropic',
+      baseURL: String(b.baseURL || ''),
+      model: String(b.model || ''),
+      hasAPIKey: !!(b.apiKey || (b.keepAPIKey && replySuggestionMock.hasAPIKey)),
+      apiKeyHint: b.apiKey ? '••••mock' : (b.keepAPIKey ? replySuggestionMock.apiKeyHint : ''),
+    });
+    return sendJSON(res, 200, replySuggestionMock);
+  }
+  if (p === '/api/settings/reply-suggestion/import-local' && m === 'POST') return sendJSON(res, 200, { settings: replySuggestionMock, models: ['claude-haiku-4-5'], recommended: 'claude-haiku-4-5' });
+  if (p === '/api/settings/reply-suggestion/models' && m === 'POST') return sendJSON(res, 200, { models: ['claude-haiku-4-5'], recommended: 'claude-haiku-4-5' });
+  if (p === '/api/settings/reply-suggestion/test' && m === 'POST') return sendJSON(res, 200, { ok: true, latencyMs: 120, model: 'claude-haiku-4-5', suggestion: '继续下一步' });
   if (p === '/api/health' && m === 'GET') return sendJSON(res, 200, { version: 'mock-1.5', uptime: Math.round((Date.now() - STARTED) / 1000), rg: true, user: os.userInfo().username, host: 'mock-devbox', home: HOME, capabilities: [...sourceCapabilities, 'agents.await-viewer', 'agents.opening-images'] });
   if (p === '/api/agent-approvals' && m === 'GET') return sendJSON(res, 200, { items: [] });
   // 设置 › Agent 的 CLI 环境变量体检（cmd/loomd/doctor_cli_env.go）：mock 主机的设置文件没有问题。

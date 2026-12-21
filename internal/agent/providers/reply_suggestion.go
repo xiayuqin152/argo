@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,16 +25,22 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"loom/internal/agent/model"
+	"loom/internal/paths"
 	"loom/internal/redact"
 )
 
 const (
 	replySuggestionDisableEnv            = "LOOM_DISABLE_REPLY_SUGGESTION"
-	replySuggestionTimeout               = 5 * time.Second
+	replySuggestionTimeout               = 10 * time.Second
 	replySuggestionCacheCap              = 128
 	replySuggestionCacheTTL              = 10 * time.Minute
 	replySuggestionMaxResponseBytes      = 128 << 10
-	replySuggestionMaxTokens             = 64
+	replySuggestionMaxSettingsBytes      = 256 << 10
+	replySuggestionModelsTimeout         = 1500 * time.Millisecond
+	replySuggestionModelsCacheTTL        = 30 * time.Minute
+	replySuggestionMaxModelsBytes        = 256 << 10
+	replySuggestionGatewayCap            = 64
+	replySuggestionMaxTokens             = 96
 	replySuggestionTemperature           = 0.2
 	replySuggestionMaxTurns              = 4
 	replySuggestionAssistantHead         = 400
@@ -75,17 +84,125 @@ type SuggestionTurn struct {
 
 // SuggestionRequest is the input to Predictor.Suggest.
 type SuggestionRequest struct {
-	CacheKey    string
-	Engine      string
-	ProfileName string
-	NativeHome  string
-	Turns       []SuggestionTurn
+	CacheKey         string
+	Engine           string
+	ProfileName      string
+	NativeHome       string
+	SettingsFile     string
+	Turns            []SuggestionTurn
+	OverrideEndpoint *SuggestionEndpoint
 }
 
 // ReplySuggestionDisabled reports whether Tier 2 model-based reply suggestions
 // are disabled via LOOM_DISABLE_REPLY_SUGGESTION=1.
 func ReplySuggestionDisabled() bool {
 	return os.Getenv(replySuggestionDisableEnv) == "1"
+}
+
+// UnmanagedClaudeSettingsFile finds the active/foreground Claude CLI process
+// among procs and extracts its last --settings <file> or --settings=<file>
+// path before "--". Inline JSON arguments (starting with "{") and non-file
+// values are ignored. Relative paths are resolved against the process's CWD
+// (falling back to fallbackCWD).
+func UnmanagedClaudeSettingsFile(procs []ForegroundProcess, fallbackCWD string) string {
+	if len(procs) == 0 {
+		return ""
+	}
+	classify := NewProcessClassifier()
+	byPID := make(map[int]int, len(procs))
+	for i, p := range procs {
+		if p.PID > 0 {
+			byPID[p.PID] = i
+		}
+	}
+	depthOf := func(idx int) int {
+		depth := 0
+		cur := procs[idx].PPID
+		seen := map[int]bool{procs[idx].PID: true}
+		for cur > 0 && depth < len(procs) {
+			if seen[cur] {
+				break
+			}
+			parentIdx, ok := byPID[cur]
+			if !ok {
+				break
+			}
+			seen[cur] = true
+			depth++
+			cur = procs[parentIdx].PPID
+		}
+		return depth
+	}
+
+	type candidate struct {
+		idx   int
+		depth int
+	}
+	var cands []candidate
+	for i, p := range procs {
+		if eng, _ := classify.Engine(p); eng == "claude" {
+			cands = append(cands, candidate{idx: i, depth: depthOf(i)})
+		}
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	// Prefer deeper child processes (e.g. claude invoked by a wrapper) over parent wrappers.
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].depth != cands[j].depth {
+			return cands[i].depth > cands[j].depth
+		}
+		return cands[i].idx > cands[j].idx
+	})
+
+	userHome, _ := os.UserHomeDir()
+	for _, c := range cands {
+		p := procs[c.idx]
+		raw, found := lastClaudeSettingsArg(InvocationArgs(p.Argv))
+		if !found {
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			return ""
+		}
+		cwd := strings.TrimSpace(p.CWD)
+		if cwd == "" && !filepath.IsAbs(trimmed) && !strings.HasPrefix(trimmed, "~") && p.PID > 0 && p.Start != "" {
+			cwd = ProcessCWDForStart(p.PID, p.Start)
+		}
+		if cwd == "" {
+			cwd = strings.TrimSpace(fallbackCWD)
+		}
+		if resolved, ok := resolveSettingsPath(trimmed, cwd, userHome); ok {
+			return resolved
+		}
+		return ""
+	}
+	return ""
+}
+
+func lastClaudeSettingsArg(args []string) (string, bool) {
+	var last string
+	found := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--settings" {
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				last = args[i]
+				found = true
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "--settings="); ok {
+			last = val
+			found = true
+		}
+	}
+	return last, found
 }
 
 // ResolveSuggestionEndpoint inspects ONLY the user's already-configured local
@@ -95,17 +212,27 @@ func ReplySuggestionDisabled() bool {
 // Codex login), it falls back to the host's configured endpoint for the other
 // engine. Returns ok=false cleanly when nothing is configured.
 func ResolveSuggestionEndpoint(engine, profileName, nativeHome string) (SuggestionEndpoint, bool) {
+	return ResolveSuggestionEndpointForRequest(SuggestionRequest{
+		Engine:      engine,
+		ProfileName: profileName,
+		NativeHome:  nativeHome,
+	})
+}
+
+// ResolveSuggestionEndpointForRequest is ResolveSuggestionEndpoint using the
+// full SuggestionRequest context, including a live Claude CLI --settings file.
+func ResolveSuggestionEndpointForRequest(req SuggestionRequest) (SuggestionEndpoint, bool) {
 	if ReplySuggestionDisabled() {
 		return SuggestionEndpoint{}, false
 	}
-	switch strings.ToLower(strings.TrimSpace(engine)) {
+	switch strings.ToLower(strings.TrimSpace(req.Engine)) {
 	case "codex":
-		if ep, ok := resolveOpenAISuggestionEndpoint(profileName, nativeHome); ok {
+		if ep, ok := resolveOpenAISuggestionEndpoint(req.ProfileName, req.NativeHome); ok {
 			return ep, true
 		}
-		return resolveAnthropicSuggestionEndpoint("", "")
+		return resolveAnthropicSuggestionEndpoint("", "", "")
 	case "claude", "":
-		if ep, ok := resolveAnthropicSuggestionEndpoint(profileName, nativeHome); ok {
+		if ep, ok := resolveAnthropicSuggestionEndpoint(req.ProfileName, req.NativeHome, req.SettingsFile); ok {
 			return ep, true
 		}
 		return resolveOpenAISuggestionEndpoint("", "")
@@ -931,11 +1058,7 @@ func wrapperHomeUnresolvable(wenv wrapperEnv, key string) bool {
 	return false
 }
 
-func readClaudeSettingsFileForSuggestion(path string) (map[string]string, map[string]bool, string, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, "", false
-	}
+func parseClaudeSettingsJSONForSuggestion(b []byte) (map[string]string, map[string]bool, string, bool) {
 	var raw struct {
 		Model string         `json:"model"`
 		Env   map[string]any `json:"env"`
@@ -959,6 +1082,49 @@ func readClaudeSettingsFileForSuggestion(path string) (map[string]string, map[st
 		}
 	}
 	return env, cleared, strings.TrimSpace(raw.Model), true
+}
+
+func readClaudeSettingsFileForSuggestion(path string) (map[string]string, map[string]bool, string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, "", false
+	}
+	return parseClaudeSettingsJSONForSuggestion(b)
+}
+
+func readValidatedClaudeSettingsFileForSuggestion(rawPath string) (map[string]string, map[string]bool, string, bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || len(trimmed) > 4096 || !utf8.ValidString(trimmed) {
+		return nil, nil, "", false
+	}
+	if strings.IndexFunc(trimmed, unicode.IsControl) >= 0 {
+		return nil, nil, "", false
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return nil, nil, "", false
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil || !filepath.IsAbs(real) {
+		return nil, nil, "", false
+	}
+	f, err := paths.OpenRegular(real, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, nil, "", false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > replySuggestionMaxSettingsBytes {
+		return nil, nil, "", false
+	}
+	if !suggestionFileOwnedByCurrentUser(info) {
+		return nil, nil, "", false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, replySuggestionMaxSettingsBytes+1))
+	if err != nil || len(b) > replySuggestionMaxSettingsBytes {
+		return nil, nil, "", false
+	}
+	return parseClaudeSettingsJSONForSuggestion(b)
 }
 
 func readClaudeSettingsForSuggestion(home string) (map[string]string, string) {
@@ -1015,12 +1181,148 @@ func parseNormalizedSuggestionURL(raw string) (*url.URL, string, bool) {
 	return u, scheme + "://" + hostPort, true
 }
 
+func hasDotPathSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanSuggestionEscapedPath(u *url.URL) string {
+	ep := u.EscapedPath()
+	if ep == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + ep)
+	if cleaned == "/" {
+		return ""
+	}
+	return strings.TrimRight(cleaned, "/")
+}
+
+// ValidateSuggestionBaseURL checks that raw is a valid http/https URL with a
+// non-empty host, no userinfo, no fragment, and no "." or ".." path segments.
+// It returns the trimmed URL and a canonical origin+path(+query) identity key
+// for strict same-origin matching.
+func ValidateSuggestionBaseURL(raw string) (clean, normalizedKey string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.Contains(trimmed, "#") {
+		return "", "", false
+	}
+	u, origin, valid := parseNormalizedSuggestionURL(trimmed)
+	if !valid || u.Fragment != "" || u.RawFragment != "" {
+		return "", "", false
+	}
+	if hasDotPathSegment(u.Path) || hasDotPathSegment(u.EscapedPath()) {
+		return "", "", false
+	}
+	normPath := cleanSuggestionEscapedPath(u)
+	normKey := origin + normPath
+	if u.RawQuery != "" {
+		normKey += "?" + u.RawQuery
+	}
+	return trimmed, normKey, true
+}
+
+// BuildSuggestionEndpointURL builds the full Messages or Chat Completions
+// endpoint URL for protocol ("anthropic" or "openai") and baseURL.
+func BuildSuggestionEndpointURL(protocol, baseURL string) (string, bool) {
+	if _, _, ok := ValidateSuggestionBaseURL(baseURL); !ok {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "anthropic":
+		return buildAnthropicMessagesURL(baseURL)
+	case "openai":
+		return buildOpenAIChatURL(baseURL)
+	default:
+		return "", false
+	}
+}
+
+// CleanSuggestionBaseURL strips the canonical protocol suffix (/v1/messages or
+// /chat/completions) from an endpoint URL so it displays cleanly as a Base URL
+// while guaranteeing identical round-tripping through BuildSuggestionEndpointURL.
+func CleanSuggestionBaseURL(protocol, rawURL string) string {
+	u, origin, ok := parseNormalizedSuggestionURL(rawURL)
+	if !ok {
+		return strings.TrimSpace(rawURL)
+	}
+	trimmedPath := cleanSuggestionEscapedPath(u)
+	var basePath string
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "anthropic":
+		if strings.HasSuffix(trimmedPath, "/v1/messages") {
+			basePath = strings.TrimSuffix(trimmedPath, "/v1/messages")
+		} else {
+			basePath = trimmedPath
+		}
+	case "openai":
+		switch {
+		case trimmedPath == "/v1/chat/completions":
+			basePath = ""
+		case strings.HasSuffix(trimmedPath, "/chat/completions"):
+			basePath = strings.TrimSuffix(trimmedPath, "/chat/completions")
+		default:
+			basePath = trimmedPath
+		}
+	default:
+		basePath = trimmedPath
+	}
+	out := origin + basePath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	if rebuilt, ok := BuildSuggestionEndpointURL(protocol, out); ok && rebuilt == strings.TrimSpace(rawURL) {
+		return out
+	}
+	return strings.TrimSpace(rawURL)
+}
+
+// BuildCustomSuggestionEndpoint validates custom global suggestion parameters
+// and builds a SuggestionEndpoint. For Anthropic endpoints, both APIKey and
+// AuthToken are populated so gateways expecting either x-api-key or
+// Authorization: Bearer work seamlessly.
+func BuildCustomSuggestionEndpoint(protocol, baseURL, modelName, apiKey string) (SuggestionEndpoint, error) {
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	if proto != "anthropic" && proto != "openai" {
+		return SuggestionEndpoint{}, errors.New("接口协议必须为 anthropic 或 openai")
+	}
+	endpointURL, ok := BuildSuggestionEndpointURL(proto, baseURL)
+	if !ok {
+		return SuggestionEndpoint{}, errors.New("接口地址（Base URL）无效：仅支持 http/https 且不能包含用户名或密码")
+	}
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return SuggestionEndpoint{}, errors.New("缺少密钥（API Key / Token）")
+	}
+	if strings.IndexFunc(key, unicode.IsControl) >= 0 {
+		return SuggestionEndpoint{}, errors.New("密钥不能包含换行或控制字符")
+	}
+	modelName = strings.TrimSpace(modelName)
+	if modelName != "" && (len(modelName) > 200 || strings.IndexFunc(modelName, unicode.IsControl) >= 0) {
+		return SuggestionEndpoint{}, errors.New("模型名称无效（需为单行且不超过 200 个字符）")
+	}
+	ep := SuggestionEndpoint{
+		Kind:   proto,
+		URL:    endpointURL,
+		Model:  modelName,
+		APIKey: key,
+	}
+	if proto == "anthropic" {
+		ep.AuthToken = key
+	}
+	return ep, nil
+}
+
 func buildAnthropicMessagesURL(raw string) (string, bool) {
 	u, origin, ok := parseNormalizedSuggestionURL(raw)
 	if !ok {
 		return "", false
 	}
-	trimmedPath := strings.TrimRight(u.Path, "/")
+	trimmedPath := cleanSuggestionEscapedPath(u)
 	var finalPath string
 	switch {
 	case strings.HasSuffix(trimmedPath, "/v1/messages"):
@@ -1125,7 +1427,7 @@ func processEnvHasCustomOpenAIBaseURL() bool {
 	return raw != "" && !isOfficialOpenAIBaseURL(raw)
 }
 
-func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (SuggestionEndpoint, bool) {
+func resolveAnthropicSuggestionEndpoint(profileName, nativeHome, settingsFile string) (SuggestionEndpoint, bool) {
 	var wenv wrapperEnv
 	var profileHome string
 	var profileArgs []string
@@ -1175,6 +1477,7 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		topModel string
 	}
 	loaded := make([]homeSettings, 0, len(homes))
+	anyLoadedHomeCustomBase := false
 	for _, h := range homes {
 		env, top := readClaudeSettingsForSuggestion(h)
 		if firstTopModel == "" && top != "" {
@@ -1183,7 +1486,45 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 		if wrapTopModel == "" && top != "" && wrapperMatchesClaudeHome(h) {
 			wrapTopModel = top
 		}
+		if claudeSettingsHasCustomBaseURL(env) {
+			anyLoadedHomeCustomBase = true
+		}
 		loaded = append(loaded, homeSettings{home: h, env: env, topModel: top})
+	}
+
+	// 0. Live CLI --settings <file> (highest priority when valid and containing env/model).
+	liveBlocksOfficialDefault := false
+	if strings.TrimSpace(settingsFile) != "" {
+		liveEnv, _, liveModel, liveOK := readValidatedClaudeSettingsFileForSuggestion(settingsFile)
+		if liveOK && (len(liveEnv) > 0 || liveModel != "") {
+			if liveModel != "" && firstTopModel == "" {
+				firstTopModel = liveModel
+			}
+			liveGet := func(k string) string { return liveEnv[k] }
+			liveBase := strings.TrimSpace(liveGet("ANTHROPIC_BASE_URL"))
+			liveHasExplicitBase := liveBase != ""
+			if liveHasExplicitBase && !isOfficialAnthropicBaseURL(liveBase) {
+				liveBlocksOfficialDefault = true
+			}
+			liveAllowsOfficialDefault := !processEnvCustomBase && !anyLoadedHomeCustomBase && !wrapperBlocksOfficialDefault
+			if liveHasExplicitBase || liveAllowsOfficialDefault {
+				if ep, ok := buildAnthropicEndpoint(liveGet, liveModel); ok {
+					return ep, true
+				}
+				for _, hs := range loaded {
+					if len(hs.env) == 0 {
+						continue
+					}
+					settingsGet := func(k string) string { return hs.env[k] }
+					if ep, ok := mergeAnthropicSources(liveGet, settingsGet, firstNonEmpty(liveModel, hs.topModel)); ok {
+						return ep, true
+					}
+				}
+				if ep, ok := mergeAnthropicSources(liveGet, os.Getenv, liveModel); ok {
+					return ep, true
+				}
+			}
+		}
 	}
 
 	// If the wrapper omits ANTHROPIC_BASE_URL, never default its ANTHROPIC_API_KEY
@@ -1191,7 +1532,7 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	// unresolvable, --settings is passed, process env sets a non-official/invalid
 	// ANTHROPIC_BASE_URL, or any matching Claude home declares a custom
 	// non-official ANTHROPIC_BASE_URL.
-	wrapperAllowsOfficialDefault := !claudeHomeUnresolvable && !claudeSettingsOverride && !processEnvCustomBase
+	wrapperAllowsOfficialDefault := !claudeHomeUnresolvable && !claudeSettingsOverride && !processEnvCustomBase && !liveBlocksOfficialDefault
 	if wrapperAllowsOfficialDefault {
 		for _, hs := range loaded {
 			if wrapperMatchesClaudeHome(hs.home) && claudeSettingsHasCustomBaseURL(hs.env) {
@@ -1228,7 +1569,7 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	}
 
 	// 2. Candidate Claude homes' settings.json / settings.local.json in priority order.
-	settingsAllowOfficialDefault := !processEnvCustomBase && !claudeSettingsOverride && !wrapperBlocksOfficialDefault
+	settingsAllowOfficialDefault := !processEnvCustomBase && !claudeSettingsOverride && !wrapperBlocksOfficialDefault && !liveBlocksOfficialDefault
 	for _, hs := range loaded {
 		if len(hs.env) == 0 {
 			continue
@@ -1249,7 +1590,7 @@ func resolveAnthropicSuggestionEndpoint(profileName, nativeHome string) (Suggest
 	}
 
 	// 3. Process environment.
-	if (claudeSettingsOverride || wrapperBlocksOfficialDefault) && strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) == "" {
+	if (claudeSettingsOverride || wrapperBlocksOfficialDefault || liveBlocksOfficialDefault) && strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) == "" {
 		return SuggestionEndpoint{}, false
 	}
 	return buildAnthropicEndpoint(os.Getenv, firstTopModel)
@@ -1450,7 +1791,7 @@ func buildOpenAIChatURL(raw string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	trimmedPath := strings.TrimRight(u.Path, "/")
+	trimmedPath := cleanSuggestionEscapedPath(u)
 	var finalPath string
 	switch {
 	case strings.HasSuffix(trimmedPath, "/chat/completions"):
@@ -1725,6 +2066,48 @@ func containsSuggestionSecret(s string) bool {
 	return false
 }
 
+func containsSuggestionEndpointSecret(s string, ep SuggestionEndpoint) bool {
+	if s == "" {
+		return false
+	}
+	if key := strings.TrimSpace(ep.APIKey); key != "" && strings.Contains(s, key) {
+		return true
+	}
+	if tok := strings.TrimSpace(ep.AuthToken); tok != "" && strings.Contains(s, tok) {
+		return true
+	}
+	return false
+}
+
+func redactSuggestionEndpointSecrets(s string, ep SuggestionEndpoint) string {
+	if s == "" {
+		return ""
+	}
+	key := strings.TrimSpace(ep.APIKey)
+	tok := strings.TrimSpace(ep.AuthToken)
+	if len(tok) > len(key) {
+		key, tok = tok, key
+	}
+	if key != "" {
+		s = strings.ReplaceAll(s, key, "[REDACTED]")
+	}
+	if tok != "" && tok != key {
+		s = strings.ReplaceAll(s, tok, "[REDACTED]")
+	}
+	return redactSuggestionSecrets(s)
+}
+
+func sanitizeEndpointReplySuggestion(raw string, ep SuggestionEndpoint) string {
+	if containsSuggestionEndpointSecret(raw, ep) {
+		return ""
+	}
+	s := SanitizeReplySuggestion(raw)
+	if containsSuggestionEndpointSecret(s, ep) {
+		return ""
+	}
+	return s
+}
+
 func truncateHeadTail(s string, headRunes, tailRunes int) string {
 	runes := []rune(s)
 	if len(runes) <= headRunes+tailRunes {
@@ -1975,28 +2358,329 @@ type suggestionFlight struct {
 	waiters int
 }
 
+type suggestionGatewayState struct {
+	modelsCheckedAt time.Time
+	fastModels      []string
+	unusableModels  map[string]bool
+	noThinking      bool
+}
+
+type anthropicThinkingParam struct {
+	Type string `json:"type"`
+}
+
+func suggestionEndpointOrigin(rawURL string) string {
+	_, origin, ok := parseNormalizedSuggestionURL(rawURL)
+	if !ok {
+		return ""
+	}
+	return origin
+}
+
+func isOfficialSuggestionEndpoint(ep SuggestionEndpoint) bool {
+	origin := suggestionEndpointOrigin(ep.URL)
+	switch ep.Kind {
+	case "anthropic":
+		return origin == "https://api.anthropic.com"
+	case "openai":
+		return origin == "https://api.openai.com"
+	default:
+		return false
+	}
+}
+
+func modelsURLFromEndpoint(rawURL string) (modelsURL, origin string, ok bool) {
+	u, origin, ok := parseNormalizedSuggestionURL(rawURL)
+	if !ok {
+		return "", "", false
+	}
+	trimmedPath := cleanSuggestionEscapedPath(u)
+	var finalPath string
+	switch {
+	case strings.HasSuffix(trimmedPath, "/messages"):
+		finalPath = strings.TrimSuffix(trimmedPath, "/messages") + "/models"
+	case strings.HasSuffix(trimmedPath, "/chat/completions"):
+		finalPath = strings.TrimSuffix(trimmedPath, "/chat/completions") + "/models"
+	case strings.HasSuffix(trimmedPath, "/v1"):
+		finalPath = trimmedPath + "/models"
+	default:
+		finalPath = trimmedPath + "/v1/models"
+	}
+	out := origin + finalPath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out, origin, true
+}
+
+func modelNameLetterTokens(modelID string) []string {
+	var tokens []string
+	start := -1
+	for i := 0; i < len(modelID); i++ {
+		c := modelID[i]
+		isUpper := c >= 'A' && c <= 'Z'
+		isLower := c >= 'a' && c <= 'z'
+		if !isUpper && !isLower {
+			if start >= 0 {
+				tokens = append(tokens, strings.ToLower(modelID[start:i]))
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		} else if isUpper && modelID[i-1] >= 'a' && modelID[i-1] <= 'z' {
+			tokens = append(tokens, strings.ToLower(modelID[start:i]))
+			start = i
+		}
+	}
+	if start >= 0 {
+		tokens = append(tokens, strings.ToLower(modelID[start:]))
+	}
+	return tokens
+}
+
+// fastSuggestionModelTier ranks fast-tier model names:
+// 1=haiku, 2=flash, 3=lite, 4=mini, 5=nano, 6=instant, 0=not a fast model.
+// Token-boundary matching ensures names such as "gemini-2.5-pro" never match
+// "mini" as a raw substring.
+func fastSuggestionModelTier(modelID string) int {
+	best := 0
+	for _, tok := range modelNameLetterTokens(modelID) {
+		tier := 0
+		switch tok {
+		case "haiku":
+			tier = 1
+		case "flash", "flashlite":
+			tier = 2
+		case "lite":
+			tier = 3
+		case "mini":
+			tier = 4
+		case "nano":
+			tier = 5
+		case "instant":
+			tier = 6
+		}
+		if tier > 0 && (best == 0 || tier < best) {
+			best = tier
+		}
+	}
+	return best
+}
+
+func isFastSuggestionModelName(modelID string) bool {
+	return fastSuggestionModelTier(modelID) > 0
+}
+
+func isNonChatSuggestionModelName(modelID string) bool {
+	for _, tok := range modelNameLetterTokens(modelID) {
+		switch tok {
+		case "embed", "embedding", "embeddings",
+			"tts", "whisper", "transcribe", "realtime", "audio",
+			"image", "imagen", "dall", "sora", "video",
+			"moderation", "rerank", "speech", "ocr", "asr":
+			return true
+		}
+	}
+	return false
+}
+
+func fastModelPrefixRank(id string) int {
+	if !strings.Contains(id, "/") {
+		return 0
+	}
+	if strings.HasPrefix(strings.ToLower(id), "team/") {
+		return 2
+	}
+	return 1
+}
+
+func cleanSuggestionModelID(raw string) (string, bool) {
+	id := strings.TrimSpace(raw)
+	if id == "" || len(id) > 200 || strings.HasPrefix(id, "-") {
+		return "", false
+	}
+	if strings.IndexFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", false
+	}
+	return id, true
+}
+
+// IsFastSuggestionModel reports whether modelID is a fast-tier chat model
+// (haiku/flash/lite/mini/nano/instant) and not a non-chat model.
+func IsFastSuggestionModel(modelID string) bool {
+	id, ok := cleanSuggestionModelID(modelID)
+	if !ok || isNonChatSuggestionModelName(id) {
+		return false
+	}
+	return fastSuggestionModelTier(id) > 0
+}
+
+func rankGatewayModels(ids []string) []string {
+	type ranked struct {
+		id         string
+		tier       int
+		prefixRank int
+	}
+	seen := make(map[string]bool, len(ids))
+	var out []ranked
+	for _, raw := range ids {
+		id, ok := cleanSuggestionModelID(raw)
+		if !ok || seen[id] || isNonChatSuggestionModelName(id) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, ranked{
+			id:         id,
+			tier:       fastSuggestionModelTier(id),
+			prefixRank: fastModelPrefixRank(id),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		iFast := out[i].tier > 0
+		jFast := out[j].tier > 0
+		if iFast != jFast {
+			return iFast
+		}
+		if iFast && out[i].tier != out[j].tier {
+			return out[i].tier < out[j].tier
+		}
+		if iFast {
+			return out[i].prefixRank < out[j].prefixRank
+		}
+		return false
+	})
+	res := make([]string, len(out))
+	for i, r := range out {
+		res[i] = r.id
+	}
+	return res
+}
+
+func selectRankedFastModels(ids []string) []string {
+	ranked := rankGatewayModels(ids)
+	out := make([]string, 0, len(ranked))
+	for _, id := range ranked {
+		if fastSuggestionModelTier(id) > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func parseGatewayModelIDs(respBytes []byte) ([]string, error) {
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []struct {
+			ID string `json:"id"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(parsed.Data)+len(parsed.Models))
+	for _, d := range parsed.Data {
+		ids = append(ids, d.ID)
+	}
+	for _, m := range parsed.Models {
+		ids = append(ids, m.ID)
+	}
+	return ids, nil
+}
+
+func formatSuggestionUpstreamError(status int, body []byte, ep SuggestionEndpoint) error {
+	if status >= 300 && status < 400 {
+		return fmt.Errorf("上游返回 HTTP %d（已禁止重定向）", status)
+	}
+	var msg string
+	var parsed struct {
+		Error any    `json:"error"`
+		Msg   string `json:"message"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		switch e := parsed.Error.(type) {
+		case string:
+			msg = e
+		case map[string]any:
+			if s, ok := e["message"].(string); ok {
+				msg = s
+			}
+		}
+		if msg == "" {
+			msg = parsed.Msg
+		}
+	}
+	msg = strings.Join(strings.Fields(redactSuggestionEndpointSecrets(strings.TrimSpace(msg), ep)), " ")
+	if runes := []rune(msg); len(runes) > 160 {
+		msg = string(runes[:160]) + "…"
+	}
+	if msg != "" {
+		return fmt.Errorf("上游返回 HTTP %d：%s", status, msg)
+	}
+	return fmt.Errorf("上游返回 HTTP %d", status)
+}
+
+func pickUsableFastModel(st *suggestionGatewayState) string {
+	if st == nil {
+		return ""
+	}
+	for _, m := range st.fastModels {
+		if !st.unusableModels[m] {
+			return m
+		}
+	}
+	return ""
+}
+
 // Predictor coalesces concurrent Tier 2 reply prediction requests with
 // singleflight and caches results (including empty results) in a bounded LRU.
 type Predictor struct {
-	client   *http.Client
-	timeout  time.Duration
-	cacheCap int
-	cacheTTL time.Duration
-	now      func() time.Time
-	resolve  func(engine, profileName, nativeHome string) (SuggestionEndpoint, bool)
+	client         *http.Client
+	timeout        time.Duration
+	modelsTimeout  time.Duration
+	modelsCacheTTL time.Duration
+	cacheCap       int
+	cacheTTL       time.Duration
+	now            func() time.Time
+	resolve        func(SuggestionRequest) (SuggestionEndpoint, bool)
 
-	mu      sync.Mutex
-	lru     *list.List
-	entries map[string]*list.Element
-	flights map[string]*suggestionFlight
-	sf      singleflight.Group
+	mu       sync.Mutex
+	cacheGen uint64
+	lru      *list.List
+	entries  map[string]*list.Element
+	flights  map[string]*suggestionFlight
+	gateways map[string]*suggestionGatewayState
+	sf       singleflight.Group
+	modelsSF singleflight.Group
+}
+
+// ClearCache drops all cached reply suggestions and per-gateway discovered
+// capability state so updated settings take effect immediately across all
+// open sessions.
+func (p *Predictor) ClearCache() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cacheGen++
+	p.lru.Init()
+	clear(p.entries)
+	clear(p.gateways)
+	for key := range p.flights {
+		delete(p.flights, key)
+		p.sf.Forget(key)
+	}
 }
 
 func noSuggestionRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-// NewPredictor returns a Predictor backed by client (or a default 5s HTTP client
+// NewPredictor returns a Predictor backed by client (or a default 10s HTTP client
 // when client is nil). Redirects are disabled so credentials are never forwarded
 // to another origin.
 func NewPredictor(client *http.Client) *Predictor {
@@ -2014,16 +2698,268 @@ func NewPredictor(client *http.Client) *Predictor {
 		c = &copied
 	}
 	return &Predictor{
-		client:   c,
-		timeout:  replySuggestionTimeout,
-		cacheCap: replySuggestionCacheCap,
-		cacheTTL: replySuggestionCacheTTL,
-		now:      time.Now,
-		resolve:  ResolveSuggestionEndpoint,
-		lru:      list.New(),
-		entries:  make(map[string]*list.Element),
-		flights:  make(map[string]*suggestionFlight),
+		client:         c,
+		timeout:        replySuggestionTimeout,
+		modelsTimeout:  replySuggestionModelsTimeout,
+		modelsCacheTTL: replySuggestionModelsCacheTTL,
+		cacheCap:       replySuggestionCacheCap,
+		cacheTTL:       replySuggestionCacheTTL,
+		now:            time.Now,
+		resolve:        ResolveSuggestionEndpointForRequest,
+		lru:            list.New(),
+		entries:        make(map[string]*list.Element),
+		flights:        make(map[string]*suggestionFlight),
+		gateways:       make(map[string]*suggestionGatewayState),
 	}
+}
+
+func (p *Predictor) gatewayStateLocked(origin string) *suggestionGatewayState {
+	if p.gateways == nil {
+		p.gateways = make(map[string]*suggestionGatewayState)
+	}
+	if st, ok := p.gateways[origin]; ok {
+		return st
+	}
+	if len(p.gateways) >= replySuggestionGatewayCap {
+		now := p.now()
+		evictKey := ""
+		for k, st := range p.gateways {
+			if evictKey == "" {
+				evictKey = k
+			}
+			if !st.modelsCheckedAt.IsZero() && !now.Before(st.modelsCheckedAt.Add(p.modelsCacheTTL)) {
+				evictKey = k
+				break
+			}
+		}
+		if evictKey != "" {
+			delete(p.gateways, evictKey)
+		}
+	}
+	st := &suggestionGatewayState{}
+	p.gateways[origin] = st
+	return st
+}
+
+func (p *Predictor) gatewayNoThinking(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st := p.gateways[origin]; st != nil {
+		return st.noThinking
+	}
+	return false
+}
+
+func (p *Predictor) markGatewayNoThinking(origin string) {
+	if origin == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.gatewayStateLocked(origin)
+	st.noThinking = true
+}
+
+func (p *Predictor) markFastModelUnusable(rawURL, modelID string) {
+	origin := suggestionEndpointOrigin(rawURL)
+	if origin == "" || modelID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.gatewayStateLocked(origin)
+	if st.unusableModels == nil {
+		st.unusableModels = map[string]bool{}
+	}
+	st.unusableModels[modelID] = true
+}
+
+func (p *Predictor) discoverFastModel(ctx context.Context, ep SuggestionEndpoint) string {
+	modelsURL, origin, ok := modelsURLFromEndpoint(ep.URL)
+	if !ok || origin == "" {
+		return ""
+	}
+	now := p.now()
+	p.mu.Lock()
+	if st := p.gateways[origin]; st != nil && !st.modelsCheckedAt.IsZero() && now.Before(st.modelsCheckedAt.Add(p.modelsCacheTTL)) {
+		selected := pickUsableFastModel(st)
+		p.mu.Unlock()
+		return selected
+	}
+	p.mu.Unlock()
+
+	ch := p.modelsSF.DoChan(origin, func() (any, error) {
+		timeout := p.modelsTimeout
+		if timeout <= 0 {
+			timeout = replySuggestionModelsTimeout
+		}
+		fetchCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		fastModels := p.fetchGatewayFastModels(fetchCtx, modelsURL, ep)
+		p.mu.Lock()
+		st := p.gatewayStateLocked(origin)
+		st.modelsCheckedAt = p.now()
+		st.fastModels = fastModels
+		st.unusableModels = nil
+		selected := pickUsableFastModel(st)
+		p.mu.Unlock()
+		return selected, nil
+	})
+
+	select {
+	case res := <-ch:
+		if s, ok := res.Val.(string); ok {
+			return s
+		}
+		return ""
+	case <-ctx.Done():
+		return ""
+	}
+}
+
+func (p *Predictor) fetchGatewayFastModels(ctx context.Context, modelsURL string, ep SuggestionEndpoint) []string {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil
+	}
+	applySuggestionAuthHeaders(httpReq.Header, ep)
+
+	modelsClient := *p.client
+	modelsClient.Timeout = 0
+	modelsClient.CheckRedirect = noSuggestionRedirect
+
+	resp, err := modelsClient.Do(httpReq)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, replySuggestionMaxModelsBytes))
+	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+
+	ids, err := parseGatewayModelIDs(respBytes)
+	if err != nil {
+		return nil
+	}
+	return selectRankedFastModels(ids)
+}
+
+// ListModels queries GET .../models on ep with no redirects and a 256 KiB cap,
+// sorting fast-tier chat models first and returning the recommended model
+// (best fast model if present, otherwise first model, or "" when empty).
+func (p *Predictor) ListModels(ctx context.Context, ep SuggestionEndpoint, timeout time.Duration) ([]string, string, error) {
+	if p == nil {
+		return nil, "", errors.New("predictor unavailable")
+	}
+	modelsURL, _, ok := modelsURLFromEndpoint(ep.URL)
+	if !ok {
+		return nil, "", errors.New("接口地址（Base URL）无效")
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("构造网关模型列表请求失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
+	}
+	applySuggestionAuthHeaders(httpReq.Header, ep)
+
+	modelsClient := *p.client
+	modelsClient.Timeout = 0
+	modelsClient.CheckRedirect = noSuggestionRedirect
+
+	resp, err := modelsClient.Do(httpReq)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return nil, "", errors.New("读取模型列表超时")
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, "", err
+		}
+		return nil, "", fmt.Errorf("请求网关模型列表失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, replySuggestionMaxModelsBytes))
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return nil, "", errors.New("读取模型列表超时")
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, "", err
+		}
+		return nil, "", fmt.Errorf("读取模型列表响应失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", formatSuggestionUpstreamError(resp.StatusCode, respBytes, ep)
+	}
+
+	ids, err := parseGatewayModelIDs(respBytes)
+	if err != nil {
+		return nil, "", errors.New("网关模型列表返回非法的 JSON 格式")
+	}
+	models := rankGatewayModels(ids)
+	recommended := ""
+	if len(models) > 0 {
+		recommended = models[0]
+	}
+	return models, recommended, nil
+}
+
+var testSuggestionTurns = []SuggestionTurn{
+	{Role: "user", Text: "请帮我修复分页接口在最后一页重复返回数据的问题"},
+	{Role: "assistant", Text: "已修复分页游标边界并补充了单元测试。需要我现在运行全部测试并提交变更吗？"},
+}
+
+// TestEndpoint runs one live prediction request against ep using a fixed 2-turn
+// sample conversation (without reading/writing the suggestion cache or running
+// /v1/models auto-discovery) and returns the sanitized suggestion and latency.
+func (p *Predictor) TestEndpoint(ctx context.Context, ep SuggestionEndpoint) (string, int64, error) {
+	if p == nil {
+		return "", 0, errors.New("predictor unavailable")
+	}
+	if ep.Kind != "anthropic" && ep.Kind != "openai" {
+		return "", 0, errors.New("接口协议必须为 anthropic 或 openai")
+	}
+	if _, _, ok := parseNormalizedSuggestionURL(ep.URL); !ok {
+		return "", 0, errors.New("接口地址（Base URL）无效")
+	}
+	if strings.TrimSpace(ep.Model) == "" {
+		return "", 0, errors.New("请填写模型名称")
+	}
+	if strings.TrimSpace(ep.APIKey) == "" && strings.TrimSpace(ep.AuthToken) == "" {
+		return "", 0, errors.New("缺少密钥（API Key / Token）")
+	}
+	excerpt := BuildSuggestionExcerpt(testSuggestionTurns)
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = replySuggestionTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	start := p.now()
+	raw, err := p.callEndpoint(callCtx, ep, excerpt)
+	latencyMs := p.now().Sub(start).Milliseconds()
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return "", latencyMs, errors.New("测试请求超时")
+		}
+		return "", latencyMs, err
+	}
+	return sanitizeEndpointReplySuggestion(raw, ep), latencyMs, nil
 }
 
 func (p *Predictor) cacheGetLocked(key string, now time.Time) (string, bool) {
@@ -2089,6 +3025,7 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 		p.mu.Unlock()
 		return cached
 	}
+	gen := p.cacheGen
 	fc := p.flights[key]
 	if fc == nil {
 		callCtx, cancel := context.WithTimeout(context.Background(), p.timeout)
@@ -2103,7 +3040,7 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 			delete(p.flights, key)
 			p.sf.Forget(key)
 		}
-		if cacheable {
+		if cacheable && p.cacheGen == gen {
 			p.cachePutLocked(key, val, p.now())
 		}
 		p.mu.Unlock()
@@ -2135,33 +3072,92 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 }
 
 func (p *Predictor) execute(ctx context.Context, req SuggestionRequest, excerpt string) (val string, cacheable bool) {
-	ep, ok := p.resolve(req.Engine, req.ProfileName, req.NativeHome)
-	if !ok {
-		return "", true
+	var ep SuggestionEndpoint
+	if req.OverrideEndpoint != nil {
+		ep = *req.OverrideEndpoint
+	} else {
+		var ok bool
+		ep, ok = p.resolve(req)
+		if !ok {
+			return "", true
+		}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
+	if req.OverrideEndpoint == nil && !isOfficialSuggestionEndpoint(ep) && !isFastSuggestionModelName(ep.Model) {
+		if fastModel := p.discoverFastModel(callCtx, ep); fastModel != "" && fastModel != ep.Model {
+			fastEP := ep
+			fastEP.Model = fastModel
+			raw, err := p.callEndpoint(callCtx, fastEP, excerpt)
+			if err == nil && strings.TrimSpace(raw) != "" {
+				return sanitizeEndpointReplySuggestion(raw, fastEP), true
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return "", false
+			}
+			p.markFastModelUnusable(ep.URL, fastModel)
+			if callCtx.Err() != nil {
+				return "", false
+			}
+		}
+	}
+
 	raw, err := p.callEndpoint(callCtx, ep, excerpt)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return "", false
-		}
-		return "", true
+		return "", false
 	}
-	return SanitizeReplySuggestion(raw), true
+	return sanitizeEndpointReplySuggestion(raw, ep), true
+}
+
+func applySuggestionAuthHeaders(h http.Header, ep SuggestionEndpoint) {
+	switch ep.Kind {
+	case "anthropic":
+		h.Set("anthropic-version", "2023-06-01")
+		if ep.APIKey != "" {
+			h.Set("x-api-key", ep.APIKey)
+		}
+		if ep.AuthToken != "" {
+			h.Set("Authorization", "Bearer "+ep.AuthToken)
+		}
+	case "openai":
+		if ep.APIKey != "" {
+			h.Set("Authorization", "Bearer "+ep.APIKey)
+		}
+	}
 }
 
 func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, excerpt string) (string, error) {
+	if ep.Kind == "anthropic" {
+		origin := suggestionEndpointOrigin(ep.URL)
+		useThinking := !p.gatewayNoThinking(origin)
+		raw, status, err := p.doEndpointCall(ctx, ep, excerpt, useThinking)
+		if err != nil && useThinking && status == http.StatusBadRequest && ctx.Err() == nil {
+			retryRaw, retryStatus, retryErr := p.doEndpointCall(ctx, ep, excerpt, false)
+			if retryErr == nil || retryStatus != http.StatusBadRequest {
+				if origin != "" {
+					p.markGatewayNoThinking(origin)
+				}
+			}
+			return retryRaw, retryErr
+		}
+		return raw, err
+	}
+	raw, _, err := p.doEndpointCall(ctx, ep, excerpt, false)
+	return raw, err
+}
+
+func (p *Predictor) doEndpointCall(ctx context.Context, ep SuggestionEndpoint, excerpt string, disableThinking bool) (string, int, error) {
 	var payload []byte
 	var err error
 	switch ep.Kind {
 	case "anthropic":
 		body := struct {
-			Model       string  `json:"model"`
-			MaxTokens   int     `json:"max_tokens"`
-			Temperature float64 `json:"temperature"`
-			System      string  `json:"system"`
+			Model       string                  `json:"model"`
+			MaxTokens   int                     `json:"max_tokens"`
+			Temperature float64                 `json:"temperature"`
+			Thinking    *anthropicThinkingParam `json:"thinking,omitempty"`
+			System      string                  `json:"system"`
 			Messages    []struct {
 				Role    string `json:"role"`
 				Content string `json:"content"`
@@ -2177,6 +3173,9 @@ func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, exc
 			}{
 				{Role: "user", Content: excerpt},
 			},
+		}
+		if disableThinking {
+			body.Thinking = &anthropicThinkingParam{Type: "disabled"}
 		}
 		payload, err = json.Marshal(body)
 	case "openai":
@@ -2202,44 +3201,37 @@ func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, exc
 		}
 		payload, err = json.Marshal(body)
 	default:
-		return "", errors.New("unsupported suggestion endpoint kind")
+		return "", 0, errors.New("unsupported suggestion endpoint kind")
 	}
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.URL, bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return "", 0, fmt.Errorf("构造模型请求失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	switch ep.Kind {
-	case "anthropic":
-		httpReq.Header.Set("anthropic-version", "2023-06-01")
-		if ep.APIKey != "" {
-			httpReq.Header.Set("x-api-key", ep.APIKey)
-		}
-		if ep.AuthToken != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+ep.AuthToken)
-		}
-	case "openai":
-		if ep.APIKey != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+ep.APIKey)
-		}
-	}
+	applySuggestionAuthHeaders(httpReq.Header, ep)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return "", err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", 0, err
+		}
+		return "", 0, fmt.Errorf("请求模型接口失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, replySuggestionMaxResponseBytes))
 	if err != nil {
-		return "", err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", resp.StatusCode, err
+		}
+		return "", resp.StatusCode, fmt.Errorf("读取模型响应失败：%s", redactSuggestionEndpointSecrets(err.Error(), ep))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", errors.New("suggestion upstream non-2xx status")
+		return "", resp.StatusCode, formatSuggestionUpstreamError(resp.StatusCode, respBytes, ep)
 	}
 
 	switch ep.Kind {
@@ -2251,7 +3243,7 @@ func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, exc
 			} `json:"content"`
 		}
 		if err := json.Unmarshal(respBytes, &parsed); err != nil {
-			return "", err
+			return "", resp.StatusCode, err
 		}
 		var out strings.Builder
 		for _, blk := range parsed.Content {
@@ -2259,7 +3251,7 @@ func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, exc
 				out.WriteString(blk.Text)
 			}
 		}
-		return out.String(), nil
+		return out.String(), resp.StatusCode, nil
 	case "openai":
 		var parsed struct {
 			Choices []struct {
@@ -2269,13 +3261,13 @@ func (p *Predictor) callEndpoint(ctx context.Context, ep SuggestionEndpoint, exc
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal(respBytes, &parsed); err != nil {
-			return "", err
+			return "", resp.StatusCode, err
 		}
 		if len(parsed.Choices) == 0 {
-			return "", nil
+			return "", resp.StatusCode, nil
 		}
-		return parsed.Choices[0].Message.Content, nil
+		return parsed.Choices[0].Message.Content, resp.StatusCode, nil
 	default:
-		return "", nil
+		return "", resp.StatusCode, nil
 	}
 }

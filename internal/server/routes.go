@@ -28,8 +28,9 @@ func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/runtime/herdr-core/update", s.handleRuntimeHerdrCoreUpdate)
 
 	mux.HandleFunc("GET /api/browse", s.browse)
-	s.registerNetwork(mux) // U132: dev-machine proxy settings
-	s.registerRedact(mux)  // FT119-01: page text for an Agent, masked like outbound text
+	s.registerNetwork(mux)                 // U132: dev-machine proxy settings
+	s.registerReplySuggestionSettings(mux) // global reply suggestion settings (UI-only)
+	s.registerRedact(mux)                  // FT119-01: page text for an Agent, masked like outbound text
 	// 性能诊断: the page's own 20 s sample, stored under <state>/diag.
 	s.registerPerfDiag(mux)
 

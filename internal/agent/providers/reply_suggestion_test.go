@@ -381,14 +381,15 @@ func TestPredictorAnthropicOpenAISingleflightCacheAndCancel(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
-			if payload["max_tokens"] != float64(64) || payload["temperature"] != float64(0.2) {
+			if payload["max_tokens"] != float64(96) || payload["temperature"] != float64(0.2) {
 				t.Errorf("unexpected params: %+v", payload)
 			}
 			if _, hasTools := payload["tools"]; hasTools {
 				t.Errorf("unexpected tools field in payload")
 			}
-			if _, hasThinking := payload["thinking"]; hasThinking {
-				t.Errorf("unexpected thinking field in payload")
+			thinking, _ := payload["thinking"].(map[string]any)
+			if thinking["type"] != "disabled" {
+				t.Errorf("expected thinking={type:disabled} in payload, got %#v", payload["thinking"])
 			}
 			<-gate
 			w.Header().Set("Content-Type", "application/json")
@@ -2263,3 +2264,665 @@ func TestReplySuggestionHardeningStage43Delta(t *testing.T) {
 		}
 	})
 }
+
+func TestUnmanagedClaudeSettingsFileAndResolution(t *testing.T) {
+	clearSuggestionEnv(t)
+	home := os.Getenv("HOME")
+	workDir := t.TempDir()
+
+	liveSettings := filepath.Join(workDir, "live-gateway.json")
+	if err := os.WriteFile(liveSettings, []byte(`{
+		"model": "flagship-pro-v1",
+		"env": {
+			"ANTHROPIC_BASE_URL": "https://gateway.example.test",
+			"ANTHROPIC_AUTH_TOKEN": "tok-live-settings-9999"
+		}
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	otherSettings := filepath.Join(workDir, "other.json")
+	if err := os.WriteFile(otherSettings, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default ~/.claude/settings.json has a different endpoint to prove live --settings wins.
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{
+		"env": {
+			"ANTHROPIC_BASE_URL": "https://fallback.example.test",
+			"ANTHROPIC_API_KEY": "sk-fallback-11111111"
+		}
+	}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Deeper child claude process with relative --settings path and last flag winning.
+	procs := []ForegroundProcess{
+		{PID: 100, PPID: 1, Name: "claude", Argv: []string{"claude", "--settings", otherSettings}, CWD: workDir},
+		{PID: 101, PPID: 100, Name: "claude", Argv: []string{"claude", "--settings", otherSettings, "--settings=live-gateway.json", "--", "--settings", otherSettings}, CWD: workDir},
+	}
+	gotPath := UnmanagedClaudeSettingsFile(procs, "")
+	if gotPath != liveSettings {
+		t.Fatalf("UnmanagedClaudeSettingsFile = %q, want %q", gotPath, liveSettings)
+	}
+
+	// 2. Inline JSON argument is ignored.
+	inlineProcs := []ForegroundProcess{
+		{PID: 200, PPID: 1, Name: "claude", Argv: []string{"claude", "--settings", `{"env":{"ANTHROPIC_BASE_URL":"https://inline.example.test"}}`}, CWD: workDir},
+	}
+	if got := UnmanagedClaudeSettingsFile(inlineProcs, workDir); got != "" {
+		t.Fatalf("inline JSON --settings = %q, want empty", got)
+	}
+
+	// 3. ResolveSuggestionEndpointForRequest prioritizes validated live --settings file.
+	ep, ok := ResolveSuggestionEndpointForRequest(SuggestionRequest{
+		Engine:       "claude",
+		SettingsFile: gotPath,
+	})
+	if !ok {
+		t.Fatal("expected live --settings endpoint to resolve")
+	}
+	if ep.Kind != "anthropic" || ep.URL != "https://gateway.example.test/v1/messages" || ep.AuthToken != "tok-live-settings-9999" || ep.Model != "flagship-pro-v1" {
+		t.Fatalf("resolved live endpoint = %+v", ep)
+	}
+}
+
+func TestPredictorAutoFastModelDiscoveryThinkingFallbackAndNonCachedErrors(t *testing.T) {
+	t.Run("fast model discovery picks fast tier with token boundaries and falls back on unusable", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var (
+			modelsHits   atomic.Int32
+			messagesHits atomic.Int32
+			mu           sync.Mutex
+			seenModels   []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				modelsHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				// Include gemini-2.5-pro (must NOT match "mini"), an embedding model (non-chat),
+				// a fast model that fails, and a second fast model that succeeds.
+				_, _ = w.Write([]byte(`{"data":[
+					{"id":"gemini-2.5-pro"},
+					{"id":"text-embedding-mini"},
+					{"id":"acme-mini-v1"},
+					{"id":"acme-flash-v1"},
+					{"id":"flagship-pro-v1"}
+				]}`))
+			case "/v1/messages":
+				messagesHits.Add(1)
+				var payload struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				seenModels = append(seenModels, payload.Model)
+				mu.Unlock()
+				if payload.Model == "acme-flash-v1" {
+					// First fast model rejects; Predictor marks it unusable and falls back.
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"message":"model not enabled"}}`))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"继续跑集成测试"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-auto-fast-123456")
+		t.Setenv("ANTHROPIC_MODEL", "flagship-pro-v1")
+
+		pred := NewPredictor(srv.Client())
+		req1 := SuggestionRequest{
+			CacheKey: "t1|s1|1",
+			Engine:   "claude",
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "修复单测"},
+				{Role: "assistant", Text: "已修复，是否继续跑集成测试？"},
+			},
+		}
+		if got := pred.Suggest(context.Background(), req1); got != "继续跑集成测试" {
+			t.Fatalf("first Suggest = %q, want %q", got, "继续跑集成测试")
+		}
+		// Next turn should reuse cached /v1/models and pick the next usable fast model (acme-mini-v1), NOT gemini-2.5-pro.
+		req2 := req1
+		req2.CacheKey = "t1|s1|2"
+		if got := pred.Suggest(context.Background(), req2); got != "继续跑集成测试" {
+			t.Fatalf("second Suggest = %q, want %q", got, "继续跑集成测试")
+		}
+		if modelsHits.Load() != 1 {
+			t.Fatalf("/v1/models hits = %d, want 1 (cached)", modelsHits.Load())
+		}
+		mu.Lock()
+		gotModels := append([]string(nil), seenModels...)
+		mu.Unlock()
+		// Turn 1 tried acme-flash-v1 (404) -> fell back to flagship-pro-v1; Turn 2 picked acme-mini-v1!
+		wantModels := []string{"acme-flash-v1", "flagship-pro-v1", "acme-mini-v1"}
+		if len(gotModels) != len(wantModels) {
+			t.Fatalf("seenModels = %v, want %v", gotModels, wantModels)
+		}
+		for i := range wantModels {
+			if gotModels[i] != wantModels[i] {
+				t.Fatalf("seenModels[%d] = %q, want %q (all=%v)", i, gotModels[i], wantModels[i], gotModels)
+			}
+		}
+		if IsFastSuggestionModel("gemini-2.5-pro") {
+			t.Fatal("gemini-2.5-pro must NOT match fast-tier token 'mini'")
+		}
+		if IsFastSuggestionModel("text-embedding-mini") {
+			t.Fatal("text-embedding-mini must NOT be classified as a fast chat model")
+		}
+	})
+
+	t.Run("anthropic thinking disabled 400 fallback caches noThinking per gateway", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var (
+			mu          sync.Mutex
+			hasThinking []bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/messages" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			_, withThinking := payload["thinking"]
+			mu.Lock()
+			hasThinking = append(hasThinking, withThinking)
+			mu.Unlock()
+			if withThinking {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"unknown parameter: thinking"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"运行全量测试"}]}`))
+		}))
+		defer srv.Close()
+
+		t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-thinking-123456")
+		t.Setenv("ANTHROPIC_SMALL_FAST_MODEL", "claude-haiku-4-5")
+
+		pred := NewPredictor(srv.Client())
+		req := SuggestionRequest{
+			CacheKey: "t-think|s1|1",
+			Engine:   "claude",
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "检查改动"},
+				{Role: "assistant", Text: "检查完毕，是否运行全量测试？"},
+			},
+		}
+		if got := pred.Suggest(context.Background(), req); got != "运行全量测试" {
+			t.Fatalf("first Suggest = %q, want %q", got, "运行全量测试")
+		}
+		// Second uncached turn must remember noThinking and skip the 400 retry.
+		req.CacheKey = "t-think|s1|2"
+		if got := pred.Suggest(context.Background(), req); got != "运行全量测试" {
+			t.Fatalf("second Suggest = %q, want %q", got, "运行全量测试")
+		}
+		mu.Lock()
+		got := append([]bool(nil), hasThinking...)
+		mu.Unlock()
+		want := []bool{true, false, false}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Fatalf("thinking flags = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("timeout and 5xx errors are never cached", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/messages" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			switch calls.Add(1) {
+			case 1:
+				// Slow response triggers predictor timeout.
+				select {
+				case <-time.After(500 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			case 2:
+				// Upstream 500 error.
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"推送分支并创建 PR"}]}`))
+			}
+		}))
+		defer func() {
+			srv.CloseClientConnections()
+			srv.Close()
+		}()
+
+		t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-timeout-123456")
+		t.Setenv("ANTHROPIC_SMALL_FAST_MODEL", "claude-haiku-4-5")
+
+		pred := NewPredictor(srv.Client())
+		pred.timeout = 80 * time.Millisecond
+		req := SuggestionRequest{
+			CacheKey: "t-err|s1|1",
+			Engine:   "claude",
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "修复完成"},
+				{Role: "assistant", Text: "所有检查已通过，接下来推送分支吗？"},
+			},
+		}
+		if got := pred.Suggest(context.Background(), req); got != "" {
+			t.Fatalf("timed-out Suggest = %q, want empty", got)
+		}
+		if got := pred.Suggest(context.Background(), req); got != "" {
+			t.Fatalf("500 Suggest = %q, want empty", got)
+		}
+		if got := pred.Suggest(context.Background(), req); got != "推送分支并创建 PR" {
+			t.Fatalf("retry after timeout+500 = %q, want %q", got, "推送分支并创建 PR")
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("calls = %d, want 3", calls.Load())
+		}
+	})
+}
+
+func TestPredictorOverrideEndpointClearCacheListModelsAndTestEndpoint(t *testing.T) {
+	t.Run("OverrideEndpoint bypasses resolve and /v1/models while keeping thinking+fallback and non-cached errors", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var (
+			modelsHits   atomic.Int32
+			messagesHits atomic.Int32
+			mu           sync.Mutex
+			seenModels   []string
+			seenXAPIKey  string
+			seenBearer   string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				modelsHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"acme-flash-v1"}]}`))
+			case "/v1/messages":
+				n := messagesHits.Add(1)
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				if m, ok := payload["model"].(string); ok {
+					seenModels = append(seenModels, m)
+				}
+				seenXAPIKey = r.Header.Get("x-api-key")
+				seenBearer = r.Header.Get("Authorization")
+				mu.Unlock()
+				if _, withThinking := payload["thinking"]; withThinking {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"thinking not supported"}}`))
+					return
+				}
+				if n == 2 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"按这个方案继续实现"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ep, err := BuildCustomSuggestionEndpoint("anthropic", srv.URL, "flagship-pro-v1", "sk-override-key-9999")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ep.APIKey != "sk-override-key-9999" || ep.AuthToken != "sk-override-key-9999" {
+			t.Fatalf("anthropic custom endpoint must populate both APIKey and AuthToken: %+v", ep)
+		}
+
+		pred := NewPredictor(srv.Client())
+		req := SuggestionRequest{
+			CacheKey:         "t-ovr|s1|1|custom",
+			Engine:           "codex", // Even for codex, OverrideEndpoint wins!
+			OverrideEndpoint: &ep,
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "评估方案"},
+				{Role: "assistant", Text: "方案清晰，需要开始实现吗？"},
+			},
+		}
+		// First call: thinking 400 -> retry without thinking -> 502 (not cached!).
+		if got := pred.Suggest(context.Background(), req); got != "" {
+			t.Fatalf("502 call = %q, want empty", got)
+		}
+		// Second call: succeeds (no thinking because gateway cached noThinking, and 502 wasn't cached!).
+		if got := pred.Suggest(context.Background(), req); got != "按这个方案继续实现" {
+			t.Fatalf("retry after 502 = %q, want %q", got, "按这个方案继续实现")
+		}
+		// Third call hits LRU cache.
+		if got := pred.Suggest(context.Background(), req); got != "按这个方案继续实现" {
+			t.Fatalf("cached call = %q", got)
+		}
+		if modelsHits.Load() != 0 {
+			t.Fatalf("OverrideEndpoint must NOT probe /v1/models, got %d hits", modelsHits.Load())
+		}
+		if messagesHits.Load() != 3 {
+			t.Fatalf("messagesHits = %d, want 3 (400 thinking + 502 retry + 200 retry)", messagesHits.Load())
+		}
+		mu.Lock()
+		if seenXAPIKey != "sk-override-key-9999" || seenBearer != "Bearer sk-override-key-9999" {
+			t.Fatalf("headers = (x-api-key=%q, auth=%q)", seenXAPIKey, seenBearer)
+		}
+		for _, m := range seenModels {
+			if m != "flagship-pro-v1" {
+				t.Fatalf("OverrideEndpoint model = %q, want flagship-pro-v1", m)
+			}
+		}
+		mu.Unlock()
+
+		// ClearCache invalidates both LRU and gateway noThinking state.
+		pred.ClearCache()
+		if got := pred.Suggest(context.Background(), req); got != "按这个方案继续实现" {
+			t.Fatalf("after ClearCache = %q", got)
+		}
+		if messagesHits.Load() != 5 {
+			t.Fatalf("after ClearCache messagesHits = %d, want 5 (400 thinking again + 200 retry)", messagesHits.Load())
+		}
+	})
+
+	t.Run("ListModels sorts fast-tier first, blocks redirects, and redacts upstream errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ok/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[
+					{"id":"flagship-pro-v1"},
+					{"id":"team/acme-flash-v1"},
+					{"id":"acme-mini-v1"},
+					{"id":"text-embedding-3-small"},
+					{"id":"acme-flash-v1"},
+					{"id":"claude-haiku-4-5"},
+					{"id":"acme-flash-v1"}
+				]}`))
+			case "/redir/v1/models":
+				http.Redirect(w, r, "https://other.example.test/v1/models", http.StatusFound)
+			case "/err/v1/models":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"invalid key sk-leakedsecret1234567890"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		pred := NewPredictor(srv.Client())
+
+		epOK, err := BuildCustomSuggestionEndpoint("anthropic", srv.URL+"/ok", "", "sk-list-test-123456")
+		if err != nil {
+			t.Fatal(err)
+		}
+		models, rec, err := pred.ListModels(context.Background(), epOK, 2*time.Second)
+		if err != nil {
+			t.Fatalf("ListModels ok failed: %v", err)
+		}
+		want := []string{"claude-haiku-4-5", "acme-flash-v1", "team/acme-flash-v1", "acme-mini-v1", "flagship-pro-v1"}
+		if len(models) != len(want) || rec != "claude-haiku-4-5" {
+			t.Fatalf("ListModels = (%v, rec=%q), want (%v, claude-haiku-4-5)", models, rec, want)
+		}
+		for i := range want {
+			if models[i] != want[i] {
+				t.Fatalf("models[%d] = %q, want %q (all=%v)", i, models[i], want[i], models)
+			}
+		}
+
+		epRedir, _ := BuildCustomSuggestionEndpoint("anthropic", srv.URL+"/redir", "", "sk-list-test-123456")
+		if _, _, err := pred.ListModels(context.Background(), epRedir, 2*time.Second); err == nil || !strings.Contains(err.Error(), "302") {
+			t.Fatalf("redirect ListModels err = %v, want 302 refusal", err)
+		}
+
+		epErr, _ := BuildCustomSuggestionEndpoint("anthropic", srv.URL+"/err", "", "sk-list-test-123456")
+		_, _, err = pred.ListModels(context.Background(), epErr, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "sk-leakedsecret1234567890") {
+			t.Fatalf("401 ListModels err = %v, want redacted 401", err)
+		}
+	})
+
+	t.Run("TestEndpoint tests Anthropic and OpenAI endpoints cleanly", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/messages":
+				if r.Header.Get("x-api-key") != "sk-test-ant-1234" || r.Header.Get("Authorization") != "Bearer sk-test-ant-1234" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"先运行全部测试再提交"}]}`))
+			case "/v1/chat/completions":
+				if r.Header.Get("Authorization") != "Bearer sk-test-oai-1234" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Run all tests before committing"}}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		pred := NewPredictor(srv.Client())
+
+		epAnt, err := BuildCustomSuggestionEndpoint("anthropic", srv.URL, "acme-flash-v1", "sk-test-ant-1234")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ms, err := pred.TestEndpoint(context.Background(), epAnt)
+		if err != nil || got != "先运行全部测试再提交" || ms < 0 {
+			t.Fatalf("TestEndpoint anthropic = (%q, %d, %v)", got, ms, err)
+		}
+
+		epOAI, err := BuildCustomSuggestionEndpoint("openai", srv.URL, "acme-mini-v1", "sk-test-oai-1234")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ms, err = pred.TestEndpoint(context.Background(), epOAI)
+		if err != nil || got != "Run all tests before committing" || ms < 0 {
+			t.Fatalf("TestEndpoint openai = (%q, %d, %v)", got, ms, err)
+		}
+	})
+
+	t.Run("ValidateSuggestionBaseURL and CleanSuggestionBaseURL round-trip and reject unsafe URLs", func(t *testing.T) {
+		for _, bad := range []string{
+			"",
+			"ftp://gateway.example.test",
+			"https://user:pass@gateway.example.test",
+			"https://user@gateway.example.test",
+			"https:///v1",
+			"https://gateway.example.test/v1#frag",
+			"https://gateway.example.test/v1#",
+			"https://gateway.example.test/api?a=1#",
+			"https://gateway.example.test/.",
+			"https://gateway.example.test/v1/.",
+			"https://gateway.example.test/v1/./x",
+			"https://gateway.example.test/v1/%2e",
+			"https://gateway.example.test/v1/%2E/x",
+			"https://gateway.example.test/v1/../other",
+			"https://gateway.example.test/v1/%2e%2e/other",
+			"https://gateway.example.test/v1/..%2fother",
+		} {
+			if _, _, ok := ValidateSuggestionBaseURL(bad); ok {
+				t.Fatalf("ValidateSuggestionBaseURL(%q) = ok, want false", bad)
+			}
+		}
+		_, k1, ok1 := ValidateSuggestionBaseURL("https://GATEWAY.EXAMPLE.TEST:443/api/")
+		_, k2, ok2 := ValidateSuggestionBaseURL("https://gateway.example.test/api")
+		if !ok1 || !ok2 || k1 != k2 || k1 != "https://gateway.example.test/api" {
+			t.Fatalf("normalized keys = (%q, %v) vs (%q, %v)", k1, ok1, k2, ok2)
+		}
+
+		// Escaped '?' (%3F) in path must never collide with RawQuery '?' in normKey or endpoint URL.
+		_, kQuery, okQ := ValidateSuggestionBaseURL("https://gateway.example.test/api?tenant=good")
+		_, kEscQ, okEQ := ValidateSuggestionBaseURL("https://gateway.example.test/api%3Ftenant=good")
+		if !okQ || !okEQ || kQuery == kEscQ {
+			t.Fatalf("query vs escaped-query normKeys collided: (%q, %v) vs (%q, %v)", kQuery, okQ, kEscQ, okEQ)
+		}
+		epQuery, ok := BuildSuggestionEndpointURL("anthropic", "https://gateway.example.test/api?tenant=good")
+		if !ok || epQuery != "https://gateway.example.test/api/v1/messages?tenant=good" {
+			t.Fatalf("epQuery = (%q, %v)", epQuery, ok)
+		}
+		epEscQ, ok := BuildSuggestionEndpointURL("anthropic", "https://gateway.example.test/api%3Ftenant=good")
+		if !ok || epEscQ != "https://gateway.example.test/api%3Ftenant=good/v1/messages" {
+			t.Fatalf("epEscQ = (%q, %v)", epEscQ, ok)
+		}
+
+		// Double-encoded '..' and encoded '#' must not double-decode or inject fragments when parsed by net/http.
+		epDoubleDot, ok := BuildSuggestionEndpointURL("anthropic", "https://gateway.example.test/a/%252e%252e/b")
+		if !ok || epDoubleDot != "https://gateway.example.test/a/%252e%252e/b/v1/messages" {
+			t.Fatalf("epDoubleDot = (%q, %v)", epDoubleDot, ok)
+		}
+		reqDoubleDot, err := http.NewRequestWithContext(context.Background(), http.MethodPost, epDoubleDot, nil)
+		if err != nil || reqDoubleDot.URL.EscapedPath() != "/a/%252e%252e/b/v1/messages" || reqDoubleDot.URL.Path != "/a/%2e%2e/b/v1/messages" {
+			t.Fatalf("parsed double-dot req = (path=%q, escaped=%q, err=%v)", reqDoubleDot.URL.Path, reqDoubleDot.URL.EscapedPath(), err)
+		}
+
+		epEscHash, ok := BuildSuggestionEndpointURL("anthropic", "https://gateway.example.test/any-path%23")
+		if !ok || epEscHash != "https://gateway.example.test/any-path%23/v1/messages" {
+			t.Fatalf("epEscHash = (%q, %v)", epEscHash, ok)
+		}
+		reqEscHash, err := http.NewRequestWithContext(context.Background(), http.MethodPost, epEscHash, nil)
+		if err != nil || reqEscHash.URL.Fragment != "" || reqEscHash.URL.EscapedPath() != "/any-path%23/v1/messages" {
+			t.Fatalf("parsed escaped-hash req = (escaped=%q, frag=%q, err=%v)", reqEscHash.URL.EscapedPath(), reqEscHash.URL.Fragment, err)
+		}
+
+		// URL builders must clean paths consistently with ValidateSuggestionBaseURL even if invoked directly.
+		if got, ok := buildAnthropicMessagesURL("https://gateway.example.test/v1/."); !ok || got != "https://gateway.example.test/v1/messages" {
+			t.Fatalf("buildAnthropicMessagesURL(/v1/.) = (%q, %v)", got, ok)
+		}
+		if got, ok := buildOpenAIChatURL("https://gateway.example.test/."); !ok || got != "https://gateway.example.test/v1/chat/completions" {
+			t.Fatalf("buildOpenAIChatURL(/.) = (%q, %v)", got, ok)
+		}
+		if got, _, ok := modelsURLFromEndpoint("https://gateway.example.test/any-path%23/v1/messages"); !ok || got != "https://gateway.example.test/any-path%23/v1/models" {
+			t.Fatalf("modelsURLFromEndpoint(%%23) = (%q, %v)", got, ok)
+		}
+		if got, _, ok := modelsURLFromEndpoint("https://gateway.example.test/api%3Ftenant=good/v1/messages"); !ok || got != "https://gateway.example.test/api%3Ftenant=good/v1/models" {
+			t.Fatalf("modelsURLFromEndpoint(%%3F) = (%q, %v)", got, ok)
+		}
+
+		for _, tc := range []struct {
+			proto, endpoint, wantClean string
+		}{
+			{"anthropic", "https://gateway.example.test/v1/messages", "https://gateway.example.test"},
+			{"anthropic", "https://gateway.example.test/proxy/v1/messages", "https://gateway.example.test/proxy"},
+			{"anthropic", "https://gateway.example.test/api%3Ftenant=good/v1/messages", "https://gateway.example.test/api%3Ftenant=good"},
+			{"anthropic", "https://gateway.example.test/any-path%23/v1/messages", "https://gateway.example.test/any-path%23"},
+			{"openai", "https://gateway.example.test/v1/chat/completions", "https://gateway.example.test"},
+			{"openai", "https://gateway.example.test/proxy/v1/chat/completions", "https://gateway.example.test/proxy/v1"},
+			{"anthropic", "https://gateway.example.test/v1/v1/messages", "https://gateway.example.test/v1/v1/messages"},
+		} {
+			got := CleanSuggestionBaseURL(tc.proto, tc.endpoint)
+			if got != tc.wantClean {
+				t.Fatalf("CleanSuggestionBaseURL(%q, %q) = %q, want %q", tc.proto, tc.endpoint, got, tc.wantClean)
+			}
+			rebuilt, ok := BuildSuggestionEndpointURL(tc.proto, got)
+			if !ok || rebuilt != tc.endpoint {
+				t.Fatalf("round-trip (%q, %q) -> %q (ok=%v), want %q", tc.proto, got, rebuilt, ok, tc.endpoint)
+			}
+		}
+	})
+
+	t.Run("ListModels, doEndpointCall, and TestEndpoint redact literal endpoint APIKey and AuthToken", func(t *testing.T) {
+		uuidKey := "550e8400-e29b-41d4-a716-446655440000"
+		authTok := "tok-live-import-9f2a"
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/err/v1/models":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"unauthorized: ` + uuidKey + ` / ` + authTok + `"}}`))
+			case "/err/v1/messages":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"bad credential ` + uuidKey + ` and ` + authTok + `"}}`))
+			case "/echo/v1/messages":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Use key ` + uuidKey + ` now"}]}`))
+			case "/echo-tok/v1/messages":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Token ` + authTok + ` ok"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		pred := NewPredictor(srv.Client())
+		epErr := SuggestionEndpoint{
+			Kind:      "anthropic",
+			URL:       srv.URL + "/err/v1/messages",
+			Model:     "acme-flash-v1",
+			APIKey:    uuidKey,
+			AuthToken: authTok,
+		}
+
+		// ListModels 401 body must redact both UUID APIKey and single-case AuthToken.
+		_, _, err := pred.ListModels(context.Background(), epErr, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "[REDACTED]") ||
+			strings.Contains(err.Error(), uuidKey) || strings.Contains(err.Error(), authTok) {
+			t.Fatalf("ListModels 401 leaked secret: %v", err)
+		}
+
+		// TestEndpoint 401 body must redact both UUID APIKey and AuthToken.
+		_, _, err = pred.TestEndpoint(context.Background(), epErr)
+		if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "[REDACTED]") ||
+			strings.Contains(err.Error(), uuidKey) || strings.Contains(err.Error(), authTok) {
+			t.Fatalf("TestEndpoint 401 leaked secret: %v", err)
+		}
+
+		// TestEndpoint 200 echoing APIKey or AuthToken in suggestion text must reject it.
+		epEchoKey := epErr
+		epEchoKey.URL = srv.URL + "/echo/v1/messages"
+		got, _, err := pred.TestEndpoint(context.Background(), epEchoKey)
+		if err != nil || got != "" {
+			t.Fatalf("TestEndpoint echoing APIKey = (%q, %v), want empty", got, err)
+		}
+		epEchoTok := epErr
+		epEchoTok.URL = srv.URL + "/echo-tok/v1/messages"
+		got, _, err = pred.TestEndpoint(context.Background(), epEchoTok)
+		if err != nil || got != "" {
+			t.Fatalf("TestEndpoint echoing AuthToken = (%q, %v), want empty", got, err)
+		}
+
+		// Transport errors containing literal endpoint credentials must also be redacted.
+		leakClient := &http.Client{
+			Transport: suggestionRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("dial failed with %s and %s", uuidKey, authTok)
+			}),
+		}
+		leakPred := NewPredictor(leakClient)
+		_, _, err = leakPred.ListModels(context.Background(), epErr, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "[REDACTED]") ||
+			strings.Contains(err.Error(), uuidKey) || strings.Contains(err.Error(), authTok) {
+			t.Fatalf("ListModels transport error leaked secret: %v", err)
+		}
+		_, _, err = leakPred.TestEndpoint(context.Background(), epErr)
+		if err == nil || !strings.Contains(err.Error(), "[REDACTED]") ||
+			strings.Contains(err.Error(), uuidKey) || strings.Contains(err.Error(), authTok) {
+			t.Fatalf("TestEndpoint transport error leaked secret: %v", err)
+		}
+	})
+}
+
+type suggestionRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f suggestionRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+

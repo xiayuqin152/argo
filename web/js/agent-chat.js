@@ -7108,7 +7108,7 @@ export class AgentChat {
     this.ghostStintKey = stintKey;
     if (this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey) return;
     this.ghostSuggestion = '';
-    const delays = [180, 1100, 2500, 4600];
+    const delays = [60, 900, 2200, 4500];
     let attempt = 0;
     const context = this.sessionContext();
     const runProbe = () => {

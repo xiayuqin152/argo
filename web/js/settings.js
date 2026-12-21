@@ -59,6 +59,7 @@ import { termThemeRow } from './term-theme-settings.js';
 import { chatThemeById } from './chat-themes.js';
 import { chatThemeRow } from './chat-theme-settings.js';
 import { herdrCoreSettings } from './herdr-core-settings.js';
+import { replySuggestionSettings } from './reply-suggestion-settings.js';
 
 // Feature modules add groups to one category: fn() → Node (may fill itself
 // in later). Built once per page open, below the category's own rows.
@@ -66,6 +67,7 @@ const sections = [];
 export const addSettingsSection = (cat, fn) => { sections.push({ cat, fn }); };
 addSettingsSection('notify', notifyOutSettings);
 addSettingsSection('terminal', herdrCoreSettings);
+addSettingsSection('agent', replySuggestionSettings);
 // Feature modules may also add their own top-level category:
 // {id, label, render(box), after?, enabled?}; `after` is the category id it follows.
 export const settingsCategories = [];
@@ -217,6 +219,7 @@ export const SETTINGS_INDEX = [
   { cat: 'agent', sel: '.edit-confirm', label: 'Agent 改文件的确认', k: '确认 审批 权限 改动 编辑 diff' },
   { cat: 'agent', sel: '[data-key="workingEnterMode"]', label: '工作中按回车', k: '会话 聊天 输入 追问 排队 插话 enter queue steer' },
   { cat: 'agent', sel: '[data-key="autoManageCLI"]', label: '终端手敲 Claude / Codex 时自动托管', k: '自动托管 手敲 终端 原地 claude codex cli auto manage' },
+  { cat: 'agent', sel: '#reply-suggestion-h', label: '推荐回复', k: '推荐回复 预测 回复 补全 tab 灰字 快模型 网关 suggestion ghost' },
   { cat: 'agent', sel: '#team-roles-h', label: '团队角色', k: 'team role leader lead 分工 团队' },
   { cat: 'agent', sel: '#model-tiers-h', label: '模型档位', k: 'model tier 模型 能力 额度 不限量 速度 lead ld 自动调度 worker' },
   { cat: 'agent', sel: '#team-cli-h', label: 'Agent CLI', k: 'claude codex gemini cli 连通 测连通 隐藏 手动添加' },
