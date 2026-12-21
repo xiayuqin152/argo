@@ -121,6 +121,7 @@ export class MarkdownDocument {
     this.ast = ast;
     this._patchCache = new WeakMap();
     this._canonicalCache = new WeakMap();
+    this._patchUsedCanonical = new WeakSet();
     this._hasSourceBlock = new WeakSet();
     const nodes = ast.children.map((n) => this.convert(n));
     this.doc = richSchema.node('doc', null, nodes.length ? nodes : [richSchema.node('paragraph')]);
@@ -199,7 +200,10 @@ export class MarkdownDocument {
           if (prefixed) return raw();
           return this.remember(a, 'paragraph', {}, this.inline(a.children));
         }
-        case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
+        case 'heading': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
+          return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
+        }
         case 'blockquote': {
           const content = blocks();
           return content.some((n) => this._hasSourceBlock.has(n)) ? raw() : this.remember(a, 'blockquote', {}, content);
@@ -290,6 +294,7 @@ export class MarkdownDocument {
         // keep that item's original marker even when its body is reserialized.
         const own = /^(\d+[.)]|[-*+])([ \t]+)/.exec(this.source.slice(ir.start, ir.end));
         if (own) value = value.replace(/^(\d+[.)]|[-*+])([ \t]+)/, own[0]);
+        if (indent && this._patchUsedCanonical.has(item)) value = value.replace(/\r?\n/g, this.eol + indent);
       } else {
         const nextMarker = /^\d/.test(style) ? `${(node.attrs.order || 1) + i}${style.at(-1)}` : style;
         value = this.canonical(item).replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextMarker + (marker?.[2] || ' '));
@@ -303,7 +308,7 @@ export class MarkdownDocument {
     const oldRows = children(r.node), headerRecord = this.records.get(oldRows[0].attrs.origin);
     const afterHeader = this.source.slice(headerRecord.end, r.end);
     const match = /^(\r\n|\n|\r)([^\r\n]+)(\r\n|\n|\r)?/.exec(afterHeader);
-    if (!match) return this.canonical(node);
+    if (!match) { this._patchUsedCanonical.add(node); return this.canonical(node); }
     const delimiter = match[2], parts = delimiter.split('|');
     const left = /^\s*$/.test(parts[0]) ? parts.shift() + '|' : '';
     const right = /^\s*$/.test(parts.at(-1)) ? '|' + parts.pop() : '';
@@ -339,8 +344,11 @@ export class MarkdownDocument {
     return rowText(rows[0]) + match[1] + rule + (rows.length > 1 ? (match[3] || this.eol) + rows.slice(1).map(rowText).join(this.eol) : '');
   }
   patchInline(node, r) {
-    if (node.type.name === 'heading' && !r.ast.children?.length) return this.canonical(node);
     const inline = node.isTextblock ? node : node.firstChild;
+    if (node.type.name === 'heading' && (!r.ast.children?.length || !inline.content.size)) {
+      this._patchUsedCanonical.add(node);
+      return this.canonical(node);
+    }
     const previous = r.node.isTextblock ? r.node : r.node.firstChild;
     const start = previous.content.findDiffStart(inline.content);
     const end = previous.content.findDiffEnd(inline.content);
@@ -392,7 +400,7 @@ export class MarkdownDocument {
   }
   _patch(node) {
     const r = this.records.get(node.attrs.origin);
-    if (!r || node.type !== r.node.type) return this.canonical(node);
+    if (!r || node.type !== r.node.type) { this._patchUsedCanonical.add(node); return this.canonical(node); }
     const original = this.source.slice(r.start, r.end);
     if (node.eq(r.node)) return original;
     if (node.type.name === 'source_block') return node.textContent;
@@ -421,7 +429,12 @@ export class MarkdownDocument {
       let at = r.start, out = '';
       for (const child of now) {
         const cr = this.records.get(child.attrs.origin);
-        out += this.source.slice(at, cr.start) + this.patch(child); at = cr.end;
+        const childText = this.patch(child);
+        if (this._patchUsedCanonical.has(child) && cr.ast.position.start.column > 1 && childText.includes('\n')) {
+          this._patchUsedCanonical.add(node);
+          return this.canonical(node);
+        }
+        out += this.source.slice(at, cr.start) + childText; at = cr.end;
       }
       out += this.source.slice(at, r.end);
       if (taskOnly && node.attrs.checked !== r.node.attrs.checked) {
@@ -432,6 +445,7 @@ export class MarkdownDocument {
       }
       return out;
     }
+    this._patchUsedCanonical.add(node);
     return this.canonical(node);
   }
   serialize(doc = this.doc) {

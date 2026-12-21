@@ -318,5 +318,25 @@ test('Markdown round trips and local editing', async (t) => {
     assert.equal(bqModel.doc.firstChild.type.name, 'source_block');
     const editedAfter = bqModel.serialize(replaceText(bqModel, 'After', 'After edited'));
     assert.equal(editedAfter, '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter edited\n');
+
+    // Clearing a Setext heading (`Title\n=====` or `Sub\n-----`) serializes as an empty ATX heading rather than orphaned `=====` or `-----`.
+    for (const [src, want] of [['Title\n=====\n\nBody\n', '#\n\nBody\n'], ['Sub\n-----\n\nBody\n', '##\n\nBody\n']]) {
+      const sm = parseRichMarkdown(src);
+      const hNode = sm.doc.firstChild;
+      const clearedDoc = sm.doc.copy(Fragment.fromArray([hNode.type.create(hNode.attrs, null), sm.doc.lastChild]));
+      assert.equal(sm.serialize(clearedDoc), want);
+    }
+
+    // Structural child edits inside a nested blockquote (`> > a\n> > b` adding a paragraph) preserve outer `> ` prefixes across all lines.
+    const nestedBqSrc = '> > line1\n>\n> tail\n';
+    const nestedBqModel = parseRichMarkdown(nestedBqSrc);
+    const outerBq = nestedBqModel.doc.firstChild;
+    const innerBq = outerBq.firstChild;
+    const expandedInner = innerBq.copy(Fragment.fromArray([innerBq.firstChild, richSchema.node('paragraph', null, richSchema.text('line2'))]));
+    const expandedOuter = outerBq.copy(Fragment.fromArray([expandedInner, outerBq.lastChild]));
+    const nestedOut = nestedBqModel.serialize(nestedBqModel.doc.copy(Fragment.from(expandedOuter)));
+    const reparsedNested = parseRichMarkdown(nestedOut);
+    assert.equal(reparsedNested.doc.childCount, 1, `all lines must remain inside outer blockquote: ${nestedOut}`);
+    assert.equal(reparsedNested.doc.firstChild.type.name, 'blockquote');
   });
 });
