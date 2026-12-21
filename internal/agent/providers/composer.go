@@ -1258,6 +1258,10 @@ const (
 	// ("Switch model?" / "Yes, switch to <model>" focused / "No, go back"),
 	// safe to confirm with Enter after an explicit user-initiated model switch.
 	ModelSwitchPromptConfirmCache
+	// ModelSwitchPromptConfirmCacheYN is Claude Code's screen-reader mode
+	// cache-invalidation prompt ("y. Yes, switch to <model>" / "n. No, go back"
+	// / "Enter y/n:"), confirmed with "y\r".
+	ModelSwitchPromptConfirmCacheYN
 	// ModelSwitchPromptHookAsk is a PreModelSwitch hook explicitly asking for
 	// user confirmation; never bypassed automatically.
 	ModelSwitchPromptHookAsk
@@ -1265,6 +1269,90 @@ const (
 	// never confirmed automatically.
 	ModelSwitchPromptConsent
 )
+
+const (
+	nbspRune        = rune(0x00a0)
+	dialogTrimChars = " \t" + string(nbspRune) + "│┃"
+)
+
+func normalizeDialogLine(line string) string {
+	return strings.Join(strings.Fields(strings.Trim(line, dialogTrimChars)), " ")
+}
+
+func isModelSwitchReceipt(norm string) bool {
+	return containsFoldASCII(norm, "set model to") || containsFoldASCII(norm, "kept model")
+}
+
+func hasModelSwitchCacheNotice(text string) bool {
+	return containsFoldASCII(text, "cached for the current") ||
+		containsFoldASCII(text, "slower and use more tokens") ||
+		containsFoldASCII(text, "full history gets re-read")
+}
+
+func hasModelSwitchConfirmFooter(text string) bool {
+	return containsFoldASCII(text, "enter to confirm") ||
+		containsFoldASCII(text, "esc to cancel") ||
+		containsFoldASCII(text, "not answered yet") ||
+		containsFoldASCII(text, "enter y/n:")
+}
+
+func hasYNChoice(norm string, key byte, phrase string) bool {
+	rest := norm
+	if r, size := utf8.DecodeRuneInString(rest); size > 0 && (strings.ContainsRune(selectionMarks, r) || r == '>') {
+		rest = strings.TrimSpace(rest[size:])
+	}
+	prefix := string([]byte{key, '.', ' '}) + phrase
+	return len(rest) >= len(prefix) && equalFoldASCII(rest[:len(prefix)], prefix)
+}
+
+func hasClaudeUnnumberedSelectionRow(line string) bool {
+	trimmed := strings.TrimLeft(line, dialogTrimChars)
+	r, size := utf8.DecodeRuneInString(trimmed)
+	if size == 0 || (r != '❯' && r != '>') {
+		return false
+	}
+	rest := trimmed[size:]
+	if rest == "" {
+		return false
+	}
+	nr, _ := utf8.DecodeRuneInString(rest)
+	if nr != ' ' && nr != '\t' && nr != nbspRune {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return rest != "" && !numberedChoice(rest)
+}
+
+func hasAdjacentIndentedOption(lines []string, idx, winStart, lastNonBlank int) bool {
+	base := leadingDialogIndent(lines[idx])
+	for _, neighbor := range []int{idx - 1, idx + 1} {
+		if neighbor < winStart || neighbor > lastNonBlank {
+			continue
+		}
+		raw := lines[neighbor]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedBorder(raw) || isClaudeTranscriptRow(raw, trimmed) {
+			continue
+		}
+		if leadingDialogIndent(raw) >= base+2 {
+			return true
+		}
+	}
+	return false
+}
+
+func leadingDialogIndent(raw string) int {
+	n := 0
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if r != ' ' && r != nbspRune {
+			break
+		}
+		n++
+		i += size
+	}
+	return n
+}
 
 // ClaudeModelSwitchPrompt inspects the active bottom dialog on a Claude Code
 // screen to distinguish the cache re-read confirmation dialog from hook asks,
@@ -1281,76 +1369,167 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 	if lastNonBlank < 0 {
 		return ModelSwitchPromptNone
 	}
-	winStart := max(0, lastNonBlank-22)
+	winStart := max(0, lastNonBlank-30)
 
 	// Locate the last "Switch model?" heading inside the bottom window.
 	titleIdx := -1
 	for i := lastNonBlank; i >= winStart; i-- {
-		if containsFoldASCII(lines[i], "switch model?") {
+		if containsFoldASCII(normalizeDialogLine(lines[i]), "switch model?") {
 			titleIdx = i
 			break
 		}
 	}
 	if titleIdx < 0 {
 		// Check for Claude Code's usage-credits consent dialog when switching to
-		// an overage/credits-gated model.
-		hasCredits, hasChoice := false, false
+		// an overage/credits-gated model (including Kxn hideIndexes:true menus
+		// and Ph.drops() "Not answered yet" footers).
+		var winParts []string
+		hasCredits, hasChoice, hasReceiptAfterCredits := false, false, false
+		unnumberedIdx := -1
 		for i := winStart; i <= lastNonBlank; i++ {
-			if containsFoldASCII(lines[i], "usage credits") {
+			line := lines[i]
+			norm := normalizeDialogLine(line)
+			if norm != "" {
+				winParts = append(winParts, norm)
+			}
+			if containsFoldASCII(norm, "usage credits") {
 				hasCredits = true
 			}
-			if isSelectionChoiceRow(lines[i]) || containsFoldASCII(lines[i], "enter to confirm") {
+			if hasCredits && isModelSwitchReceipt(norm) {
+				hasReceiptAfterCredits = true
+			}
+			if isSelectionChoiceRow(line) ||
+				containsFoldASCII(norm, "enter to confirm") ||
+				containsFoldASCII(norm, "not answered yet") {
+				hasChoice = true
+			}
+			if hasClaudeUnnumberedSelectionRow(line) && !(i > 0 && isTopBoxBorder(lines[i-1])) {
+				unnumberedIdx = i
+			}
+		}
+		joinedWin := strings.Join(winParts, " ")
+		if !hasCredits && containsFoldASCII(joinedWin, "usage credits") {
+			hasCredits = true
+			if isModelSwitchReceipt(joinedWin) {
+				hasReceiptAfterCredits = true
+			}
+		}
+		if !hasChoice && (containsFoldASCII(joinedWin, "enter to confirm") || containsFoldASCII(joinedWin, "not answered yet")) {
+			hasChoice = true
+		}
+		if !hasChoice && unnumberedIdx >= 0 {
+			if !inputBoxBelow(lines[unnumberedIdx+1:]) || hasAdjacentIndentedOption(lines, unnumberedIdx, winStart, lastNonBlank) {
 				hasChoice = true
 			}
 		}
-		if hasCredits && hasChoice {
+		if hasCredits && hasChoice && !hasReceiptAfterCredits {
 			return ModelSwitchPromptConsent
 		}
 		return ModelSwitchPromptNone
 	}
 
-	// Only inspect lines from the dialog heading down to the bottom of the screen.
-	var hasYes, yesFocused, hasNo, noFocused, hasHookAsk, hasCredits, hasCacheNotice, hasConfirmFooter bool
+	// Any model-switch receipt after titleIdx means the dialog was already
+	// answered and is now stale scrollback.
+	var tailParts []string
+	for i := titleIdx + 1; i <= lastNonBlank; i++ {
+		if norm := normalizeDialogLine(lines[i]); norm != "" {
+			if isModelSwitchReceipt(norm) {
+				return ModelSwitchPromptNone
+			}
+			tailParts = append(tailParts, norm)
+		}
+	}
+	if isModelSwitchReceipt(strings.Join(tailParts, " ")) {
+		return ModelSwitchPromptNone
+	}
+
+	// Only inspect lines from the dialog heading down to the bottom of the screen
+	// (stopping at an active hidesPrompt:false composer box below the footer).
+	var hasYes, yesFocused, hasNo, noFocused bool
+	var hasYNYes, hasYNNo, hasYNPrompt bool
+	var hasHookAsk, hasCredits, hasCacheNotice, hasConfirmFooter bool
+	var dialogParts []string
 	for i := titleIdx; i <= lastNonBlank; i++ {
 		line := lines[i]
-		trimmed := strings.TrimSpace(line)
-		// If an empty prompt row appears below the choices, the dialog is stale scrollback.
-		if i > titleIdx && hasYes && hasNo && promptRow("❯", line) {
+		norm := normalizeDialogLine(line)
+		// If a prompt row appears below the choices, treat it as stale scrollback
+		// unless an explicit active dialog footer already appeared at or above the
+		// prompt box (hidesPrompt: false mid-turn or fullscreen footer).
+		if i > titleIdx && hasYes && hasNo && promptRow("❯>", strings.TrimLeft(line, dialogTrimChars)) {
+			if !hasConfirmFooter && !hasModelSwitchConfirmFooter(strings.Join(dialogParts, " ")) {
+				return ModelSwitchPromptNone
+			}
+			break
+		}
+		if containsFoldASCII(norm, "do you want to") || containsFoldASCII(norm, "allow execution") || containsFoldASCII(norm, "allow once") {
 			return ModelSwitchPromptNone
 		}
-		if containsFoldASCII(trimmed, "do you want to") || containsFoldASCII(trimmed, "allow execution") || containsFoldASCII(trimmed, "allow once") {
-			return ModelSwitchPromptNone
-		}
-		if containsFoldASCII(trimmed, "premodelswitch") {
+		if containsFoldASCII(norm, "premodelswitch") {
 			hasHookAsk = true
 		}
-		if containsFoldASCII(trimmed, "usage credits") {
+		if containsFoldASCII(norm, "usage credits") {
 			hasCredits = true
 		}
-		if containsFoldASCII(trimmed, "cached for the current") || containsFoldASCII(trimmed, "slower and use more tokens") || containsFoldASCII(trimmed, "full history gets re-read") {
+		if hasModelSwitchCacheNotice(norm) {
 			hasCacheNotice = true
 		}
-		if containsFoldASCII(trimmed, "enter to confirm") || containsFoldASCII(trimmed, "esc to cancel") {
+		if hasModelSwitchConfirmFooter(norm) {
 			hasConfirmFooter = true
 		}
-		if containsFoldASCII(trimmed, "yes, switch to") {
+		if containsFoldASCII(norm, "enter y/n:") {
+			hasYNPrompt = true
+			hasConfirmFooter = true
+		}
+		if hasYNChoice(norm, 'y', "yes, switch to") {
+			hasYNYes = true
+		}
+		if hasYNChoice(norm, 'n', "no, go back") {
+			hasYNNo = true
+		}
+		if containsFoldASCII(norm, "yes, switch to") {
 			hasYes = true
 			if hasLeadingSelectionMark(line) {
 				yesFocused = true
 			}
 		}
-		if containsFoldASCII(trimmed, "no, go back") {
+		if containsFoldASCII(norm, "no, go back") {
 			hasNo = true
 			if hasLeadingSelectionMark(line) {
 				noFocused = true
 			}
 		}
+		if norm != "" && !isTopBoxBorder(line) && !isBoxBorder(line) {
+			dialogParts = append(dialogParts, norm)
+		}
+	}
+	joined := strings.Join(dialogParts, " ")
+	if containsFoldASCII(joined, "do you want to") || containsFoldASCII(joined, "allow execution") || containsFoldASCII(joined, "allow once") {
+		return ModelSwitchPromptNone
+	}
+	if containsFoldASCII(joined, "premodelswitch") {
+		hasHookAsk = true
+	}
+	if containsFoldASCII(joined, "usage credits") {
+		hasCredits = true
+	}
+	if hasModelSwitchCacheNotice(joined) {
+		hasCacheNotice = true
+	}
+	if hasModelSwitchConfirmFooter(joined) {
+		hasConfirmFooter = true
+	}
+	if containsFoldASCII(joined, "enter y/n:") {
+		hasYNPrompt = true
+		hasConfirmFooter = true
 	}
 	if hasCredits {
 		return ModelSwitchPromptConsent
 	}
 	if hasHookAsk && (hasYes || hasNo) {
 		return ModelSwitchPromptHookAsk
+	}
+	if hasYNYes && hasYNNo && hasYNPrompt && !noFocused {
+		return ModelSwitchPromptConfirmCacheYN
 	}
 	if hasYes && hasNo && yesFocused && !noFocused && (hasCacheNotice || hasConfirmFooter) {
 		return ModelSwitchPromptConfirmCache
@@ -1359,9 +1538,23 @@ func ClaudeModelSwitchPrompt(lines []string) ModelSwitchPromptKind {
 }
 
 func hasLeadingSelectionMark(line string) bool {
-	trimmed := strings.TrimLeft(line, " \t│┃")
+	trimmed := strings.TrimLeft(line, dialogTrimChars)
 	r, size := utf8.DecodeRuneInString(trimmed)
-	return size > 0 && strings.ContainsRune(selectionMarks, r)
+	if size == 0 {
+		return false
+	}
+	if strings.ContainsRune(selectionMarks, r) {
+		return true
+	}
+	if r == '>' {
+		rest := trimmed[size:]
+		if rest == "" {
+			return false
+		}
+		nr, _ := utf8.DecodeRuneInString(rest)
+		return nr == ' ' || nr == '\t' || nr == nbspRune || (nr >= '0' && nr <= '9')
+	}
+	return false
 }
 
 func isGeminiTopEdge(line string) bool {

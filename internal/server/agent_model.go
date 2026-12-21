@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -15,14 +16,58 @@ import (
 	"loom/internal/ptyd"
 )
 
-// modelSwitchWait is how long POST /api/agents/{run}/model and
-// POST /api/terminals/{id}/model wait for Claude Code's answer to `/model <id>`,
-// which checks the model with one API call first; tests shorten it.
-var modelSwitchWait = 30 * time.Second
+var (
+	// modelSwitchWait is how long POST /api/agents/{run}/model and
+	// POST /api/terminals/{id}/model wait for Claude Code's answer to `/model <id>`,
+	// which checks the model with one API call first; tests shorten it.
+	modelSwitchWait = 30 * time.Second
 
-// modelSwitchScreen reads the terminal's live screen while waiting for a Claude
-// Code `/model <id>` switch to complete; replaceable in tests.
-var modelSwitchScreen = (*ptyd.Client).ScreenContext
+	// modelSwitchConfirmDelay waits past Claude Code 2.1.332's 700ms Ph.drops()
+	// early-key guard (measured from both /model submit and dialog first frame)
+	// before sending the first confirmation key.
+	modelSwitchConfirmDelay = 820 * time.Millisecond
+
+	// modelSwitchConfirmRetryDelay waits past Claude Code 2.1.332's extended
+	// 1000ms Ph.drops() quiet window before issuing one bounded retry with the
+	// same confirmation key if the cache dialog is still open.
+	modelSwitchConfirmRetryDelay = 1150 * time.Millisecond
+
+	// queuedModelSwitchWait bounds the background helper that auto-confirms and
+	// syncs queued Claude `/model <id>` switches after turn completion.
+	queuedModelSwitchWait = 8 * time.Second
+)
+
+var (
+	defaultModelSwitchScreen = (*ptyd.Client).ScreenContext
+	// modelSwitchScreen reads the terminal's live screen while waiting for a Claude
+	// Code `/model <id>` switch to complete; replaceable in tests.
+	modelSwitchScreen = defaultModelSwitchScreen
+)
+
+func effectiveModelSwitchConfirmDelaysFor(wait time.Duration) (confirmDelay, retryDelay time.Duration) {
+	confirmDelay = modelSwitchConfirmDelay
+	retryDelay = modelSwitchConfirmRetryDelay
+	if wait < 3*time.Second {
+		if scaled := wait / 6; scaled < confirmDelay {
+			confirmDelay = scaled
+		}
+		if scaled := wait / 4; scaled < retryDelay {
+			retryDelay = scaled
+		}
+	}
+	if confirmDelay < 0 {
+		confirmDelay = 0
+	}
+	if retryDelay < 0 {
+		retryDelay = 0
+	}
+	return confirmDelay, retryDelay
+}
+
+func isDefaultModelSwitchScreen() bool {
+	return modelSwitchScreen != nil &&
+		reflect.ValueOf(modelSwitchScreen).Pointer() == reflect.ValueOf(defaultModelSwitchScreen).Pointer()
+}
 
 // modelSwitch is the answer of POST /api/agents/{run}/model and
 // POST /api/terminals/{id}/model.
@@ -218,6 +263,9 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	command.submittedAt = deliverRes.submittedAt
+	if command.submittedAt.IsZero() {
+		command.submittedAt = time.Now()
+	}
 	out, ok, cancelled := s.waitModelSwitch(r, deliverRes.terminalID, command)
 	if cancelled {
 		keepAttempt(w)
@@ -236,21 +284,7 @@ func (s *Server) switchManagedClaudeModel(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, modelSwitch{Message: out})
 		return
 	}
-	if err := s.WithManifest(run, func() error {
-		cur, err := store.Manifest(run)
-		if err != nil {
-			return err
-		}
-		if !command.matchesRun(cur) {
-			return errWakeOrigin
-		}
-		updated, err := providers.WithModel(cur.Profile, id)
-		if err != nil {
-			return err
-		}
-		cur.Profile = updated
-		return store.Write(run, "manifest.json", cur)
-	}); err != nil {
+	if err := s.syncManagedClaudeModel(run, id, command); err != nil {
 		if errors.Is(err, errWakeOrigin) {
 			writeJSON(w, http.StatusOK, modelSwitch{Message: modelSwitchMoved})
 			return
@@ -372,6 +406,9 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 		writeTerminalInputErr(w, r, err)
 		return
 	}
+	if command.submittedAt.IsZero() {
+		command.submittedAt = time.Now()
+	}
 	out, ok, cancelled := s.waitModelSwitch(r, termID, command)
 	if cancelled {
 		keepAttempt(w)
@@ -393,13 +430,35 @@ func (s *Server) terminalModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, modelSwitch{Switched: true, Model: id, Message: out})
 }
 
+func (s *Server) syncManagedClaudeModel(run, id string, command modelSwitchTarget) error {
+	return s.WithManifest(run, func() error {
+		cur, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		if !command.matchesRun(cur) {
+			return errWakeOrigin
+		}
+		updated, err := providers.WithModel(cur.Profile, id)
+		if err != nil {
+			return err
+		}
+		cur.Profile = updated
+		return store.Write(run, "manifest.json", cur)
+	})
+}
+
 func (s *Server) waitModelSwitch(r *http.Request, termID string, command modelSwitchTarget) (out string, ok, cancelled bool) {
+	return s.waitModelSwitchContext(r.Context(), termID, command, modelSwitchWait)
+}
+
+func (s *Server) waitModelSwitchContext(ctx context.Context, termID string, command modelSwitchTarget, wait time.Duration) (out string, ok, cancelled bool) {
 	// Claude timestamps output to the millisecond and can write it before
 	// the terminal acknowledges Enter.
 	since := command.submittedAt.Truncate(time.Millisecond).Add(-time.Nanosecond)
-	ctx := r.Context()
+	confirmer := newModelSwitchConfirmer(s, termID, command, wait)
 	var recorded bool
-	out, ok, cancelled = waitClaudeModelOutput(r, func() (string, bool) {
+	out, ok, cancelled = waitClaudeModelOutputContext(ctx, wait, func() (string, bool) {
 		if !command.matchesRecord(command.path) {
 			return modelSwitchMoved, true
 		}
@@ -416,9 +475,9 @@ func (s *Server) waitModelSwitch(r *http.Request, termID string, command modelSw
 		recorded = true
 		return text, true
 	}, func(allowConfirm bool) (string, bool) {
-		return s.confirmClaudeModelSwitch(ctx, termID, command, allowConfirm)
+		return confirmer.step(ctx, allowConfirm)
 	})
-	if run := command.origin.Run; run != "" && recorded && !cancelled {
+	if run := command.origin.Run; run != "" && recorded && !cancelled && s.queue != nil {
 		if err := s.queue.ackCommand(command); err != nil {
 			if errors.Is(err, errWakeOrigin) {
 				return modelSwitchMoved, true, false
@@ -429,33 +488,126 @@ func (s *Server) waitModelSwitch(r *http.Request, termID string, command modelSw
 	return out, ok, cancelled
 }
 
+func modelSwitchPromptNotice(kind providers.ModelSwitchPromptKind) string {
+	switch kind {
+	case providers.ModelSwitchPromptHookAsk:
+		return "PreModelSwitch hook 需要确认，请在终端中完成模型切换"
+	case providers.ModelSwitchPromptConsent:
+		return "目标模型需要确认计费或额度授权，请在终端中完成确认"
+	}
+	return ""
+}
+
+func modelSwitchConfirmKey(kind providers.ModelSwitchPromptKind) ([]byte, bool) {
+	switch kind {
+	case providers.ModelSwitchPromptConfirmCache:
+		return []byte("\r"), true
+	case providers.ModelSwitchPromptConfirmCacheYN:
+		return []byte("y\r"), true
+	default:
+		return nil, false
+	}
+}
+
+func (s *Server) readModelSwitchScreen(ctx context.Context, termID string, allowRepaint bool) (ptyd.Screen, error) {
+	sc, err := modelSwitchScreen(s.PTY, ctx, termID)
+	if err != nil {
+		return sc, err
+	}
+	if allowRepaint && isDefaultModelSwitchScreen() &&
+		providers.ClaudeModelSwitchPrompt(sc.Lines) == providers.ModelSwitchPromptNone &&
+		screenNeedsRepaint("claude", sc) {
+		if fresh, ok := s.repaintAndRescreenContext(ctx, termID, sc); ok {
+			sc = fresh
+		}
+	}
+	return sc, nil
+}
+
+type modelSwitchConfirmer struct {
+	s                 *Server
+	termID            string
+	command           modelSwitchTarget
+	confirmDelay      time.Duration
+	promptFirstSeenAt time.Time
+	confirmCount      int
+}
+
+func newModelSwitchConfirmer(s *Server, termID string, command modelSwitchTarget, wait time.Duration) *modelSwitchConfirmer {
+	confirmDelay, _ := effectiveModelSwitchConfirmDelaysFor(wait)
+	return &modelSwitchConfirmer{
+		s:            s,
+		termID:       termID,
+		command:      command,
+		confirmDelay: confirmDelay,
+	}
+}
+
+func (c *modelSwitchConfirmer) step(ctx context.Context, allowConfirm bool) (blockedMsg string, confirmed bool) {
+	if c.s == nil || c.s.PTY == nil || c.termID == "" {
+		return "", false
+	}
+	sc, err := c.s.readModelSwitchScreen(ctx, c.termID, true)
+	if err != nil {
+		return "", false
+	}
+	kind := providers.ClaudeModelSwitchPrompt(sc.Lines)
+	if msg := modelSwitchPromptNotice(kind); msg != "" {
+		return msg, false
+	}
+	if _, ok := modelSwitchConfirmKey(kind); !ok {
+		if c.confirmCount == 0 {
+			c.promptFirstSeenAt = time.Time{}
+		}
+		return "", false
+	}
+	if c.promptFirstSeenAt.IsZero() {
+		c.promptFirstSeenAt = time.Now()
+	}
+	if !allowConfirm {
+		return "", false
+	}
+	if c.confirmCount == 0 {
+		anchor := maxTime(c.command.submittedAt, c.promptFirstSeenAt)
+		if time.Since(anchor) < c.confirmDelay {
+			return "", false
+		}
+	}
+	blockedMsg, confirmed = c.s.sendClaudeModelSwitchConfirm(ctx, c.termID, c.command, kind)
+	if confirmed {
+		c.confirmCount++
+	}
+	return blockedMsg, confirmed
+}
+
 // confirmClaudeModelSwitch checks whether Claude Code opened its mid-session
 // "Switch model?" cache-invalidation dialog after `/model <id>` was submitted,
-// and confirms the focused "Yes, switch to <model>" option with a single Enter
-// under lockSubmit when allowConfirm is true. PreModelSwitch hook asks and
-// billing consent prompts are never auto-confirmed; instead they fail fast
-// with a clear message both before and after cache confirmation.
+// and confirms the focused "Yes, switch to <model>" option under lockSubmit
+// when allowConfirm is true. PreModelSwitch hook asks and billing consent
+// prompts are never auto-confirmed; instead they fail fast with a clear
+// message both before and after cache confirmation.
 func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, command modelSwitchTarget, allowConfirm bool) (blockedMsg string, confirmed bool) {
 	if s == nil || s.PTY == nil || termID == "" {
 		return "", false
 	}
-	checkPrompt := func() error {
-		sc, err := modelSwitchScreen(s.PTY, ctx, termID)
-		if err != nil {
-			return err
-		}
-		switch providers.ClaudeModelSwitchPrompt(sc.Lines) {
-		case providers.ModelSwitchPromptHookAsk:
-			blockedMsg = "PreModelSwitch hook 需要确认，请在终端中完成模型切换"
-		case providers.ModelSwitchPromptConsent:
-			blockedMsg = "目标模型需要确认计费或额度授权，请在终端中完成确认"
-		case providers.ModelSwitchPromptConfirmCache:
-			return nil
-		}
-		return errAgentWaiting
+	sc, err := s.readModelSwitchScreen(ctx, termID, true)
+	if err != nil {
+		return "", false
 	}
-	if checkPrompt() != nil || !allowConfirm {
-		return blockedMsg, false
+	kind := providers.ClaudeModelSwitchPrompt(sc.Lines)
+	if msg := modelSwitchPromptNotice(kind); msg != "" {
+		return msg, false
+	}
+	if _, ok := modelSwitchConfirmKey(kind); !ok || !allowConfirm {
+		return "", false
+	}
+	return s.sendClaudeModelSwitchConfirm(ctx, termID, command, kind)
+}
+
+func (s *Server) sendClaudeModelSwitchConfirm(ctx context.Context, termID string, command modelSwitchTarget, wantKind providers.ModelSwitchPromptKind) (blockedMsg string, confirmed bool) {
+	key, ok := modelSwitchConfirmKey(wantKind)
+	if !ok {
+		return "", false
 	}
 	unlock, err := s.lockSubmitContext(ctx, termID)
 	if err != nil {
@@ -466,13 +618,28 @@ func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, co
 	if err != nil || !info.Alive {
 		return "", false
 	}
+	checkPrompt := func() error {
+		sc, err := s.readModelSwitchScreen(ctx, termID, false)
+		if err != nil {
+			return err
+		}
+		kind := providers.ClaudeModelSwitchPrompt(sc.Lines)
+		if msg := modelSwitchPromptNotice(kind); msg != "" {
+			blockedMsg = msg
+			return errAgentWaiting
+		}
+		if kind == wantKind {
+			return nil
+		}
+		return errAgentWaiting
+	}
 	check := func() error {
 		return s.verifyModelSource(ctx, info, command, checkPrompt)
 	}
 	if command.origin.Run != "" {
-		err = s.writeAgentChecked(ctx, info, []byte("\r"), true, check)
+		err = s.writeAgentChecked(ctx, info, key, true, check)
 	} else {
-		err = s.writeOriginChecked(ctx, termID, []byte("\r"), true, check)
+		err = s.writeOriginChecked(ctx, termID, key, true, check)
 	}
 	if err != nil {
 		// The dialog may be gone by the next poll. Never press Enter
@@ -486,34 +653,49 @@ func (s *Server) confirmClaudeModelSwitch(ctx context.Context, termID string, co
 }
 
 func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm func(allowConfirm bool) (string, bool)) (out string, ok bool, cancelled bool) {
-	deadline := time.Now().Add(modelSwitchWait)
+	return waitClaudeModelOutputContext(r.Context(), modelSwitchWait, poll, confirm)
+}
+
+func waitClaudeModelOutputContext(ctx context.Context, wait time.Duration, poll func() (string, bool), confirm func(allowConfirm bool) (string, bool)) (out string, ok bool, cancelled bool) {
+	deadline := time.Now().Add(wait)
+	_, retryDelay := effectiveModelSwitchConfirmDelaysFor(wait)
+	pollStep := 200 * time.Millisecond
+	if wait > 0 && wait/20 < pollStep {
+		pollStep = max(10*time.Millisecond, wait/20)
+	}
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
 			timer.Stop()
 		}
 	}()
-	confirmed := false
+	confirmCount := 0
+	var lastConfirmAt time.Time
 	for {
 		out, ok = poll()
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			return "", false, true
 		}
 		if ok {
 			return out, true, false
 		}
 		if confirm != nil {
-			if blockedMsg, didConfirm := confirm(!confirmed); blockedMsg != "" {
+			allowConfirm := confirmCount == 0 || (confirmCount == 1 && time.Since(lastConfirmAt) >= retryDelay)
+			if blockedMsg, didConfirm := confirm(allowConfirm); blockedMsg != "" {
 				return blockedMsg, true, false
 			} else if didConfirm {
-				confirmed = true
+				confirmCount++
+				lastConfirmAt = time.Now()
+			}
+			if ctx.Err() != nil {
+				return "", false, true
 			}
 		}
 		if time.Now().After(deadline) {
 			return "", false, false
 		}
 		if timer == nil {
-			timer = time.NewTimer(200 * time.Millisecond)
+			timer = time.NewTimer(pollStep)
 		} else {
 			if !timer.Stop() {
 				select {
@@ -521,10 +703,10 @@ func waitClaudeModelOutput(r *http.Request, poll func() (string, bool), confirm 
 				default:
 				}
 			}
-			timer.Reset(200 * time.Millisecond)
+			timer.Reset(pollStep)
 		}
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return "", false, true
 		case <-timer.C:
 		}

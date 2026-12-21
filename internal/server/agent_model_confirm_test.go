@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -795,4 +796,362 @@ func TestModelCommandAckMatchesSubmissionAcrossReload(t *testing.T) {
 			t.Fatalf("receipt %v changed the wrong queue state: %+v", at, doc)
 		}
 	}
+}
+
+func TestModelSwitchPhDropsEarlyKeyGuardAndBoundedRetry(t *testing.T) {
+	t.Run("accepts_first_confirm_after_700ms_guard", func(t *testing.T) {
+		oldWait, oldScreen := modelSwitchWait, modelSwitchScreen
+		modelSwitchWait = 5 * time.Second
+		t.Cleanup(func() { modelSwitchWait, modelSwitchScreen = oldWait, oldScreen })
+
+		s, m, term := managedInputFixture(t)
+		transcript := providers.RunTranscript(m)
+		write(t, transcript, "")
+
+		var mu sync.Mutex
+		submittedAt := time.Now()
+		firstFrameAt := submittedAt
+		dialogOpen := true
+		footer := "Enter to confirm · Esc to cancel"
+		var keys []string
+		var keyTimes []time.Time
+		drops := 0
+
+		modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !dialogOpen {
+				return idleScreen, nil
+			}
+			return ptyd.Screen{Lines: []string{
+				"Switch model?",
+				"Your next response will be slower and use more tokens",
+				"This conversation is cached for the current model. Switching to claude-sonnet-4-6 means the full history gets re-read.",
+				"❯ 1. Yes, switch to claude-sonnet-4-6",
+				"  2. No, go back",
+				footer,
+			}}, nil
+		}
+
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if req.Op == "input-agent" {
+				mu.Lock()
+				now := time.Now()
+				keys = append(keys, string(req.Data))
+				keyTimes = append(keyTimes, now)
+				if now.Sub(maxTime(submittedAt, firstFrameAt)) < 700*time.Millisecond {
+					drops++
+					footer = "Not answered yet · wait a second, then press again"
+				} else {
+					dialogOpen = false
+					appendQueueTranscript(t, transcript, `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"`+now.UTC().Format(time.RFC3339Nano)+`"}`+"\n")
+				}
+				mu.Unlock()
+			}
+			return ptyd.Response{OK: true, Terminal: &term}
+		})
+
+		command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, transcript)
+		command.submittedAt = submittedAt
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/"+m.ID+"/model", nil)
+		out, ok, cancelled := s.waitModelSwitch(req, term.ID, command)
+		if cancelled || !ok || !strings.HasPrefix(out, "Set model to") {
+			t.Fatalf("waitModelSwitch = (%q, %v, %v), want Set model to", out, ok, cancelled)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if drops != 0 || len(keys) != 1 || keys[0] != "\r" {
+			t.Fatalf("drops=%d keys=%q, want 0 drops and single \\r", drops, keys)
+		}
+		if elapsed := keyTimes[0].Sub(firstFrameAt); elapsed < 700*time.Millisecond {
+			t.Fatalf("confirm arrived too early: %v < 700ms", elapsed)
+		}
+	})
+
+	t.Run("retries_once_after_1150ms_on_not_answered_yet", func(t *testing.T) {
+		oldWait, oldScreen := modelSwitchWait, modelSwitchScreen
+		modelSwitchWait = 6 * time.Second
+		t.Cleanup(func() { modelSwitchWait, modelSwitchScreen = oldWait, oldScreen })
+
+		s, m, term := managedInputFixture(t)
+		transcript := providers.RunTranscript(m)
+		write(t, transcript, "")
+
+		var mu sync.Mutex
+		submittedAt := time.Now()
+		dialogOpen := true
+		footer := "Enter to confirm · Esc to cancel"
+		droppedKey := ""
+		var droppedAt time.Time
+		var keys []string
+		var keyTimes []time.Time
+
+		modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !dialogOpen {
+				return idleScreen, nil
+			}
+			return ptyd.Screen{Lines: []string{
+				"Switch model?",
+				"This conversation is cached for the current model.",
+				"❯ 1. Yes, switch to claude-sonnet-4-6",
+				"  2. No, go back",
+				footer,
+			}}, nil
+		}
+
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if req.Op == "input-agent" {
+				mu.Lock()
+				now := time.Now()
+				k := string(req.Data)
+				keys = append(keys, k)
+				keyTimes = append(keyTimes, now)
+				if len(keys) == 1 {
+					// Simulate Ph.drops() dropping the first \r (e.g. delayed firstFrame.writtenAt):
+					// sets B.dropped = "return", extends quiet window to 1000ms, overlays footer.
+					droppedKey = k
+					droppedAt = now
+					footer = "Not answered yet · wait a second, then press again"
+				} else if k != droppedKey {
+					droppedKey = ""
+					footer = "Not answered yet · ↓ after a second"
+				} else if now.Sub(droppedAt) < time.Second {
+					droppedAt = now
+				} else {
+					dialogOpen = false
+					appendQueueTranscript(t, transcript, `{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"`+now.UTC().Format(time.RFC3339Nano)+`"}`+"\n")
+				}
+				mu.Unlock()
+			}
+			return ptyd.Response{OK: true, Terminal: &term}
+		})
+
+		command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, transcript)
+		command.submittedAt = submittedAt
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/"+m.ID+"/model", nil)
+		out, ok, cancelled := s.waitModelSwitch(req, term.ID, command)
+		if cancelled || !ok || !strings.HasPrefix(out, "Set model to") {
+			t.Fatalf("waitModelSwitch retry = (%q, %v, %v), want Set model to", out, ok, cancelled)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(keys) != 2 || keys[0] != "\r" || keys[1] != "\r" {
+			t.Fatalf("keys = %q, want two identical \\r confirmations", keys)
+		}
+		if gap := keyTimes[1].Sub(keyTimes[0]); gap < time.Second {
+			t.Fatalf("retry gap = %v, want >= 1s (1150ms configured)", gap)
+		}
+	})
+
+	t.Run("bounded_at_two_confirms_and_yn_sends_y_return", func(t *testing.T) {
+		oldWait, oldDelay, oldRetry, oldScreen := modelSwitchWait, modelSwitchConfirmDelay, modelSwitchConfirmRetryDelay, modelSwitchScreen
+		modelSwitchWait = 450 * time.Millisecond
+		modelSwitchConfirmDelay = 30 * time.Millisecond
+		modelSwitchConfirmRetryDelay = 60 * time.Millisecond
+		t.Cleanup(func() {
+			modelSwitchWait, modelSwitchConfirmDelay, modelSwitchConfirmRetryDelay, modelSwitchScreen = oldWait, oldDelay, oldRetry, oldScreen
+		})
+
+		s, m, term := managedInputFixture(t)
+		transcript := providers.RunTranscript(m)
+		write(t, transcript, "")
+
+		modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+			return ptyd.Screen{Lines: []string{
+				"Switch model?",
+				"Your next response will be slower and use more tokens",
+				"y. Yes, switch to claude-sonnet-4-6",
+				"n. No, go back",
+				"Enter y/n:",
+			}}, nil
+		}
+
+		var mu sync.Mutex
+		var keys []string
+		s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if req.Op == "input-agent" {
+				mu.Lock()
+				keys = append(keys, string(req.Data))
+				mu.Unlock()
+			}
+			return ptyd.Response{OK: true, Terminal: &term}
+		})
+
+		command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, transcript)
+		command.submittedAt = time.Now()
+		req := httptest.NewRequest(http.MethodPost, "/api/agents/"+m.ID+"/model", nil)
+		_, ok, cancelled := s.waitModelSwitch(req, term.ID, command)
+		if ok || cancelled {
+			t.Fatalf("expected timeout without receipt, got ok=%v cancelled=%v", ok, cancelled)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(keys) != 2 || keys[0] != "y\r" || keys[1] != "y\r" {
+			t.Fatalf("keys = %q, want bounded 2x \"y\\r\"", keys)
+		}
+	})
+}
+
+func TestConfirmClaudeModelSwitchRescreensBlankScreen(t *testing.T) {
+	// Keep modelSwitchScreen at its default (*ptyd.Client).ScreenContext.
+	s, m, term := managedInputFixture(t)
+	var repainted atomic.Bool
+	var enters atomic.Int32
+	blank := ptyd.Screen{Lines: []string{"", ""}}
+	dialog := ptyd.Screen{Lines: []string{
+		"Switch model?",
+		"This conversation is cached for the current model.",
+		"❯ 1. Yes, switch to claude-sonnet-4-6",
+		"  2. No, go back",
+		"Enter to confirm · Esc to cancel",
+	}}
+
+	origRepaint := repaintTerminal
+	t.Cleanup(func() { repaintTerminal = origRepaint })
+	repaintTerminal = func(_ *Server, id string) error {
+		if id != term.ID {
+			t.Errorf("repaint id = %q, want %q", id, term.ID)
+		}
+		repainted.Store(true)
+		return nil
+	}
+
+	s.PTY = fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+		sc := blank
+		if repainted.Load() {
+			sc = dialog
+		}
+		if req.Op == "input-agent" && string(req.Data) == "\r" {
+			enters.Add(1)
+		}
+		return ptyd.Response{OK: true, Terminal: &term, Screen: &sc}
+	})
+
+	command := newModelSwitchTarget(managedOrigin(m), m.LaunchID, providers.RunTranscript(m))
+	msg, confirmed := s.confirmClaudeModelSwitch(t.Context(), term.ID, command, true)
+	if !repainted.Load() || !confirmed || msg != "" || enters.Load() != 1 {
+		t.Fatalf("blank rescreen confirm: repainted=%v confirmed=%v msg=%q enters=%d", repainted.Load(), confirmed, msg, enters.Load())
+	}
+}
+
+func TestQueuedClaudeModelSwitchAutoConfirmsAfterTurnCompletion(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	stubScreen(t, idleScreen, nil)
+	oldScreen := modelSwitchScreen
+	oldWait := modelSwitchWait
+	oldQueuedWait := queuedModelSwitchWait
+	oldConfirmDelay := modelSwitchConfirmDelay
+	modelSwitchWait = 5 * time.Second
+	queuedModelSwitchWait = 5 * time.Second
+	modelSwitchConfirmDelay = 250 * time.Millisecond
+	t.Cleanup(func() {
+		modelSwitchScreen = oldScreen
+		modelSwitchWait = oldWait
+		queuedModelSwitchWait = oldQueuedWait
+		modelSwitchConfirmDelay = oldConfirmDelay
+	})
+
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, KnownEnterDelay: time.Millisecond})
+	bin := filepath.Dir(e.s.Exe)
+	dialogFlag := filepath.Join(e.home, "queued-model-dialog-open")
+	confirmLog := filepath.Join(e.home, "queued-model-confirmed")
+	inputLog := filepath.Join(e.home, "queued-model-input.log")
+	fakeCC := `#!/bin/sh
+printf 'ready\n'
+waiting_confirm=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "` + inputLog + `"
+  if [ "$waiting_confirm" = "1" ]; then
+    waiting_confirm=0
+    rm -f "` + dialogFlag + `"
+    printf 'confirmed\n' >> "` + confirmLog + `"
+    now=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
+    printf '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to claude-sonnet-4-6 for this session only</local-command-stdout>","timestamp":"%s"}\n' "$now" >> "$(cat "$HOME/transcript-path")"
+    continue
+  fi
+  case "$line" in *"/model "*)
+    waiting_confirm=1
+    printf 'open\n' > "` + dialogFlag + `";;
+  esac
+done
+`
+	writeExec(t, filepath.Join(bin, "fakecc"), fakeCC)
+
+	modelSwitchScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
+		if _, err := os.Stat(dialogFlag); err == nil {
+			return ptyd.Screen{Lines: []string{
+				"Switch model?",
+				"Your next response will be slower and use more tokens",
+				"This conversation is cached for the current model. Switching to claude-sonnet-4-6 means the full history gets re-read.",
+				"❯ 1. Yes, switch to claude-sonnet-4-6",
+				"  2. No, go back",
+				"Enter to confirm · Esc to cancel",
+			}}, nil
+		}
+		return idleScreen, nil
+	}
+
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	var term terminalView
+	e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws, "cwd": root, "profile": "Fake CC"}, &term)
+	run := term.Agent.Run
+	m, _ := store.Manifest(run)
+	t.Setenv("LOOM_RUN_ID", run)
+	t.Setenv("LOOM_LAUNCH_ID", m.LaunchID)
+	transcript := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+	write(t, filepath.Join(e.home, "transcript-path"), transcript)
+	write(t, transcript, `{"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00Z","message":{"role":"user","content":"hi"}}`+"\n")
+	sendHook(t, map[string]any{"hook_event_name": "SessionStart", "session_id": m.RootSessionID, "source": "startup", "transcript_path": transcript})
+	sendHook(t, map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": m.RootSessionID, "transcript_path": transcript})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
+
+	// Enqueue /model claude-sonnet-4-6 with source:"model" while Working (ChatUI "本轮结束后切换")
+	// plus a follow-up prompt behind it.
+	origin := managedOrigin(m)
+	var qRes DeliverResult
+	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+		"text":   "/model claude-sonnet-4-6",
+		"submit": true,
+		"source": "model",
+		"when":   "auto",
+		"target": origin,
+	}, &qRes)
+	if qRes.Delivered {
+		t.Fatalf("queued /model was delivered while Working: %+v", qRes)
+	}
+	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{
+		"text":   "follow up on switched model",
+		"submit": true,
+		"source": "chat",
+		"when":   "auto",
+		"target": origin,
+	}, &qRes)
+	if qRes.Delivered {
+		t.Fatalf("follow-up was delivered while Working: %+v", qRes)
+	}
+
+	// Complete the turn and trigger queue delivery.
+	sendHook(t, map[string]any{"hook_event_name": "Stop", "session_id": m.RootSessionID, "transcript_path": transcript})
+	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
+	e.s.queue.deliverAll()
+
+	// The background watcher auto-confirms the cache dialog, syncs manifest.Profile,
+	// publishes an agentEvent, and unblocks the follow-up queued item.
+	eventually(t, "queued /model auto-confirmed and manifest synced", func() bool {
+		raw, err := os.ReadFile(confirmLog)
+		if err != nil || strings.TrimSpace(string(raw)) != "confirmed" {
+			return false
+		}
+		cur, err := store.Manifest(run)
+		return err == nil && providers.ProfileModel(cur.Profile) == "claude-sonnet-4-6"
+	})
+	eventually(t, "follow-up delivered after queued /model ack", func() bool {
+		raw, err := os.ReadFile(inputLog)
+		return err == nil && strings.Contains(string(raw), "follow up on switched model")
+	})
 }

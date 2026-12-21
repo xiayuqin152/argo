@@ -48,6 +48,11 @@ func (s *Server) terminalDialog(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if screenNeedsRepaint("claude", screen) {
+		if fresh, ok := s.repaintAndRescreenContext(ctx, id, screen); ok {
+			screen = fresh
+		}
+	}
 	menu, ok := providers.ClaudeDialogMenu(screen.Lines)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"open": false})
@@ -135,14 +140,21 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	guardedCtx := ptyd.WithKeyboard(ctx, info.Keyboard, info.InputAt)
-	key := []byte{byte('1' + body.Index)}
+	key := dialogAnswerKey(menu, body.Index)
 	err = interruptInput(s, guardedCtx, info, key, func() error {
 		current, serr := s.screenContext(ctx, id)
 		if serr != nil {
 			return serr
 		}
-		if _, merr := validateMenu(current); merr != nil {
+		curMenu, merr := validateMenu(current)
+		if merr != nil {
 			return merr
+		}
+		if curMenu.Numbered != menu.Numbered ||
+			(!menu.Numbered && (curMenu.Highlighted != menu.Highlighted || curMenu.NeedsDownArrow != menu.NeedsDownArrow)) ||
+			(menu.Numbered && (curMenu.NeedsDownArrow != menu.NeedsDownArrow || curMenu.NotAnsweredYet != menu.NotAnsweredYet ||
+				(body.Index == menu.Highlighted && (menu.NeedsDownArrow || menu.NotAnsweredYet) && curMenu.Highlighted != menu.Highlighted))) {
+			return errHeld{"终端选项焦点或提示状态已变化，请核对最新提示后再选"}
 		}
 		if check != nil {
 			return check()
@@ -173,4 +185,30 @@ func (s *Server) answerTerminalDialog(w http.ResponseWriter, r *http.Request) {
 		"sent":        true,
 		"fingerprint": menu.Fingerprint,
 	})
+}
+
+func dialogAnswerKey(menu providers.ClaudeMenu, index int) []byte {
+	if !menu.Numbered {
+		if index == menu.Highlighted && menu.NeedsDownArrow {
+			return []byte("\x1b[B\x1b[A\r")
+		}
+		var b strings.Builder
+		for i := menu.Highlighted; i < index; i++ {
+			b.WriteString("\x1b[B")
+		}
+		for i := index; i < menu.Highlighted; i++ {
+			b.WriteString("\x1b[A")
+		}
+		b.WriteByte('\r')
+		return []byte(b.String())
+	}
+	if index == menu.Highlighted {
+		if menu.NeedsDownArrow {
+			return []byte("\x1b[B\x1b[A\r")
+		}
+		if menu.NotAnsweredYet {
+			return []byte("\r")
+		}
+	}
+	return []byte{byte('1' + index)}
 }

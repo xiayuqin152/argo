@@ -63,6 +63,9 @@ func TestClaudeDialogMenu(t *testing.T) {
 	if !ok {
 		t.Fatal("expected active Claude menu")
 	}
+	if !menu.Numbered || menu.NotAnsweredYet || menu.NeedsDownArrow {
+		t.Fatalf("unexpected numbered/footer flags: %+v", menu)
+	}
 	if menu.Prompt != "Do you want to proceed?" || menu.Detail != "sleep 5; rm -rf build" {
 		t.Fatalf("unexpected prompt/detail: %+v", menu)
 	}
@@ -75,7 +78,7 @@ func TestClaudeDialogMenu(t *testing.T) {
 	moved[5] = "   1. Yes"
 	moved[6] = " ❯ 2. Yes, and always allow access to"
 	menu2, ok := ClaudeDialogMenu(moved)
-	if !ok || menu2.Fingerprint != menu.Fingerprint || menu2.Highlighted != 1 {
+	if !ok || menu2.Fingerprint != menu.Fingerprint || menu2.Highlighted != 1 || !menu2.Numbered {
 		t.Fatalf("moved menu mismatch: %+v vs %+v", menu2, menu)
 	}
 	// Multi-select checkboxes and multi-tab question bars are rejected.
@@ -85,4 +88,173 @@ func TestClaudeDialogMenu(t *testing.T) {
 	if _, ok := ClaudeDialogMenu([]string{"← ☐ Scope  ✔ Submit →", "Which?", "❯ 1. Yes", "  2. No"}); ok {
 		t.Fatal("multi-tab question bar must stay on the structured question path")
 	}
+}
+
+func TestClaudeDialogMenuUnnumberedHidesPromptAndPhDrops(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────"
+
+	t.Run("kxn_unnumbered_credits_dialog", func(t *testing.T) {
+		lines := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"",
+			"Enter to confirm · Esc to cancel",
+		}
+		menu, ok := ClaudeDialogMenu(lines)
+		if !ok {
+			t.Fatal("expected Kxn unnumbered dialog to parse")
+		}
+		if menu.Numbered || menu.Highlighted != 0 || menu.NotAnsweredYet || menu.NeedsDownArrow {
+			t.Fatalf("unexpected unnumbered menu flags: %+v", menu)
+		}
+		if len(menu.Options) != 2 || menu.Options[0] != "Continue with usage credits" || menu.Options[1] != "Stay on Sonnet" {
+			t.Fatalf("unexpected unnumbered options: %#v", menu.Options)
+		}
+
+		// Highlight moved to second option.
+		moved := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"  Continue with usage credits",
+			"❯ Stay on Sonnet",
+			"Not answered yet · wait a second, then press again",
+		}
+		menu2, ok := ClaudeDialogMenu(moved)
+		if !ok || menu2.Numbered || menu2.Highlighted != 1 || !menu2.NotAnsweredYet || menu2.NeedsDownArrow {
+			t.Fatalf("unexpected moved unnumbered menu: %+v (ok=%v)", menu2, ok)
+		}
+		if menu2.Fingerprint != menu.Fingerprint {
+			t.Fatalf("fingerprint changed when moving highlight: %q vs %q", menu2.Fingerprint, menu.Fingerprint)
+		}
+	})
+
+	t.Run("kxn_leading_question_mark_heading", func(t *testing.T) {
+		lines := []string{
+			"❯ /model opus",
+			"? Allow usage credits",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+			"  ⏸ manual mode on · ? for shortcuts",
+		}
+		menu, ok := ClaudeDialogMenu(lines)
+		if !ok || menu.Numbered || menu.Prompt != "? Allow usage credits" || len(menu.Options) != 2 {
+			t.Fatalf("leading ? heading menu = (%+v, %v)", menu, ok)
+		}
+	})
+
+	t.Run("numbered_ph_drops_footers", func(t *testing.T) {
+		waitAgain := []string{
+			"Switch model?",
+			"❯ 1. Yes, switch to claude-sonnet-4-6",
+			"  2. No, go back",
+			"Not answered yet · wait a second, then press again",
+		}
+		m1, ok := ClaudeDialogMenu(waitAgain)
+		if !ok || !m1.Numbered || !m1.NotAnsweredYet || m1.NeedsDownArrow {
+			t.Fatalf("waitAgain menu = (%+v, %v)", m1, ok)
+		}
+
+		needsDown := []string{
+			"Switch model?",
+			"❯ 1. Yes, switch to claude-sonnet-4-6",
+			"  2. No, go back",
+			"Not answered yet · ↓",
+			"after a second",
+		}
+		m2, ok := ClaudeDialogMenu(needsDown)
+		if !ok || !m2.Numbered || !m2.NotAnsweredYet || !m2.NeedsDownArrow {
+			t.Fatalf("needsDown menu = (%+v, %v)", m2, ok)
+		}
+	})
+
+	t.Run("hides_prompt_false_active_menu_above_empty_composer", func(t *testing.T) {
+		numbered := []string{
+			"Switch model?",
+			"❯ 1. Yes, switch to claude-sonnet-4-6",
+			"  2. No, go back",
+			"Not answered yet · ↓ after a second",
+			rule,
+			"❯ ",
+			rule,
+		}
+		m, ok := ClaudeDialogMenu(numbered)
+		if !ok || !m.Numbered || !m.NotAnsweredYet || !m.NeedsDownArrow {
+			t.Fatalf("hidesPrompt:false numbered = (%+v, %v)", m, ok)
+		}
+
+		unnumbered := []string{
+			"Opus now runs on usage credits. Switch models?",
+			"❯ Continue with usage credits",
+			"  Stay on Sonnet",
+			"Enter to confirm · Esc to cancel",
+			rule,
+			"❯ ",
+			rule,
+		}
+		mu, ok := ClaudeDialogMenu(unnumbered)
+		if !ok || mu.Numbered || len(mu.Options) != 2 {
+			t.Fatalf("hidesPrompt:false unnumbered = (%+v, %v)", mu, ok)
+		}
+	})
+
+	t.Run("rejects_scrollback_receipts_drafts_and_non_question_unnumbered", func(t *testing.T) {
+		rejects := []struct {
+			name  string
+			lines []string
+		}{
+			{
+				name: "transcript_scrollback_without_footer",
+				lines: []string{
+					"❯ 1. build the image",
+					"  2. run the tests",
+					"",
+					"● Done.",
+					rule,
+					"❯ ",
+					rule,
+				},
+			},
+			{
+				name: "stale_dialog_with_receipt_above_composer",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					"Set model to claude-sonnet-4-6 for this session only",
+					rule,
+					"❯ ",
+					rule,
+				},
+			},
+			{
+				name: "hides_prompt_false_with_non_empty_draft",
+				lines: []string{
+					"Switch model?",
+					"❯ 1. Yes, switch to claude-sonnet-4-6",
+					"  2. No, go back",
+					"Enter to confirm · Esc to cancel",
+					rule,
+					"❯ unsent draft",
+					rule,
+				},
+			},
+			{
+				name: "unnumbered_without_question_heading",
+				lines: []string{
+					"Regular prose heading",
+					"❯ First item",
+					"  Second item",
+					"Enter to confirm · Esc to cancel",
+				},
+			},
+		}
+		for _, tc := range rejects {
+			if m, ok := ClaudeDialogMenu(tc.lines); ok {
+				t.Errorf("%s: unexpectedly parsed menu %+v", tc.name, m)
+			}
+		}
+	})
 }
