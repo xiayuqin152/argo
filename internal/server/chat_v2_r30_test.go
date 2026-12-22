@@ -204,10 +204,18 @@ func TestFreshEmptyChatAndCodexCleared(t *testing.T) {
 	if clearedIdent["cleared"] != true || clearedIdent["end"] != float64(0) {
 		t.Fatalf("post-/new codex identity=1 = %+v, want cleared=true end=0", clearedIdent)
 	}
-	var clearedBounded sessions.BoundedChatPage
-	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=10:0&session="+oldThread, nil, &clearedBounded)
-	if !clearedBounded.Fresh || !clearedBounded.Cleared || clearedBounded.Start != "0:0" || clearedBounded.End != "0:0" || len(clearedBounded.Items) != 0 {
-		t.Fatalf("post-/new codex bounded after=10:0 = %+v", clearedBounded)
+	if w := e.do(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=10:0&session="+oldThread, nil, bearer); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"session_changed"`) {
+		t.Fatalf("post-/new codex bounded after=10:0 = %d %s, want 409 session_changed", w.Code, w.Body)
+	}
+	var clearedBoundedLatest sessions.BoundedChatPage
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1", nil, &clearedBoundedLatest)
+	if !clearedBoundedLatest.Fresh || !clearedBoundedLatest.Cleared || clearedBoundedLatest.Start != "0:0" || clearedBoundedLatest.End != "0:0" || len(clearedBoundedLatest.Items) != 0 {
+		t.Fatalf("post-/new codex bounded latest = %+v, want fresh+cleared 0:0", clearedBoundedLatest)
+	}
+	var clearedBoundedZero sessions.BoundedChatPage
+	e.api(http.MethodGet, "/api/terminals/"+cxTerm.ID+"/chat?bounded=1&after=0:0&session="+oldThread, nil, &clearedBoundedZero)
+	if !clearedBoundedZero.Fresh || !clearedBoundedZero.Cleared || clearedBoundedZero.Start != "0:0" || clearedBoundedZero.End != "0:0" || len(clearedBoundedZero.Items) != 0 {
+		t.Fatalf("post-/new codex bounded after=0:0 = %+v, want fresh+cleared 0:0", clearedBoundedZero)
 	}
 	// Follow-up message immediately after /new bypasses native queue (goes to PTY, NOT blocked 60s by justSubmitted!).
 	var followRes DeliverResult
@@ -861,15 +869,13 @@ func TestWaitSteerDraftClearsTransientAndBlocksPermission(t *testing.T) {
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
 
 	// 1. Transient draft clears on 2nd poll within steerDraftWait -> steer succeeds!
-	origScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = origScreen })
 	var reads atomic.Int32
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if reads.Add(1) == 1 {
 			return ptyd.Screen{Lines: []string{"", "❯ previous line still clearing"}, CursorX: 30, CursorY: 1}, nil
 		}
 		return idleScreen, nil
-	}
+	}))
 	var res DeliverResult
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "follow up immediately", "submit": true, "source": "composer", "when": "steer"}, &res)
 	if !res.Delivered || !res.Steered {
@@ -878,9 +884,9 @@ func TestWaitSteerDraftClearsTransientAndBlocksPermission(t *testing.T) {
 	waitLog(t, logPath, ps+"follow up immediately"+pe+"\r")
 
 	// 2. Permission dialog on screen -> steer falls back to queue immediately without writing.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"Bash command", "Do you want to proceed?", "❯ 1. Yes"}, CursorX: 0, CursorY: 2}, nil
-	}
+	})
 	res = DeliverResult{}
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "must queue on dialog", "submit": true, "source": "composer", "when": "steer"}, &res)
 	if res.Delivered || res.Steered || res.Item == nil || !strings.Contains(res.Note, "没有插话") {

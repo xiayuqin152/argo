@@ -5,7 +5,7 @@
 // Processes are read only while the tab is open (5 s); the space summary is
 // one scan when the tab opens on this window's host and on 「刷新」.
 // FT65-05: under the Mac (in the shell) or for this page (in a browser), a
-// line counts Argo's own parts (editors, web tabs, live terminals) and 「释放后台的」 runs the registered releases.
+// line counts Argo's own parts (web tabs, live terminals) and 「释放后台的」 runs the registered releases.
 import { h, put, icon } from './util.js';
 import { app } from './state.js';
 import { apiFor } from './api.js';
@@ -17,7 +17,6 @@ import { procsFeed, procRows, spaceSummary, endConfirmation } from './hostprocs-
 import { clockText } from './chart-model.js';
 import { openWorktrees } from './worktrees.js';
 import { inNativeShell } from './bridge.js';
-import { frameCount, source as editorSource } from './vscode.js';
 import { tabCount } from './browser.js';
 import { liveTerminals } from './terminals.js';
 import { argoParts } from './hostprocs-model.js';
@@ -193,7 +192,7 @@ export function mountResources(container, initialHost, { close } = {}) {
     // that is the Mac (shown with its Argo row), in a browser this page.
     if (inNativeShell() ? host.kind !== 'local' : host.source.kind !== 'api') { argoEl.replaceChildren(); argoSig = ''; return; }
     const t = liveTerminals();
-    const p = argoParts({ editors: frameCount(), editorShown: !!editorSource(), tabs: tabCount(), terminals: t.live, terminalMax: t.max, inShell: inNativeShell() });
+    const p = argoParts({ tabs: tabCount(), terminals: t.live, terminalMax: t.max, inShell: inNativeShell() });
     const can = releaseKinds().length > 0;
     const sig = JSON.stringify([p, can, releasing]);
     if (sig === argoSig) return;

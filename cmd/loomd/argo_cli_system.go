@@ -104,7 +104,17 @@ func argoTerminalUI(args []string, stdout, stderr io.Writer) error {
 		p.Title = *title
 	}
 	if action == "split" {
-		raw, err := argoRequest("GET", "/api/terminals/"+url.PathEscape(p.ID), nil)
+		var current struct {
+			Workspace string `json:"workspace"`
+		}
+		if err := argoControl("cli.context", nil, &current); err != nil {
+			return err
+		}
+		endpoint := "/api/terminals/" + url.PathEscape(p.ID)
+		if current.Workspace != "" {
+			endpoint += "?ws=" + url.QueryEscape(current.Workspace)
+		}
+		raw, err := argoRequest("GET", endpoint, nil)
 		if err != nil {
 			return err
 		}
@@ -175,6 +185,16 @@ func (g gatewayFeature) registerHosts(mux *http.ServeMux) {
 	})
 }
 
+func doctorVersion(cli, daemon updateVersion) doctorCheck {
+	status := "ok"
+	if !cli.matches(daemon) {
+		status = "warn"
+	}
+	detail := fmt.Sprintf("CLI %s/%s build %d; daemon %s/%s build %d",
+		cli.Version, cli.Commit, cli.Build, daemon.Version, daemon.Commit, daemon.Build)
+	return doctorCheck{ID: "version", Label: "版本/build", Status: status, Detail: detail}
+}
+
 func argoDoctor(args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("argo-cli doctor", flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -188,10 +208,9 @@ func argoDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	checks := []doctorCheck{}
 	var health struct {
-		Version, Commit string
-		Build           int
-		PTYD            bool
-		Host            string
+		updateVersion
+		PTYD bool
+		Host string
 	}
 	raw, err := argoRequest("GET", "/api/health", nil)
 	if err == nil {
@@ -206,11 +225,7 @@ func argoDoctor(args []string, stdout, stderr io.Writer) error {
 			st = "error"
 		}
 		checks = append(checks, doctorCheck{ID: "ptyd", Label: "终端服务 ptyd", Status: st, Detail: fmt.Sprintf("connected=%t", health.PTYD)})
-		st = "ok"
-		if health.Version != server.Version || health.Commit != server.Commit || health.Build != server.Build {
-			st = "warn"
-		}
-		checks = append(checks, doctorCheck{ID: "version", Label: "版本/build", Status: st, Detail: fmt.Sprintf("CLI %s/%s build %d; daemon %s/%s build %d", server.Version, server.Commit, server.Build, health.Version, health.Commit, health.Build)})
+		checks = append(checks, doctorVersion(versionOf(localTarget()), health.updateVersion))
 		var hosts []argoHost
 		raw, err := argoRequest("GET", "/api/cli/hosts", nil)
 		if err == nil {
@@ -296,9 +311,10 @@ var argoCustomSchema = []struct{ command, positionals, flags string }{
 	{"task inbox", "", "run limit:n after json:b"},
 	{"task compare-reports", "execution-id", "run json:b"},
 	{"task list", "", "run team json:b summary:b counts:b active:b latest:b"},
+	{"task du", "", "run json:b"},
 	{"task status", "[id]", "family name run team json:b summary:b"},
 	{"task wait", "[id…]", "family name run team timeout json:b summary:b process-only:b any:b active:b"},
-	{"task stop", "[id]", "family name run team active:b"},
+	{"task stop", "[id]", "run active:b"},
 	{"task read", "[id]", "family name run team n:n f:b report:b"},
 	{"agent wake", "[消息|list|cancel id]", "in at json:b"},
 	{"agent queue list", "", "run json:b"},
@@ -416,13 +432,13 @@ func argoAgentContext(args []string, stdout, stderr io.Writer) error {
 	}
 	// Custom parsers keep their concise authoritative usage in this same document.
 	help := map[string]string{}
-	for _, g := range []string{"terminal", "session", "workspace", "settings", "skills", "agent-context", "doctor", "open-url", "status", "context", "ld", "version", "api", "recipe", "timeline"} {
+	for _, g := range []string{"terminal", "session", "files", "workspace", "settings", "skills", "agent-context", "doctor", "open-url", "status", "context", "ld", "version", "api", "recipe", "timeline"} {
 		if canonical != "" && canonical != g {
 			continue
 		}
 		var b strings.Builder
 		switch g {
-		case "terminal", "session":
+		case "terminal", "session", "files":
 			argoGroupHelp(g, &b)
 		case "workspace":
 			b.WriteString("argo-cli workspace current [--json]\n")
@@ -454,7 +470,8 @@ func argoAgentContext(args []string, stdout, stderr io.Writer) error {
 	}
 	for g, h := range argoNativeHelp {
 		if canonical == "" || canonical == g {
-			help[g] = strings.ReplaceAll(h, "argo ", "argo-cli ")
+			// Related commands such as "argo adb install" may be exclusive to argo.
+			help[g] = strings.ReplaceAll(h, "argo "+g+" ", "argo-cli "+g+" ")
 		}
 	}
 	if canonical != "" && len(commands) == 0 && len(help) == 0 {

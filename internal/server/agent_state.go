@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -19,10 +20,12 @@ import (
 type agentMarks struct {
 	SeenAt time.Time `json:"seen_at,omitzero"`
 	// statefile:discard-safe run-attention: 旧版本重写后已读提示可能再次显示；不会发送回答或改变任务状态。
-	WaitingSeen []string    `json:"waiting_seen,omitempty"`
-	ResetAt     time.Time   `json:"reset_at,omitzero"`
-	ExitMarked  bool        `json:"exit_marked,omitempty"`
-	Resume      *resumeMark `json:"resume,omitempty"`
+	WaitingSeen []string  `json:"waiting_seen,omitempty"`
+	ResetAt     time.Time `json:"reset_at,omitzero"`
+	ExitMarked  bool      `json:"exit_marked,omitempty"`
+	// statefile:discard-safe run-attention: an older reader may record the same exit again.
+	ExitLaunch string      `json:"exit_launch,omitempty"`
+	Resume     *resumeMark `json:"resume,omitempty"`
 	// AutoResumeAt is the last automatic 「续跑」 attempt for this run,
 	// across error identities. It stays put when a new StopFailure replaces
 	// Resume.Error, so a persistent upstream failure cannot loop one
@@ -52,8 +55,10 @@ const marksFile = "attention.json"
 // and resume/continue report the real cause instead of silently starting from
 // zero.
 func (e *agentRun) loadMarks() error {
-	err := store.Read(e.manifest.ID, marksFile, &e.marks)
+	var marks agentMarks
+	err := store.Read(e.manifest.ID, marksFile, &marks)
 	if err == nil {
+		e.marks = marks
 		e.track.SeenAt, e.track.ResetAt = e.marks.SeenAt, e.marks.ResetAt
 		return nil
 	}
@@ -80,10 +85,19 @@ func runFile(run, name string) string {
 	return filepath.Join(dir, name)
 }
 
-// saveMarks persists the tracker's marks; e is locked.
+// saveMarks persists the tracker's marks; e is locked. A corrupt or unreadable
+// attention.json is kept in place and never overwritten.
 func (e *agentRun) saveMarks() error {
-	e.marks.SeenAt, e.marks.ResetAt = e.track.SeenAt, e.track.ResetAt
-	return store.Write(e.manifest.ID, marksFile, e.marks)
+	if e.marksErr != nil {
+		return errors.New(marksErrorMessage(e.manifest.ID, e.marksErr))
+	}
+	marks := e.marks
+	marks.SeenAt, marks.ResetAt = e.track.SeenAt, e.track.ResetAt
+	if err := store.Write(e.manifest.ID, marksFile, marks); err != nil {
+		return err
+	}
+	e.marks = marks
+	return nil
 }
 
 // interrupt records evidence that nothing of run runs any more (its PTY
@@ -91,35 +105,63 @@ func (e *agentRun) saveMarks() error {
 // lead and its unfinished members become done(interrupted). The server calls
 // it when ptyd reports either.
 func (h *agentHub) interrupt(run string, at time.Time) error {
-	e, err := h.entry(run)
+	return h.interruptContext(context.Background(), run, at, nil)
+}
+
+// Record a PTY exit and its mark under one lock. An independent interruption
+// (e.g. a foreground CLI returning to the shell) doesn't consume the exit mark.
+func (h *agentHub) interruptContext(ctx context.Context, run string, at time.Time, exit *ptyd.Info) error {
+	unlock, err := h.lockRunContext(ctx, run)
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
+	defer unlock()
+	e, err := h.entryWithRunLock(run)
+	if err != nil {
+		return err
+	}
+	if err := e.mu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer e.mu.Unlock()
-	if err := providers.MarkInterrupted(run, at); err != nil {
+	if exit != nil {
+		a := listedAgent(*exit)
+		// Preserve read-only history when both the saved marker and
+		// the dead terminal predate launch IDs. Do not mark a new exit.
+		if e.marks.ExitMarked && e.marks.ExitLaunch == "" && len(exit.EndedAgent) == 0 &&
+			a != nil && a.Launch == "" && matchesAgentTerminal(*exit, e.manifest) {
+			return nil
+		}
+		if !a.matchesExit(*exit, e.manifest) {
+			return errNoAgent
+		}
+		if e.marks.ExitMarked && e.marks.ExitLaunch == e.manifest.LaunchID {
+			return nil
+		}
+	}
+	if err := providers.MarkInterruptedContext(ctx, run, at); err != nil {
 		return err
 	}
 	e.loadedAt = time.Time{} // reload on the next read
+	if e.loading.Load() != nil {
+		e.refreshAfterLoad = true
+	}
+	if exit != nil {
+		e.marks.ExitMarked = true
+		e.marks.ExitLaunch = e.manifest.LaunchID
+		if e.marksErr != nil {
+			return nil
+		}
+		return e.saveMarks()
+	}
 	return nil
 }
 
-// ptyExited records a run's PTY exit once.
-func (h *agentHub) ptyExited(run string) {
-	e, err := h.entry(run)
-	if err != nil {
-		return
+func (h *agentHub) ptyExitedContext(ctx context.Context, run string, info ptyd.Info) error {
+	if info.Alive && len(info.EndedAgent) == 0 {
+		return nil
 	}
-	e.mu.Lock()
-	marked := e.marks.ExitMarked
-	e.mu.Unlock()
-	if marked || h.interrupt(run, time.Now()) != nil {
-		return
-	}
-	e.mu.Lock()
-	e.marks.ExitMarked = true
-	_ = e.saveMarks()
-	e.mu.Unlock()
+	return h.interruptContext(ctx, run, time.Now(), &info)
 }
 
 // agentReset is POST /api/agents/{run}/reset, the card's 「重置状态」: the run
@@ -146,7 +188,11 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 		}
 	}
 	run := r.PathValue("run")
-	info, err := s.agentViewTerminal(run)
+	ctx := r.Context()
+	info, err := s.agentViewTerminalContext(ctx, run)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		// A run lost on another ptyd has no terminal here, but the user can
 		// still look at it (the session library lists it, BG105-02).
@@ -157,40 +203,78 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 		}
 		info = ptyd.Info{WS: ws}
 	}
-	e, err := s.agents.entry(run)
+	if err := s.agents.mark(ctx, run, info.ID, reset, body.WaitingIDs); err != nil {
+		agentFail(w, err)
+		return
+	}
+	ev := agentEvent{WS: info.WS}
+	// The mark is committed. Publish its observation even if the client left.
+	v, err := s.agents.teamDetailWithEvent(context.WithoutCancel(ctx), run, info.ID, &ev)
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
-	if !reset {
-		if _, err := s.agents.team(run, info.ID); err != nil {
-			agentFail(w, err)
-			return
-		}
-	}
-	e.mu.Lock()
-	now := time.Now()
-	if reset {
-		e.track.Reset(now)
-		e.marks.WaitingSeen = nil
-		err = e.saveMarks()
-	} else {
-		e.track.Seen(now)
-		// Only the identities the client actually viewed. A later question,
-		// even one sharing the same timestamp, stays unseen on the next view.
-		err = e.acknowledgeWaiting(body.WaitingIDs)
-	}
-	e.mu.Unlock()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	v, err := s.agents.teamDetail(run, info.ID)
-	if err != nil {
-		agentFail(w, err)
-		return
-	}
-	s.agents.publish(newAgentEvent(run, info.WS, v))
+	s.agents.publish(ev)
 	s.queue.kick(run)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// A slow view may outlive its cache entry. Save on the current entry, under
+// the same lock that a replacement uses to load its marks.
+func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, ids []string) error {
+	seenAt := time.Now()
+	var viewed teamView
+	var launch agentLaunch
+	if !reset {
+		m, err := h.manifestContext(ctx, run)
+		if err != nil {
+			return err
+		}
+		launch = launchOf(m)
+		viewed, _, err = h.teamWithEvent(ctx, run, terminal, nil, 0, false, nil)
+		if err != nil {
+			return err
+		}
+	}
+	unlock, err := h.lockRunContext(ctx, run)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	e, err := h.entryWithRunLock(run)
+	if err != nil {
+		return err
+	}
+	if err := e.mu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer e.mu.Unlock()
+	prevTrack := e.track
+	if reset {
+		prevWaiting := e.marks.WaitingSeen
+		e.track.Reset(time.Now())
+		e.marks.WaitingSeen = nil
+		if err := e.saveMarks(); err != nil {
+			e.track = prevTrack
+			e.marks.WaitingSeen = prevWaiting
+			return err
+		}
+		return nil
+	}
+	if launchOf(e.manifest) != launch {
+		return nil // the response will show the new launch, still unread
+	}
+	if seenAt.After(e.track.SeenAt) {
+		e.track.Seen(seenAt)
+	}
+	if e.waitingCurrent == nil {
+		// A historical entry can be evicted during every long read. Use
+		// the questions just observed until this entry has a newer view.
+		e.waitingCurrent = waitingQuestionIDs(viewed)
+	}
+	if err := e.acknowledgeWaiting(ids); err != nil {
+		e.track = prevTrack
+		return err
+	}
+	return nil
 }

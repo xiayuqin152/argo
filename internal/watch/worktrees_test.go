@@ -295,3 +295,47 @@ func TestWorktreeWatchPreservesFallbackOnFailedAddAndRetriesEmpty(t *testing.T) 
 		return rec.n(common2) > before
 	})
 }
+
+func TestWorktreeMetadataSharesBudgetAndReleases(t *testing.T) {
+	common := t.TempDir()
+	admin := filepath.Join(common, "worktrees", "peer")
+	write(t, filepath.Join(common, "worktrees", "first", "gitdir"), "pending")
+	write(t, filepath.Join(admin, "gitdir"), "pending")
+	write(t, filepath.Join(common, "worktrees", "file"), "skip")
+	if err := os.Symlink(t.TempDir(), filepath.Join(common, "worktrees", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	old := MaxWatches
+	MaxWatches = 2
+	defer func() { MaxWatches = old }()
+	h := NewHub()
+	defer h.Close()
+	sub, err := h.Subscribe([]string{admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if err := sub.Ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.WatchWorktrees([]string{common}); err != nil {
+		t.Fatal(err)
+	}
+	// No capacity for "first". The shared watch on "peer" still fits.
+	h.WatchWorktreeMetadata(common)
+	sub.Close()
+	if n := h.Watched(); n != 2 {
+		t.Fatalf("quota exceeded or shared watch lost: %d", n)
+	}
+	MaxWatches = old
+	h.WatchWorktreeMetadata(common)
+	if n := h.Watched(); n != 3 {
+		t.Fatalf("want list and two real admins only, got %d watches", n)
+	}
+	if err := h.WatchWorktrees(nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.Watched(); n != 0 {
+		t.Fatalf("leaked %d watches", n)
+	}
+}

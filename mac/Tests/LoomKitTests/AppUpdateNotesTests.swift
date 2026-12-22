@@ -107,8 +107,8 @@ final class AppUpdateNotesWiringTests: XCTestCase {
         XCTAssertTrue(body.contains(#"var buttons: [(String, Button)] = [("更新并重启", .install), ("取消", .cancel)]"#), body)
         XCTAssertTrue(body.contains(#"if offer.hiddenNotes > 0 { buttons.append(("查看全部", .viewAll)) }"#), body)
         XCTAssertTrue(body.contains(#"if remind { buttons.append(("等 Agent 都空闲时提醒我", .remind)) }"#), body)
-        XCTAssertEqual(body.components(separatedBy: "action: .install").count, 2, body)
-        XCTAssertTrue(body.contains("case .install:\n                return ConfirmChoice(action: .install, skipRemote: skip)"), body)
+        XCTAssertEqual(body.components(separatedBy: "return .install").count, 2, body)
+        XCTAssertTrue(body.contains("case .install:\n                return .install"), body)
         XCTAssertTrue(body.contains("buttons.indices.contains(index) ? buttons[index].1 : .cancel"), body)
         XCTAssertTrue(body.contains(#"alert.informativeText = offer.confirmationText + "\n\n" + impact"#), body)
     }

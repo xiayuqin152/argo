@@ -131,3 +131,66 @@ func TestArgoCLITargetsKeepsValidTargetsWhenProfilesFail(t *testing.T) {
 		t.Fatalf("problems = %+v, want three independent failures", problems)
 	}
 }
+
+func TestArgoCLITargetsDetectsRealGeminiProfiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+
+	custom := filepath.Join(home, "custom-gemini")
+	profiles := []model.Profile{
+		{Name: "Gemini CLI", Command: "gemini", Path: filepath.Join(home, "bin", "gemini"), Engine: "other"},
+		{Name: "Gemini npm", Command: "gem", Path: "/usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js", Engine: "other"},
+		{Name: "Gemini link", Command: "gm", Links: []string{"gemini"}, Engine: "other"},
+		{Name: "Gemini custom", Command: "gemini", Engine: "other", NativeHome: custom},
+		{Name: "Gemini hidden", Command: "gemini", Engine: "other", NativeHome: filepath.Join(home, "hidden-gemini"), Hidden: true},
+		{Name: "OpenCode", Command: "opencode", Engine: "other"},
+		{Name: "Other CLI", Command: "other-cli", Engine: "other"},
+	}
+
+	targets, problems := ArgoCLITargets(profiles)
+	if len(problems) != 0 {
+		t.Fatalf("unexpected problems: %+v", problems)
+	}
+	wantRoots := []string{
+		filepath.Join(home, ".agents/skills"),
+		filepath.Join(home, ".gemini/skills"),
+		filepath.Join(custom, "skills"),
+	}
+	gotRoots := make([]string, len(targets))
+	for i, target := range targets {
+		gotRoots[i] = target.Target.Root
+		if !target.Missing {
+			t.Fatalf("empty target reported not missing: %+v", target)
+		}
+	}
+	if !slices.Equal(gotRoots, wantRoots) {
+		t.Fatalf("roots = %v, want %v", gotRoots, wantRoots)
+	}
+	if targets[0].Target.CLI != "agents" || !slices.Equal(targets[0].Profiles, []string{"Gemini CLI", "Gemini custom", "Gemini link", "Gemini npm"}) {
+		t.Fatalf("shared .agents target = %+v", targets[0])
+	}
+	if targets[1].Target.CLI != "gemini" || !slices.Equal(targets[1].Profiles, []string{"Gemini CLI", "Gemini link", "Gemini npm"}) {
+		t.Fatalf("default .gemini target = %+v", targets[1])
+	}
+	if targets[2].Target.CLI != "gemini" || !slices.Equal(targets[2].Profiles, []string{"Gemini custom"}) {
+		t.Fatalf("custom .gemini target = %+v", targets[2])
+	}
+
+	// Installing argo-cli into ~/.gemini/skills marks that target present.
+	dir := filepath.Join(targets[1].Target.Root, "argo-cli")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# Argo CLI\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	targets, problems = ArgoCLITargets(profiles)
+	if len(problems) != 0 {
+		t.Fatalf("unexpected problems after install: %+v", problems)
+	}
+	if targets[1].Missing {
+		t.Fatalf("installed ~/.gemini/skills/argo-cli still reported missing: %+v", targets[1])
+	}
+}

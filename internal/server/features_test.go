@@ -190,55 +190,35 @@ func TestWatchPushesGitChangesOfTheScopeAndFeedsTheIndex(t *testing.T) {
 	eventually(t, "recent context retained", func() bool { return e.s.watches.Watched() > 0 })
 }
 
-type fakeVSCode struct{}
-
-func (fakeVSCode) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/vscode/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=60")
-		w.Write([]byte("vscode " + r.URL.Path))
-	})
-	mux.HandleFunc("GET /api/vscode/url", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"url": "/vscode/"})
-	})
-}
-
-func TestExtrasMountBehindTheGuardAndVSCodeKeepsItsHeaders(t *testing.T) {
+func TestExtrasMountBehindTheGuard(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t, fakeVSCode{})
-	for _, p := range []string{"/vscode/", "/vscode/static/x.js", "/api/vscode/url"} {
-		if w := e.do(http.MethodGet, p, nil); w.Code != http.StatusUnauthorized {
-			t.Errorf("%s without token: %d", p, w.Code)
-		}
+	e := newHandlerEnv(t, New, fakeExtSSE{})
+	if w := e.do(http.MethodGet, "/api/demo/status", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("extra API without credentials: %d", w.Code)
 	}
-	// The page reaches the editor under its key (BG27-01); the cookie alone
-	// does not.
-	keyed := "/vscode/~" + e.s.BrowserSessions.EditorKey(e.session())
-	if w := e.do(http.MethodGet, "/vscode/static/x.js", nil, e.pageCookie()); w.Code != http.StatusUnauthorized {
-		t.Errorf("unkeyed /vscode/ with the page cookie: %d", w.Code)
-	}
-	w := e.do(http.MethodGet, keyed+"/static/x.js", nil, e.pageCookie())
-	if w.Code != http.StatusOK || w.Body.String() != "vscode "+keyed+"/static/x.js" {
-		t.Fatalf("vscode: %d %s", w.Code, w.Body)
-	}
-	h := w.Header()
-	if h.Get("Content-Security-Policy") != "" || h.Get("X-Frame-Options") != "SAMEORIGIN" || h.Get("Cache-Control") != "public, max-age=60" {
-		t.Fatalf("vscode headers: %v", h)
-	}
-	if w := e.do(http.MethodGet, "/api/vscode/url", nil, bearer); w.Code != http.StatusOK || w.Header().Get("X-Frame-Options") != "DENY" {
+	if w := e.do(http.MethodGet, "/api/demo/status", nil, e.pageCookie()); w.Code != http.StatusOK || w.Header().Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("extra API: %d %v", w.Code, w.Header())
 	}
-	if csp := e.do(http.MethodGet, "/", nil, e.pageCookie()).Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src 'self'") {
-		t.Fatalf("page CSP: %s", csp)
-	}
-	// Without the vscode package, /vscode/ is a plain 404 without loomd's CSP.
-	plain := newEnv(t)
-	keyed = "/vscode/~" + plain.s.BrowserSessions.EditorKey(plain.session())
-	for _, p := range []string{keyed + "/", "/vscode", keyed + "/a/b"} {
-		w := plain.do(http.MethodGet, p, nil, plain.pageCookie())
-		if w.Code != http.StatusNotFound || w.Header().Get("Content-Security-Policy") != "" {
-			t.Errorf("%s: %d %v", p, w.Code, w.Header())
+
+	// A registrar that still mounts the retired routes must never receive a request.
+	unexpected := func(w http.ResponseWriter, r *http.Request) { t.Errorf("served %s", r.URL.Path) }
+	e.s.apiMux.HandleFunc("/vscode/", unexpected)
+	e.s.apiMux.HandleFunc("/api/vscode/", unexpected)
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/vscode"}, {"GET", "/vscode/"}, {"GET", "/vscode/~old/static/x.js"},
+		{"POST", "/api/auth/editor-key"},
+		{"GET", "/api/vscode/url"}, {"POST", "/api/vscode/context"}, {"POST", "/api/vscode/editor"}, {"POST", "/api/vscode/image"},
+	} {
+		if w := e.do(tc.method, tc.path, nil); w.Code != http.StatusUnauthorized {
+			t.Errorf("%s without credentials: %d", tc.path, w.Code)
+		}
+		for _, opts := range [][]reqOpt{{bearer}, {e.pageCookie(), origin("http://" + e.host)}} {
+			w := e.do(tc.method, tc.path, nil, opts...)
+			if w.Code != http.StatusNotFound || w.Header().Get("X-Frame-Options") != "DENY" || w.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s: %d %v", tc.path, w.Code, w.Header())
+			}
 		}
 	}
 }

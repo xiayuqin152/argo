@@ -179,6 +179,9 @@ public enum AppUpdateGitHub {
     /// maps to `AppUpdateStalePackage`) and exact byte size against `manifest.size`.
     public static func download(from url: URL, manifest: AppUpdateManifest, to destination: URL,
                                 progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }) async throws {
+        guard manifest.size > 0, manifest.size <= AppUpdateManifest.maxBytes else {
+            throw LoomError.message("更新包大小无效：\(manifest.size) 字节")
+        }
         let policy = try policy(for: url)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         request.httpMethod = "GET"
@@ -337,8 +340,11 @@ private final class GitHubManifestFetch: NSObject, URLSessionDataDelegate, @unch
 
 /// Ephemeral streaming download delegate for GitHub Release assets. Preserves
 /// the macOS system proxy, enforces redirect allowlist/hop-limit/header-stripping,
-/// maps 404/410 to `AppUpdateStalePackage`, and validates `size == manifest.size`.
-private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// validates HTTP status (mapping 404/410 to `AppUpdateStalePackage`) and
+/// `Content-Length` before accepting body bytes, streams to a private temporary
+/// file with a strict byte ceiling, and atomically moves into `destination`
+/// only after exact `size == manifest.size` verification.
+private final class GitHubAssetDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
     private let expectedSize: Int64
     private let allowedHosts: Set<String>
@@ -347,11 +353,14 @@ private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
     private var session: URLSession?
-    private var downloadTask: URLSessionDownloadTask?
+    private var dataTask: URLSessionDataTask?
     private var cancelled = false
     private var redirectCount = 0
+    private var responseExpectedLength: Int64 = -1
+    private var bytesWritten: Int64 = 0
+    private var tempFile: URL?
+    private var fileHandle: FileHandle?
     private var failure: Error?
-    private var moved = false
 
     init(destination: URL, expectedSize: Int64, allowedHosts: Set<String>,
          allowLoopbackHTTP: Bool, progress: @escaping @Sendable (Int64, Int64) -> Void) {
@@ -382,17 +391,26 @@ private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @
                 queue.maxConcurrentOperationCount = 1
                 let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
                 self.session = session
-                let task = session.downloadTask(with: request)
-                self.downloadTask = task
+                let task = session.dataTask(with: request)
+                self.dataTask = task
                 lock.unlock()
                 task.resume()
             }
         } onCancel: {
             lock.lock()
             cancelled = true
-            let task = downloadTask
+            let task = dataTask
             lock.unlock()
             task?.cancel()
+        }
+    }
+
+    private func cleanupTempFile() {
+        try? fileHandle?.close()
+        fileHandle = nil
+        if let tempFile {
+            try? FileManager.default.removeItem(at: tempFile)
+            self.tempFile = nil
         }
     }
 
@@ -419,37 +437,81 @@ private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @
         completionHandler(AppUpdateGitHub.sanitizedRedirectRequest(request))
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                    totalBytesExpectedToWrite: Int64) {
-        if expectedSize > 0, totalBytesWritten > expectedSize {
-            failure = LoomError.message("下载的更新包大小超过清单声明（期望 \(expectedSize) 字节）")
-            downloadTask.cancel()
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard failure == nil else {
+            completionHandler(.cancel)
             return
         }
-        progress(totalBytesWritten, totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedSize)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didFinishDownloadingTo location: URL) {
-        if failure != nil { return }
-        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+        guard let http = response as? HTTPURLResponse else {
+            failure = LoomError.message("GitHub Releases 返回了无效的响应")
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode != 200 {
             if http.statusCode == 404 || http.statusCode == 410 {
                 failure = AppUpdateStalePackage()
             } else {
                 failure = LoomError.message("从 GitHub Releases 下载更新包失败（HTTP \(http.statusCode)）")
             }
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > expectedSize {
+            failure = LoomError.message("下载的更新包大小超过清单声明（期望 \(expectedSize) 字节）")
+            completionHandler(.cancel)
+            return
+        }
+        responseExpectedLength = response.expectedContentLength
+        let parent = destination.deletingLastPathComponent()
+        let tempURL = parent.appendingPathComponent(".argo-download-\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            failure = LoomError.message("保存更新包失败：无法创建临时文件")
+            completionHandler(.cancel)
             return
         }
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
-            try FileManager.default.moveItem(at: location, to: destination)
-            moved = true
+            fileHandle = try FileHandle(forWritingTo: tempURL)
+            tempFile = tempURL
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            failure = LoomError.message("保存更新包失败：\(error.localizedDescription)")
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else {
+            dataTask.cancel()
+            return
+        }
+        let nextTotal = bytesWritten + Int64(data.count)
+        if nextTotal > expectedSize {
+            failure = LoomError.message("下载的更新包大小超过清单声明（期望 \(expectedSize) 字节）")
+            cleanupTempFile()
+            dataTask.cancel()
+            return
+        }
+        guard let handle = fileHandle else {
+            failure = LoomError.message("保存更新包失败：临时文件未打开")
+            cleanupTempFile()
+            dataTask.cancel()
+            return
+        }
+        do {
+            try handle.write(contentsOf: data)
         } catch {
             failure = LoomError.message("保存更新包失败：\(error.localizedDescription)")
+            cleanupTempFile()
+            dataTask.cancel()
+            return
         }
+        bytesWritten = nextTotal
+        let reportedExpected = responseExpectedLength > 0 ? min(responseExpectedLength, expectedSize) : expectedSize
+        progress(bytesWritten, reportedExpected)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -460,18 +522,24 @@ private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @
         self.continuation = nil
         let userCancelled = self.cancelled
         lock.unlock()
-        guard let continuation else { return }
+        guard let continuation else {
+            cleanupTempFile()
+            return
+        }
         if userCancelled {
+            cleanupTempFile()
             try? FileManager.default.removeItem(at: destination)
             continuation.resume(throwing: CancellationError())
             return
         }
         if let failure {
+            cleanupTempFile()
             try? FileManager.default.removeItem(at: destination)
             continuation.resume(throwing: failure)
             return
         }
         if let error {
+            cleanupTempFile()
             try? FileManager.default.removeItem(at: destination)
             if (error as? URLError)?.code == .cancelled {
                 continuation.resume(throwing: CancellationError())
@@ -480,19 +548,42 @@ private final class GitHubAssetDownload: NSObject, URLSessionDownloadDelegate, @
             }
             return
         }
-        guard moved else {
+        do {
+            try fileHandle?.close()
+            fileHandle = nil
+        } catch {
+            cleanupTempFile()
+            try? FileManager.default.removeItem(at: destination)
+            continuation.resume(throwing: LoomError.message("保存更新包失败：\(error.localizedDescription)"))
+            return
+        }
+        guard let tempFile else {
             continuation.resume(throwing: LoomError.message("下载的更新包未保存"))
             return
         }
-        let actualSize = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: tempFile.path)[.size] as? NSNumber)?.int64Value ?? 0
         guard actualSize > 0 else {
+            cleanupTempFile()
             try? FileManager.default.removeItem(at: destination)
             continuation.resume(throwing: LoomError.message("下载的更新包为空"))
             return
         }
         guard actualSize == expectedSize else {
+            cleanupTempFile()
             try? FileManager.default.removeItem(at: destination)
             continuation.resume(throwing: LoomError.message("下载的更新包大小（\(actualSize) 字节）与清单（\(expectedSize) 字节）不一致"))
+            return
+        }
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: tempFile, to: destination)
+            self.tempFile = nil
+        } catch {
+            cleanupTempFile()
+            try? FileManager.default.removeItem(at: destination)
+            continuation.resume(throwing: LoomError.message("保存更新包失败：\(error.localizedDescription)"))
             return
         }
         continuation.resume()

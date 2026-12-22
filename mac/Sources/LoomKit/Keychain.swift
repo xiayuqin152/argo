@@ -1,92 +1,65 @@
-#if canImport(Security)
 import Foundation
-import Security
 
-/// The gateway device tokens, one generic password per saved host in the
-/// login keychain (api.md v1.14: 「token 在钥匙串」). Readable after the first
-/// unlock so a reconnect after wake works with the screen locked; never
-/// synced to other devices.
+/// The gateway device tokens, one `0600` file per saved host in the local
+/// credential store (`~/Library/Application Support/Loom/.loom-credentials`).
+/// Tokens previously stored in the legacy login keychain (`dev.loom.Loom.gateway`)
+/// are migrated lazily on first read, after which reads never touch Keychain.
 public enum DeviceTokenStore {
     public static let service = "dev.loom.Loom.gateway"
 
-    private static func query(_ id: UUID) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: id.uuidString,
-        ]
-    }
-
-    /// Stores (or replaces) the token for a host.
+    /// Stores (or replaces) the token for a host in local `0600` storage and
+    /// best-effort removes any legacy Keychain entry non-interactively.
     public static func save(_ token: String, for id: UUID) throws {
-        guard GatewayCredential.validToken(token) else { throw LoomError.message("内部错误：设备凭据格式不对") }
-        let data = Data(token.utf8)
-        let update: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        var status = SecItemUpdate(query(id) as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = query(id)
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            add[kSecAttrLabel as String] = "Argo 远程凭据"
-            add[kSecAttrDescription as String] = "Argo 网关设备凭据"
-            status = SecItemAdd(add as CFDictionary, nil)
+        try save(token, for: id, store: .shared)
+    }
+
+    static func save(_ token: String, for id: UUID, store: LocalCredentialStore) throws {
+        guard GatewayCredential.validToken(token) else {
+            throw LoomError.message("内部错误：设备凭据格式不对")
         }
-        guard status == errSecSuccess else {
-            throw LoomError.message("无法把设备凭据存进钥匙串：\(describe(status))")
+        do {
+            try store.save(token, for: id, kind: .gateway)
+        } catch {
+            throw LoomError.message("无法把设备凭据存进本地凭据存储：\(error.localizedDescription)")
         }
     }
 
-    /// The token, nil when there is none; other keychain failures throw.
+    /// The token, nil when there is none; local store safety errors or legacy
+    /// keychain failures throw.
     public static func read(_ id: UUID) throws -> String? {
-        let (status, data) = fetch(id, interactive: true)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data else {
-            throw LoomError.message("无法从钥匙串读取设备凭据：\(describe(status))")
+        try read(id, store: .shared)
+    }
+
+    static func read(_ id: UUID, store: LocalCredentialStore) throws -> String? {
+        do {
+            return try store.read(id, kind: .gateway, validate: GatewayCredential.validToken)
+        } catch {
+            throw LoomError.message("无法从凭据存储读取设备凭据：\(error.localizedDescription)")
         }
-        return validToken(data)
     }
 
-    /// Reads the token without showing any keychain UI, returning both its
-    /// launch access state and the validated token when available.
+    /// Reads the token without showing any UI, returning both its launch access
+    /// state and the validated token when available.
     public static func readNonInteractive(_ id: UUID) -> (access: TokenAccess, token: String?) {
-        let (status, data) = fetch(id, interactive: false)
-        if status == errSecItemNotFound { return (.missing, nil) }
-        guard status == errSecSuccess, let data else { return (.unavailable(reason: describe(status)), nil) }
-        guard let token = validToken(data) else { return (.missing, nil) }
-        return (.available, token)
+        readNonInteractive(id, store: .shared)
     }
 
-    /// Whether the token is readable right now without any keychain UI. A
-    /// locked keychain or an authorization prompt comes back as `unavailable`
-    /// instead of showing a dialog, so launch can read every host quietly.
+    static func readNonInteractive(_ id: UUID, store: LocalCredentialStore) -> (access: TokenAccess, token: String?) {
+        store.readNonInteractive(id, kind: .gateway, validate: GatewayCredential.validToken)
+    }
+
+    /// Whether the token is readable right now without any UI. A locked legacy
+    /// keychain or an authorization prompt comes back as `unavailable` instead
+    /// of showing a dialog, so launch can read every host quietly.
     public static func access(_ id: UUID) -> TokenAccess {
         readNonInteractive(id).access
     }
 
-    private static func fetch(_ id: UUID, interactive: Bool) -> (OSStatus, Data?) {
-        var q = query(id)
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        if !interactive { q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        return (status, item as? Data)
-    }
-
-    private static func validToken(_ data: Data) -> String? {
-        let token = String(decoding: data, as: UTF8.self)
-        return GatewayCredential.validToken(token) ? token : nil
-    }
-
     public static func delete(_ id: UUID) {
-        SecItemDelete(query(id) as CFDictionary)
+        delete(id, store: .shared)
     }
 
-    private static func describe(_ status: OSStatus) -> String {
-        (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
+    static func delete(_ id: UUID, store: LocalCredentialStore) {
+        store.delete(id, kind: .gateway)
     }
 }
-#endif

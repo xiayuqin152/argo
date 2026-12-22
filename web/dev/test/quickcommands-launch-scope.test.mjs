@@ -56,6 +56,7 @@ function fixture({ healthWait = false, receiptWait = false, engine = 'codex', re
   const context = vm.createContext({ app, bus, term, M, extractVars, ApiError,
     activeHostID: () => host, apiFor: hostID => { assert.equal(hostID, 'self'); return api; },
     cur: () => app.ui.ctx, defaultRoot: () => app.ws.path, cachedProfiles: () => null,
+    refreshProfiles: hostID => { assert.equal(hostID, 'self'); return api.profiles(); },
     useCLI() {}, size: () => ({ cols: 120, rows: 40 }), store, SEEN: 'fixture-seen', showPermNote: () => false,
     addTab: (info, ctx) => { tabs.push({ info, ctx }); return info; },
     addTabColumn: (info, ctx, tab) => { tabs.push({ info, ctx, tab }); return info; },

@@ -103,9 +103,9 @@ func TestTaskContinuationAuthorizesCallerBeforePreservingHierarchy(t *testing.T)
 		return
 	}
 	taskTestEnvironment(t)
-	level, originalParent := 2, "original-parent"
-	caller := TaskMeta{ID: "caller", Run: "team-a", Level: &level, Status: TaskRunning, PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid())}
-	original := TaskMeta{ID: "original", Run: "team-b", ParentTaskID: &originalParent, Level: &level}
+	callerLevel, origLevel, originalParent := 1, 2, "original-parent"
+	caller := TaskMeta{ID: "caller", Run: "team-a", Level: &callerLevel, Status: TaskRunning, PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid())}
+	original := TaskMeta{ID: "original", Run: "team-b", ParentTaskID: &originalParent, Level: &origLevel}
 	next := TaskMeta{Run: original.Run}
 	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err == nil || !strings.Contains(err.Error(), "belongs to run") {
 		t.Fatalf("cross-team continuation bypassed caller verification: %+v %v", next, err)
@@ -113,6 +113,12 @@ func TestTaskContinuationAuthorizesCallerBeforePreservingHierarchy(t *testing.T)
 	original.Run = caller.Run
 	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err != nil || next.ParentTaskID != original.ParentTaskID || next.Level != original.Level || next.Run != original.Run {
 		t.Fatalf("authorized continuation changed recorded hierarchy: %+v %v", next, err)
+	}
+	// Continuing an execution at or above the caller's own level (or unlevelled)
+	// would reset delegation depth and must be rejected.
+	callerLevel = 2
+	if err := recordTaskParent(&next, []TaskMeta{caller, original}, original.ID); err == nil || !strings.Contains(err.Error(), "L3 delegation limit") {
+		t.Fatalf("L2 continuing L2 bypassed L3 delegation ceiling: %+v %v", next, err)
 	}
 	caller.Level = nil
 	next = TaskMeta{}
@@ -336,6 +342,46 @@ func TestHistoricalDefaultHomeTeamsUseRecordedTranscript(t *testing.T) {
 				t.Fatalf("unknown home inherited a team: %v %v", runs, err)
 			}
 		})
+	}
+}
+
+func TestResumedTeamRechecksHomeAliasBeforeTaskHandoff(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	dir := taskTestEnvironment(t)
+	alias := filepath.Join(dir, "current")
+	a, b := t.TempDir(), t.TempDir()
+	for _, home := range []string{a, b} {
+		writeLines(t, filepath.Join(home, ".codex", "sessions", "native.jsonl"), codexMeta("native", "", ""))
+	}
+	if err := os.Symlink(a, alias); err != nil {
+		t.Fatal(err)
+	}
+	lead := model.Manifest{ID: "lead", Created: time.Now().Add(-time.Hour), WorkspaceID: "ws", CWD: dir,
+		Profile: model.Profile{Engine: "codex"}, NativeHome: filepath.Join(a, ".codex"), RootSessionID: "native",
+		Transcript: filepath.Join(a, ".codex", "sessions", "native.jsonl")}
+	next := lead
+	next.ID, next.Created, next.Resume, next.TeamID = "resumed", lead.Created.Add(time.Minute), true, lead.ID
+	next.NativeHome = filepath.Join(alias, ".codex")
+	next.Transcript = filepath.Join(next.NativeHome, "sessions", "native.jsonl")
+	for _, m := range []model.Manifest{lead, next} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := TaskMeta{ID: "worker", Run: lead.ID}
+	if err := taskRunMatches(task, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := taskRunMatches(task, next.ID); err == nil || !strings.Contains(err.Error(), "belongs to run") {
+		t.Fatalf("retargeted HOME retained the original team's task access: %v", err)
 	}
 }
 

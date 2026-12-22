@@ -11,15 +11,18 @@
 // up and writes. Each window imports into its own host; the Mac host list is
 // export only here.
 import { fullText } from './time-text.js';
-import { h, store, asset, ensureStylesheet } from './util.js';
+import { h, store, asset, ensureStylesheet, bus } from './util.js';
 import { app, saveSettings } from './state.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { activeHostID } from './host-client.js';
+import { storageSlot } from './host-storage.js';
 import { modal, toast, toastError } from './ui.js';
 import { inNativeShell, post, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
 import * as M from './config-transfer-model.js';
 import { closeSettings, openSettings, settingsOpen } from './settings.js';
 
 const RECENT_KEY = 'loom.agent.recent';
+const recentKey = (hostID) => storageSlot(RECENT_KEY, hostID);
 const SHELL_TIMEOUT_MS = 15000;
 const STATUS_TEXT = { new: '新增', same: '相同', differs: '不同', skipped: '已跳过' };
 const RESULT_TEXT = { done: '已导入', failed: '失败', notRun: '未执行' };
@@ -59,19 +62,22 @@ function download(name, text) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-let busy = false;
+let busyOwner = null;
+let importInFlight = 0;
 async function exportConfig() {
-  if (busy) return;
-  busy = true;
+  if (busyOwner || importInFlight > 0) return;
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const token = {};
+  busyOwner = token;
   try {
-    const [own, shell] = await Promise.all([api.configExport(), askShell()]);
+    const [own, shell] = await Promise.all([hostApi.configExport(), askShell()]);
     const machines = [{ name: shell?.currentName || own.host, current: true, ...own }];
     const missed = [];
     for (const m of shell?.machines || []) {
       if (m?.config && typeof m.config === 'object') machines.push({ ...m.config, name: m.name, current: false });
       else missed.push(m?.name || '未命名主机');
     }
-    const file = M.buildFile({ page: { settings: pageSettings(), agentRecent: store.get(RECENT_KEY, []) }, macHosts: shell?.hosts ?? null, machines });
+    const file = M.buildFile({ page: { settings: pageSettings(), agentRecent: store.get(recentKey(hostID), []) }, macHosts: shell?.hosts ?? null, machines });
     const name = M.fileName();
     download(name, JSON.stringify(file, null, 2) + '\n');
     const parts = [`已导出 ${name}（${machines.length} 台主机）`, '凭据需重新填写'];
@@ -81,7 +87,7 @@ async function exportConfig() {
   } catch (e) {
     toastError('导出配置失败：', e);
   } finally {
-    busy = false;
+    if (busyOwner === token) busyOwner = null;
   }
 }
 
@@ -98,32 +104,40 @@ function chooseFile() {
 }
 
 async function importConfig() {
-  if (busy) return;
+  if (busyOwner || importInFlight > 0) return;
   // An old shell has no file chooser for the page; say so instead of a dead button.
   if (inNativeShell() && !shellHas(SHELL_CAP.configTransfer)) { toast(shellUpgradeToast('导入配置'), 'warn'); return; }
-  busy = true;
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const token = {};
+  busyOwner = token;
+  let handedToDialog = false;
   try {
     const f = await chooseFile();
-    if (!f) return;
+    if (!f || activeHostID() !== hostID) return;
     let doc;
-    try { doc = M.parseFile(await f.text()); } catch (e) { toast('无法导入：' + e.message, 'err'); return; }
-    const health = await api.health({ quiet: true }).catch(() => null);
+    const rawText = await f.text();
+    if (activeHostID() !== hostID) return;
+    try { doc = M.parseFile(rawText); } catch (e) { toast('无法导入：' + e.message, 'err'); return; }
+    const health = await hostApi.health({ quiet: true }).catch(() => null);
+    if (activeHostID() !== hostID) return;
     const index = M.pickMachine(doc.machines, { host: health?.host || '' });
-    const state = { doc, index, plans: await preview(doc.machines[index]) };
-    await importDialog(state, f.name);
+    const plans = await preview(hostApi, doc.machines[index]);
+    if (activeHostID() !== hostID) return;
+    handedToDialog = true;
+    await importDialog({ doc, index, plans, hostID, hostApi, token }, f.name);
   } catch (e) {
-    toastError('导入配置失败：', e);
+    if (activeHostID() === hostID) toastError('导入配置失败：', e);
   } finally {
-    busy = false;
+    if (!handedToDialog && busyOwner === token) busyOwner = null;
   }
 }
 
-const preview = async (machine) => (machine ? (await api.configPreview(machine)).sections || [] : []);
+const preview = async (hostApi, machine) => (machine ? (await hostApi.configPreview(machine)).sections || [] : []);
 
-function pagePlan(doc) {
+function pagePlan(doc, hostID = activeHostID()) {
   if (!doc.page) return null;
   const incoming = M.pageEntries(doc.page.settings, doc.page.agentRecent);
-  const current = M.pageEntries(app.settings, store.get(RECENT_KEY, []));
+  const current = M.pageEntries(app.settings, store.get(recentKey(hostID), []));
   return { ...M.PAGE_SECTION, items: M.planPage(incoming, current) };
 }
 
@@ -181,14 +195,18 @@ function hostsBox(hosts) {
 }
 
 function importDialog(state, fileLabel) {
+  const hostID = state.hostID || activeHostID();
+  const stillOnHost = () => !state.hostID || activeHostID() === state.hostID;
+  const hostApi = state.hostApi || apiFor(hostID);
   const choices = new Map(); // section id → {on, overwrite}
+  let sourceSeq = 0;
   const choice = (sec) => { if (!choices.has(sec.id)) choices.set(sec.id, { on: M.defaultOn(sec), overwrite: false }); return choices.get(sec.id); };
   const list = h('div.ct-sections');
   const exec = h('div.ct-exec-box');
   const err = h('div.error-text', { role: 'alert' });
   const showExec = () => exec.replaceChildren(...execBox(M.selectedRuns(state.plans, choices)));
   const fill = () => {
-    const page = pagePlan(state.doc);
+    const page = pagePlan(state.doc, hostID);
     const omitted = state.doc.machines[state.index]?.omitted || [];
     list.replaceChildren(
       ...state.plans.map((p) => sectionBox(p, choice(p), showExec)),
@@ -200,12 +218,22 @@ function importDialog(state, fileLabel) {
   const source = state.doc.machines.length > 1 ? h('select.ct-source', { 'aria-label': '从哪台主机的配置导入',
     onchange: async (e) => {
       const next = Number(e.target.value);
+      const seq = ++sourceSeq;
       try {
-        state.plans = await preview(state.doc.machines[next]);
+        const nextPlans = await preview(hostApi, state.doc.machines[next]);
+        if (seq !== sourceSeq || !stillOnHost()) return;
+        for (const id of [...choices.keys()]) {
+          if (id !== M.PAGE_SECTION.id) choices.delete(id);
+        }
+        state.plans = nextPlans;
         state.index = next;
         err.textContent = '';
         fill();
-      } catch (x) { e.target.value = String(state.index); err.textContent = '读取差异失败：' + (x.message || x); }
+      } catch (x) {
+        if (seq !== sourceSeq || !stillOnHost()) return;
+        e.target.value = String(state.index);
+        err.textContent = '读取差异失败：' + (x.message || x);
+      }
     } }, state.doc.machines.map((m, i) => h('option', { value: String(i), selected: i === state.index }, M.machineLabel(m)))) : null;
   fill();
   const body = h('div.ct-dialog',
@@ -213,42 +241,99 @@ function importDialog(state, fileLabel) {
     h('p.ct-note', M.CREDENTIAL_NOTE),
     source ? h('div.form-row', h('label', '来源主机'), source) : null,
     list, exec, err);
-  return modal({ title: '导入配置', body, buttons: [
-    { label: '取消', value: null },
-    { label: '导入所选', primary: true, onClick: async () => {
-      err.textContent = '';
-      const result = await runImport(state, choices);
-      if (result?.changed) {
-        // The host changed after the preview: show the new differences, keep the choices.
-        try { state.plans = await preview(state.doc.machines[state.index]); fill(); } catch { /* keep the old list */ }
-        err.textContent = result.changed;
-        return false;
-      }
-      if (result?.error) { err.textContent = result.error; return false; }
-      if (result) showResult(result);
-      return true;
-    } },
-  ] });
+  const token = state.token || {};
+  let dialogCtl = null;
+  let inFlight = false;
+  let disposed = false;
+  const releaseOwner = () => { if (busyOwner === token) busyOwner = null; };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    offHost();
+    releaseOwner();
+  };
+  const offHost = bus.on('host', () => { if (!stillOnHost()) { dialogCtl?.close(null); dispose(); } });
+  return modal({
+    title: '导入配置', body,
+    init: (ctl) => { dialogCtl = ctl; },
+    onDispose: dispose,
+    onLate: () => {},
+    buttons: [
+      { label: '取消', value: null },
+      { label: '导入所选', primary: true, onClick: async (ctl) => {
+        if (!stillOnHost()) { (ctl || dialogCtl)?.close(null); dispose(); return true; }
+        if (importInFlight > 0 || (busyOwner && busyOwner !== token)) {
+          err.textContent = '已有另一项配置导出或导入正在进行，请稍后再试';
+          return false;
+        }
+        busyOwner = token;
+        err.textContent = '';
+        inFlight = true;
+        importInFlight++;
+        try {
+          const result = await runImport({ ...state, hostApi }, choices);
+          if (result?.changed) {
+            if (!disposed && stillOnHost()) {
+              try { state.plans = await preview(hostApi, state.doc.machines[state.index]); if (!disposed && stillOnHost()) fill(); } catch { /* keep the old list */ }
+              if (!disposed && stillOnHost()) {
+                err.textContent = result.changed;
+                return false;
+              }
+            }
+            (ctl || dialogCtl)?.close(null);
+            dispose();
+            toast((stillOnHost() ? '配置导入未完成：' : '原主机配置导入未完成：') + result.changed, 'err');
+            return true;
+          }
+          if (result?.error) {
+            if (!disposed && stillOnHost()) {
+              err.textContent = result.error;
+              return false;
+            }
+            (ctl || dialogCtl)?.close(null);
+            dispose();
+            toast(result.error, 'err');
+            return true;
+          }
+          if (result) {
+            if (stillOnHost()) showResult(result);
+            else toast('原主机的配置导入已完成');
+          }
+          return true;
+        } finally {
+          inFlight = false;
+          importInFlight--;
+          if (disposed || dialogCtl?.background) releaseOwner();
+        }
+      } },
+    ],
+  }).finally(() => {
+    if (!inFlight && !dialogCtl?.background) dispose();
+    else releaseOwner();
+  });
 }
 
 // Writes the confirmed categories: loomd first (it backs up both halves),
 // then the page's own settings.
 async function runImport(state, choices) {
+  const hostID = state.hostID || activeHostID();
+  const rKey = recentKey(hostID);
+  const hostApi = state.hostApi || apiFor(hostID);
   const apply = {}, tokens = {};
   for (const p of state.plans) {
     const c = choices.get(p.id);
     if (c?.on && p.items.some((it) => it.status === 'new' || it.status === 'differs')) { apply[p.id] = { overwrite: c.overwrite }; tokens[p.id] = p.token; }
   }
-  const page = pagePlan(state.doc);
+  const page = pagePlan(state.doc, hostID);
   const pc = page && choices.get(page.id);
   const pageKeys = page && pc?.on ? M.chosen(page.items, pc.overwrite) : new Set();
   if (!Object.keys(apply).length && !pageKeys.size) return { error: '没有选择要导入的内容' };
-  const before = { 'loom.settings': app.settings, [RECENT_KEY]: store.get(RECENT_KEY, []) };
+  const before = { 'loom.settings': app.settings, [rKey]: store.get(rKey, []) };
   let server = { results: [], backup: '' };
   const machine = state.doc.machines[state.index];
   if (machine || pageKeys.size) {
     try {
-      server = await api.configImport({ machine: machine || { host: '', sections: {} }, apply, tokens, page: before });
+      server = await hostApi.configImport({ machine: machine || { host: '', sections: {} }, apply, tokens, page: before });
     } catch (e) {
       if (e.status === 409 && e.body?.code === 'config_changed') return { changed: e.message + '。差异已重新读取，请再确认一次。' };
       return { error: '导入失败：' + (e.message || e) };
@@ -256,9 +341,15 @@ async function runImport(state, choices) {
   }
   const results = [...server.results];
   if (pageKeys.size) {
-    const next = M.applyPage(page.items, pageKeys, app.settings);
-    const ok = (next.agentRecent === null || store.set(RECENT_KEY, next.agentRecent)) && !store.unreadable('loom.settings');
-    if (ok) { Object.assign(app.settings, next.settings); saveSettings(); if (pageKeys.has('customShortcuts')) (await import('./custom-shortcuts.js')).applyStoredShortcuts(); }
+    const next = M.applyPage(page.items, pageKeys, {});
+    const settingKeys = Object.keys(next.settings);
+    const ok = (!settingKeys.length || !store.unreadable('loom.settings'))
+      && (next.agentRecent === null || store.set(rKey, next.agentRecent));
+    if (ok && settingKeys.length) {
+      for (const key of settingKeys) app.settings[key] = next.settings[key];
+      saveSettings();
+      if (pageKeys.has('customShortcuts')) (await import('./custom-shortcuts.js')).applyStoredShortcuts();
+    }
     results.push({ id: page.id, label: page.label, status: ok ? 'done' : 'failed', applied: [...pageKeys], error: ok ? '' : '页面存储无法写入，原值保持不变' });
   }
   return { results, backup: server.backup };

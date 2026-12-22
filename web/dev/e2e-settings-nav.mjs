@@ -267,7 +267,7 @@ try {
   for (let prev = null; JSON.stringify(prev) !== JSON.stringify(early); ) { prev = early; await sleep(300); early = await ev(pal); }
   ok(early.length >= 2 && !early.includes('设置：目标地址'), '读取完成前「设置」已有多项（' + early.length + '）');
   const lastEarly = early[early.length - 1];
-  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(lastEarly)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);
+  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(lastEarly)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 129, clientY: 180 }))`);
   // Select the target, then move through the keyboard path without depending
   // on hundreds of key round trips while unrelated sections are loading.
   await key('ArrowUp', 'ArrowUp', 38);
@@ -281,7 +281,7 @@ try {
   ok(await ev(selected) === picked, '补列之后选中的仍是「' + picked + '」（当前：' + await ev(selected) + '）');
   // Typing is a new query: it still starts from the top.
   const long = '设置：每个 Agent 最多自动续跑几次';
-  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(long)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))`);
+  await ev(`[...document.querySelectorAll('#pal-list li[role=option]')].find((li) => li.getAttribute('aria-label') === ${JSON.stringify(long)}).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 73, clientY: 105 }))`);
   ok(await ev(selected) === long, '鼠标移到「' + long + '」');
   await typeText('续');
   await until(`document.querySelector('.palette input').value === '>设置续'`, '再输入一个字');
@@ -317,13 +317,25 @@ try {
   await until(settingsOpen, '设置页可见');
 
   console.log('5. 设置页搜索');
-  await ev(`document.querySelector('#settings .settings-tab[data-cat=terminal]').click()`);
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 570, height: 860, deviceScaleFactor: 1, mobile: false });
+  await ev(`document.querySelector('#settings .settings-tab[aria-selected=true]').focus();
+    document.querySelector('#settings .settings-tab[data-cat=terminal]').click()`);
+  ok(await ev(`document.activeElement === document.querySelector('#settings .settings-tab[data-cat=terminal][aria-selected=true]')`), '选择新分类后焦点同步到选中项');
   ok(await ev(`window.loom.command('find')`), '⌘F（find）在设置页里被接住');
   ok(await ev(`document.activeElement?.classList.contains('settings-search')`), '焦点到设置搜索框');
   // 「续跑」 alone also hits the team roles' permission notes (Agent); the
   // three switches share 「自动续跑」.
   await typeText('自动续跑');
   await until(`document.querySelector('#settings .settings-tab[aria-selected=true]')?.dataset.cat === 'resume'`, '当前类别没有命中，自动展开有命中的「出错与续跑」');
+  ok(await ev(`(() => {
+    const nav = document.querySelector('#settings .settings-nav');
+    const selected = nav.querySelector('[aria-selected=true]').getBoundingClientRect();
+    const bounds = nav.getBoundingClientRect();
+    return nav.getAttribute('aria-orientation') === 'horizontal' && selected.left >= bounds.left && selected.right <= bounds.right &&
+      document.activeElement.classList.contains('settings-search');
+  })()`), '窄窗搜索时选中的分类完整可见，输入焦点保留');
+  await shot('search-narrow');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   const expect = ['出错后自动续跑', '计划没做完时自动续跑', '每个 Agent 最多自动续跑几次'];
   ok(JSON.stringify(await ev(shownRows)) === JSON.stringify(expect), '只留命中的三行');
   ok(await ev(`[...document.querySelectorAll('#settings .settings-panel:not([hidden]) mark.set-hit')].every((m) => m.textContent === '自动续跑') && document.querySelectorAll('#settings .settings-panel:not([hidden]) mark.set-hit').length >= 3`), '命中的关键词高亮');
@@ -427,7 +439,7 @@ try {
   ok(await ev(`${rowOf('termFont')}.querySelector('.set-changed')?.title === '默认：14' && !!${rowOf('termFont')}.querySelector('.set-reset') && !${rowOf('termLineHeight')}.querySelector('.set-changed')`), '本地数字改成 16：只这一行标记，默认取自页面默认值 14');
   await ev(`(() => { const q = document.querySelector('.settings-search'); q.value = ''; q.focus(); })()`);
   await typeText('已改');
-  await until(`JSON.stringify(${shownRows}) === JSON.stringify(['字号'])`, '搜「已改」只留改过的行');
+  await until(`JSON.stringify(${shownRows}) === JSON.stringify(['终端字号'])`, '搜「已改」只留终端字号，会话字号仍为默认');
   ok(await ev(`['agent', 'browser'].every((c) => document.querySelector('#settings .settings-tab[data-cat=' + c + ']').classList.contains('set-none'))`), 'Agent、浏览器的改动都已恢复默认：这两类没有「已改」');
   await key('Escape', 'Escape', 27);
   await until(`document.querySelector('.settings-search').value === ''`, '清空搜索');

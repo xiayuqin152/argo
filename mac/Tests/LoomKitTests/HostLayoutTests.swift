@@ -30,7 +30,6 @@ final class HostLayoutTests: XCTestCase {
         let context: [String: Any] = [
             "tabs": [tab],
             "active": "tab-a",
-            "editor": ["open": true, "root": "/a"] as [String: Any],
         ]
         let ui: [String: Any] = [
             "ctx": ctx,
@@ -65,28 +64,33 @@ final class HostLayoutTests: XCTestCase {
         XCTAssertNil(store.record(hostID: hostB), "another host never sees host A's layout")
     }
 
-    func testEditorTabsSurvivePortChangesWithoutNativeIdentities() throws {
+    func testFileGroupAndFloatingTerminalSurvivePortChangesWithoutEditorStateOrContent() throws {
         var raw = snapshot(host: hostA)
-        var ui = value(raw, ["workspaces", "w1", "ui"]) as! [String: Any]
-        ui["editorTabs"] = ["tabs": [
-            ["id": "editor-b", "title": "资料 B", "context": "root:/b", "roots": ["/b"], "token": "private-token", "window": "native-b", "scope": "/private/scope", "script": "never-save", "buffer": "unsaved-code"] as [String: Any],
-            ["id": "editor-a", "title": "代码 A", "context": "root:/a", "roots": ["/a"]] as [String: Any],
-        ], "active": "editor-a", "manual": true] as [String: Any]
-        raw["workspaces"] = ["w1": ["savedAt": 100, "ui": ui]]
+        let files: [[String: Any]] = [["path": "/a/x.go", "buffer": "draft"], ["path": "/a/y.go"]]
+        let group: [String: Any] = ["k": "file", "id": "w1@root:/a", "ws": "w1", "files": files, "current": "/a/y.go"]
+        let context: [String: Any] = ["tabs": [["id": "code", "tree": group]], "active": "code"]
+        let floating: [String: Any] = [
+            "hostID": hostA.uuidString, "ws": "w1", "ctx": "root:/a", "id": "t1", "collapsed": false,
+            "rect": ["x": 15, "y": 42, "width": 540, "height": 400, "extra": 1], "session": "unsaved",
+        ]
+        let ui: [String: Any] = [
+            "ctx": "root:/a", "contexts": ["root:/a": context], "editorState": 3, "floatingTerminal": floating,
+            "editorTabs": ["window": "old-ide"], "codeHidden": true, "sizes": ["code": 0.4, "sidebar": 280],
+        ]
+        raw["workspaces"] = ["w1": ["savedAt": 200, "ui": ui]]
         XCTAssertTrue(store.save(hostID: hostA, snapshot: raw))
         let loaded = try XCTUnwrap(store.record(hostID: hostA))
-        let tabs = try XCTUnwrap(value(loaded, ["workspaces", "w1", "ui", "editorTabs", "tabs"]) as? [[String: Any]])
-        XCTAssertEqual(tabs.compactMap { $0["id"] as? String }, ["editor-b", "editor-a"])
-        XCTAssertEqual(tabs.first?["title"] as? String, "资料 B")
-        XCTAssertEqual(value(loaded, ["workspaces", "w1", "ui", "editorTabs", "active"]) as? String, "editor-a")
-        let text = String(data: try JSONSerialization.data(withJSONObject: loaded), encoding: .utf8)!
-        for secret in ["private-token", "native-b", "/private/scope", "never-save", "unsaved-code"] { XCTAssertFalse(text.contains(secret)) }
-        ui["editorTabs"] = ["tabs": [tabs[0], tabs[0]], "active": "editor-b"]
-        raw["workspaces"] = ["w1": ["savedAt": 200, "ui": ui]]
-        // D68: a duplicate tab identity is skipped, the first one is kept.
-        XCTAssertTrue(store.save(hostID: hostA, snapshot: raw))
-        let kept = try XCTUnwrap(value(store.record(hostID: hostA), ["workspaces", "w1", "ui", "editorTabs", "tabs"]) as? [[String: Any]])
-        XCTAssertEqual(kept.compactMap { $0["id"] as? String }, ["editor-b"])
+        let prefix = ["workspaces", "w1", "ui"]
+        let tabs = try XCTUnwrap(value(loaded, prefix + ["contexts", "root:/a", "tabs"]) as? [[String: Any]])
+        let tree = try XCTUnwrap(tabs.first?["tree"] as? [String: Any])
+        XCTAssertEqual(tree["current"] as? String, "/a/y.go")
+        XCTAssertEqual((tree["files"] as? [[String: Any]])?.compactMap { $0["path"] as? String }, ["/a/x.go", "/a/y.go"])
+        XCTAssertEqual(value(loaded, prefix + ["editorState"]) as? Int, 3)
+        XCTAssertEqual(value(loaded, prefix + ["floatingTerminal", "id"]) as? String, "t1")
+        XCTAssertEqual(value(loaded, prefix + ["floatingTerminal", "rect", "width"]) as? Double, 540)
+        XCTAssertNil(value(loaded, prefix + ["sizes", "code"]))
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: loaded), as: UTF8.self)
+        for key in ["old-ide", "draft", "unsaved", "codeHidden", "extra"] { XCTAssertFalse(text.contains(key)) }
     }
 
     func testSecondHostHasItsOwnFile() throws {
@@ -98,14 +102,13 @@ final class HostLayoutTests: XCTestCase {
         XCTAssertEqual(value(store.record(hostID: hostB), ["workspaces", "w2", "ui", "ctx"]) as? String, "root:/b")
     }
 
-    func testSanitizerKeepsEditorAndPaneKindsButDropsSecrets() throws {
+    func testSanitizerKeepsPaneKindsButDropsSecrets() throws {
         var raw = snapshot(host: hostA)
         var ui = (value(raw, ["workspaces", "w1", "ui"]) as! [String: Any])
         ui["token"] = "secret-token"
         ui["output"] = "terminal bytes"
         var ctx = (value(ui, ["contexts", "root:/a"]) as! [String: Any])
         ctx["transcript"] = ["hello"]
-        ctx["editor"] = ["open": true, "root": "/a"]
         ui["contexts"] = ["root:/a": ctx]
         raw["workspaces"] = ["w1": ["savedAt": 100, "ui": ui]]
         XCTAssertTrue(store.save(hostID: hostA, snapshot: raw))
@@ -115,7 +118,6 @@ final class HostLayoutTests: XCTestCase {
         XCTAssertFalse(text.contains("secret-token"))
         XCTAssertFalse(text.contains("terminal bytes"))
         XCTAssertFalse(text.contains("transcript"))
-        XCTAssertEqual(value(loaded, ["workspaces", "w1", "ui", "contexts", "root:/a", "editor", "open"]) as? Bool, true)
         let tabs = value(loaded, ["workspaces", "w1", "ui", "contexts", "root:/a", "tabs"]) as? [[String: Any]]
         let tree = tabs?.first?["tree"] as? [String: Any]
         let browser = tree?["b"] as? [String: Any]

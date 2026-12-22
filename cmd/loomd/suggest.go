@@ -173,7 +173,7 @@ var topLevelCommands = []string{
 	"adb", "agent", "app", "autostart", "browser", "channel", "cli", "device", "devices",
 	"digest", "doctor", "hc", "hook", "index", "install", "ledger", "logs", "mac", "pair", "phone",
 	"ptyd", "review", "rg", "rollbacks", "serve", "sessions", "setup", "slot", "state", "status",
-	"statusline", "stop", "tailcat", "task", "terminal", "token", "ui", "uninstall", "upstream", "version", "vscode", "worktree",
+	"statusline", "stop", "tailcat", "task", "terminal", "token", "ui", "uninstall", "update", "upstream", "version", "worktree",
 }
 
 // suggestTopLevelError handles `argo <typo>` where no module matched at all.

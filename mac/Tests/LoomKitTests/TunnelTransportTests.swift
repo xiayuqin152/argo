@@ -138,6 +138,138 @@ final class TunnelTransportTests: XCTestCase {
         gateway.releaseConnects()
     }
 
+    // MARK: Token open vs control drop
+
+    /// Dropping the control stream while `loomdToken` is in flight must cancel
+    /// the pending `StreamOpener` promptly and fail with a retryable
+    /// `GatewayError` rather than `CancellationError`, so `HostSession.runRemote`
+    /// tears down the pass instead of leaving a zombie live tunnel behind.
+    func testControlDropFailsInFlightLoomdTokenPromptlyWithGatewayError() throws {
+        final class OutcomeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: (error: Error?, finishedAt: TimeInterval) = (nil, .greatestFiniteMagnitude)
+            func set(_ error: Error?, at now: TimeInterval) {
+                lock.lock()
+                value = (error, now)
+                lock.unlock()
+            }
+            func get() -> (error: Error?, finishedAt: TimeInterval) {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let gateway = try Gateway()
+        let host = LoomHost(name: "Test", address: "127.0.0.1", gatewayPort: gateway.port,
+                            fingerprint: gateway.fingerprint, deviceID: "test")
+        let tunnel = Tunnel(host: host, localPort: try XCTUnwrap(Ports.bind(0)),
+                            token: String(repeating: "a", count: 64))
+        defer { gateway.releaseToken(); tunnel.stop(); gateway.stop() }
+        tunnel.start()
+
+        let hello = expectation(description: "first hello")
+        Task {
+            do { _ = try await tunnel.waitHello(timeout: 8); hello.fulfill() } catch { XCTFail("\(error)") }
+        }
+        wait(for: [hello], timeout: 10)
+
+        let tokenFailed = expectation(description: "loomdToken fails after control drop")
+        let outcome = OutcomeBox()
+        Task {
+            do {
+                _ = try await tunnel.loomdToken(timeout: 8)
+                XCTFail("loomdToken must fail when control drops mid-open")
+            } catch {
+                outcome.set(error, at: MonotonicClock.now())
+            }
+            tokenFailed.fulfill()
+        }
+
+        XCTAssertTrue(gateway.wait(for: "token-1.open", timeout: 5), "token stream reached the gateway")
+        let dropAt = MonotonicClock.now()
+        gateway.dropControl()
+
+        wait(for: [tokenFailed], timeout: 4)
+        let result = outcome.get()
+        XCTAssertLessThan(result.finishedAt - dropAt, 4,
+                          "dropControl must abort pendingOpeners promptly instead of waiting for the 8 s opener timeout")
+        let error = try XCTUnwrap(result.error)
+        XCTAssertFalse(error is CancellationError,
+                       "transient control drop must not throw CancellationError: \(error)")
+        guard case .network = error as? GatewayError else {
+            return XCTFail("expected retryable GatewayError.network, got \(error)")
+        }
+        XCTAssertTrue(RecoveryFailure.isRetryable(error))
+    }
+
+    /// Task cancellation and explicit `tunnel.stop()` must still abort an
+    /// in-flight `loomdToken` promptly with `CancellationError`.
+    func testTaskCancelAndTunnelStopStillThrowCancellationErrorFromLoomdToken() throws {
+        final class ErrorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Error?
+            func set(_ error: Error?) {
+                lock.lock()
+                value = error
+                lock.unlock()
+            }
+            func get() -> Error? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let gateway = try Gateway()
+        let host = LoomHost(name: "Test", address: "127.0.0.1", gatewayPort: gateway.port,
+                            fingerprint: gateway.fingerprint, deviceID: "test")
+        let tunnel = Tunnel(host: host, localPort: try XCTUnwrap(Ports.bind(0)),
+                            token: String(repeating: "a", count: 64))
+        defer { gateway.releaseToken(); tunnel.stop(); gateway.stop() }
+        tunnel.start()
+
+        let hello = expectation(description: "first hello")
+        Task {
+            do { _ = try await tunnel.waitHello(timeout: 8); hello.fulfill() } catch { XCTFail("\(error)") }
+        }
+        wait(for: [hello], timeout: 10)
+
+        let cancelled = expectation(description: "task-cancelled loomdToken")
+        let cancelOutcome = ErrorBox()
+        let tokenTask = Task {
+            do {
+                _ = try await tunnel.loomdToken(timeout: 8)
+                XCTFail("cancelled loomdToken must throw CancellationError")
+            } catch {
+                cancelOutcome.set(error)
+            }
+            cancelled.fulfill()
+        }
+        XCTAssertTrue(gateway.wait(for: "token-1.open", timeout: 5))
+        tokenTask.cancel()
+        wait(for: [cancelled], timeout: 4)
+        XCTAssertTrue(cancelOutcome.get() is CancellationError,
+                      "task cancellation must throw CancellationError, got \(String(describing: cancelOutcome.get()))")
+
+        let stopped = expectation(description: "tunnel-stopped loomdToken")
+        let stopOutcome = ErrorBox()
+        Task {
+            do {
+                _ = try await tunnel.loomdToken(timeout: 8)
+                XCTFail("stopped tunnel loomdToken must throw CancellationError")
+            } catch {
+                stopOutcome.set(error)
+            }
+            stopped.fulfill()
+        }
+        XCTAssertTrue(gateway.wait(for: "token-2.open", timeout: 5))
+        tunnel.stop()
+        wait(for: [stopped], timeout: 4)
+        XCTAssertTrue(stopOutcome.get() is CancellationError,
+                      "tunnel.stop() must throw CancellationError, got \(String(describing: stopOutcome.get()))")
+    }
+
     // MARK: Fixture
 
     private func connect(to port: Int) -> NWConnection {
@@ -228,6 +360,11 @@ final class TunnelTransportTests: XCTestCase {
             create("connect-release")
         }
 
+        /// Lets every held `token` stream send its reply.
+        func releaseToken() {
+            create("token-release")
+        }
+
         private func create(_ name: String) {
             FileManager.default.createFile(atPath: root.appendingPathComponent(name).path, contents: Data())
         }
@@ -247,7 +384,7 @@ listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
 der=ssl.PEM_cert_to_DER_cert((root/'cert.pem').read_text())
 fp=base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip('=')
 (root/'listen.json').write_text(json.dumps({'port':listener.getsockname()[1],'fingerprint':fp}))
-lock=threading.Lock();counts={'control':0,'http':0,'connect':0}
+lock=threading.Lock();counts={'control':0,'http':0,'connect':0,'token':0}
 hello=b'{"ok":true}\n{"type":"hello","proto":1,"version":"test","commit":"test","ptyd":2,"arch":"amd64","capabilities":[]}\n'
 def take(kind):
  with lock:
@@ -291,6 +428,12 @@ def serve(raw):
     conn.sendall(b'{"ok":true}\n')
     while conn.recv(4096):pass
     marker(f'connect-{n}.closed')
+   elif obj['op']=='token':
+    n=take('token');marker(f'token-{n}.open')
+    end=time.time()+8
+    while not (root/'token-release').exists() and time.time()<end:time.sleep(0.02)
+    conn.sendall(b'{"ok":true,"token":"'+b'b'*64+b'"}\n')
+    marker(f'token-{n}.closed')
    else:
     conn.sendall(b'{"ok":false,"error":"unsupported","code":"other"}\n')
  except Exception as e:print(type(e).__name__,str(e),flush=True)

@@ -226,7 +226,7 @@ func TestReleasedShellWithUnmanagedCLI(t *testing.T) {
 		}
 	}
 	known := map[string]string{m.ID: ws}
-	resyncEvents := e.s.agents.resync(snapSub, ws, known)
+	resyncEvents := e.s.agents.resync(t.Context(), snapSub, ws, known)
 	snapUnsub()
 	foundResyncRemoved := false
 	for _, ev := range resyncEvents {

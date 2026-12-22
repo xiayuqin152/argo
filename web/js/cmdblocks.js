@@ -566,6 +566,10 @@ export function installCommandBlocks(env) {
           // Scope is captured before the dynamic import. Only the block's own
           // command/cwd are used; never reconstruct a command from its output.
           const focus = env.focusRef();
+          if (pane.released || (focus && ((pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)))) {
+            env.toast('请先切回这个终端所在的主机和工作区，再存为常用命令', 'warn');
+            return false;
+          }
           const cwd = b.cwd || pane.info?.cwdNow || pane.info?.cwd || '';
           return import('./quickcommands.js').then((m) => m.saveCommandBlock({ command: b.command, commandTextState: b.commandTextState, cwd }, focus));
         } },
@@ -579,7 +583,7 @@ export function installCommandBlocks(env) {
     ];
     const menu = env.contextMenu(x, y, items(), { label: '命令块' });
     // The terminal's handoff state comes from loomd once; the rows follow.
-    if (env.handoff?.on() && !pane.isAgentPane && !env.handoff.cached(pane)) env.handoff.load(pane).then(() => menu?._setItems?.(items()), () => {});
+    if (env.handoff?.on(pane) && !pane.isAgentPane && !env.handoff.cached(pane)) env.handoff.load(pane).then(() => menu?._setItems?.(items()), () => {});
   };
 }
 
@@ -587,7 +591,7 @@ export function installCommandBlocks(env) {
 // shell goes to an Agent only when handed off here: this running block (once)
 // or every failure of this terminal. A finished block has 「发给 Agent」.
 function handoffItems(env, pane, b) {
-  if (!env.handoff?.on() || pane.isAgentPane) return [];
+  if (!env.handoff?.on(pane) || pane.isAgentPane) return [];
   const st = env.handoff.cached(pane) || { all: false, blocks: [] };
   const toggle = (seq, value, done) => env.handoff.set(pane, seq, value).then(() => env.toast(done), (e) => env.toast('没有保存：' + (e?.message || e), 'warn'));
   // BG184-01: the menu was built while the command ran; by the click it may
@@ -626,6 +630,11 @@ function copyOutput(env, pane, r) {
 // the user filtered there, sent instead of the whole output.
 function sendToAgent(env, pane, r, shown = null) {
   if (!r) return false;
+  const focus = env.focusRef?.();
+  if (pane.released || (focus && ((pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)))) {
+    env.toast('请先切回这个终端所在的主机和工作区，再发给 Agent', 'warn');
+    return true;
+  }
   const out = shown ? null : pane.blocks.output(r);
   if (!shown && out === null) { env.toast(OUTPUT_GONE, 'warn'); return true; }
   if (out?.pending) { env.toast('终端还在重放这条命令的输出，稍后再试', 'warn'); return true; }
@@ -634,7 +643,8 @@ function sendToAgent(env, pane, r, shown = null) {
   const text = agentPayload(r.b, { line: r.b.command ? '' : pane.blocks.promptLine(r), output: shown ? shown.output : out.text, partial: shown ? !!shown.partial : out.partial, filter: shown?.filter || '' });
   // The one delivery path (D69, BG196-02): queued while the Agent works,
   // never typed into a dialog; deliver focuses it and says when it queued.
-  env.deliver({ terminal: t.id, text, source: 'command-block' }).then((res) => { if (res.delivered) env.toast(`已发给 ${res.name}（未回车）`); });
+  env.deliver({ terminal: t.id, ...(pane.hostID ? { hostID: pane.hostID } : {}), text, source: 'command-block' })
+    .then((res) => { if (res?.delivered) env.toast(`已发给 ${res.name}（未回车）`); });
   return true;
 }
 

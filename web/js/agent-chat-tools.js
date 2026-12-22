@@ -304,13 +304,13 @@ function toolNode(it, pane, views, opts = null) {
         } }, path));
       } else {
         summary.append(h('span.chat-file-name', path));
-        summary.append(h('button.chat-file-copy', { type: 'button', title: '无法确定工具调用目录，仅复制路径', dataset: { chatFocus: `copy:${path}` }, onclick: () => copyText(path) }, '复制'));
+        summary.append(h('button.chat-file-copy', { type: 'button', title: '无法确定工具调用目录，仅复制路径', dataset: { chatFocus: `copy:${path}` }, onclick: () => copyText(path, '已复制文件路径') }, '复制'));
         summary.append(h('small.chat-file-unresolved', '目录未知'));
       }
     }
     summary.append(it.hasDeletion ? h('span.chat-diff-stat', '含删除文件') : h('span.chat-diff-stat', h('span.chat-added', `+${it.added}`), ' ', h('span.chat-removed', `−${it.removed}`)));
   } else {
-    let label = it.label;
+    let label = it.delegate ? `原始调用 · ${it.name}` : it.label;
     if (it.kind === 'plan') label = `计划 · ${it.steps.filter((s) => s.status === 'completed').length}/${it.steps.length} 已完成`;
     if (it.kind === 'question') label = `询问你 · ${it.questions[0]?.question || it.questions[0]?.title || '问题与选项'}`;
     summary.append(h('span.chat-tool-label', label));

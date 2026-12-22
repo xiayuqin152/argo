@@ -18,25 +18,44 @@ const joinEntries = (list) => (list || []).join('\n');
 export function networkSettings(box) {
   // The proxy and the gateway records are the host's on screen when the page
   // opened; a save or an unban goes there, never to a host focused later (S9).
-  const hostApi = apiFor(activeHostID());
+  const hostId = activeHostID();
+  const hostApi = apiFor(hostId);
+  let everConnected = !!box.isConnected;
+  queueMicrotask(() => { if (box.isConnected) everConnected = true; });
+  const alive = () => {
+    if (box.isConnected) everConnected = true;
+    return !everConnected || !!box.isConnected;
+  };
+  let loadSeq = 0, testSeq = 0, saveSeq = 0;
+
   box.append(
     h('h2.settings-h', '连接与网络'),
-    h('p.settings-desc', '谁能连到这台远程（网关），以及远程访问外网用的代理。'));
-  if (inNativeShell()) box.append(h('p.hint', '配对、移除这台 Mac 连接的远程：Mac 菜单 Argo ›「管理远程…」。'));
+    h('p.settings-desc', '管理当前主机的网关连接与出网代理。'));
+  if (inNativeShell()) box.append(h('p.hint', '在 Mac 菜单 Argo › 管理远程 中配对或移除设备。'));
   const gateway = h('div.set-group.gw-group', { hidden: true });
   const body = h('div');
   box.append(gateway,
     h('h3.net-h', '出网代理'),
-    h('p.settings-desc', 'Argo 自己在远程上出网用的代理：依赖下载（VS Code、rg）和浏览器「经远程出网」。终端和 Agent 用的是 shell 自己的环境变量，不受这里影响；要让新开的终端和 Agent 也用这里的自定义代理，打开下面的开关。Mac 上关闭「浏览器经远程出网」后，浏览器走 Mac 自己的网络，这里不再作用于浏览器。'),
+    h('p.settings-desc', '用于下载搜索工具 rg。终端和 Agent 默认沿用 shell 的网络设置。' +
+      (inNativeShell() ? '启用「浏览器经远程出网」后，浏览器也会使用此代理。' : '')),
     body);
-  gatewaySection(gateway, hostApi);
+  gatewaySection(gateway, hostApi, alive);
   const load = () => {
+    const seq = ++loadSeq;
     body.replaceChildren(h('p.hint', '正在读取网络设置…'));
-    hostApi.networkProxy().then((v) => render(v)).catch((e) => {
-      body.replaceChildren(h('p.error-text', { role: 'alert' }, errorView(e, '读取网络设置失败：')));
+    hostApi.networkProxy().then((v) => {
+      if (!alive() || seq !== loadSeq) return;
+      render(v);
+    }).catch((e) => {
+      if (!alive() || seq !== loadSeq) return;
+      body.replaceChildren(
+        h('p.error-text', { role: 'alert' }, errorView(e, '读取网络设置失败：')),
+        h('div.net-actions', h('button.btn.sm', { type: 'button', onclick: load }, '重试')),
+      );
     });
   };
   const render = (cur) => {
+    testSeq++;
     let mode = cur.mode || 'env';
     let noProxyMode = cur.noProxyMode || 'append';
     let proxy = cur.proxy || '';
@@ -54,7 +73,7 @@ export function networkSettings(box) {
     const err = h('div.error-text', { role: 'alert' });
     const envHint = h('small', cur.envNoProxy?.length
       ? `环境变量 NO_PROXY：${cur.envNoProxy.join('、')}`
-      : '远程没有设置 NO_PROXY 环境变量。');
+      : '当前主机没有设置 NO_PROXY 环境变量。');
     const sync = () => {
       proxyInput.disabled = mode !== 'custom';
       terminalsBox.disabled = mode !== 'custom';
@@ -80,9 +99,9 @@ export function networkSettings(box) {
     body.replaceChildren(
       h('div.set-group',
         h('div.form-row.mode-pick', { role: 'radiogroup', 'aria-label': '代理模式' },
-          radio('net-mode', 'env', '跟随远程环境', '读你登录 shell 里的 HTTPS_PROXY，再读 ALL_PROXY；都没有时直连。', mode === 'env'),
+          radio('net-mode', 'env', '跟随主机环境', '优先使用登录 shell 的 HTTPS_PROXY，其次使用 ALL_PROXY。都未设置时直连。', mode === 'env'),
           radio('net-mode', 'custom', '自定义代理', '支持 http://、https://、socks5://、socks5h://，可以带账号；密码不会显示。', mode === 'custom'),
-          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连；NO_PROXY 仍用于本地/内网地址。', mode === 'off')),
+          radio('net-mode', 'off', '不使用代理', '下载和浏览器出网都直连。NO_PROXY 仍用于本地和内网地址。', mode === 'off')),
         h('div.set-row', h('div.lbl', '代理地址', h('small', '只对「自定义代理」生效；保存后新的连接立即使用。')), proxyInput),
         h('div.set-row', h('label.lbl', terminalsBox, '新开的终端和 Agent 也用这个代理', terminalsNote, terminalsDirect)),
         h('p.settings-desc.net-current', `当前生效：${cur.effectiveProxy || '直连'}（来源：${effectiveSourceText(cur)}）`)),
@@ -99,10 +118,12 @@ export function networkSettings(box) {
         h('div.set-row', h('div.lbl', '目标地址', h('small', '只做 TCP/TLS 连通和 HEAD 请求，不返回页面内容。')), target),
         h('div.net-actions',
           h('button.btn.sm', { type: 'button', onclick: async () => {
+            const seq = ++testSeq;
             result.textContent = '正在连接…';
             result.className = 'net-result';
             try {
               const r = await hostApi.testNetworkProxy(draft(true));
+              if (!alive() || seq !== testSeq || (everConnected && !result.isConnected)) return;
               if (r.ok) {
                 result.textContent = `连接成功：${r.via === 'proxy' ? '经代理' : '直连'}，${r.ms} ms${r.status ? `，HTTP ${r.status}` : ''}`;
                 result.className = 'net-result ok';
@@ -111,23 +132,34 @@ export function networkSettings(box) {
                 result.className = 'net-result bad';
               }
             } catch (e) {
+              if (!alive() || seq !== testSeq || (everConnected && !result.isConnected)) return;
               showError(result, e, '测试失败：');
               result.className = 'net-result bad';
             }
           } }, '测试连接'),
-          h('button.btn.sm.primary', { type: 'button', onclick: async () => {
-            err.textContent = '';
-            try {
-              const saved = await hostApi.setNetworkProxy(draft(false));
-              toast('网络设置已保存，新连接立即生效', 'ok');
-              render(saved);
-            } catch (e) {
-              showError(err, e, '保存失败：');
-            }
-          } }, '保存')),
+          (() => {
+            const saveBtn = h('button.btn.sm.primary', { type: 'button', onclick: async () => {
+              if (saveBtn.disabled) return;
+              saveBtn.disabled = true;
+              const seq = ++saveSeq;
+              loadSeq++;
+              err.textContent = '';
+              try {
+                const saved = await hostApi.setNetworkProxy(draft(false));
+                if (!alive() || seq !== saveSeq) return;
+                if (activeHostID() === hostId) toast('网络设置已保存，新连接立即生效', 'ok');
+                render(saved);
+              } catch (e) {
+                if (!alive() || seq !== saveSeq) return;
+                saveBtn.disabled = false;
+                showError(err, e, '保存失败：');
+              }
+            } }, '保存');
+            return saveBtn;
+          })()),
         result,
         err,
-        h('p.hint', `配置文件：${cur.configPath || '~/.config/loom/config.json'}。密码只保存在远程本地，界面和日志只显示 ***。`)));
+        h('p.hint', `配置文件：${cur.configPath || '~/.config/loom/config.json'}。密码只保存在当前主机，界面和日志只显示 ***。`)));
     sync();
   };
   load();
@@ -136,36 +168,57 @@ export function networkSettings(box) {
 // Recently refused sources, their reasons and bans, and unban; below them
 // the Macs' recent drops (UD-08). Results stay inline (no toast): this list
 // exists so the noise stays out of the way.
-function gatewaySection(el, hostApi) {
+function gatewaySection(el, hostApi, alive) {
   const status = h('div.gw-status', { role: 'status', 'aria-live': 'polite' });
   let drops = [];
   let notes = disconnectNotes();
-  const load = () => Promise.all([hostApi.gatewayRefusals(), hostApi.gatewayDisconnects()]).then(([report, d]) => {
-    drops = d.disconnects || [];
-    notes = disconnectNotes(d);
-    render(report);
-  }).catch((e) => {
-    el.hidden = false;
-    el.replaceChildren(h('h3', '网关：谁能连进来'), h('p.error-text', { role: 'alert' }, errorView(e, '读取网关记录失败：')));
-  });
-  const unban = async (address) => {
+  let gwSeq = 0;
+  const load = () => {
+    const seq = ++gwSeq;
+    return Promise.all([hostApi.gatewayRefusals(), hostApi.gatewayDisconnects()]).then(([report, d]) => {
+      if (!alive() || seq !== gwSeq) return;
+      drops = d.disconnects || [];
+      notes = disconnectNotes(d);
+      render(report);
+    }).catch((e) => {
+      if (!alive() || seq !== gwSeq) return;
+      el.hidden = false;
+      el.replaceChildren(
+        h('h3', '网关：谁能连进来'),
+        h('p.error-text', { role: 'alert' }, errorView(e, '读取网关记录失败：')),
+        h('div.net-actions', h('button.btn.sm', { type: 'button', onclick: load }, '重试')),
+      );
+    });
+  };
+  const unban = async (address, btn) => {
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    gwSeq++;
     status.textContent = '';
     status.className = 'gw-status';
     try {
       await hostApi.unbanGateway(address);
+      if (!alive()) return;
       status.textContent = `已解除 ${address} 的封禁`;
     } catch (e) {
+      if (!alive()) return;
+      if (btn) btn.disabled = false;
       showError(status, e, '解除封禁失败：');
       status.className = 'gw-status bad';
     }
     load();
   };
-  const row = (r) => h('li.gw-ref', { dataset: { address: r.address } },
-    h('div.gw-ref-head',
-      h('code.gw-ref-addr', r.address),
-      h('span.gw-ref-state' + (r.banned ? '.banned' : ''), r.status),
-      r.banned ? h('button.btn.sm', { type: 'button', 'aria-label': `解除 ${r.address} 的封禁`, onclick: () => unban(r.address) }, '解除封禁') : null),
-    h('small.gw-ref-detail', `${r.reasons}（共 ${r.total} 次）· 最后 ${r.last}`));
+  const row = (r) => {
+    const unbanBtn = r.banned
+      ? h('button.btn.sm', { type: 'button', 'aria-label': `解除 ${r.address} 的封禁`, onclick: () => unban(r.address, unbanBtn) }, '解除封禁')
+      : null;
+    return h('li.gw-ref', { dataset: { address: r.address } },
+      h('div.gw-ref-head',
+        h('code.gw-ref-addr', r.address),
+        h('span.gw-ref-state' + (r.banned ? '.banned' : ''), r.status),
+        unbanBtn),
+      h('small.gw-ref-detail', `${r.reasons}（共 ${r.total} 次）· 最后 ${r.last}`));
+  };
   const dropRow = (r) => h('li.gw-ref.gw-drop', { dataset: { key: r.key }, title: r.error || undefined },
     h('div.gw-ref-head', h('span.gw-ref-addr', r.time), h('b.gw-ref-addr', r.reason), h('span.gw-ref-state', r.duration)),
     h('small.gw-ref-detail', r.detail));

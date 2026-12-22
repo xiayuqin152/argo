@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,8 +47,9 @@ type Server struct {
 	mu        sync.Mutex
 	attachMu  sync.Mutex
 	terms     map[string]*terminal
-	creating  map[string]chan struct{} // in-flight viewer creates; lookup(id) waits per-ID if FIFO gate falls back
-	subs      map[chan Event]struct{}
+	creating  map[string]chan struct{} // in-flight creates; lookup(id) waits per-ID until registration & manifest flush finish
+	subs      map[chan Event]net.Conn
+	conns     map[net.Conn]struct{}
 	listener  net.Listener
 	closed    bool
 	closeOnce sync.Once
@@ -71,9 +73,19 @@ func NewServer() *Server {
 	// (hostenv): a ptyd started from an Orca or Herdr pane must not hand that
 	// pane's session or HC_* coordinates to every terminal.
 	env := hostenv.StripHC(providers.ChildEnvironment(os.Environ()))
+	// ChildEnvironment augments existing PATH entries. A launcher with no
+	// PATH still needs the user's local tools for bare command names.
+	if _, ok := os.LookupEnv("PATH"); !ok {
+		if path := hostenv.ToolPath(""); path != "" {
+			env = append(env, "PATH="+path)
+		}
+	}
 	kept := env[:0]
 	for _, e := range env {
 		key, _, _ := strings.Cut(e, "=")
+		if slices.Contains(hostenv.WorktreeKeys(), key) {
+			continue
+		}
 		switch key {
 		case "TERM", "COLORTERM", "NO_COLOR", "LOOM_TERMINAL_ID", "LOOM_CONTEXT", "LOOM_USER_ZDOTDIR":
 		default:
@@ -84,7 +96,8 @@ func NewServer() *Server {
 	s := &Server{
 		terms:     map[string]*terminal{},
 		creating:  map[string]chan struct{}{},
-		subs:      map[chan Event]struct{}{},
+		subs:      map[chan Event]net.Conn{},
+		conns:     map[net.Conn]struct{}{},
 		uid:       os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
 		loginArgv: []string{LoginShell(), "-l"},
@@ -102,6 +115,14 @@ var (
 	peerScopeMembersMu   sync.RWMutex
 	peerScopeMembers     = userscope.Members
 	ignoreOuterScopeOnce sync.Once
+	inheritedPtydScope   = func() string {
+		unit, _, err := userscope.Members(os.Getpid())
+		if err != nil {
+			return ""
+		}
+		return unit
+	}()
+	extraInheritedPtydScopes map[string]bool
 )
 
 func callPeerScopeMembers(pid int) (string, []int, error) {
@@ -109,6 +130,50 @@ func callPeerScopeMembers(pid int) (string, []int, error) {
 	fn := peerScopeMembers
 	peerScopeMembersMu.RUnlock()
 	return fn(pid)
+}
+
+func isInheritedPtydScope(unit string) bool {
+	if unit == "" {
+		return false
+	}
+	peerScopeMembersMu.RLock()
+	matched := unit == inheritedPtydScope || extraInheritedPtydScopes[unit]
+	peerScopeMembersMu.RUnlock()
+	return matched
+}
+
+// IgnoreInheritedTermScopeOfPID records pid's argo-term-*/loom-term-* systemd
+// user scope as an inherited outer scope of this ptyd daemon. Used when ptyd
+// moves into a dedicated non-terminal daemon scope while its verified `argo serve`
+// parent still sits inside a pre-upgrade inherited terminal scope.
+func IgnoreInheritedTermScopeOfPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	unit, _, err := userscope.Members(pid)
+	if err != nil || !userscope.IsTerminalScopeUnit(unit) {
+		return
+	}
+	peerScopeMembersMu.Lock()
+	if extraInheritedPtydScopes == nil {
+		extraInheritedPtydScopes = map[string]bool{}
+	}
+	extraInheritedPtydScopes[unit] = true
+	peerScopeMembersMu.Unlock()
+}
+
+// IgnoreOuterScopeUnitForTest ignores an explicit inherited test-runner
+// argo-term-*/loom-term-* scope unit in -tags=argo_test_bin subprocesses.
+func IgnoreOuterScopeUnitForTest(unit string) {
+	if !userscope.IsTerminalScopeUnit(unit) {
+		return
+	}
+	peerScopeMembersMu.Lock()
+	if extraInheritedPtydScopes == nil {
+		extraInheritedPtydScopes = map[string]bool{}
+	}
+	extraInheritedPtydScopes[unit] = true
+	peerScopeMembersMu.Unlock()
 }
 
 // IgnoreOuterScopeForTest ignores an inherited test-runner systemd user scope
@@ -263,9 +328,22 @@ func (s *Server) Serve() error {
 			continue
 		}
 		peer := peercred.PeerProcess(uc)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
-			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+				s.wg.Done()
+			}()
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("ptyd: recovered panic handling client pid=%d: %v\n%s", peer.PID, r, debug.Stack())
@@ -292,6 +370,7 @@ func (s *Server) Close() {
 		if ln != nil {
 			ln.Close()
 		}
+		s.disconnectClients()
 		for _, t := range terms {
 			if !t.meta.External {
 				t.hangup()
@@ -307,6 +386,7 @@ func (s *Server) Close() {
 			}
 			t.close()
 		}
+		s.wg.Wait()
 		if backend != nil {
 			backend.Close()
 		}
@@ -319,26 +399,37 @@ func (s *Server) Close() {
 	})
 }
 
-// CloseDetach flushes the live manifest and stops listening without hanging up
+// CloseDetach stops accepting new requests, waits for in-flight RPCs to
+// finish, flushes the frozen live manifest, and detaches without hanging up
 // or killing any underlying herdr-core terminal, allowing a replacement ptyd
 // to readopt every live terminal with zero terminal loss.
 func (s *Server) CloseDetach() {
 	s.closeOnce.Do(func() {
-		_ = s.flushPersist()
 		s.mu.Lock()
 		s.closed = true
 		ln := s.listener
 		backend := s.backend
-		terms := make([]*terminal, 0, len(s.terms))
-		for _, t := range s.terms {
-			terms = append(terms, t)
-		}
 		s.mu.Unlock()
-		s.stopPersist()
 		if ln != nil {
 			ln.Close()
 		}
-		for _, t := range terms {
+		s.disconnectClients()
+		s.wg.Wait()
+		s.stopPersist()
+		s.mu.Lock()
+		allTerms := make([]*terminal, 0, len(s.terms))
+		liveTerms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			allTerms = append(allTerms, t)
+			if !t.removing {
+				liveTerms = append(liveTerms, t)
+			}
+		}
+		s.mu.Unlock()
+		if err := s.flushDetachManifest(liveTerms); err != nil {
+			log.Printf("ptyd: flush detach manifest: %v", err)
+		}
+		for _, t := range allTerms {
 			t.detaching.Store(true)
 			t.close()
 		}
@@ -352,6 +443,21 @@ func (s *Server) CloseDetach() {
 			s.lockFile.Close()
 		}
 	})
+}
+
+// disconnectClients interrupts handshakes, control requests and subscriptions.
+// Both shutdown paths set closed before calling it, so Serve cannot add a new
+// handler while the owner joins the existing ones.
+func (s *Server) disconnectClients() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 // checkPeer requires the connecting process to be the same user. The
@@ -380,6 +486,383 @@ func taskPeer(peer peercred.Process) error {
 	return nil
 }
 
+type peerRestriction struct {
+	level       string
+	from        string
+	wrapperOnly bool
+}
+
+func isWrapperLifecycleOp(op string) bool {
+	switch op {
+	case "await-viewer", "viewer-started", "release-agent", "release-agent-safe", "detach-agent":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
+	if err := taskPeer(peer); err != nil {
+		return peerRestriction{}, err
+	}
+	type rawTerm struct {
+		t        *terminal
+		removing bool
+	}
+	type termSnapshot struct {
+		id            string
+		run           string
+		endedRun      string
+		isAgent       bool
+		hasEndedAgent bool
+		alive         bool
+		removing      bool
+		pid           int
+		start         string
+		ownerPID      int
+		ownerStart    string
+	}
+	s.mu.Lock()
+	rawTerms := make([]rawTerm, 0, len(s.terms))
+	for _, t := range s.terms {
+		rawTerms = append(rawTerms, rawTerm{t: t, removing: t.removing})
+	}
+	s.mu.Unlock()
+	terms := make([]termSnapshot, 0, len(rawTerms))
+	for _, rt := range rawTerms {
+		rt.t.mu.Lock()
+		run, _ := agentIdentityFromMeta(rt.t.meta.Agent)
+		endedRun, _ := agentIdentityFromMeta(rt.t.meta.EndedAgent)
+		terms = append(terms, termSnapshot{
+			id:            rt.t.meta.ID,
+			run:           run,
+			endedRun:      endedRun,
+			isAgent:       len(rt.t.meta.Agent) != 0 || rt.t.agentOwnerPID > 0,
+			hasEndedAgent: len(rt.t.meta.EndedAgent) != 0,
+			alive:         rt.t.meta.Alive,
+			removing:      rt.removing,
+			pid:           rt.t.meta.PID,
+			start:         rt.t.shellStart,
+			ownerPID:      rt.t.agentOwnerPID,
+			ownerStart:    rt.t.agentOwnerStart,
+		})
+		rt.t.mu.Unlock()
+	}
+
+	isOwnWrapper := false
+	var matchedRuns []string
+	addRun := func(r string) {
+		if r != "" && !slices.Contains(matchedRuns, r) {
+			matchedRuns = append(matchedRuns, r)
+		}
+	}
+	for _, lt := range terms {
+		if !lt.isAgent && !lt.hasEndedAgent {
+			continue
+		}
+		if lt.isAgent && lt.ownerPID > 0 && (lt.alive || lt.ownerStart != "") {
+			if peer.PID == lt.ownerPID && lt.ownerStart != "" && peer.Start == lt.ownerStart {
+				if lt.alive && !lt.removing {
+					isOwnWrapper = true
+				}
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+				continue
+			}
+			if isDescendantOf(peer.PID, lt.ownerPID, lt.ownerStart) {
+				if lt.run == "" {
+					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+				}
+				addRun(lt.run)
+			}
+			continue
+		}
+		if lt.pid > 1 && (lt.alive || lt.start != "") {
+			if peer.PID == lt.pid && lt.start != "" && peer.Start == lt.start {
+				if lt.isAgent {
+					if lt.alive && !lt.removing {
+						isOwnWrapper = true
+					}
+					if lt.run == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.run)
+				}
+				if lt.hasEndedAgent {
+					if lt.endedRun == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.endedRun)
+				}
+				continue
+			}
+			if isDescendantOf(peer.PID, lt.pid, lt.start) {
+				if lt.isAgent {
+					if lt.run == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.run)
+				}
+				if lt.hasEndedAgent {
+					if lt.endedRun == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.endedRun)
+				}
+			}
+		}
+	}
+	unmatchedTermScope := ""
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
+		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+			return peerRestriction{}, fmt.Errorf("任务 scope %s 内的进程不能直接连接 ptyd 操作终端", unit)
+		}
+		if strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-") {
+			matchedLive := false
+			for _, lt := range terms {
+				if !userscope.IsTerminalUnit(unit, lt.id) {
+					continue
+				}
+				if lt.alive && !lt.removing {
+					matchedLive = true
+				}
+				if lt.isAgent {
+					if lt.run == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.run)
+				}
+				if lt.hasEndedAgent {
+					if lt.endedRun == "" {
+						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
+					}
+					addRun(lt.endedRun)
+				}
+			}
+			if !matchedLive {
+				unmatchedTermScope = unit
+			}
+		}
+	}
+
+	limit, from := "", ""
+	// Skip PeerIdentityReadOnly for an in-process test client dialing the same
+	// PID (ptydtest runs ptyd inside the server test process, where tests bind
+	// os.Getpid() to mock runs while still using ptyd for test setup/cleanup).
+	// In production ptyd is always a standalone daemon, so peer.PID != os.Getpid().
+	if peer.PID != os.Getpid() {
+		// For a live terminal's own `argo _agent` wrapper, ptyd already verified
+		// its exact (PID, Start, run) binding above. Its runtime.json is
+		// legitimately absent during startup (await-viewer/viewer-started) and
+		// legitimately marked Exited during teardown (release-agent/detach-agent),
+		// which would trip AgentRunFromPeerReadOnly's live-runtime check on
+		// peer.PID itself. Inspect peer's parent chain for any enclosing run while
+		// checking the wrapper's own manifest directly via matchedRuns below.
+		lookupPID := peer.PID
+		if isOwnWrapper {
+			lookupPID = 0
+			if st, ok := procid.StatMeta(peer.PID); ok && st.PPID > 1 {
+				lookupPID = st.PPID
+			}
+		}
+		if lookupPID > 1 && lookupPID != os.Getpid() {
+			peerID, err := providers.PeerIdentityReadOnly(lookupPID, "", "")
+			if err != nil {
+				return peerRestriction{}, err
+			}
+			if peerID.Limit != "" && peerID.Limit != providers.AutonomyFull {
+				limit, from = peerID.Limit, peerID.From
+			}
+		}
+	}
+	for _, run := range matchedRuns {
+		m, mErr := store.ManifestReadOnly(run)
+		if mErr != nil {
+			return peerRestriction{}, mErr
+		}
+		if m.Autonomy == "" || m.Autonomy == providers.AutonomyFull {
+			continue
+		}
+		if !providers.ValidAutonomy(m.Autonomy) {
+			return peerRestriction{}, fmt.Errorf("Agent %s 自主级别无效：%q", run, m.Autonomy)
+		}
+		if limit == "" {
+			limit, from = m.Autonomy, run
+		} else if combined := providers.StricterAutonomy(limit, m.Autonomy); combined != limit {
+			limit, from = combined, run
+		}
+	}
+	if !peer.Alive() {
+		return peerRestriction{}, errors.New("发起连接的进程已退出或无法核实，ptyd 拒绝连接")
+	}
+	if limit != "" && limit != providers.AutonomyFull {
+		if isOwnWrapper && unmatchedTermScope == "" {
+			return peerRestriction{level: limit, from: from, wrapperOnly: true}, nil
+		}
+		return peerRestriction{}, fmt.Errorf("Agent %s（自主级别 %s）不能直接连接 ptyd 操作终端", from, limit)
+	}
+	if unmatchedTermScope != "" {
+		return peerRestriction{}, fmt.Errorf("终端 scope %s 无对应的存活终端，ptyd 拒绝连接", unmatchedTermScope)
+	}
+	return peerRestriction{}, nil
+}
+
+// isScopePlainLiveUserTerminal returns true only when unit matches a live,
+// non-removing plain terminal in s.terms with no managed Agent ownership (live
+// or released EndedAgent) and no unmanaged Agent CLI anywhere in its process
+// tree or scope members (foreground, stopped, backgrounded, or reparented).
+// Removing, exited, deleted, unknown, managed-Agent, released-Agent, and
+// unmanaged-Agent terminal scopes all fail closed.
+func (s *Server) isScopePlainLiveUserTerminal(unit string, memberPIDs []int) bool {
+	type rawTerm struct {
+		t        *terminal
+		removing bool
+	}
+	s.mu.Lock()
+	rawTerms := make([]rawTerm, 0, len(s.terms))
+	for _, t := range s.terms {
+		rawTerms = append(rawTerms, rawTerm{t: t, removing: t.removing})
+	}
+	s.mu.Unlock()
+	matchedPIDs := make([]int, 0, 1)
+	matched := false
+	for _, rt := range rawTerms {
+		rt.t.mu.Lock()
+		isUnit := userscope.IsTerminalUnit(unit, rt.t.meta.ID)
+		alive := rt.t.meta.Alive
+		isAgent := len(rt.t.meta.Agent) != 0 || len(rt.t.meta.EndedAgent) != 0 || rt.t.agentOwnerPID > 0
+		pid := rt.t.meta.PID
+		rt.t.mu.Unlock()
+		if !isUnit {
+			continue
+		}
+		if rt.removing || !alive || isAgent {
+			return false
+		}
+		matched = true
+		if pid > 0 {
+			matchedPIDs = append(matchedPIDs, pid)
+		}
+	}
+	if !matched {
+		return false
+	}
+	if _, ok := providers.AnyAgentProcessInPIDs(memberPIDs); ok {
+		return false
+	}
+	for _, pid := range matchedPIDs {
+		if _, ok := providers.AnyAgentProcessInTree(pid); ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	type rawTerm struct {
+		t        *terminal
+		removing bool
+	}
+	type termProc struct {
+		pid        int
+		start      string
+		ownerPID   int
+		ownerStart string
+		isAgent    bool
+		alive      bool
+		removing   bool
+	}
+	s.mu.Lock()
+	rawTerms := make([]rawTerm, 0, len(s.terms))
+	for _, t := range s.terms {
+		rawTerms = append(rawTerms, rawTerm{t: t, removing: t.removing})
+	}
+	s.mu.Unlock()
+	procs := make([]termProc, 0, len(rawTerms))
+	for _, rt := range rawTerms {
+		rt.t.mu.Lock()
+		procs = append(procs, termProc{
+			pid:        rt.t.meta.PID,
+			start:      rt.t.shellStart,
+			ownerPID:   rt.t.agentOwnerPID,
+			ownerStart: rt.t.agentOwnerStart,
+			isAgent:    len(rt.t.meta.Agent) != 0 || len(rt.t.meta.EndedAgent) != 0 || rt.t.agentOwnerPID > 0,
+			alive:      rt.t.meta.Alive,
+			removing:   rt.removing,
+		})
+		rt.t.mu.Unlock()
+	}
+	matchesProc := func(rootPID int, rootStart string) bool {
+		if rootPID <= 1 {
+			return false
+		}
+		if pid == rootPID {
+			return rootStart == "" || procid.Start(pid) == rootStart
+		}
+		return isDescendantOf(pid, rootPID, rootStart)
+	}
+	for _, tp := range procs {
+		inShell := (tp.alive || tp.start != "") && matchesProc(tp.pid, tp.start)
+		inOwner := (tp.alive || tp.ownerStart != "") && matchesProc(tp.ownerPID, tp.ownerStart)
+		if !inShell && !inOwner {
+			continue
+		}
+		if tp.isAgent || tp.removing || !tp.alive {
+			return true
+		}
+		if tp.pid > 1 {
+			if _, ok := providers.AnyAgentProcessInTree(tp.pid); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，拒绝 detach-shutdown")
+	}
+	peerTask := providers.ResolveTaskPeer(peer.PID, "", true)
+	if peerTask.CapErr != nil {
+		return peerTask.CapErr
+	}
+	if peerTask.CallerErr != nil {
+		return peerTask.CallerErr
+	}
+	if peerTask.HasCaller || peerTask.CapLevel != "" {
+		return errors.New("后台任务不能执行 detach-shutdown")
+	}
+	if unit, memberPIDs, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
+		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+			return errors.New("任务 scope 内的进程不能执行 detach-shutdown")
+		}
+		if (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && !s.isScopePlainLiveUserTerminal(unit, memberPIDs) {
+			return errors.New("Agent 或非存活终端 scope 内的进程不能执行 detach-shutdown")
+		}
+	}
+	if peerRun, err := providers.AgentRunFromPeerReadOnly(peer.PID); err != nil {
+		return err
+	} else if peerRun != "" {
+		return errors.New("受管 Agent 不能执行 detach-shutdown")
+	}
+	if s.isPeerInLiveAgentTerminal(peer.PID) {
+		return errors.New("Agent 或非存活终端进程树内的进程不能执行 detach-shutdown")
+	}
+	if _, ok := providers.PeerDescendsFromAgentCLI(peer.PID); ok {
+		return errors.New("Agent 进程树内的进程不能执行 detach-shutdown")
+	}
+	if !peer.Alive() {
+		return errors.New("发起连接的进程已退出或无法核实，拒绝 detach-shutdown")
+	}
+	return nil
+}
+
 func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 	defer conn.Close()
 	var hello Request
@@ -392,14 +875,15 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		WriteJSON(conn, Response{Error: fmt.Sprintf("protocol version %d required", Version), Version: Version})
 		return
 	}
-	// Freeze the caller's task capability before accepting any ptyd
-	// operation, including raw attach input (BG492-02). Never judge an
+	// Freeze the caller's task and interactive Agent capability before accepting
+	// any ptyd operation, including raw attach input (BG492-02). Never judge an
 	// exited peer as an unrestricted user (BG492-01).
-	if err := taskPeer(peer); err != nil {
+	restriction, err := s.peerGate(peer)
+	if err != nil {
 		WriteJSON(conn, errResponse(err))
 		return
 	}
-	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true}); err != nil {
+	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true, KeyboardGuard: true}); err != nil {
 		return
 	}
 	var next []byte // a byte the search watcher read ahead
@@ -412,6 +896,12 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		if err := readJSON(r, &req); err != nil {
 			return
 		}
+		if restriction.wrapperOnly && !isWrapperLifecycleOp(req.Op) {
+			if err := WriteJSON(conn, errResponse(fmt.Errorf("Agent %s（自主级别 %s）的包装进程仅允许自生命周期操作，拒绝 %s", restriction.from, restriction.level, req.Op))); err != nil {
+				return
+			}
+			continue
+		}
 		switch req.Op {
 		case "attach":
 			s.attach(conn, req)
@@ -423,6 +913,10 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 			s.subscribe(conn)
 			return
 		case "detach-shutdown":
+			if err := s.checkDetachShutdownPeer(peer); err != nil {
+				WriteJSON(conn, errResponse(err))
+				return
+			}
 			if err := s.flushPersist(); err != nil {
 				WriteJSON(conn, errResponse(err))
 				return
@@ -578,6 +1072,7 @@ func (s *Server) request(req Request) Response {
 			}
 		}
 		s.mu.Unlock()
+		sortTerminals(terms)
 		list := make([]Info, len(terms))
 		if len(terms) == 1 {
 			list[0] = terms[0].info()
@@ -606,7 +1101,6 @@ func (s *Server) request(req Request) Response {
 		}
 		// Close freezes the live manifest before hanging up children. A list
 		// racing that shutdown must not expose those hangups as CLI failures.
-		sortInfos(list)
 		return s.observationResponse(Response{OK: true, Terminals: list})
 	case "get":
 		t, err := s.lookup(req.ID)
@@ -614,6 +1108,9 @@ func (s *Server) request(req Request) Response {
 			return s.observationResponse(errResponse(err))
 		}
 		info := t.info()
+		t.mu.Lock()
+		info.InputAt, info.Keyboard = t.inputAt, t.keyboardLocked()
+		t.mu.Unlock()
 		return s.observationResponse(Response{OK: true, Terminal: &info})
 	case "screen":
 		t, err := s.lookup(req.ID)
@@ -656,10 +1153,11 @@ func (s *Server) request(req Request) Response {
 		t.queueLocked(Event{Type: "title", Title: title})
 		sess := t.session()
 		t.mu.Unlock()
+		// OnRename can publish a newer peer title before it returns.
+		s.publishFrom(t, Event{Type: "title", ID: t.meta.ID, Title: title})
 		if sess != nil {
 			sess.OnRename(title)
 		}
-		s.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
 		return Response{OK: true}
 	case "sync-title":
 		t, err := s.lookup(req.ID)
@@ -681,33 +1179,30 @@ func (s *Server) request(req Request) Response {
 			backend.SyncWorkspaceName(s, req.WS, req.Title, req.Folders)
 		}
 		return Response{OK: true}
-	case "kill":
+	case "kill", "kill-verified":
 		t, err := s.lookup(req.ID)
 		if err != nil {
 			return errResponse(err)
 		}
-		s.remove(t)
-		return Response{OK: true}
-	case "kill-verified":
-		t, err := s.lookup(req.ID)
-		if err != nil {
+		if req.Op == "kill-verified" {
+			if err := t.verifyKill(req.PID, req.Start, req.NoClients); err != nil {
+				return errResponse(err)
+			}
+		}
+		if err := s.remove(t); err != nil {
 			return errResponse(err)
 		}
-		if err := t.verifyKill(req.PID, req.Start, req.NoClients); err != nil {
-			return errResponse(err)
-		}
-		s.remove(t)
 		return Response{OK: true}
 	}
 	return errResponse(fmt.Errorf("unknown op %q", req.Op))
 }
 
-func sortInfos(list []Info) {
-	for i := 1; i < len(list); i++ {
-		for j := i; j > 0 && list[j].Created.Before(list[j-1].Created); j-- {
-			list[j], list[j-1] = list[j-1], list[j]
-		}
-	}
+// Created is immutable after publication. Sort the pointers before taking
+// snapshots so ordering never moves the much larger Info values.
+func sortTerminals(list []*terminal) {
+	slices.SortStableFunc(list, func(a, b *terminal) int {
+		return a.meta.Created.Compare(b.meta.Created)
+	})
 }
 
 func newTerminalID() string {
@@ -743,7 +1238,7 @@ func (s *Server) terminalEnvironment(id, context string, extra []string) []strin
 // explicit command. argv remains the public Command recorded for restore.
 func (s *Server) integratedLogin(argv, env []string) ([]string, []string) {
 	command := append([]string(nil), argv...)
-	if dir, err := shellIntegration(); err != nil {
+	if dir, err := shellIntegration(true); err != nil {
 		log.Printf("ptyd: shell integration unavailable: %v", err)
 	} else {
 		command, env = integrateShell(dir, command, env)
@@ -813,12 +1308,13 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		displayTitle = auto
 	}
 
-	// Initialize s.backend and register any viewer create barrier under a brief
+	// Initialize s.backend and register the per-ID create barrier under a brief
 	// s.mu critical section, then run backend.Start outside s.mu so slow
 	// herdr-core Start/Attach RPCs never stall concurrent list/get/screen/input
-	// requests. For viewer != nil, HoldStartGate keeps the child paused on the
-	// ahc-gate FIFO until s.terms[id] and readLoop are live; s.creating[id]
-	// synchronizes lookup(id) if FIFO creation falls back.
+	// requests. HoldStartGate is always enabled so the child stays paused on the
+	// ahc-gate FIFO until !s.closed is verified, s.terms[id] is registered,
+	// s.flushPersist() has flushed the manifest, and readLoop/waitLoop/inputLoop
+	// are live; s.creating[id] synchronizes lookup(id) if FIFO creation falls back.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -833,14 +1329,11 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		s.backend = hcb
 	}
 	backend := s.backend
-	var createDone chan struct{}
-	if viewer != nil {
-		if s.creating == nil {
-			s.creating = map[string]chan struct{}{}
-		}
-		createDone = make(chan struct{})
-		s.creating[id] = createDone
+	if s.creating == nil {
+		s.creating = map[string]chan struct{}{}
 	}
+	createDone := make(chan struct{})
+	s.creating[id] = createDone
 	s.mu.Unlock()
 	defer func() {
 		if createDone != nil {
@@ -863,9 +1356,10 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		Env:           env,
 		Cols:          cols,
 		Rows:          rows,
+		Display:       spec.Display,
 		Agent:         spec.Agent,
 		LoginShell:    isLoginShell,
-		HoldStartGate: viewer != nil,
+		HoldStartGate: true,
 	})
 	if err != nil {
 		if trust != nil {
@@ -927,7 +1421,30 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 			createDone = nil
 		}
 		fgDone := t.hangupForeground()
-		<-sess.Hangup(pid, t.exited, fgDone)
+		exited := make(chan struct{})
+		stopPoll := make(chan struct{})
+		if pid <= 0 || t.shellStart == "" {
+			close(exited)
+		} else {
+			shellStart := t.shellStart
+			go func() {
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if procid.Start(pid) != shellStart {
+						close(exited)
+						return
+					}
+					select {
+					case <-stopPoll:
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		}
+		<-sess.Hangup(pid, exited, fgDone)
+		close(stopPoll)
 		sess.ReleaseStartGate()
 		_ = sess.Close()
 		if trust != nil {
@@ -936,10 +1453,14 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		return nil, errors.New("ptyd is shutting down")
 	}
 	s.terms[t.meta.ID] = t
+	s.publishLocked(Event{Type: "created", ID: t.meta.ID})
 	if createDone != nil {
 		delete(s.creating, id)
 	}
 	s.mu.Unlock()
+	if err := s.flushPersist(); err != nil {
+		log.Printf("ptyd: flush created terminal %s manifest: %v", t.meta.ID, err)
+	}
 	go t.readLoop()
 	go t.waitLoop()
 	go t.inputLoop()
@@ -948,7 +1469,6 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		createDone = nil
 	}
 	sess.ReleaseStartGate()
-	s.publish(Event{Type: "created", ID: t.meta.ID})
 	return t, nil
 }
 
@@ -1016,7 +1536,6 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	argv := append([]string(nil), s.loginArgv...)
 	env := s.terminalEnvironment(t.meta.ID, t.meta.Context, t.shellEnv)
 	command, env := s.integratedLogin(argv, env)
-	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
 	t.meta.Command = argv
@@ -1033,14 +1552,18 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 		t.meta.Title = auto
 		t.titleSig = titleSignature(auto)
 	}
-	releasedTitle := t.meta.Title
-	releasedPinned := t.pinned
-	releasedCmd := append([]string(nil), argv...)
+	res := demoteResult{
+		endedAgent:   t.meta.EndedAgent,
+		title:        t.meta.Title,
+		pinned:       t.pinned,
+		titleChanged: titleChanged,
+		command:      append([]string(nil), argv...),
+	}
 	t.mu.Unlock()
 	t.inputMu.Unlock()
 	sess.OnReleaseAgent()
 	if titleChanged {
-		go sess.OnRename(releasedTitle)
+		go sess.OnRename(res.title)
 	}
 	if t.trust != nil {
 		t.trust.close()
@@ -1051,24 +1574,7 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	if err := s.flushPersist(); err != nil {
 		return errResponse(fmt.Errorf("保存 Agent 退出后的 shell 状态失败：%w", err))
 	}
-	pinned := releasedPinned
-	ev := Event{
-		Type:    "agent-released",
-		ID:      t.meta.ID,
-		Run:     releasedRun,
-		Title:   releasedTitle,
-		Pinned:  &pinned,
-		Command: releasedCmd,
-	}
-	t.mu.Lock()
-	if t.meta.Alive {
-		t.queueLocked(ev)
-		if titleChanged {
-			t.queueLocked(Event{Type: "title", Title: releasedTitle})
-		}
-	}
-	t.mu.Unlock()
-	s.publish(ev)
+	s.emitAgentReleased(t, res)
 	return Response{OK: true, Command: command, Env: env}
 }
 
@@ -1116,7 +1622,7 @@ func isDescendantOf(pid, ancestorPID int, ancestorStart string) bool {
 }
 
 type demoteResult struct {
-	run          string
+	endedAgent   json.RawMessage
 	title        string
 	pinned       bool
 	titleChanged bool
@@ -1195,7 +1701,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errResponse(errors.New("后台任务不能执行原位托管"))
 	}
-	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) {
+	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) && !isInheritedPtydScope(unit) {
 		return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
 	}
 	if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {
@@ -1455,7 +1961,6 @@ func (s *Server) detachAgent(req Request, peer peercred.Process) Response {
 
 func (t *terminal) demoteInPlaceLocked() demoteResult {
 	t.stopAgentOwnerWatcherLocked()
-	releasedRun, _ := agentIdentityFromMeta(t.meta.Agent)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
 	t.agentOwnerPID = 0
@@ -1474,7 +1979,7 @@ func (t *terminal) demoteInPlaceLocked() demoteResult {
 		t.titleSig = titleSignature(restoredAuto)
 	}
 	return demoteResult{
-		run:          releasedRun,
+		endedAgent:   t.meta.EndedAgent,
 		title:        t.meta.Title,
 		pinned:       t.pinned,
 		titleChanged: titleChanged,
@@ -1483,24 +1988,32 @@ func (t *terminal) demoteInPlaceLocked() demoteResult {
 }
 
 func (s *Server) emitAgentReleased(t *terminal, res demoteResult) {
+	run, _ := agentIdentityFromMeta(res.endedAgent)
 	pinned := res.pinned
 	ev := Event{
 		Type:    "agent-released",
 		ID:      t.meta.ID,
-		Run:     res.run,
+		Run:     run,
 		Title:   res.title,
 		Pinned:  &pinned,
 		Command: res.command,
 	}
+	// Persistence runs without the terminal lock. Another launch of the
+	// same run may already have replaced or cleared this history.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s.terms[t.meta.ID] != t || !bytes.Equal(t.meta.EndedAgent, res.endedAgent) {
+		return
+	}
 	if t.meta.Alive {
 		t.queueLocked(ev)
 		if res.titleChanged {
 			t.queueLocked(Event{Type: "title", Title: res.title})
 		}
 	}
-	t.mu.Unlock()
-	s.publish(ev)
+	s.publishLocked(ev)
 }
 
 // reapDeadAgentOwner self-heals a terminal whose in-place Agent owner process
@@ -1613,11 +2126,19 @@ func (t *terminal) verifyKill(pid int, start string, noClients bool) error {
 }
 
 // remove ends a terminal and forgets it once its process has exited.
-func (s *Server) remove(t *terminal) {
+func (s *Server) remove(t *terminal) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("ptyd is shutting down")
+	}
+	if s.terms[t.meta.ID] != t {
+		s.mu.Unlock()
+		return errTerminalIdentityChanged
+	}
 	if t.removing {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	t.removing = true
 	s.mu.Unlock()
@@ -1627,34 +2148,58 @@ func (s *Server) remove(t *terminal) {
 		<-t.exited
 		s.mu.Lock()
 		delete(s.terms, t.meta.ID)
+		s.publishLocked(Event{Type: "removed", ID: t.meta.ID})
 		s.mu.Unlock()
 		t.close()
-		s.publish(Event{Type: "removed", ID: t.meta.ID})
 	}()
+	return nil
 }
 
 func (s *Server) publish(ev Event) {
+	s.publishFrom(nil, ev)
+}
+
+// External IDs can be reused while the previous reader or waiter is
+// finishing. Check the binding under the same lock as subscriber delivery.
+func (s *Server) publishFrom(t *terminal, ev Event) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var overflowed []net.Conn
+	if t == nil || s.terms[ev.ID] == t {
+		overflowed = s.publishLocked(ev)
+	}
+	s.mu.Unlock()
+	// The writer can be blocked on a partial frame and unable to see ch close.
+	for _, conn := range overflowed {
+		conn.Close()
+	}
+}
+
+// Only command_failed overflow returns connections to close outside s.mu.
+func (s *Server) publishLocked(ev Event) []net.Conn {
+	var overflowed []net.Conn
 	if ev.Type != "command_failed" && ev.Type != "agent-released" && ev.Type != "agent-attached" {
 		s.changedLocked() // created, removed, title, exit
 	}
-	for ch := range s.subs {
+	for ch, conn := range s.subs {
 		select {
 		case ch <- ev:
 		default: // a subscriber that fell behind refetches the list
 			if ev.Type == "command_failed" {
 				delete(s.subs, ch)
+				if conn != nil {
+					overflowed = append(overflowed, conn)
+				}
 				close(ch) // a lost failure must surface as a broken subscription
 			}
 		}
 	}
+	return overflowed
 }
 
 func (s *Server) subscribe(conn net.Conn) {
 	ch := make(chan Event, 256)
 	s.mu.Lock()
-	s.subs[ch] = struct{}{}
+	s.subs[ch] = conn
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -1709,8 +2254,12 @@ type terminal struct {
 	titleSig      string   // the announced title without spinner glyphs
 	oscCwd        string   // the shell's latest OSC 7 directory
 	blocks        blockLog // command blocks (blocks.go)
-	clients       map[*client]struct{}
-	closedClients bool
+	clients        map[*client]struct{}
+	viewMu         sync.Mutex // orders focused resize/display through the backend write
+	resizeMu       sync.Mutex // lock order: viewMu -> resizeMu -> reattachMu/tr.mu -> t.mu
+	extResizeGen   uint64     // guarded by mu; bumped on every applyExternalResize
+	resizeStartGen uint64     // guarded by mu (written under resizeMu); extResizeGen when resize started
+	closedClients  bool
 	closing       atomic.Bool
 	detaching     atomic.Bool
 
@@ -1724,8 +2273,10 @@ type terminal struct {
 	lastCommand string
 
 	sess         ptySession
-	pauseMu      sync.Mutex
+	pauseMu      sync.Mutex // lock order: pauseMu -> mu
 	outputPaused atomic.Bool
+	pauseTimer   *time.Timer // guarded by pauseMu
+	pauseGen     uint64      // guarded by pauseMu
 	loginShell   bool
 	ptmx        *os.File
 	cmd         *exec.Cmd
@@ -1744,6 +2295,8 @@ type terminal struct {
 	inputMu      sync.Mutex
 	inputHandoff uint64 // guarded by inputMu; changes only at Agent → shell
 	userInput    atomic.Bool
+	keyboardSeq  uint64        // raw frames accepted, guarded by inputMu
+	keyboard     KeyboardState // raw frames drained, guarded by mu
 	interruptSeq atomic.Uint64
 	interruptMu  sync.Mutex
 	interruptCh  chan struct{}
@@ -1814,11 +2367,12 @@ func (l *writeLock) Unlock() {
 }
 
 type ctxInputSession interface {
-	WriteInputContext(ctx context.Context, t *terminal, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error
+	WriteInputContext(ctx context.Context, t *terminal, in queuedInput, check func() error) error
 }
 
 var (
 	errTerminalExited    = errors.New("terminal has exited")
+	errInvalidSize       = errors.New("invalid size")
 	errInputAlreadyStart = errors.New("terminal input already started")
 	errStartupStage      = errors.New("startup trust stage mismatch")
 	errSnapshotStale     = errors.New("startup trust snapshot changed")
@@ -2088,10 +2642,10 @@ func (t *terminal) readLoop() {
 				t.trust.observe(t, chunk, end)
 			}
 			for _, ev := range failures {
-				t.server.publish(ev)
+				t.server.publishFrom(t, ev)
 			}
 			if changed {
-				t.server.publish(Event{Type: "title", ID: t.meta.ID, Title: title})
+				t.server.publishFrom(t, Event{Type: "title", ID: t.meta.ID, Title: title})
 			} else if cdDone && !t.meta.External {
 				t.server.changed()
 			}
@@ -2113,7 +2667,9 @@ func (t *terminal) waitLoop() {
 		close(t.exited)
 		return
 	}
-	if !t.meta.External {
+	// A failed stream can leave us waiting for the original PID to disappear.
+	// A new leader at that PID owns a different process group.
+	if !t.meta.External && procid.Start(t.meta.PID) == "" {
 		t.endGroup()
 	}
 	// Let the last output reach the buffer before announcing the exit;
@@ -2131,10 +2687,10 @@ func (t *terminal) waitLoop() {
 		t.recordExitLocked(code)
 	}
 	t.mu.Unlock()
-	close(t.exited)
 	if !detachedExternal {
-		t.server.publish(Event{Type: "exit", ID: t.meta.ID, Code: &code})
+		t.server.publishFrom(t, Event{Type: "exit", ID: t.meta.ID, Code: &code})
 	}
+	close(t.exited)
 }
 
 // Process exit and output completion are independent: waitLoop's grace period
@@ -2155,8 +2711,11 @@ func (t *terminal) recordExitLocked(code int) {
 
 func (t *terminal) finishOutput(readErr error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.outputDone || t.outputError != "" {
+		t.mu.Unlock()
+		if t.outputPaused.Load() {
+			t.syncOutputPaused()
+		}
 		return
 	}
 	switch {
@@ -2178,6 +2737,8 @@ func (t *terminal) finishOutput(readErr error) {
 	if t.viewer != nil {
 		t.cond.Broadcast()
 	}
+	t.mu.Unlock()
+	t.syncOutputPaused()
 }
 
 func (t *terminal) outputEndEventLocked() Event {
@@ -2316,6 +2877,7 @@ func (t *terminal) close() {
 		t.cond.Broadcast()
 	}
 	t.mu.Unlock()
+	t.syncOutputPaused()
 	t.resetScreen()
 }
 
@@ -2338,10 +2900,11 @@ func (t *terminal) detach(c *client) {
 const inputQueueLen = 256
 
 type queuedInput struct {
-	data    []byte
-	user    bool
-	handoff uint64
-	intSeq  uint64
+	data     []byte
+	user     bool
+	delivery bool
+	handoff  uint64
+	intSeq   uint64
 }
 
 // inputWatched runs an input or input-agent RPC while watching its connection,
@@ -2382,13 +2945,18 @@ func (s *Server) inputRequest(ctx context.Context, req Request) Response {
 	var inputErr error
 	switch req.Op {
 	case "input":
-		if user {
+		if req.Delivery || req.Keyboard.ID != "" {
+			in := queuedInput{data: req.Data, user: user, delivery: req.Delivery || user}
+			inputErr = t.writeInputContext(ctx, in, func() error {
+				return t.checkKeyboardLocked(req.Keyboard)
+			})
+		} else if user {
 			inputErr = t.inputContext(ctx, req.Data)
 		} else {
 			inputErr = t.inputAutoContext(ctx, req.Data)
 		}
 	case "input-agent":
-		inputErr = t.inputAgentContext(ctx, req.Run, req.Launch, req.Data, user)
+		inputErr = t.inputAgentRequest(ctx, req, user)
 	default:
 		return errResponse(fmt.Errorf("unknown op %q", req.Op))
 	}
@@ -2430,18 +2998,14 @@ func (t *terminal) signalInterrupt() {
 // from here on, as the startup confirmation must not follow a key already
 // accepted.
 func (t *terminal) enqueueInput(data []byte, user bool) {
-	t.inputMu.Lock()
-	handoff := t.inputHandoff
-	if user {
-		t.userInput.Store(true)
-	}
-	t.inputMu.Unlock()
+	in := queuedInput{data: data, user: user}
+	t.acceptInput(&in, true)
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	intSeq := t.interruptSeq.Load()
+	in.intSeq = t.interruptSeq.Load()
 	select {
-	case t.inq <- queuedInput{data: data, user: user, handoff: handoff, intSeq: intSeq}:
+	case t.inq <- in:
 	case <-t.exited:
 	}
 }
@@ -2450,7 +3014,7 @@ func (t *terminal) inputLoop() {
 	for {
 		select {
 		case in := <-t.inq:
-			t.writeInputAtContext(context.Background(), in.data, in.user, in.handoff, in.intSeq, nil)
+			t.writeInputAtContext(context.Background(), in, nil)
 		case <-t.exited:
 			return
 		}
@@ -2470,7 +3034,7 @@ func (t *terminal) inputContext(ctx context.Context, data []byte) error {
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	return t.writeInputContext(ctx, data, true, nil)
+	return t.writeInputContext(ctx, queuedInput{data: data, user: true}, nil)
 }
 
 // inputAuto is terminal-generated input (DA/DSR/color replies from the real
@@ -2489,7 +3053,7 @@ func (t *terminal) inputAutoContext(ctx context.Context, data []byte) error {
 	if isInterruptInput(data) {
 		t.signalInterrupt()
 	}
-	return t.writeInputContext(ctx, data, false, nil)
+	return t.writeInputContext(ctx, queuedInput{data: data}, nil)
 }
 
 // inputAgent binds every partial write to the captured launch. PID/start
@@ -2499,12 +3063,26 @@ func (t *terminal) inputAgent(run, launch string, data []byte, user bool) error 
 }
 
 func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, data []byte, user bool) error {
+	return t.inputAgentRequest(ctx, Request{Run: run, Launch: launch, Data: data}, user)
+}
+
+// Both backends run check under writeMu, inputMu and mu. A key already
+// accepted into an attached client's queue must also win against Enter.
+func (t *terminal) checkKeyboardLocked(keys KeyboardState) error {
+	if keys.ID != "" && (keys != t.keyboard || keys.Seq != t.keyboardSeq) {
+		return ErrKeyboardChanged
+	}
+	return nil
+}
+
+func (t *terminal) inputAgentRequest(ctx context.Context, req Request, user bool) error {
+	run, launch, data := req.Run, req.Launch, req.Data
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	check := func() error {
+	checkLaunch := func() error {
 		var current struct {
 			Run    string `json:"run"`
 			Launch string `json:"launch"`
@@ -2516,40 +3094,64 @@ func (t *terminal) inputAgentContext(ctx context.Context, run, launch string, da
 	}
 	if isInterruptInput(data) {
 		t.mu.Lock()
-		valid := check() == nil
+		valid := checkLaunch() == nil
 		t.mu.Unlock()
 		if valid {
 			t.signalInterrupt()
 		}
 	}
-	return t.writeInputContext(ctx, data, user, check)
+	return t.writeInputContext(ctx, queuedInput{data: data, user: user, delivery: true}, func() error {
+		if err := checkLaunch(); err != nil {
+			return err
+		}
+		return t.checkKeyboardLocked(req.Keyboard)
+	})
 }
 
 func (t *terminal) writeInput(data []byte, user bool, check func() error) error {
-	return t.writeInputContext(context.Background(), data, user, check)
+	return t.writeInputContext(context.Background(), queuedInput{data: data, user: user}, check)
 }
 
-func (t *terminal) writeInputContext(ctx context.Context, data []byte, user bool, check func() error) error {
+func (in queuedInput) keyboardInput() bool {
+	return in.user && !in.delivery && len(in.data) > 0
+}
+
+func (t *terminal) acceptInput(in *queuedInput, attached bool) {
 	t.inputMu.Lock()
-	handoff := t.inputHandoff
+	in.handoff = t.inputHandoff
+	if attached && in.user {
+		t.userInput.Store(true)
+	}
+	if in.keyboardInput() {
+		t.keyboardSeq++
+	}
 	t.inputMu.Unlock()
-	startIntSeq := t.interruptSeq.Load()
-	return t.writeInputAtContext(ctx, data, user, handoff, startIntSeq, check)
 }
 
-func (t *terminal) writeInputAt(data []byte, user bool, handoff uint64, check func() error) error {
-	return t.writeInputAtContext(context.Background(), data, user, handoff, t.interruptSeq.Load(), check)
+func (t *terminal) writeInputContext(ctx context.Context, in queuedInput, check func() error) error {
+	t.acceptInput(&in, false)
+	in.intSeq = t.interruptSeq.Load()
+	return t.writeInputAtContext(ctx, in, check)
 }
 
-func (t *terminal) writeInputAtContext(ctx context.Context, data []byte, user bool, handoff uint64, startIntSeq uint64, check func() error) error {
+func (t *terminal) writeInputAtContext(ctx context.Context, in queuedInput, check func() error) error {
+	if in.keyboardInput() {
+		// One frame, even across retries and partial writes. A failed write
+		// may already have delivered a prefix.
+		defer func() {
+			t.mu.Lock()
+			t.keyboard.Seq++
+			t.mu.Unlock()
+		}()
+	}
 	sess := t.session()
 	if sess == nil {
 		return errTerminalExited
 	}
 	if cs, ok := sess.(ctxInputSession); ok {
-		return cs.WriteInputContext(ctx, t, data, user, handoff, startIntSeq, check)
+		return cs.WriteInputContext(ctx, t, in, check)
 	}
-	return sess.WriteInput(t, data, user, handoff, check)
+	return sess.WriteInput(t, in.data, in.user, in.handoff, check)
 }
 
 // startupInput is the daemon-side atomic staged confirmation. Its snapshot
@@ -2562,10 +3164,18 @@ func (t *terminal) startupInput(stage int, data []byte, path, run string, output
 	return sess.WriteStartup(t, stage, data, path, run, outputEnd, cols, rows)
 }
 
+func (t *terminal) markResizeSend() {
+	t.mu.Lock()
+	t.resizeStartGen = t.extResizeGen
+	t.mu.Unlock()
+}
+
 func (t *terminal) resize(cols, rows int) error {
 	if cols < 2 || cols > 1000 || rows < 1 || rows > 1000 {
-		return errors.New("invalid size")
+		return errInvalidSize
 	}
+	t.resizeMu.Lock()
+	defer t.resizeMu.Unlock()
 	t.mu.Lock()
 	if !t.meta.Alive {
 		t.mu.Unlock()
@@ -2575,6 +3185,7 @@ func (t *terminal) resize(cols, rows int) error {
 		t.mu.Unlock()
 		return nil
 	}
+	t.resizeStartGen = t.extResizeGen
 	sess := t.session()
 	t.mu.Unlock()
 	if sess == nil {
@@ -2589,7 +3200,7 @@ func (t *terminal) resize(cols, rows int) error {
 		defer tr.mu.Unlock()
 	}
 	t.mu.Lock()
-	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
+	if !t.meta.Alive || t.extResizeGen != t.resizeStartGen || (t.meta.Cols == cols && t.meta.Rows == rows) {
 		t.mu.Unlock()
 		return nil
 	}
@@ -2615,6 +3226,7 @@ func (t *terminal) applyExternalResize(cols, rows int) {
 		defer tr.mu.Unlock()
 	}
 	t.mu.Lock()
+	t.extResizeGen++
 	if !t.meta.Alive || (t.meta.Cols == cols && t.meta.Rows == rows) {
 		t.mu.Unlock()
 		return

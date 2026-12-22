@@ -1,8 +1,7 @@
-// Package drift shows which running loomd components are not the build that
-// serves the API (UD-03). An upgrade replaces serve only: the supervisor, the
-// editor's supervisor, ptyd and the Agent wrappers keep the binary they were
-// started from, so a fix in them does not take effect. Board lists them and
-// restarts, when nothing would be lost by it, the ones that can be.
+// Package drift compares running loomd components with the build serving
+// the API (UD-03). An upgrade replaces serve only. The supervisor, ptyd
+// and Agent wrappers keep their original binaries. Board lists them and
+// handles requested restarts when they are safe.
 package drift
 
 import (
@@ -20,7 +19,7 @@ import (
 
 // Component is one row of 设置 › 关于.
 type Component struct {
-	Name  string `json:"name"`  // serve, supervise, ptyd, vscode, agents
+	Name  string `json:"name"`  // serve, supervise, ptyd, agents
 	Label string `json:"label"` // what the user calls it
 	PIDs  []int  `json:"pids"`
 	// Build is the running binary: its install directory (<version>-<sha8>)
@@ -33,8 +32,10 @@ type Component struct {
 	Restart string `json:"restart,omitempty"`
 	Why     string `json:"why,omitempty"`
 	// Pending: a restart was asked for and waits for Waiting (what is still
-	// busy); Error is the last failed attempt.
+	// busy); GaveUp: automatic retries stopped after MaxAttempts failures;
+	// Error is the last failed attempt.
 	Pending bool   `json:"pending,omitempty"`
+	GaveUp  bool   `json:"gaveUp,omitempty"`
 	Waiting string `json:"waiting,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
@@ -128,14 +129,23 @@ func (b *Board) List() []Component {
 				c.Why = s.Why
 			}
 		}
-		b.mu.Lock()
-		if p := b.pending[s.Name]; p != nil {
-			c.Pending, c.Error = true, p.err
-		}
-		b.mu.Unlock()
-		if c.Pending && s.Restart != nil {
-			if ok, waiting := s.Restart.Idle(); !ok {
-				c.Waiting = waiting
+		if !c.Current {
+			b.mu.Lock()
+			if p := b.pending[s.Name]; p != nil {
+				if p.attempts >= MaxAttempts {
+					c.GaveUp = true
+					c.Pending = false
+					c.Error = p.err
+				} else {
+					c.Pending = true
+					c.Error = p.err
+				}
+			}
+			b.mu.Unlock()
+			if c.Pending && !c.GaveUp && s.Restart != nil {
+				if ok, waiting := s.Restart.Idle(); !ok {
+					c.Waiting = waiting
+				}
 			}
 		}
 		out = append(out, c)

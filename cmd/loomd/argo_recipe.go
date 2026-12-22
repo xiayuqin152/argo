@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,8 +46,9 @@ func argoRecipe(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 }
 
 // recipeWorkspace resolves the workspace id: an explicit flag wins, else the
-// trusted session context (LOOM_RUN_ID/LOOM_TERMINAL_ID) supplies it.
-func recipeWorkspace(flagValue string) (string, error) {
+// trusted session context (LOOM_RUN_ID/LOOM_TERMINAL_ID) supplies it. When
+// required is false, an unbound session returns "", nil.
+func recipeWorkspace(flagValue string, required bool) (string, error) {
 	if flagValue != "" {
 		return flagValue, nil
 	}
@@ -55,7 +57,7 @@ func recipeWorkspace(flagValue string) (string, error) {
 		return "", err
 	}
 	ws, _ := current["workspace"].(string)
-	if ws == "" {
+	if ws == "" && required {
 		return "", fmt.Errorf("当前未绑定工作区；用 --workspace ID 指定，或先运行 argo-cli workspace list 查看")
 	}
 	return ws, nil
@@ -83,12 +85,19 @@ func argoRecipeList(args []string, stdout, stderr io.Writer) error {
 	asJSON := f.Bool("json", false, "JSON")
 	pos, err := parseInterleaved(f, args, recipeUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, argoRecipeHelp)
+		}
 		return err
 	}
 	if len(pos) != 0 {
 		return usageError(fmt.Errorf("用法：argo-cli recipe list [--workspace ID] [--json]"))
 	}
-	global, project, _, err := loadRecipeLists(*wsID)
+	ws, err := recipeWorkspace(*wsID, false)
+	if err != nil {
+		return err
+	}
+	global, project, _, err := loadRecipeLists(ws)
 	if err != nil {
 		return err
 	}
@@ -159,7 +168,9 @@ func loadRecipeLists(wsID string) (global, project []quickcommands.Item, ws *rec
 		if ws == nil {
 			return nil, nil, nil, fmt.Errorf("找不到工作区 %s", wsID)
 		}
-		path = "/api/quick-commands?projectId=" + ws.ProjectID
+		if ws.ProjectID != "" {
+			path = "/api/quick-commands?projectId=" + url.QueryEscape(ws.ProjectID)
+		}
 	}
 	raw, err := argoRequest("GET", path, nil)
 	if err != nil {
@@ -184,13 +195,16 @@ func argoRecipeRun(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	asJSON := f.Bool("json", false, "JSON")
 	pos, err := parseInterleaved(f, args, recipeUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, argoRecipeHelp)
+		}
 		return err
 	}
 	if len(pos) != 1 {
 		return usageError(fmt.Errorf("用法：argo-cli recipe run <id|名称> [--workspace ID] [--cwd 目录] [--context CTX] [--json]"))
 	}
 	picked := pos[0]
-	ws, err := recipeWorkspace(*wsID)
+	ws, err := recipeWorkspace(*wsID, true)
 	if err != nil {
 		return err
 	}

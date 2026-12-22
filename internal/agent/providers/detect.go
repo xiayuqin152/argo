@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -40,8 +41,9 @@ type CLI struct {
 	// aliases such as fake-claude → fake-cc). The list shows the file once,
 	// under Command, but a terminal can run it under any of these names, so
 	// process recognition knows them too.
-	Links []string `json:"links,omitempty"`
-	real  string   // Path with symlinks resolved
+	Links     []string          `json:"links,omitempty"`
+	real      string            // Path with symlinks resolved
+	linkPaths map[string]string // detected invocation path by alternate command
 }
 
 const (
@@ -78,18 +80,34 @@ func CLIDirs() []string {
 	if len(list) == 0 {
 		list = filepath.SplitList(os.Getenv("PATH"))
 		if home, err := os.UserHomeDir(); err == nil {
-			list = append(list, filepath.Join(home, ".local", "bin"))
+			list = append(list, home+"/.local/bin")
 		}
 	}
 	seen := map[string]bool{}
 	var dirs []string
 	for _, d := range list {
-		if d = filepath.Clean(d); filepath.IsAbs(d) && !seen[d] {
+		if d = cleanCLIPath(d); d != "" && !seen[d] {
 			seen[d] = true
 			dirs = append(dirs, d)
 		}
 	}
 	return dirs
+}
+
+// ExecutableInPath resolves a bare CLI name. Relative PATH entries belong
+// to the terminal's cwd and are ignored when there is no terminal.
+func ExecutableInPath(name, pathEnv, cwd string) string {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if !filepath.IsAbs(dir) && cwd != "" {
+			dir = cwd + "/" + dir
+		}
+		if dir = cleanCLIPath(dir); dir != "" {
+			if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return path
+			}
+		}
+	}
+	return ""
 }
 
 // Candidate is a file that passed screening.
@@ -194,6 +212,15 @@ func screenCLI(dirs []string, name, path string, size int64, hdr *[shebangHeader
 	return hint, source, false, known
 }
 
+// CLIProbeCommand starts a non-interactive check in the user's home, with
+// PWD derived from Dir instead of the daemon's original working directory.
+func CLIProbeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir, _ = os.UserHomeDir()
+	cmd.Env = ChildEnvironment(cmd.Environ())
+	return cmd
+}
+
 // probeCLI runs an official CLI itself (never a wrapper) as `<path>
 // --version` with no other arguments, no terminal and an empty stdin, in its
 // own session, killed with everything it started after probeTimeout. "Claude
@@ -202,11 +229,7 @@ func screenCLI(dirs []string, name, path string, size int64, hdr *[shebangHeader
 func probeCLI(path string) (engine, version string, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
-	cmd.Env = ChildEnvironment(os.Environ())
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
+	cmd := CLIProbeCommand(ctx, path, "--version")
 	var out limitedBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out // stdin stays /dev/null
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -232,17 +255,20 @@ func probeCLI(path string) (engine, version string, ok bool) {
 }
 
 type limitedBuffer struct {
-	bytes.Buffer
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf   bytes.Buffer
 	limit int // 0 uses probeOutput
 }
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	limit := b.limit
 	if limit == 0 {
 		limit = probeOutput
 	}
-	if room := limit - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := limit - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }
@@ -261,12 +287,12 @@ type cliCacheEntry struct {
 	Native  bool   `json:"native,omitempty"` // probed with --version
 }
 
-// cliCacheVersion 3: public catalog commands may be probed; entries carry the
-// discovery source.
-const cliCacheVersion = 3
+// Version 3 reused probe results across different login paths and homes.
+const cliCacheVersion = 4
 
 type cliCache struct {
 	Version    int                      `json:"version"`
+	ProbeStamp string                   `json:"probe_stamp"`
 	Entries    map[string]cliCacheEntry `json:"entries"`
 	AliasStamp string                   `json:"alias_stamp,omitempty"`
 	Aliases    []CLI                    `json:"aliases,omitempty"`
@@ -286,15 +312,21 @@ func cliCachePath() (string, error) {
 	return filepath.Join(base, "loom", "clis.json"), nil
 }
 
-func readCLICacheFile(path string) cliCache {
+func cliProbeStamp(dirs []string) string {
+	home, _ := os.UserHomeDir()
+	return fmt.Sprintf("%s|%q", cliEnvironmentStamp(home), dirs)
+}
+
+func readCLICacheFile(path string, dirs []string) cliCache {
 	var c cliCache
-	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion {
+	stamp := cliProbeStamp(dirs)
+	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion && c.ProbeStamp == stamp {
 		if c.Entries == nil {
 			c.Entries = map[string]cliCacheEntry{}
 		}
 		return c
 	}
-	return cliCache{Version: cliCacheVersion, Entries: map[string]cliCacheEntry{}}
+	return cliCache{Version: cliCacheVersion, ProbeStamp: stamp, Entries: map[string]cliCacheEntry{}}
 }
 
 func writeCLICacheFile(path string, c cliCache) error {
@@ -329,7 +361,7 @@ func writeCLICacheFile(path string, c cliCache) error {
 }
 
 func readCLICache(path string) map[string]cliCacheEntry {
-	return readCLICacheFile(path).Entries
+	return readCLICacheFile(path, CLIDirs()).Entries
 }
 
 func detectCandidatesMatchCache(cands []Candidate, entries map[string]cliCacheEntry) bool {
@@ -346,7 +378,7 @@ func detectCandidatesMatchCache(cands []Candidate, entries map[string]cliCacheEn
 }
 
 func writeCLICache(path string, entries map[string]cliCacheEntry) error {
-	return writeCLICacheFile(path, cliCache{Version: cliCacheVersion, Entries: entries})
+	return writeCLICacheFile(path, cliCache{ProbeStamp: cliProbeStamp(CLIDirs()), Entries: entries})
 }
 
 func (e cliCacheEntry) matches(c Candidate) bool {
@@ -362,13 +394,16 @@ func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
 		rank int
 	}
 	byReal := map[string]ranked{}
-	named := map[string][]string{} // real file → every command that names it
+	named := map[string]map[string]string{} // real file → command → invocation path
 	for _, c := range cands {
 		e, ok := entries[c.Path]
 		if !ok || !e.matches(c) {
 			continue
 		}
-		named[c.real] = append(named[c.real], c.Command)
+		if named[c.real] == nil {
+			named[c.real] = make(map[string]string)
+		}
+		named[c.real][c.Command] = c.Path
 		rank, name, _, _ := knownCLI(c.Command)
 		source := e.Source
 		if source == "" {
@@ -388,10 +423,10 @@ func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
 	}
 	list := make([]ranked, 0, len(byReal))
 	for real, r := range byReal {
-		for _, command := range named[real] {
-			if command != r.Command {
-				r.Links = append(r.Links, command)
-			}
+		r.linkPaths = named[real]
+		delete(r.linkPaths, r.Command)
+		for command := range r.linkPaths {
+			r.Links = append(r.Links, command)
 		}
 		slices.Sort(r.Links)
 		list = append(list, r)
@@ -409,40 +444,52 @@ func buildCLIs(cands []Candidate, entries map[string]cliCacheEntry) []CLI {
 	return out
 }
 
+// Standalone discovery takes configured alias engines as optional hints.
+// Catalog callers validate the configuration and pass the same snapshot
+// through lookup, cache invalidation and the asynchronous scan.
+func aliasHints() []model.Profile {
+	configured, _ := configuredProfiles()
+	return configured
+}
+
 // RefreshCLIs screens dirs and probes the candidates whose cache entry is
 // missing or stale, at most probeParallel at a time, then rewrites the cache.
 func RefreshCLIs(dirs []string, cachePath string) ([]CLI, error) {
-	return refreshCLIs(dirs, cachePath, false)
+	return refreshCLIs(dirs, cachePath, false, aliasHints())
 }
 
-func refreshCLIs(dirs []string, cachePath string, forceAliases bool) ([]CLI, error) {
+func refreshCLIs(dirs []string, cachePath string, forceAliases bool, configured []model.Profile) ([]CLI, error) {
 	cands := ScreenCLIs(dirs)
-	oldCache := readCLICacheFile(cachePath)
+	oldCache := readCLICacheFile(cachePath, dirs)
 	old := oldCache.Entries
-	wantAliasStamp := aliasCacheStamp(currentShell(), dirs)
+	shell := currentShell()
+	rcStamp, reusable := shellRCStamp(shell)
+	wantAliasStamp := ""
+	if reusable {
+		wantAliasStamp = aliasCacheStamp(rcStamp, dirs, configured)
+	} else {
+		rcStamp = ""
+	}
 	type detectAliasResult struct {
 		aliases    []CLI
 		aliasStamp string
-		cacheable  bool
 	}
 	// The login-shell scan is the slowest independent source; reuse cached
 	// aliases when rc files and dirs are unchanged, otherwise run it beside the
 	// file probes so a refresh takes max(probe, shell), not their sum.
 	extras := make(chan detectAliasResult, 1)
-	if !forceAliases && oldCache.AliasStamp != "" && oldCache.AliasStamp == wantAliasStamp && detectCandidatesMatchCache(cands, old) {
+	if !forceAliases && wantAliasStamp != "" && oldCache.AliasStamp == wantAliasStamp && detectCandidatesMatchCache(cands, old) {
 		extras <- detectAliasResult{
 			aliases:    oldCache.Aliases,
 			aliasStamp: oldCache.AliasStamp,
-			cacheable:  true,
 		}
 	} else {
 		go func() {
-			aliases, reason := discoverShellCLIsCached(dirs, forceAliases)
+			aliases, reason := discoverShellCLIsCached(shell, rcStamp, dirs, forceAliases, configured)
 			if reason == "" {
 				extras <- detectAliasResult{
 					aliases:    aliases,
 					aliasStamp: wantAliasStamp,
-					cacheable:  true,
 				}
 				return
 			}
@@ -488,43 +535,68 @@ func refreshCLIs(dirs []string, cachePath string, forceAliases bool) ([]CLI, err
 	// Shell aliases/functions and commands learned from real use are not files;
 	// they are merged after the cache and never matter for PATH probing.
 	ar := <-extras
-	clis = mergeExtraCLIs(clis, ar.aliases, learnedCLIs())
+	clis = mergeExtraCLIs(clis, ar.aliases, dirs)
 	outCache := cliCache{
-		Version: cliCacheVersion,
-		Entries: entries,
+		ProbeStamp: oldCache.ProbeStamp,
+		Entries:    entries,
 	}
-	if ar.cacheable {
+	if ar.aliasStamp != "" {
 		outCache.AliasStamp = ar.aliasStamp
 		outCache.Aliases = ar.aliases
 	}
 	return clis, writeCLICacheFile(cachePath, outCache)
 }
 
-// mergeExtraCLIs appends the extra sources, skipping a command that a PATH or
-// wrapper entry already provides. A name seen by more than one source keeps
-// the earlier (stronger) source: PATH > wrapper > alias > usage.
-func mergeExtraCLIs(base []CLI, groups ...[]CLI) []CLI {
+const aliasProfileSuffix = " (alias)"
+
+// Learned commands are files too. Merge them with PATH entries before
+// naming aliases, so a shell definition never replaces a real executable.
+func mergeExtraCLIs(base, aliases []CLI, dirs []string) []CLI {
 	seen := map[string]bool{}
 	for _, c := range base {
 		seen[c.Command] = true
+		for _, link := range c.Links {
+			seen[link] = true
+		}
+	}
+	// A link to a native binary may have neither the public command name
+	// nor a wrapper signature of its own. Reuse the same-file lookup used
+	// for configured commands before any usage entry claims its name.
+	search := strings.Join(dirs, string(filepath.ListSeparator))
+	for _, a := range aliases {
+		if len(base) == 0 || seen[a.Command] || excludedCLI(a.Command) {
+			continue
+		}
+		if path := ExecutableInPath(a.Command, search, ""); path != "" {
+			if i := matchCLI(base, nil, path); i >= 0 {
+				base[i].Links = append(base[i].Links, a.Command)
+				if base[i].linkPaths == nil {
+					base[i].linkPaths = make(map[string]string)
+				}
+				base[i].linkPaths[a.Command] = path
+				seen[a.Command] = true
+			}
+		}
 	}
 	out := base
-	for _, group := range groups {
-		for _, c := range group {
-			if c.Command == "" || seen[c.Command] {
-				continue
-			}
-			seen[c.Command] = true
-			out = append(out, c)
+	for _, c := range learnedCLIs(seen, aliases) {
+		seen[c.Command] = true
+		out = append(out, c)
+	}
+	for _, c := range aliases {
+		if seen[c.Command] {
+			c.Name += aliasProfileSuffix
 		}
+		out = append(out, c)
 	}
 	return out
 }
 
 // cachedCLIs is the cache as it stands, for the entries whose files have not
 // changed; it runs nothing.
-func cachedCLIs(cachePath string) []CLI {
-	c := readCLICacheFile(cachePath)
+func cachedCLIs(cachePath string, configured []model.Profile) []CLI {
+	dirs := CLIDirs()
+	c := readCLICacheFile(cachePath, dirs)
 	var cands []Candidate
 	for path, e := range c.Entries {
 		info, err := os.Stat(path)
@@ -538,10 +610,13 @@ func cachedCLIs(cachePath string) []CLI {
 		cands = append(cands, Candidate{Command: filepath.Base(path), Path: path, Hint: e.Hint, Source: e.Source, Native: e.Native, real: real, size: info.Size(), mtime: info.ModTime().UnixNano()})
 	}
 	clis := buildCLIs(cands, c.Entries)
-	if c.AliasStamp != "" && c.AliasStamp == aliasCacheStamp(currentShell(), CLIDirs()) && len(c.Aliases) > 0 {
-		clis = mergeExtraCLIs(clis, c.Aliases)
+	if len(c.Aliases) != 0 {
+		rcStamp, reusable := shellRCStamp(currentShell())
+		if !reusable || c.AliasStamp != aliasCacheStamp(rcStamp, dirs, configured) {
+			c.Aliases = nil
+		}
 	}
-	return clis
+	return mergeExtraCLIs(clis, c.Aliases, dirs)
 }
 
 // The detector serves the last result and refreshes in the background, so
@@ -555,14 +630,19 @@ var detector struct {
 	finished chan struct{}
 }
 
+func cliDetectionKey(dirs []string, cachePath string, configured []model.Profile) string {
+	rcStamp, _ := shellRCStamp(currentShell())
+	return aliasCacheStamp(rcStamp, dirs, configured) + "|" + cachePath
+}
+
 // cachedDetectedCLIs only reads a matching in-memory or on-disk snapshot.
 // In particular, a cold or stale snapshot does not schedule a refresh.
-func cachedDetectedCLIs() []CLI {
+func cachedDetectedCLIs(configured []model.Profile) []CLI {
 	cachePath, err := cliCachePath()
 	if err != nil {
 		return nil
 	}
-	key := strings.Join(CLIDirs(), string(filepath.ListSeparator)) + "|" + cachePath
+	key := cliDetectionKey(CLIDirs(), cachePath, configured)
 	detector.Lock()
 	if detector.key == key {
 		clis := append([]CLI(nil), detector.clis...)
@@ -570,26 +650,44 @@ func cachedDetectedCLIs() []CLI {
 		return clis
 	}
 	detector.Unlock()
-	return cachedCLIs(cachePath)
+	return cachedCLIs(cachePath, configured)
 }
 
 // DetectedCLIs returns the agent CLIs found so far and starts a background
 // refresh when the last one is older than rescanEvery.
 func DetectedCLIs() []CLI {
-	return detectCLIs(false)
+	return detectCLIs(false, aliasHints()).clis
 }
 
-func detectCLIs(forceAliases bool) []CLI {
+// A launch must wait for the same pass that supplied its partial catalog.
+// The process PATH can change while a login shell is running.
+type cliSnapshot struct {
+	clis    []CLI
+	pending <-chan struct{}
+	cold    bool
+}
+
+func waitCLIPass(ctx context.Context, pending <-chan struct{}) error {
+	if pending != nil {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+func detectCLIs(forceAliases bool, configured []model.Profile) cliSnapshot {
 	dirs := CLIDirs()
 	cachePath, err := cliCachePath()
 	if err != nil {
-		return nil
+		return cliSnapshot{}
 	}
-	key := strings.Join(dirs, string(filepath.ListSeparator)) + "|" + cachePath
+	key := cliDetectionKey(dirs, cachePath, configured)
 	detector.Lock()
 	defer detector.Unlock()
 	if detector.key != key {
-		detector.key, detector.clis, detector.scanned, detector.running = key, cachedCLIs(cachePath), time.Time{}, false
+		detector.key, detector.clis, detector.scanned, detector.running = key, cachedCLIs(cachePath, configured), time.Time{}, false
 	}
 	if !detector.running && (forceAliases || time.Since(detector.scanned) >= rescanEvery) {
 		detector.running = true
@@ -597,10 +695,10 @@ func detectCLIs(forceAliases bool) []CLI {
 		detector.finished = done
 		go func() {
 			defer close(done)
-			clis, err := refreshCLIs(dirs, cachePath, forceAliases)
+			clis, err := refreshCLIs(dirs, cachePath, forceAliases, configured)
 			detector.Lock()
 			defer detector.Unlock()
-			if detector.key == key {
+			if detector.finished == done {
 				detector.clis, detector.scanned, detector.running = clis, time.Now(), false
 			}
 			if err != nil {
@@ -608,18 +706,24 @@ func detectCLIs(forceAliases bool) []CLI {
 			}
 		}()
 	}
-	return append([]CLI(nil), detector.clis...)
+	result := cliSnapshot{clis: slices.Clone(detector.clis)}
+	if detector.running {
+		result.pending, result.cold = detector.finished, detector.scanned.IsZero()
+	}
+	return result
 }
 
 // WaitDetectedCLIs waits for any in-flight background CLI detection pass to
 // finish without starting a new one.
 func WaitDetectedCLIs() {
+	waitDetectedCLIs(context.Background())
+}
+
+func waitDetectedCLIs(ctx context.Context) error {
 	detector.Lock()
 	done := detector.finished
 	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	return waitCLIPass(ctx, done)
 }
 
 // DetectCLIsNow waits for a fresh detection pass; one already running counts
@@ -628,33 +732,20 @@ func DetectCLIsNow() {
 	detector.Lock()
 	detector.scanned = time.Time{}
 	detector.Unlock()
-	DetectedCLIs()
-	detector.Lock()
-	done := detector.finished
-	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	waitCLIPass(context.Background(), detectCLIs(false, aliasHints()).pending)
 }
 
 // RescanCLIs waits for a pass that starts after the call (FT8-02
 // 「重新检测」): one already running may have listed the directories before a
 // CLI was installed, so it is waited out first, not reused.
 func RescanCLIs() {
-	detector.Lock()
-	running, done := detector.running, detector.finished
-	detector.Unlock()
-	if running && done != nil {
-		<-done
+	RescanCLIsContext(context.Background())
+}
+
+// RescanCLIsContext lets a disconnected client leave a shared scan running.
+func RescanCLIsContext(ctx context.Context) error {
+	if err := waitDetectedCLIs(ctx); err != nil {
+		return err
 	}
-	detector.Lock()
-	detector.scanned = time.Time{}
-	detector.Unlock()
-	detectCLIs(true)
-	detector.Lock()
-	done = detector.finished
-	detector.Unlock()
-	if done != nil {
-		<-done
-	}
+	return waitCLIPass(ctx, detectCLIs(true, aliasHints()).pending)
 }

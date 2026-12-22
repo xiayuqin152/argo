@@ -305,6 +305,27 @@ func TestCompactionScannerAgreesWithTheManagedCollectors(t *testing.T) {
 	}
 }
 
+func TestCompactionScannerClaudeIgnoresSidechainAndSubagentBoundaries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "claude-sidechain.jsonl")
+	writeLines(t, path,
+		claudePrompt("2026-11-01T10:00:00Z", "root prompt"),
+		claudeRec("system", "2026-11-01T10:01:00Z", nil, object{"subtype": "compact_boundary", "isSidechain": true}),
+		claudeRec("system", "2026-11-01T10:02:00Z", nil, object{"subtype": "compact_boundary", "parent_tool_use_id": "toolu_1"}),
+		claudeRec("system", "2026-11-01T10:03:00Z", nil, object{"subtype": "compact_boundary"}),
+		claudeRec("system", "2026-11-01T10:04:00Z", nil, object{"subtype": "compact_boundary", "isSidechain": true, "parent_tool_use_id": "toolu_2"}),
+	)
+	agent := &model.Agent{ID: "root"}
+	if err := parseClaude(path, agent, &model.Snapshot{}, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	scanned, err := NewCompactionScanner("claude", path, 0).Read()
+	if err != nil || !scanned.Known || scanned.Count != 1 || agent.Usage.Compactions != 1 {
+		t.Fatalf("claude sidechain compactions: scan=%+v err=%v managed=%d, want both 1", scanned, err, agent.Usage.Compactions)
+	}
+}
+
 // While the first scan of a big transcript is still reading it in pieces,
 // the popover gets a sentence with the progress, not an internal budget text;
 // a replaced file says it counts again; and a known count carries no note.

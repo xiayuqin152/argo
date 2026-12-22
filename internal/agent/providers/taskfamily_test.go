@@ -140,12 +140,17 @@ func TestTaskContinuationAfterAgainUsesLatestRound(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := taskTestEnvironment(t)
 			writeTaskConfig(t, `{"tasks":{"limit":1}}`)
-			runner := filepath.Join(dir, "never-run-runner")
-			marker := filepath.Join(dir, "forbidden-cli-start")
-			taskTestScript(t, filepath.Join(dir, "codex"), "touch '"+marker+"'\nexit 97")
+			// Auto-continuation resolves the recorded runner before queue admission.
+			// Neither the runner nor the CLI may start while the slot is occupied.
+			marker := filepath.Join(dir, "forbidden-start")
+			failOnStart := `printf '%s' "$0" > ` + shellQuote(marker) + "\nexit 97"
+			runner := taskTestScript(t, filepath.Join(dir, "never-run-runner"), failOnStart)
+			taskTestScript(t, filepath.Join(dir, "codex"), failOnStart)
 			t.Cleanup(func() {
-				if _, err := os.Stat(marker); !os.IsNotExist(err) {
-					t.Errorf("CLI was executed or marker cannot be checked: %v", err)
+				if started, err := os.ReadFile(marker); err == nil {
+					t.Errorf("unexpected runner or CLI start %q", started)
+				} else if !os.IsNotExist(err) {
+					t.Error(err)
 				}
 			})
 			old := TaskMeta{ID: "round-a", CLI: "codex", Engine: "codex", Model: "gpt-6.1-sol",
@@ -246,7 +251,7 @@ func TestTaskContinuationAfterAgainUsesLatestRound(t *testing.T) {
 				t.Fatal(err)
 			}
 			if next.Status != TaskQueued || next.QueueReason != QueueLimitTotal || next.PID != 0 || next.RunnerPID != 0 ||
-				next.ID == "" || next.TaskID != old.ID || next.Prev != newer.ID || next.Again != "" || !next.Resume ||
+				next.ID == "" || next.TaskID != old.ID || next.Prev != newer.ID || next.Again != "" || !next.Resume || next.Executable != runner ||
 				next.SessionID != newer.SessionID || next.InReplyTo != question || !continuationIdentity(orig, next) {
 				t.Fatalf("latest continuation binding: %+v", next)
 			}

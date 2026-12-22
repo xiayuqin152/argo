@@ -3,8 +3,6 @@ import Foundation
 import Darwin
 #else
 import Glibc
-@_silgen_name("syscall")
-private func linuxPidfdOpen(_ number: Int, _ pid: Int32, _ flags: UInt32) -> Int
 #endif
 
 /// Optional restrictions edited on the Mac. In allowlist mode a name resolves
@@ -292,14 +290,30 @@ public final class MacCapProcess: @unchecked Sendable {
                 }
             }
         }
-        // Wait for child exit without 100 Hz polling, while still reaping under
-        // `lock` so stop() can never signal a reused PID.
-        var status: Int32 = 0
-        self.waitForChildExit(child, status: &status, failure: failure)
+        // WNOWAIT keeps the leader's PID reserved until both readers finish.
+        // A disconnect during an ACK wait can still cancel the whole group.
+        var info = siginfo_t()
+        while waitid(P_PID, id_t(child), &info, WEXITED | WNOWAIT) == -1 {
+            if errno == EINTR { continue }
+            lock.withLock { pid = 0 }
+            failure.set(MacCapError(.failed, "等待 Mac 工具退出失败"))
+            break
+        }
         drain.markLeaderExited()
         readers.wait()
         drain.closePipes()
+        // Reap and retire the ID under the same lock as stop() so a late
+        // cancellation cannot signal a reused PID.
+        var status: Int32 = 0
         lock.lock()
+        if pid == child {
+            while waitpid(child, &status, 0) == -1 {
+                if errno == EINTR { continue }
+                failure.set(MacCapError(.failed, "回收 Mac 工具进程失败"))
+                break
+            }
+            pid = 0
+        }
         let aborted = stopped, expired = timedOut
         let suffix = warning.map { "；" + $0 } ?? ""
         lock.unlock()
@@ -313,46 +327,6 @@ public final class MacCapProcess: @unchecked Sendable {
         }
         if aborted { throw MacCapError(.aborted, "Mac 工具执行已取消，已结束进程组" + suffix) }
         return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
-    }
-
-    private func waitForChildExit(_ child: pid_t, status: inout Int32, failure: RunFailure) {
-        #if canImport(Darwin)
-        let exitSem = DispatchSemaphore(value: 0)
-        let procSource = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: DispatchQueue.global(qos: .userInitiated))
-        procSource.setEventHandler { exitSem.signal() }
-        procSource.resume()
-        defer {
-            procSource.setEventHandler {}
-            procSource.cancel()
-        }
-        while true {
-            lock.lock()
-            let waited = waitpid(child, &status, WNOHANG)
-            if waited == child { pid = 0; lock.unlock(); return }
-            if waited < 0 && errno != EINTR { pid = 0; lock.unlock(); failure.set(MacCapError(.failed, "等待 Mac 工具退出失败")); return }
-            lock.unlock()
-            _ = exitSem.wait(timeout: .now() + 1.0)
-        }
-        #else
-        // Linux 5.3+ pidfd_open (syscall 434 across all arches) notifies exit via
-        // poll() without reaping the child outside `lock`.
-        let pidfd = Int32(linuxPidfdOpen(434, child, 0))
-        defer { if pidfd >= 0 { _ = close(pidfd) } }
-        while true {
-            lock.lock()
-            let waited = waitpid(child, &status, WNOHANG)
-            if waited == child { pid = 0; lock.unlock(); return }
-            if waited < 0 && errno != EINTR { pid = 0; lock.unlock(); failure.set(MacCapError(.failed, "等待 Mac 工具退出失败")); return }
-            lock.unlock()
-            if pidfd >= 0 {
-                var pfd = pollfd(fd: pidfd, events: Int16(POLLIN), revents: 0)
-                _ = poll(&pfd, 1, 1000)
-            } else {
-                var empty: pollfd? = nil
-                _ = withUnsafeMutablePointer(to: &empty) { _ in poll(nil, 0, 20) }
-            }
-        }
-        #endif
     }
 }
 

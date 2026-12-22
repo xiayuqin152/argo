@@ -24,10 +24,10 @@ function enter(f, p, query) {
 }
 
 test('report search is explicit, opens the exact historical execution and previews only a clicked path', async () => {
-  const { f, p } = await setup({ teamLayout: 'board' });
+  const { f, p } = await setup();
   try {
     assert.equal(f.calls.filter(c => c[0] === 'teamReportSearch').length, 0);
-    assert.equal(byKey(p, 'team-outline').getAttribute('role'), 'region');
+    assert.equal(byKey(p, 'team-report-mode').getAttribute('aria-expanded'), 'true');
     f.state.reportSearch = async (run, ws, query, { history }) => reply(run, ws, query, history);
     enter(f, p, '六项失败'); await settle(); await settle();
     const calls = f.calls.filter(c => c[0] === 'teamReportSearch');
@@ -54,12 +54,12 @@ test('report search is explicit, opens the exact historical execution and previe
     f.dispatch(history, 'change'); await settle();
     assert.equal(f.calls.filter(c => c[0] === 'teamReportSearch').at(-1)[5].history, true);
     f.dispatch(byKey(p, 'team-report-mode'), 'click');
-    assert.ok(byKey(p, 'team-search'), 'ordinary task search restored');
+    assert.equal(byKey(p, 'team-report-mode').getAttribute('aria-expanded'), 'false');
   } finally { p.dispose(); }
 });
 
 test('report search renders the complete original summary snippet', async () => {
-  const { f, p } = await setup({ teamLayout: 'board' });
+  const { f, p } = await setup();
   const summary = '搜索原文🚀'.repeat(100);
   try {
     f.state.reportSearch = async (run, ws, query, { history }) => ({ ...reply(run, ws, query, history, [hit()]),
@@ -120,12 +120,14 @@ test('host/workspace scope changes abort even when the same IDs return later; mi
       assert.equal(opts.signal.aborted, true);
       d.resolve(reply('lead', 'fixture-ws', 'scope', false)); await settle();
       assert.equal(p.teamReportSearch, null);
-      p.renderSummary();
-      f.dispatch(byKey(p, 'team-report-mode'), 'click');
+      assert.equal(p.disposed, true);
+      const reopened = f.createPane(); await settle();
+      f.dispatch(byKey(reopened, 'team-report-mode'), 'click');
       f.state.reportSearch = async (run, ws, query, { history }) => reply('other-run', ws, query, history);
-      enter(f, p, 'mismatch'); await settle();
-      assert.match(byKey(p, 'team-report-status').textContent, /搜索响应与当前团队不一致/);
-      assert.equal(byKey(p, 'report-hit:old-round'), null);
+      enter(f, reopened, 'mismatch'); await settle();
+      assert.match(byKey(reopened, 'team-report-status').textContent, /搜索响应与当前团队不一致/);
+      assert.equal(byKey(reopened, 'report-hit:old-round'), null);
+      reopened.dispose();
     } finally { p.dispose(); }
   }
 });

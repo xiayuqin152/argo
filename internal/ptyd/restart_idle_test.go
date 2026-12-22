@@ -138,9 +138,113 @@ func TestObservationRejectsTheClosedDaemon(t *testing.T) {
 			}
 			d.cur.Close()
 			resp, err := c.observe(Request{Op: op, ID: term.ID})
-			if !errors.Is(err, ErrUnavailable) || resp.OK || resp.PID != 0 {
+			if !errors.Is(err, ErrNoAnswer) || resp.OK || resp.PID != 0 {
 				t.Fatalf("closed daemon %s remained authoritative: %+v %v", op, resp, err)
 			}
 		})
+	}
+}
+
+type slowCloseBackend struct {
+	delay     time.Duration
+	entered   chan struct{}
+	enterOnce sync.Once
+	closed    atomic.Bool
+}
+
+func (b *slowCloseBackend) BindServer(*Server) {}
+func (b *slowCloseBackend) Start(sessionStartSpec) (ptySession, error) {
+	return nil, errors.New("unexpected Start")
+}
+func (b *slowCloseBackend) ClaimOrReadopt(_ *Server, _ string, paths RestorePaths) (int, error) {
+	return claimPrevious(paths)
+}
+func (b *slowCloseBackend) SyncExternal(*Server, string)                        {}
+func (b *slowCloseBackend) SyncWorkspaceName(*Server, string, string, []string) {}
+func (b *slowCloseBackend) Close() {
+	b.enterOnce.Do(func() { close(b.entered) })
+	time.Sleep(b.delay)
+	b.closed.Store(true)
+}
+func (b *slowCloseBackend) CloseDetach() {}
+
+// Regression (schp-2): RestartIfIdle must wait until the shutting-down daemon
+// releases ptyd-v1.sock.lock (not merely unlinks the socket) before spawning
+// the replacement, and must hold spawnMu so concurrent Client calls cannot
+// prematurely spawn into Listen()'s 2s daemonLockWait window either.
+func TestRestartIfIdleWaitsForDaemonLockRelease(t *testing.T) {
+	t.Parallel()
+
+	sock := filepath.Join(shortTemp(t), "p.sock")
+	slow := &slowCloseBackend{
+		delay:   daemonLockWait + 400*time.Millisecond,
+		entered: make(chan struct{}),
+	}
+
+	srv1 := NewServer()
+	srv1.backend = slow
+	if err := srv1.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	go srv1.Serve()
+	t.Cleanup(srv1.Close)
+
+	var (
+		spawnCount       atomic.Int32
+		spawnBeforeClose atomic.Bool
+		listenErrMu      sync.Mutex
+		listenErr        error
+	)
+
+	c := &Client{
+		Socket: sock,
+		Spawn: func() error {
+			spawnCount.Add(1)
+			if !slow.closed.Load() {
+				spawnBeforeClose.Store(true)
+			}
+			srv2 := NewServer()
+			if err := srv2.Listen(sock); err != nil {
+				listenErrMu.Lock()
+				listenErr = err
+				listenErrMu.Unlock()
+				return err
+			}
+			go srv2.Serve()
+			t.Cleanup(srv2.Close)
+			return nil
+		},
+	}
+
+	listErrCh := make(chan error, 1)
+	go func() {
+		<-slow.entered
+		// Give RestartIfIdle a moment to observe ENOENT while sock.lock is held,
+		// then verify a concurrent List() cannot race ahead and spawn early.
+		time.Sleep(150 * time.Millisecond)
+		_, err := c.List()
+		listErrCh <- err
+	}()
+
+	err := c.RestartIfIdle(func(int) error {
+		// Mirror cmd/loomd/drift.go's SIGTERM: stop returns immediately while
+		// Server.Close() unlinks the socket and holds sock.lock across backend.Close().
+		go srv1.Close()
+		return nil
+	})
+	if err != nil {
+		listenErrMu.Lock()
+		le := listenErr
+		listenErrMu.Unlock()
+		t.Fatalf("RestartIfIdle failed while waiting for slow Close: %v (replacement Listen err=%v)", err, le)
+	}
+	if spawnBeforeClose.Load() {
+		t.Fatal("Spawn was called before the old daemon released sock.lock")
+	}
+	if n := spawnCount.Load(); n != 1 {
+		t.Fatalf("spawnCount = %d, want 1", n)
+	}
+	if err := <-listErrCh; err != nil {
+		t.Fatalf("concurrent List during RestartIfIdle failed: %v", err)
 	}
 }

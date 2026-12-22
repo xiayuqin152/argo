@@ -122,12 +122,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func visibleBrowserSurfaces() -> [VisibleBrowserSurface] {
         guard !closed, let container else { return [] }
         var out: [VisibleBrowserSurface] = []
-        for (id, view) in views where !view.parked && !view.isHidden && view.superview === container && view.frame.width > 1 && view.frame.height > 1 {
+        for (id, view) in views where !view.parked && !view.isHidden && view.isDescendant(of: container) {
+            let frame = view.convert(view.bounds, to: container)
+            guard frame.width > 1, frame.height > 1 else { continue }
+            let scale = frame.width / view.bounds.width
+            let holes = view.overlayHoles.map { $0.applying(CGAffineTransform(scaleX: scale, y: scale)) }
             out.append(VisibleBrowserSurface(
                 view: view,
-                frameInContainer: view.frame,
-                overlayHolesInView: view.overlayHoles,
-                viewHeight: view.bounds.height,
+                frameInContainer: frame,
+                overlayHolesInView: holes,
+                viewHeight: frame.height,
                 viewFlipped: view.isFlipped,
                 sleepCoverImage: sleepCovers[id]?.image
             ))
@@ -161,7 +165,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var demoStopping = false
     /// FT127-01: the session/revision last pushed to the page.
     private var demoPushed = ""
-    private var demoStarting = false
+    private var demoStartingTab: String?
+    private var demoStartGen: UInt64 = 0
+    private var demoStarting: Bool { demoStartingTab != nil }
+    private weak var demoContentController: WKUserContentController?
+    private var demoStopTimeout: Task<Void, Never>?
+    private var demoStopError: String?
     /// B-06: whether this WebKit gave the tabs 「检查元素」 and the in-app inspector.
     private var inspector: BrowserInspectorStatus = .unsupported
     /// B-04: the action outline each tab shows, and which cue may remove it.
@@ -183,10 +192,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var grantApproval = BrowserGrantApproval()
     private var activePrompts: [UInt: () -> Void] = [:]
     private var promptSeq: UInt = 0
-    private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
+    private var nativePromptEpoch: UInt = 0
+    private let sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>
+    private let controllerPromptTag = UUID()
     /// Tabs awaiting a server closedAck; the canonical catalog is unchanged
     /// until the server commits.
     private var pendingClose: Set<String> = []
+    /// Provisional popups closed via `webViewDidClose(_:)` before `adopted` or
+    /// `adoptError` arrived.
+    private var closedProvisionals = BrowserClosedProvisionals()
     private var groupClosures = BrowserGroupClosures()
     private var groupCloseTimeouts: [String: Task<Void, Never>] = [:]
     private enum TrackedUIOutcome {
@@ -257,6 +271,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// and keys (BG5-01 dialog/chooser/download routing).
     private var actors = BrowserTabActors()
     private var armedUploads: [String: BrowserArmedUpload] = [:]
+    private var uploadReservations = BrowserUploadReservations()
     private let grantPrompts = BrowserGrantPromptModel()
     private var grantBanner: NSHostingView<BrowserGrantBanner>?
     /// Private staging directories of `upload`, removed with their tab.
@@ -343,20 +358,19 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// cannot be delivered (BrowserCookies), not one per host.
     private static var cookieNoticeShown = false
 
-    /// The host was removed: forget its profile. Drop the cached store first
-    /// (looking up an identifier would create a new one) and let WebKit delete
-    /// the cookies and other website data this host left behind. The caller
-    /// tells the user when WebKit refuses (for example while a page still uses
-    /// the store); this is not silently folded into success.
+    /// The host was removed: drop the cached store reference and let
+    /// `HostDataPurge` remain the single owner of deferred WebKit data-store
+    /// deletion (500 ms teardown delay + durable next-launch retry), avoiding
+    /// an immediate teardown race while terminating WebContent processes still
+    /// hold the store.
     static func purgeStore(hostID: UUID, completion: @escaping (Error?) -> Void = { _ in }) {
         stores.removeValue(forKey: hostID)
-        WKWebsiteDataStore.remove(forIdentifier: hostID) { error in
-            if let error {
-                NSLog("Argo: 删除远程的浏览器数据失败（%@）：%@",
-                      hostID.uuidString, error.localizedDescription)
-            }
-            completion(error)
+        let queued = DataStorePurgeQueue().pending
+        if !HostDataStores.all(hostID).allSatisfy(queued.contains) {
+            HostDataPurge.shared.remove(host: hostID, name: HostStore.shared.host(hostID)?.displayName ?? "远程")
         }
+        let error: Error? = nil
+        completion(error)
     }
 
     /// This host's third-party cookie policy and what the store did with it. The
@@ -380,9 +394,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var catalogSeeded = false
     private var clearingHistory = false
 
-    init(hostID: UUID, page: WKWebView) {
+    init(hostID: UUID, page: WKWebView, sheetPrompts: SheetPromptQueue<NSApplication.ModalResponse>) {
         self.hostID = hostID
         self.page = page
+        self.sheetPrompts = sheetPrompts
         let dataStore: WKWebsiteDataStore
         if let existing = Self.stores[hostID] {
             dataStore = existing
@@ -452,8 +467,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "打开")
             alert.alertStyle = .warning
-            alert.beginSheetModal(for: window) { response in
-                if response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
+            let startPromptEpoch = nativePromptEpoch
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+                let response = await self.presentNativeAlert(alert, on: window)
+                if !self.closed, self.nativePromptEpoch == startPromptEpoch, response == .alertSecondButtonReturn { NSWorkspace.shared.open(file) }
             }
         case "agent", "path":
             guard let mode = BrowserDownloadSend(rawValue: action) else { return }
@@ -502,20 +520,27 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "没能放开第三方 Cookie"
         alert.informativeText = BrowserCookies.degradedNotice(cookieState)
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            _ = await self.presentNativeAlert(alert, on: window)
+        }
     }
 
     var catalogRevision: Int { catalog.revision }
     func attach(container: NSView) {
         self.container = container
-        downloads = BrowserDownloads(window: container.window, onEvent: { [weak self] notice in
-            guard let self, !self.closed, self.catalog.tab(notice.tab) != nil else { return }
+        downloads = BrowserDownloads(window: container.window, sheetPrompts: sheetPrompts, promptTags: [hostID, controllerPromptTag], onEvent: { [weak self] notice in
+            guard let self, !self.closed,
+                  BrowserAgentDownload.shouldForwardEvent(agent: notice.agent, state: notice.state, tabExists: self.catalog.tab(notice.tab) != nil) else { return }
             self.onDownload?(notice)
-        }, onAgentFile: { [weak self] notice, file in
-            guard let self, !self.closed, let tab = self.catalog.tab(notice.tab), let upload = self.onAgentDownload else {
+        }, onAgentFile: { [weak self] notice, file, workspace in
+            guard let self, !self.closed,
+                  let ws = BrowserAgentDownload.uploadWorkspace(tabWorkspace: self.catalog.tab(notice.tab)?.ws, capturedWorkspace: workspace),
+                  let upload = self.onAgentDownload else {
                 throw BrowserError("client_unavailable", "本地浏览器连接已结束")
             }
-            try await upload(notice, file, tab.ws)
+            try await upload(notice, file, ws)
         })
         guard inputMonitor == nil else { return }
         inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
@@ -603,8 +628,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func shutdown() {
         guard !closed else { return }
         cancelGroupCloses()
-        stopDemo()
         closed = true
+        stopDemo()
         failPendingTrackedUI(error: "浏览器窗口已关闭")
         darkMode.shutdown()
         for (url, title) in pendingTitles { _ = addressHistory.updateTitle(url: url, title: title) }
@@ -634,7 +659,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for view in provisional.values { drop(view) }
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         views.removeAll(); provisional.removeAll()
+        closedProvisionals.clearAll()
         ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
+        for id in Array(sleepBook.sleeping) { forgetTabState(id) }
+        sleepBook = BrowserSleepBook()
+        for cover in sleepCovers.values { cover.removeFromSuperview() }
+        sleepCovers.removeAll()
+        for armed in armedUploads.values where armed.outcome == nil { armed.outcome = "浏览器窗口已关闭" }
+        armedUploads.removeAll()
+        uploadReservations.clearAll()
+        for id in Array(uploadDirs.keys) { removeUploadDirs(for: id) }
         overlayRects = []; overlayFocus = BrowserOverlayFocus()
         downloads?.close(); downloads = nil
         // No `closed` frame here: window/app teardown must preserve the server catalog.
@@ -658,7 +692,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Resolve WKUIDelegate/file-picker continuations on disconnect, revoke or
     /// window teardown. Otherwise WebKit can keep a page's JS blocked forever.
     private func abortNativePrompts() {
-        sheetPrompts.abortAll(closing: closed)
+        nativePromptEpoch &+= 1
+        sheetPrompts.abort(tag: controllerPromptTag)
         let abort = activePrompts.values
         activePrompts.removeAll()
         for close in abort { close() }
@@ -703,6 +738,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         self.epoch = epoch
         // Idle reports belong to one connection; the next check repeats them.
         if epochChanged { idleReported.removeAll() }
+        if epochChanged { closedProvisionals.clearAll() }
         for source in next.tabs where !source.takeover {
             takeoverIdle.forget(source.id)
             idleReported.remove(source.id)
@@ -734,18 +770,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         // A sleeping tab has no view; it leaves with its record.
         for id in sleepBook.sleeping where !incoming.contains(id) {
-            sleepBook.forget(id)
-            lastState[id] = nil
-            stateSeq[id] = nil
-            pendingClose.remove(id)
+            forgetTabState(id)
             takeoverReleases.forget(id)
-            history.clear(id)
-            pushHistory(id)
-            userObserved.remove(id)
-            shownProblems[id] = nil
-            actors.forget(id)
-            crashNotes.forget(id)
-            stateCoalescer.forget(tab: id)
+        }
+        for id in Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys).union(uploadReservations.tabs)
+        where (!incoming.contains(id) && !pendingOpens.contains(id) || groupClosures.contains(id)) && views[id] == nil {
+            forgetTabState(id)
         }
         var merged: [BrowserTab] = []
         merged.reserveCapacity(next.tabs.count)
@@ -864,6 +894,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pushEvent(event)
     }
 
+    /// Re-publishes every live tab's current state after a stale-hello
+    /// reconciliation `ready` (when `hostReady` was already true so `becameReady`
+    /// did not fire again).
+    func resyncLiveTabs() {
+        guard !closed, hostConnected, hostReady else { return }
+        for view in views.values { refresh(view, trigger: .resync) }
+    }
+
     private func pushTabs() {
         KeepAwakeCenter.shared.control(.browser,
             active: catalog.tabs.contains { $0.takeover && $0.isAgent }, owner: self)
@@ -908,6 +946,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         invalidateGrantPrompts()
         for view in provisional.values { drop(view) }
         provisional.removeAll()
+        closedProvisionals.clearAll()
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
         abandonUncommitted()
@@ -1019,7 +1058,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let demo, demo.tab == view.tabID, !demoStopping {
             Task { @MainActor [weak self] in
                 do { try await self?.armDemo(view, session: demo) }
-                catch { self?.stopDemo(error: error.localizedDescription) }
+                catch {
+                    guard let self, self.demo === demo else { return }
+                    self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription)
+                }
             }
         }
         if view.frameInfos.count > view.frames.docs.count + 200 {
@@ -1080,7 +1122,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func webView(for id: String, load: Bool = true) -> LoomBrowserView? {
-        guard !groupClosures.contains(id) else { return nil }
+        guard !groupClosures.contains(id), !pendingClose.contains(id) else { return nil }
         if let view = views[id] { return view }
         guard !closed, let tab = catalog.tab(id) else { return nil }
         let view = makeView(tabID: id)
@@ -1173,17 +1215,21 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         history.clear(view.tabID)
         if hadHistory { pushHistory(view.tabID) }
         if pick?.tab == view.tabID { stopPick() }
-        if demo?.tab == view.tabID { stopDemo() }
+        if demoStartingTab == view.tabID { cancelPendingDemoStart() }
+        if demo?.tab == view.tabID { stopDemo(closingView: view) }
         // FT119-01: the user's recording ends with the tab.
         userObserved.remove(view.tabID)
         shownProblems[view.tabID] = nil
         // The page is going away: its waiting dialog or chooser is dismissed.
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
+        sheetPrompts.abort(tag: view.promptTag)
         if let armed = armedUploads.removeValue(forKey: view.tabID), armed.outcome == nil {
             armed.outcome = "标签已关闭"
         }
-        for dir in uploadDirs.removeValue(forKey: view.tabID) ?? [] { removeStaging(dir) }
+        uploadReservations.forget(view.tabID)
+        removeUploadDirs(for: view.tabID)
         actors.forget(view.tabID)
         crashNotes.forget(view.tabID)
         stateCoalescer.forget(tab: view.tabID)
@@ -1196,6 +1242,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Agent bookkeeping stay. A sleeping tab (FT65-02) loses only this.
     private func release(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
+        view.promptEpoch &+= 1
+        sheetPrompts.abort(tag: view.promptTag)
         while view.agentSchedulingHolds > 0 { releaseAgentRender(view) }
         while view.reveal.active { releaseRender(view) }
         view.overlayHoles = []
@@ -1215,11 +1263,50 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         view.stopLoading()
         view.navigationDelegate = nil
         view.uiDelegate = nil
+        view.previewSurface?.removeFromSuperview()
         view.removeFromSuperview()
     }
 
     private static func uptimeSeconds() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    /// Removes non-view bookkeeping and staged upload directories for a tab
+    /// that has no live `WKWebView` (sleeping tab closed/evicted or group/host teardown).
+    private func forgetTabState(_ id: String) {
+        sleepBook.forget(id)
+        sleepCovers.removeValue(forKey: id)?.removeFromSuperview()
+        if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
+            armed.outcome = "标签已关闭"
+        }
+        uploadReservations.forget(id)
+        removeUploadDirs(for: id)
+        let hadHistory = history.hasEntries(id)
+        history.clear(id)
+        if hadHistory { pushHistory(id) }
+        userObserved.remove(id)
+        shownProblems[id] = nil
+        observeBuffers[id] = nil
+        if let d = dialogs.take(id) { resume(d, .answered(.dismiss)) }
+        for (cid, waiting) in remoteChoosers where waiting.tab == id { finishRemoteChooser(cid, nil) }
+        actors.forget(id)
+        crashNotes.forget(id)
+        stateTrailing.removeValue(forKey: id)?.cancel()
+        stateCoalescer.forget(tab: id)
+        lastState[id] = nil
+        stateSeq[id] = nil
+        pendingClose.remove(id)
+        closingInfo[id] = nil
+        takeoverReleases.forget(id)
+        takeoverIdle.forget(id)
+        idleReported.remove(id)
+        syncSleepTimer()
+    }
+
+    private func removeUploadDirs(for id: String) {
+        for dir in uploadDirs.removeValue(forKey: id) ?? [] {
+            removeStaging(dir)
+        }
     }
 
     private func refresh(_ view: LoomBrowserView, trigger: BrowserTabStateCoalescer.Trigger = .changed) {
@@ -1460,6 +1547,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     // MARK: User demonstration (v1.48)
 
+    private static let demoScriptMarker = "// loom-demo-active\n"
+    private static let demoStopTimeoutDuration: TimeInterval = 1.5
+
+    private func cancelPendingDemoStart() {
+        demoStartGen &+= 1
+        demoStartingTab = nil
+    }
+
     private func recordDemoNavigation(_ tab: String, url: URL) {
         guard let demo, demo.tab == tab else { return }
         do { try demo.navigation(url.absoluteString, observe: false, force: true); pushDemoProgress(demo) }
@@ -1485,27 +1580,48 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         stopPick()
-        demoStarting = true
+        demoStartGen &+= 1
+        let gen = demoStartGen
+        demoStartingTab = tab
         let session = BrowserDemo(tab: tab, ws: t.ws, url: view.url?.absoluteString ?? t.url)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.demoStarting = false }
+            defer {
+                if self.demoStartGen == gen {
+                    self.demoStartingTab = nil
+                }
+            }
             do {
-                guard let source = await BrowserResources.agent(), !self.closed, !view.parked,
-                      self.catalog.tab(tab)?.ws == self.visibleWorkspace else { throw BrowserError("failed", "无法启动演示录制") }
+                let source = await BrowserResources.agent()
+                guard self.demoStartGen == gen, !self.closed else { return }
+                guard let source,
+                      self.demo == nil,
+                      !self.demoStopping,
+                      self.pick == nil,
+                      self.assistance.request(tab) == nil,
+                      self.views[tab] === view,
+                      !view.parked,
+                      view.window != nil,
+                      self.catalog.tab(tab)?.ws == self.visibleWorkspace else {
+                    throw BrowserError("failed", "无法启动演示录制")
+                }
                 // Recording is a user operation, and never borrows an Agent
                 // grant. Takeover excludes the Agent's trusted native events.
                 self.setTakeover(tab, true, notify: true)
                 self.demo = session
                 let content = view.configuration.userContentController
-                content.addUserScript(WKUserScript(source: "// loom-demo-active\n" + source + "\n;__loomDemo.start('\(session.id)');0",
+                self.demoContentController = content
+                self.stripDemoUserScript(from: content)
+                content.addUserScript(WKUserScript(source: Self.demoScriptMarker + source + "\n;__loomDemo.start('\(session.id)');0",
                                                    injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Self.agentWorld))
                 try await self.armDemo(view, session: session)
                 guard self.demo === session, !self.demoStopping else { return }
                 self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": true, "count": session.steps.count])
             } catch {
                 if self.demo === session { self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription) }
-                else { self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": false, "error": error.localizedDescription]) }
+                else if self.demoStartGen == gen, !self.closed {
+                    self.pushEvent(["type": "demo", "ws": t.ws, "tab": tab, "active": false, "error": (error as? BrowserError)?.message ?? error.localizedDescription])
+                }
             }
         }
     }
@@ -1523,9 +1639,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
               let body = message.body as? [String: Any], body["session"] as? String == demo.id,
               let token = body["token"] as? String, view.frames.docs[token] != nil else { return }
         if body["frames"] as? Bool == true {
+            guard !demoStopping else { return }
             Task { @MainActor [weak self] in
                 do { try await self?.armDemo(view, session: demo) }
-                catch { self?.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription) }
+                catch {
+                    guard let self, self.demo === demo else { return }
+                    self.stopDemo(error: (error as? BrowserError)?.message ?? error.localizedDescription)
+                }
             }
             return
         }
@@ -1544,32 +1664,81 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         pushEvent(demo.progress)
     }
 
-    private func stopDemo(error: String? = nil) {
-        guard let session = demo, !demoStopping else { return }
+    private func stripDemoUserScript(from content: WKUserContentController?) {
+        guard let content else { return }
+        let keep = content.userScripts.filter { !$0.source.hasPrefix(Self.demoScriptMarker) }
+        guard keep.count != content.userScripts.count else { return }
+        content.removeAllUserScripts()
+        for script in keep { content.addUserScript(script) }
+    }
+
+    private func finishDemoStop(session: BrowserDemo, error: String?) {
+        guard demo === session else { return }
+        demoStopTimeout?.cancel()
+        demoStopTimeout = nil
+        demoStopError = nil
+        demoContentController = nil
+        demo = nil
+        demoStopping = false
+        if demoReleaseAfterStop == session.tab {
+            demoReleaseAfterStop = nil
+            if !closed { setTakeover(session.tab, false, notify: true) }
+        }
+        guard !closed else { return }
+        var event: [String: Any] = ["type": "demo", "ws": session.ws, "tab": session.tab, "active": false, "demo": session.json]
+        if let error { event["error"] = error }
+        pushEvent(event)
+        page.window?.makeFirstResponder(page)
+    }
+
+    private func stopDemo(error: String? = nil, closingView: LoomBrowserView? = nil) {
+        cancelPendingDemoStart()
+        guard let session = demo else { return }
+        let content = closingView?.configuration.userContentController
+            ?? views[session.tab]?.configuration.userContentController
+            ?? demoContentController
+        stripDemoUserScript(from: content)
+        if let saved = demoContentController, saved !== content {
+            stripDemoUserScript(from: saved)
+        }
+        demoContentController = nil
+        if demoStopping {
+            if closingView != nil || closed {
+                finishDemoStop(session: session, error: error ?? demoStopError)
+            }
+            return
+        }
         demoStopping = true
-        let view = views[session.tab]
-        if let content = view?.configuration.userContentController {
-            let keep = content.userScripts.filter { !$0.source.hasPrefix("// loom-demo-active\n") }
-            content.removeAllUserScripts(); for script in keep { content.addUserScript(script) }
+        demoStopError = error
+        let view = closingView == nil ? views[session.tab] : nil
+        guard !closed,
+              let view,
+              pendingDialog(session.tab)?.blocksScript != true,
+              view.modals == 0 else {
+            finishDemoStop(session: session, error: error)
+            return
+        }
+        demoStopTimeout?.cancel()
+        demoStopTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.demoStopTimeoutDuration))
+            guard !Task.isCancelled, let self, self.demo === session else { return }
+            self.finishDemoStop(session: session, error: error ?? "页面脚本未及时响应，已保留收到的演示步骤")
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
             var failure = error
-            if let view {
-                let f = BrowserPageFrames(view: view)
-                do { for t in try await f.allTargets() { _ = try await f.agent(t, "__loomDemo.stop(); return true") } }
-                catch { failure = failure ?? "部分 frame 已离开，已保留收到的演示步骤" }
+            let f = BrowserPageFrames(view: view, check: { [weak self] in
+                guard let self, self.demo === session else { throw BrowserError.cancelled }
+            })
+            do {
+                for t in try await f.allTargets() {
+                    guard self.demo === session else { return }
+                    _ = try await f.agent(t, "__loomDemo.stop(); return true")
+                }
+            } catch {
+                failure = failure ?? "部分 frame 已离开，已保留收到的演示步骤"
             }
-            guard self.demo === session else { return }
-            self.demo = nil; self.demoStopping = false
-            if self.demoReleaseAfterStop == session.tab {
-                self.demoReleaseAfterStop = nil
-                self.setTakeover(session.tab, false, notify: true)
-            }
-            var event: [String: Any] = ["type": "demo", "ws": session.ws, "tab": session.tab, "active": false, "demo": session.json]
-            if let failure { event["error"] = failure }
-            self.pushEvent(event)
-            self.page.window?.makeFirstResponder(self.page)
+            self.finishDemoStop(session: session, error: failure)
         }
     }
 
@@ -1606,6 +1775,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     // MARK: Element pick (api.md 2026-11-02)
 
     private func startPick(_ tab: String) {
+        cancelPendingDemoStart()
         stopPick()
         guard let t = catalog.tab(tab), let view = views[tab], !view.parked, view.window != nil else {
             pushEvent(["type": "pick", "ws": visibleWorkspace, "tab": tab, "active": false, "error": "这个标签没有显示，不能选取元素"])
@@ -1799,22 +1969,50 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 let css = NSRect(x: pane.rect.origin.x, y: pane.rect.origin.y,
                                  width: pane.rect.width, height: pane.rect.height)
                 if let rect = containerRect(css), rect.width > 1, rect.height > 1 {
-                    let placed = rect.integral
+                    let area = rect.integral
+                    let viewport = pane.preview ? BrowserViewPlacement.previewViewport(for: area.size) : (view.lastShownSize ?? parkedFrame().size)
+                    let placed = pane.preview ? BrowserViewPlacement.previewFrame(for: viewport, in: area) : area
                     let covered = BrowserOverlayCoverage.holes(in: placed, overlays: overlayInContainer)
                     sleepBook.shown(id)
                     defer { placeSleepCover(id, over: view, frame: placed, holes: covered, container: container) }
                     // Keep the same WebView at the same frame for menus and tab
                     // activation. Reparent only when bringing back a hidden tab.
-                    if view.superview !== container || view.parked {
-                        container.addSubview(view, positioned: .above, relativeTo: page)
-                    }
-                    if BrowserViewPlacement.needsFrame(current: view.frame, target: placed, wasParked: view.parked) {
-                        view.frame = placed
+                    if pane.preview {
+                        // Scale the parent. WebKit renders a widescreen desktop
+                        // viewport matching `area`'s aspect ratio so the preview
+                        // fills the entire card edge-to-edge without black bars.
+                        let surface: BrowserPreviewSurface
+                        if let current = view.previewSurface {
+                            surface = current
+                        } else {
+                            yieldKeyboard(of: view, pageFocus: true)
+                            surface = BrowserPreviewSurface(frame: placed)
+                            container.addSubview(surface, positioned: .above, relativeTo: page)
+                            surface.addSubview(view)
+                        }
+                        let bounds = NSRect(origin: .zero, size: viewport)
+                        if surface.frame != placed { surface.frame = placed }
+                        if surface.bounds != bounds { surface.bounds = bounds }
+                        if view.frame != bounds { view.frame = bounds }
+                        if abs(viewport.width - view.fitWidth) > 0.5 {
+                            view.fitWidth = viewport.width
+                            scheduleFit(view, delays: [Self.fitDebounce])
+                        }
+                        view.keyboardPending = false
+                        view.keyboardYielded = false
+                    } else {
+                        if view.superview !== container || view.parked {
+                            view.previewSurface?.removeFromSuperview()
+                            container.addSubview(view, positioned: .above, relativeTo: page)
+                        }
+                        if BrowserViewPlacement.needsFrame(current: view.frame, target: placed, wasParked: view.parked) {
+                            view.frame = placed
+                        }
                     }
                     view.parked = false
                     if view.crashPending { reloadAfterCrash(view, tellAgent: false) }
                     if view.isHidden { view.isHidden = false }
-                    view.lastShownSize = placed.size
+                    view.lastShownSize = view.frame.size
                     if !covered.isEmpty {
                         cover(view, id: id, frame: placed, holes: covered, container: container)
                         for step in BrowserOverlayKeyboard.coverSteps(focus: overlayFocus, yielded: view.keyboardYielded) {
@@ -1840,7 +2038,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                         }
                         // The page is fitted to the width the pane gives it: again once a drag
                         // stops, or when a tab that loaded while hidden is shown.
-                        if abs(placed.width - view.fitWidth) > 0.5 {
+                        if !pane.preview, abs(placed.width - view.fitWidth) > 0.5 {
                             view.fitWidth = placed.width
                             scheduleFit(view, delays: [Self.fitDebounce])
                         }
@@ -1879,7 +2077,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let cover = sleepCovers[id] else { return }
         // Added once per show: a view re-added above the page lands below it.
         if cover.superview !== container {
-            container.addSubview(cover, positioned: .above, relativeTo: view)
+            container.addSubview(cover, positioned: .above, relativeTo: (view.previewSurface as NSView?) ?? view)
         }
         if cover.frame != frame { cover.frame = frame }
         cover.holes = BrowserOverlayCoverage.disjoint(holes).map { hole in
@@ -1897,6 +2095,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if pick?.tab == view.tabID { stopPick() }
         view.overlayHoles = []
         view.parked = true
+        view.previewSurface?.removeFromSuperview()
         container.addSubview(view, positioned: .below, relativeTo: page)
         view.frame = NSRect(origin: .zero, size: view.lastShownSize ?? parkedFrame().size)
         // A parked page is hidden so WebKit throttles it like any background
@@ -1922,7 +2121,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// The popup that covered the view is gone and the page's focus is on the view's placeholder.
     private func reclaimKeyboard(for view: LoomBrowserView) {
-        guard let window = view.window, !view.parked, view.overlayHoles.isEmpty,
+        guard let window = view.window, !view.parked, view.previewSurface == nil, view.overlayHoles.isEmpty,
               (window.firstResponder as? NSView).map({ $0 === page || $0.isDescendant(of: page) }) ?? true else { return }
         window.makeFirstResponder(view)
     }
@@ -1992,10 +2191,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             agentGranted: !observedWorkspace.isEmpty && BrowserGrant.scope(observedWorkspace, covers: ws),
             agentActing: actors.agentRecent(id, now: DispatchTime.now().uptimeNanoseconds),
             takeover: tab?.takeover == true,
-            demoOrPick: demo?.tab == id || pick?.tab == id,
+            demoOrPick: demo?.tab == id || pick?.tab == id || demoStartingTab == id,
             renderHeld: view.reveal.active,
             downloading: downloads?.running(tab: id) == true,
             dialogOpen: view.modals > 0 || dialogs.pending(id) != nil || armedUploads[id] != nil
+                || uploadReservations.isReserved(id)
                 || remoteChoosers.values.contains { $0.tab == id },
             recording: userObserved.contains(id),
             unsaved: unsaved)
@@ -2060,7 +2260,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         }
         releaseRender(view)
-        guard !closed, views[id] === view, let tab = catalog.tab(id) else {
+        guard !closed, !pendingClose.contains(id), views[id] === view, let tab = catalog.tab(id) else {
             sleepBook.abort(ticket)
             return
         }
@@ -2069,6 +2269,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let hold = BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved))
         guard sleepBook.commit(ticket, hold: hold, record: record, now: Self.uptimeSeconds()) == .slept else { return }
         syncSleepTimer()
+        removeUploadDirs(for: id)
         views[id] = nil
         release(view)
         pushSleeping(tab.ws)
@@ -2206,21 +2407,22 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "允许")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
-        let token = trackPrompt { [weak alert] in
-            guard let sheet = alert?.window, let parent = sheet.sheetParent else { return }
-            parent.endSheet(sheet, returnCode: .abort)
-        }
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                self?.untrackPrompt(token)
-                guard let self, response == .alertFirstButtonReturn,
-                      !self.closed,
-                      self.grantApproval.accepts(ticket, connected: self.hostConnected,
-                                                 ready: self.hostReady, epoch: self.epoch,
-                                                 displayedWorkspace: self.visibleWorkspace) else { return }
-                self.grantApproval.invalidate()
-                self.onGrantRequest?(ws)
-            }
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  self.grantApproval.accepts(ticket, connected: self.hostConnected,
+                                             ready: self.hostReady, epoch: self.epoch,
+                                             displayedWorkspace: self.visibleWorkspace) else { return }
+            let response = await self.presentNativeAlert(alert, on: window)
+            guard response == .alertFirstButtonReturn,
+                  !self.closed,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  self.grantApproval.accepts(ticket, connected: self.hostConnected,
+                                             ready: self.hostReady, epoch: self.epoch,
+                                             displayedWorkspace: self.visibleWorkspace) else { return }
+            self.grantApproval.invalidate()
+            self.onGrantRequest?(ws)
         }
     }
 
@@ -2308,7 +2510,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         case "stop": if let tab { webView(for: tab)?.stopLoading() }
         case "activate":
-            if let demo, tab != demo.tab { stopDemo() }
+            if let activeDemoTab = demo?.tab ?? demoStartingTab, tab != activeDemoTab { stopDemo() }
             if let tab { sendUI(action: "activate", ws: ws, tab: tab) }
         case "reorder":
             if let tabs = body["tabs"] as? [String] { sendUI(action: "reorder", ws: ws, tabs: tabs) }
@@ -2490,18 +2692,19 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.addButton(withTitle: "清除")
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                guard let self else { return }
-                self.clearingHistory = false
-                guard response == .alertFirstButtonReturn, !self.closed else { return }
-                self.addressHistory.removeAll()
-                for task in self.titleTasks.values { task.cancel() }
-                self.titleTasks.removeAll()
-                self.pendingTitles.removeAll()
-                self.titleThrottle.reset()
-                self.pushEvent(["type": "browserHistory", "ws": ws, "cleared": true])
-            }
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self else { return }
+            defer { self.clearingHistory = false }
+            guard let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            let response = await self.presentNativeAlert(alert, on: window)
+            guard response == .alertFirstButtonReturn, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            self.addressHistory.removeAll()
+            for task in self.titleTasks.values { task.cancel() }
+            self.titleTasks.removeAll()
+            self.pendingTitles.removeAll()
+            self.titleThrottle.reset()
+            self.pushEvent(["type": "browserHistory", "ws": ws, "cleared": true])
         }
     }
 
@@ -2663,17 +2866,30 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func adopt(provisional pid: String, tab: BrowserTab, epoch: String) {
-        guard !closed, epoch == self.epoch, let view = provisional.removeValue(forKey: pid) else {
+        guard !closed, epoch == self.epoch else {
+            closedProvisionals.clear(pid)
             if let view = provisional.removeValue(forKey: pid) { drop(view) }
             return
         }
-        let replacedExisting: Bool
+        guard let view = provisional.removeValue(forKey: pid) else {
+            if closedProvisionals.consumeForAdopt(pid, closed: closed, epochMatches: epoch == self.epoch) {
+                if let existing = views.removeValue(forKey: tab.id) {
+                    drop(existing)
+                    lastState[tab.id] = nil
+                    stateSeq[tab.id] = nil
+                }
+                if catalog.tab(tab.id) == nil {
+                    catalog.tabs.append(tab)
+                    catalog.tabs.sort { $0.order < $1.order }
+                }
+                userClose(tab.id, reason: "web_close")
+            }
+            return
+        }
+        closedProvisionals.clear(pid)
         if let existing = views.removeValue(forKey: tab.id), existing !== view {
             drop(existing)
             lastState[tab.id] = nil
-            replacedExisting = true
-        } else {
-            replacedExisting = false
         }
         view.tabID = tab.id
         views[tab.id] = view
@@ -2684,12 +2900,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         syncObservation(view)
         loadInitial(view, tab: tab)
-        if replacedExisting { refresh(view, trigger: .resync) }
+        refresh(view, trigger: .resync)
         pushTabs()
         layout()
     }
 
     func rejectProvisional(_ pid: String, epoch: String, code: String, error: String) {
+        closedProvisionals.clear(pid)
         guard let view = provisional.removeValue(forKey: pid) else { return }
         drop(view)
         // No local catalog entry is invented; the page will see the server
@@ -2719,7 +2936,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func closeAgentTab(_ id: String) {
         _ = pendingOpens.abandon(id)
-        if let view = views.removeValue(forKey: id) { drop(view) }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
     }
@@ -2728,7 +2945,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// catalog. A canonical tab with the same ID must never be removed here.
     func closeUncommitted(_ id: String) {
         guard catalog.tab(id) == nil, pendingOpens.abandon(id) != nil else { return }
-        if let view = views.removeValue(forKey: id) { drop(view) }
+        if let view = views.removeValue(forKey: id) { drop(view) } else { forgetTabState(id) }
         lastState[id] = nil
         stateSeq[id] = nil
         layout()
@@ -2818,8 +3035,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func userClose(_ id: String, reason: String) {
         guard catalog.tab(id) != nil, !pendingClose.contains(id) else { return }
-        guard hostConnected else {
-            showNativeError("本地浏览器尚未连接，关闭没有提交；页面和目录保持不变。")
+        guard hostConnected, hostReady, let onUserClose else {
+            showNativeError("本地浏览器尚未就绪，关闭没有提交；页面和目录保持不变。")
             return
         }
         // Keep the tab/view in the canonical catalog until the server
@@ -2829,7 +3046,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             closingInfo[id] = (t.ws, views[id]?.url?.absoluteString ?? t.url, views[id]?.title ?? t.title, reason == "user_close")
         }
         layout()
-        onUserClose?(id, reason)
+        onUserClose(id, reason)
     }
 
     /// Server ack for a user/web close. Success removes the local page after
@@ -2842,9 +3059,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             pushClosedTabs(info.ws)
         }
         if ok {
-            if let view = views.removeValue(forKey: tab) { drop(view) }
+            if let view = views.removeValue(forKey: tab) {
+                drop(view)
+            } else {
+                forgetTabState(tab)
+            }
             lastState[tab] = nil; stateSeq[tab] = nil
             takeoverReleases.forget(tab)
+            takeoverIdle.forget(tab)
+            idleReported.remove(tab)
             catalog.tabs.removeAll { $0.id == tab }
             for ws in catalog.active.filter({ $0.value == tab }).map(\.key) { catalog.active[ws] = nil }
             catalog.current = catalog.current.filter { $0.value != tab }
@@ -2861,7 +3084,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.messageText = "浏览器操作失败"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startPromptEpoch = nativePromptEpoch
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, !self.closed, self.nativePromptEpoch == startPromptEpoch else { return }
+            _ = await self.presentNativeAlert(alert, on: window)
+        }
     }
 
     private func setTakeover(_ id: String, _ on: Bool, notify: Bool, automatic: Bool = false) {
@@ -2893,6 +3120,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func releaseTakeover(_ id: String, automatic: Bool = false) {
         guard assistance.request(id) == nil else { return }
         if demo?.tab == id { demoReleaseAfterStop = id; stopDemo(); return }
+        if demoStartingTab == id { cancelPendingDemoStart() }
         setTakeover(id, false, notify: true, automatic: automatic)
     }
 
@@ -2918,12 +3146,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 break
             }
         }
-        let target: String?
-        if event.type == .keyDown {
-            target = (window.firstResponder as? NSView).flatMap(viewTab)
-        } else {
-            target = views.first { !$0.value.parked && $0.value.overlayHoles.isEmpty && $0.value.bounds.contains($0.value.convert(event.locationInWindow, from: nil)) }?.key
-        }
+        let target = inputTargetTab(for: event, in: window)
         guard let target, target != pick?.tab else { return }
         noteTabUse(target)
     }
@@ -2943,13 +3166,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func viewTab(_ responder: NSView) -> String? {
-        views.first { !$0.value.parked && $0.value.window === page.window && responder.isDescendant(of: $0.value) }?.key
+        views.first { !$0.value.parked && !$0.value.isHidden && $0.value.previewSurface == nil && $0.value.window === page.window && responder.isDescendant(of: $0.value) }?.key
     }
 
     /// A help request and a demonstration recording are the user's until they
     /// end them; a release already sent waits for its acknowledgement.
     private func mayReleaseOnItsOwn(_ id: String) -> Bool {
-        guard hostReady, catalog.tab(id)?.takeover == true, assistance.request(id) == nil, demo?.tab != id else { return false }
+        guard hostReady, catalog.tab(id)?.takeover == true, assistance.request(id) == nil, demo?.tab != id, demoStartingTab != id else { return false }
         return !takeoverReleases.pending(id)
     }
 
@@ -3065,7 +3288,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func focusEvent(_ view: LoomBrowserView) -> [String: String] {
         let pane = panes.panes.filter { $0.value.visible && $0.value.tab == view.tabID && $0.value.ws == visibleWorkspace }
             .max { $0.value.order < $1.value.order }?.key ?? ""
-        return ["type": "focus", "pane": pane, "tab": view.tabID, "ws": visibleWorkspace]
+        return ["type": "focus", "hostID": hostID.uuidString.lowercased(), "pane": pane, "tab": view.tabID, "ws": visibleWorkspace]
+    }
+
+    private func inputTargetTab(for event: NSEvent, in window: NSWindow) -> String? {
+        if event.type == .keyDown {
+            return (window.firstResponder as? NSView).flatMap(viewTab)
+        }
+        guard let contentView = window.contentView else { return nil }
+        let point = contentView.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        guard let hit = contentView.hitTest(point) else { return nil }
+        return views.first {
+            let view = $0.value
+            return view.window === window && BrowserTakeover.pointerTargetsView(
+                parked: view.parked,
+                hidden: view.isHidden,
+                hasOverlayHoles: !view.overlayHoles.isEmpty,
+                inPreview: view.previewSurface != nil,
+                hitInView: hit.isDescendant(of: view))
+        }?.key
     }
 
     private func noticeUserInput(_ event: NSEvent) {
@@ -3091,21 +3332,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         // Picking an element is not using the page: the overlay takes the input.
-        for (id, view) in views where !view.parked && id != pick?.tab {
-            let inside: Bool
-            if event.type == .keyDown {
-                inside = (window.firstResponder as? NSView)?.isDescendant(of: view) ?? false
-            } else {
-                inside = view.bounds.contains(view.convert(event.locationInWindow, from: nil))
-            }
-            if inside {
-                // What this click or key opens (a confirm, a chooser, a
-                // download) is the user's, whoever acted before (BG5-01).
-                actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)
-                if event.type != .keyDown { pushEvent(focusEvent(view)) }
-                if let tab = catalog.tab(id), tab.isAgent { setTakeover(id, true, notify: true) }
-            }
-        }
+        guard let id = inputTargetTab(for: event, in: window), id != pick?.tab, let view = views[id] else { return }
+        // What this click or key opens (a confirm, a chooser, a
+        // download) is the user's, whoever acted before (BG5-01).
+        actors.userUsed(id, now: DispatchTime.now().uptimeNanoseconds)
+        if event.type != .keyDown { pushEvent(focusEvent(view)) }
+        if let tab = catalog.tab(id), tab.isAgent { setTakeover(id, true, notify: true) }
     }
 
     // MARK: WKNavigationDelegate
@@ -3202,15 +3434,20 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         let appName = FileManager.default.displayName(atPath: appURL.path)
+        let startPromptEpoch = nativePromptEpoch
+        let startViewEpoch = activeView.promptEpoch
         Task { @MainActor [weak self, weak activeView, weak window] in
             guard let self else { return }
             defer {
                 self.externalAppDeduper.end(tab: actorTabID, url: urlString,
                                             now: DispatchTime.now().uptimeNanoseconds)
             }
-            guard !self.closed, let window else { return }
-            activeView?.modals += 1
-            defer { activeView?.modals -= 1 }
+            guard !self.closed, let window, let activeView,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
+                  self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
+            activeView.modals += 1
+            defer { activeView.modals -= 1 }
             let alert = NSAlert()
             alert.messageText = "允许打开「\(appName)」吗？"
             let hostLabel = originHost ?? "当前页面"
@@ -3221,8 +3458,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 alert.showsSuppressionButton = true
                 alert.suppressionButton?.title = "总是允许 \(originHost) 打开「\(appName)」"
             }
-            let response = await self.presentNativeAlert(alert, on: window)
-            guard !self.closed, response == .alertFirstButtonReturn else { return }
+            let response = await self.presentNativeAlert(alert, on: window, tag: activeView.promptTag)
+            guard !self.closed, response == .alertFirstButtonReturn,
+                  self.nativePromptEpoch == startPromptEpoch,
+                  activeView.promptEpoch == startViewEpoch,
+                  self.views[activeView.tabID] === activeView || self.provisional[activeView.tabID] === activeView else { return }
             if let originHost, alert.suppressionButton?.state == .on {
                 self.externalApps.allow(originHost: originHost, scheme: scheme)
             }
@@ -3240,6 +3480,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         // BG62-01: the document that opened a 「从远程选择…」 is gone.
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
+        sheetPrompts.abort(tag: view.promptTag)
         view.commits += 1
         // FT119-01: the toolbar counts the new document's problems.
         observeBuffers[view.tabID]?.pageStarted()
@@ -3573,6 +3815,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard let view = webView as? LoomBrowserView else { return }
         if let d = dialogs.take(view.tabID) { resume(d, .answered(.dismiss)) }
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
+        view.promptEpoch &+= 1
+        sheetPrompts.abort(tag: view.promptTag)
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
         case .reloadNow:
@@ -3611,6 +3855,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func webViewDidClose(_ webView: WKWebView) {
         guard let view = webView as? LoomBrowserView else { return }
         if let pending = provisional.removeValue(forKey: view.tabID) {
+            if !closed { closedProvisionals.markClosed(view.tabID) }
             drop(pending)
         } else {
             userClose(view.tabID, reason: "web_close")
@@ -3672,7 +3917,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.accessoryView = field
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        let response = await presentNativeAlert(alert, on: window)
+        let response = await presentNativeAlert(alert, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
         let accepted = response == .alertFirstButtonReturn
         finishDialog(id, webView: webView, accepted: accepted)
         return accepted ? field.stringValue : nil
@@ -3705,13 +3950,20 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         alert.informativeText = message
         alert.addButton(withTitle: kind == .alert ? "好" : "确定")
         if kind == .confirm { alert.addButton(withTitle: "取消") }
-        let response = await presentNativeAlert(alert, on: window)
+        let response = await presentNativeAlert(alert, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
         finishDialog(notice, webView: webView, accepted: response == .alertFirstButtonReturn)
         return response
     }
 
-    private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow) async -> NSApplication.ModalResponse {
+    private func promptTags(_ tag: UUID? = nil) -> Set<UUID> {
+        var tags: Set<UUID> = [hostID, controllerPromptTag]
+        if let tag { tags.insert(tag) }
+        return tags
+    }
+
+    private func presentNativeAlert(_ alert: NSAlert, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
         await sheetPrompts.run(
+            tags: promptTags(tag),
             cancelledResponse: .abort,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -3727,6 +3979,25 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 if let parent = sheet.sheetParent ?? window {
                     parent.endSheet(sheet, returnCode: .abort)
                 }
+            }
+        )
+    }
+
+    private func presentNativeOpenPanel(_ panel: NSOpenPanel, on window: NSWindow, tag: UUID? = nil) async -> NSApplication.ModalResponse {
+        await sheetPrompts.run(
+            tags: promptTags(tag),
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                panel.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak panel] in
+                panel?.cancel(nil)
             }
         )
     }
@@ -3880,11 +4151,20 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         resume(d, .files(urls))
     }
 
+    func beginUpload(tab: String) throws -> UUID {
+        guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }
+        return try uploadReservations.reserve(tab)
+    }
+
+    func endUpload(tab: String, token: UUID) {
+        uploadReservations.release(tab, token: token)
+    }
+
     /// Downloads `upload` files from the dev machine through the managed
     /// /api/download path into a private directory kept until the tab closes
     /// (the page reads the files when it submits).
     func stageUpload(tab: String, files: [BrowserUploadFile], ws: String,
-                     endpoint: FileTransferEndpoint) async throws -> [URL] {
+                     endpoint: FileTransferEndpoint) async throws -> (dir: URL, urls: [URL]) {
         guard !closed, views[tab] != nil else {
             throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
         }
@@ -3917,10 +4197,11 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             removeStaging(dir)
             throw BrowserError("tab_not_found", "标签 \(tab) 已关闭")
         }
-        return urls
+        return (dir, urls)
     }
 
-    func armUpload(tab: String, urls: [URL]) -> BrowserArmedUpload {
+    func armUpload(tab: String, urls: [URL]) throws -> BrowserArmedUpload {
+        guard armedUploads[tab] == nil else { throw BrowserUploadReservations.busyError }
         let armed = BrowserArmedUpload(urls: urls)
         armedUploads[tab] = armed
         return armed
@@ -3928,6 +4209,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func disarmUpload(tab: String, _ armed: BrowserArmedUpload) {
         if armedUploads[tab] === armed { armedUploads[tab] = nil }
+    }
+
+    /// Removes one staged upload directory from bookkeeping and disk when an
+    /// upload fails or cancels before WebKit accepts its URLs. Idempotent if
+    /// tab teardown already removed it, and leaves earlier uploads untouched.
+    func discardStagedUpload(tab: String, dir: URL) {
+        uploadDirs[tab]?.removeAll { $0 == dir }
+        if uploadDirs[tab]?.isEmpty == true { uploadDirs[tab] = nil }
+        removeStaging(dir)
     }
 
     private func removeStaging(_ dir: URL) {
@@ -3972,18 +4262,15 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
            let view = webView as? LoomBrowserView, let tab = catalog.tab(view.tabID) {
             panel.accessoryView = remote.button { [weak panel] in panel?.cancel(nil) }
             panel.isAccessoryViewDisclosed = true
-            let token = trackPrompt { [weak panel] in panel?.cancel(nil) }
-            let response = await panel.beginSheetModal(for: window)
-            untrackPrompt(token)
-            if response == .OK { return panel.urls }
+            let response = await presentNativeOpenPanel(panel, on: window, tag: view.promptTag)
+            if !closed && response == .OK { return panel.urls }
+            guard response != .abort else { return nil }
             guard remote.chosen else { return nil }
             guard !closed, views[view.tabID] === view, onTransferEndpoint?() != nil else { return nil }
             return await remoteChooser(tab: view.tabID, ws: tab.ws, multiple: parameters.allowsMultipleSelection)
         }
-        let token = trackPrompt { [weak panel] in panel?.cancel(nil) }
-        let response = await panel.beginSheetModal(for: window)
-        untrackPrompt(token)
-        return response == .OK ? panel.urls : nil
+        let response = await presentNativeOpenPanel(panel, on: window, tag: (webView as? LoomBrowserView)?.promptTag)
+        return (!closed && response == .OK) ? panel.urls : nil
     }
 
     /// B-12: ask the page to pick dev-machine files; staged like `upload`.
@@ -4028,14 +4315,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let urls = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)
+                let (dir, urls) = try await self.stageUpload(tab: waiting.tab, files: files, ws: waiting.ws, endpoint: endpoint)
                 if !self.finishRemoteChooser(id, urls) {
-                    if let dir = urls.first?.deletingLastPathComponent().deletingLastPathComponent(),
-                       dir.lastPathComponent.hasPrefix("argo-upload-") {
-                        self.uploadDirs[waiting.tab]?.removeAll { $0 == dir }
-                        if self.uploadDirs[waiting.tab]?.isEmpty == true { self.uploadDirs[waiting.tab] = nil }
-                        self.removeStaging(dir)
-                    }
+                    self.discardStagedUpload(tab: waiting.tab, dir: dir)
                 }
             } catch {
                 if self.finishRemoteChooser(id, nil) {
@@ -4047,6 +4329,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 }
 
 final class LoomBrowserView: WKWebView {
+    fileprivate var previewSurface: BrowserPreviewSurface? { superview as? BrowserPreviewSurface }
+    let promptTag = UUID()
+    var promptEpoch: UInt = 0
     var tabID = ""
     /// Opener tab ID while this view is still a freshly opened popup (`window.open`).
     var openerTabID: String?
@@ -4417,4 +4702,21 @@ private final class OffscreenCaptureDelegate: NSObject, WKNavigationDelegate, WK
                  initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
         nil
     }
+}
+
+/// Pointer events go to Argo's preview controls, never to a scaled-down
+/// website. Expansion and takeover move the same WebView back in place.
+private final class BrowserPreviewSurface: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

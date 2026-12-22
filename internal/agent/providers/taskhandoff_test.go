@@ -32,7 +32,7 @@ func TestAgainWithHandoff(t *testing.T) {
 	// BG63-02: the next CLI may not read Argo's state directory, so the
 	// original task text and a report Argo keeps in the task's own
 	// directory go inline (BG74-01: nothing else is read, see below).
-	writeTaskFixture(t, TaskMeta{ID: "h1", Name: "接手", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull, Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan, Status: TaskDone, Outcome: OutcomePartial, Report: report, Created: at}, "原始任务书：把导出改成流式")
+	writeTaskFixture(t, TaskMeta{ID: "h1", Name: "接手", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull, Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan, Status: TaskDone, Outcome: OutcomePartial, Report: &TaskReport{Status: "partial", Summary: "首轮旧报告"}, Created: at}, "原始任务书：把导出改成流式")
 	inTaskDir := filepath.Join(mustTaskDir(t, "h1"), "长报告.md")
 	os.WriteFile(inTaskDir, []byte("第一节：已经核对的接口清单\n"), 0600)
 	writeTaskFixture(t, TaskMeta{ID: "h2", TaskID: "h1", Prev: "h1", Name: "接手", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull, Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan, Status: TaskRunning, PID: os.Getpid(), Created: at.Add(time.Minute)}, "继续")
@@ -42,9 +42,9 @@ func TestAgainWithHandoff(t *testing.T) {
 	if _, err := AgainTask("h1", TaskSpec{CLI: "dscc", Handoff: true}, runner); err == nil || !strings.Contains(err.Error(), "h2") || !strings.Contains(err.Error(), "再换 CLI 接手") {
 		t.Fatalf("handoff while the latest round runs: %v", err)
 	}
-	writeTaskFixture(t, TaskMeta{ID: "h2", TaskID: "h1", Prev: "h1", Name: "接手", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull, Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan, Status: TaskDone, Outcome: OutcomePartial, Report: report, ReportFile: inTaskDir, Created: at.Add(time.Minute)}, "继续")
+	writeTaskFixture(t, TaskMeta{ID: "h2", TaskID: "h1", Prev: "h1", Name: "接手", CLI: "claude", Engine: "claude", Autonomy: AutonomyFull, Workdir: plan.Path, WriteRoot: plan.Path, Worktree: plan, Status: TaskDone, Outcome: OutcomePartial, Report: report, ReportFile: inTaskDir, Created: at.Add(time.Minute)}, "续跑指令：核对接口")
 
-	next := tasker{t}.await(AgainTask("h1", TaskSpec{CLI: "dscc", Handoff: true}, runner))
+	next := tasker{t}.await(AgainTask("h2", TaskSpec{CLI: "dscc", Handoff: true}, runner))
 	if next.CLI != "dscc" || next.Workdir != plan.Path || next.TaskID != "h1" || next.Worktree == nil {
 		t.Fatalf("handoff task: %+v", next)
 	}
@@ -52,6 +52,11 @@ func TestAgainWithHandoff(t *testing.T) {
 	for _, want := range []string{"换 CLI 接手", "2 轮", "原始任务书：把导出改成流式", "做了一半", "缺 fixture", "沿用旧接口", "未通过的验证：go test ./x", "第一节：已经核对的接口清单", "done.go", "草稿 [1]*.md", "feat/h"} {
 		if !strings.Contains(in, want) {
 			t.Fatalf("handoff lacks %q:\n%s", want, in)
+		}
+	}
+	for _, unwanted := range []string{"续跑指令：核对接口", "首轮旧报告"} {
+		if strings.Contains(in, unwanted) {
+			t.Fatalf("handoff included %q:\n%s", unwanted, in)
 		}
 	}
 	if old, _ := taskDir("h1"); strings.Contains(in, old) {

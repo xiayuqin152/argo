@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,9 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
+
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/argocli"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
+	"loom/internal/sessions"
 	"loom/internal/testisolate"
 )
 
@@ -153,6 +159,47 @@ func (f *hostedFixture) endpoint(action string) string {
 	return "/api/sessions/" + f.sid + "/" + action + "?engine=" + f.engine + "&ws=" + f.ws
 }
 
+func TestHostedTmuxScreenUsesOriginalTerminal(t *testing.T) {
+	cmd := exec.Command("cat")
+	pt, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { pt.Close(); cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+	bin := t.TempDir()
+	writeExec(t, filepath.Join(bin, "tmux"), `#!/bin/sh
+[ "$1" = -S ] && [ "$6" = '%0' ] || exit 1
+case "$2" in
+  /inner) pid=$CLI_PID ;;
+  /outer) pid=$PPID ;;
+  *) exit 1 ;;
+esac
+printf 'screen\n%s\t%s\t0\t0\t0\t0\t80\t24' "$6" "$pid"
+case "$*" in *pane_synchronized*) printf '\t%s' "$SYNC" ;; esac
+printf '\n'
+`)
+	t.Setenv("PATH", bin)
+	t.Setenv("CLI_PID", strconv.Itoa(pid))
+	t.Setenv("SYNC", "0")
+	target := hostedDeliveryTarget{s: &Server{ctx: t.Context()}, origin: terminalAgentIdentity{PID: pid, Start: procid.Start(pid)},
+		destination: deliveryDestination{Kind: "tmux", Socket: "/inner", Pane: "%0"}}
+	if _, err := target.tmuxScreen(); err != nil {
+		t.Fatal(err)
+	}
+	target.destination.Socket = "/outer"
+	if _, err := target.tmuxScreen(); err == nil {
+		t.Error("accepted an ancestor pane with a different controlling terminal")
+	}
+	target.destination.Socket = "/inner"
+	for _, sync := range []string{"1", ""} {
+		t.Setenv("SYNC", sync)
+		if _, err := target.tmuxScreen(); err == nil {
+			t.Errorf("accepted synchronized input %q", sync)
+		}
+	}
+}
+
 func TestHostedDeliveryRealPrivateTmux(t *testing.T) {
 	if isolate(t) {
 		return
@@ -270,7 +317,9 @@ func TestHostedWakeAndCompactShareDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, "scheduled 中文", "wake", time.Now(), d)
+	legacy := d
+	legacy.SessionSource = ""
+	it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, "scheduled 中文", "wake", time.Now(), legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,14 +335,110 @@ func TestHostedWakeAndCompactShareDestination(t *testing.T) {
 	})
 	var receipt terminalWake
 	f.e.api("POST", f.endpoint("send"), f.sendBody(t, "/compact", "compact"), &receipt)
-	if receipt.Status != "delivered" || receipt.Source != "compact" {
+	if receipt.Status != "delivered" || receipt.Source != "compact" || receipt.Destination != d {
 		t.Fatalf("compact: %+v", receipt)
 	}
 	waitWakeText(t, f.log, pasteStart+"/compact"+pasteEnd+"\r")
 	// Receipt and destination survive a real statefile reload.
 	f.e.s.wakes.reload()
-	if got := f.e.s.wakes.list(it.Terminal); len(got) != 2 || got[0].Destination != d {
+	if got := f.e.s.wakes.list(it.Terminal); len(got) != 2 || got[0].Destination != legacy {
 		t.Fatalf("lost destination: %+v", got)
+	}
+}
+
+func TestHostedPersonaStop(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s := newContinueServer(t)
+	s.external = &externalWatch{}
+	if _, err := s.continues.updateSettings(nil, nil, boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	// CurrentStatus binds the registry to this fixture's process and HOME.
+	home := t.TempDir()
+	proc := exec.Command("cat")
+	proc.Env = []string{"HOME=" + home}
+	proc.Dir = home
+	in, err := proc.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := proc.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	session := sessions.Session{ID: "11111111-2222-4333-8444-555555555555", Engine: "claude", CWD: home, Home: filepath.Join(home, ".claude")}
+	session.Transcript = providers.ClaudeTranscriptPath(session.Home, home, session.ID)
+	if err := os.MkdirAll(filepath.Dir(session.Transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ms := providers.ManualSession{Engine: session.Engine, ID: session.ID, Transcript: session.Transcript,
+		PID: proc.Process.Pid, ProcessStart: procid.Start(proc.Process.Pid)}
+	origin := ms.Identity()
+	f := hostedFixture{pid: origin.PID, root: home, registry: filepath.Join(session.Home, "sessions", strconv.Itoa(origin.PID)+".json")}
+	f.register(t, session.ID, "idle")
+	info := ptyd.Info{ID: externalRun(session.Engine, session.ID), Alive: true}
+	u := &terminalUnmanaged{identity: origin, Engine: session.Engine}
+	observe := func(records ...string) time.Time {
+		t.Helper()
+		writeNativeTranscript(t, session.Transcript, records...)
+		a, err := s.external.turns.Snapshot(t.Context(), ms)
+		if err != nil || a.Status != model.Failed || !a.Upstream {
+			t.Fatalf("expected upstream error: status=%s upstream=%v err=%v", a.Status, a.Upstream, err)
+		}
+		u.State = string(externalTurnState(a, "idle", time.Time{}, time.Now()).State)
+		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{a}}}
+		d := deliveryDestination{Kind: "tmux", SessionSource: sessions.SessionSource(session), Native: nativeSource(session.Transcript)}
+		if err := s.wakes.observeContinueAt(info, u, native, time.Now(), d); err != nil {
+			t.Fatal(err)
+		}
+		return a.StatusAt
+	}
+	previous := strings.Replace(personaFailure, "10:00:04", "10:00:00", 1)
+	at := observe(previous)
+	body := terminalInput{automatic: true, errorAt: at}
+	if err := s.hostedReady(session, origin, body); err != nil || len(s.wakes.list(info.ID)) != 1 {
+		t.Fatalf("ordinary retry not ready: %v", err)
+	}
+	body.errorAt = observe(previous, personaStopRecord, personaFailure)
+	var held errHeld
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("failed Stop acknowledgement allowed hosted retry: %v", err)
+	}
+	if items := s.wakes.list(info.ID); len(items) != 1 {
+		t.Fatalf("retry count after Stop = %d, want 1", len(items))
+	} else if items[0].Status != "discarded" || !items[0].Retry.Settled {
+		t.Errorf("Stop left old retry pending: status=%s retry=%+v", items[0].Status, items[0].Retry)
+	}
+	const prompt = `{"type":"user","timestamp":"2026-11-01T10:00:05Z","uuid":"next","message":{"role":"user","content":"continue"}}`
+	body.errorAt = observe(previous, personaStopRecord, personaFailure, prompt, strings.Replace(personaFailure, "10:00:04", "10:00:06", 1))
+	if items := s.wakes.list(info.ID); len(items) != 2 {
+		t.Fatalf("retry count after new prompt = %d, want 2", len(items))
+	} else if items[1].Status != "pending" || items[1].Retry.AutoRound != 1 {
+		t.Fatalf("new user turn inherited retry budget: status=%s retry=%+v", items[1].Status, items[1].Retry)
+	}
+	if err := s.hostedReady(session, origin, body); err != nil {
+		t.Fatal(err)
+	}
+	f.register(t, session.ID, "waiting")
+	if status, _, err := sessions.CurrentStatus(session, origin.PID, origin.Start); err != nil || status != "waiting" {
+		t.Fatalf("fixture registry: status=%q err=%v", status, err)
+	}
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("registry wait allowed hosted retry: %v", err)
+	}
+	f.register(t, session.ID, "idle")
+	if _, err := s.continues.updateSettings(nil, nil, boolPtr(false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.hostedReady(session, origin, body); !errors.As(err, &held) {
+		t.Fatalf("disabled retry allowed hosted write: %v", err)
 	}
 }
 
@@ -373,6 +518,23 @@ func TestHostedPeerAndWakeOwnership(t *testing.T) {
 	r, err = f.e.s.cliRequest(f.e.s.ctx, f.e.s.apiMux, argocli.Request{Method: "POST", Path: f.endpoint("send"), Body: json.RawMessage(`{"text":"unsafe"}`)}, cliCaller{Agent: true, Workspace: "another"})
 	if err != nil || r.Status != 403 {
 		t.Fatalf("write-own-ws escaped: %+v %v", r, err)
+	}
+}
+
+func TestTmuxPaneRejectsNestedPTY(t *testing.T) {
+	cmd := exec.Command("/bin/cat")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { ptmx.Close(); cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+	origin := terminalAgentIdentity{PID: pid, Start: procid.Start(pid)}
+	if err := verifyTmuxForeground(origin, pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyTmuxForeground(origin, os.Getpid()); err == nil {
+		t.Fatal("ancestor accepted a foreground job on a different PTY")
 	}
 }
 
@@ -520,4 +682,98 @@ func TestHostedWakeRestoresAnUnchangedHoldAfterItsIntentReceipt(t *testing.T) {
 	if err != nil || len(b) != 0 {
 		t.Fatalf("busy wake wrote input: %q %v", b, err)
 	}
+}
+
+func TestHostedWakeHoldsOnPrePasteScreenRefusalAndDeliversWhenIdle(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, tc := range []struct {
+		mode   string
+		marker string
+	}{
+		{mode: "busy", marker: "esc to interrupt"},
+		{mode: "dialog", marker: "Enter to confirm"},
+		{mode: "draft", marker: "已有草稿"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newHostedFixture(t, "claude")
+			_, origin, d, err := f.e.s.hostedSession(f.ws, f.engine, f.sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, f.control, tc.mode)
+			eventually(t, "fixture screen mode "+tc.mode, func() bool {
+				b, _ := f.tmux("-S", f.socket, "capture-pane", "-p", "-t", f.pane).Output()
+				return strings.Contains(string(b), tc.marker)
+			})
+			text := "hold until idle"
+			it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, text, "wake", time.Now(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				f.e.s.wakes.deliverDue(time.Now())
+				items := f.e.s.wakes.list(it.Terminal)
+				if len(items) != 1 || items[0].Status != "pending" || items[0].Reason == "" {
+					t.Fatalf("pre-paste refusal %s tick %d discarded wake: %+v", tc.mode, i, items)
+				}
+			}
+			f.e.s.wakes.reload()
+			if items := f.e.s.wakes.list(it.Terminal); len(items) != 1 || items[0].Status != "pending" {
+				t.Fatalf("pending wake after %s did not survive reload: %+v", tc.mode, items)
+			}
+			if b, err := os.ReadFile(f.log); err != nil || len(b) != 0 {
+				t.Fatalf("pre-paste refusal %s wrote bytes: %q %v", tc.mode, b, err)
+			}
+
+			write(t, f.control, "idle")
+			eventually(t, "fixture returned to idle", func() bool {
+				screen, err := (hostedDeliveryTarget{f.e.s, d, origin}).verify()
+				return err == nil && providers.ComposerIdle(f.engine, screen.Lines, screen.CursorX, screen.CursorY)
+			})
+			f.e.s.wakes.deliverDue(time.Now())
+			items := f.e.s.wakes.list(it.Terminal)
+			if len(items) != 1 || items[0].Status != "delivered" || items[0].Reason != "" {
+				t.Fatalf("held wake did not deliver once idle: %+v", items)
+			}
+			want := pasteStart + text + pasteEnd + "\r"
+			waitWakeText(t, f.log, want)
+			if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+				t.Fatalf("delivered payload = %q (err=%v), want %q", b, err, want)
+			}
+		})
+	}
+
+	t.Run("dialog-after-paste-still-discards", func(t *testing.T) {
+		f := newHostedFixture(t, "claude")
+		_, origin, d, err := f.e.s.hostedSession(f.ws, f.engine, f.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, f.control, "dialog-after-paste")
+		// Wait briefly for the fixture loop to observe control mode before delivery.
+		time.Sleep(60 * time.Millisecond)
+		text := "paste once only"
+		it, err := f.e.s.wakes.addDestination(externalRun(f.engine, f.sid), origin, text, "wake", time.Now(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.e.s.wakes.deliverDue(time.Now())
+		items := f.e.s.wakes.list(it.Terminal)
+		if len(items) != 1 || items[0].Status != "discarded" || items[0].Reason == "" {
+			t.Fatalf("post-paste refusal must discard wake: %+v", items)
+		}
+		want := pasteStart + text + pasteEnd
+		waitWakeText(t, f.log, want)
+		if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+			t.Fatalf("post-paste log = %q (err=%v), want %q", b, err, want)
+		}
+		write(t, f.control, "idle")
+		f.e.s.wakes.reload()
+		f.e.s.wakes.deliverDue(time.Now().Add(time.Second))
+		if b, err := os.ReadFile(f.log); err != nil || string(b) != want {
+			t.Fatalf("post-paste refusal was replayed: %q (err=%v)", b, err)
+		}
+	})
 }

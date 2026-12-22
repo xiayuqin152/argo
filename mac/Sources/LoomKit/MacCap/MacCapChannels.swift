@@ -175,6 +175,9 @@ public protocol MacCapChannelTransport: Sendable {
     /// arrive on the main queue every 2 s, so the caller never has to read
     /// them synchronously from the data queue. Default: no stats to push.
     func observeChannelStats(_ observe: (@Sendable ([MacCapChannelStats]) -> Void)?)
+    /// Asynchronously computes and delivers a fresh live channel-stats snapshot
+    /// to the active observer, bypassing periodic deduplication. Default: no-op.
+    func publishChannelStats()
     func openChannel(_ spec: MacCapChannelSpec) async throws -> MacCapChannelSpec
     func closeChannel(_ name: String)
     func closeChannels()
@@ -183,6 +186,7 @@ public protocol MacCapChannelTransport: Sendable {
 
 public extension MacCapChannelTransport {
     func observeChannelStats(_ observe: (@Sendable ([MacCapChannelStats]) -> Void)?) {}
+    func publishChannelStats() {}
 }
 
 /// Per-host saved intent. Suspending closes every live stream while keeping
@@ -195,10 +199,15 @@ public final class MacCapChannelService {
     private let host: UUID
     private let ports: ArgoLocalPorts
     private var specs: [String: MacCapChannelSpec] = [:]
+    private var openOnTransport: Set<String> = []
     private var loaded = false
     private var revision = 0
     private var pending: [String: MacCapChannelSpec] = [:]
     private var cancelled: Set<String> = []
+
+    private static let keyPrefix = "loom.maccap.channels."
+
+    private static func key(_ host: UUID) -> String { keyPrefix + host.uuidString }
 
     public init(host: UUID, transport: any MacCapChannelTransport, defaults: UserDefaults = .standard,
                 ports: ArgoLocalPorts = .shared) {
@@ -206,21 +215,26 @@ public final class MacCapChannelService {
         self.defaults = defaults
         self.host = host
         self.ports = ports
-        key = "loom.maccap.channels.\(host.uuidString)"
+        key = Self.key(host)
+    }
+
+    private static func decodeSaved(_ data: Data) throws -> [String: MacCapChannelSpec] {
+        let saved = try JSONDecoder().decode([MacCapChannelSpec].self, from: data)
+        guard saved.count <= 32 else { throw MacCapError(.failed, "保存的通道超过 32 条") }
+        var next: [String: MacCapChannelSpec] = [:]
+        for spec in saved {
+            try spec.validate()
+            guard next[spec.name] == nil else { throw MacCapError(.failed, "保存的通道名称重复") }
+            next[spec.name] = spec
+        }
+        return next
     }
 
     private func load() throws {
         guard !loaded else { return }
-        if let data = defaults.data(forKey: key) {
-            let saved = try JSONDecoder().decode([MacCapChannelSpec].self, from: data)
-            guard saved.count <= 32 else { throw MacCapError(.failed, "保存的通道超过 32 条") }
-            var next: [String: MacCapChannelSpec] = [:]
-            for spec in saved {
-                try spec.validate()
-                guard next[spec.name] == nil else { throw MacCapError(.failed, "保存的通道名称重复") }
-                next[spec.name] = spec
-            }
-            specs = next
+        if let raw = defaults.object(forKey: key) {
+            guard let data = raw as? Data else { throw MacCapError(.failed, "保存的通道格式错误") }
+            specs = try Self.decodeSaved(data)
         }
         loaded = true
     }
@@ -236,20 +250,29 @@ public final class MacCapChannelService {
         // not as a from-mac target, and not as a to-mac listener, which would
         // take over the port's registration (BG107-01).
         let ownPort = spec.kind == .toMac ? (spec.listenPort == -1 ? nil : try ChannelTarget(host: "127.0.0.1", port: spec.listenPort)) : try spec.reverseTarget
-        if let ownPort, let refusal = ports.refusal(target: ownPort, channelHost: host) { throw refusal }
+        let selfChannel = (spec.kind == .toMac && specs[spec.name] == spec) ? spec.name : nil
+        if let ownPort, let refusal = ports.refusal(target: ownPort, channelHost: host, forToMacChannel: selfChannel) { throw refusal }
         guard pending[spec.name] == nil else { throw MacCapError(.unavailable, "通道 \(spec.name) 正在打开或恢复，请稍后重试") }
         if let old = specs[spec.name], old != spec { throw MacCapError(.denied, "通道 \(spec.name) 已存在，请先关闭") }
         let reserved = Set(specs.keys).union(pending.keys)
         guard reserved.contains(spec.name) || reserved.count < 32 else { throw MacCapError(.denied, "最多同时开 32 条通道") }
         let rev = revision
+        let alreadyOpen = openOnTransport.contains(spec.name) && specs[spec.name] == spec
         guard !Task.isCancelled else { throw MacCapError(.aborted, "通道操作已中止") }
         pending[spec.name] = spec
         defer { pending[spec.name] = nil; cancelled.remove(spec.name) }
         let resolved = try await transport.openChannel(spec)
-        guard rev == revision, !cancelled.contains(spec.name), !Task.isCancelled else {
+        if rev != revision || cancelled.contains(spec.name) {
             transport.closeChannel(spec.name)
             throw MacCapError(.aborted, "通道操作已中止")
         }
+        if Task.isCancelled {
+            if !alreadyOpen {
+                transport.closeChannel(spec.name)
+            }
+            throw MacCapError(.aborted, "通道操作已中止")
+        }
+        openOnTransport.insert(resolved.name)
         specs[spec.name] = resolved
         try save()
         return resolved
@@ -257,6 +280,7 @@ public final class MacCapChannelService {
 
     public func close(_ name: String) throws {
         if pending[name] != nil { cancelled.insert(name) }
+        openOnTransport.remove(name)
         transport.closeChannel(name)
         try load()
         specs[name] = nil
@@ -265,7 +289,10 @@ public final class MacCapChannelService {
 
     public func suspend(closeTransport: Bool = true) {
         revision += 1
-        if closeTransport { transport.closeChannels() }
+        if closeTransport {
+            openOnTransport.removeAll()
+            transport.closeChannels()
+        }
     }
 
     public func revoke() {
@@ -275,8 +302,32 @@ public final class MacCapChannelService {
         Self.revokeSaved(hostKey: key, defaults: defaults)
     }
 
+    /// Every host with a stored channel record in `defaults`, including offline
+    /// hosts and hosts whose archive entry is unreadable.
+    public static func storedHosts(defaults: UserDefaults = .standard) -> [UUID] {
+        defaults.dictionaryRepresentation().keys.compactMap { key in
+            guard key.hasPrefix(keyPrefix) else { return nil }
+            return UUID(uuidString: String(key.dropFirst(keyPrefix.count)))
+        }
+    }
+
     public static func revokeSaved(host: UUID, defaults: UserDefaults = .standard) {
-        revokeSaved(hostKey: "loom.maccap.channels.\(host.uuidString)", defaults: defaults)
+        revokeSaved(hostKey: Self.key(host), defaults: defaults)
+    }
+
+    public static func revokeSavedPhone(host: UUID, defaults: UserDefaults = .standard) {
+        let hostKey = Self.key(host)
+        guard let raw = defaults.object(forKey: hostKey) else { return }
+        guard let data = raw as? Data, let decoded = try? decodeSaved(data) else {
+            revokeSaved(hostKey: hostKey, defaults: defaults)
+            return
+        }
+        let kept = decoded.values.filter { !$0.needsPhone }.sorted { $0.name < $1.name }
+        if kept.isEmpty {
+            revokeSaved(hostKey: hostKey, defaults: defaults)
+        } else if let encoded = try? JSONEncoder().encode(kept) {
+            defaults.set(encoded, forKey: hostKey)
+        }
     }
 
     private static func revokeSaved(hostKey: String, defaults: UserDefaults) {
@@ -308,5 +359,141 @@ public final class MacCapChannelService {
             }
         }
         return try saved()
+    }
+
+    /// Reconciles `current` against saved consent, closes any saved specs that
+    /// cannot restore under `policy`, and computes the minimal coarse revocation
+    /// scope (if any) to send back to loomd.
+    public func synchronize(_ current: [MacCapChannelSpec], policy: MacCapHostPolicy,
+                            closed: (MacCapChannelSpec, MacCapError?) -> Void = { _, _ in }) throws -> MacCapChannelSyncPlan {
+        let candidates = try reconcile(current, closed: closed)
+        let plan = MacCapChannelSyncPlan.plan(current: current, candidates: candidates, policy: policy)
+        for spec in plan.closeSaved {
+            do {
+                try close(spec.name)
+                closed(spec, nil)
+            } catch {
+                closed(spec, error as? MacCapError ?? MacCapError(.failed, error.localizedDescription))
+                throw error
+            }
+        }
+        return plan
+    }
+}
+
+public enum MacCapChannelRevokeScope: String, Equatable, Sendable {
+    case all
+    case phone
+}
+
+public struct MacCapChannelSyncPlan: Equatable, Sendable {
+    public let restore: [MacCapChannelSpec]
+    public let closeSaved: [MacCapChannelSpec]
+    public let revokeScope: MacCapChannelRevokeScope?
+    public let unrestorable: [MacCapChannelSpec]
+
+    public init(restore: [MacCapChannelSpec], closeSaved: [MacCapChannelSpec],
+                revokeScope: MacCapChannelRevokeScope?, unrestorable: [MacCapChannelSpec] = []) {
+        self.restore = restore
+        self.closeSaved = closeSaved
+        self.revokeScope = revokeScope
+        self.unrestorable = unrestorable
+    }
+
+    /// Computes which channels Mac should restore, which non-restorable local
+    /// saved specs must be cleared, what coarse `channels-revoked` scope
+    /// (if any) can be sent to loomd without tearing down any restorable live
+    /// channel, and which remaining unrestorable channels need terminal error
+    /// stats so they do not stay stuck in `"restoring"`.
+    public static func plan(current: [MacCapChannelSpec], candidates: [MacCapChannelSpec],
+                            policy: MacCapHostPolicy) -> MacCapChannelSyncPlan {
+        let restorable = candidates.filter { current.contains($0) && $0.canRestore(policy: policy) }
+        let closeSaved = candidates.filter { !$0.canRestore(policy: policy) }
+        guard !current.isEmpty else {
+            return MacCapChannelSyncPlan(restore: [], closeSaved: closeSaved, revokeScope: nil, unrestorable: [])
+        }
+        let hasUnrestorableNonPhone = current.contains { !$0.needsPhone && !restorable.contains($0) }
+        let hasUnrestorablePhone = current.contains { $0.needsPhone && !restorable.contains($0) }
+        let hasRestorablePhone = current.contains { $0.needsPhone && restorable.contains($0) }
+        let revokeScope: MacCapChannelRevokeScope?
+        if hasUnrestorableNonPhone && restorable.isEmpty {
+            revokeScope = .all
+        } else if hasUnrestorablePhone && !hasRestorablePhone {
+            revokeScope = .phone
+        } else {
+            revokeScope = nil
+        }
+        let unrestorable: [MacCapChannelSpec]
+        switch revokeScope {
+        case .all:
+            unrestorable = []
+        case .phone:
+            unrestorable = current.filter { !$0.needsPhone && !restorable.contains($0) }
+        case nil:
+            unrestorable = current.filter { !restorable.contains($0) }
+        }
+        return MacCapChannelSyncPlan(restore: restorable, closeSaved: closeSaved,
+                                     revokeScope: revokeScope, unrestorable: unrestorable)
+    }
+}
+
+extension MacCapChannelStats {
+    public static let maxChannels = 32
+
+    /// Merges live transport stats with terminal pre-transport restore errors.
+    /// Live transport entries take precedence on name collisions, entries are
+    /// ordered deterministically by channel name, and the merged count never
+    /// exceeds loomd's 32-channel wire limit.
+    public static func merge(transport: [MacCapChannelStats], restoreErrors: [String: String]) -> [MacCapChannelStats] {
+        var byName: [String: MacCapChannelStats] = [:]
+        byName.reserveCapacity(min(Self.maxChannels, transport.count + restoreErrors.count))
+        for stat in transport.sorted(by: { $0.name < $1.name }) {
+            guard byName.count < Self.maxChannels || byName[stat.name] != nil else { break }
+            byName[stat.name] = stat
+        }
+        for name in restoreErrors.keys.sorted() {
+            guard byName.count < Self.maxChannels else { break }
+            guard byName[name] == nil, let message = restoreErrors[name], !message.isEmpty else { continue }
+            byName[name] = MacCapChannelStats(name: name, state: "error", conns: 0, bytesIn: 0, bytesOut: 0, lastError: message)
+        }
+        return byName.values.sorted { $0.name < $1.name }
+    }
+}
+
+public enum MacCapChannelRestorePolicy {
+    public static let unrestorableErrorMessage = "此通道未在本 Mac 保存授权或配置已变更，未自动恢复；请在远程重新打开"
+    public static let synchronizeFallbackErrorMessage = "本 Mac 通道授权记录读取失败，未自动恢复；请重新打开或关闭后重试"
+
+    /// Returns a concise, bounded non-empty Chinese error message safe to repeat
+    /// across up to 32 channels within loomd's 64 KiB wire frame limit.
+    public static func synchronizeErrorMessage(for error: Error) -> String {
+        if let capError = error as? MacCapError {
+            let trimmed = capError.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let bounded = trimmed.count > 160 ? String(trimmed.prefix(160)) + "…" : trimmed
+                return "通道同步失败：\(bounded)"
+            }
+        }
+        return synchronizeFallbackErrorMessage
+    }
+
+    /// Returns true only when a restore failure is terminal and the channel
+    /// should publish `state: "error"` to loomd instead of staying stuck in
+    /// `"restoring"` or surfacing spurious errors after cancellation, close,
+    /// suspension, or policy narrowing.
+    public static func shouldRecordTerminalError(
+        error: MacCapError,
+        elapsed: TimeInterval,
+        isTaskCancelled: Bool,
+        revisionMatches: Bool,
+        channelCancelled: Bool,
+        stillSaved: Bool,
+        canRestore: Bool,
+        alreadyActive: Bool
+    ) -> Bool {
+        guard !isTaskCancelled, revisionMatches, !channelCancelled,
+              stillSaved, canRestore, !alreadyActive else { return false }
+        guard error.code != .aborted else { return false }
+        return ChannelListenerRetry.restoreDelay(error: error, elapsed: elapsed) == nil
     }
 }

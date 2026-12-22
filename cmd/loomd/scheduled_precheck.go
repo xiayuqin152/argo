@@ -254,8 +254,8 @@ func probeAgentLogin(ctx context.Context, profile model.Profile) schedule.Preche
 	}
 	pctx, cancel := context.WithTimeout(ctx, scheduleLoginProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(pctx, exe, args...)
-	cmd.Env = append(providers.TaskProfileEnvironment(providers.ChildEnvironment(os.Environ()), profile), "NO_COLOR=1", "CI=1", "GIT_TERMINAL_PROMPT=0")
+	cmd := providers.CLIProbeCommand(pctx, exe, args...)
+	cmd.Env = append(providers.TaskProfileEnvironment(cmd.Env, profile), "NO_COLOR=1", "CI=1", "GIT_TERMINAL_PROMPT=0")
 	var out statusProbeOutput
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -291,12 +291,19 @@ func probeAgentLogin(ctx context.Context, profile model.Profile) schedule.Preche
 	}
 }
 
-type statusProbeOutput struct{ bytes.Buffer }
+const maxStatusProbeOutput = 8 << 10
+
+type statusProbeOutput struct {
+	// Embedding bytes.Buffer would let os/exec's io.Copy bypass Write via ReadFrom.
+	buf bytes.Buffer
+}
+
+func (b *statusProbeOutput) Len() int       { return b.buf.Len() }
+func (b *statusProbeOutput) String() string { return b.buf.String() }
 
 func (b *statusProbeOutput) Write(p []byte) (int, error) {
-	const limit = 8 << 10
-	if room := limit - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := maxStatusProbeOutput - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }

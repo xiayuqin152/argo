@@ -245,19 +245,14 @@ func TestChatModelSwitchRefusals(t *testing.T) {
 	}
 	q.doc.Items, q.later = nil, nil
 	q.mu.Unlock()
-	terms, _ := a.e.s.agentTerminals()
-	target, err := a.e.s.queue.targetOf(a.run, terms)
-	if err != nil {
-		t.Fatal(err)
-	}
 	q.mu.Lock()
-	q.submitted(target)
+	q.submitted(time.Now(), nil)
 	q.mu.Unlock()
 	if code, _, body := a.restart(t, map[string]any{"model": "fixture-new", "target": origin}); code != http.StatusConflict || !strings.Contains(body, "刚送出") {
 		t.Fatalf("submitted message: %d %s", code, body)
 	}
 	q.mu.Lock()
-	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Time{}, ""
+	q.doc.SubmittedAt = time.Time{}
 	q.mu.Unlock()
 	a.e.s.queue.release(a.run, q)
 	stubScreen(t, ptyd.Screen{Lines: []string{"", "❯ private native draft"}, CursorX: 22, CursorY: 1}, nil)
@@ -291,7 +286,7 @@ func TestChatModelMissingSessionNeverStartsFresh(t *testing.T) {
 	m, _ := store.Manifest(a.run)
 	origin := managedOrigin(m)
 	reopen := a.e.s.ReopenAgentModel
-	a.e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+	a.e.s.ReopenAgentModel = func(ws, run, context, title string, cols, rows int, to *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
 		// Simulate loss after the idle/resumable check and old process exit.
 		if err := os.Remove(providers.ClaudeTranscriptPath(providers.NativeHome(m), m.CWD, origin.Session)); err != nil {
 			t.Fatal(err)

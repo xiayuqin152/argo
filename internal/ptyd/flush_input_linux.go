@@ -59,13 +59,22 @@ func openSlaveTTYByPID(pid int, start string, mode int) (int, error) {
 			lastErr = err
 			continue
 		}
-		if procid.Start(pid) != start {
+		st, ok := procid.StatMeta(pid)
+		if !ok || st.Start != start {
 			unix.Close(fd)
 			return -1, errTerminalIdentityChanged
 		}
-		if _, err := unix.IoctlGetTermios(fd, unix.TCGETS); err != nil {
+		// A redirected standard descriptor can point at another pane's
+		// perfectly valid PTY. Check the opened device before any ioctl.
+		var dev unix.Stat_t
+		if err := unix.Fstat(fd, &dev); err != nil {
 			unix.Close(fd)
 			lastErr = err
+			continue
+		}
+		if st.TTY == 0 || dev.Rdev != st.TTY {
+			unix.Close(fd)
+			lastErr = unix.ENOTTY
 			continue
 		}
 		return fd, nil

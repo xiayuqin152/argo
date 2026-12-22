@@ -98,7 +98,7 @@ function fixture(t, { origin = 'body', cold = false, released = false, chat = fa
   });
   vm.runInContext(part(source, 'let pendingFocusFrames = []', '// API/CLI session launches'), context);
   vm.runInContext('let userMoved = false;\n' + part(read('../../js/main.js'),
-    "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities, home directory'), context);
+    "for (const ev of ['pointerdown', 'keydown'])", '// Capabilities and home directory'), context);
   const frame = () => { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(); };
   if (origin === 'split') old.p.term.textarea.focus();
   const key = (name, extra = {}) => {

@@ -112,6 +112,12 @@ func IsGatewayError(text string) bool {
 	return gatewayPattern.MatchString(text) || retryableAPIError(text)
 }
 
+const (
+	maxTaskStreamRecord      = 32 << 20
+	maxTaskStreamRaw         = 1 << 20
+	taskStreamOversizedError = "native stdout record exceeds 32 MiB"
+)
+
 // streamResult is what a headless run's event stream says about its end.
 type streamResult struct {
 	Session   string   // native session or thread id
@@ -123,6 +129,7 @@ type streamResult struct {
 	Assistant []string // complete assistant text parts, in this execution only
 	Tools     streamTools
 	source    taskStreamSource
+	Oversized int // lines in events.jsonl exceeding maxTaskStreamRecord
 	// EmptySearches counts WebSearch results, subagents' too, that ran no search.
 	EmptySearches int
 }
@@ -526,12 +533,16 @@ func (d *streamLineDecoder) apply(engine string, session *string, r *streamResul
 	}
 }
 
+func writeStreamRaw(raw *bytes.Buffer, line []byte) {
+	if room := maxTaskStreamRaw - raw.Len(); room > 0 {
+		raw.Write(line[:min(len(line), room)])
+	}
+}
+
 func readStreamLineObject(line []byte, engine string, session *string, r *streamResult, raw *bytes.Buffer) {
 	var o object
 	if json.Unmarshal(line, &o) != nil {
-		if raw.Len() < 1<<20 {
-			raw.Write(line)
-		}
+		writeStreamRaw(raw, line)
 		return
 	}
 	r.apply(o, engine)
@@ -566,33 +577,49 @@ func readStream(path, engine, session string) (streamResult, error) {
 	for {
 		frag, err := reader.ReadSlice('\n')
 		var line []byte
+		oversized := false
 		if errors.Is(err, bufio.ErrBufferFull) {
 			long = append(long[:0], frag...)
 			for errors.Is(err, bufio.ErrBufferFull) {
 				frag, err = reader.ReadSlice('\n')
+				if oversized {
+					continue
+				}
+				if len(long)+len(frag) > maxTaskStreamRecord {
+					oversized = true
+					long = nil
+					continue
+				}
 				long = append(long, frag...)
 			}
-			line = long
+			if !oversized {
+				line = long
+			}
 		} else {
 			line = frag
 		}
-		if len(bytes.TrimSpace(line)) > 0 {
+		if err != nil && err != io.EOF {
+			return r, err
+		}
+		if oversized {
+			r.Oversized++
+		} else if len(bytes.TrimSpace(line)) > 0 {
 			if decErr := dec.decode(line, engine); decErr != nil {
 				var typeErr *json.UnmarshalTypeError
 				if errors.As(decErr, &typeErr) {
 					readStreamLineObject(line, engine, &session, &r, &raw)
-				} else if raw.Len() < 1<<20 {
-					raw.Write(line)
+				} else {
+					writeStreamRaw(&raw, line)
 				}
 			} else {
 				dec.apply(engine, &session, &r)
 			}
 		}
+		if cap(long) > 256<<10 {
+			long = nil
+		}
 		if err == io.EOF {
 			break
-		}
-		if err != nil {
-			return r, err
 		}
 	}
 	r.Raw = raw.String()
@@ -739,6 +766,14 @@ func finishTask(t *TaskMeta, waitErr error) {
 		}
 	} else if stream.Session != "" {
 		t.SessionID = stream.Session
+	}
+	if stream.Oversized > 0 {
+		if t.Coordination == nil {
+			t.Coordination = &TaskCoordination{Messages: []TaskMessage{}}
+		}
+		if t.Coordination.Error == "" {
+			t.Coordination.Error = taskStreamOversizedError
+		}
 	}
 	if len(stream.Assistant) > 0 || t.Engine == "claude" {
 		// Preserve all complete assistant text parts, including review findings

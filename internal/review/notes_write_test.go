@@ -1,6 +1,9 @@
 package review
 
 import (
+	"bytes"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,11 +51,14 @@ func TestNotesWriteOnlyChanges(t *testing.T) {
 		}
 		same(op.what, nil)
 	}
-	note, err := n.Create(repo, NewNote{Path: "a.go", StartLine: 1, EndLine: 1, Body: "这里"}, AuthorUser, "")
-	if err != nil {
+	if err := n.SetViewed(repo, "a.go", "b1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.SetViewed(repo, "a.go", "b1"); err != nil {
+	note, err := n.Create(repo, NewNote{
+		Path: "a.go", StartLine: 1, EndLine: 1, Body: "这里",
+		Anchor: Anchor{Before: []string{}, Selected: "x", After: []string{}},
+	}, AuthorUser, "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	// No-op edits keep the file as it is.
@@ -114,6 +120,109 @@ func TestNotesWriteOnlyChanges(t *testing.T) {
 	// It is retried on the next change.
 	if _, err := n.Create(repo, NewNote{Path: "a.go", StartLine: 1, EndLine: 1, Body: "x"}, AuthorUser, ""); err != nil || stat() == nil {
 		t.Fatalf("retry after a failed write: %v", err)
+	}
+}
+
+func TestNoteIDCollision(t *testing.T) {
+	f := notesFile{Repo: "/repo"}
+	prefix := RepoKey(f.Repo) + "-"
+	f.Notes = []Note{{ID: prefix + "00000001"}}
+	id, err := f.newID(bytes.NewReader([]byte{0, 0, 0, 1, 0, 0, 0, 2}))
+	if err != nil || id != prefix+"00000002" {
+		t.Fatalf("ID after collision = %s, %v", id, err)
+	}
+}
+
+func TestNotesRejectInconsistentRecords(t *testing.T) {
+	n := openNotesAt(t.TempDir())
+	const repo = "/repo"
+	key := RepoKey(repo)
+	id := key + "-00000001"
+	for name, corrupt := range map[string]func(*notesFile){
+		"old repo":     func(f *notesFile) { f.Repo = "/old" },
+		"foreign row":  func(f *notesFile) { f.Notes[0].Repo = "/other" },
+		"foreign id":   func(f *notesFile) { f.Notes[0].ID = RepoKey("/other") + "-00000001" },
+		"bad path":     func(f *notesFile) { f.Notes[0].Path = "../a" },
+		"bad range":    func(f *notesFile) { f.Notes[0].StartLine = 0 },
+		"empty thread": func(f *notesFile) { f.Notes[0].Messages = nil },
+		"duplicate":    func(f *notesFile) { f.Notes = append(f.Notes, f.Notes[0]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := notesFile{Version: 1, Repo: repo, Notes: []Note{{
+				ID: id, Repo: repo, Path: "a", StartLine: 1, EndLine: 1, Side: SideNew,
+				Messages: []Message{{Author: AuthorUser, Body: "question"}},
+			}}}
+			corrupt(&f)
+			raw := jsonOf(t, f)
+			write(t, n.file(key), raw)
+			if _, err := n.List(repo, "", false); err == nil {
+				t.Fatal("accepted inconsistent thread")
+			}
+			if err := n.MarkSent([]string{id}, nil, nil); err == nil {
+				t.Fatal("marked inconsistent thread sent")
+			}
+			if b, err := os.ReadFile(n.file(key)); err != nil || string(b) != raw {
+				t.Fatalf("rewrote inconsistent file: %v", err)
+			}
+		})
+	}
+}
+
+func TestRelocateStaleLineNumber(t *testing.T) {
+	note := Note{StartLine: math.MaxInt, EndLine: math.MaxInt, Anchor: Anchor{Selected: "a\nb"}}
+	if _, _, ok := Relocate([]string{"x"}, note); ok {
+		t.Fatal("matched an out-of-range selection")
+	}
+}
+
+func TestNoteUpdateAtomic(t *testing.T) {
+	e := newRootEnv(t)
+	var note Note
+	const notes = "/api/review/notes"
+	if code := e.do(t, "POST", notes, map[string]any{"ws": e.ws.ID, "repo": e.pack, "path": "src/app.go", "startLine": 1, "endLine": 1, "body": "question"}, &note); code != http.StatusCreated {
+		t.Fatal(code)
+	}
+	url := notes + "/" + note.ID
+	patch := map[string]any{"ws": e.ws.ID, "reanchor": Lines{3, 3}, "body": " "}
+	if code := e.do(t, "PUT", url, patch, nil); code != http.StatusBadRequest {
+		t.Fatalf("invalid patch: %d", code)
+	}
+	var got Note
+	if code := e.do(t, "GET", url+"?ws="+e.ws.ID, nil, &got); code != 200 || got.StartLine != 1 || !got.Updated.Equal(note.Updated) {
+		t.Fatalf("failed edit moved the anchor: %d, line %d", code, got.StartLine)
+	}
+	patch["body"] = "revised"
+	if code := e.do(t, "PUT", url, patch, &got); code != 200 || got.StartLine != 3 || got.Anchor.Selected != "func A() {}" || got.Messages[0].Body != "revised" {
+		t.Fatalf("combined edit: %d, %+v", code, got)
+	}
+}
+
+func TestRefreshKeepsConcurrentReanchor(t *testing.T) {
+	n := openNotesAt(t.TempDir())
+	note, err := n.Create("/repo", NewNote{
+		Path: "a.go", StartLine: 1, EndLine: 1, Body: "?", Anchor: Anchor{Selected: "old"},
+	}, AuthorUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Reanchor(note.ID, 0, 1, Anchor{}); err == nil {
+		t.Fatal("stored invalid lines that prevent reopening the notes file")
+	}
+	_, err = n.relocate(note.Repo, func(string, string) ([]string, bool) {
+		if _, err := n.Reanchor(note.ID, 1, 1, Anchor{Selected: "new"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.Reply(note.ID, AgentAuthor("run"), "", "answer"); err != nil {
+			t.Fatal(err)
+		}
+		return []string{"new"}, true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := openNotesAt(n.Dir()).Get(note.ID)
+	if err != nil || got.Outdated || got.Anchor.Selected != "new" || !got.Unread || len(got.Messages) != 2 {
+		t.Fatalf("stale refresh changed the reanchor: %+v, %v", got, err)
 	}
 }
 

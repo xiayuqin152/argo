@@ -75,8 +75,7 @@ type TaskCapacity struct {
 
 // TaskCapacityOf counts tasks against l the way admission does (activeTasks).
 func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time) TaskCapacity {
-	active := activeTasks(tasks, now)
-	out := TaskCapacity{Total: l.Total, Active: len(active), Rows: []CapacityRow{}, Text: keep.Text, MaxLoad: l.MaxLoad, MaxCPU: l.MaxCPU, MaxMem: l.MaxMem,
+	out := TaskCapacity{Total: l.Total, Rows: []CapacityRow{}, Text: keep.Text, MaxLoad: l.MaxLoad, MaxCPU: l.MaxCPU, MaxMem: l.MaxMem,
 		Upstream: l.Upstream, UpstreamErrors: l.UpstreamErrors, UpstreamSessions: l.UpstreamSessions, UpstreamHold: l.UpstreamHold.String()}
 	rows := map[string]*CapacityRow{}
 	for k, v := range l.Per {
@@ -97,17 +96,19 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 		}
 		return strings.EqualFold(k, t.CLI)
 	}
-	for _, t := range active {
-		if _, _, ok := l.LimitFor(t); !ok {
-			out.Other++
-		}
-		for k, r := range rows {
-			if in(k, t) {
-				r.Running++
-			}
-		}
-	}
 	for _, t := range tasks {
+		if taskActive(t, now) {
+			out.Active++
+			if _, _, ok := l.LimitFor(t); !ok {
+				out.Other++
+			}
+			for k, r := range rows {
+				if in(k, t) {
+					r.Running++
+				}
+			}
+			continue
+		}
 		if t.Status != TaskQueued {
 			continue
 		}
@@ -127,7 +128,7 @@ func TaskCapacityOf(tasks []TaskMeta, l TaskLimits, keep KeepFull, now time.Time
 		}
 	}
 	for _, r := range rows {
-		r.Free = max(0, min(r.Limit-r.Running, l.Total-len(active)))
+		r.Free = max(0, min(r.Limit-r.Running, l.Total-out.Active))
 		for _, k := range keep.Keys {
 			r.KeepFull = r.KeepFull || strings.EqualFold(k, r.Key)
 		}

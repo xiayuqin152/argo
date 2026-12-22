@@ -1,9 +1,6 @@
-// ⌘P Quick Open: pick a file of the current context and open it in an Argo
-// file tab, at a path:line when one is typed. Orca's QuickOpen shape: fuzzy
-// over the bounded file list loomd reports, recently opened files first.
-// The list is fetched once per root and cached; typing never goes to the
-// network. Ranking rules live in quick-open-model.js.
-import { h, icon, highlight, bus } from './util.js';
+// Quick Open ranks bounded file lists locally, including optional line and
+// column targets. Typing never sends a request.
+import { h, icon, highlight, bus, fileRootLabels } from './util.js';
 import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { apiFor } from './api.js';
@@ -18,8 +15,7 @@ import { DEFAULT_PERFORMANCE_MODE, performanceProfile } from './performance-mode
 export const LIST_TTL = performanceProfile(DEFAULT_PERFORMANCE_MODE).quickOpen.listTtlMs;
 export const CACHE_MAX = performanceProfile(DEFAULT_PERFORMANCE_MODE).quickOpen.cacheMax;
 export const quickOpenLimits = (mode = app.settings?.performanceMode) => performanceProfile(mode).quickOpen;
-const cache = new Map(); // `${host}|${ws}|${root}` → {at, items, truncated}
-const inflight = new Map(); // key → {promise, signal}; an aborted walk is never reused
+const cache = new Map(); // `${host}|${ws}|${root}` → {at, items, etag, truncated, compiled}
 let current = null;
 
 export const quickOpenAvailable = () => !!app.ws && !!app.ui.ctx && (contextRoots(app.ws, app.ui.ctx) || []).length > 0;
@@ -53,25 +49,23 @@ function remember(key, entry) {
   cache.set(key, entry);
 }
 
-function fetchRoot(host, ws, root, { refresh = false, signal } = {}) {
-  const key = cacheKey(host, ws, root);
-  const hit = cache.get(key);
-  const { listTtlMs } = quickOpenLimits();
-  if (!refresh && hit && Date.now() - hit.at < listTtlMs) return Promise.resolve(hit);
-  const pending = inflight.get(key);
-  if (pending && !pending.signal?.aborted) return pending.promise;
-  const read = { signal, promise: null };
-  read.promise = apiFor(host).fileQuickList(ws, root, { refresh, signal })
-    .then((v) => {
-      const entry = { at: Date.now(), items: Array.isArray(v?.items) ? v.items : [], truncated: !!v?.truncated };
-      // A retired answer neither populates the cache nor retires its successor.
-      if (!signal?.aborted && inflight.get(key) === read) remember(key, entry);
+function fetchRoot(host, ws, root, hit, refresh, signal) {
+  return apiFor(host).fileQuickList(ws, root, { refresh, signal, conditional: { etag: hit?.etag } })
+    .then(({ data, etag, notModified }) => {
+      if (signal.aborted) return;
+      // Retain the compiled search index as well as the list across a 304.
+      const entry = notModified ? hit : { items: data.items, truncated: !!data.truncated, etag };
+      entry.at = Date.now();
+      remember(cacheKey(host, ws, root), entry);
       return entry;
-    })
-    .finally(() => { if (inflight.get(key) === read) inflight.delete(key); });
-  inflight.set(key, read);
-  return read.promise;
+    });
 }
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) {
+    const p = id + '|';
+    for (const k of cache.keys()) if (k.startsWith(p)) cache.delete(k);
+  }
+});
 
 function entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey) {
   if (hit.compiled && hit.compiled.rootsKey === rootsKey) return hit.compiled.list;
@@ -88,20 +82,28 @@ function entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey) {
 export function openQuickOpen() {
   if (!quickOpenAvailable()) { toast('先打开一个有文件夹的工作区', 'warn'); return false; }
   if (current) { current.refresh(); return true; }
-  const host = activeHostID(), ws = app.wsId, ctx = app.ui.ctx, roots = contextRoots(app.ws, ctx) || [];
+  const host = activeHostID(), ws = app.wsId, ctx = app.ui.ctx;
+  const roots = [...new Set(contextRoots(app.ws, ctx))];
+  const labels = roots.length > 1 ? fileRootLabels(roots, app.ws.roots) : null;
   const sortedRoots = normalizeRoots(roots);
   const sortedPrefixes = sortedRoots.map((r) => r + '/');
   const rootsKey = sortedRoots.join('\0');
   const recent = readRecent(host, ws);
-  const abort = new AbortController();
+  // A picker may span more roots than the global cache can retain.
+  const lists = new Map(roots.map(root => [root, cache.get(cacheKey(host, ws, root))]));
+  let abort, forcing = false;
   let sel = 0, rows = [], loading = 0, errors = [];
   let rowEls = [], markedSel = -1, renderScheduled = false, renderDirty = false;
   let ctl = null, closed = false;
 
   const input = h('input', { type: 'text', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'qo-list',
-    'aria-autocomplete': 'list', 'aria-label': '快速打开文件', spellcheck: 'false', placeholder: '输入文件名或路径，可加 :行号' });
+    'aria-autocomplete': 'list', 'aria-label': '快速打开文件', spellcheck: 'false', placeholder: '输入文件名或路径，可加 :行号:列号' });
   const list = h('ul.qo-list', { id: 'qo-list', role: 'listbox', 'aria-label': '文件' });
-  const foot = h('div.qo-foot', { role: 'status' });
+  const count = h('span.qo-count', { role: 'status' });
+  const reload = h('button.qo-reload', {
+    type: 'button', title: '重新扫描当前工作区的文件', onclick: () => { ensure(true); input.focus(); },
+  }, '刷新');
+  const foot = h('div.qo-foot', count, h('span.qo-keys', '↑↓ 选择 · ↵ 打开 · Esc 关闭'), reload);
   const body = h('div.qo', h('div.qo-search', icon('search'), input), list, foot);
 
   // entries is the union of the cached root lists plus the recent paths of
@@ -111,17 +113,17 @@ export function openQuickOpen() {
   function entries() {
     if (entryCache) return entryCache;
     const complete = roots.every((r) => {
-      const hit = cache.get(cacheKey(host, ws, r));
+      const hit = lists.get(r);
       return !!hit && !hit.truncated;
     });
     if (roots.length === 1 && complete) {
-      const hit = cache.get(cacheKey(host, ws, roots[0]));
+      const hit = lists.get(roots[0]);
       entryCache = entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey);
       return entryCache;
     }
     const map = new Map();
     for (const root of roots) {
-      const hit = cache.get(cacheKey(host, ws, root));
+      const hit = lists.get(root);
       if (!hit) continue;
       for (const e of entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey)) map.set(e.path, e);
     }
@@ -150,16 +152,16 @@ export function openQuickOpen() {
   }
 
   function hint(res) {
+    reload.disabled = forcing && loading > 0;
     if (loading) {
-      foot.replaceChildren(h('span.qo-count', '正在读取文件…'), h('span.qo-keys', '↑↓ 选择 · ↵ 打开 · Esc 关闭'));
+      count.textContent = forcing ? '正在刷新文件…' : '正在读取文件…';
       return;
     }
     const more = res.total > res.items.length ? ` · 显示前 ${res.items.length} 个，继续输入缩小范围` : '';
-    const trunc = roots.some((r) => cache.get(cacheKey(host, ws, r))?.truncated) ? ' · 文件太多，只列出了前 2 万个' : '';
-    const line = res.line ? ` · ↵ 在第 ${res.line} 行打开` : '';
+    const trunc = roots.some((r) => lists.get(r)?.truncated) ? ' · 文件太多，只列出了前 2 万个' : '';
+    const line = res.line ? ` · ↵ 在第 ${res.line} 行${res.column ? `第 ${res.column} 列` : ''}打开` : '';
     const err = errors.length ? ` · ${errors[0]}` : '';
-    foot.replaceChildren(h('span.qo-count', `${res.total} 个文件${more}${trunc}${line}${err}`),
-      h('span.qo-keys', '↑↓ 选择 · ↵ 打开 · Esc 关闭'));
+    count.textContent = `${res.total} 个文件${more}${trunc}${line}${err}`;
   }
 
   function mark() {
@@ -177,11 +179,24 @@ export function openQuickOpen() {
     }
   }
 
+  let lastResult;
   function render() {
     renderDirty = false;
     if (closed) return;
+    // A conditional refresh need not rerank thousands of paths or replace a
+    // keyboard-selected row while only the footer changes.
+    if (entryCache && rows.length && lastResult.query === input.value) {
+      hint(lastResult);
+      return;
+    }
+    const previousPath = lastResult?.query === input.value && rows[sel]?.path;
     const res = rankFiles(input.value, entries(), { recent, limit: QUICK_LIMIT });
+    lastResult = { query: input.value, ...res };
     rows = res.items;
+    if (previousPath) {
+      const index = rows.findIndex(row => row.path === previousPath);
+      if (index >= 0) sel = index;
+    }
     if (sel >= rows.length) sel = Math.max(0, rows.length - 1);
     if (!rows.length) {
       list.replaceChildren(h('li.qo-none', { role: 'presentation' }, loading ? '正在读取文件…' : input.value.trim() ? '没有匹配的文件' : '还没有文件'));
@@ -197,9 +212,10 @@ export function openQuickOpen() {
         const g = it.recent ? '最近打开' : (res.q ? null : '文件');
         if (g && g !== group) nodes.push(h('li.qo-group', { role: 'presentation' }, g));
         group = g || null;
-        const dir = it.rel.slice(0, Math.max(0, it.rel.length - it.name.length)).replace(/\/$/, '');
+        const path = labels ? labels.get(it.root) + '/' + it.rel : it.rel;
+        const dir = path.slice(0, Math.max(0, path.length - it.name.length)).replace(/\/$/, '');
         const namePos = res.q ? (fuzzy(res.q, it.name)?.pos || []) : [];
-        const rowEl = h('li.qo-row', { role: 'option', id: 'qo-' + i, 'aria-selected': String(i === sel), 'aria-label': it.rel,
+        const rowEl = h('li.qo-row', { role: 'option', id: 'qo-' + i, 'aria-selected': String(i === sel), 'aria-label': path,
           title: it.path, onmousemove: () => { if (sel !== i) { sel = i; mark(); } }, onclick: () => choose(it) },
         icon('file'), h('span.qo-name', highlight(it.name, namePos)), dir ? h('span.qo-dir', dir) : null,
         it.recent ? h('span.qo-badge', '最近') : null);
@@ -215,29 +231,44 @@ export function openQuickOpen() {
   }
 
   function choose(it) {
-    const { line } = parseQuery(input.value);
-    const file = { ws, ctx, path: it.path, line, hostID: host, terminal: '' };
+    const { line, column } = parseQuery(input.value);
+    const file = { ws, ctx, path: it.path, line, column, hostID: host, terminal: '' };
     ctl?.close(null);
     openFileView(file);
   }
 
-  function ensure({ refresh = false } = {}) {
+  function ensure(refresh = false) {
+    // Only one picker is active. One signal owns all its reads, including
+    // completion and error handling when a refresh overtakes the first open.
+    if (loading && forcing) return;
+    abort?.abort();
+    abort = new AbortController();
+    const { signal } = abort;
+    forcing = refresh;
+    loading = 0;
+    errors = [];
     const now = Date.now();
     const { listTtlMs } = quickOpenLimits();
     for (const root of roots) {
-      const hit = cache.get(cacheKey(host, ws, root));
+      const hit = lists.get(root);
       if (!refresh && hit && now - hit.at < listTtlMs) continue;
       loading++;
-      fetchRoot(host, ws, root, { refresh, signal: abort.signal })
-        .catch((e) => { if (e?.name !== 'AbortError') errors.push(`部分文件夹读取失败：${fileApiErrorMessage(e, host)}`); })
-        .finally(() => { loading--; entryCache = null; scheduleRender(); });
+      fetchRoot(host, ws, root, hit, refresh, signal)
+        .then(entry => {
+          if (!signal.aborted && entry !== hit) {
+            lists.set(root, entry);
+            entryCache = null;
+          }
+        })
+        .catch(e => { if (!signal.aborted) errors.push(`部分文件夹读取失败：${fileApiErrorMessage(e, host)}`); })
+        .finally(() => { if (!signal.aborted) { loading--; scheduleRender(); } });
     }
     render();
   }
 
-  const picker = { refresh() { ensure({ refresh: true }); } };
+  const picker = { refresh() { ensure(true); } };
   current = picker;
-  input.addEventListener('input', () => { sel = 0; render(); });
+  input.addEventListener('input', () => { if (lastResult?.query !== input.value) sel = 0; render(); });
   input.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -255,9 +286,12 @@ export function openQuickOpen() {
   // Forced redraws can repeat the current context; only a real scope move
   // retires the picker and the host/workspace/ctx captured by its rows.
   const scopeChanged = () => {
-    if (host !== activeHostID() || ws !== app.wsId || ctx !== app.ui.ctx) ctl?.close(null, { restoreFocus: !!ctl?.box.contains(document.activeElement) });
+    if (host !== activeHostID() || ws !== app.wsId || ctx !== app.ui.ctx
+      || normalizeRoots(contextRoots(app.ws, ctx)).join('\0') !== rootsKey) {
+      ctl?.close(null, { restoreFocus: !!ctl?.box.contains(document.activeElement) });
+    }
   };
-  const offScope = ['host', 'workspace', 'context'].map((event) => bus.on(event, scopeChanged));
+  const offScope = ['host', 'workspace', 'context', 'workspace-updated'].map((event) => bus.on(event, scopeChanged));
   modal({ title: '快速打开文件', body, init: (c) => {
     ctl = c;
     c.box.classList.add('quick-open-dialog');

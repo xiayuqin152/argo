@@ -125,21 +125,69 @@ func readProcMeta(pid int) (procMeta, bool) {
 	}, true
 }
 
-func ownedProcesses(key, value string, excluded map[int]bool) (map[int]processIdentity, error) {
-	return collectOwnedProcesses(key, value, nil, nil, excluded)
+// During live observation a process started before the test cannot have
+// inherited its private environment. Keep same-tick processes and recheck
+// every newer process. An exec can change markers without changing the PID.
+type liveProcessScan struct {
+	ownerStart uint64
+	lastPID    int
+	older      map[int]bool
 }
 
-func collectOwnedProcesses(key, value string, hcSockets []string, known map[int]processIdentity, excluded map[int]bool) (map[int]processIdentity, error) {
+func newLiveProcessScan(owner processIdentity) *liveProcessScan {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	start, err := strconv.ParseUint(owner.Start, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &liveProcessScan{ownerStart: start, older: map[int]bool{}}
+}
+
+func (s *liveProcessScan) advance(last int, ok bool) {
+	// Linux allocates PIDs cyclically. Only remember slots behind the
+	// allocation cursor, and forget them on wrap or loss of the cursor.
+	if !ok {
+		last = 0
+	}
+	if last < s.lastPID {
+		clear(s.older)
+	}
+	s.lastPID = last
+}
+
+func (s *liveProcessScan) predatesOwner(p processIdentity) bool {
+	start, err := strconv.ParseUint(p.Start, 10, 64)
+	if err != nil || start >= s.ownerStart {
+		return false
+	}
+	if p.PID <= s.lastPID {
+		s.older[p.PID] = true
+	}
+	return true
+}
+
+func ownedProcesses(key, value string, excluded map[int]bool) (map[int]processIdentity, error) {
+	return collectOwnedProcesses(key, value, nil, nil, excluded, nil)
+}
+
+func collectOwnedProcesses(key, value string, hcSockets []string, known map[int]processIdentity, excluded map[int]bool, live *liveProcessScan) (map[int]processIdentity, error) {
 	pids, err := resourcePIDs()
 	if err != nil {
 		return nil, err
 	}
-	snapshot := make(map[int]procMeta, len(pids))
+	size := len(pids)
+	if live != nil {
+		live.advance(procid.LastPID())
+		size = 0 // Most processes predate the owner.
+	}
+	snapshot := make(map[int]procMeta, size)
 	for _, pid := range pids {
-		if excluded[pid] {
+		if excluded[pid] || (live != nil && live.older[pid]) {
 			continue
 		}
-		if m, ok := readProcMeta(pid); ok {
+		if m, ok := readProcMeta(pid); ok && (live == nil || !live.predatesOwner(m.id)) {
 			snapshot[pid] = m
 		}
 	}
@@ -226,7 +274,7 @@ func stopProcessesWithSockets(key, value string, hcSockets []string, known map[i
 	start := time.Now()
 	empty := 0
 	for {
-		found, err := collectOwnedProcesses(key, value, hcSockets, known, excluded)
+		found, err := collectOwnedProcesses(key, value, hcSockets, known, excluded, nil)
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
@@ -705,8 +753,8 @@ func runResourceWatcher(root string) int {
 	known := map[int]processIdentity{}
 	observed := map[processIdentity]bool{}
 	var failures []error
-	observe := func() {
-		found, err := collectOwnedProcesses(resourceOwnerEnv, journal.Root, journal.Sockets, known, excluded)
+	observe := func(live *liveProcessScan) {
+		found, err := collectOwnedProcesses(resourceOwnerEnv, journal.Root, journal.Sockets, known, excluded, live)
 		if err != nil {
 			failures = append(failures, err)
 		}
@@ -719,23 +767,23 @@ func runResourceWatcher(root string) int {
 		_, err := io.Copy(io.Discard, os.NewFile(3, "test owner lifeline"))
 		closed <- err
 	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
+	live := newLiveProcessScan(journal.Owner)
 	for running := true; running; {
-		observe()
+		observe(live)
 		select {
 		case err := <-closed:
 			if err != nil {
 				failures = append(failures, err)
 			}
 			running = false
-		case <-ticker.C:
+		// Wait after the scan. A slow scan must not leave a tick pending.
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	ticker.Stop()
 	if err := read(); err != nil {
 		failures = append(failures, err)
 	}
-	observe()
+	observe(nil) // Always rescan the full table with the final journal.
 	// Nested isolated tests have the same pipe watcher. Adopt their explicit
 	// private journals before ending the owner, then await each watcher too.
 	var nested []nestedWatcher

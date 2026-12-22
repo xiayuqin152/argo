@@ -99,7 +99,8 @@ func (s *Service) runGit(ctx context.Context, dir string, env []string, stdin []
 
 // snapshot is one repository's working-tree tree.
 type snapshot struct {
-	GitDir string
+	GitDir     string
+	CheckoutID string
 	// CommonDir is the repository's shared git directory: the same as GitDir
 	// for a main checkout, the main repository's .git for a linked worktree.
 	// Checkpoint refs live there.
@@ -198,6 +199,11 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 	}
 	snap.GitDir = gitDir
 	snap.CommonDir = commonDir
+	id, err := gitx.WorktreeIDFromDirs(top, gitDir, commonDir)
+	if err != nil {
+		return snap, err
+	}
+	snap.CheckoutID = id
 	if !opts.allowBusy {
 		if reason := gitx.BusyReason(gitDir); reason != "" {
 			return snap, &busyError{Reason: reason}
@@ -218,26 +224,51 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 	env := []string{"GIT_INDEX_FILE=" + idx}
 	if opts.copyIndex {
 		// The seeded copy is the staged content: its tree is recorded before
-		// `git add -A` turns the copy into the working tree. Only an exact
-		// copy (or a repository without an index) counts; a torn or skipped
-		// copy leaves Index empty rather than recording a wrong staging area.
-		switch seedIndex(gitDir, idx) {
+		// `git add -A` turns the copy into the working tree. Only an exact,
+		// unlocked copy (or a repository without an index) counts for
+		// snap.Index; when index.lock is observed, snap.Index stays empty
+		// while the private index is still seeded so out-of-cone
+		// sparse-checkout entries and force-tracked ignored files are never
+		// dropped by `git add -A`.
+		res, seedErr := seedIndexCause(gitDir, idx)
+		switch res {
 		case seedCopied, seedMissing:
 			if opts.needIndexTree {
-				if tree, err := s.gitTextEnv(ctx, top, env, "write-tree"); err == nil {
+				if tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "-c", "index.sparse=false", "write-tree"); err == nil {
 					snap.Index = tree
 				} else if ctx.Err() != nil {
 					return snap, ctx.Err()
 				}
 			}
+		case seedSkipped:
+			if !opts.allowBusy {
+				if reason := gitx.BusyReason(gitDir); reason != "" {
+					return snap, &busyError{Reason: reason}
+				}
+				var busy *busyError
+				if errors.As(seedErr, &busy) {
+					return snap, busy
+				}
+				return snap, fmt.Errorf("读取索引失败：%w", seedErr)
+			}
+			// opts.allowBusy: never fall back to an empty private index. Git
+			// replaces .git/index atomically by renaming index.lock over it,
+			// so copying the current index file preserves skip-worktree and
+			// force-tracked entries while leaving snap.Index empty.
+			if err := copyIndexFile(filepath.Join(gitDir, "index"), idx, true); err != nil {
+				return snap, fmt.Errorf("读取索引失败：%w", err)
+			}
 		}
 	}
 
-	excludes, err := s.pickUntracked(ctx, top, &snap)
+	excludes, err := s.pickUntracked(ctx, top, nil, &snap)
 	if err != nil {
 		return snap, err
 	}
-	// `git add -A` respects .gitignore for untracked files. Oversize untracked
+	// `git add --sparse -A` respects .gitignore for untracked files while
+	// leaving core.sparseCheckout active so Git clears CE_SKIP_WORKTREE on
+	// present-on-disk out-of-cone tracked edits, admits out-of-cone untracked
+	// files, and preserves absent CE_SKIP_WORKTREE entries. Oversize untracked
 	// files, secret-like names and skipped directories are excluded by literal
 	// pathspec, so their content is never hashed.
 	var pathspec bytes.Buffer
@@ -247,10 +278,10 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 		pathspec.WriteString(rel)
 		pathspec.WriteByte(0)
 	}
-	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+	if _, err := s.git(ctx, top, env, pathspec.Bytes(), "-c", "core.splitIndex=false", "-c", "index.sparse=false", "add", "--sparse", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
 		return snap, err
 	}
-	tree, err := s.gitTextEnv(ctx, top, env, "write-tree")
+	tree, err := s.gitTextEnv(ctx, top, env, "-c", "core.splitIndex=false", "-c", "index.sparse=false", "write-tree")
 	if err != nil {
 		return snap, err
 	}
@@ -271,8 +302,9 @@ func (s *Service) snapshotOpts(ctx context.Context, repo string, opts snapshotOp
 // untracked files can be skipped for size; a tracked large file is always
 // part of the snapshot. WorktreeIndex uses the same choice, so a comparison
 // through it lines up with the snapshot.
-func (s *Service) pickUntracked(ctx context.Context, top string, snap *snapshot) ([]string, error) {
-	untracked, err := s.git(ctx, top, nil, nil, "ls-files", "-z", "--others", "--exclude-standard")
+func (s *Service) pickUntracked(ctx context.Context, top string, env []string, snap *snapshot) ([]string, error) {
+	args := gitx.WithoutHooks("ls-files", "-z", "--others", "--exclude-standard")
+	untracked, err := s.git(ctx, top, env, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +339,7 @@ func (s *Service) pickUntracked(ctx context.Context, top string, snap *snapshot)
 	sort.Strings(snap.Oversize)
 	maxBytes, maxFiles := s.untrackedLimits()
 	if restBytes > maxBytes || len(rest) > maxFiles {
-		dirs, err := s.git(ctx, top, nil, nil, "ls-files", "-z", "--others", "--exclude-standard", "--directory")
+		dirs, err := s.git(ctx, top, env, nil, append(args, "--directory")...)
 		if err != nil {
 			return nil, err
 		}
@@ -763,33 +795,105 @@ func refName(wsID, cpID string) string {
 
 const compareRef = "compare/current"
 
-func (s *Service) updateRef(ctx context.Context, repo, ref, commit string) error {
-	_, err := s.git(ctx, repo, nil, nil, "update-ref", ref, commit)
-	return err
+// Read only the specified ref store. A symbolic ref may point outside the
+// workspace even if it currently resolves to the expected object.
+func (s *Service) directRefs(ctx context.Context, common string, names ...string) (map[string]string, error) {
+	args := []string{"--git-dir=" + common, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", "--"}
+	out, err := s.git(ctx, common, nil, nil, append(args, names...)...)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		ref, rest, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		oid, target, _ := strings.Cut(rest, " ")
+		if target != "" {
+			return nil, fmt.Errorf("%w：检查点引用 %s 是符号引用", ErrInvalid, ref)
+		}
+		refs[ref] = oid
+	}
+	return refs, nil
 }
 
 // refDir is where a checkpoint repository's refs can be changed: its shared
-// git directory (which outlives a removed linked worktree), else the work
-// tree for records made before CommonDir was stored. "" when neither exists.
+// git directory, even after a linked checkout goes away. Never fall back
+// to another repository at or above the old working directory.
 func refDir(r Repo) string {
-	if r.CommonDir != "" {
-		if _, err := os.Stat(r.CommonDir); err == nil {
-			return r.CommonDir
+	dir := r.CommonDir
+	if dir == "" {
+		_, dir, _ = gitx.Dirs(r.Path) // records before CommonDir
+	}
+	if !filepath.IsAbs(dir) || !gitx.IsGitDir(dir, dir) || r.CheckoutID != "" && !gitx.SameRefStore(dir, r.CheckoutID) {
+		return ""
+	}
+	return dir
+}
+
+type refStore struct {
+	dir, name      string
+	id             paths.FileID
+	refs, recorded map[string]string // observed and expected tips, respectively
+}
+
+// Backup and cleanup must agree on the stores and private names owned by
+// the index. Read a shared store once even for several linked checkouts.
+func (s *Service) checkpointStores(wsID string, st stateFile, extra ...string) ([]*refStore, error) {
+	prefix := refPrefix(wsID)
+	dirs := map[[3]string]string{}
+	byDir := map[string]*refStore{}
+	var stores []*refStore
+	var errs []error
+	for _, cp := range st.Checkpoints {
+		for _, r := range cp.Repos {
+			key := [3]string{r.Path, r.CommonDir, r.CheckoutID}
+			dir, seen := dirs[key]
+			if !seen {
+				dir = refDir(r)
+				dirs[key] = dir
+				if dir == "" {
+					errs = append(errs, fmt.Errorf("%w：%s 仓库目录不可用（%s）", ErrUnsafe, r.Name, r.Path))
+				}
+			}
+			if dir == "" {
+				continue
+			}
+			b := byDir[dir]
+			if b == nil {
+				id, err := paths.StatID(dir)
+				if err != nil {
+					return nil, err
+				}
+				refs, err := s.directRefs(context.Background(), dir, append([]string{prefix}, extra...)...)
+				if err != nil {
+					return nil, fmt.Errorf("%s：%w", r.Name, err)
+				}
+				b = &refStore{dir: dir, name: r.Name, id: id, refs: refs, recorded: map[string]string{}}
+				byDir[dir] = b
+				stores = append(stores, b)
+			}
+			ref := repoRef(wsID, cp.ID, r)
+			if !strings.HasPrefix(ref, prefix) || !isHexOID(r.Commit) || b.recorded[ref] != "" && b.recorded[ref] != r.Commit {
+				return nil, fmt.Errorf("%w：检查点 %s 的引用无效", ErrInvalid, cp.ID)
+			}
+			b.recorded[ref] = r.Commit
 		}
 	}
-	if _, err := os.Stat(r.Path); err == nil {
-		return r.Path
-	}
-	return ""
+	return stores, errors.Join(errs...)
 }
 
 // refGit runs a ref command in dir; a git directory is addressed explicitly
 // so it works without any work tree.
 func (s *Service) refGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	if isGitDir(dir) {
-		args = append([]string{"--git-dir=" + dir}, args...)
+	if !filepath.IsAbs(dir) {
+		return nil, ErrNotFound
 	}
-	return s.git(ctx, dir, nil, nil, args...)
+	if !isGitDir(dir) {
+		dir = refDir(Repo{Path: dir})
+	}
+	if dir == "" {
+		return nil, ErrNotFound
+	}
+	return s.git(ctx, dir, nil, nil, append([]string{"--git-dir=" + dir}, args...)...)
 }
 
 // gitAt is git in dir, which may be a work tree or a bare git directory (a
@@ -815,56 +919,21 @@ type refDeleteError struct {
 	err error
 }
 
-func (s *Service) deleteRef(ctx context.Context, dir, ref string) error {
-	_, err := s.refGit(ctx, dir, "update-ref", "-d", ref)
-	return err
-}
-
-// deleteRefs deletes refs in dir using a single `git update-ref --stdin -z`
-// transaction when possible. Duplicate refs are collapsed preserving order;
-// a single ref goes straight to deleteRef; on any batch failure (such as a
-// locked ref) it falls back to per-ref deleteRef so every unlocked ref is
-// still deleted and exact per-ref errors are returned.
-func (s *Service) deleteRefs(ctx context.Context, dir string, refs []string) []refDeleteError {
-	if len(refs) == 0 {
-		return nil
-	}
-	unique := make([]string, 0, len(refs))
-	seen := make(map[string]bool, len(refs))
-	canBatch := true
-	for _, ref := range refs {
-		if seen[ref] {
-			continue
-		}
-		seen[ref] = true
-		unique = append(unique, ref)
-		if ref == "" || strings.IndexByte(ref, 0) >= 0 {
-			canBatch = false
-		}
-	}
-	if len(unique) == 0 {
-		return nil
-	}
-	if len(unique) == 1 {
-		if err := s.deleteRef(ctx, dir, unique[0]); err != nil {
-			return []refDeleteError{{ref: unique[0], err: err}}
-		}
-		return nil
-	}
-	if canBatch {
+// deleteRefs uses the direct refs captured in the plan, including on
+// fallback when only some are locked. A new tip must survive either path.
+func (s *Service) deleteRefs(ctx context.Context, dir string, refs map[string]string) []refDeleteError {
+	if len(refs) > 1 {
 		var buf bytes.Buffer
-		for _, ref := range unique {
-			buf.WriteString("delete ")
-			buf.WriteString(ref)
-			buf.WriteString("\x00\x00")
+		for ref, oid := range refs {
+			fmt.Fprintf(&buf, "delete %s\x00%s\x00", ref, oid)
 		}
-		if _, err := s.gitAt(ctx, dir, nil, buf.Bytes(), "update-ref", "--stdin", "-z"); err == nil {
+		if _, err := s.git(ctx, dir, nil, buf.Bytes(), "--git-dir="+dir, "update-ref", "--no-deref", "--stdin", "-z"); err == nil {
 			return nil
 		}
 	}
 	var errs []refDeleteError
-	for _, ref := range unique {
-		if err := s.deleteRef(ctx, dir, ref); err != nil {
+	for ref, oid := range refs {
+		if _, err := s.git(ctx, dir, nil, nil, "--git-dir="+dir, "update-ref", "--no-deref", "-d", ref, oid); err != nil {
 			errs = append(errs, refDeleteError{ref: ref, err: err})
 		}
 	}
@@ -885,58 +954,67 @@ func (s *Service) listRefs(ctx context.Context, dir, wsID string) ([]string, err
 	return names, nil
 }
 
+const indexLockBusyReason = "index.lock 存在，另一个 git 操作正在进行"
+
 // seedIndex copies the user's real index bytes into the private temporary
-// index. `git add -A` then only has to hash paths whose stat cache changed,
-// instead of re-hashing the whole work tree. The real index is only read.
-// A missing index (new repository) or a concurrent writer leaves the private
-// index empty, which has the same snapshot semantics at a higher cost.
+// index. `git add -A` then only has to hash paths whose stat cache changed
+// and preserves out-of-cone sparse-checkout entries and force-tracked ignored
+// files that do not reappear from an empty index. The real index is only read.
+// A missing index (new repository) returns seedMissing; a concurrent index.lock
+// or read failure removes dest and returns seedSkipped so callers never trust
+// it for snap.Index or fall back to an empty private index silently.
 type seedResult int
 
 const (
 	seedCopied  seedResult = iota // dest is a byte copy of the real index
 	seedMissing                   // the repository has no index file
-	seedSkipped                   // locked or unreadable: dest is empty
+	seedSkipped                   // locked or unreadable: dest was not seeded
 )
 
 func seedIndex(gitDir, dest string) seedResult {
+	res, _ := seedIndexCause(gitDir, dest)
+	return res
+}
+
+func seedIndexCause(gitDir, dest string) (seedResult, error) {
 	if _, err := os.Lstat(filepath.Join(gitDir, "index.lock")); err == nil {
-		return seedSkipped // a writer owns it now; do not race a torn read
+		return seedSkipped, &busyError{Reason: indexLockBusyReason} // a writer owns it now; do not race a torn read
 	}
 	src, err := os.Open(filepath.Join(gitDir, "index"))
 	if errors.Is(err, os.ErrNotExist) {
-		return seedMissing
+		return seedMissing, nil
 	}
 	if err != nil {
-		return seedSkipped
+		return seedSkipped, err
 	}
 	defer src.Close()
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return seedSkipped
+		return seedSkipped, err
 	}
 	_, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil {
-		os.Remove(dest) // let git start from an empty index
-		return seedSkipped
+		os.Remove(dest)
+		return seedSkipped, errors.Join(copyErr, closeErr)
 	}
 	// A writer that took the lock while the bytes were copied may have
 	// renamed a new index in place; the copy is still one complete file,
 	// but only an unlocked index at the end proves nobody was mid-write.
 	if _, err := os.Lstat(filepath.Join(gitDir, "index.lock")); err == nil {
 		os.Remove(dest)
-		return seedSkipped
+		return seedSkipped, &busyError{Reason: indexLockBusyReason}
 	}
 	// git trusts an entry's stat data only when the entry is older than the
 	// index file; an entry written in the same timestamp tick as the index
 	// is "racily clean" and gets its content rehashed. A fresh copy would be
 	// newer than every entry and turn a same-size edit made in that tick
 	// into "unchanged", so the copy keeps the real index's mtime.
-	if keepIndexTime(src, dest) != nil {
+	if err := keepIndexTime(src, dest); err != nil {
 		os.Remove(dest)
-		return seedSkipped
+		return seedSkipped, err
 	}
-	return seedCopied
+	return seedCopied, nil
 }
 
 // keepIndexTime gives the copy dest the modification time of the index src

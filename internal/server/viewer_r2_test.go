@@ -8,20 +8,28 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 	"loom/internal/restore"
 )
 
-// Same in-process Unix frame fixture used by agent_input_test. No PTY,
-// daemon, wrapper or target command is started by this peer.
 func viewerR2Wire(t *testing.T, capable bool, answer func(ptyd.Request) ptyd.Response) *ptyd.Client {
+	t.Helper()
+	return viewerWirePeer(t, capable, func(conn net.Conn, req ptyd.Request) {
+		ptyd.WriteJSON(conn, answer(req))
+	})
+}
+
+// Accept real ptyd handshakes and allow the peer to keep streaming after attach.
+func viewerWirePeer(t *testing.T, capable bool, handle func(net.Conn, ptyd.Request)) *ptyd.Client {
 	t.Helper()
 	socket := fmt.Sprintf("@argo-viewer-r2-%d-%d", os.Getpid(), time.Now().UnixNano())
 	ln, err := net.Listen("unix", socket)
@@ -54,7 +62,7 @@ func viewerR2Wire(t *testing.T, capable bool, answer func(ptyd.Request) ptyd.Res
 				if json.Unmarshal(raw, &req) != nil {
 					return
 				}
-				ptyd.WriteJSON(conn, answer(req))
+				handle(conn, req)
 			}()
 		}
 	}()
@@ -80,8 +88,16 @@ func viewerR2Server(t *testing.T, f resumeOriginFixture, peer *ptyd.Client) *Ser
 }
 
 func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
-	for _, action := range []string{"new-agent", "resume", "session-fork", "agent-fork", "background"} {
-		t.Run(action, func(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		viewer bool
+	}{
+		{"new-agent", true}, {"resume", true}, {"resume", false},
+		{"session-fork", true}, {"session-fork", false},
+		{"agent-fork", true}, {"agent-fork", false},
+	} {
+		t.Run(fmt.Sprintf("%s/viewer=%t", tc.action, tc.viewer), func(t *testing.T) {
+			action, protected := tc.action, tc.viewer
 			f := newResumeOriginFixture(t, "codex")
 			creates := make(chan ptyd.Request, 2)
 			meta, _ := json.Marshal(agentMeta{Run: f.old.ID, Launch: f.old.LaunchID, Engine: "codex", Profile: f.old.Profile.Name})
@@ -108,8 +124,34 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 				}
 			})
 			s := viewerR2Server(t, f, peer)
-			body := map[string]any{"ws": f.old.WorkspaceID, "engine": "codex", "profile": f.old.Profile.Name, "awaitViewer": action != "background"}
-			if action == "session-fork" || action == "agent-fork" || action == "new-agent" {
+			if action == "agent-fork" {
+				// The source had a shell-local CODEX_HOME, unlike the server.
+				f.old.Profile.NativeHome = ""
+				t.Setenv("CODEX_HOME", t.TempDir())
+				if err := store.Write(f.old.ID, "manifest.json", f.old); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.fork(f.old.ID, forkRequest{}); err == nil || len(creates) != 0 {
+					t.Fatal("fork started before the source wrapper")
+				}
+				file, err := os.Open(f.old.Transcript)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				rt := model.Runtime{LaunchID: f.old.LaunchID, PID: os.Getpid(), ProcessStart: providers.ProcessStart(os.Getpid())}
+				if err := store.Write(f.old.ID, "runtime.json", rt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.HasSuffix(action, "-fork") {
+				s.LoginEnv = func() ([]string, error) { return []string{"CODEX_HOME=/different-home"}, nil }
+			}
+			body := map[string]any{"ws": f.old.WorkspaceID, "engine": "codex", "profile": f.old.Profile.Name, "awaitViewer": protected}
+			if action == "new-agent" {
+				body["display"] = json.RawMessage(viewerDisplayJSON)
+			}
+			if action != "resume" {
 				body["prompt"] = "keep this fork instruction"
 				body["cwd"] = f.old.CWD
 			}
@@ -134,9 +176,15 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("no creation request")
 			}
-			protected := action != "background"
 			if (req.Op == "create-await-viewer") != protected {
 				t.Fatalf("unprotected creation: %+v", req)
+			}
+			if action == "new-agent" {
+				if got, err := json.Marshal(req.Spec.Display); err != nil || string(got) != viewerDisplayJSON {
+					t.Fatalf("protected launch display = %s, err=%v", got, err)
+				}
+			} else if req.Spec.Display != nil {
+				t.Fatal("unexpected display on resume or fork")
 			}
 			if strings.Contains(strings.Join(req.Spec.Command, " "), "--await-viewer") != protected {
 				t.Fatal("wrapper intent lost", req.Spec.Command)
@@ -146,18 +194,35 @@ func TestViewerR2PageResumeAndForkReachStrictCreate(t *testing.T) {
 			if agent.Run == "" || agent.Launch == "" {
 				t.Fatal("creation lost launch identity")
 			}
-			if action == "session-fork" || action == "agent-fork" || action == "new-agent" {
+			if strings.HasSuffix(action, "-fork") {
+				if !strings.HasSuffix(strings.Join(req.Spec.Command, " "), "fork "+f.old.RootSessionID) ||
+					!slices.Contains(req.Spec.Env, "CODEX_HOME="+f.old.NativeHome) || slices.Contains(req.Spec.Env, "CODEX_HOME=/different-home") {
+					t.Fatal("Codex fork lost its selected home or thread")
+				}
+			}
+			if action != "resume" {
 				s.bg.Wait()
 				var saved queueDoc
-				if err := store.Read(agent.Run, "queue.json", &saved); err != nil {
+				if err := store.Read(agent.Run, queueFileName, &saved); err != nil {
 					t.Fatal(err)
 				}
 				if len(saved.Items) != 1 || saved.Items[0].Text != "keep this fork instruction" || !saved.Items[0].Submit {
 					t.Fatalf("lost first message after startup failure: %+v", saved)
 				}
+				it := saved.Items[0]
+				if it.ID != openingPromptID(agent.Run) || action != "new-agent" && it.Source != "fork" {
+					t.Fatalf("unexpected opening ID or source: %q %q", it.ID, it.Source)
+				}
 				q := s.queue.runs[agent.Run]
-				if q != nil && !q.starting {
+				if q == nil || !q.starting || !q.startWaitDone {
 					t.Fatal("failed launch released first message")
+				}
+			}
+			if action == "agent-fork" {
+				// /new was submitted, but the old rollout is still the only open file.
+				s.queue.runs[f.old.ID] = &runQueue{loaded: true, doc: queueDoc{CodexClear: &codexClear{Session: f.old.RootSessionID, Launch: f.old.LaunchID}}}
+				if _, err := s.fork(f.old.ID, forkRequest{}); err == nil || len(creates) != 0 {
+					t.Fatal("fork started on the cleared thread")
 				}
 			}
 		})

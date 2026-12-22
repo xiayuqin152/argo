@@ -278,6 +278,17 @@ func TestNativeHistorySourcesRequireTrustedResumeScope(t *testing.T) {
 			if !reflect.DeepEqual(got, want) && !(len(got) == 0 && len(want) == 0) {
 				t.Fatalf("source scope: got %+v, want %+v", got, want)
 			}
+			if tc.want {
+				// A wrapper can resume the same ID in another home. Team
+				// membership stays put, the current conversation changes.
+				other := providers.Binding{SessionID: m.RootSessionID, Transcript: filepath.Join(t.TempDir(), "sessions", "rollout-one.jsonl")}
+				if err := store.Write(m.ID, "binding.json", other); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := e.s.queue.nativeHistorySources(t.Context(), m.ID); err != nil || len(got) != 0 {
+					t.Fatalf("previous home's handoff followed a rebound thread: %+v, %v", got, err)
+				}
+			}
 		})
 	}
 }
@@ -293,6 +304,21 @@ func TestPTYHistorySourcesRequireRecordedScope(t *testing.T) {
 	}{
 		{"trusted", func(*model.Manifest, *model.Manifest, *queueItem) {}, true},
 		{"historical-team", func(_, m *model.Manifest, _ *queueItem) { m.TeamID = "" }, true},
+		{"recorded-other-home", func(_, m *model.Manifest, it *queueItem) { it.targetHome = m.NativeHome + "-other" }, false},
+		{"recorded-different-team", func(old, m *model.Manifest, it *queueItem) {
+			it.targetHome = m.NativeHome
+			old.NativeHome += "-other"
+		}, false},
+		{"recorded-at-input", func(old, m *model.Manifest, it *queueItem) {
+			it.targetHome, old.NativeHome = m.NativeHome, ""
+		}, true},
+		{"pending-with-home", func(_, m *model.Manifest, it *queueItem) {
+			it.targetHome, it.DeliveryUnknown = m.NativeHome, ""
+		}, false},
+		{"unrecorded-current-home", func(_, m *model.Manifest, it *queueItem) {
+			it.targetHome = m.NativeHome
+			m.NativeHome, m.Transcript = "", ""
+		}, false},
 		{"different-session", func(_, m *model.Manifest, _ *queueItem) { m.RootSessionID = "other" }, false},
 		{"different-workspace", func(_, m *model.Manifest, _ *queueItem) { m.WorkspaceID = "other" }, false},
 		{"different-engine", func(_, m *model.Manifest, _ *queueItem) { m.Profile.Engine = "codex" }, false},

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"loom/internal/ptyd"
 	"loom/internal/server"
 	"loom/internal/statefile"
+	"loom/internal/supervise"
 )
 
 func init() {
@@ -51,6 +54,9 @@ func stateCommand(args []string, stdout io.Writer) error {
 		if len(args) != 1 {
 			return usageError(errors.New(stateUsage))
 		}
+		if err := requireOperatorCLI("argo state backup", false, "备份状态目录属于主机运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
 		s, err := statefile.TakeSnapshot(d, statefile.ReasonManual, buildLabel(), false)
 		if err != nil {
 			return err
@@ -72,13 +78,26 @@ func stateCommand(args []string, stdout io.Writer) error {
 		if f.NArg() != 0 {
 			return usageError(errors.New(stateUsage))
 		}
+		if err := requireOperatorCLI("argo state restore", false, "恢复状态目录属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+			return err
+		}
+		// Keep both the direct serve and a supervisor in restart backoff
+		// out until the last restored file is in place.
+		launch, err := lockLaunch()
+		if err != nil {
+			return err
+		}
+		defer launch.Close()
+		d.State = filepath.Dir(launch.Name())
 		when, err := parseAt(d, *at)
 		if err != nil {
 			return usageError(err)
 		}
-		if serveRunning() {
-			return errors.New("argo serve 正在运行，它会用内存里的状态覆盖恢复的文件；先执行 argo stop（终端留在 ptyd 里继续运行），恢复后再启动")
+		unlock, err := lockIdleServe()
+		if err != nil {
+			return fmt.Errorf("无法确认服务与看护进程均已停止，拒绝恢复：%w；若在运行，请先执行 argo stop（终端留在 ptyd 里继续运行），恢复后再启动", err)
 		}
+		defer unlock()
 		res, err := statefile.Restore(d, class, when, buildLabel(), statefile.RestoreOptions{Only: *only, IncludeDeleted: *withDeleted})
 		if err != nil {
 			return err
@@ -184,11 +203,7 @@ func admitUpgrade(t preflight.Target, confirm string) error {
 	if err != nil {
 		return err
 	}
-	r, err := preflight.Check(e, t)
-	if err != nil {
-		return fmt.Errorf("升级预检失败：%w", err)
-	}
-	if err := r.Err(t, confirm); err != nil {
+	if err := checkUpgrade(e, t, confirm); err != nil {
 		return err
 	}
 	if _, err := statefile.TakeSnapshot(e.Dirs, statefile.ReasonPreUpgrade, buildLabel()+"→"+t.Version+"-"+t.Commit, false); err != nil {
@@ -226,19 +241,26 @@ func hourlySnapshots(stop <-chan struct{}) {
 // files prev cannot read go back to their pre-upgrade copies before prev
 // starts again (the new build's files were copied aside just before). prev
 // declares what it reads; a build without a declaration reads each kind's
-// Legacy version.
-func rollbackPutBack(prev string) string {
+// Legacy version. A failed probe tells us nothing about that version.
+func rollbackPutBack(prev string, image os.FileInfo) (string, error) {
+	// An install can move or replace the file during backup or the probe.
+	if err := supervise.CheckRollbackBinary(prev, image); err != nil {
+		return "", err
+	}
+	t, err := preflight.Probe(prev)
+	if err != nil {
+		return "", fmt.Errorf("%s version --json 失败：%w", prev, err)
+	}
+	if err := supervise.CheckRollbackBinary(prev, image); err != nil {
+		return "", err
+	}
 	d, err := statefile.DefaultDirs()
 	if err != nil {
-		return "；没能检查旧版本能否读现有状态：" + err.Error()
+		return "", err
 	}
-	var target map[string]statefile.Range
-	if t, err := preflight.Probe(prev); err == nil {
-		target = t.State
-	}
-	put, failed, err := statefile.PutBack(d, target)
+	put, failed, err := statefile.PutBack(d, t.State)
 	if err != nil {
-		return "；没能检查旧版本能否读现有状态：" + err.Error()
+		return "", fmt.Errorf("没能检查旧版本能否读现有状态：%w", err)
 	}
 	var note string
 	if len(put) > 0 {
@@ -247,7 +269,7 @@ func rollbackPutBack(prev string) string {
 	if len(failed) > 0 {
 		note += fmt.Sprintf("；%d 个状态文件旧版本读不了、也没有旧副本可换：%s", len(failed), strings.Join(failed, "；"))
 	}
-	return note
+	return note, nil
 }
 
 // handoverPreflight is the supervisor's check before it starts the binary
@@ -262,9 +284,13 @@ func handoverPreflight(exe, confirm string) error {
 	if err != nil {
 		return err
 	}
+	return checkUpgrade(e, t, confirm)
+}
+
+func checkUpgrade(e preflight.Env, t preflight.Target, confirm string) error {
 	r, err := preflight.Check(e, t)
 	if err != nil {
-		return err
+		return fmt.Errorf("升级预检失败：%w", err)
 	}
 	return r.Err(t, confirm)
 }

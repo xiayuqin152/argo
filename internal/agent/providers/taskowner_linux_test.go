@@ -87,7 +87,18 @@ func TestTaskRealRunnerDeathPrivate(t *testing.T) {
 	runner.Env = append(os.Environ(), "LOOM_TASK_TEST_RUNNER=1")
 	runner.Stdout, runner.Stderr = os.Stdout, os.Stderr
 	runner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := runner.Start(); err != nil {
+	if err := withTaskLock("real-runner", func() error {
+		if err := runner.Start(); err != nil {
+			return err
+		}
+		cur, err := ReadTask("real-runner")
+		if err != nil {
+			return err
+		}
+		cur.RunnerPID = runner.Process.Pid
+		cur.RunnerStart = ProcessStart(cur.RunnerPID)
+		return writeTask(cur)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	runnerID, ok := procid.Stat(runner.Process.Pid)

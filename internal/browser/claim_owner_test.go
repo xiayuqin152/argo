@@ -402,3 +402,105 @@ func TestUIURLClaimOnAShellWithoutTokensFallsBackToTheURL(t *testing.T) {
 		t.Fatalf("wait returned %q, want %s", id, tab.ID)
 	}
 }
+
+// Concurrent open + ExpectURL/adopt for a fresh caller (both new group creation
+// and empty pane group takeover) must bind to a single group for c.key(), keep
+// the opened tab immediately drivable, and persist a catalog that reloads cleanly.
+func TestConcurrentOpenAndUIURLClaimAdoptReuseSingleGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		usePane bool
+	}{
+		{name: "new_group", usePane: false},
+		{name: "empty_pane_takeover", usePane: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f := sessionBrowser(t)
+			currentShell(t, e, f)
+			c := Caller{WS: "w1", Run: "r1", Terminal: "term1"}
+
+			paneID := ""
+			if tc.usePane {
+				paneID = paneGroup(t, e).ID
+			}
+
+			openArgs, _ := json.Marshal(map[string]any{"url": "https://open.example/"})
+			openCh := e.doAsync(c, Params{Op: "open", Args: openArgs})
+			openCmd := f.nextCommand()
+			if openCmd.Op != "open" {
+				t.Fatalf("expected open command, got %+v", openCmd)
+			}
+
+			// While Hub.open is awaiting the host reply without h.mu, a `ui url`
+			// claim adoption binds a group for the same caller.
+			adopted := claimAdopt(t, e, f, c, "https://claim.example/", paneID)
+			if tc.usePane && adopted.Group != paneID {
+				t.Fatalf("expected empty pane group %s to be taken over, got %+v", paneID, adopted)
+			}
+
+			replySessionPage(f, openCmd)
+			res := <-openCh
+			if res.err != nil {
+				t.Fatalf("open failed after concurrent adopt: %v", res.err)
+			}
+			opened := res.v.(map[string]any)["tab"].(Tab)
+			if opened.Group != adopted.Group {
+				t.Fatalf("opened tab group %q != adopted group %q (opened=%+v adopted=%+v)", opened.Group, adopted.Group, opened, adopted)
+			}
+
+			e.h.mu.Lock()
+			var matched []Group
+			for _, g := range e.h.state.Groups {
+				if g.Session == c.key() {
+					matched = append(matched, g)
+				}
+			}
+			cur := e.h.state.Current[c.key()]
+			openedInState := e.h.findLocked(opened.ID)
+			adoptedInState := e.h.findLocked(adopted.ID)
+			e.h.mu.Unlock()
+			if len(matched) != 1 {
+				t.Fatalf("expected exactly 1 group for %s, got %d: %+v", c.key(), len(matched), matched)
+			}
+			if matched[0].ID != adopted.Group || matched[0].Terminal != c.Terminal || matched[0].Current != opened.ID || cur != opened.ID {
+				t.Fatalf("canonical group/current mismatch: group=%+v cur=%q opened=%s", matched[0], cur, opened.ID)
+			}
+			if openedInState == nil || adoptedInState == nil || openedInState.Group != adopted.Group || adoptedInState.Group != adopted.Group {
+				t.Fatalf("tabs mismatch: opened=%+v adopted=%+v", openedInState, adoptedInState)
+			}
+
+			// Immediate use and snapshot access on the opened tab (and use on the
+			// adopted tab) must succeed without returning forbidden.
+			if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: opened.ID}); err != nil {
+				t.Fatalf("use opened tab: %v", err)
+			}
+			snapCh := e.doAsync(c, Params{Op: "snapshot", Tab: opened.ID})
+			snapCmd := f.nextCommand()
+			if snapCmd.Op != "snapshot" || messageTabID(snapCmd.Tab) != opened.ID {
+				t.Fatalf("expected snapshot on %s, got %+v", opened.ID, snapCmd)
+			}
+			f.reply(f.commandID(snapCmd), map[string]any{"snapshot": "ok"})
+			if r := <-snapCh; r.err != nil {
+				t.Fatalf("snapshot opened tab: %v", r.err)
+			}
+			if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: adopted.ID}); err != nil {
+				t.Fatalf("use adopted tab: %v", err)
+			}
+
+			// Persisted tabs.json must reload cleanly without invalidCatalog.
+			cat, err := loadCatalog(e.dir)
+			if err != nil {
+				t.Fatalf("loadCatalog failed: %v", err)
+			}
+			sessionGroups := 0
+			for _, g := range cat.Groups {
+				if g.Session == c.key() {
+					sessionGroups++
+				}
+			}
+			if sessionGroups != 1 {
+				t.Fatalf("reloaded catalog has %d groups for %s, want 1: %+v", sessionGroups, c.key(), cat.Groups)
+			}
+		})
+	}
+}

@@ -130,6 +130,79 @@ func TestProjectRootRemovalPlanAndRemove(t *testing.T) {
 	}
 }
 
+func TestProjectRootRemovalPrefersRegisteredPathAfterSymlinkChange(t *testing.T) {
+	base := t.TempDir()
+	a, b, c := filepath.Join(base, "a"), filepath.Join(base, "b"), filepath.Join(base, "c")
+	for _, dir := range []string{a, b, c} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storePath := filepath.Join(base, "workspaces.json")
+	s := OpenAt(storePath)
+	p, w, err := s.CreateProject("项目", c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddProjectRoots(p.ID, []string{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	// Put a third root first so an erroneous default switch is observable.
+	if _, err := s.UpdateProject(p.ID, nil, &a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(w.ID, nil, &[]string{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, a); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(b, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := s.ProjectRootRemovalPlan(p.ID, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Path != b || plan.Context != "root:"+b {
+		t.Fatalf("plan selected the wrong registration: got %q (%q), want %q", plan.Path, plan.Context, b)
+	}
+	if plan.DefaultPath != a || plan.NextDefaultPath != a {
+		t.Fatalf("plan changed the default: %q -> %q, want %q", plan.DefaultPath, plan.NextDefaultPath, a)
+	}
+	if len(plan.Workspaces) != 1 || plan.Workspaces[0].ID != w.ID || !reflect.DeepEqual(plan.Workspaces[0].Focus, []string{a}) {
+		t.Fatalf("focus plan: %+v", plan.Workspaces)
+	}
+
+	before, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ProjectRootRemovalPlan(p.ID, alias); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "多个登记目录") {
+		t.Fatalf("ambiguous alias plan error: %v", err)
+	}
+	if _, err := s.RemoveProjectRoot(p.ID, alias, plan.Revision); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "多个登记目录") {
+		t.Fatalf("ambiguous alias removal error: %v", err)
+	}
+	if after, err := os.ReadFile(storePath); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("ambiguous alias changed the Store: %v", err)
+	}
+
+	removed, err := s.RemoveProjectRoot(p.ID, b+string(filepath.Separator), plan.Revision)
+	if err != nil || removed.Path != a || len(removed.Roots) != 2 || removed.Roots[0].Path != c || removed.Roots[1].Path != a {
+		t.Fatalf("Project after removing B: %+v, %v", removed, err)
+	}
+	got, err := s.Get(w.ID)
+	if err != nil || got.Path != a || !reflect.DeepEqual(got.Focus, []string{a}) {
+		t.Fatalf("Workspace after removing B: %+v, %v", got, err)
+	}
+}
+
 func TestProjectRootRemovalPlanRetainsSeparatelyRegisteredNestedTask(t *testing.T) {
 	base := t.TempDir()
 	main, other, nested := filepath.Join(base, "main"), filepath.Join(base, "other"), filepath.Join(base, "main", "worktrees", "nested")
@@ -149,13 +222,15 @@ func TestProjectRootRemovalPlanRetainsSeparatelyRegisteredNestedTask(t *testing.
 	if _, _, err := s.AddProjectRoot(p.ID, nested); err != nil {
 		t.Fatal(err)
 	}
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.Projects[0].Roots[2].Kind = "worktree"
 	f.Projects[0].Roots[2].Worktree = "nested"
-	if err := s.write(f); err != nil {
+	err = s.write(f)
+	unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	plan, err := s.ProjectRootRemovalPlan(p.ID, main)

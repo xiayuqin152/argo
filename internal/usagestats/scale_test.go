@@ -76,7 +76,12 @@ func TestUsageScanScale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state[path] = &fileState{Engine: engine, Home: filepath.Dir(dir), Offset: info.Size(), Size: info.Size(), MTime: info.ModTime()}
+		head, err := prefixHash(path, headBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state[path] = &fileState{Path: path, Engine: engine, Label: engineLabel(engine), Home: filepath.Join(base, engine),
+			Identity: identityOf(info), Head: head, Offset: info.Size(), Size: info.Size(), MTime: info.ModTime()}
 		return path
 	}
 	for i := 0; i < 348; i++ {
