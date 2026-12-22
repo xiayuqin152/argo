@@ -148,9 +148,12 @@ test('loom-dark.js registers privileged native fetch on both DarkReader.setFetch
   assert.equal(css2, '.card { background: #fff; }');
   assert.equal(nativeCalls.length, 1, 'concurrent identical CSS fetches are coalesced');
 
-  // Cross-origin image via Plugins.fetch as data-url
-  const img = await DarkReader.Plugins.fetch({ url: 'https://cdn.example.com/bg.png', responseType: 'data-url' });
-  assert.equal(img, 'data:image/png;base64,AA==');
+  // Cross-origin image data-url fetches are disabled without invoking native argoDarkFetch
+  await assert.rejects(
+    DarkReader.Plugins.fetch({ url: 'https://cdn.example.com/bg.png', responseType: 'data-url' }),
+    /image data-url fetch disabled/
+  );
+  assert.equal(nativeCalls.length, 1, 'disabled data-url fetch must not call native handler');
 
   // Fallback setFetchMethod also returns a valid Response backed by native handler
   const resp = await registeredFetchMethod('https://cdn.example.com/other.css');

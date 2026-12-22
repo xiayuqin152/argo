@@ -610,8 +610,11 @@ final class BrowserDarkModeWiringTests: XCTestCase {
         let statusCheck = try XCTUnwrap(didReceive.range(of: "guard (200...299).contains(http.statusCode)"))
         XCTAssertLessThan(failureCheck.lowerBound, statusCheck.lowerBound, "blocked redirect failure must not be overwritten by 3xx status")
 
+        XCTAssertTrue(fetch.contains("guard rawType == \"text\" else"), "controller restricts cross-origin fetch relay to text stylesheets only")
+        XCTAssertFalse(fetch.contains("\"data-url\""), "controller rejects data-url image/font proxying")
+
         let complete = try LoomSource.slice(dark, from: "didCompleteWithError error: Error?", to: "\n}\n")
-        XCTAssertTrue(complete.contains("bytes.base64EncodedString()"), "encoding runs inside DarkFetchTask off @MainActor")
+        XCTAssertFalse(complete.contains("bytes.base64EncodedString()"), "data-url base64 encoding path is removed")
         XCTAssertTrue(dark.contains("BrowserDarkFetchCache<[String: Any]>(mode: PerformanceModeCenter.shared.mode)"))
         XCTAssertTrue(dark.contains("fetchCache.apply(mode: mode, now: DispatchTime.now().uptimeNanoseconds)"))
     }

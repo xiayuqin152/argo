@@ -337,6 +337,19 @@ public final class BrowserGate {
         try checkBody()
     }
 
+    /// Remaining seconds until `deadline`, capped at `maxSeconds`.
+    /// Returns `maxSeconds` when no deadline is set, or `0` once expired.
+    public func remainingSeconds(
+        cap maxSeconds: TimeInterval,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> TimeInterval {
+        guard maxSeconds > 0 else { return 0 }
+        guard let deadline else { return maxSeconds }
+        guard deadline > now else { return 0 }
+        let remaining = Double(deadline - now) / 1_000_000_000
+        return min(maxSeconds, remaining)
+    }
+
     @MainActor
     public func sleep(_ nanos: UInt64) async throws {
         try check()

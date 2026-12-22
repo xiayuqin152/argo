@@ -102,6 +102,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var provisional: [String: LoomBrowserView] = [:]
     private var ephemeralCaptures: [ObjectIdentifier: LoomBrowserView] = [:]
     private var ephemeralDelegates: [ObjectIdentifier: OffscreenCaptureDelegate] = [:]
+    private var ephemeralSources: [ObjectIdentifier: String] = [:]
     private var pendingOpens = BrowserPendingOpens()
     private var panes = BrowserPaneModel()
     /// Argo's page (re)load owes the Web side one re-send of every tab's zoom; the
@@ -111,7 +112,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     var visiblePaneCount: Int { panes.panes.count }
 
     struct VisibleBrowserSurface {
-        let view: LoomBrowserView
+        weak var view: LoomBrowserView?
         let frameInContainer: NSRect
         let overlayHolesInView: [CGRect]
         let viewHeight: CGFloat
@@ -201,6 +202,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Provisional popups closed via `webViewDidClose(_:)` before `adopted` or
     /// `adoptError` arrived.
     private var closedProvisionals = BrowserClosedProvisionals()
+    private var popupRateGate = BrowserPopupRateGate()
     private var groupClosures = BrowserGroupClosures()
     private var groupCloseTimeouts: [String: Task<Void, Never>] = [:]
     private enum TrackedUIOutcome {
@@ -282,6 +284,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private var sleepTimer: Timer?
     private var sleepCovers: [String: BrowserSnapshotView] = [:]
     private let sleepSettings = BrowserSleepSettings()
+    /// Tabs evicted by `BrowserMemoryWatchdog` for exceeding the hard 3.5 GB
+    /// WebContent footprint ceiling. Suppressed from crash auto-reload and
+    /// passive view recreation until the user or Agent explicitly retries/navigates.
+    private var memoryEvicted: Set<String> = []
+    private var memoryWatchdogTimer: Timer?
+    private var memoryPressureObserver: NSObjectProtocol?
     private let darkMode = BrowserDarkModeController()
     private let externalApps = BrowserExternalAppStore()
     private var externalAppDeduper = BrowserExternalAppDeduper()
@@ -549,6 +557,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         installLifecycleObservers()
         syncSleepTimer()
+        startMemoryWatchdog()
     }
 
     private func syncSleepTimer() {
@@ -652,15 +661,22 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         lastHostPushed = nil
         takeoverTimer?.invalidate(); takeoverTimer = nil
         sleepTimer?.invalidate(); sleepTimer = nil
+        memoryWatchdogTimer?.invalidate(); memoryWatchdogTimer = nil
+        if let memoryPressureObserver { NotificationCenter.default.removeObserver(memoryPressureObserver) }
+        memoryPressureObserver = nil
         BrowserAgentAccess.shared.stopListening(self)
         for observer in lifecycleObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         lifecycleObservers = []
-        for view in views.values { drop(view) }
-        for view in provisional.values { drop(view) }
-        for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
+        let liveViews = Array(views.values)
+        let provisionalViews = Array(provisional.values)
         views.removeAll(); provisional.removeAll()
+        for view in liveViews { drop(view) }
+        for view in provisionalViews { drop(view) }
+        for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
         closedProvisionals.clearAll()
-        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
+        popupRateGate.clearAll()
+        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll(); ephemeralSources.removeAll()
+        memoryEvicted.removeAll()
         for id in Array(sleepBook.sleeping) { forgetTabState(id) }
         sleepBook = BrowserSleepBook()
         for cover in sleepCovers.values { cover.removeFromSuperview() }
@@ -725,6 +741,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
             lifecycleObservers.append(observer)
         }
+        memoryPressureObserver = NotificationCenter.default.addObserver(
+            forName: MemoryPressureCenter.watchdogPressureNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let level = (note.userInfo?["level"] as? MemoryPressureLevel) ?? .warning
+            MainActor.assumeIsolated {
+                self?.checkMemoryWatchdog(pressure: level)
+            }
+        }
     }
 
     // MARK: Catalog
@@ -776,6 +802,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for id in Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys).union(uploadReservations.tabs)
         where (!incoming.contains(id) && !pendingOpens.contains(id) || groupClosures.contains(id)) && views[id] == nil {
             forgetTabState(id)
+        }
+        for id in Array(memoryEvicted) where !incoming.contains(id) || groupClosures.contains(id) {
+            memoryEvicted.remove(id)
         }
         var merged: [BrowserTab] = []
         merged.reserveCapacity(next.tabs.count)
@@ -944,11 +973,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         _ = grantPrompts.removeAll()
         updateGrantBanner()
         invalidateGrantPrompts()
-        for view in provisional.values { drop(view) }
+        let provisionalViews = Array(provisional.values)
         provisional.removeAll()
+        for view in provisionalViews { drop(view) }
         closedProvisionals.clearAll()
+        popupRateGate.clearAll()
         for view in Array(ephemeralCaptures.values) { releaseOffscreenCaptureView(view) }
-        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll()
+        ephemeralCaptures.removeAll(); ephemeralDelegates.removeAll(); ephemeralSources.removeAll()
         abandonUncommitted()
         pendingClose.removeAll()
         pendingUI.removeAll()
@@ -986,6 +1017,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for tab in catalog.tabs {
             if history.hasEntries(tab.id) { pushHistory(tab.id) }
             if assistance.request(tab.id) != nil { pushAssistance(tab.id) }
+            if memoryEvicted.contains(tab.id) {
+                pushEvent(BrowserFrames.loadError(tab: tab.id, ws: tab.ws, url: tab.url,
+                                                  message: BrowserMemoryWatchdog.evictionLoadError))
+            }
         }
         for view in views.values { pushZoom(view) }
         // These zoom events arrive before the page knows its workspace and are dropped.
@@ -1014,7 +1049,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func configuration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences.isElementFullscreenEnabled = true
         // B-06: 「检查元素」 in the context menu and a docked Web Inspector.
         // Popups get this configuration (and its preferences) back from WebKit.
@@ -1046,14 +1081,19 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
               token.count == 24, token.allSatisfy(\.isHexDigit) else { return }
         if type == "gone" {
             view.frames.gone(token: token)
+            view.frameInfos.removeValue(forKey: token)
             return
         }
         guard type == "frame" else { return }
         let number = { (key: String) in max(0, min(100_000, (body[key] as? NSNumber)?.doubleValue ?? 0)) }
+        let previousMain = view.frames.mainToken
         view.frames.report(token: token, isMain: message.frameInfo.isMainFrame,
                            url: String((body["url"] as? String ?? "").prefix(4096)),
                            path: (body["path"] as? [NSNumber])?.prefix(64).map(\.intValue),
                            width: number("width"), height: number("height"))
+        if message.frameInfo.isMainFrame && token != previousMain {
+            view.frameInfos = view.frameInfos.filter { view.frames.docs[$0.key]?.alive == true }
+        }
         view.frameInfos[token] = message.frameInfo
         if let demo, demo.tab == view.tabID, !demoStopping {
             Task { @MainActor [weak self] in
@@ -1124,6 +1164,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func webView(for id: String, load: Bool = true) -> LoomBrowserView? {
         guard !groupClosures.contains(id), !pendingClose.contains(id) else { return nil }
         if let view = views[id] { return view }
+        guard !memoryEvicted.contains(id) else { return nil }
         guard !closed, let tab = catalog.tab(id) else { return nil }
         let view = makeView(tabID: id)
         views[id] = view
@@ -1144,6 +1185,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             }
         }
         if load { loadInitial(view, tab: tab, url: woken?.url) }
+        if panes.shownPane(for: id, ws: tab.ws) != nil { layout() }
         return view
     }
 
@@ -1166,12 +1208,21 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Never registered in `views`, `provisional`, `catalog`, `sleepBook`, or
     /// KVO `observers`, and never runs `scheduleFit`, so the user's visible
     /// split-pane tab stays untouched.
-    func makeOffscreenCaptureView(size: CGSize) throws -> LoomBrowserView {
+    func makeOffscreenCaptureView(size: CGSize, sourceTab: String? = nil) throws -> LoomBrowserView {
         guard !closed else { throw BrowserError.hostNotReady }
         if let networkError = networkSetupError {
             throw BrowserError("blocked_egress", networkError)
         }
         guard let container else { throw BrowserError.hostNotReady }
+        let activeForSource = sourceTab.map { tab in
+            ephemeralSources.values.filter { $0 == tab }.count
+        } ?? 0
+        if let refusal = BrowserOffscreenCaptureLimit.refusal(
+            activeTotal: ephemeralCaptures.count,
+            activeForSourceTab: activeForSource
+        ) {
+            throw refusal
+        }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -1193,6 +1244,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let key = ObjectIdentifier(view)
         ephemeralCaptures[key] = view
         ephemeralDelegates[key] = delegate
+        if let sourceTab, !sourceTab.isEmpty {
+            ephemeralSources[key] = sourceTab
+        }
         container.addSubview(view, positioned: .below, relativeTo: page)
         return view
     }
@@ -1201,16 +1255,37 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let key = ObjectIdentifier(view)
         guard ephemeralCaptures.removeValue(forKey: key) != nil else { return }
         ephemeralDelegates.removeValue(forKey: key)
+        ephemeralSources.removeValue(forKey: key)
+        let pid = view.webProcessPID()
+        let expectedStart = BrowserProcessMemory.processStartTime(pid: pid)
         view.onOffscreenTerminate = nil
+        view.frameInfos.removeAll()
+        view.quote = nil
         view.stopLoading()
-        view.configuration.userContentController.removeScriptMessageHandler(forName: BrowserFrameRelay.name, contentWorld: Self.agentWorld)
+        let content = view.configuration.userContentController
+        content.removeScriptMessageHandler(forName: BrowserFrameRelay.name, contentWorld: Self.agentWorld)
+        content.removeAllScriptMessageHandlers()
+        content.removeAllUserScripts()
         view.navigationDelegate = nil
         view.uiDelegate = nil
+        let unsharedPID = pid > 1 && !isWebProcessPIDShared(pid, excluding: view)
+        if unsharedPID {
+            view.killWebProcess()
+        }
+        if !view.closeWebPage() {
+            view.loadHTMLString("", baseURL: nil)
+        }
+        if unsharedPID {
+            scheduleForceKillWebProcess(pid: pid, expectedStart: expectedStart)
+        }
         view.removeFromSuperview()
     }
 
     private func drop(_ view: LoomBrowserView) {
         yieldKeyboard(of: view, pageFocus: true)
+        memoryEvicted.remove(view.tabID)
+        let ownedCaptures = ephemeralSources.compactMap { $0.value == view.tabID ? ephemeralCaptures[$0.key] : nil }
+        for capture in ownedCaptures { releaseOffscreenCaptureView(capture) }
         let hadHistory = history.hasEntries(view.tabID)
         history.clear(view.tabID)
         if hadHistory { pushHistory(view.tabID) }
@@ -1232,6 +1307,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         removeUploadDirs(for: view.tabID)
         actors.forget(view.tabID)
         crashNotes.forget(view.tabID)
+        popupRateGate.forget(view.tabID)
         stateCoalescer.forget(tab: view.tabID)
         sleepBook.forget(view.tabID)
         syncSleepTimer()
@@ -1241,6 +1317,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// What goes with the view itself; the tab's history, recordings and
     /// Agent bookkeeping stay. A sleeping tab (FT65-02) loses only this.
     private func release(_ view: LoomBrowserView) {
+        let pid = view.webProcessPID()
+        let expectedStart = BrowserProcessMemory.processStartTime(pid: pid)
         yieldKeyboard(of: view, pageFocus: true)
         view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
@@ -1248,7 +1326,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         while view.reveal.active { releaseRender(view) }
         view.overlayHoles = []
         sleepCovers.removeValue(forKey: view.tabID)?.removeFromSuperview()
-        setObserving(view, false)
+        setObserving(view, false, closing: true)
         stateTrailing.removeValue(forKey: view.tabID)?.cancel()
         view.observers = []
         view.fitTask?.cancel()
@@ -1260,9 +1338,30 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         view.reloading = false
         view.restoredLoad = false
         view.fitCoordinator.cancelled()
-        view.stopLoading()
+        view.frameInfos.removeAll()
+        view.quote = nil
+        cueBoxes.removeValue(forKey: view.tabID)?.removeFromSuperview()
+        cueGenerations.forget(view.tabID)
+        let content = view.configuration.userContentController
+        let contentShared = views.values.contains { $0 !== view && $0.configuration.userContentController === content }
+            || provisional.values.contains { $0 !== view && $0.configuration.userContentController === content }
+        if !contentShared {
+            content.removeAllScriptMessageHandlers()
+            content.removeAllUserScripts()
+        }
         view.navigationDelegate = nil
         view.uiDelegate = nil
+        view.stopLoading()
+        let unsharedPID = pid > 1 && !isWebProcessPIDShared(pid, excluding: view)
+        if unsharedPID {
+            view.killWebProcess()
+        }
+        if !view.closeWebPage() {
+            view.loadHTMLString("", baseURL: nil)
+        }
+        if unsharedPID {
+            scheduleForceKillWebProcess(pid: pid, expectedStart: expectedStart)
+        }
         view.previewSurface?.removeFromSuperview()
         view.removeFromSuperview()
     }
@@ -1274,6 +1373,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// Removes non-view bookkeeping and staged upload directories for a tab
     /// that has no live `WKWebView` (sleeping tab closed/evicted or group/host teardown).
     private func forgetTabState(_ id: String) {
+        memoryEvicted.remove(id)
+        popupRateGate.forget(id)
+        let ownedCaptures = ephemeralSources.compactMap { $0.value == id ? ephemeralCaptures[$0.key] : nil }
+        for capture in ownedCaptures { releaseOffscreenCaptureView(capture) }
+        cueBoxes.removeValue(forKey: id)?.removeFromSuperview()
+        cueGenerations.forget(id)
         sleepBook.forget(id)
         sleepCovers.removeValue(forKey: id)?.removeFromSuperview()
         if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
@@ -1370,7 +1475,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             var raw: [String: Any]?
             if !ref.isEmpty, let view = self.views[tab], self.pendingDialog(tab)?.blocksScript != true {
                 do {
-                    let f = BrowserPageFrames(view: view)
+                    let f = BrowserPageFrames(view: view, timeout: { 5.0 })
                     try await f.refresh()
                     let target = try f.route(ref).target
                     raw = try await f.agent(target, "return __loomAgent.historyStep('hover', args, key)", ["args": ["ref": ref], "key": target.key]) as? [String: Any]
@@ -1627,7 +1732,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func armDemo(_ view: LoomBrowserView, session: BrowserDemo) async throws {
-        let f = BrowserPageFrames(view: view)
+        let f = BrowserPageFrames(view: view, timeout: { 5.0 })
         for t in try await f.allTargets() {
             guard demo === session, !demoStopping else { return }
             _ = try await f.agent(t, "return __loomAgent.demoRecord(id, key)", ["id": session.id, "key": t.key])
@@ -1729,7 +1834,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             var failure = error
             let f = BrowserPageFrames(view: view, check: { [weak self] in
                 guard let self, self.demo === session else { throw BrowserError.cancelled }
-            })
+            }, timeout: { Self.demoStopTimeoutDuration })
             do {
                 for t in try await f.allTargets() {
                     guard self.demo === session else { return }
@@ -1759,10 +1864,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         Task { @MainActor [weak self, weak view] in
             guard let self, let view else { return }
             var answers: [String?] = []
-            answers.append(try? await view.callAsyncJavaScript(BrowserQuote.selectionScript, arguments: [:], in: nil, contentWorld: Self.agentWorld) as? String)
+            answers.append(try? await view.callAsyncJavaScript(BrowserQuote.selectionScript, arguments: [:], in: nil, contentWorld: Self.agentWorld, timeout: 2.5) as? String)
             if BrowserQuote.firstSelection(answers) == nil {
                 for frame in view.frameInfos.values where !frame.isMainFrame {
-                    answers.append(try? await view.callAsyncJavaScript(BrowserQuote.selectionScript, arguments: [:], in: frame, contentWorld: Self.agentWorld) as? String)
+                    answers.append(try? await view.callAsyncJavaScript(BrowserQuote.selectionScript, arguments: [:], in: frame, contentWorld: Self.agentWorld, timeout: 2.5) as? String)
                     if BrowserQuote.firstSelection(answers) != nil { break }
                 }
             }
@@ -1834,7 +1939,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         setObserving(view, !closed && (granted || userObserved.contains(view.tabID)))
     }
 
-    private func setObserving(_ view: LoomBrowserView, _ on: Bool) {
+    private func setObserving(_ view: LoomBrowserView, _ on: Bool, closing: Bool = false) {
         guard view.observing != on else { return }
         let source = BrowserResources.observe
         if on, source == nil { return }
@@ -1872,8 +1977,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                     for script in keep { content.addUserScript(script) }
                 }
             }
-            for frame in [nil] + subframes(view) {
-                view.evaluateJavaScript("globalThis[Symbol.for('loom.observe')]?.stop(); 0", in: frame, in: .page, completionHandler: nil)
+            if !closing {
+                for frame in [nil] + subframes(view) {
+                    view.evaluateJavaScript("globalThis[Symbol.for('loom.observe')]?.stop(); 0", in: frame, in: .page, completionHandler: nil)
+                }
             }
         }
     }
@@ -2218,45 +2325,59 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     func sleepTabs(hiddenFor limit: Double) -> Int {
         guard !closed else { return 0 }
         let now = Self.uptimeSeconds()
+        let critical = MemoryPressureCenter.shared.level == .critical
         var begun = 0
         for id in sleepBook.due(now: now, limit: limit) {
-            guard let view = views[id], view.parked, !view.crashPending, catalog.tab(id) != nil, !pendingClose.contains(id),
-                  BrowserSleep.hold(sleepFacts(id, view: view)) == nil,
-                  let ticket = sleepBook.begin(id, now: now, limit: limit) else { continue }
+            guard let view = views[id], view.parked, !view.crashPending, catalog.tab(id) != nil, !pendingClose.contains(id) else { continue }
+            let allowed = critical
+                ? BrowserSleep.hold(sleepFacts(id, view: view), underMemoryPressure: true) == nil
+                : BrowserSleep.hold(sleepFacts(id, view: view)) == nil
+            guard allowed, let ticket = sleepBook.begin(id, now: now, limit: limit) else { continue }
             begun += 1
-            Task { @MainActor [weak self] in await self?.putToSleep(view, ticket: ticket) }
+            Task { @MainActor [weak self] in await self?.putToSleep(view, ticket: ticket, underMemoryPressure: critical) }
         }
         return begun
     }
 
     /// Probe, last frame, then the re-check: the user may have shown the tab,
     /// an Agent may have started on it or a dialog opened while this ran.
-    private func putToSleep(_ view: LoomBrowserView, ticket: BrowserSleepBook.Ticket) async {
+    private func putToSleep(_ view: LoomBrowserView, ticket: BrowserSleepBook.Ticket, underMemoryPressure: Bool = false) async {
         let id = ticket.tab
         holdRender(view)
-        var unsaved = true
+        var unsaved = !underMemoryPressure
         var scroll = (x: 0.0, y: 0.0)
         var frame: Data?
         // Without the probe nothing says the page is clean: it stays awake
-        // (held as unsaved). A probe or snapshot that fails is tried again at
-        // the next check.
+        // (held as unsaved) under normal idle sleep. Under memory pressure or
+        // soft-threshold eviction, a wedged probe or snapshot times out at 2.5 s
+        // and never blocks releasing the bloated WebContent process.
         if let script = BrowserResources.sleepProbe {
             do {
-                let probe = try await view.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)
-                unsaved = ((probe as? [String: Any])?["unsaved"] as? Bool) ?? true
+                let probe = try await view.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page, timeout: 2.5)
+                unsaved = ((probe as? [String: Any])?["unsaved"] as? Bool) ?? !underMemoryPressure
                 scroll = BrowserSleep.scroll(probe)
                 if !unsaved {
                     let config = WKSnapshotConfiguration()
                     config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
-                    let snap = try await view.takeSnapshot(configuration: config)
-                    if let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
+                    if underMemoryPressure {
+                        if let snap = try? await view.takeSnapshot(configuration: config, timeout: 2.5),
+                           let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
+                        }
+                    } else {
+                        let snap = try await view.takeSnapshot(configuration: config, timeout: 2.5)
+                        if let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
+                        }
                     }
                 }
             } catch {
-                releaseRender(view)
-                sleepBook.abort(ticket)
-                return
+                if !underMemoryPressure {
+                    releaseRender(view)
+                    sleepBook.abort(ticket)
+                    return
+                }
+                unsaved = false
             }
         }
         releaseRender(view)
@@ -2266,7 +2387,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         let record = BrowserSleep.Record(url: view.url?.absoluteString ?? tab.url, title: view.title ?? tab.title,
                                          scrollX: scroll.x, scrollY: scroll.y, frame: frame)
-        let hold = BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved))
+        let hold = underMemoryPressure
+            ? BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved), underMemoryPressure: true)
+            : BrowserSleep.hold(sleepFacts(id, view: view, unsaved: unsaved))
         guard sleepBook.commit(ticket, hold: hold, record: record, now: Self.uptimeSeconds()) == .slept else { return }
         syncSleepTimer()
         removeUploadDirs(for: id)
@@ -2297,6 +2420,158 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func pushSleepSettings() {
         guard !closed else { return }
         page.evaluateJavaScript(NativeBridge.browserSleep(enabled: sleepSettings.enabled), completionHandler: nil)
+    }
+
+    // MARK: Memory watchdog & process teardown
+
+    func isMemoryEvicted(_ id: String) -> Bool {
+        memoryEvicted.contains(id)
+    }
+
+    @discardableResult
+    func clearMemoryEviction(for id: String) -> Bool {
+        guard memoryEvicted.remove(id) != nil else { return false }
+        if let tab = catalog.tab(id) {
+            pushEvent(BrowserFrames.loadError(tab: id, ws: tab.ws, url: tab.url, message: nil))
+        }
+        return true
+    }
+
+    private func isWebProcessPIDShared(_ pid: pid_t, excluding view: LoomBrowserView? = nil) -> Bool {
+        guard pid > 1 else { return true }
+        if !closed, page.webProcessPID() == pid { return true }
+        if views.values.contains(where: { $0 !== view && $0.webProcessPID() == pid }) { return true }
+        if provisional.values.contains(where: { $0 !== view && $0.webProcessPID() == pid }) { return true }
+        if ephemeralCaptures.values.contains(where: { $0 !== view && $0.webProcessPID() == pid }) { return true }
+        return false
+    }
+
+    private func scheduleForceKillWebProcess(pid: pid_t, expectedStart: BrowserProcessStartTime?) {
+        guard pid > 1, let expectedStart else { return }
+        let page = self.page
+        Task(priority: .utility) { @MainActor [weak self, weak page] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if let page, page.webProcessPID() == pid { return }
+            if let self, self.isWebProcessPIDShared(pid, excluding: nil) { return }
+            Task.detached(priority: .utility) {
+                BrowserProcessMemory.forceKillIfSameProcess(pid: pid, expectedStart: expectedStart)
+            }
+        }
+    }
+
+    private func startMemoryWatchdog() {
+        guard !closed, memoryWatchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: BrowserMemoryWatchdog.pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkMemoryWatchdog(pressure: MemoryPressureCenter.shared.level)
+            }
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        memoryWatchdogTimer = timer
+    }
+
+    func checkMemoryWatchdog(pressure: MemoryPressureLevel = .normal) {
+        guard !closed else { return }
+        guard !views.isEmpty || !provisional.isEmpty || !ephemeralCaptures.isEmpty else { return }
+        let pagePID = page.webProcessPID()
+        var footprints: [pid_t: UInt64] = [:]
+        func footprint(for pid: pid_t) -> UInt64? {
+            guard pid > 1 else { return nil }
+            if let cached = footprints[pid] { return cached }
+            guard let bytes = BrowserProcessMemory.physicalFootprint(pid: pid) else { return nil }
+            footprints[pid] = bytes
+            return bytes
+        }
+
+        var samples: [BrowserMemoryWatchdog.Sample] = []
+        var ephemeralByKey: [UInt64: LoomBrowserView] = [:]
+
+        for (oid, view) in ephemeralCaptures {
+            let pid = view.webProcessPID()
+            guard let bytes = footprint(for: pid) else { continue }
+            let key = UInt64(UInt(bitPattern: oid))
+            ephemeralByKey[key] = view
+            samples.append(.init(kind: .ephemeral(key: key), pid: pid, footprintBytes: bytes))
+        }
+        for (id, view) in views {
+            let pid = view.webProcessPID()
+            guard let bytes = footprint(for: pid) else { continue }
+            let idle = view.parked
+                && !view.crashPending
+                && !pendingClose.contains(id)
+                && catalog.tab(id) != nil
+                && BrowserSleep.hold(sleepFacts(id, view: view), underMemoryPressure: true) == nil
+            samples.append(.init(kind: .tab(id: id, parked: view.parked, idle: idle), pid: pid, footprintBytes: bytes))
+        }
+        for (id, view) in provisional {
+            let pid = view.webProcessPID()
+            guard let bytes = footprint(for: pid) else { continue }
+            samples.append(.init(kind: .provisional(id: id), pid: pid, footprintBytes: bytes))
+        }
+
+        let actions = BrowserMemoryWatchdog.evaluate(samples: samples, pagePID: pagePID, pressure: pressure)
+        for action in actions {
+            switch action {
+            case .releaseEphemeral(let key, let pid, let bytes):
+                guard let view = ephemeralByKey[key] else { continue }
+                let gb = Double(bytes) / (1024 * 1024 * 1024)
+                let note = String(format: "离屏截图（PID %d）内存占用 %.2f GB，超过 1.5 GB 上限已自动中止", pid, gb)
+                if ShellDiagnostics.shared.note(note) { NSLog("Argo memory watchdog: %@", note) }
+                view.offscreenTerminated = true
+                view.lastError = BrowserMemoryWatchdog.ephemeralEvictionError
+                view.onOffscreenTerminate?()
+                releaseOffscreenCaptureView(view)
+            case .evictTab(let id, let pid, let bytes):
+                evictTabForMemory(id, pid: pid, footprintBytes: bytes)
+            case .dropProvisional(let id, let pid, let bytes):
+                guard let view = provisional.removeValue(forKey: id) else { continue }
+                let gb = Double(bytes) / (1024 * 1024 * 1024)
+                let note = String(format: "未接入标签 %@（PID %d）内存占用 %.2f GB，超过 3.5 GB 上限已中止", id, pid, gb)
+                if ShellDiagnostics.shared.note(note) { NSLog("Argo memory watchdog: %@", note) }
+                drop(view)
+            case .softSleepTab(let id, _, _):
+                softSleepTabForMemory(id)
+            }
+        }
+    }
+
+    private func evictTabForMemory(_ id: String, pid: pid_t, footprintBytes: UInt64) {
+        guard let view = views.removeValue(forKey: id) else { return }
+        memoryEvicted.insert(id)
+        let url = view.url?.absoluteString ?? catalog.tab(id)?.url ?? ""
+        let gb = Double(footprintBytes) / (1024 * 1024 * 1024)
+        let note = String(format: "网页标签 %@（PID %d）内存占用 %.2f GB，超过 3.5 GB 上限已自动中止", id, pid, gb)
+        if ShellDiagnostics.shared.note(note) { NSLog("Argo memory watchdog: %@", note) }
+        if pick?.tab == id { stopPick() }
+        if demoStartingTab == id { cancelPendingDemoStart() }
+        if demo?.tab == id { stopDemo(closingView: view) }
+        if let d = dialogs.take(id) { resume(d, .answered(.dismiss)) }
+        for (cid, waiting) in remoteChoosers where waiting.tab == id { finishRemoteChooser(cid, nil) }
+        if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
+            armed.outcome = "标签因内存过高已中止"
+        }
+        uploadReservations.forget(id)
+        sleepBook.forget(id)
+        syncSleepTimer()
+        release(view)
+        if let tab = catalog.tab(id) {
+            pushEvent(BrowserFrames.loadError(tab: id, ws: tab.ws, url: url,
+                                              message: BrowserMemoryWatchdog.evictionLoadError))
+        }
+        layout()
+    }
+
+    private func softSleepTabForMemory(_ id: String) {
+        guard !closed, let view = views[id], view.parked, !view.crashPending,
+              catalog.tab(id) != nil, !pendingClose.contains(id),
+              BrowserSleep.hold(sleepFacts(id, view: view), underMemoryPressure: true) == nil else { return }
+        let now = Self.uptimeSeconds()
+        sleepBook.hidden(id, now: now)
+        guard let ticket = sleepBook.begin(id, now: now, limit: 0) else { return }
+        Task { @MainActor [weak self] in
+            await self?.putToSleep(view, ticket: ticket, underMemoryPressure: true)
+        }
     }
 
     // MARK: Page bridge
@@ -2363,7 +2638,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         // A sleeping tab wakes only when a pane shows it (FT65-02); a hidden
         // pane that still names it must not reload it on every re-render.
+        // A memory-evicted tab stays unloaded until the user or Agent retries.
         if let tab = body["tab"] as? String, let t = catalog.tab(tab),
+           !memoryEvicted.contains(tab),
            !sleepBook.isAsleep(tab) || panes.shownPane(for: tab, ws: t.ws) != nil { _ = webView(for: tab) }
         let actions = BrowserFramePlan.actions(panesChanged: changed, workspaceMoved: workspaceMoved,
                                                repushZooms: zoomRepush.consume(workspaceMoved: workspaceMoved))
@@ -2373,6 +2650,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 layout()
             case .pushTabs:
                 pushTabs()
+                for tab in catalog.tabs where tab.ws == ws && memoryEvicted.contains(tab.id) {
+                    pushEvent(BrowserFrames.loadError(tab: tab.id, ws: tab.ws, url: tab.url,
+                                                      message: BrowserMemoryWatchdog.evictionLoadError))
+                }
             case .pushAssistance:
                 for tab in catalog.tabs { pushAssistance(tab.id) }
             case .pushZooms:
@@ -2491,6 +2772,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             guard networkSetupError == nil else { reportNetworkSetupError(); return }
             if let tab, let url {
                 if let refusal = loopbackRefusalMessage(for: url) { reportLoopbackRefusal(refusal, url: url); return }
+                _ = clearMemoryEviction(for: tab)
                 if let view = webView(for: tab, load: false) {
                     recordDemoNavigation(tab, url: url)
                     view.loaded = true
@@ -2502,11 +2784,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         case "back": if let tab, let view = webView(for: tab) { if let url = view.backForwardList.backItem?.url { recordDemoNavigation(tab, url: url) }; view.reloading = false; view.restoredLoad = false; view.goBack() }
         case "forward": if let tab, let view = webView(for: tab) { if let url = view.backForwardList.forwardItem?.url { recordDemoNavigation(tab, url: url) }; view.reloading = false; view.restoredLoad = false; view.goForward() }
         case "reload":
-            if let tab, let view = webView(for: tab) {
-                if let url = view.url { recordDemoNavigation(tab, url: url) }
-                view.reloading = true
-                // WebKit revalidates resources end-to-end, using conditional requests when possible.
-                if body["hard"] as? Bool == true { view.reloadFromOrigin() } else { view.reload() }
+            if let tab {
+                let wasEvicted = clearMemoryEviction(for: tab)
+                if let view = webView(for: tab) {
+                    if !wasEvicted {
+                        if let url = view.url { recordDemoNavigation(tab, url: url) }
+                        view.reloading = true
+                        // WebKit revalidates resources end-to-end, using conditional requests when possible.
+                        if body["hard"] as? Bool == true { view.reloadFromOrigin() } else { view.reload() }
+                    }
+                }
             }
         case "stop": if let tab { webView(for: tab)?.stopLoading() }
         case "activate":
@@ -2537,7 +2824,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                let target = entry["target"] as? [String: Any], let view = views[tab] {
                 Task { @MainActor [weak self] in
                     do {
-                        let f = BrowserPageFrames(view: view)
+                        let f = BrowserPageFrames(view: view, timeout: { 5.0 })
                         let located = try await f.locate(target)
                         if let ref = located["ref"] as? String, let rect = try await f.elementBox(ref: ref),
                            let x = rect["x"] as? Double, let y = rect["y"] as? Double,
@@ -2646,9 +2933,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             config.backwards = backwards
             config.wraps = true
             config.caseSensitive = false
-            let result: WKFindResult = await withCheckedContinuation { cont in
-                view.find(query, configuration: config) { cont.resume(returning: $0) }
-            }
+            guard let result = try? await view.find(query, configuration: config, timeout: 5.0) else { return }
             // The document may have committed (findSeq bumped) or the user may
             // have replaced the query while WebKit searched.
             guard !Task.isCancelled, !self.closed, view.findSeq == seq else { return }
@@ -3648,6 +3933,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                     if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
                 case .measure:
                     let changed = await self.fitOnce(view)
+                    guard !Task.isCancelled else { return }
                     loop.measured(changed: changed)
                     view.fitCoordinator.adopt(loop)
                 }
@@ -3676,10 +3962,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// (`scrollWidth`) and what the viewport shows. A page that cannot run a script
     /// (a PDF, an error page) has no width to fit, so there is no measure.
     private func measurePage(_ view: LoomBrowserView) async -> BrowserFitMeasure? {
-        guard let values = try? await view.callAsyncJavaScript(BrowserFitMeasure.script, arguments: [:], in: nil, contentWorld: Self.agentWorld) as? [NSNumber],
+        let paneWidth = Double(view.bounds.width)
+        guard let values = try? await view.callAsyncJavaScript(BrowserFitMeasure.script, arguments: [:], in: nil, contentWorld: Self.agentWorld, timeout: 2.5) as? [NSNumber],
               values.count == 3 else { return nil }
         return BrowserFitMeasure(contentWidth: values[0].doubleValue, viewportWidth: values[1].doubleValue,
-                                 clipsHorizontally: values[2].boolValue)
+                                 clipsHorizontally: values[2].boolValue,
+                                 paneWidth: paneWidth > 1 ? paneWidth : nil)
     }
 
     /// The user's command (⌘= ⌘- ⌘0, or the pill's menu) for one tab. The site's level
@@ -3817,6 +4105,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
         view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
+        guard !memoryEvicted.contains(view.tabID), views[view.tabID] === view else { return }
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {
         case .reloadNow:
@@ -3843,13 +4132,20 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard let opener = webView as? LoomBrowserView, let tab = catalog.tab(opener.tabID),
-              let url = action.request.url, let scheme = url.scheme?.lowercased() else { return nil }
-        if ["http", "https", "about"].contains(scheme) {
-            return adopterForPopup(configuration: configuration, opener: opener.tabID, ws: tab.ws, url: url)
+        guard let opener = webView as? LoomBrowserView, let tab = catalog.tab(opener.tabID) else { return nil }
+        switch BrowserPopupRateGate.classify(action.request.url) {
+        case .adopt(let popupURL):
+            let automatic = action.navigationType == .other
+            guard popupRateGate.allow(tab: opener.tabID, automatic: automatic, now: Self.uptimeSeconds()) else {
+                return nil
+            }
+            return adopterForPopup(configuration: configuration, opener: opener.tabID, ws: tab.ws, url: popupURL)
+        case .external(let externalURL):
+            handleExternalAppScheme(url: externalURL, in: opener, sourceFrameURL: action.sourceFrame.request.url)
+            return nil
+        case .reject:
+            return nil
         }
-        handleExternalAppScheme(url: url, in: opener, sourceFrameURL: action.sourceFrame.request.url)
-        return nil
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -4719,4 +5015,41 @@ private final class BrowserPreviewSurface: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Safe dynamic wrappers over WebKit's private `WKWebView` lifecycle selectors
+/// (`_webProcessIdentifier`, `_close`, `_killWebContentProcess`), guarded by
+/// `responds(to:)` + `method(for:)` + `unsafeBitCast` (same pattern as
+/// `BrowserInspection.swift` / `BrowserCookieSwitch.swift`).
+extension WKWebView {
+    private static let webProcessIdentifierSelector = NSSelectorFromString("_webProcessIdentifier")
+    private static let closeWebPageSelector = NSSelectorFromString("_close")
+    private static let killWebContentProcessSelector = NSSelectorFromString("_killWebContentProcess")
+    private typealias WebProcessIdentifierFn = @convention(c) (AnyObject, Selector) -> pid_t
+    private typealias VoidSelectorFn = @convention(c) (AnyObject, Selector) -> Void
+
+    @MainActor
+    func webProcessPID() -> pid_t {
+        guard responds(to: Self.webProcessIdentifierSelector),
+              let imp = method(for: Self.webProcessIdentifierSelector) else { return 0 }
+        return unsafeBitCast(imp, to: WebProcessIdentifierFn.self)(self, Self.webProcessIdentifierSelector)
+    }
+
+    @discardableResult
+    @MainActor
+    func closeWebPage() -> Bool {
+        guard responds(to: Self.closeWebPageSelector),
+              let imp = method(for: Self.closeWebPageSelector) else { return false }
+        unsafeBitCast(imp, to: VoidSelectorFn.self)(self, Self.closeWebPageSelector)
+        return true
+    }
+
+    @discardableResult
+    @MainActor
+    func killWebProcess() -> Bool {
+        guard responds(to: Self.killWebContentProcessSelector),
+              let imp = method(for: Self.killWebContentProcessSelector) else { return false }
+        unsafeBitCast(imp, to: VoidSelectorFn.self)(self, Self.killWebContentProcessSelector)
+        return true
+    }
 }

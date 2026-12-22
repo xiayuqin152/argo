@@ -318,7 +318,7 @@ func TestLoopbackEgressBoundaryWiring(t *testing.T) {
 
 	// r40: ephemeral offscreen screenshot views enforce the same loopback
 	// and network egress boundary without showing UI alerts.
-	offscreenMake := sectionFrom(t, tabs, bt, "func makeOffscreenCaptureView(size: CGSize)", 32)
+	offscreenMake := sectionFrom(t, tabs, bt, "func makeOffscreenCaptureView(size: CGSize, sourceTab: String? = nil)", 35)
 	requireContains(t, tabs, offscreenMake, "config.websiteDataStore = store")
 	requireContains(t, tabs, offscreenMake, "if let networkError = networkSetupError")
 	requireContains(t, tabs, offscreenMake, "OffscreenCaptureDelegate(tabs: self)")

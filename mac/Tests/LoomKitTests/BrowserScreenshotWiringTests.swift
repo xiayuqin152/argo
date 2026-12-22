@@ -42,7 +42,7 @@ final class BrowserScreenshotWiringTests: XCTestCase {
         let body = try LoomSource.slice(source, from: "private func pdf(", to: "private func paperSize(")
         XCTAssertTrue(body.contains("\"%PDF-\".utf8"))
         XCTAssertFalse(body.contains("Array(\"%PDF-\".utf8)"))
-        let webPDF = try XCTUnwrap(body.range(of: "view.pdf(configuration: config)"))
+        let webPDF = try XCTUnwrap(body.range(of: "view.pdf(configuration: config, timeout:"))
         let detached = try XCTUnwrap(body.range(of: "Task.detached"), "PDF repage and base64 run in a detached task")
         let value = try XCTUnwrap(body.range(of: "}.value", range: detached.upperBound..<body.endIndex))
         let midGate = try XCTUnwrap(body.range(of: "try check(view)", range: webPDF.upperBound..<detached.lowerBound),

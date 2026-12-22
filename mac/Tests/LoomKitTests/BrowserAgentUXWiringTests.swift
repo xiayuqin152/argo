@@ -145,10 +145,10 @@ final class BrowserDialogOwnerWiringTests: XCTestCase {
         let download = try LoomSource.slice(tabs, from: "private func attachDownload(", to: "func webViewWebContentProcessDidTerminate(")
         XCTAssertTrue(download.contains("routeToAgent($0)"), "downloads follow the same owner rule")
         let auto = try LoomSource.read("BrowserAutomation.swift")
-        let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "let ticket = tabs.history.ticket(tab)")
+        let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "let ticket = tabsRef?.history.ticket(tab)")
         XCTAssertTrue(run.contains("command.caller.user || tab.isEmpty ? nil : tab"))
-        XCTAssertTrue(run.contains("if let agentTab { tabs.agentCommandBegan(agentTab) }"))
-        XCTAssertTrue(run.contains("defer { if let agentTab { tabs.agentCommandEnded(agentTab) } }"))
+        XCTAssertTrue(run.contains("if let agentTab { tabsRef?.agentCommandBegan(agentTab) }"))
+        XCTAssertTrue(run.contains("defer { if let agentTab { tabsRef?.agentCommandEnded(agentTab) } }"))
     }
 }
 
@@ -195,10 +195,10 @@ final class BrowserCrashWiringTests: XCTestCase {
         XCTAssertTrue(recovering.contains("reloadAfterCrash(view, tellAgent: true)"))
         let auto = try LoomSource.read("BrowserAutomation.swift")
         let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "if command.op == \"type\" {")
-        let recover = try XCTUnwrap(run.range(of: "if let agentTab { try await tabs.recoverCrashed(agentTab, gate: gate) }"))
+        let recover = try XCTUnwrap(run.range(of: "if let agentTab { try await (try requireTabs()).recoverCrashed(agentTab, gate: gate) }"))
         let execute = try XCTUnwrap(run.range(of: "var value = try await execute("))
         XCTAssertLessThan(recover.lowerBound, execute.lowerBound, "the page is back before the command drives it")
-        XCTAssertTrue(run.contains("tabs.takeCrashNote(agentTab)"))
+        XCTAssertTrue(run.contains("tabsRef?.takeCrashNote(agentTab) == true"))
         let wait = try LoomSource.slice(tabs, from: "func recoverCrashed(_ tab: String, gate: BrowserGate) async throws {", to: "/// true once after")
         XCTAssertTrue(wait.contains("while view.commits == before || view.isLoading"), "a reload that has not started yet is waited for")
         XCTAssertTrue(run.contains("dict[\"crashed\"] = true"))
@@ -436,11 +436,11 @@ final class BrowserDialogAndHandbackWiringTests: XCTestCase {
     func testPendingDialogGuardsHistoryStepAndCloseAvoidsLoading() throws {
         let auto = try LoomSource.read("BrowserAutomation.swift")
         let run = try LoomSource.slice(auto, from: "func run(_ command: BrowserCommand, gate: BrowserGate)", to: "private func focusedTarget(")
-        XCTAssertTrue(run.contains("tabs.webView(for: $0, load: command.op != \"close\")"), "close must not wake/load a sleeping tab")
-        XCTAssertTrue(run.contains("if tracked, Self.scriptlessHistoryOps.contains(command.op) || tabs.pendingDialog(tab)?.blocksScript != true"),
+        XCTAssertTrue(run.contains("tabs.webView(for: $0, load: command.op != \"close\" && command.op != \"goto\")"), "close and goto must not wake/load an old sleeping/evicted URL")
+        XCTAssertTrue(run.contains("if tracked, try Self.scriptlessHistoryOps.contains(command.op) || requireTabs().pendingDialog(tab)?.blocksScript != true"),
                       "blocking JS dialog must skip script-evaluating pre-action historyStep")
         let afterType = try LoomSource.slice(run, from: "if command.op == \"type\" {", to: "failure = nil")
-        XCTAssertTrue(afterType.contains("if tabs.pendingDialog(tab)?.blocksScript != true"),
+        XCTAssertTrue(afterType.contains("if tabsRef?.pendingDialog(tab)?.blocksScript != true"),
                       "post-type historyStep must not deadlock when typing opened a blocking JS dialog")
 
         let step = try LoomSource.slice(auto, from: "private func historyStep(", to: "private func execute(")

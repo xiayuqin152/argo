@@ -1173,6 +1173,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 break // AppDelegate ends hidden windows; a window does not end itself here
             }
         }
+        if level == .warning || level == .critical {
+            for tabs in browsers.values {
+                tabs.checkMemoryWatchdog(pressure: level)
+            }
+        }
         return done.joined(separator: "、")
     }
 
@@ -1327,7 +1332,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
             config.snapshotWidth = NSNumber(value: width)
-            guard let snap = try? await self.webView.takeSnapshot(configuration: config),
+            guard let snap = try? await self.webView.takeSnapshot(configuration: config, timeout: 2.5),
                   isStillValid(self),
                   let baseCG = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
             let baseDark = await Self.runDetachedCancellable {
@@ -1341,7 +1346,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 var overlays: [OcclusionBrowserOverlay] = []
                 for surface in browserSurfaces {
                     guard isStillValid(self) else { return }
-                    guard !surface.view.isHidden, !surface.view.parked, surface.view.superview != nil else { continue }
+                    guard let browserView = surface.view,
+                          !browserView.isHidden, !browserView.parked, browserView.superview != nil else { continue }
                     if let sleepImg = surface.sleepCoverImage,
                        let scg = sleepImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                         overlays.append(OcclusionBrowserOverlay(
@@ -1356,7 +1362,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                         let subCfg = WKSnapshotConfiguration()
                         subCfg.afterScreenUpdates = false
                         subCfg.snapshotWidth = NSNumber(value: max(1, Int(surface.frameInContainer.width)))
-                        let subSnap = try? await surface.view.takeSnapshot(configuration: subCfg)
+                        let subSnap = try? await browserView.takeSnapshot(configuration: subCfg, timeout: 2.5)
                         guard isStillValid(self) else { return }
                         if let subSnap,
                            let scg = subSnap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
@@ -1486,7 +1492,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             guard let self, !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let res = try? await self.webView.callAsyncJavaScript(
                 "return window.__loomRepaintSurface ? !!(await window.__loomRepaintSurface(\(jsTimeoutMs))) : true;",
-                arguments: [:], in: nil, contentWorld: .page)
+                arguments: [:], in: nil, contentWorld: .page, timeout: 2.0)
             let repainted = (res as? Bool) == true
             guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let keyNow = self.window?.isKeyWindow == true
@@ -1507,7 +1513,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             let probe = WKSnapshotConfiguration()
             probe.afterScreenUpdates = true
             probe.snapshotWidth = 64
-            let snap = try? await self.webView.takeSnapshot(configuration: probe)
+            let snap = try? await self.webView.takeSnapshot(configuration: probe, timeout: 2.0)
             guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
             self.cancelOcclusionReveal()
             if self.window?.isKeyWindow == true {
@@ -2756,7 +2762,14 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         for bound in bound.values { bound.detach() }
         bound.removeAll()
         HostSessionCenter.shared.onHostsChanged = nil
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
+        userContentController.removeAllScriptMessageHandlers()
+        userContentController.removeAllUserScripts()
+        if !webView.closeWebPage() {
+            webView.loadHTMLString("", baseURL: nil)
+        }
         if Self.current === self { Self.current = nil }
         onClose?(self)
     }

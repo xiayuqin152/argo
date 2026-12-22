@@ -120,8 +120,8 @@ final class BrowserDarkModeController {
         }
         let responseType: String
         if let rawType = dict["responseType"] as? String {
-            guard rawType == "text" || rawType == "data-url" else {
-                return ["ok": false, "error": "invalid request"]
+            guard rawType == "text" else {
+                return ["ok": false, "error": "unsupported responseType"]
             }
             responseType = rawType
         } else {
@@ -222,7 +222,7 @@ final class BrowserDarkModeController {
             let setJS = "globalThis.__argoDarkMode ? (globalThis.__argoDarkMode?.set(\(json)), true) : false"
             let applied: Bool
             do {
-                applied = (try await view.evaluateJavaScript(setJS, in: nil, contentWorld: Self.world)) as? Bool == true
+                applied = (try await view.evaluateJavaScript(setJS, in: nil, contentWorld: Self.world, timeout: 5.0)) as? Bool == true
             } catch {
                 return
             }
@@ -231,7 +231,7 @@ final class BrowserDarkModeController {
                   let latestJSON = Self.json(self.configuration.json),
                   let library = Self.librarySource else { return }
             let bootstrap = "if (globalThis.__argoDarkMode) { globalThis.__argoDarkMode.set(\(latestJSON)); } else { globalThis.__argoDarkConfig=\(latestJSON);\n\(library)\n } 0"
-            _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world)
+            _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world, timeout: 5.0)
         }
     }
 
@@ -315,33 +315,18 @@ private final class BrowserDarkFetchRelay: NSObject, WKScriptMessageHandlerWithR
 }
 
 private struct DarkFetchResult: Sendable {
-    enum Body: Sendable {
-        case text(String)
-        case dataURL(String)
-    }
-
     let statusCode: Int
     let contentType: String
-    let body: Body
+    let text: String
     let byteCount: Int
 
     func payload() -> [String: Any] {
-        switch body {
-        case .dataURL(let dataURL):
-            return [
-                "ok": true,
-                "status": statusCode,
-                "contentType": contentType,
-                "dataURL": dataURL,
-            ]
-        case .text(let text):
-            return [
-                "ok": true,
-                "status": statusCode,
-                "contentType": contentType,
-                "text": text,
-            ]
-        }
+        [
+            "ok": true,
+            "status": statusCode,
+            "contentType": contentType,
+            "text": text,
+        ]
     }
 }
 
@@ -543,27 +528,18 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
             finish(.failure(error))
         } else if (200...299).contains(status) {
             let mime = BrowserDarkFetchPolicy.normalizedMimeType(ct)
-            guard BrowserDarkFetchPolicy.isAllowedContentType(ct, responseType: responseType), !mime.isEmpty else {
+            guard responseType == "text",
+                  BrowserDarkFetchPolicy.isAllowedContentType(ct, responseType: responseType), !mime.isEmpty else {
                 finish(.failure(DarkFetchError(message: "unsupported content-type")))
                 return
             }
-            if responseType == "data-url" {
-                let dataURL = "data:\(mime);base64,\(bytes.base64EncodedString())"
-                finish(.success(DarkFetchResult(
-                    statusCode: status,
-                    contentType: mime,
-                    body: .dataURL(dataURL),
-                    byteCount: dataURL.utf8.count
-                )))
-            } else {
-                let text = String(data: bytes, encoding: .utf8) ?? String(decoding: bytes, as: UTF8.self)
-                finish(.success(DarkFetchResult(
-                    statusCode: status,
-                    contentType: mime,
-                    body: .text(text),
-                    byteCount: text.utf8.count
-                )))
-            }
+            let text = String(data: bytes, encoding: .utf8) ?? String(decoding: bytes, as: UTF8.self)
+            finish(.success(DarkFetchResult(
+                statusCode: status,
+                contentType: mime,
+                text: text,
+                byteCount: text.utf8.count
+            )))
         } else {
             finish(.failure(DarkFetchError(message: "http \(status)")))
         }

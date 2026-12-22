@@ -38,6 +38,7 @@
     }
   });
   function rememberMetadata(root) {
+    if (!root) return;
     if (root.nodeType === 9 || root.nodeType === 11) {
       if (roots.has(root)) return;
       roots.add(root);
@@ -63,7 +64,7 @@
   function recorder(document) {
   let session = '', listeners = [], observer = null, pending = null, drag = null, lastClick = null;
   let editing = null, before = new Map(), caused = false, changesTimer = null;
-  const watchedRoots = new WeakSet(), seenEvents = new WeakSet();
+  let watchedRoots = new WeakSet(), seenEvents = new WeakSet();
   const observeOptions = { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true };
   const remember = root => {
     if (root.nodeType === 9 || root.nodeType === 11) {
@@ -230,6 +231,7 @@
       if (changesTimer !== null) changes();
       for (const [owner, name, fn] of listeners) owner.removeEventListener(name, fn, true);
       listeners = []; observer?.disconnect(); observer = null;
+      watchedRoots = new WeakSet();
       session = ''; before.clear(); drag = null; lastClick = null; caused = false;
     },
     flush,
@@ -239,11 +241,15 @@
   const api = {
     secret,
     start(id, doc = document) {
+      rememberMetadata(doc);
       let instance = documents.get(doc);
       if (!instance) { instance = recorder(doc); documents.set(doc, instance); }
       instance.start(id);
     },
-    stop() { for (const instance of documents.values()) instance.stop(); documents.clear(); },
+    stop() {
+      for (const instance of documents.values()) instance.stop();
+      documents.clear();
+    },
     flush() { for (const instance of documents.values()) instance.flush(); },
   };
   Object.defineProperty(globalThis, '__loomDemo', { value: Object.freeze(api) });
