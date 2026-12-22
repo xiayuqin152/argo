@@ -76,7 +76,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// reconnect to a new port can transition the main frame from the old port
     /// to the new one without weakening subframe or cross-origin isolation.
     private var committedLocalOrigin: String?
-    /// MAC-04: the hosts whose shell reconnect/upgrade status the page is
+    /// MAC-04: the hosts whose shell connection status the page is
     /// showing in its strip, tracked per host so clears and switches never leak.
     private var pageStatusHosts: Set<UUID> = []
     /// v1.26: the page asked for the host resource rows before this page
@@ -94,7 +94,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// notification, 管理远程…). Delivered once the page can take them.
     private var pendingNavigation = PendingShellNavigation()
     private var hostsPushPending = false
-    private lazy var browserDownloads = BrowserDownloads(window: window)
+    private lazy var browserDownloads = BrowserDownloads(window: window, sheetPrompts: sheetPrompts)
 
     private let webView: WKWebView
     private var approvalClients: [UUID: NativeAgentApprovalClient] = [:]
@@ -117,6 +117,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private static let bootstrapMarker = "/* loom-host-layout-bootstrap */"
     private let flushCoordinator = LayoutFlushCoordinator()
     private let sheetPrompts = SheetPromptQueue<NSApplication.ModalResponse>()
+    private let documentPromptTag = UUID()
+    private var documentPromptEpoch: UInt = 0
     private var closeFlushPending = false
     private var allowClose = false
     private let overlay = NSVisualEffectView()
@@ -228,14 +230,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             MainActor.assumeIsolated { self?.rescueFrame() }
         }
         HostSessionCenter.shared.onHostsChanged = { [weak self] in self?.scheduleHostsPush() }
-        // The page asks the local router for a dev machine's editor origin; the
-        // router answers the page with public metadata and this connection with
-        // the HttpOnly cookie. Installing it here is the only way a cross-origin
-        // editor iframe can authenticate.
-        HostSessionCenter.shared.onEditor = { [weak self] credentials in self?.installEditorCookie(credentials) }
-        // Removing, re-registering or losing a host retires its E_host; drop
-        // the editor cookie it may have left in the shared store.
-        HostSessionCenter.shared.onEditorOriginRetired = { [weak self] _, origin in self?.deleteEditorCookie(origin) }
         // The page host first, then every other saved host that has a session.
         bind(session)
         for other in HostSessionCenter.shared.orderedSessions where other.hostID != session.hostID { bind(other) }
@@ -556,7 +550,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         guard !closed, bound[session.hostID] == nil, let content = window?.contentView else { return }
         let id = session.hostID
         bound[id] = session
-        let tabs = BrowserTabsController(hostID: id, page: webView)
+        let tabs = BrowserTabsController(hostID: id, page: webView, sheetPrompts: sheetPrompts)
         tabs.hostName = { [weak self] in self?.hostName(id) ?? "远程" }
         tabs.attach(container: content)
         browsers[id] = tabs
@@ -573,9 +567,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             session.pageDidLoad()
             tabs.push()
         }
-        // A background pass that met an older loomd waited for a window to ask
-        // about the upgrade. The window is here now.
-        if session.isOnline, session.core.upgradeDeferred { session.startIfNeeded() }
         scheduleHostsPush()
     }
 
@@ -589,9 +580,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// A host was removed: its browser and callbacks go; the page learns from the
     /// next host list.
     func unbind(_ id: UUID) {
-        guard id != hostID, let session = bound.removeValue(forKey: id) else { return }
-        clearPageStatus(hostID: id)
+        guard id != hostID else { return }
+        layoutWriter.forget(hostID: id)
         sheetPrompts.abort(tag: id)
+        guard let session = bound.removeValue(forKey: id) else { return }
+        clearPageStatus(hostID: id)
         retireApprovalClient(id)
         AttentionCenter.shared.clearVisible(host: id, window: ObjectIdentifier(self))
         browsers.removeValue(forKey: id)?.shutdown()
@@ -607,13 +600,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         session.onEvaluate = { [weak self] js in self?.evaluate(js) }
         session.onRTT = { [weak self] ms in self?.pushRTT(ms, hostID: id) }
         session.onBrowserFailure = { [weak self] in self?.showBrowserHostFailure(id) }
-        session.onNotes = { [weak self] notes in self?.showNotes(notes, host: id) }
         session.confirmUpgrade = { [weak self] live in await self?.confirmPtydUpgrade(live, host: id) ?? false }
-        session.confirmDowngrade = { [weak self] skew in await self?.confirmDowngrade(skew, host: id) ?? false }
-        session.onBackgroundStatus = { [weak self] text in
-            guard let self, !self.closed, self.pageLoaded else { return }
-            if let text { self.showStatus(text, busy: true, retry: false, hostID: id) } else { self.clearPageStatus(hostID: id) }
-        }
         guard isPage else { return }
         session.onStatus = { [weak self] text, busy, retry in
             guard let self, !self.closed else { return }
@@ -763,22 +750,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private func hostName(_ id: UUID) -> String { bound[id]?.displayName ?? "远程" }
 
-    private func showNotes(_ notes: [String], host id: UUID) {
-        guard let window, !closed, !notes.isEmpty else { return }
-        let alert = NSAlert()
-        alert.messageText = "「\(hostName(id))」部分组件没有全部装好"
-        alert.informativeText = notes.joined(separator: "\n\n")
-        alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
-    }
-
-    /// Asks before pushing a bundled loomd; the session can outlive the window,
-    /// in which case no upgrade prompt is shown and the existing daemon is used.
     private func confirmPtydUpgrade(_ text: String, host id: UUID) async -> Bool {
         guard window != nil, !closed else { return false }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "升级会结束「\(hostName(id))」上的终端"
+        alert.messageText = "升级后将无法重新接入部分本地终端"
         // UD-02 / D68: name the terminals and Agents the upgrade leaves behind.
         alert.informativeText = text
         // K-3/U154: Return must not perform the destructive action.
@@ -787,39 +763,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
     }
 
-    /// S-1: the dev machine already runs a newer loomd. Pushing this Mac's
-    /// copy takes features away from it, and the next Mac that connects will
-    /// push the newer one back.
-    /// IN-05: the same build from another commit gets the same guarded
-    /// dialog with its own wording.
-    private func confirmDowngrade(_ skew: LoomdSkew, host id: UUID) async -> Bool {
-        guard window != nil, !closed else { return false }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        let action: String
-        if skew.isSameBuildConflict {
-            alert.messageText = "替换「\(hostName(id))」上的 Argo？"
-            alert.informativeText = "远程上的 Argo 和这台 Mac 自带的 build 号相同（build \(skew.runningBuild)），"
-                + "但来自不同的提交（\(LoomdSkew.short(skew.runningCommit)) → \(LoomdSkew.short(skew.bundledCommit))），多半是另一台 Mac 推送的。"
-                + "替换后，那台 Mac 连上时会再询问是否换回，不会自动覆盖。确实要换成这台 Mac 自带的版本时再选「确定替换」。"
-            action = "确定替换"
-        } else {
-            alert.messageText = "降级「\(hostName(id))」上的 Argo？"
-            alert.informativeText = "远程上的 Argo 比这台 Mac 自带的新（build \(skew.runningBuild) > \(skew.bundledBuild)）。"
-                + "降级会让远程少掉新功能，其他 Mac 连上时还会再升回去。建议先把这台 Mac 上的 Argo 升级到新版本；确实要降级时再选「确定降级」。"
-            action = "确定降级"
-        }
-        // K-3/U154: Return must not perform the destructive action.
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: action)
-        alert.buttons[0].keyEquivalent = "\r"
-        alert.buttons[1].keyEquivalent = ""
-        return await showAlert(alert, host: id) { $0 == .alertSecondButtonReturn }
-    }
-
     private func load() {
         guard !closed, let token = session.token,
               let url = URL(string: "http://127.0.0.1:\(session.localPort)/?t=\(token)") else { return }
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         retireApprovalDocument()
         // This call replaces the document. A notification click before the new
         // page is ready would run in the old one and be lost with it, so hold
@@ -1038,18 +986,18 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showBrowserHostFailure(_ id: UUID) {
-        guard !closed, let window else { return }
+        guard !closed, window != nil, let session = bound[id] else { return }
         let alert = NSAlert()
         alert.messageText = "「\(hostName(id))」的本地浏览器连接已停止"
         alert.informativeText = BrowserReconnectPolicy.exhaustedMessage
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "关闭")
         alert.alertStyle = .warning
-        alert.beginSheetModal(for: window) { [weak self] response in
-            Task { @MainActor in
-                guard let self, response == .alertFirstButtonReturn else { return }
-                self.bound[id]?.retryBrowserHost()
-            }
+        Task { @MainActor [weak self, weak session] in
+            guard let self, !self.closed, let session, self.bound[id] === session else { return }
+            let response = await self.showAlert(alert, host: id)
+            guard !self.closed, response == .alertFirstButtonReturn, self.bound[id] === session else { return }
+            session.retryBrowserHost()
         }
     }
 
@@ -1225,6 +1173,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 break // AppDelegate ends hidden windows; a window does not end itself here
             }
         }
+        if level == .warning || level == .critical {
+            for tabs in browsers.values {
+                tabs.checkMemoryWatchdog(pressure: level)
+            }
+        }
         return done.joined(separator: "、")
     }
 
@@ -1379,7 +1332,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
             config.snapshotWidth = NSNumber(value: width)
-            guard let snap = try? await self.webView.takeSnapshot(configuration: config),
+            guard let snap = try? await self.webView.takeSnapshot(configuration: config, timeout: 2.5),
                   isStillValid(self),
                   let baseCG = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
             let baseDark = await Self.runDetachedCancellable {
@@ -1393,7 +1346,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 var overlays: [OcclusionBrowserOverlay] = []
                 for surface in browserSurfaces {
                     guard isStillValid(self) else { return }
-                    guard !surface.view.isHidden, !surface.view.parked, surface.view.superview != nil else { continue }
+                    guard let browserView = surface.view,
+                          !browserView.isHidden, !browserView.parked, browserView.superview != nil else { continue }
                     if let sleepImg = surface.sleepCoverImage,
                        let scg = sleepImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                         overlays.append(OcclusionBrowserOverlay(
@@ -1408,7 +1362,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                         let subCfg = WKSnapshotConfiguration()
                         subCfg.afterScreenUpdates = false
                         subCfg.snapshotWidth = NSNumber(value: max(1, Int(surface.frameInContainer.width)))
-                        let subSnap = try? await surface.view.takeSnapshot(configuration: subCfg)
+                        let subSnap = try? await browserView.takeSnapshot(configuration: subCfg, timeout: 2.5)
                         guard isStillValid(self) else { return }
                         if let subSnap,
                            let scg = subSnap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
@@ -1538,7 +1492,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             guard let self, !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let res = try? await self.webView.callAsyncJavaScript(
                 "return window.__loomRepaintSurface ? !!(await window.__loomRepaintSurface(\(jsTimeoutMs))) : true;",
-                arguments: [:], in: nil, contentWorld: .page)
+                arguments: [:], in: nil, contentWorld: .page, timeout: 2.0)
             let repainted = (res as? Bool) == true
             guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let keyNow = self.window?.isKeyWindow == true
@@ -1559,7 +1513,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             let probe = WKSnapshotConfiguration()
             probe.afterScreenUpdates = true
             probe.snapshotWidth = 64
-            let snap = try? await self.webView.takeSnapshot(configuration: probe)
+            let snap = try? await self.webView.takeSnapshot(configuration: probe, timeout: 2.0)
             guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
             self.cancelOcclusionReveal()
             if self.window?.isKeyWindow == true {
@@ -1753,12 +1707,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func showPageCallError(_ text: String) {
-        guard let window else { return }
+        guard !closed, window != nil else { return }
         let alert = NSAlert()
         alert.messageText = "没有完成"
         alert.informativeText = text
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        let startEpoch = documentPromptEpoch
+        Task { @MainActor [weak self] in
+            guard let self, !self.closed, self.documentPromptEpoch == startEpoch else { return }
+            _ = await self.showAlert(alert, host: self.documentPromptTag)
+        }
     }
 
     private func fallback(_ id: String) {
@@ -1779,59 +1737,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     // MARK: Native bridge
-
-    /// Install one editor credential and tell the page only after the store
-    /// accepted it: the iframe must not start before its first request would
-    /// authenticate. The page waits for `editorCookie` with the same hostID and
-    /// origin; a failure carries a message and no credential.
-    private func installEditorCookie(_ credentials: EditorCredentials) {
-        guard credentials.origin != "http://127.0.0.1:\(session.localPort)" else {
-            evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: nil, ok: false,
-                                              message: "编辑器来源不能是本地页面"))
-            return
-        }
-        let install = EditorCookieInstall(cookie: credentials.cookie)
-        var properties: [HTTPCookiePropertyKey: Any] = [
-            .domain: install.domain,
-            .path: install.path,
-            .name: install.name,
-            .value: install.value,
-            .expires: install.expires,
-        ]
-        if install.httpOnly { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
-        #if os(macOS)
-        switch install.sameSite {
-        case .strict: properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
-        case .lax: properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-        case .none: break
-        }
-        #endif
-        // `install.secure` is false, so no `.secure` key is ever set.
-        guard let cookie = HTTPCookie(properties: properties) else {
-            evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: nil, ok: false,
-                                              message: "无法生成远程编辑器 Cookie"))
-            return
-        }
-        webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { [weak self] in
-            DispatchQueue.main.async {
-                self?.evaluate(EditorCookieScript.event(hostID: credentials.hostID, credentials: credentials, ok: true))
-            }
-        }
-    }
-
-    /// Deletes the editor credential for one retired E_host. Cookies are not
-    /// port-scoped, so the name (which contains the port) is the identity; the
-    /// server has already invalidated the value by closing the listener.
-    private func deleteEditorCookie(_ origin: String) {
-        guard let port = URL(string: origin)?.port else { return }
-        let name = "loom_editor_\(port)"
-        let store = webView.configuration.websiteDataStore.httpCookieStore
-        store.getAllCookies { cookies in
-            for cookie in cookies where cookie.name == name && cookie.domain == "127.0.0.1" {
-                store.delete(cookie, completionHandler: nil)
-            }
-        }
-    }
 
     /// The optional sound group in notifySettings/notifySettingsQuery. New pages
     /// send all four fields together; an old page sends none and must not reset
@@ -1927,12 +1832,20 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             case .page(let page): KeepAwakeCenter.shared.update(self, page: page)
             }
         case "fileDrag", "fileTransfer", "fileTransferCancel":
-            guard let target else { return }
             FileTransferCenter.shared.handle(type, body: body, host: target) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "fileDownload":
-            FileTransferCenter.shared.download(body, host: target, hostName: routed?.displayName ?? "远程", window: window) { [weak self] message in
+            let presentAlert: FileTransferCenter.AlertPresenter?
+            if window != nil && !closed {
+                presentAlert = { [weak self] (alert: NSAlert, host: UUID) async -> NSApplication.ModalResponse in
+                    guard let self else { return .abort }
+                    return await self.showAlert(alert, host: host)
+                }
+            } else {
+                presentAlert = nil
+            }
+            FileTransferCenter.shared.download(body, host: target, hostName: routed?.displayName ?? "远程", presentAlert: presentAlert) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPath":
@@ -1940,7 +1853,16 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "pastedPathUpload":
-            FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? "远程", window: window) { [weak self] message in
+            let presentAlert: FileTransferCenter.AlertPresenter?
+            if window != nil && !closed {
+                presentAlert = { [weak self] (alert: NSAlert, host: UUID) async -> NSApplication.ModalResponse in
+                    guard let self else { return .abort }
+                    return await self.showAlert(alert, host: host)
+                }
+            } else {
+                presentAlert = nil
+            }
+            FileTransferCenter.shared.uploadPastedPath(body, host: target, isLocal: routed?.isLocal ?? true, hostName: routed?.displayName ?? "远程", presentAlert: presentAlert) { [weak self] message in
                 self?.evaluate(FileTransferCenter.script(message))
             }
         case "notify":
@@ -2063,11 +1985,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                         if let routed { reportSystemOpenRefusal(reason, hostID: routed.hostID, url: url) }
                     }
                 } else if raw == "~" || raw.hasPrefix("~/") || raw.hasPrefix("/") {
-                    // D39: local mode has no embedded editor; file links use
-                    // the Mac's default application. Only absolute/~ paths are
-                    // handed to NSWorkspace, never custom URL schemes. A path of a
-                    // dev machine is not a path on this Mac, so only the local
-                    // host's workspaces may ask.
+                    // Explicit external opens use the Mac's default app.
+                    // Only local workspaces can supply a path on this Mac.
                     guard routed?.isLocal == true else { return }
                     let expanded = (raw as NSString).expandingTildeInPath
                     if expanded.hasPrefix("/") { NSWorkspace.shared.open(URL(fileURLWithPath: expanded)) }
@@ -2231,11 +2150,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         case "presentation":
             // FT124-02: the page's palette command; the state comes back to every window.
             if let on = body["on"] as? Bool { PresentationMode.shared.set(on) }
-        case "allowDowngrade":
-            // K-3: the status bar's 「降级…」 (or IN-05 「替换…」) entry forgets
-            // a remembered decline and runs one new connection cycle, which
-            // asks again.
-            routed?.allowDowngradeNow()
         case "configExport":
             // FT28-01: the saved host list (no credentials) and every other
             // connected host's export; the page reads its own host itself.
@@ -2303,51 +2217,22 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     private static func frameOrigin(_ frame: WKFrameInfo) -> String? {
         let origin = frame.securityOrigin
-        return EditorOrigins.origin(protocol: origin.protocol, host: origin.host, port: origin.port)
+        return WorkspaceOrigin.origin(protocol: origin.protocol, host: origin.host, port: origin.port)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
         let pageOrigin = "http://127.0.0.1:\(session.localPort)"
-        let local = EditorOrigins.canonical(pageOrigin)
-        let registered = HostSessionCenter.shared.editorFrameOrigins()
+        let local = WorkspaceOrigin.canonical(pageOrigin)
         let targetIsMain = action.targetFrame?.isMainFrame ?? true
-        // Derive origins from WKFrameInfo.securityOrigin without falling back to
-        // request.url, so about:blank children of E_host retain E_host and
-        // sandboxed / blob: frames remain opaque (nil).
-        let current = action.targetFrame.flatMap(Self.frameOrigin)
         let source = Self.frameOrigin(action.sourceFrame)
-        let sourceEditor = source.flatMap { registered.contains($0) ? $0 : nil }
-        let currentEditor = current.flatMap { registered.contains($0) ? $0 : nil }
-
         if url.scheme?.lowercased() == "about" {
-            return EditorOrigins.allowsAboutFrame(
-                url: url,
-                targetIsMainFrame: targetIsMain,
-                sourceIsMainFrame: action.sourceFrame.isMainFrame,
-                sourceOrigin: source,
-                sourceEditor: sourceEditor,
-                currentOrigin: current,
-                pageOrigin: pageOrigin
+            return WorkspaceOrigin.allowsAboutFrame(
+                url: url, targetIsMainFrame: targetIsMain, sourceIsMainFrame: action.sourceFrame.isMainFrame,
+                sourceOrigin: source, pageOrigin: pageOrigin
             ) ? .allow : .cancel
         }
-        // A dev-machine editor frame stays inside its own E_host and never
-        // navigates this page. This also keeps it from reaching the local UI.
-        if let sourceEditor {
-            guard !targetIsMain, current == nil || current == sourceEditor,
-                  let destination = EditorOrigins.origin(of: url), destination == sourceEditor else {
-                return .cancel
-            }
-            return .allow
-        }
-        // A frame already showing E_x may only stay on E_x (about: handled above).
-        if let currentEditor {
-            guard let destination = EditorOrigins.origin(of: url), destination == currentEditor else { return .cancel }
-            return .allow
-        }
-        // The local UI origin is for the main page and its own same-origin
-        // frames only. An editor frame was handled above; any other foreign or
-        // opaque frame cannot steer the page or a sibling into the local daemon.
+        // Only the main page and its same-origin frames may reach the local UI.
         if url.scheme == "http", url.host == "127.0.0.1", url.port == session.localPort {
             guard let local else { return .cancel }
             if targetIsMain && !NativeApprovalDocument.allowsNavigation(action.request, port: session.localPort, token: session.token) {
@@ -2366,13 +2251,6 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             }
             return sameLocal ? .allow : .cancel
         }
-        // A first `src` set by the main page may fill a fresh subframe with a
-        // registered E_host. A subframe may not create or redirect another one
-        // into a different host.
-        if !targetIsMain,
-           EditorOrigins.acceptsFrame(isMainFrame: false, url: url, registered: registered, pageOrigin: pageOrigin) {
-            return (action.sourceFrame.isMainFrame && local != nil && source == local) ? .allow : .cancel
-        }
         // The page's own <a download href="blob:…"> (保存输出为文件, v1.41)
         // becomes a WKDownload with a save panel instead of being cancelled.
         if url.scheme == "blob", action.shouldPerformDownload,
@@ -2388,7 +2266,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), action.navigationType == .linkActivated,
            action.sourceFrame.isMainFrame, let local, source == local,
-           !EditorOrigins.targetsLocalPort(url, port: session.localPort) {
+           !WorkspaceOrigin.targetsLocalPort(url, port: session.localPort) {
             openLink(url, action.modifierFlags)
         }
         return .cancel
@@ -2399,8 +2277,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     /// v1.8 links: Cmd/Ctrl+click → a Loom browser tab, Cmd+Option+click (or
     /// no modifier) → the Mac's browser; `loom.browser.swapLinkModifiers` swaps them.
-    private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {
-        let targetHost = host ?? focusedHost
+    private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {
+        let targetHost = focusedHost
         let swap = UserDefaults.standard.bool(forKey: "loom.browser.swapLinkModifiers")
         switch LinkRule.target(command: flags.contains(.command), control: flags.contains(.control), option: flags.contains(.option), swap: swap) {
         case .loom:
@@ -2408,11 +2286,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             // (this Mac's) would resolve its localhost here.
             browsers[targetHost]?.openUserTab(url)
         case .system, .none:
-            // Links in the target host's page (Agent output, diffs) or editor
-            // follow the same rule as openExternal; a loopback the tunnel cannot
-            // forward is refused instead of reaching this Mac (N1). With no
-            // session for the target host nothing is opened rather than treating
-            // it as this Mac.
+            // Forward remote loopback links through the active host's tunnel.
             guard let routed = bound[targetHost] else { return }
             switch BrowserEgress.systemOpen(url: url, remote: !routed.isLocal) {
             case .notRemoteLoopback:
@@ -2436,10 +2310,12 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// every host's browser forgets it. The new page re-sends its frames.
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         approvalDocument.didCommit(navigation: navigation, url: webView.url)
-        if let origin = webView.url.flatMap(EditorOrigins.origin(of:)) {
+        if let origin = webView.url.flatMap(WorkspaceOrigin.origin(of:)) {
             committedLocalOrigin = origin
         }
         retireApprovalClients()
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         guard !closed else { return }
         KeepAwakeCenter.shared.detach(self)
         for tabs in browsers.values { tabs.pageDidReset() }
@@ -2456,6 +2332,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         pageRecovery.didLoad()
         pageStatusHosts.removeAll() // a new document has no strip
         if pageRecovery.reloadPending { load(); return }
+        syncTitlebarInset()
         attention.ready(webView)
         for call in pageCalls.ready() { perform(call) }
         flushShellNavigation()
@@ -2519,6 +2396,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         // The document and its panes died with the renderer; do not leave a
         // native view or a stale popup snapshot over the page that follows.
         for tabs in browsers.values { tabs.pageDidReset() }
+        documentPromptEpoch &+= 1
+        sheetPrompts.abort(tag: documentPromptTag)
         handleWatchdog(watchdog.reset(now: Date()))
         attention.suspend()
         pageCalls.suspend()
@@ -2578,6 +2457,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = !parameters.allowsDirectories
         let response = await sheetPrompts.run(
+            tag: documentPromptTag,
             cancelledResponse: .cancel,
             present: { [weak self, weak window] handle in
                 guard let self, !self.closed, let window else {
@@ -2598,34 +2478,21 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let url = action.request.url,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              !EditorOrigins.targetsLocalPort(url, port: session.localPort) else {
+              !WorkspaceOrigin.targetsLocalPort(url, port: session.localPort) else {
             return nil
         }
-        let pageOrigin = "http://127.0.0.1:\(session.localPort)"
-        let sourceOrigin = Self.frameOrigin(action.sourceFrame)
-        switch EditorOrigins.resolvePopupHost(
-            sourceIsMainFrame: action.sourceFrame.isMainFrame,
-            sourceOrigin: sourceOrigin,
-            pageOrigin: pageOrigin,
-            editorHostID: { HostSessionCenter.shared.editorHostID(forOrigin: $0) }
-        ) {
-        case .focusedHost:
-            openLink(url, action.modifierFlags)
-        case .editorHost(let targetHost):
-            openLink(url, action.modifierFlags, host: targetHost)
-        case .reject:
-            break
-        }
+        guard trustedWorkspaceFrame(action.sourceFrame) else { return nil }
+        openLink(url, action.modifierFlags)
         return nil
     }
 
     private func jsPanelMessage(_ message: String, initiatedByFrame frame: WKFrameInfo) -> String? {
-        EditorOrigins.resolvePanelMessage(
-            message,
-            sourceOrigin: Self.frameOrigin(frame),
-            pageOrigin: "http://127.0.0.1:\(session.localPort)",
-            editorHostName: { HostSessionCenter.shared.editorHostName(forOrigin: $0) }
-        )
+        trustedWorkspaceFrame(frame) ? message : nil
+    }
+
+    private func trustedWorkspaceFrame(_ frame: WKFrameInfo) -> Bool {
+        WorkspaceOrigin.trustedMainFrame(isMainFrame: frame.isMainFrame, sourceOrigin: Self.frameOrigin(frame),
+                                         pageOrigin: "http://127.0.0.1:\(session.localPort)")
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
@@ -2664,10 +2531,10 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             handleWatchdog(watchdog.tick(now: Date(), active: false))
         }
         defer { jsModalPanelCount = max(0, jsModalPanelCount - 1) }
-        return await showAlert(alert)
+        return await showAlert(alert, host: documentPromptTag)
     }
 
-    private func showAlert(_ alert: NSAlert, host: UUID? = nil) async -> NSApplication.ModalResponse {
+    private func showAlert(_ alert: NSAlert, host: UUID? = nil, onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil) async -> NSApplication.ModalResponse {
         guard let window, !closed else { return .abort }
         return await sheetPrompts.run(
             tag: host,
@@ -2686,12 +2553,51 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 if let parent = sheet.sheetParent ?? window {
                     parent.endSheet(sheet, returnCode: .abort)
                 }
-            }
+            },
+            onFinish: onFinish
         )
     }
 
     private func showAlert<T>(_ alert: NSAlert, host: UUID? = nil, transform: (NSApplication.ModalResponse) -> T) async -> T {
         transform(await showAlert(alert, host: host))
+    }
+
+    func presentAlert(
+        _ alert: NSAlert,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        await showAlert(alert, host: host, onFinish: onFinish)
+    }
+
+    func presentSheet(
+        _ panel: NSWindow,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        guard let window, !closed else { return .abort }
+        return await sheetPrompts.run(
+            tag: host,
+            cancelledResponse: .abort,
+            present: { [weak self, weak window] handle in
+                guard let self, !self.closed, let window else {
+                    handle.finish(.abort)
+                    return
+                }
+                window.beginSheet(panel) { response in
+                    MainActor.assumeIsolated { handle.finish(response) }
+                }
+            },
+            dismiss: { [weak window, weak panel] in
+                guard let panel else { return }
+                if let parent = panel.sheetParent ?? window {
+                    parent.endSheet(panel, returnCode: .abort)
+                } else {
+                    panel.orderOut(nil)
+                }
+            },
+            onFinish: onFinish
+        )
     }
 
     // MARK: NSWindowDelegate
@@ -2702,6 +2608,11 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
         invalidateMismatchedOcclusionSnapshot()
+    }
+
+    private func syncTitlebarInset() {
+        let fullScreen = window?.styleMask.contains(.fullScreen) == true
+        evaluate("document.documentElement.classList.toggle('loom-fullscreen', \(fullScreen))")
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -2716,6 +2627,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        syncTitlebarInset()
         UserDefaults.standard.set(true, forKey: WindowPlacement.fullScreenKey(host: hostID))
         clearOcclusionSnapshot()
         if !closed && window?.occlusionState.contains(.visible) == true {
@@ -2725,6 +2637,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        syncTitlebarInset()
         dragLeft.isHidden = false
         dragMiddle.isHidden = false
         // Leaving full screen on the way to closing still counts as the user's choice.
@@ -2849,7 +2762,14 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         for bound in bound.values { bound.detach() }
         bound.removeAll()
         HostSessionCenter.shared.onHostsChanged = nil
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
+        userContentController.removeAllScriptMessageHandlers()
+        userContentController.removeAllUserScripts()
+        if !webView.closeWebPage() {
+            webView.loadHTMLString("", baseURL: nil)
+        }
         if Self.current === self { Self.current = nil }
         onClose?(self)
     }

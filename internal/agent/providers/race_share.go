@@ -67,7 +67,7 @@ func RaceShare(id, from, to, patterns string) (RaceShareText, error) {
 	if err != nil {
 		return RaceShareText{}, err
 	}
-	head, err := gitTrim(rec.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", src.Branch+"^{commit}")
+	head, err := gitTrim(rec.Repo, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+src.Branch+"^{commit}")
 	if err != nil || head == "" {
 		return RaceShareText{}, raceConflict("成员 %s 的分支 %s 不存在了", from, src.Branch)
 	}

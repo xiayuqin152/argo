@@ -74,7 +74,7 @@ function terminalFixture() {
   let focusedHost = 'aaaaaaaa-0000-4000-8000-000000000001';
   const panes = new HostScopedMap(() => focusedHost);
   const context = vm.createContext({
-    switchTimings, app, bus, Terminal, AbortController, bindXtermTheme: schemes.bindXtermTheme,
+    switchTimings, app, bus, Terminal, AbortController, bindXtermTheme: schemes.bindXtermTheme, terminalDisplay: schemes.terminalDisplay,
     WORD_SEPARATOR: '', HIGHLIGHT_LIMIT: 100, fontFamilyFor: () => 'monospace', termFontSize: () => 14,
     optionIsMeta: () => false, minContrast: () => 4.5, screenReader: () => false,
     OverlayScrollbarFitAddon: Addon, Unicode11Addon: Addon, SearchAddon: Addon, TermMask: Addon, TermFlow: Addon,
@@ -110,6 +110,40 @@ function terminalFixture() {
   return { create, createTranscript: () => new context.TranscriptPane({ id: 'task' }, 'context'),
     switchHost: () => { focusedHost = 'bbbbbbbb-0000-4000-8000-000000000002'; } };
 }
+
+test('only a visible live viewer can publish color and cell changes on a capable stream', t => {
+  start(t);
+  const pane = terminalFixture().create('pal');
+  t.after(() => pane.dispose());
+  const frames = [];
+  let focused = true;
+  pane.canClaimGeometry = () => focused;
+  pane.opened = true;
+  pane.syncing = false;
+  pane.sock.open = true;
+  pane.sock.sendJSON = frame => { frames.push(frame); return true; };
+  Object.assign(pane.host, { offsetWidth: 900, offsetHeight: 650 });
+  const cell = { width: 8.42, height: 16 };
+  pane.term._core._renderService = { dimensions: { device: { cell } } };
+  pane.sendDisplay();
+  assert.equal(frames.length, 0, 'legacy streams get no new controls');
+  pane.displaySupported = true;
+  pane.sendDisplay();
+  pane.sendDisplay();
+  assert.equal(frames.length, 1, 'repeated fits are silent');
+  assert.equal(frames[0].type, 'display');
+  assert.deepEqual(frames[0].display.cell, [8, 16]);
+  cell.width = 10;
+  focused = false; pane.sendDisplay(true);
+  focused = true; pane.host.offsetWidth = 0; pane.sendDisplay();
+  pane.host.offsetWidth = 900; pane.chat.active = true; pane.sendDisplay();
+  pane.chat.active = false; pane.syncing = true; pane.sendDisplay();
+  assert.equal(frames.length, 1, 'hidden and syncing panes cannot win a claim');
+  pane.syncing = false; pane.sendDisplay();
+  assert.deepEqual(frames[1].display.cell, [10, 16]);
+  pane.sendDisplay(true);
+  assert.equal(frames.length, 3, 'returning from another window reclaims the palette');
+});
 
 test('existing, parked, new and revived terminals follow appearance without losing session state', t => {
   start(t);

@@ -251,4 +251,129 @@ test('Markdown round trips and local editing', async (t) => {
     assert.equal(deepQuoteModel.doc.firstChild.type.name, 'source_block');
     assert.equal(deepQuoteModel.serialize(), deepQuoteSource);
   });
+  await t.test('patchInline preserves repeated-character/word deletions and escaped pipes in table cells', () => {
+    for (const [source, needle, replacement, expected] of [
+      ['hello world\n', 'hello', 'helo', 'helo world\n'],
+      ['1000\n', '1000', '100', '100\n'],
+      ['aaa\n', 'aaa', 'aa', 'aa\n'],
+      ['foo foo\n', 'foo foo', 'foo', 'foo\n'],
+      ['**aa** bb\n', 'aa', 'a', '**a** bb\n'],
+    ]) {
+      const model = parseRichMarkdown(source);
+      const nextDoc = replaceText(model, needle, replacement);
+      assert.equal(model.serialize(nextDoc), expected, `${source.trim()} -> ${expected.trim()}`);
+    }
+
+    // Editing a table cell containing an escaped pipe (`a\|b` -> `a\|bc`) or inserting `|` after `\` keeps a 2-column table.
+    const tableSrc = '| col1 | col2 |\n| --- | --- |\n| a\\|b | ok |\n';
+    const tableModel = parseRichMarkdown(tableSrc);
+    const editedPipe = tableModel.serialize(replaceText(tableModel, 'a|b', 'a|bc'));
+    const reparsedPipe = parseRichMarkdown(editedPipe);
+    assert.equal(reparsedPipe.doc.firstChild.type.name, 'table');
+    assert.equal(reparsedPipe.doc.firstChild.child(1).childCount, 2, `escaped pipe must stay 2 columns: ${editedPipe}`);
+    assert.equal(reparsedPipe.doc.firstChild.child(1).child(0).textContent, 'a|bc');
+
+    const slashSrc = '| col1 | col2 |\n| --- | --- |\n| a\\\\b | ok |\n';
+    const slashModel = parseRichMarkdown(slashSrc);
+    const editedSlash = slashModel.serialize(replaceText(slashModel, 'a\\b', 'a\\|b'));
+    const reparsedSlash = parseRichMarkdown(editedSlash);
+    assert.equal(reparsedSlash.doc.firstChild.child(1).childCount, 2, `pipe inserted after literal backslash must stay 2 columns: ${editedSlash}`);
+    assert.equal(reparsedSlash.doc.firstChild.child(1).child(0).textContent, 'a\\|b');
+
+    // Typing into empty GFM table cells (`| |` or `||`) or empty ATX headings (`## `) preserves valid syntax without eating characters or adding columns.
+    const emptyTblSrc = '| A | B |\n| --- | --- |\n|  |  |\n';
+    const emptyTblModel = parseRichMarkdown(emptyTblSrc);
+    const tblNode = emptyTblModel.doc.firstChild;
+    const dataRow = tblNode.child(1);
+    const filledCell0 = dataRow.child(0).type.create(dataRow.child(0).attrs, richSchema.node('paragraph', null, richSchema.text('hello')));
+    const filledCell1 = dataRow.child(1).type.create(dataRow.child(1).attrs, richSchema.node('paragraph', null, richSchema.text('world')));
+    const filledRow = dataRow.copy(Fragment.fromArray([filledCell0, filledCell1]));
+    const filledDoc = emptyTblModel.doc.copy(Fragment.from(tblNode.copy(Fragment.fromArray([tblNode.child(0), filledRow]))));
+    const serializedTbl = emptyTblModel.serialize(filledDoc);
+    const reparsedTbl = parseRichMarkdown(serializedTbl);
+    assert.equal(reparsedTbl.doc.firstChild.child(1).childCount, 2, `empty cells filled must stay 2 columns: ${serializedTbl}`);
+    assert.equal(reparsedTbl.doc.firstChild.child(1).child(0).textContent, 'hello');
+    assert.equal(reparsedTbl.doc.firstChild.child(1).child(1).textContent, 'world');
+
+    const emptyHeadingSrc = '## \n\nParagraph\n';
+    const emptyHeadingModel = parseRichMarkdown(emptyHeadingSrc);
+    const h0 = emptyHeadingModel.doc.firstChild;
+    const filledHeading = h0.type.create(h0.attrs, richSchema.text('Section Title'));
+    const filledHeadingDoc = emptyHeadingModel.doc.copy(Fragment.fromArray([filledHeading, emptyHeadingModel.doc.lastChild]));
+    const serializedHeading = emptyHeadingModel.serialize(filledHeadingDoc);
+    assert.equal(serializedHeading, '## Section Title\n\nParagraph\n');
+
+    // Container-prefixed multi-line code blocks, tables, math blocks, and blockquoted lists collapse the enclosing blockquote into a source_block so edits never double `> > `.
+    for (const src of [
+      '> ```js\n> const a = 1;\n> ```\n',
+      '> | A | B |\n> | - | - |\n> | 1 | 2 |\n',
+      '> - quoted a\n> - quoted b\n',
+    ]) {
+      const m = parseRichMarkdown(src);
+      assert.equal(m.doc.firstChild.type.name, 'source_block');
+      assert.equal(m.serialize(), src);
+    }
+    const bqWithFollowing = '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter\n';
+    const bqModel = parseRichMarkdown(bqWithFollowing);
+    assert.equal(bqModel.doc.firstChild.type.name, 'source_block');
+    const editedAfter = bqModel.serialize(replaceText(bqModel, 'After', 'After edited'));
+    assert.equal(editedAfter, '> intro\n>\n> ```js\n> const a = 1;\n> ```\n\nAfter edited\n');
+
+    // Clearing a Setext heading (`Title\n=====` or `Sub\n-----`) serializes as an empty ATX heading rather than orphaned `=====` or `-----`.
+    for (const [src, want] of [['Title\n=====\n\nBody\n', '#\n\nBody\n'], ['Sub\n-----\n\nBody\n', '##\n\nBody\n']]) {
+      const sm = parseRichMarkdown(src);
+      const hNode = sm.doc.firstChild;
+      const clearedDoc = sm.doc.copy(Fragment.fromArray([hNode.type.create(hNode.attrs, null), sm.doc.lastChild]));
+      assert.equal(sm.serialize(clearedDoc), want);
+    }
+
+    // Structural child edits inside a nested blockquote (`> > a\n> > b` adding a paragraph) preserve outer `> ` prefixes across all lines.
+    const nestedBqSrc = '> > line1\n>\n> tail\n';
+    const nestedBqModel = parseRichMarkdown(nestedBqSrc);
+    const outerBq = nestedBqModel.doc.firstChild;
+    const innerBq = outerBq.firstChild;
+    const expandedInner = innerBq.copy(Fragment.fromArray([innerBq.firstChild, richSchema.node('paragraph', null, richSchema.text('line2'))]));
+    const expandedOuter = outerBq.copy(Fragment.fromArray([expandedInner, outerBq.lastChild]));
+    const nestedOut = nestedBqModel.serialize(nestedBqModel.doc.copy(Fragment.from(expandedOuter)));
+    const reparsedNested = parseRichMarkdown(nestedOut);
+    assert.equal(reparsedNested.doc.childCount, 1, `all lines must remain inside outer blockquote: ${nestedOut}`);
+    assert.equal(reparsedNested.doc.firstChild.type.name, 'blockquote');
+
+    // Emptying a marked text span (`**bold**` -> ``) removes the mark cleanly instead of leaving orphaned `****`, and typing `]` inside `[link](url)` escapes `\]`.
+    const boldModel = parseRichMarkdown('keep **drop** end\n');
+    const boldState = EditorState.create({ doc: boldModel.doc });
+    const boldDeleted = boldState.tr.delete(6, 10).doc;
+    assert.equal(boldModel.serialize(boldDeleted), 'keep  end\n');
+    const linkModel = parseRichMarkdown('see [label](https://example.com) now\n');
+    const linkEdited = linkModel.serialize(replaceText(linkModel, 'label', 'a]b'));
+    assert.equal(parseRichMarkdown(linkEdited).doc.firstChild.textContent, 'see a]b now');
+
+    // New multi-paragraph item in ordered list (`10. `) widens continuation lines so the second paragraph stays inside the item.
+    const ordModel = parseRichMarkdown('9. nine\n');
+    const ordList = ordModel.doc.firstChild;
+    const newItem = richSchema.node('list_item', { checked: null }, [
+      richSchema.node('paragraph', null, richSchema.text('ten first')),
+      richSchema.node('paragraph', null, richSchema.text('ten second')),
+    ]);
+    const ordOut = ordModel.serialize(ordModel.doc.copy(Fragment.from(ordList.copy(Fragment.fromArray([ordList.firstChild, newItem])))));
+    const ordReparsed = parseRichMarkdown(ordOut);
+    assert.equal(ordReparsed.doc.childCount, 1, `second paragraph must stay inside item 10: ${ordOut}`);
+    assert.equal(ordReparsed.doc.firstChild.childCount, 2);
+
+    // Tab-delimited list marker (`-\tfirst`), mid-line block triggers (`#foo` -> `# foo`, `hello\n--x` -> `hello\n--`), and mark edge whitespace (`**a bold**` -> ` **bold**`) all preserve structure.
+    const tabModel = parseRichMarkdown('-\tfirst\n');
+    const tabList = tabModel.doc.firstChild;
+    const tabOut = tabModel.serialize(tabModel.doc.copy(Fragment.from(tabList.copy(Fragment.fromArray([tabList.firstChild, newItem])))));
+    assert.equal(parseRichMarkdown(tabOut).doc.childCount, 1, `tab-marker continuation stays inside item: ${tabOut}`);
+
+    for (const [src, needle, rep] of [['#foo\n', '#foo', '# foo'], ['-foo\n', '-foo', '- foo'], ['hello\n--x\n', '--x', '--']]) {
+      const m = parseRichMarkdown(src);
+      const out = m.serialize(replaceText(m, needle, rep));
+      assert.equal(parseRichMarkdown(out).doc.firstChild.type.name, 'paragraph', `${src.trim()} must remain paragraph: ${out}`);
+    }
+    const edgeBold = parseRichMarkdown('keep **a bold** end\n');
+    const edgeDeleted = EditorState.create({ doc: edgeBold.doc }).tr.delete(6, 7).doc;
+    const edgeOut = edgeBold.serialize(edgeDeleted);
+    assert.doesNotMatch(edgeOut, /\*\* bold\*\*/);
+  });
 });

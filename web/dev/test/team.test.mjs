@@ -254,7 +254,7 @@ test('task card auto-continue line (UT-02)', () => {
 test('a member\'s one line shows the most urgent thing first (UT-13)', () => {
   const base = { state: 'done', report: { summary: '做完了' } };
   for (const [card, pre, want] of [
-    [{ ...base, question: { question: { text: 'Q' } }, blockers: ['B'] }, [], ['待答复：Q', 'warn']],
+    [{ ...base, question: { question: { text: 'Q' } }, blockers: ['B'] }, [], ['等待主会话处理', '']],
     [{ ...base, blockers: ['B1', 'B2'] }, [], ['阻塞：B1；B2', 'warn']],
     [{ ...base, state: 'failed', error: '503' }, [], ['503', 'bad']],
     [{ ...base, state: 'failed', error: 'exit status 1: 503', errorSummary: '模型服务暂时不可用' }, [], ['模型服务暂时不可用', 'bad']],
@@ -373,6 +373,14 @@ test('FT30-03 base distance line and the Lead message', () => {
     [{ behind: 3, ahead: 0 }, '落后 integrate/argo-next 3'],
     [{ error: 'unknown revision' }, '无法与 integrate/argo-next 比较：unknown revision'],
   ]) assert.equal(T.baseLine(w(d)), want);
+  const commit = 'a7c4b625'.repeat(5);
+  const pin = { base: commit, baseCommit: commit, distance: { behind: 0, ahead: 0 } };
+  assert.equal(T.baseLine(pin), '基于提交 a7c4b625');
+  assert.equal(T.baseLine(pin, { compact: true }), '');
+  assert.equal(T.baseLine(w({ behind: 0, ahead: 0 }), { compact: true }), '');
+  assert.equal(T.baseLine({ ...pin, distance: { ahead: 2 } }, { compact: true }), '领先 2');
+  assert.equal(T.baseLine({ ...pin, distance: { behind: 1, ahead: 2 } }, { compact: true }), '落后 1 · 领先 2');
+  assert.equal(T.baseLine(w({ behind: 2 }), { compact: true }), '落后 integrate/argo-next 2');
   assert.equal(T.syncText({ id: 't1', worktree: w({ behind: 20, ahead: 5 }) }),
     '后台任务 t1 的分支 fix/x 落后 integrate/argo-next 20 个提交。请用 argo task send t1 让它把分支 rebase 到 integrate/argo-next 最新，解决冲突后重跑检查并汇报。');
 });

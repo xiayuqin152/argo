@@ -32,14 +32,14 @@ func TestTerminalCombinationChatExpectedSession(t *testing.T) {
 		t.Fatalf("wrong frontend target: %+v", request)
 	}
 	called := false
-	service := &Server{ReopenAgentModel: func(ws, run, context, title string, cols, rows int, profile *model.Profile, update model.CodexContextUpdate, expectedSession string, viewer ...bool) (ptyd.Info, bool, error) {
+	service := &Server{ReopenAgentModel: func(ws, run, context, title string, cols, rows int, profile *model.Profile, update model.CodexContextUpdate, expectedSession restore.SessionKey, viewer ...bool) (ptyd.Info, bool, error) {
 		called = true
-		if ws != "ws" || run != "run-A" || expectedSession != request.Body.Target.Session || cols != 40 || rows != 4 {
-			t.Fatalf("expectedSession target crossed identity: %q %q %q %d %d", ws, run, expectedSession, cols, rows)
+		if ws != "ws" || run != "run-A" || expectedSession.ID != request.Body.Target.Session || cols != 40 || rows != 4 {
+			t.Fatalf("expectedSession target crossed identity: %q %q %q %d %d", ws, run, expectedSession.ID, cols, rows)
 		}
 		return ptyd.Info{}, false, restore.ErrSessionChanged
 	}}
-	_, err = service.relaunch(model.Manifest{ID: request.Run, WorkspaceID: "ws"}, nil, "old", "ctx", "", 40, 4, model.CodexContextUpdate{}, request.Body.Target.Session)
+	_, err = service.relaunch(model.Manifest{ID: request.Run, WorkspaceID: "ws"}, nil, "old", "ctx", "", 40, 4, model.CodexContextUpdate{}, restore.SessionKey{ID: request.Body.Target.Session})
 	if !called || err == nil || err.Error() != "原聊天会话已变化，请重新打开模型选择" {
 		t.Fatalf("stale identity not refused: called=%v err=%v", called, err)
 	}

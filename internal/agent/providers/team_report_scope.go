@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"syscall"
 
 	"loom/internal/agent/model"
@@ -83,7 +84,6 @@ func ReportSearchTeamOf(m model.Manifest, b *ReportSearchBudget) (ReportSearchTe
 		if !entry.IsDir() || entry.Name() == m.ID {
 			continue
 		}
-		out.KnownRuns[entry.Name()] = true
 		limit, err := b.Take()
 		if err != nil {
 			out.Stopped = err
@@ -95,14 +95,66 @@ func ReportSearchTeamOf(m model.Manifest, b *ReportSearchBudget) (ReportSearchTe
 			out.Stopped = ErrReportSearchBytes
 			break
 		}
+		if errors.Is(err, os.ErrNotExist) {
+			// Skip directories without manifest.json (e.g. CreatePending
+			// launches) like store.ListChecked; tasks from a damaged run that
+			// lost its manifest stay caught by !team.KnownRuns[task.Run].
+			continue
+		}
+		out.KnownRuns[entry.Name()] = true
 		if err != nil {
 			out.Unreadable++
+			continue
+		}
+		// Other workspaces and engines cannot supply a team root or predecessor.
+		if manifest.WorkspaceID != m.WorkspaceID || manifest.Profile.Engine != m.Profile.Engine {
 			continue
 		}
 		listed = append(listed, manifest)
 	}
 	if out.Stopped != nil {
 		return out, nil // only the selected manifest grants access so far
+	}
+	if m.Resume && m.TeamID != "" && !out.KnownRuns[m.TeamID] {
+		out.KnownRuns[m.TeamID] = true
+		out.Unreadable++
+	}
+	var hasHistoricalResume bool
+	var maxHistResume model.Manifest
+	for _, r := range listed {
+		if r.Resume && r.TeamID == "" {
+			if !hasHistoricalResume || runBefore(maxHistResume, r) {
+				maxHistResume = r
+				hasHistoricalResume = true
+			}
+		}
+	}
+	if !hasHistoricalResume {
+		teamID := ""
+		if m.Resume {
+			teamID = m.TeamID
+		}
+		keepIDs := map[string]bool{m.ID: true}
+		if teamID != "" {
+			byID := make(map[string]model.Manifest, len(listed))
+			for _, r := range listed {
+				byID[r.ID] = r
+			}
+			for cur := teamID; cur != "" && !keepIDs[cur]; {
+				keepIDs[cur] = true
+				parent, ok := byID[cur]
+				if !ok || !parent.Resume {
+					break
+				}
+				cur = parent.TeamID
+			}
+		}
+		listed = slices.DeleteFunc(listed, func(r model.Manifest) bool {
+			if keepIDs[r.ID] {
+				return false
+			}
+			return !r.Resume || (r.TeamID != m.ID && (teamID == "" || r.TeamID != teamID))
+		})
 	}
 	team, err := teamsFrom(b.Context, m, listed, func(run model.Manifest) (teamSession, bool, error) {
 		identity, ok, readErr := recordedTeamSessionWithRead(b.Context, run, func(id, name string, value any) error {
@@ -119,10 +171,10 @@ func ReportSearchTeamOf(m model.Manifest, b *ReportSearchBudget) (ReportSearchTe
 			}
 			return err
 		})
-		// A missing binding may legitimately fall back to the launch. If
-		// neither supplies a complete native identity, an older resume can
-		// no longer be associated; keep that loss visible without joining it.
-		if out.Stopped == nil && (!ok || identity.session == "" || identity.transcript == "") {
+		// A missing binding may legitimately fall back to the launch. Without a
+		// complete native identity, an older resume without TeamID can no
+		// longer associate earlier runs; keep that loss visible without joining.
+		if out.Stopped == nil && (!ok || (hasHistoricalResume && (identity.session == "" || identity.transcript == "") && !runBefore(maxHistResume, run))) {
 			out.Unreadable++
 		}
 		return identity, ok, readErr
@@ -137,4 +189,11 @@ func ReportSearchTeamOf(m model.Manifest, b *ReportSearchBudget) (ReportSearchTe
 		out.Runs, _ = team.of(m.ID)
 	}
 	return out, nil
+}
+
+func runBefore(a, b model.Manifest) bool {
+	if a.Created.Equal(b.Created) {
+		return a.ID < b.ID
+	}
+	return a.Created.Before(b.Created)
 }

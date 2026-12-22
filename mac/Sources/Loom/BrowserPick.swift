@@ -129,7 +129,7 @@ final class BrowserPickSession {
         config.rect = rect
         config.afterScreenUpdates = true
         config.snapshotWidth = NSNumber(value: Double(rect.width))
-        guard let image = try? await view.takeSnapshot(configuration: config),
+        guard let image = try? await view.takeSnapshot(configuration: config, timeout: 5.0),
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             selection.screenshotError = "元素截图失败"
             return
@@ -152,7 +152,7 @@ final class BrowserPickSession {
     private func call(_ p: CGPoint, info: Bool) async throws -> [String: Any]? {
         guard let view else { throw BrowserError("not_found", "标签已关闭") }
         do {
-            return try await BrowserPageFrames(view: view).pick(p.x, p.y, info: info)
+            return try await BrowserPageFrames(view: view, timeout: { 5.0 }).pick(p.x, p.y, info: info)
         } catch is BrowserFrameStale {
             return nil // the frame under the pointer changed: the next move asks again
         }

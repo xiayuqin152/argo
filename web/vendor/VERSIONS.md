@@ -17,6 +17,11 @@ unpacked under /tmp, then copied). Source maps (`*.map`) were not copied; the
 The WebGL renderer (docs/api.md v1.7) is loaded on demand; when WebGL is not
 available or the context is lost, xterm falls back to its DOM renderer.
 
+On WebKit the WebGL atlas requests a 2D backing store with `willReadFrequently`.
+The CPU writes glyph subregions and the renderer reads the canvas for texture
+uploads. This avoids the expensive first partial writes on WebKit while
+retaining glyph warmup and the existing Chromium path.
+
 `xterm/addon-webgl.mjs` has a local patch to 0.19.0's atlas/render ordering.
 Merging atlas pages changes cached glyph texture pages and UV coordinates.
 When a merge happens during `WebglRenderer._updateModel`, vertices already
@@ -59,12 +64,25 @@ existing full-refresh-on-reveal path. These cases and the same-cell-count grid
 resize are covered by `web/dev/test/xterm-atlas-texture.test.mjs` without a
 browser or GPU.
 
+When a terminal closes or switches to a different atlas, the cache detaches
+the scratch canvas if it still belongs to that terminal's DOM. The next glyph
+can reattach it to another owner. This keeps the shared atlas from retaining
+the previous terminal, its event handlers and its scrollback.
+
 `WebglRenderer`'s constructor also registers `_renderLayers`/`_canvas`/atlas
 disposal before appending `_canvas` and wraps `_initializeWebGLState()` in
 `try { ... } catch (h) { this.dispose(); throw h; }`, so a failed WebGL
 initialization (for example, shader compilation or context loss during startup)
-never leaks orphan canvases, the 600 ms cursor blink timer, the ResizeObserver,
-or event listeners. Covered by `web/dev/test/xterm-atlas-texture.test.mjs`.
+never leaks orphan canvases, the 600 ms cursor blink timer, or event listeners.
+Covered by `web/dev/test/xterm-atlas-texture.test.mjs`.
+
+`WebglRenderer.handleResize` owns both the framebuffer and the WebGL viewport.
+The extra canvas `ResizeObserver` could replace the framebuffer with dimensions
+from a rounded CSS box after the viewport had been set in grid pixels. On a
+2× Chromium viewport this clipped the top and right of a resized terminal.
+Grid, font, window and DPR changes still run through xterm's render service.
+Check the first and last cells in `web/dev/e2e-terminal-theme-fit.mjs --dpr 2`
+and the atlas pixel tests above when upgrading.
 
 `xterm/xterm.mjs` has a local patch to xterm 6.0.0's
 `RenderService.handleSelectionChanged`: scroll events with no previous or new
@@ -355,6 +373,11 @@ the current viewport reports that the row awaits reflow; workspace results
 remain available for preview. An actual deferred reflow invalidates the full
 reader, including cached history relocated without a resize event.
 
+The 6.0.0 linkifier clears its last buffer cell and active row on mouse
+leave. On re-entry the same cell needs a fresh lookup, including when a new
+process has replaced the text on that row. Recheck the repeated localhost
+hover in `e2e-terminal-links.mjs` on Chromium and WebKit after an upgrade.
+
 `xterm/addon-search.mjs` has a local patch to 0.16.0: the search engine
 reuses its compiled RegExp per query/case option, wraps reverse navigation to
 the start of the selected logical line (including a match on the final wrapped
@@ -366,3 +389,10 @@ repaints the retained results without rerunning a query or moving selection.
 The page uses web/js/termsrch-addon.js for deadline/cancellation and marker
 reuse. Revalidate with termsrch-worker and termsrch-theme tests when upgrading;
 the npm integrity above describes the original tarball.
+
+## CodeMirror code view
+
+The source files and locked npm tree are in [code-editor](code-editor/BUILD.md).
+CodeMirror view 6.44.3 and state 6.7.6 are bundled with esbuild 0.28.2.
+The [license list](code-editor/LICENSES.txt) gives the exact versions of the
+bundled packages. Language parsers load separately on first use.

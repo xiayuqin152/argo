@@ -27,8 +27,12 @@ func TestTaskStopActiveParserRejectsMixedArgs(t *testing.T) {
 		return
 	}
 	state := inboxEnvironment(t)
+	writeTeamTask(t, providers.TaskMeta{ID: "id", Run: "other", Status: providers.TaskQueued, ProtocolVersion: 1})
 	for _, args := range [][]string{
 		{}, {"two", "ids"},
+		{"id", "--run", "team"}, {"--run=", "id"}, {"--active=false", "--run", "team", "id"},
+		{"--team", "name", "id"},
+		{"id", "--family", "family"}, {"--name", "name", "id"},
 		{"--active"}, {"--active", "--run", ""},
 		{"--active", "--run", "team", "id"},
 		{"--active", "--run", "team", "--family", "family"},
@@ -41,9 +45,13 @@ func TestTaskStopActiveParserRejectsMixedArgs(t *testing.T) {
 	} {
 		before := inboxState(t, state)
 		out, err := capture(t, func() error { return taskStop(args) })
-		if control.ExitCode(err) != 2 || out != "" || !reflect.DeepEqual(before, inboxState(t, state)) {
-			t.Fatalf("usage %v: output=%q err=%v", args, out, err)
+		unchanged := reflect.DeepEqual(before, inboxState(t, state))
+		if control.ExitCode(err) != 2 || out != "" || !unchanged {
+			t.Fatalf("usage %v: exit=%d unchanged=%t output=%q err=%v", args, control.ExitCode(err), unchanged, out, err)
 		}
+	}
+	if err := taskStop([]string{"id", "--active=false"}); err != nil {
+		t.Fatalf("single stop with batch mode disabled: %v", err)
 	}
 }
 
@@ -151,6 +159,9 @@ func TestTaskStopActiveDiscoverableInHelpAndSchema(t *testing.T) {
 			continue
 		}
 		for _, flag := range cmd.Flags {
+			if flag.Name == "--family" || flag.Name == "--name" || flag.Name == "--team" {
+				t.Fatalf("task stop advertises unsupported selector %s", flag.Name)
+			}
 			if flag.Name == "--active" && flag.Type == "boolean" && !flag.TakesValue {
 				count++
 			}

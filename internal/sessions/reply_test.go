@@ -167,6 +167,22 @@ func TestCodexFirstReplyMessageForms(t *testing.T) {
 	}
 }
 
+func TestCodexFirstReplySkipsControlEvents(t *testing.T) {
+	for name, parse := range map[string]func(string, *fileState, []byte) string{"wire": parseLine, "object": parseLineObject} {
+		st := fileState{FirstPrompt: "Check"}
+		for _, line := range []string{
+			`{"type":"event_msg","metadata":{"compaction_output":true},"payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Private summary"}]}}}`,
+			`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","delivery":"async","content":"Question echo"}}}`,
+			`{"type":"event_msg","metadata":{"compaction_output":false},"payload":{"type":"item_completed",` + strings.Repeat(" ", 4096) + `"item":{"type":"AgentMessage","content":[{"type":"Text","text":"Visible reply"}]}}}`,
+		} {
+			parse("codex", &st, []byte(line))
+		}
+		if st.FirstReply != "Visible reply" {
+			t.Errorf("%s first reply = %q", name, st.FirstReply)
+		}
+	}
+}
+
 func TestReplyPreviewMasksBeforeBounding(t *testing.T) {
 	secret := "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
 	raw := strings.Repeat("字", firstReplyLimit-10) + " token=" + secret + strings.Repeat("尾", 20)
@@ -347,6 +363,75 @@ func TestPromptTextHarnessRejectionAndPastedTags(t *testing.T) {
 	}
 }
 
+func TestCodexMixedUserBlocksInIndex(t *testing.T) {
+	const line = `{"type":"response_item","payload":{"type":"message","id":"mixed","role":"user","content":[` +
+		`{"type":"input_text","text":"<subagent_notification>hiddenneedle</subagent_notification>"},` +
+		`{"type":"input_text","text":"<image>"},{"type":"local_image","path":"/work/a.png"},{"type":"input_text","text":"</image>"},` +
+		`{"type":"input_text","text":"<pasted_content><system-reminder>copied</system-reminder></pasted_content>"},{"type":"input_text","text":"  "},` +
+		`{"type":"input_text","text":"<environment_context>hiddenneedle</environment_context>"},` +
+		`{"type":"input_text","text":"then fix layout"},{"type":"input_text","text":"# AGENTS.md instructions for /work"}]}}`
+	const prompt = "<system-reminder>copied</system-reminder> then fix layout"
+	const body = "<system-reminder>copied</system-reminder>\nthen fix layout"
+	for name, parse := range map[string]func(string, *fileState, []byte) string{"wire": parseLine, "object": parseLineObject} {
+		var st fileState
+		parse("codex", &st, []byte(line))
+		if st.Messages != 1 || st.FirstPrompt != prompt || st.RecentPrompt != prompt {
+			t.Errorf("%s index got %d messages, first %q, recent %q", name, st.Messages, st.FirstPrompt, st.RecentPrompt)
+		}
+	}
+
+	ctx := context.Background()
+	ix, home, _ := newIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "09", "rollout-mixed.jsonl")
+	const meta = `{"type":"session_meta","payload":{"id":"mixed","cwd":"/work"}}` + "\n"
+	writeFile(t, path, meta+line+"\n"+
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"Fixed"}]}}}`+"\n")
+	live, ok, err := ix.Touch(ctx, "codex", filepath.Join(home, ".codex"), path)
+	if err != nil || !ok || live.Messages != 1 || live.FirstPrompt != prompt || live.FirstReply != "Fixed" {
+		t.Errorf("live index = %+v, ok=%v err=%v", live, ok, err)
+	}
+	turns, _, err := ReadChatUserTurns(ctx, "codex", path)
+	if err != nil || len(turns) != 1 || turns[0].NativeID != "mixed" || turns[0].Text != body || turns[0].Answer != "Fixed" {
+		t.Errorf("turns = %+v, err=%v", turns, err)
+	}
+	for _, forward := range []bool{true, false} {
+		_, items, err := ReadChatNavigation(ctx, "codex", path, 0, forward, "copied", "user")
+		if err != nil || len(items) != 1 || items[0].ID != "mixed" || items[0].Text != body || items[0].Offset != int64(len(meta)) {
+			t.Errorf("navigation forward=%v: %+v, err=%v", forward, items, err)
+		}
+	}
+	if res := search(t, ix, "layout", "codex", false, false); len(res.Sessions) != 1 || len(res.Sessions[0].Matches) != 1 || res.Sessions[0].Matches[0].Offset != int64(len(meta)) {
+		t.Errorf("missing mixed prompt search result: %+v", res)
+	}
+	for _, query := range []string{"hiddenneedle", "pasted_content"} {
+		if res := search(t, ix, query, "codex", false, false); len(res.Sessions) != 0 {
+			t.Errorf("injected text or wrapper in search: %+v", res)
+		}
+	}
+}
+
+func TestCodexMixedUserBlocksContentFirst(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	path := filepath.Join(home, ".codex", "sessions", "2026", "12", "09", "rollout-content-first.jsonl")
+	// A long leading block can put both the role and record type outside
+	// the prefix used to skip unrelated data. The next scan is incremental.
+	prompt := `{"payload":{"content":[{"type":"input_text","text":"<environment_context>` + strings.Repeat("x", 4096) +
+		`</environment_context>"},{"type":"input_text","text":"Check status"}],"id":"u","role":"user","type":"message"},"type":"response_item"}` + "\n"
+	reply := `{"payload":{"item":{"content":[{"type":"Text","text":"Ready"}],` + strings.Repeat(" ", 4096) +
+		`"type":"AgentMessage","phase":"final"},"type":"item_completed"},"type":"event_msg"}` + "\n"
+	writeFile(t, path, `{"type":"session_meta","payload":{"id":"content-first","cwd":"/work"}}`+"\n"+prompt+reply)
+	ctx := context.Background()
+	list, err := ix.List(ctx, "")
+	if err != nil || len(list) != 1 || list[0].Messages != 1 || list[0].FirstPrompt != "Check status" || list[0].FirstReply != "Ready" {
+		t.Errorf("content-first records missed on initial scan: %+v err=%v", list, err)
+	}
+	appendFile(t, path, strings.NewReplacer("Check status", "Next task", `"id":"u"`, `"id":"v"`).Replace(prompt))
+	list, err = ix.List(ctx, "")
+	if err != nil || len(list) != 1 || list[0].Messages != 2 || list[0].RecentPrompt != "Next task" || list[0].FirstReply != "Ready" {
+		t.Errorf("content-first prompt missed on incremental scan: %+v err=%v", list, err)
+	}
+}
+
 func TestCodexPairedImageFramingInSessionIndexAndNavigation(t *testing.T) {
 	ix, home, _ := newIndex(t)
 	id := "0199aaaa-0000-7000-8000-000000000099"
@@ -365,11 +450,35 @@ func TestCodexPairedImageFramingInSessionIndexAndNavigation(t *testing.T) {
 		t.Fatalf("codex paired image framing leaked into session index: %+v", list[0])
 	}
 
-	_, items, err := ReadChatNavigation(context.Background(), "codex", path, 0, true, "", "user")
-	if err != nil {
-		t.Fatalf("ReadChatNavigation: %v", err)
+	for _, forward := range []bool{true, false} {
+		_, items, err := ReadChatNavigation(context.Background(), "codex", path, 0, forward, "", "user")
+		if err != nil || len(items) != 2 || items[0].Text != "修复登录超时" || len(items[0].Images) != 0 {
+			t.Fatalf("Codex navigation forward=%v: items=%+v err=%v", forward, items, err)
+		}
+		if pic := items[1]; pic.ID != "m2" || pic.Text != "" || len(pic.Images) != 1 || pic.Images[0].Path != "/tmp/b.png" {
+			t.Fatalf("local image forward=%v: %+v", forward, pic)
+		}
 	}
-	if len(items) != 1 || items[0].Text != "修复登录超时" {
-		t.Fatalf("ReadChatNavigation codex user items = %+v, want single clean item", items)
+}
+
+func TestCodexQuotedAsyncReplyInIndex(t *testing.T) {
+	const open = "<send_user_message_question_reply>"
+	const reply = open + "blue</send_user_message_question_reply>"
+	for _, tc := range []struct{ body, want string }{
+		{"    " + reply, reply},
+		{open + "blue", open + "blue"},
+		{reply, ""},
+		{"<pasted_content>" + reply + "</pasted_content>", reply},
+		{"<pasted_content>Caveat: example</pasted_content>", "Caveat: example"},
+		{"Caveat: local command output", ""},
+	} {
+		line := []byte(`{"type":"response_item","payload":{"type":"message","id":"user","role":"user","content":[{"type":"input_text","text":"` + tc.body + `"}]}}`)
+		for name, parse := range map[string]func(string, *fileState, []byte) string{"wire": parseLine, "object": parseLineObject} {
+			var st fileState
+			parse("codex", &st, line)
+			if st.FirstPrompt != tc.want || st.RecentPrompt != tc.want || (st.Messages == 1) != (tc.want != "") {
+				t.Errorf("%s misclassified quoted input %q: %+v", name, tc.body, st.FirstPrompt)
+			}
+		}
 	}
 }

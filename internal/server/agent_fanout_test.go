@@ -4,24 +4,49 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"loom/internal/ptyd/ptydtest"
+	"loom/internal/agent/model"
+	"loom/internal/agent/state"
+	"loom/internal/agent/store"
+	"loom/internal/ptyd"
 )
 
-// Only the empty, in-process terminal directory is used. No terminal, CLI,
-// poller, HTTP server or browser is started by this fixture.
+// Drive the subscriptions directly, with an empty terminal listing and no
+// running PTY, CLI, HTTP server or poller.
 func agentEventStreamFixture(t *testing.T) *Server {
 	t.Helper()
-	s := &Server{PTY: ptydtest.Start(t, filepath.Join(t.TempDir(), "events.sock"))}
+	s := &Server{ctx: t.Context(), PTY: &ptyd.Client{Socket: filepath.Join(t.TempDir(), "missing.sock")}}
 	s.agents = newAgentHub(s)
-	s.agents.closed = true // subscriptions are driven by the fixture, not a poll
+	s.agents.closed = true
+	s.agents.list = func(context.Context) ([]ptyd.Info, int, error) { return nil, 1, nil }
 	return s
+}
+
+// Drive one resync or poll tick synchronously in tests.
+func (h *agentHub) resync(ctx context.Context, sub *agentSub, ws string, known map[string]string) []agentEvent {
+	var out []agentEvent
+	h.sendCards(ctx, sub, ws, maps.Clone(known), h.takeSignals(sub, ws, true), func(ev agentEvent) bool {
+		if ev.Removed {
+			delete(known, ev.Run)
+		} else if ev.card() {
+			known[ev.Run] = ev.WS
+		}
+		out = append(out, ev)
+		return true
+	})
+	return out
+}
+
+func (h *agentHub) retryResyncs() {
+	h.retryResyncsFrom(nil)
 }
 
 func TestAgentEventStreamResyncRemovesLiveRuns(t *testing.T) {
@@ -94,15 +119,25 @@ func TestAgentEventStreamResyncDoesNotRepeatDeliveredRemoval(t *testing.T) {
 	sub.C <- agentEvent{Run: "live-run", WS: "w1", Revision: "v1"}
 	sub.C <- agentEvent{Run: "live-run", WS: "w1", Removed: true}
 	removed := 0
+	s.agents.list = func(context.Context) ([]ptyd.Info, int, error) {
+		if removed > 0 {
+			// The marker is queued after the drain, so every resync event
+			// will have been sent by the time we see it.
+			sub.C <- agentEvent{WS: "w1", Launch: true}
+		}
+		return nil, 1, nil
+	}
 	s.streamAgentEvents(ctx, sub, "w1", func(ev agentEvent) bool {
 		if ev.Removed {
 			removed++
-			sub.Resync <- struct{}{}
+			if removed == 1 {
+				sub.Resync <- struct{}{}
+			}
 		}
-		return true
+		return !ev.Launch
 	}, nil)
-	if removed != 1 {
-		t.Fatalf("delivered removal repeated by resync: %d", removed)
+	if removed != 1 || ctx.Err() != nil {
+		t.Fatalf("removals through resync = %d, context error = %v", removed, ctx.Err())
 	}
 }
 
@@ -136,6 +171,103 @@ func TestAgentEventStreamPreservesOrderFilterAndDeduplication(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("event %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+func TestAgentEventStreamRefreshesAfterPartialWaitingAcknowledgement(t *testing.T) {
+	s := agentEventStreamFixture(t)
+	first, closeFirst := s.agents.subscribe()
+	defer closeFirst()
+	second, closeSecond := s.agents.subscribe()
+	defer closeSecond()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	m := model.Manifest{ID: store.NewID()}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	run := agentRun{manifest: m}
+	v := teamView{Run: m.ID, Revision: "fixed", View: state.View{State: state.Waiting},
+		Asks: []askView{{QuestionID: "q1", Kind: "permission"}, {QuestionID: "q2", Kind: "permission"}}}
+	before := run.waitingView(v)
+	if !slices.Equal(before.WaitingIDs, []string{"q1", "q2"}) {
+		t.Fatalf("initial reminders: %v", before.WaitingIDs)
+	}
+	s.agents.publish(newAgentEvent(m.ID, "ws", before))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, sub := range []*agentSub{first, second} {
+		refreshes := 0
+		ended := s.streamAgentEvents(ctx, sub, "ws", func(ev agentEvent) bool {
+			if ev.Removed {
+				return false
+			}
+			if ev.Revision != "fixed" || ev.State != string(state.Waiting) || !ev.Unread || ev.Attention != before.Attention {
+				t.Fatalf("waiting event changed revision, state, unread or attention: %+v", ev)
+			}
+			refreshes++
+			if sub == first && refreshes == 1 {
+				if err := run.acknowledgeWaiting([]string{"q1"}); err != nil {
+					t.Fatal(err)
+				}
+				after := newAgentEvent(m.ID, "ws", run.waitingView(v))
+				s.agents.publish(after)
+				s.agents.publish(after) // an identical poll remains a duplicate
+				s.agents.publish(agentEvent{Run: m.ID, WS: "ws", Removed: true})
+			} else if refreshes == 2 {
+				if current := run.waitingView(v); !slices.Equal(current.WaitingIDs, []string{"q2"}) {
+					t.Fatalf("remaining reminders: %v", current.WaitingIDs)
+				}
+			}
+			return true
+		}, nil)
+		if ended || refreshes != 2 {
+			t.Fatalf("window got %d refreshes, want initial and partial acknowledgement", refreshes)
+		}
+	}
+}
+
+func TestAgentEventResyncRecoversLaunchChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ws   string
+		want []string
+	}{
+		{name: "all", want: []string{"dropped", "queued"}},
+		{name: "scoped", ws: "dropped", want: []string{"dropped"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := agentEventStreamFixture(t)
+			sub, stop := s.agents.subscribe()
+			defer stop()
+			launches := newLaunchHub(s)
+			launches.changed("queued")
+			for range cap(sub.C) - 1 {
+				s.agents.publish(agentEvent{Run: "worker", WS: "queued", Revision: "progress"})
+			}
+			launches.changed("dropped")
+			launches.changed("dropped")
+			select {
+			case <-sub.Resync:
+			default:
+				t.Fatal("launch invalidation did not overflow the subscriber queue")
+			}
+			known := map[string]string{}
+			var got []string
+			for _, ev := range s.agents.resync(t.Context(), sub, tc.ws, known) {
+				if !ev.Launch || ev.Run != "" {
+					t.Fatalf("unexpected event after launch resync: %+v", ev)
+				}
+				got = append(got, ev.WS)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("resync lost pending launch invalidations: got %v, want %v", got, tc.want)
+			}
+			if again := s.agents.resync(t.Context(), sub, tc.ws, known); len(again) != 0 {
+				t.Fatalf("resync replayed delivered launch invalidations: %+v", again)
+			}
+		})
 	}
 }
 

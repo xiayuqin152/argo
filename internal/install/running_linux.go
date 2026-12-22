@@ -25,7 +25,9 @@ func protectVersion(dir string) (release func(), inUse bool, err error) {
 		}
 	}
 	for _, name := range []string{binname.Name, binname.Legacy} {
-		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY, 0)
+		// A rollback check can encounter an unrelated sibling of a live
+		// binary. Never open a symlink target for writing or wait on a FIFO.
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if errors.Is(err, syscall.ETXTBSY) {
 			closeAll()
 			return nil, true, nil

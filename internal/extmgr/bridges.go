@@ -243,8 +243,29 @@ func (m *Manager) httpDomainCleanupEvents(w http.ResponseWriter, r *http.Request
 	proxy.ServeHTTP(w, req)
 }
 
-// Capabilities queries every running extension's capabilities endpoint.
+var (
+	capCacheTTL      = 5 * time.Second
+	capCacheErrorTTL = 2 * time.Second
+	capCallTimeout   = 1500 * time.Millisecond
+)
+
+func (m *Manager) invalidateCapabilities() {
+	if m == nil {
+		return
+	}
+	m.capMu.Lock()
+	m.capGen++
+	m.capExpires = time.Time{}
+	m.capCached = nil
+	m.capMu.Unlock()
+}
+
+// Capabilities queries every running extension's capabilities endpoint,
+// caching the merged result briefly and deduplicating concurrent refreshes.
 func (m *Manager) Capabilities() []string {
+	if m == nil {
+		return nil
+	}
 	var targets []*Extension
 	for _, ext := range m.Extensions() {
 		if ext.Manifest.Contributes.CapabilitiesEndpoint != "" {
@@ -254,18 +275,78 @@ func (m *Manager) Capabilities() []string {
 	if len(targets) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+
+	for {
+		now := time.Now()
+		m.capMu.Lock()
+		if !m.capExpires.IsZero() && now.Before(m.capExpires) {
+			out := slices.Clone(m.capCached)
+			m.capMu.Unlock()
+			return out
+		}
+		if wait := m.capInFlight; wait != nil {
+			waitGen := m.capGen
+			m.capMu.Unlock()
+			<-wait
+			m.capMu.Lock()
+			if m.capGen == waitGen && !m.capExpires.IsZero() && time.Now().Before(m.capExpires) {
+				out := slices.Clone(m.capCached)
+				m.capMu.Unlock()
+				return out
+			}
+			m.capMu.Unlock()
+			continue
+		}
+		inFlight := make(chan struct{})
+		m.capInFlight = inFlight
+		gen := m.capGen
+		m.capMu.Unlock()
+
+		return m.refreshCapabilities(targets, inFlight, gen)
+	}
+}
+
+func (m *Manager) refreshCapabilities(targets []*Extension, inFlight chan struct{}, gen uint64) []string {
+	var (
+		caps   []string
+		hadErr bool
+		done   bool
+	)
+	defer func() {
+		m.capMu.Lock()
+		if done && m.capGen == gen {
+			ttl := capCacheTTL
+			if hadErr {
+				ttl = capCacheErrorTTL
+			}
+			m.capCached = slices.Clone(caps)
+			m.capExpires = time.Now().Add(ttl)
+		}
+		if m.capInFlight == inFlight {
+			m.capInFlight = nil
+		}
+		close(inFlight)
+		m.capMu.Unlock()
+	}()
+	caps, hadErr = queryCapabilities(targets)
+	done = true
+	return slices.Clone(caps)
+}
+
+func queryCapabilities(targets []*Extension) ([]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), capCallTimeout)
 	defer cancel()
 	if len(targets) == 1 {
 		var resp struct {
 			Capabilities []string `json:"capabilities"`
 		}
-		if err := targets[0].callJSON(ctx, http.MethodGet, targets[0].Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
-			return resp.Capabilities
+		if err := targets[0].callJSON(ctx, http.MethodGet, targets[0].Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err != nil {
+			return nil, true
 		}
-		return nil
+		return resp.Capabilities, false
 	}
 	results := make([][]string, len(targets))
+	errs := make([]bool, len(targets))
 	var wg sync.WaitGroup
 	wg.Add(len(targets))
 	for i, ext := range targets {
@@ -274,17 +355,25 @@ func (m *Manager) Capabilities() []string {
 			var resp struct {
 				Capabilities []string `json:"capabilities"`
 			}
-			if err := ext.callJSON(ctx, http.MethodGet, ext.Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err == nil {
-				results[i] = resp.Capabilities
+			if err := ext.callJSON(ctx, http.MethodGet, ext.Manifest.Contributes.CapabilitiesEndpoint, nil, &resp); err != nil {
+				errs[i] = true
+				return
 			}
+			results[i] = resp.Capabilities
 		}(i, ext)
 	}
 	wg.Wait()
-	var out []string
-	for _, caps := range results {
+	var (
+		out    []string
+		hadErr bool
+	)
+	for i, caps := range results {
+		if errs[i] {
+			hadErr = true
+		}
 		out = append(out, caps...)
 	}
-	return out
+	return out, hadErr
 }
 
 // DoctorTools returns external CLI names contributed by enabled extensions.
@@ -358,7 +447,9 @@ func (m *Manager) SetConfigSwitch(key string, value bool) error {
 	for _, ext := range m.Extensions() {
 		for _, sw := range ext.Manifest.Contributes.ConfigSwitches {
 			if sw.Key == key {
-				return ext.callJSON(ctx, http.MethodPost, "/_ext/config/switch", map[string]any{"key": key, "value": value}, nil)
+				err := ext.callJSON(ctx, http.MethodPost, "/_ext/config/switch", map[string]any{"key": key, "value": value}, nil)
+				m.invalidateCapabilities()
+				return err
 			}
 		}
 	}
@@ -388,32 +479,88 @@ func (m *Manager) ScrubTitle(s string) string {
 }
 
 // WorktreeProtection implements server's worktreeProtector interface across all
-// extensions declaring worktree_protection.
+// extensions declaring worktree_protection. It fails closed: if any declaring
+// extension is not ready/running, fails IPC, returns HTTP >=400, or omits a
+// requested path, a non-empty Error is recorded on every affected path.
 func (m *Manager) WorktreeProtection(ctx context.Context, paths []string) map[string]worktrees.Protection {
 	out := make(map[string]worktrees.Protection, len(paths))
+	unique := make([]string, 0, len(paths))
 	for _, p := range paths {
-		out[p] = worktrees.Protection{}
+		if _, seen := out[p]; !seen {
+			out[p] = worktrees.Protection{}
+			unique = append(unique, p)
+		}
 	}
+	if m == nil || len(unique) == 0 {
+		return out
+	}
+	var targets []*Extension
 	for _, ext := range m.Extensions() {
-		if !ext.Manifest.Contributes.WorktreeProtection {
-			continue
+		if ext.Manifest.Contributes.WorktreeProtection {
+			targets = append(targets, ext)
+		}
+	}
+	if len(targets) == 0 {
+		return out
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	needWait := false
+	for _, ext := range targets {
+		if _, ok := ext.runningClient(); !ok {
+			needWait = true
+			break
+		}
+	}
+	var waitErr error
+	if needWait {
+		waitErr = m.WaitReady(ctx)
+	}
+	appendErr := func(p, msg string) {
+		msg = model.OneLine(msg)
+		if msg == "" {
+			return
+		}
+		cur := out[p]
+		if cur.Error != "" {
+			cur.Error += "；"
+		}
+		cur.Error += msg
+		out[p] = cur
+	}
+	for _, ext := range targets {
+		if waitErr != nil {
+			if _, ok := ext.runningClient(); !ok {
+				msg := fmt.Sprintf("无法从扩展 %s 读取工作树保护状态：%v", ext.Manifest.ID, waitErr)
+				for _, p := range unique {
+					appendErr(p, msg)
+				}
+				continue
+			}
 		}
 		var resp struct {
 			Worktrees map[string]worktrees.Protection `json:"worktrees"`
 		}
-		if err := ext.callJSON(ctx, http.MethodPost, "/_ext/worktree/protection", map[string]any{"paths": paths}, &resp); err != nil {
+		if err := ext.callJSON(ctx, http.MethodPost, "/_ext/worktree/protection", map[string]any{"paths": unique}, &resp); err != nil {
+			msg := fmt.Sprintf("无法从扩展 %s 读取工作树保护状态：%v", ext.Manifest.ID, err)
+			for _, p := range unique {
+				appendErr(p, msg)
+			}
 			continue
 		}
-		for p, got := range resp.Worktrees {
+		for _, p := range unique {
+			got, ok := resp.Worktrees[p]
+			if !ok {
+				appendErr(p, fmt.Sprintf("扩展 %s 未返回工作树保护状态", ext.Manifest.ID))
+				continue
+			}
 			cur := out[p]
 			cur.Reasons = append(cur.Reasons, got.Reasons...)
-			if got.Error != "" {
-				if cur.Error != "" {
-					cur.Error += "；"
-				}
-				cur.Error += got.Error
-			}
 			out[p] = cur
+			if got.Error != "" {
+				appendErr(p, got.Error)
+			}
 		}
 	}
 	return out
@@ -474,81 +621,6 @@ func (e *Extension) forwardControl(ctx context.Context, req control.Request) (an
 			code = control.CodeFailed
 		}
 		return nil, &control.Error{Msg: resp.Error, Code: code}
-	}
-	return resp.Result, nil
-}
-
-// VSCodeExtensionSpec is serialized into ARGO_VSCODE_EXTENSIONS for loom-bridge.
-type VSCodeExtensionSpec struct {
-	ID    string `json:"id"`
-	Dir   string `json:"dir"`
-	Entry string `json:"entry"`
-}
-
-// VSCodeEnv returns environment variables to pass to openvscode-server,
-// including ARGO_VSCODE_EXTENSIONS and per-extension env flags.
-func (m *Manager) VSCodeEnv() []string {
-	var specs []VSCodeExtensionSpec
-	var env []string
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	_ = m.WaitReady(ctx)
-	for _, ext := range m.Extensions() {
-		vs := ext.Manifest.Contributes.VSCode
-		if vs == nil {
-			continue
-		}
-		if dir, err := safeSubpath(ext.Dir, vs.Dir); err == nil {
-			if entry, err := safeSubpath(dir, vs.Entry); err == nil {
-				specs = append(specs, VSCodeExtensionSpec{ID: ext.Manifest.ID, Dir: dir, Entry: entry})
-			}
-		}
-		if vs.EnvEndpoint != "" {
-			var resp struct {
-				Env []string `json:"env"`
-			}
-			if err := ext.callJSON(ctx, http.MethodGet, vs.EnvEndpoint, nil, &resp); err == nil {
-				env = append(env, resp.Env...)
-			}
-		}
-	}
-	if len(specs) > 0 {
-		if b, err := json.Marshal(specs); err == nil {
-			env = append(env, "ARGO_VSCODE_EXTENSIONS="+string(b))
-		}
-	}
-	return env
-}
-
-// VSCodeCall forwards a loom-bridge extension call to the matching extension.
-func (m *Manager) VSCodeCall(ctx context.Context, extID, method string, params json.RawMessage, roots []string) (any, error) {
-	var target *Extension
-	if extID != "" {
-		m.mu.RLock()
-		target = m.byID[extID]
-		m.mu.RUnlock()
-	} else {
-		for _, ext := range m.Extensions() {
-			if ext.Manifest.Contributes.VSCode != nil {
-				target = ext
-				break
-			}
-		}
-	}
-	if target == nil {
-		return nil, errors.New("扩展不可用")
-	}
-	var resp struct {
-		Result any    `json:"result"`
-		Error  string `json:"error"`
-	}
-	if err := target.callJSON(ctx, http.MethodPost, "/_ext/vscode/call", map[string]any{
-		"method": method, "params": params, "roots": roots,
-	}, &resp); err != nil {
-		return nil, err
-	}
-	if resp.Error != "" {
-		return nil, errors.New(resp.Error)
 	}
 	return resp.Result, nil
 }
@@ -947,17 +1019,32 @@ func mapMRError(kind, msg string) error {
 	case "no_mr":
 		return review.ErrNoMR
 	case "invalid":
+		if msg == "" {
+			return review.ErrInvalid
+		}
 		return fmt.Errorf("%w: %s", review.ErrInvalid, msg)
 	case "unavailable":
+		if msg == "" {
+			return review.ErrBackendUnavailable
+		}
 		return fmt.Errorf("%w: %s", review.ErrBackendUnavailable, msg)
 	case "not_logged_in":
 		return review.ErrNotLoggedIn
 	case "identity_changed":
 		return review.ErrIdentityChanged
 	case "failed":
+		if msg == "" {
+			return review.ErrBackendFailed
+		}
 		return fmt.Errorf("%w: %s", review.ErrBackendFailed, msg)
 	default:
-		return errors.New(msg)
+		if msg != "" {
+			return errors.New(msg)
+		}
+		if kind != "" {
+			return fmt.Errorf("%w: %s", review.ErrBackendFailed, kind)
+		}
+		return review.ErrBackendFailed
 	}
 }
 
@@ -967,22 +1054,31 @@ type mrEnvelope struct {
 	Kind  string `json:"kind"`
 }
 
-func (e *mrEnvelope) mrError() (string, string) {
-	return e.Kind, e.Error
+func (e *mrEnvelope) mrStatus() (bool, string, string) {
+	return e.OK, e.Kind, e.Error
 }
 
 type mrResponse interface {
-	mrError() (kind, msg string)
+	mrStatus() (ok bool, kind, msg string)
 }
 
 func (b *extMRBackend) rpc(ctx context.Context, payload any, out mrResponse) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ext := b.ext()
 	if ext == nil {
 		return review.ErrNoMR
 	}
 	client, ok := ext.runningClient()
 	if !ok {
-		return review.ErrNoMR
+		if err := b.m.WaitReady(ctx); err != nil {
+			return fmt.Errorf("%w: %v", review.ErrBackendUnavailable, err)
+		}
+		client, ok = ext.runningClient()
+		if !ok {
+			return fmt.Errorf("%w: extension %s is not running", review.ErrBackendUnavailable, ext.Manifest.ID)
+		}
 	}
 	rawReq, err := json.Marshal(payload)
 	if err != nil {
@@ -1007,10 +1103,28 @@ func (b *extMRBackend) rpc(ctx context.Context, payload any, out mrResponse) err
 		out = &env
 	}
 	unmarshalErr := json.Unmarshal(raw, out)
-	if kind, msg := out.mrError(); msg != "" {
+	respOK, kind, msg := out.mrStatus()
+	if msg != "" || kind != "" {
 		return mapMRError(kind, msg)
 	}
-	return unmarshalErr
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		sentinel := review.ErrBackendFailed
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			sentinel = review.ErrBackendUnavailable
+		}
+		if snippet := model.OneLineBounded(string(raw), 200); snippet != "" {
+			return fmt.Errorf("%w: extension HTTP %d: %s", sentinel, resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("%w: extension HTTP %d", sentinel, resp.StatusCode)
+	}
+	if unmarshalErr != nil {
+		return unmarshalErr
+	}
+	if !respOK {
+		return fmt.Errorf("%w: extension MR RPC returned ok=false", review.ErrBackendFailed)
+	}
+	return nil
 }
 
 func (b *extMRBackend) rpcRaw(ctx context.Context, payload any) (json.RawMessage, error) {

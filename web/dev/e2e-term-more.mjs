@@ -875,9 +875,9 @@ try {
   const seen = await bearer();
   ok(seen.ok, `FT124-03 演示中新输出里的 Authorization 值盖成「••••」，Bearer 前缀不盖：${JSON.stringify(seen.shown)}`);
   // BG270-01: loomd's answer held back; every frame that draws the new line already has its cover.
-  await ev(`(async () => { const { api } = await import('/js/api.js'); const real = api.redactSpans; window.__release = () => { api.redactSpans = real; for (const f of held.splice(0)) f(); };
-    const held = []; api.redactSpans = (l) => new Promise((r) => held.push(() => r(real.call(api, l))));
-    const p = ${pane(A)}; window.__frames = { seen: 0, bare: 0 };
+  await ev(`(async () => { const { apiFor } = await import('/js/api.js'); const p = ${pane(A)}; const hostApi = apiFor(p.hostID); const real = hostApi.redactSpans; window.__release = () => { hostApi.redactSpans = real; for (const f of held.splice(0)) f(); };
+    const held = []; hostApi.redactSpans = (l) => new Promise((r) => held.push(() => r(real.call(hostApi, l))));
+    window.__frames = { seen: 0, bare: 0 };
     window.__onr = p.term.onRender(() => { const b = p.term.buffer.active; let at = -1;
       for (let y = b.baseY; y < b.length; y++) if (b.getLine(y)?.translateToString(true).startsWith('TOKEN=hold5678')) at = y;
       if (at < 0) return; window.__frames.seen++; if (![...p.mask.decos].some((d) => d.marker.line === at)) window.__frames.bare++; });

@@ -93,7 +93,7 @@ const DEFINES = {
   api: 'api.js', apiFor: 'api.js', client: 'host-client.js', clientFor: 'host-client.js', activeClient: 'host-client.js',
   activeHostID: 'host-client.js', pageHostID: 'host-client.js', resourceKey: 'host-client.js', workspaceKey: 'host-client.js',
   HostScopedMap: 'host-client.js', HostScopedSet: 'host-client.js', storageSlot: 'host-storage.js', activeSlot: 'host-storage.js',
-  hostFocused: 'state.js', stillFocused: 'state.js', focusRef: 'state.js', stampHost: 'state.js', loadProfiles: 'state.js', isFocusedWs: 'state.js',
+  hostFocused: 'state.js', stillFocused: 'state.js', focusRef: 'state.js', stampHost: 'state.js', isFocusedWs: 'state.js',
 };
 
 // Comments and string/regex-free code, one string.

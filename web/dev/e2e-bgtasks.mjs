@@ -4,12 +4,9 @@
 // leader run show in the current workspace's sidebar.
 //   - GET /api/tasks?ws= lists the workspace's tasks with their --team and
 //     leaves out a task whose directory is outside the workspace
-//   - the group is one collapsed row with counts by default (U157); opening
-//     it lists the tasks grouped by team, and the choice survives a reload
-//   - a click on a task opens its read-only transcript pane and starts no
-//     terminal
-//   - FT30-03: a --worktree task whose base moved on shows 「落后 N」 on its
-//     row, the tooltip has the full distance
+//   - only actionable tasks stay in the sidebar, including after a reload
+//   - the paged history can find groups, completed runs and worktree distance
+//   - opening a task shows its read-only transcript without creating a terminal
 // Screenshots at 1280 and 900 px width go to --shots.
 //
 //   node web/dev/e2e-bgtasks.mjs [--loomd <prebuilt>] [--shots <dir>] [--keep]
@@ -140,12 +137,12 @@ try {
     if (await ev(`__loom.app.wsId !== ${JSON.stringify(ws.id)}`)) await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)})`);
     await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '切到测试工作区');
   };
-  const group = `document.querySelector('.t-row.bgtasks-row')`;
-  const taskRows = `[...document.querySelectorAll('.t-row.bgtask-row')]`;
-
+  const taskRows = `[...document.querySelectorAll('.t-row.session-task')]`;
+  const taskRow = id => `document.querySelector('.session-task[data-id="task:${id}"]')`;
+  const historyEntry = id => `document.querySelector('.history-entry[data-execution="${id}"]')`;
+  const openHistory = () => ev(`document.querySelector('.sb-nav-item[title="后台任务"]').click()`);
   await open();
-  await sleep(500);
-  ok(await ev(`!${group}`), '没有后台任务时不显示「后台任务」组');
+  ok(await ev(`${taskRows}.length === 0`), '空工作区没有任务占位行');
 
   const slow = task('--team', 'nightly', '--name', '慢任务', '-w', proj, '慢任务');
   const fast = task('--name', '快任务', '-w', proj, '快任务');
@@ -157,36 +154,31 @@ try {
   ok(list.tasks.length === 2 && byId[slow]?.team === 'nightly' && byId[fast] && !byId[far], 'GET /api/tasks 只列工作区内的任务并带 team');
   ok(byId[slow].state === 'running' && byId[fast].outcome === 'reported_done', 'GET /api/tasks 带状态与 outcome');
 
-  await until(`${group}?.querySelector('.count-pill')?.textContent === '2'`, '侧栏出现「后台任务」组，计数 2', 25000);
-  ok(await ev(`${group}.getAttribute('aria-expanded') === 'false' && ${taskRows}.length === 0`), '默认折叠，不列出任务（U157）');
-  ok(await ev(`${group}.textContent.includes('1 运行中')`), '折叠行显示 1 运行中');
-  await shot('1280-collapsed');
-
-  await ev(`${group}.click()`);
-  await until(`${taskRows}.length === 2`, '展开后列出两个任务');
-  const labels = await ev(`[...document.querySelectorAll('.t-row.bgteam-row .nm')].map((n) => n.textContent)`);
-  ok(JSON.stringify(labels) === JSON.stringify(['nightly', '未分组']), '按 --team 分组：' + labels.join('、'));
-  const states = await ev(`Object.fromEntries(${taskRows}.map((r) => [r.dataset.id, r.querySelector('.bgtask-state').textContent]))`);
-  ok(states['bgtask:' + slow] === '运行中' && states['bgtask:' + fast] === '汇报完成', '行内状态：' + JSON.stringify(states));
-  await shot('1280-open');
+  await until(`${taskRow(slow)}?.querySelector('.st.active')?.getAttribute('aria-label') === '运行中'`, '后台启动任务直接显示在侧栏', 25000);
+  ok(await ev(`${taskRows}.length === 1 && ${taskRow(slow)}.title.includes('nightly')`), '运行中的任务标明分组，已完成和目录外任务不占侧栏');
+  await shot('1280-live');
+  await openHistory();
+  await until(`!!${historyEntry(slow)} && !!${historyEntry(fast)}`, '历史包含正在执行和已完成的任务');
+  ok(await ev(`document.querySelectorAll('.history-entry').length === 2 && ${historyEntry(slow)}.textContent.includes('nightly') && ${historyEntry(fast)}.textContent.includes('汇报完成')`), '历史区分分组和完成状态');
+  await shot('1280-history');
   await size(900);
-  await sleep(300);
-  await shot('900-open');
+  await ev(`(() => { const s = document.querySelector('.history-search input'); s.value = 'nightly'; s.dispatchEvent(new Event('input')); })()`);
+  await until(`document.querySelectorAll('.history-entry').length === 1 && !!${historyEntry(slow)}`, '按分组检索任务');
+  await shot('900-group');
   await size(1280);
-
   await open();
-  await until(`${taskRows}.length === 2`, '刷新页面后仍保持展开', 25000);
+  await until(`${taskRows}.length === 1 && !!${taskRow(slow)}`, '刷新后恢复执行中的任务', 25000);
 
   const terminals = async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).length;
   const before = await terminals();
-  await ev(`document.querySelector('.t-row.bgtask-row[data-id="bgtask:${slow}"]').click()`);
-  await until(`document.querySelector('[data-pane="transcript:${slow}"]')`, '点击任务打开只读过程窗格');
+  await ev(`${taskRow(slow)}.click()`);
+  await until(`!!document.querySelector('[data-pane="transcript:${slow}"]')`, '点击任务打开只读过程窗格');
   ok(await ev(`document.querySelector('[data-pane="transcript:${slow}"] .ro')?.textContent === '只读'`), '过程窗格标注只读');
   ok((await terminals()) === before, '点击任务不新建终端');
 
   fs.writeFileSync(path.join(HOME, 'release'), '');
   ok(run('task', 'wait', slow, '--timeout', '20').status === 0, '慢任务完成');
-  await until(`${taskRows}.find((r) => r.dataset.id === 'bgtask:${slow}')?.querySelector('.bgtask-state').textContent === '汇报完成'`, '侧栏刷新为汇报完成', 25000);
+  await until(`${taskRows}.length === 0`, '完成后任务退出侧栏', 25000);
 
   // FT30-03: the branch has no upstream; the row compares it with its base.
   const g = (...a) => { const r = spawnSync('git', ['-c', 'user.name=f', '-c', 'user.email=f@example.com', ...a], { cwd: proj, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(`git ${a.join(' ')}: ${r.stderr}`); };
@@ -195,22 +187,19 @@ try {
   ok(run('task', 'wait', wt, '--timeout', '20').status === 0, '工作树任务完成');
   g('commit', '-q', '--allow-empty', '-m', 'main 1');
   g('commit', '-q', '--allow-empty', '-m', 'main 2');
-  const wtRow = `document.querySelector('.t-row.bgtask-row[data-id="bgtask:${wt}"]')`;
-  await until(`${wtRow}?.querySelector('.bgtask-base')?.textContent === '落后 2'`, '工作树任务行显示「落后 2」', 25000);
-  ok(await ev(`${wtRow}.title.includes('落后 main 2') && !${taskRows}.some((r) => r !== ${wtRow} && r.querySelector('.bgtask-base'))`), '悬停写明与 base 的距离；没有 worktree 的任务不显示');
+  await openHistory();
+  const branch = `${historyEntry(wt)}?.querySelector('.history-branch')`;
+  await until(`${branch}?.textContent === '落后 main 2'`, '在历史里显示已完成任务相对主分支的进度', 25000);
+  ok(await ev(`${branch}.title.includes('落后 main 2') && document.querySelectorAll('.history-branch:not([hidden])').length === 1`), '没有工作树的任务不显示基线');
+  await ev(`${historyEntry(wt)}.querySelector('.history-open').click()`);
+  await until(`!!document.querySelector('[data-pane="transcript:${wt}"]')`, '历史条目打开对应轮次');
 
-  await ev(`${group}.click()`);
-  await until(`${taskRows}.length === 0 && ${group}.getAttribute('aria-expanded') === 'false'`, '再次点击收起');
-
-  // FT20-05: a task without a lead that asks reaches the status bar.
+  // A task without a lead can finish blocked. It is not a user prompt.
   const asking = task('--team', 'nightly', '-w', proj, '--name', '提问', '问我一个问题');
   ok(run('task', 'wait', asking, '--timeout', '20').status === 3, '提问的任务结束本轮（wait 退出码 3）');
-  const waitingItem = `document.querySelector('[data-key="bgtasks-waiting"]')`;
-  await until(`${waitingItem}?.textContent === '1 个后台任务等你回答'`, '状态栏显示 1 个后台任务等你回答', 25000);
-  ok(await ev(`${waitingItem}.title.includes('提问：要不要改公共接口？')`), '悬停写出任务名和问题');
-  await shot('1280-statusbar-waiting');
-  await ev(`${waitingItem}.click()`);
-  await until(`document.querySelector('[data-pane="transcript:${asking}"]')`, '点状态栏打开提问任务的过程窗格');
+  await until(`!!${taskRow(asking)} && ${taskRow(asking)}.innerText.includes('受阻')`, '没有主会话的独立任务标记受阻', 25000);
+  ok(await ev(`!document.querySelector('[data-key="bgtasks-waiting"]') && !${taskRow(asking)}.title.includes('要不要改公共接口？')`), '状态栏与任务列表不要求用户回答');
+  await shot('1280-task-blocked');
 
   ok(errors.length === 0, '页面没有 JS 异常' + (errors.length ? '：' + errors.join(' | ') : ''));
   console.log('全部通过');

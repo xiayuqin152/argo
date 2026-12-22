@@ -248,9 +248,9 @@ func (h *Hub) replay(ctx context.Context, c Caller, p Params) (any, error) {
 		return nil, err
 	}
 	tab := p.Tab
-	call := func(op string, args map[string]any) (map[string]any, error) {
+	callTab := func(targetTab, op string, args map[string]any) (map[string]any, error) {
 		raw, _ := json.Marshal(args)
-		v, err := h.Do(ctx, c, Params{Op: op, Tab: tab, Args: raw, TimeoutMS: p.TimeoutMS, GrantWaitMS: p.GrantWaitMS})
+		v, err := h.Do(ctx, c, Params{Op: op, Tab: targetTab, Args: raw, TimeoutMS: p.TimeoutMS, GrantWaitMS: p.GrantWaitMS})
 		if err != nil {
 			return nil, err
 		}
@@ -261,6 +261,9 @@ func (h *Hub) replay(ctx context.Context, c Caller, p Params) (any, error) {
 		var out map[string]any
 		err = json.Unmarshal(b, &out)
 		return out, err
+	}
+	call := func(op string, args map[string]any) (map[string]any, error) {
+		return callTab(tab, op, args)
 	}
 	results := []map[string]any{}
 	finish := func(ok bool) map[string]any {
@@ -408,7 +411,7 @@ func (h *Hub) replay(ctx context.Context, c Caller, p Params) (any, error) {
 				}
 			case "popup":
 				if !s.Observe {
-					out, err = call("open", map[string]any{"url": a.expand(s.URL), "new": true})
+					out, err = callTab("", "open", map[string]any{"url": a.expand(s.URL), "new": true})
 					if err == nil {
 						t, _ := out["tab"].(map[string]any)
 						tab, _ = t["id"].(string)

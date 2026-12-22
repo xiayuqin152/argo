@@ -4,7 +4,7 @@
 // 发给 Agent still carry the real text; leaving the presentation removes every
 // cover at once. Scrollback is covered too (one scan when it starts, then the
 // rows new output touched).
-import { api } from './api.js';
+import { api, apiFor } from './api.js';
 import { redactText } from './redact.js';
 import { logicalLines, coverRanges, presenting, MASK_BATCH } from './termmask-model.js';
 import { lineSpan, reflowRevision } from '../vendor/xterm/deferred-reflow.mjs';
@@ -262,7 +262,8 @@ export class TermMask {
     try {
       while (part.length) {
         let res;
-        try { res = await api.redactSpans(part.map((l) => l.text)); } catch { failed = true; }
+        const redactApi = this.pane?.hostID && typeof apiFor === 'function' ? apiFor(this.pane.hostID) : api;
+        try { res = await redactApi.redactSpans(part.map((l) => l.text)); } catch { failed = true; }
         if (epoch !== this.epoch || this.term !== t || !presenting()) return;
         if (this.refreshReflow()) return;
         if (!anchor || anchor.isDisposed) {
@@ -401,7 +402,7 @@ if (typeof window !== 'undefined') {
 // (the whole value; a textarea cannot cover part of its text). The value
 // itself is untouched.
 const fields = new Set();
-export function maskField(el, read = () => el.value ?? el.textContent) {
+export function maskField(el, read = () => el.value ?? el.textContent, hostID) {
   let timer = 0, asked = 0, stopped = false, watching = false, observer = null;
   const soon = () => { if (!stopped && presenting() && !timer) timer = setTimeout(check, 250); };
   const attach = () => {
@@ -430,7 +431,8 @@ export function maskField(el, read = () => el.value ?? el.textContent) {
     const text = read() || '';
     if (!text) { el.classList.remove('mask-secret'); return; }
     const my = ++asked;
-    api.redactSpans([text]).then((res) => { if (!stopped && my === asked) el.classList.toggle('mask-secret', !!res?.spans?.[0]?.length && presenting()); }, () => {
+    const redactApi = hostID && typeof apiFor === 'function' ? apiFor(hostID) : api;
+    redactApi.redactSpans([text]).then((res) => { if (!stopped && my === asked) el.classList.toggle('mask-secret', !!res?.spans?.[0]?.length && presenting()); }, () => {
       // BG238-01: unknown means covered, and asked again later.
       if (stopped || my !== asked) return;
       el.classList.toggle('mask-secret', presenting());

@@ -13,7 +13,7 @@ import { normalizeOverrides, validateSpec, specFromEvent, findConflicts, planRea
 import { settingsCategories, settingsOpen } from './settings.js';
 import { inNativeShell, shellHas, post, SHELL_CAP } from './bridge.js';
 import { isImeOwned } from './ime.js';
-import { toast } from './ui.js';
+import { toast, dialogOpen, menuOpen, registerDialog } from './ui.js';
 
 const SETTING_KEY = 'customShortcuts';
 // 只列有标题、当前不隐藏的命令；内部隐藏命令不开放改键。
@@ -103,6 +103,7 @@ let repeatAbort = null;
 let captureViewObserver = null;
 // A conflict owns its window listeners only while its settings view owns it.
 let conflictAbort = null;
+let conflictDialog = null;
 function closeConflict() { conflictAbort?.(); }
 function endRepeat() {
   repeatAbort?.();
@@ -127,16 +128,25 @@ bus.on('settings-visibility', (open) => {
 bus.on('settings-category', (id) => {
   if (id !== 'shortcuts' && (capturingId || repeatAbort || conflictAbort)) cancelCapture();
 });
+bus.on('host', () => {
+  if (capturingId || repeatAbort || conflictAbort) cancelCapture();
+});
 // 首个 keydown 完成录入后，同一物理按键的 repeat 仍属于这次手势；主键
 // keyup 或窗口 blur 才结束它，普通快捷键自己的 repeat 不受影响。
 function armRepeat(event) {
   const code = event.code;
+  const metaHeld = !!event.metaKey;
   const onRepeat = (e) => {
-    if (isImeOwned(e) || !e.repeat || e.code !== code) return;
+    if ((conflictDialog ? !conflictDialog.isTop() : dialogOpen()) || menuOpen()) { endRepeat(); return; }
+    if (isImeOwned(e)) return;
+    if (!e.repeat) { endRepeat(); return; }
+    if (e.code !== code) return;
     e.preventDefault();
     e.stopPropagation();
   };
-  const onKeyUp = (e) => { if (e.code === code) endRepeat(); };
+  const onKeyUp = (e) => {
+    if (e.code === code || (metaHeld && (e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight'))) endRepeat();
+  };
   const onBlur = () => endRepeat();
   repeatAbort = () => {
     window.removeEventListener('keydown', onRepeat, true);
@@ -164,7 +174,7 @@ function observeAncestors(root, options, callback) {
   };
 }
 function startCapture(id, anchor) {
-  if (capturingId || repeatAbort) cancelCapture();
+  if (capturingId || repeatAbort || conflictAbort) cancelCapture();
   capturingId = id;
   setShortcutCapture(true);
   renderMounted();
@@ -174,6 +184,7 @@ function startCapture(id, anchor) {
     if (!mounted?.isConnected && (capturingId || repeatAbort)) cancelCapture();
   });
   const onKey = (e) => {
+    if (dialogOpen() || menuOpen()) { cancelCapture(); return; }
     if (isImeOwned(e)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -196,7 +207,8 @@ function startCapture(id, anchor) {
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('pointerdown', onPointer, true);
   window.addEventListener('blur', onBlur, true);
-  anchor?.focus?.();
+  const captureBtn = mountedState?.rows?.get?.(id)?.keyArea || mounted?.querySelector?.(`[data-capture="${id}"]`);
+  (captureBtn?.isConnected ? captureBtn : anchor)?.focus?.();
 }
 function renderHint(id, text) {
   const chip = document.querySelector(`[data-capture="${id}"] .sc-hint`);
@@ -241,18 +253,36 @@ function askConflict(id, spec, plan) {
       h('button.btn.sm', { type: 'button', onclick: () => { if (conflictAbort !== close) return; close(); renderMounted(); } }, '取消')));
   let observer = null;
   let closed = false;
+  let dialog = null;
   const close = () => {
     if (closed) return;
     closed = true;
+    const d = dialog;
+    dialog = null;
+    if (conflictDialog === d) conflictDialog = null;
+    d?.remove();
     observer?.disconnect();
     pop.remove();
     window.removeEventListener('pointerdown', outside, true);
     window.removeEventListener('keydown', escape, true);
     if (conflictAbort === close) conflictAbort = null;
   };
-  const outside = (e) => { if (!pop.contains(e.target)) close(); };
-  const escape = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+  const outside = (e) => {
+    if ((dialog && !dialog.isTop()) || menuOpen()) return;
+    if (!pop.contains(e.target)) close();
+  };
+  const escape = (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || isImeOwned(e) || (dialog ? !dialog.isTop() : dialogOpen()) || menuOpen()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
   conflictAbort = close;
+  dialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => close(),
+    onShortcut: (cmdId) => { if (cmdId === 'closeTab') close(); },
+  }) : null;
+  conflictDialog = dialog;
   row.append(pop);
   window.addEventListener('pointerdown', outside, true);
   window.addEventListener('keydown', escape, true);
@@ -398,7 +428,7 @@ function fill(box) {
     ]));
   box.replaceChildren(...[
     h('h2.settings-h', '键盘快捷键'),
-    h('p.settings-desc', '列出 Argo 全局命令和当前快捷键，可改键、清除或恢复默认；修改随页面设置一起保存，并同步到 Mac 原生菜单。内嵌 VS Code 自己的快捷键不在这里。'),
+    h('p.settings-desc', '可改键、清除或恢复默认快捷键。更改会自动保存，并同步到 Mac 菜单。'),
     shellNote,
     group,
   ].filter(Boolean));

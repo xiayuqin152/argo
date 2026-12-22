@@ -110,13 +110,10 @@ func muxDenied(header [16]byte) []byte {
 func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Context) (io.ReadWriteCloser, error), authorize func(context.Context, string) error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	incoming, writer := io.Pipe()
-	pumpDone := make(chan struct{})
-	go func() { copyPooled(writer, client); writer.Close(); cancel(); close(pumpDone) }()
-	stopClient := context.AfterFunc(ctx, func() { client.Close(); incoming.Close() })
+	stopClient := context.AfterFunc(ctx, func() { client.Close() })
 	defer stopClient()
-	defer func() { client.Close(); incoming.Close(); writer.Close(); <-pumpDone }()
-	br := bufio.NewReader(incoming)
+	defer client.Close()
+	br := bufio.NewReader(client)
 	// Do not open the device service before a complete client request exists.
 	frame, err := readMux(br)
 	if err != nil {
@@ -163,8 +160,22 @@ func proxyUSBMux(parent context.Context, client net.Conn, open func(context.Cont
 				return
 			}
 			done := make(chan struct{}, 2)
-			go func() { copyPooled(client, server); cancel(); done <- struct{}{} }()
-			go func() { copyPooled(up, br); cancel(); done <- struct{}{} }()
+			half := func(dst io.WriteCloser, src io.Reader) {
+				if _, err := copyPooled(dst, src); err != nil {
+					cancel()
+					client.Close()
+					up.Close()
+				} else if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+					if cw.CloseWrite() != nil {
+						dst.Close()
+					}
+				} else {
+					dst.Close()
+				}
+				done <- struct{}{}
+			}
+			go half(client, server)
+			go half(up, br)
 			<-done
 			<-done
 			return

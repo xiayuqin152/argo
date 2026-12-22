@@ -1,8 +1,7 @@
 #files { width: var(--files-w, 300px); flex: none; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--seam); background: var(--surface-canvas); }
 #files[hidden] { display: none; }
-.files-toolbar, .files-root-row { display: flex; align-items: center; gap: 4px; padding: 3px 8px; min-height: 32px; border-bottom: 1px solid var(--border); }
-.files-title { display: inline-flex; gap: 6px; align-items: center; font-weight: 600; }
-.files-title svg, .files-row svg, .files-hit svg { width: 14px; height: 14px; flex: none; }
+.files-root-row { display: flex; align-items: center; gap: 4px; padding: 3px 8px; min-height: 32px; border-bottom: 1px solid var(--border); }
+.files-row svg, .files-hit svg { width: 14px; height: 14px; flex: none; }
 .files-root { flex: 1; min-width: 0; background: transparent; color: var(--foreground); border: none; font: inherit; text-overflow: ellipsis; }
 .files-search-row { padding: 7px 8px 4px; }
 .files-search { width: 100%; }
@@ -20,9 +19,37 @@
 .files-row:focus-visible, .files-hit:focus-visible { outline: 1px solid var(--ring); outline-offset: -1px; }
 .files-message { padding: 6px 12px; color: var(--muted-foreground); font-size: var(--fs-md); }
 .files-hit { display: flex; flex-direction: column; width: 100%; gap: 3px; padding: 7px 10px; border: 0; background: transparent; color: var(--foreground); font: var(--fs-md) var(--app-font-family); text-align: left; cursor: pointer; }
-.files-hit-name { display: flex; align-items: center; gap: 5px; }
+.files-hit-name { display: flex; width: 100%; align-items: center; gap: 5px; }
+.files-hit-name bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-hit-name .hint { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .files-hit-path, .files-snippet { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); font-size: var(--fs-sm); }
-.file-view-pane { min-height: 0; overflow: hidden; }
+.files-snippet { display: flex; font-family: var(--font-mono); white-space: pre; }
+.files-before { display: flex; justify-content: flex-end; max-width: 30%; overflow: hidden; }
+.files-after, .files-snippet mark { overflow: hidden; text-overflow: ellipsis; }
+.files-snippet mark { flex: none; max-width: 75%; color: var(--foreground); background: color-mix(in srgb, var(--foreground) 14%, transparent); border-radius: 3px; font-weight: 650; }
+.reader-entry { display: flex; flex: none; align-self: center; align-items: center; gap: 1px; padding: 2px; border-radius: 8px; color: var(--muted-foreground); }
+.reader-entry:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 9%, transparent); color: var(--foreground); }
+.reader-entry button, .file-doc button { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; font: var(--fs-md) var(--app-font-family); color: inherit; cursor: pointer; border-radius: 5px; }
+.reader-open { padding: 0 6px; height: 26px; white-space: nowrap; }
+.reader-open[aria-pressed=true] { font-weight: 600; }
+.reader-entry svg { width: 16px; height: 16px; }
+.reader-close, .file-doc-close { padding: 0; justify-content: center; width: 22px; height: 22px; flex: none; }
+.reader-close svg, .file-doc-close svg { width: 13px; height: 13px; }
+.reader-entry button:hover, .file-doc button:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
+.reader-open.dirty::after, .file-doc.dirty .file-doc-close:not(:hover)::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.file-doc.dirty .file-doc-close:not(:hover) svg { display: none; }
+.file-group { overflow: hidden; }
+.file-documents { display: flex; align-items: center; overflow-x: auto; flex: 1; min-width: 0; gap: 3px; scrollbar-width: none; }
+.file-documents::-webkit-scrollbar { display: none; }
+.file-bar .file-documents:not([hidden]) + .file-location { display: none; }
+.file-doc { display: flex; align-items: center; max-width: 100%; padding: 3px 4px; flex: none; border-radius: 7px; color: var(--muted-foreground); }
+.file-doc:has([aria-pressed=true]) { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); }
+.file-doc .file-doc-name { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 7px; }
+.file-doc.preview .file-doc-name { font-style: italic; }
+.file-doc:not(.dirty,:hover,:focus-within,:has([aria-pressed=true])) .file-doc-close { opacity: 0; }
+.file-close-list { max-height: 30vh; padding-left: 20px; overflow: auto; overflow-wrap: anywhere; }
+.file-view-pane { flex: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; position: relative; }
+.reader-entry[hidden], .file-documents[hidden], .file-view-pane[hidden] { display: none; }
 .file-bar { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--border); }
 .file-location { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--fs-md) var(--font-mono); color: var(--muted-foreground); }
 .file-readonly, .file-status { color: var(--muted-foreground); font-size: var(--fs-sm); }
@@ -49,7 +76,7 @@
 .file-image { max-width: 100%; max-height: 100%; object-fit: contain; }
 .file-pdf, .file-html { border: 0; width: 100%; height: 100%; }
 .file-empty { padding: 32px; color: var(--muted-foreground); }
-#main.settings-active #files, #main.code-focus #files { display: none; }
+#main.settings-active #files { display: none; }
 
 /* ⌘P Quick Open (Orca's QuickOpen): the dialog is the palette's shape with a
    file list; the recent files come first and the line parsed from path:line
@@ -75,6 +102,13 @@
 .qo-foot { display: flex; gap: 12px; align-items: center; padding: 6px 14px; border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--muted-foreground); }
 .qo-foot .qo-count { flex: 1; min-width: 0; }
 .qo-foot .qo-keys { flex: none; }
+.qo-reload {
+  flex: none; padding: 3px 7px; min-height: 26px; border-radius: 6px;
+  color: var(--foreground); background: var(--secondary);
+  &:not(:disabled):hover { background: var(--accent-half); }
+  &:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+}
+@media (max-width: 590px) { .qo-foot .qo-keys { display: none; } }
 
 /* Markdown document preview in a file tab (Orca's MarkdownPreview): readable
    typography, highlighted fenced code, tables, frontmatter and relative

@@ -14,7 +14,8 @@ import { h, icon, cliLabel, bus, asset } from './util.js';
 import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { beginNavigation } from './navigation.js';
-import { toast, contextMenu } from './ui.js';
+import { toast, contextMenu, registerDialog, menuOpen } from './ui.js';
+import { focusableElements } from './focus.js';
 import { copyText } from './clipboard.js';
 import { candidates } from './multisend-model.js';
 import { stateLabel } from './agentstate.js';
@@ -102,6 +103,7 @@ class TerminalSearchBar {
 
   open() {
     this.pane.el.append(this.el);
+    this.pane.edits?.clear();
     this.state.setOption('regex', !!this.pane.searchBarOpts?.regex);
     this.state.setOption('caseSensitive', !!this.pane.searchBarOpts?.caseSensitive);
     const value = selectionQuery(this.pane, this.state.regex) || this.pane.searchBarLast || '';
@@ -135,6 +137,7 @@ class TerminalSearchBar {
     this.pane.searchAddon?.clearDecorations?.();
     this.el.remove();
     if (this.pane.searchUI === this) this.pane.searchUI = null;
+    this.pane.edits?.schedule();
     if (bar === this) bar = null;
     if (restore && this.pane.term) {
       this.pane.focus();
@@ -225,8 +228,14 @@ class TerminalSearchBar {
   }
 }
 
+const centerOccluded = () => typeof document !== 'undefined' && (
+  !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+  || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+);
+
 export function openTerminalSearch(pane) {
   if (!pane?.term || !pane.searchAddon) return false;
+  if (!pane.floating && centerOccluded()) return false;
   if (bar?.pane === pane) {
     const value = selectionQuery(pane, bar.state.regex);
     if (!value) { bar.input.focus(); return true; }
@@ -308,7 +317,11 @@ function closeOverlay(restore = true) {
   overlay = null;
   o.clear?.();
   o.el.remove();
-  if (restore) env?.focusedPane?.()?.focus?.();
+  if (restore) {
+    const fp = env?.focusedPane?.();
+    if (centerOccluded() && !fp?.floating) o.prev?.focus?.();
+    else fp?.focus?.();
+  }
 }
 
 // A group's full result (FT168-01 「显示全部」) is capped like any search.
@@ -331,7 +344,8 @@ export function openWorkspaceSearch(query = '') {
     overlay.input.focus();
     return true;
   }
-  const focus = focusRef();
+  let focus = focusRef();
+  let jumpTarget = null;
   const hostApi = apiFor(focus.hostID);
   const state = new SearchBarState().show();
   let scope = lastScope;
@@ -463,12 +477,19 @@ export function openWorkspaceSearch(query = '') {
     const target = { hostID: focus.hostID, wsID: row.group.ws || focus.wsID };
     jumpSearch?.abort();
     const jump = jumpSearch = new AbortController();
+    jumpTarget = target;
     const res = await jumpToMatch(row.group, row.match, ask, { focus, intent, valid, signal: jump.signal });
-    if (jumpSearch === jump) jumpSearch = null;
+    if (jumpSearch === jump) { jumpSearch = null; jumpTarget = null; }
     // Preview-only results stay at the source; a jump may have moved to target.
     if (!intent() || !valid() || (!stillFocused(target) && !stillFocused(focus))) return;
     if (res.ok) closeOverlay(false);
-    else showPreview(i, res.reason);
+    else {
+      if (stillFocused(target) && !stillFocused(focus)) {
+        focus = target;
+        overlay.focus = focus;
+      }
+      showPreview(i, res.reason);
+    }
   };
   const paintScope = () => {
     for (const b of scopes.children) b.setAttribute('aria-pressed', String(b.dataset.scope === scope));
@@ -646,26 +667,58 @@ export function openWorkspaceSearch(query = '') {
     if (input.value.trim()) schedule(); else paint();
     input.focus();
   }
+  const dialog = registerDialog({
+    close: () => closeOverlay(false),
+    onShortcut: (id, event) => {
+      if (id === 'closeTab') closeOverlay(true);
+      else if (event) onKey(event);
+    },
+  });
   const onKey = (e) => {
+    if (!dialog.isTop() || menuOpen()) return;
     if (ime.ownsKeyDown(e)) return;
     if (e.target.closest?.('.menu')) return; // an open menu keeps its own keys
+    if (e.key === 'Tab') {
+      const items = focusableElements(box);
+      if (items.length) {
+        const idx = items.indexOf(document.activeElement);
+        if (e.shiftKey ? idx <= 0 : idx === items.length - 1 || idx < 0) {
+          e.preventDefault();
+          items[e.shiftKey ? items.length - 1 : 0]?.focus();
+        }
+      }
+      return;
+    }
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeOverlay(true); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); if (!rows.length) return; sel = Math.min(sel + 1, rows.length - 1); mark(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); if (!rows.length) return; sel = Math.max(sel - 1, 0); mark(); }
     else if (e.key === 'Enter' && !e.target.closest?.('.ts-scope, .ts-foot, .ts-group-more')) { e.preventDefault(); e.stopPropagation(); choose(sel); }
   };
   const onInput = (e) => { if (!e.isComposing) schedule(); };
+  const offHost = bus.on('host', () => closeOverlay(false));
+  const offWorkspace = bus.on('workspace', () => {
+    if (stillFocused(focus)) return;
+    if (jumpTarget && stillFocused(jumpTarget)) return;
+    closeOverlay(false);
+  });
   input.addEventListener('input', onInput);
   input.addEventListener('compositionend', onInput);
   document.addEventListener('keydown', onKey, true);
+  let cleared = false;
   clear = () => {
-    clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null;
+    if (cleared) return;
+    cleared = true;
+    clearTimeout(timer); inflight?.abort(); inflight = null; jumpSearch?.abort(); jumpSearch = null; jumpTarget = null;
+    dialog.remove();
+    offHost?.();
+    offWorkspace?.();
     input.removeEventListener('input', onInput);
     input.removeEventListener('compositionend', onInput);
     document.removeEventListener('keydown', onKey, true);
     unbindIme();
   };
-  overlay = { el: back, input, clear, state, focus };
+  const prev = typeof document !== 'undefined' ? document.activeElement : null;
+  overlay = { el: back, input, clear, state, focus, prev };
   paintScope();
   input.focus();
   paint();
@@ -733,6 +786,15 @@ async function jumpToMatch(group, match, state, { focus, intent, valid, signal }
       if (!pane) return no(CLOSED);
     }
     if (!current()) return no(CANCELLED);
+    if (typeof centerOccluded === 'function' && centerOccluded()) {
+      const [{ settingsOpen, closeSettings }, { overviewOpen, closeOverview }] = await Promise.all([
+        import('./settings.js'),
+        import('./overview.js'),
+      ]);
+      if (!current()) return no(CANCELLED);
+      if (settingsOpen()) closeSettings({ focus: false });
+      if (overviewOpen()) closeOverview();
+    }
     if (!env.revealPane(pane.key, { focus: true, intent, valid: current })) return no(CLOSED);
     if (!(await waitFor(() => !current() || live(), 4000))) return no('终端回放还没完成，稍后再试');
     if (!current()) return no(CANCELLED);
@@ -769,7 +831,7 @@ async function openConvoMatch(group, match, state, { focus, intent }) {
   if (match.prompt) {
     const { openAnswer } = await import('./agent-answer.js');
     if (!current()) return;
-    await openAnswer({ run: group.run, ws: group.ws || app.wsId, terminal: group.terminal, ctx: card?.context || '' },
+    await openAnswer({ run: group.run, hostID: focus.hostID, ws: group.ws || focus.wsID || app.wsId, crossWorkspace: state.scope === 'all', terminal: group.terminal, ctx: card?.context || '' },
       { prompt: match.prompt, hit: match, caseSensitive: !!state.caseSensitive });
     return;
   }
@@ -802,7 +864,7 @@ export function installTermSearch(e) {
   // terminal-only wording of the same search.
   register('terminalSearch', {
     title: '在当前终端中搜索', icon: 'search', category: '终端',
-    enabled: () => { const p = e.focusedPane?.(); return !!p?.term && !!p?.searchAddon; },
+    enabled: () => { const p = e.focusedPane?.(); return !!p?.term && !!p?.searchAddon && (p.floating ? (e.isActivePane ? e.isActivePane(p) : true) : !centerOccluded()); },
     run: () => {
       const pane = e.focusedPane?.();
       return pane ? openTerminalSearch(pane) : false;

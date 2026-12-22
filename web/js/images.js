@@ -14,9 +14,30 @@ import { agentContext } from './contexts.js';
 const onHost = (file) => ({ ...file, hostID: file.hostID || activeHostID() });
 import { openDataPreview } from './data-preview.js';
 
-let hoverTimer, bubble;
+let hoverTimer, bubble, hoverBound = false;
+function onHoverPointerDown() { if (bubble) leaveImage(); }
+function onHoverKeyDown(e) {
+  if (!bubble || e?.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+  leaveImage();
+}
+function bindHoverDismiss() {
+  if (hoverBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  hoverBound = true;
+  document.addEventListener('pointerdown', onHoverPointerDown, true);
+  document.addEventListener('keydown', onHoverKeyDown, true);
+}
+function unbindHoverDismiss() {
+  if (!hoverBound) return;
+  hoverBound = false;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener?.('pointerdown', onHoverPointerDown, true);
+    document.removeEventListener?.('keydown', onHoverKeyDown, true);
+  }
+}
 export function leaveImage() {
   clearTimeout(hoverTimer);
+  hoverTimer = 0;
+  unbindHoverDismiss();
   const img = bubble?.querySelector('img');
   // A detached image can still fail after another hover owns the bubble.
   img?.removeEventListener('error', leaveImage);
@@ -28,11 +49,15 @@ export function hoverImage(ev, file) {
   file = onHost(file);
   leaveImage();
   const x = ev.clientX, y = ev.clientY;
+  const startHost = activeHostID(), startWs = app?.wsId;
   hoverTimer = setTimeout(() => {
+    hoverTimer = 0;
+    if (activeHostID() !== startHost || app?.wsId !== startWs) return;
     const img = h('img', { src: mediaURL(fileURL(file)), alt: basename(file.path) });
     bubble = h('div.image-hover', { 'data-native-overlay': true, role: 'tooltip', style: { left: Math.max(4, Math.min(x, window.innerWidth - 250)) + 'px', top: Math.max(4, Math.min(y + 18, window.innerHeight - 210)) + 'px' } }, img);
     img.addEventListener('error', leaveImage, { once: true });
     document.body.append(bubble);
+    bindHoverDismiss();
   }, 400);
 }
 
@@ -195,7 +220,7 @@ export async function viewImage(file, opts = {}) {
   let zoom = 1;
   let imgFailed = false;
   let heading = null;
-  let dialogBox = null;
+  let dialogBox = null, closeViewer;
   let lastWheelStepAt = 0;
   let swipe = null;
 
@@ -219,32 +244,22 @@ export async function viewImage(file, opts = {}) {
     label.textContent = Math.round(zoom * 100) + '%';
   };
   const act = (text, fn) => h('button.btn.sm', { type: 'button', onclick: fn }, text);
-  const openCodeBtn = act('在 VS Code 打开', () => {
+  const openFileBtn = act('在标签页打开', () => {
     const f = currentFile();
-    const s = currentSrc();
-    if (f.path) bus.emit('open-path', { ctx: f.ctx, path: f.path, terminal: f.terminal });
-    else {
-      const image = s.startsWith('data:') ? s : imgDataURL(img);
-      if (image) bus.emit('code-image', { ctx: f.ctx, image });
-    }
+    if (f.path) { closeViewer(null, { restoreFocus: false }); bus.emit('open-path', f); }
   });
-  const syncOpenCode = () => {
-    const f = currentFile();
-    const s = currentSrc();
-    const canOpen = !!(f.path || s.startsWith('data:') || (!imgFailed && img.naturalWidth > 0 && img.naturalHeight > 0));
-    openCodeBtn.disabled = !canOpen;
-  };
+  const syncOpenFile = () => { openFileBtn.hidden = !currentFile().path; };
   img.addEventListener('load', () => {
     if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = false;
     error.textContent = '';
-    syncOpenCode();
+    syncOpenFile();
   });
   img.addEventListener('error', () => {
     if (img.getAttribute('src') !== mediaURL(currentSrc())) return;
     imgFailed = true;
     error.textContent = '图片无法读取，临时路径可能已过期或文件已移走。';
-    syncOpenCode();
+    syncOpenFile();
   });
 
   const prevBtn = multi ? h('button.image-nav.image-nav-prev', {
@@ -303,7 +318,7 @@ export async function viewImage(file, opts = {}) {
     if (heading) heading.textContent = item.title;
     if (counter) counter.textContent = `${index + 1} / ${items.length}`;
     syncNav(true);
-    syncOpenCode();
+    syncOpenFile();
     return true;
   };
   const step = (delta) => goTo(index + delta);
@@ -315,7 +330,7 @@ export async function viewImage(file, opts = {}) {
     act('适合窗口', resetZoom),
     counter,
     act('复制图片', async () => { try { await copyImage(currentFile(), currentSrc(), img); } catch (e) { toastError('', e); } }),
-    openCodeBtn,
+    openFileBtn,
     h('span.sub', inNativeShell() ? '拖动图片可导出到 Finder / 飞书' : '可拖动或下载图片'));
 
   const viewport = h('div.image-viewport', {
@@ -357,7 +372,7 @@ export async function viewImage(file, opts = {}) {
   const viewer = h('div.image-viewer', tools, error, viewportWrap, filmstrip);
 
   syncNav(false);
-  syncOpenCode();
+  syncOpenFile();
 
   const onKeyDown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -401,12 +416,13 @@ export async function viewImage(file, opts = {}) {
       title: current().title,
       body: viewer,
       center: true,
-      init: ({ box }) => {
+      init: ({ box, close }) => {
         dialogBox = box;
+        closeViewer = close;
         box.classList.add('image-dialog');
         heading = box.querySelector('header h2');
         syncNav(true);
-        syncOpenCode();
+        syncOpenFile();
       },
       onDispose: cleanup,
     });
@@ -468,6 +484,9 @@ export async function previewArtifact(file) {
   }
 }
 
-bus.on('workspace', leaveImage);
+for (const ev of ['workspace', 'host', 'hosts-removed', 'context', 'terminal-focus', 'settings-visibility', 'overview-visibility', 'floating-terminal', 'pane-zoom', 'overlay-open']) {
+  bus.on(ev, leaveImage);
+}
+bus.on('overlay', (on) => { if (on) leaveImage(); });
 window.addEventListener('blur', leaveImage);
 document.addEventListener('scroll', leaveImage, true);

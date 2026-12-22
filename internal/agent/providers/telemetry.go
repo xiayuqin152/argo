@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"loom/internal/agent/model"
@@ -12,9 +13,11 @@ import (
 )
 
 type telemetryLog struct {
-	file  jsonlFile
-	usage model.TelemetryUsage
-	seen  map[string]bool // requests already counted
+	file    jsonlFile
+	usage   model.TelemetryUsage
+	byModel model.UsageByModel
+	seen    map[string]bool // requests already counted
+	skipped map[string]bool // sessions whose requests arrived before evidence of ownership
 }
 
 // telemetryKey identifies one request attempt: an exporter that retries a
@@ -37,59 +40,88 @@ func (st *runState) runSessions(m model.Manifest) map[string]bool {
 	return own
 }
 
-func (st *runState) loadTelemetry(m model.Manifest, s *model.Snapshot) {
+// loadTelemetry returns false when Refresh must leave a replaced log to Load.
+func (st *runState) loadTelemetry(m model.Manifest, s *model.Snapshot) bool {
 	dir, err := store.Dir(m.ID)
 	if err != nil {
 		s.Warnings = append(s.Warnings, err.Error())
-		return
+		return true
 	}
 	t := &st.telemetry
 	path := filepath.Join(dir, "otel.jsonl")
-	t.file.path = path
 	info, statErr := os.Stat(path)
-	if statErr != nil {
-		if !os.IsNotExist(statErr) {
-			s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", statErr))
-		}
-		if t.usage.Requests > 0 {
-			usage := t.usage // snapshots never share the mutable accumulator
-			s.Agents[0].Usage.Telemetry = &usage
-		}
-		return
+	if os.IsNotExist(statErr) {
+		*t = telemetryLog{}
+		return true
 	}
-	if t.file.identity != nil && info.Size() == t.file.offset && os.SameFile(t.file.identity, info) {
+	if prev := t.file.identity; statErr == nil && prev != nil {
+		rewritten := info.Size() == prev.Size() && !info.ModTime().Equal(prev.ModTime())
+		if rewritten || info.Size() < t.file.offset || !os.SameFile(prev, info) {
+			if st.keep {
+				return false
+			}
+			*t = telemetryLog{}
+		}
+	}
+	defer func() {
+		if t.usage.Requests > 0 {
+			// Exported counters and their attribution replace native telemetry
+			// together. Published snapshots never share mutable accumulators.
+			usage := t.usage
+			s.Agents[0].Usage.Telemetry = &usage
+			s.Agents[0].Usage.ByModel = slices.Clone(t.byModel)
+		}
+	}()
+	if statErr != nil {
+		s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", statErr))
+		return true
+	}
+	unchanged := t.file.identity != nil && info.Size() == t.file.offset
+	var own map[string]bool
+	if !unchanged || len(t.skipped) != 0 {
+		own = st.runSessions(m)
+	}
+	for sid := range own {
+		if t.skipped[sid] {
+			// Only replay OTel when a previously skipped session becomes ours.
+			// File order decides request deduplication and model order.
+			*t = telemetryLog{}
+			unchanged = false
+			break
+		}
+	}
+	if unchanged {
 		if err := t.file.err(); err != nil {
 			s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", err))
 		}
-		if t.usage.Requests > 0 {
-			usage := t.usage // snapshots never share the mutable accumulator
-			s.Agents[0].Usage.Telemetry = &usage
-		}
-		return
+		return true
 	}
 	if t.seen == nil {
 		t.seen = map[string]bool{}
 	}
-	own := st.runSessions(m)
+	t.file.path = path
 	err = t.file.readRecords(nil, func(b []byte) error {
 		var request model.RequestUsage
 		if err := json.Unmarshal(b, &request); err != nil {
 			return err
 		}
 		if request.Session != "" && !own[request.Session] {
+			if t.skipped == nil {
+				t.skipped = map[string]bool{}
+			}
+			t.skipped[request.Session] = true
 			return nil
 		}
 		if key := telemetryKey(request); !t.seen[key] {
 			t.seen[key] = true
 			t.usage.Observe(request)
+			t.byModel.Add(model.ModelTokens{Model: request.Model, Input: request.InputTokens, Output: request.OutputTokens,
+				CacheRead: request.CacheReadTokens, CacheWrite: request.CacheCreationTokens})
 		}
 		return nil
 	})
 	if err != nil && !os.IsNotExist(err) {
 		s.Warnings = append(s.Warnings, fmt.Sprintf("OTel 用量：%v", err))
 	}
-	if t.usage.Requests > 0 {
-		usage := t.usage // snapshots never share the mutable accumulator
-		s.Agents[0].Usage.Telemetry = &usage
-	}
+	return true
 }

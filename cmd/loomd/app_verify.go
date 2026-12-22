@@ -8,17 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"syscall"
 	"time"
 
 	"loom/internal/appupdate"
-	"loom/internal/auth"
-	"loom/internal/paths"
-	"loom/internal/procid"
 )
 
 const appVerifyTimeout = 10 * time.Second
@@ -62,11 +55,11 @@ func appVerifyCommand(args []string, stdout io.Writer) error {
 		Manifest: verified.Manifest, ZIPEntries: verified.Entries,
 	}
 	if *serve {
-		port, tokenPath, err := appVerifyServeTarget()
+		port, tokenPath, err := runningServeTarget()
 		if err != nil {
 			return err
 		}
-		token, err := appVerifyToken(tokenPath)
+		token, err := readServeToken(tokenPath)
 		if err != nil {
 			return err
 		}
@@ -98,108 +91,6 @@ func appVerifyCommand(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "  serve：未检查（需要时加 --serve）")
 	}
 	return nil
-}
-
-func resolveVerifiedTokenPath(state string, pid int, start string, tokenFile string) (string, error) {
-	if tokenFile == "" {
-		return filepath.Join(state, "token"), nil
-	}
-	if filepath.IsAbs(tokenFile) {
-		return filepath.Clean(tokenFile), nil
-	}
-	cwd := procid.Cwd(pid)
-	if cwd == "" || procid.Start(pid) != start {
-		return "", fmt.Errorf("无法解析相对路径 --token-file %q", tokenFile)
-	}
-	return filepath.Join(cwd, tokenFile), nil
-}
-
-func appVerifyServeTarget() (int, string, error) {
-	state, err := paths.StateDir()
-	if err != nil {
-		return 0, "", err
-	}
-	localBody, localErr := os.ReadFile(filepath.Join(state, "serve-local.json"))
-	if localErr == nil {
-		var s localStatus
-		if err := json.Unmarshal(localBody, &s); err != nil {
-			return 0, "", fmt.Errorf("解析本地 serve 状态失败：%w", err)
-		}
-		rec, err := verifyRecordedLocalServe(s)
-		if err != nil {
-			return 0, "", fmt.Errorf("本地 serve 身份校验失败：%w", err)
-		}
-		tokenPath, err := resolveVerifiedTokenPath(state, s.PID, s.Start, rec.tokenFile)
-		if err != nil {
-			return 0, "", err
-		}
-		return s.Port, tokenPath, nil
-	} else if !errors.Is(localErr, os.ErrNotExist) {
-		return 0, "", fmt.Errorf("读取本地 serve 状态失败：%w", localErr)
-	}
-
-	pidBody, pidErr := os.ReadFile(filepath.Join(state, "loomd.pid"))
-	execBody, execErr := os.ReadFile(filepath.Join(state, "loomd.exec"))
-	if errors.Is(pidErr, os.ErrNotExist) && errors.Is(execErr, os.ErrNotExist) {
-		return 0, "", errors.New("argo serve 未运行；无法执行 --serve 在线校验")
-	}
-	if pidErr != nil || execErr != nil {
-		return 0, "", fmt.Errorf("serve 身份记录不完整：pid=%v，exec=%v", pidErr, execErr)
-	}
-	fields := strings.Fields(string(pidBody))
-	if len(fields) != 3 {
-		return 0, "", errors.New("serve 身份记录不完整")
-	}
-	pid, pidErr := strconv.Atoi(fields[0])
-	port, portErr := strconv.Atoi(fields[1])
-	if pidErr != nil || portErr != nil || pid <= 0 || port <= 0 {
-		return 0, "", errors.New("serve 身份记录中的 pid 或端口无效")
-	}
-	start := fields[2]
-	exec := strings.TrimSpace(string(execBody))
-	rec, err := verifyRecordedLoomdProcess(pid, start, exec, "serve", port, false)
-	if err != nil {
-		return 0, "", fmt.Errorf("serve 身份校验失败：%w", err)
-	}
-	tokenPath, err := resolveVerifiedTokenPath(state, pid, start, rec.tokenFile)
-	if err != nil {
-		return 0, "", err
-	}
-	return port, tokenPath, nil
-}
-
-// appVerifyToken deliberately does not use auth.LoadToken: a read-only verify
-// must never create a missing token or its parent directories.
-func appVerifyToken(path string) (string, error) {
-	if path == "" {
-		state, err := paths.StateDir()
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(state, "token")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", fmt.Errorf("读取 serve token 失败：%w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("serve token 不是普通文件")
-	}
-	if info.Mode().Perm()&0077 != 0 {
-		return "", fmt.Errorf("serve token 对其他用户可读（权限 %v）", info.Mode().Perm())
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return "", errors.New("serve token 属于其他用户")
-	}
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("读取 serve token 失败：%w", err)
-	}
-	token := strings.TrimSpace(string(body))
-	if !auth.ValidToken(token) {
-		return "", errors.New("serve token 内容无效")
-	}
-	return token, nil
 }
 
 func verifyAppServe(ctx context.Context, port int, token string, want appupdate.Manifest) (appVerifyServeResult, error) {

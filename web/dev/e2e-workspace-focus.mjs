@@ -141,9 +141,9 @@ try {
   ok(!rowsA.includes('agent:' + plain.id), '普通 shell 终端不出现为 Agent');
   ok(await ev(`document.querySelector('.agent-row[data-id="agent:${manual.id}"]')?.classList.contains('unmanaged') && !!document.querySelector('.agent-row[data-id="agent:${manual.id}"] .st.unknown')`), '手动 Codex/Claude 明确标为未托管、状态未知');
   ok(await ev(`document.querySelector('.agent-row[data-id="agent:${managedA.id}"] .nm.agent-title')?.textContent==='修复 | 账单链路灰度核对'`), 'Agent 标题精确显示 类型 | 主题，时间不混入标题');
-  ok(await ev(`!!document.querySelector('.agent-row[data-id="agent:${managedA.id}"] .agent-time')`), 'EX1-01/UD-05 的时间保留在独立列');
+  ok(await ev(`!!document.querySelector('.agent-row[data-id="agent:${manual.id}"] .agent-trailing[data-tone="age"]') && !!document.querySelector('.agent-row[data-id="agent:${managedA.id}"] .agent-trailing[data-tone="waiting"]')`), '时间独立成列，待回答时同列优先显示状态');
   ok(await ev(`(() => { const r=document.querySelector('.agent-row[data-id="agent:${managedA.id}"]'); return r.querySelectorAll('.agent-title-field').length===1 && r.querySelector('.agent-title-field')?.textContent==='修复' && r.querySelector('.agent-title-topic')?.textContent==='账单链路灰度核对'; })()`), '类型与主题分开布局，主题优先占用宽度');
-  ok(await ev(`!document.querySelector('#sidebar .agent-summary-row') && document.querySelector('.ws-row[data-id="ws:${wsA.id}"]')?.closest('.ws-card').querySelector('.ws-agents-toggle')?.textContent==='2 agents'`), '不再有「N 个 Agent」分组头，数量只在工作区卡片出现一次');
+  ok(await ev(`!document.querySelector('#sidebar .agent-summary-row') && document.querySelector('.ws-row[data-id="ws:${wsA.id}"]')?.closest('.ws-card').querySelector('.ws-agents-toggle')?.textContent==='2'`), '不再有「N 个 Agent」分组头，数量只在工作区卡片出现一次');
   await click(q(`[data-ws-card="${wsA.id}"] .ws-agents-toggle`));
   await until(`document.querySelectorAll('#sidebar .agent-row').length===1`, '折叠工作区 A 的 Agent 列表');
   ok(await ev(`document.querySelector('.ws-row[data-id="ws:${wsA.id}"]')?.getAttribute('aria-expanded')==='false' && !!JSON.parse(localStorage.getItem('loom.sidebar.workspaces.collapsed.self')||'[]').includes(${JSON.stringify(wsA.id)})`), '折叠状态可持久化');
@@ -211,7 +211,9 @@ try {
   await until(`[...__loom.app.terms.values()].some(t=>t.id===${JSON.stringify(agentInfo.id)}&&t.agent&&t.cwd===${JSON.stringify(roots.container)})`, '空关注下新 Agent 可用');
   ok(agentInfo.cwd === roots.container && agentInfo.context === ('root:' + roots.container), '新 Agent 使用项目共享目录，不要求先选关注仓库');
   await until(`document.querySelectorAll('#sidebar .agent-row[data-id="agent:${agentInfo.id}"]').length===1`, '空关注下新 Agent 出现在侧栏');
-  await click(q(`.ws-row[data-ws="${wsC.id}"] .ws-focus`));
+  await click(q(`.ws-row[data-ws="${wsC.id}"] .row-more`));
+  await until(q('.menu'), '工作区菜单');
+  await click(byText('.menu [role=menuitem]', '添加仓库'));
   await until(q('.focus-row'), '关注面板打开');
   ok(await ev(`document.querySelectorAll('.focus-row').length===6 && document.querySelector('.dialog').textContent.includes('选择这个工作区使用的仓库') && !document.querySelector('.dialog').textContent.includes('不会扫描')`), '关注面板列出项目目录池并使用简短文案');
   await key('Escape');
@@ -233,10 +235,11 @@ try {
   ok(await ev(`document.querySelector(${JSON.stringify(`.focus-row[data-root=${JSON.stringify(nested)}] input`)}).checked`), '手工加入项目池的目录默认选入当前工作区的关注集合');
   await click(byText('.dialog footer .btn', '保存关注'));
   await until(`!document.querySelector('.dialog')`, '关注保存');
-  const focusNow = await ev(`(async()=>{const j=await (await fetch('/api/workspaces')).json();return JSON.stringify(j.find(w=>w.id===${JSON.stringify(wsA.id)}).focus);})()`);
-  ok(JSON.parse(focusNow).includes(nested) && JSON.parse(focusNow).length === 3, '关注集合服务端持久化并包含手动 nested 目录');
-  const bFocus = await ev(`(async()=>{const j=await (await fetch('/api/workspaces')).json();return JSON.stringify(j.find(w=>w.id===${JSON.stringify(wsB.id)}).focus);})()`);
-  ok(JSON.parse(bFocus).join(',') === roots.webWt, '其他工作区关注集合保持不变');
+  const saved = await apiGet('/api/workspaces');
+  const focusNow = saved.find(w => w.id === wsA.id).focus;
+  ok(focusNow.includes(nested) && focusNow.length === 3, '关注集合服务端持久化并包含手动 nested 目录');
+  const bFocus = saved.find(w => w.id === wsB.id).focus;
+  ok(bFocus.join(',') === roots.webWt, '其他工作区关注集合保持不变');
   // Removing a directory from focus is navigation-only: the open PTY, its
   // Agent row and the current context must survive.
   const ctxBeforeCancel = await ev('__loom.app.ui.ctx');
@@ -249,59 +252,33 @@ try {
   await ev(`(async()=>{await (await import('/js/state.js')).refreshProjectViews();})()`);
   await until(`__loom.app.workspaces.find(w=>w.id===${JSON.stringify(wsA.id)}).focus.length===3`, '恢复关注集合');
 
-  console.log('7. 编辑器专注模式保留 iframe/终端/尺寸');
-  await ev(`(async()=>{(await import('/js/file-explorer.js')).setRightPanel('editor');const m=await import('/js/vscode.js'); await m.selectRoot('root:${roots.api}','${roots.api}');})()`);
-  await until(`!!document.querySelector('#code iframe') && getComputedStyle(document.querySelector('#code')).display!=='none'`, '编辑器已打开');
-  await until(`document.querySelector('#code iframe')?.contentDocument?.title === 'VS Code (mock)'`, '编辑器文档加载');
-  await ev(`(() => { const f=document.querySelector('#code iframe'); f.dataset.marker='kept'; f.contentWindow.__dirty='keep-me'; })()`);
-  const before = await ev(`JSON.stringify({sizes:__loom.app.ui.sizes,tabs:document.querySelectorAll('#center .tab').length,panes:document.querySelectorAll('#center .pane').length,frame:document.querySelector('#code iframe').dataset.marker,dirty:document.querySelector('#code iframe').contentWindow.__dirty})`);
-  await click(q('.code-focus-toggle'));
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '进入专注模式');
-  ok(await ev(`getComputedStyle(document.querySelector('#sidebar')).display==='none' && getComputedStyle(document.querySelector('#center')).display==='none'`), '专注模式隐藏项目栏与 Agent 区');
-  ok(await ev(`(() => { const c=document.querySelector('#code').getBoundingClientRect(); return c.width>=innerWidth-2 && c.height>innerHeight*0.85; })()`), '编辑器占据内容区宽度');
-  ok(await ev(`JSON.stringify({sizes:__loom.app.ui.sizes,tabs:document.querySelectorAll('#center .tab').length,panes:document.querySelectorAll('#center .pane').length,frame:document.querySelector('#code iframe').dataset.marker,dirty:document.querySelector('#code iframe').contentWindow.__dirty})`) === before, '专注模式不销毁 iframe/dirty 状态、终端与分栏尺寸');
-  await shot('focus-mode-1440', W, H);
-  await click(q('.code-focus-toggle'));
-  await until(`!document.querySelector('#main').classList.contains('code-focus')`, '退出专注模式');
-  ok(await ev(`getComputedStyle(document.querySelector('#sidebar')).display!=='none' && getComputedStyle(document.querySelector('#center')).display!=='none' && document.querySelector('#code iframe').dataset.marker==='kept' && document.querySelector('#code iframe').contentWindow.__dirty==='keep-me'`), '还原原分栏且 iframe/dirty 缓冲区保留');
-  const sizeBefore = JSON.stringify(JSON.parse(before).sizes);
-  ok(await ev(`JSON.stringify(__loom.app.ui.sizes)===${JSON.stringify(sizeBefore)}`), '分栏尺寸未被专注模式改写');
-  // An already-open editor keeps its own directory choice: a folder outside
-  // the focus subset can still be opened without switching the terminal context.
-  const ctxBeforeCode = await ev('__loom.app.ui.ctx');
-  await ev(`(async()=>{const m=await import('/js/vscode.js'); m.selectRoot('root:${roots.webWt}','${roots.webWt}');})()`);
-  await until(`document.querySelectorAll('.code-tab').length>=2`, '编辑器可独立打开未关注目录');
-  ok(await ev('__loom.app.ui.ctx') === ctxBeforeCode, '编辑器打开其他目录不改绑终端上下文');
-  // The command must restore the exact pre-focus editor visibility, including
-  // the case where the editor was hidden before entering focus mode.
-  const sizeHidden = await ev('JSON.stringify(__loom.app.ui.sizes)');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code', false);})()`);
-  await until(`__loom.app.ui.codeHidden===true`, '编辑器先隐藏');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===false`, '命令可从隐藏编辑器进入专注');
-  ok(await ev(`getComputedStyle(document.querySelector('#code')).display!=='none' && document.querySelector('#code iframe').dataset.marker==='kept'`), '专注模式临时显示编辑器且 iframe 保留');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===true`, '退出恢复原先隐藏的编辑器');
-  ok(await ev(`getComputedStyle(document.querySelector('#code')).display==='none' && getComputedStyle(document.querySelector('#sidebar')).display!=='none' && JSON.stringify(__loom.app.ui.sizes)===${JSON.stringify(sizeHidden)}`), '退出准确还原 codeHidden/sidebarHidden/分栏');
-  // Focus mode is per workspace: switching away shows the split, returning
-  // restores focus mode, and the persisted pre-focus visibility still applies.
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '隐藏编辑器时再次进入专注');
+  console.log('7. 代码区按工作区保留预览、草稿和终端焦点');
+  const nestedFile = JSON.stringify(path.join(nested, 'README.md'));
+  const group = '__loom.term.focusedPane()';
+  const source = group + '?.activeDocument';
+  const manualID = JSON.stringify(manual.id);
+  await ev(`__loom.term.focusTerminal(${manualID})`);
+  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '手动终端获得焦点');
+  await ev(`__loom.bus.emit('open-path', {ws: __loom.app.wsId, path: ${nestedFile}})`);
+  await until(`${source}?.file.path===${nestedFile} && ${source}.sourceInput?.isConnected`, '聚焦嵌套目录中的源码');
+  await ev(`${source}.sourceInput.focus()`);
+  await page.send('Input.insertText', { text: 'unsaved ' });
+  await until(`${source}.edit.dirty && ${source}.edit.draft.includes('unsaved ')`, '代码区草稿');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsB.id)})`);
-  await until(`__loom.app.wsId===${JSON.stringify(wsB.id)} && !document.querySelector('#main').classList.contains('code-focus')`, '切到其他工作区不继承专注模式');
+  await until(`__loom.app.wsId===${JSON.stringify(wsB.id)} && document.querySelector('.agent-row[data-id="agent:${managedB.id}"]')`, '切换到第二个工作区');
+  ok(await ev(`![...document.querySelectorAll('.file-source-input')].some(e=>e.getClientRects().length && e.value.includes('unsaved ')) && !__loom.term.allPanes().some(p=>p.activeDocument?.file.path===${nestedFile})`), '其他工作区没有上一个工作区的代码区与草稿');
   await ev(`__loom.switchWorkspace(${JSON.stringify(wsA.id)})`);
-  await until(`__loom.app.wsId===${JSON.stringify(wsA.id)} && document.querySelector('#main').classList.contains('code-focus')`, '返回原工作区恢复其专注模式');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus') && __loom.app.ui.codeHidden===true`, '跨工作区返回后仍还原原先隐藏');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code', true);})()`);
-  await until(`__loom.app.ui.codeHidden===false`, '重新显示编辑器');
-  await ev(`__loom.term.focusTerminal(${JSON.stringify(manual.id)})`);
-  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(manual.id)}`, '终端获得焦点');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`document.querySelector('#main').classList.contains('code-focus')`, '再次进入专注');
-  await ev(`(async()=>{(await import('/js/util.js')).bus.emit('toggle-code-focus');})()`);
-  await until(`!document.querySelector('#main').classList.contains('code-focus')`, '再次退出专注');
-  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(manual.id)}`, '退出后恢复终端焦点');
+  await until(`__loom.app.wsId===${JSON.stringify(wsA.id)} && ${source}?.file.path===${nestedFile}`, '返回时重新激活原文件');
+  ok(await ev(`${source}.edit.dirty && ${source}.edit.draft.includes('unsaved ') && ${group}.files.size===1`)
+    && fs.readFileSync(path.join(nested, 'README.md'), 'utf8') === '# nested package\n', '草稿仍在，磁盘文件未改');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '返回手动终端，跳过同目录的其他标签');
+  await ev(`document.querySelector('.reader-open').click()`);
+  await until(`${source}?.file.path===${nestedFile} && ${source}.edit.dirty`, '再次打开保留原草稿');
+  await ev(`document.querySelector('.reader-close').click()`);
+  await click(byText('.dialog footer button', '放弃修改'));
+  await until(`!document.querySelector('.file-group') && document.activeElement?.closest('.pane')?.dataset.term === ${manualID}`, '关闭代码区后重新聚焦原终端');
+  ok((await apiGet(`/api/terminals/${manual.id}`)).alive, '切换和编辑保留原终端');
   // The original Agent remains reachable after focus changes and free editor
   // directory selection; opening the third directory never re-bound it.
   await click(q(`.agent-row[data-id="agent:${managedA.id}"]`), 2);
@@ -315,7 +292,7 @@ try {
   await sleep(150);
   await ev(`document.querySelector('#sidebar').style.setProperty('--sb-w','210px')`);
   await sleep(200);
-  ok(await ev(`(() => { const times=[...document.querySelectorAll('.agent-row .agent-time')];return times.length>0 && times.every(t=>{const r=t.getBoundingClientRect(),row=t.closest('.agent-row').getBoundingClientRect();return !!t.textContent && r.width>0 && r.right<=row.right+1;}); })()`), '窄侧栏保留批准的右侧相对时间列，不被长标题挤掉');
+  ok(await ev(`(() => { const times=[...document.querySelectorAll('.agent-row .agent-trailing[data-tone="age"]')];return times.length>0 && times.every(t=>{const r=t.getBoundingClientRect(),row=t.closest('.agent-row').getBoundingClientRect();return !!t.textContent && r.width>0 && r.right<=row.right+1;}); })()`), '窄侧栏保留批准的右侧相对时间列，不被长标题挤掉');
   ok(await ev(`!!document.querySelector('.agent-row .nm') && !!document.querySelector('.agent-row.unmanaged') && !!document.querySelector('.agent-row:not(.unmanaged)')`), '窄侧栏保留 managed+manual Agent 标题与层次');
   ok(await ev(`(() => { const r=document.querySelector('.agent-row[data-id="agent:${managedA.id}"]'); const fields=[...r.querySelectorAll('.agent-title-field')]; return fields.length===1 && fields[0].textContent==='修复' && getComputedStyle(r.querySelector('.agent-title-sep')).display==='none'; })()`), '窄侧栏保留类型并隐藏分隔符');
   ok(await ev(`(() => { const t=document.querySelector('.agent-row[data-id="agent:${managedA.id}"] .agent-title-topic'); return getComputedStyle(t).textOverflow==='ellipsis' && t.scrollWidth>t.clientWidth && document.querySelector('.agent-row[data-id="agent:${managedA.id}"]').getAttribute('title').includes('修复 | 账单链路灰度核对'); })()`), '窄侧栏主题单行省略且完整标题仍在 tooltip/aria');
@@ -327,7 +304,7 @@ try {
   await until(`getComputedStyle(document.querySelector('.ws-row[data-ws="${wsA.id}"] > .row-actions')).opacity==='1'`, '工作区菜单完成焦点显现');
   ok(await ev(`(() => { const r=document.querySelector('.ws-row[data-ws="${wsA.id}"]'); return getComputedStyle(r.querySelector(':scope > .row-actions')).opacity==='1' && getComputedStyle(r.querySelector('.ws-focus')).display==='none'; })()`), '窄侧栏只保留一个可见工作区菜单入口');
   ok(await ev(`(() => { const r=document.querySelector('.ws-row[data-ws="${wsA.id}"]'); const c=r.closest('.ws-card'),b=c.querySelector('.ws-agents-toggle'),br=b.getBoundingClientRect(),cr=c.getBoundingClientRect();return br.width>0 && br.left>=cr.left && br.right<=cr.right && b.getAttribute('aria-label').includes('个 Agent'); })()`), '窄侧栏保留可读且未溢出的 Agent 数量与折叠按钮');
-  ok(await ev(`(() => { const n=document.querySelector('.ws-row[data-ws="${wsA.id}"] .nm'); return n.textContent==='默认' && n.scrollWidth<=n.clientWidth; })()`), '普通短工作区名在 210px 完整可读');
+  ok(await ev(`(() => { const n=document.querySelector('.ws-row[data-ws="${wsA.id}"] .nm'); return n.textContent==='default' && n.scrollWidth<=n.clientWidth; })()`), '普通短工作区名在 210px 完整可读');
   ok(await ev(`(() => { const n=[...document.querySelectorAll('.ws-row .nm')].find(e=>e.textContent.includes('服务 C')); return !!n && getComputedStyle(n).textOverflow==='ellipsis' && n.scrollWidth>n.clientWidth; })()`), '长工作区名单行省略');
   await click(q(`.ws-row[data-ws="${wsA.id}"] .row-more`));
   await until(q('.menu'), '窄侧栏工作区菜单');
@@ -347,12 +324,12 @@ try {
   const persisted = await apiGet('/api/workspaces');
   const byId = new Map(persisted.map((w) => [w.id, w]));
   ok(byId.get(wsA.id).focus.length === 3 && byId.get(wsB.id).focus.join(',') === roots.webWt && byId.get(wsC.id).focus.length === 0, '刷新前关注集合来自服务端');
+  await ev('window.__beforeReload = true');
   await page.send('Page.reload');
-  await until(`document.documentElement.dataset.ready === '1'`, '重连后页面就绪');
-  const after = await ev(`(async()=>{const j=await (await fetch('/api/workspaces')).json();return JSON.stringify(j.map(w=>[w.id,w.focus]));})()`);
-  const afterMap = new Map(JSON.parse(after));
+  await until(`!window.__beforeReload && window.__loom?.app.workspaces.length > 0 && document.documentElement.dataset.ready === '1'`, '重连后页面就绪');
+  const afterMap = new Map(await ev(`__loom.app.workspaces.map(w => [w.id,w.focus])`));
   ok(afterMap.get(wsA.id).length === 3 && afterMap.get(wsB.id).join(',') === roots.webWt && afterMap.get(wsC.id).length === 0, '同客户端重连后关注集合一致');
-  ok(errors.length === 0, '无页面异常/console.error');
+  ok(errors.length === 0, '无页面异常/console.error' + (errors.length ? ' ' + errors.join(' | ') : ''));
   fs.writeFileSync(`${SHOTS}-assertions.json`, JSON.stringify({ checks, errors, count: checks.length }, null, 2));
   console.log(`PASS ${checks.length} workspace focus/sidebar assertions; Chromium errors 0`);
 } catch (e) {

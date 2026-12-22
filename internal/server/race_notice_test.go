@@ -475,3 +475,182 @@ func TestRaceWorkspaceResolutionDoesNotStallOrThrashHub(t *testing.T) {
 		}
 	}
 }
+
+func TestRaceWatchInitialScanWakesOnReconnectAndAvoidsStaleAttention(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	oldEvery := raceWatchEvery
+	t.Cleanup(func() { raceWatchEvery = oldEvery })
+	raceWatchEvery = time.Hour // ticker must not mask a missed initial-scan wakeup
+
+	e := newEnv(t)
+	repo, _ := e.repos()
+	e.workspace(repo)
+	dir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	writeMember := func(raceID, name, status string) {
+		t.Helper()
+		meta := providers.TaskMeta{
+			ID: raceID + "-" + name, Name: raceID + "/" + name, CLI: "claude", Engine: "claude",
+			Autonomy: providers.AutonomyFull, Status: status, Created: now, Workdir: repo,
+			ProtocolVersion: providers.TaskProtocolVersion,
+			Worktree:        &providers.TaskWorktree{Repo: repo, Branch: "race/" + raceID + "/" + name, Path: filepath.Join(e.home, "wt", raceID, name)},
+			Race:            &providers.TaskRace{ID: raceID, Member: name, Members: []string{"alpha", "beta"}},
+		}
+		if status == providers.TaskDone {
+			meta.Finished = &now
+			meta.Coordination = &providers.TaskCoordination{NativeComplete: true}
+			meta.Report = &providers.TaskReport{Status: "done", Summary: "ok"}
+		}
+		b, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, meta.ID, "meta.json"), string(b))
+	}
+	raceSettled := func(raceID string) (bool, bool) {
+		var snap struct {
+			Races []attentionRace `json:"races"`
+		}
+		e.api(http.MethodGet, "/api/attention", nil, &snap)
+		for _, r := range snap.Races {
+			if r.ID == raceID {
+				return r.Settled, true
+			}
+		}
+		return false, false
+	}
+	dialRaceEvents := func() (func(), <-chan struct{}) {
+		conn, _, err := e.dial("/api/agents/events?t="+testToken, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		woke := make(chan struct{}, 4)
+		go func() {
+			for {
+				_, b, err := conn.Read(context.Background())
+				if err != nil {
+					return
+				}
+				var m map[string]any
+				if json.Unmarshal(b, &m) == nil && m["race"] == true {
+					woke <- struct{}{}
+				}
+			}
+		}()
+		return func() { _ = conn.CloseNow() }, woke
+	}
+
+	e.s.StartRaceWatch()
+
+	// (1) On-demand GET /api/attention populates s.races.tallies while watching == false,
+	// then the race settles while zero subscribers are connected. Subscribing must wake
+	// on the initial scan without waiting for raceWatchEvery.
+	writeMember("race-reconn", "alpha", providers.TaskDone)
+	writeMember("race-reconn", "beta", providers.TaskStarting)
+	if settled, found := raceSettled("race-reconn"); !found || settled {
+		t.Fatalf("before settle: found=%v settled=%v, want true/false", found, settled)
+	}
+	e.s.races.mu.Lock()
+	if !e.s.races.scanned || e.s.races.watching {
+		e.s.races.mu.Unlock()
+		t.Fatalf("expected scanned=true watching=false before subscribe")
+	}
+	e.s.races.mu.Unlock()
+
+	writeMember("race-reconn", "beta", providers.TaskDone)
+	closeFirst, wokeFirst := dialRaceEvents()
+	select {
+	case <-wokeFirst:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial scan on subscribe did not wake subscriber after race settled offline")
+	}
+	if settled, found := raceSettled("race-reconn"); !found || !settled {
+		t.Fatalf("after initial scan wake: found=%v settled=%v, want true/true", found, settled)
+	}
+	closeFirst()
+	eventually(t, "watcher stops after last subscriber disconnects", func() bool {
+		e.s.races.mu.Lock()
+		defer e.s.races.mu.Unlock()
+		return !e.s.races.watching && !e.s.races.warming
+	})
+
+	// (2) While disconnected, a new unsettled race is observed on demand, then settles
+	// on disk. On reconnect, hold scanMu so the initial watcher scan stays in warming
+	// state while GET /api/attention arrives concurrently: GET /api/attention must NOT
+	// return stale Settled:false tallies, and the subscriber must still receive {"race":true}.
+	writeMember("race-warmup", "alpha", providers.TaskDone)
+	writeMember("race-warmup", "beta", providers.TaskStarting)
+	if settled, found := raceSettled("race-warmup"); !found || settled {
+		t.Fatalf("warmup race before settle: found=%v settled=%v, want true/false", found, settled)
+	}
+	writeMember("race-warmup", "beta", providers.TaskDone)
+
+	e.s.races.scanMu.Lock()
+	closeSecond, wokeSecond := dialRaceEvents()
+	defer closeSecond()
+	eventually(t, "watcher enters warming state on reconnect", func() bool {
+		e.s.races.mu.Lock()
+		defer e.s.races.mu.Unlock()
+		return e.s.races.watching && e.s.races.warming
+	})
+
+	type attnResult struct {
+		settled bool
+		found   bool
+	}
+	attnDone := make(chan attnResult, 1)
+	go func() {
+		settled, found := raceSettled("race-warmup")
+		attnDone <- attnResult{settled: settled, found: found}
+	}()
+	select {
+	case res := <-attnDone:
+		e.s.races.scanMu.Unlock()
+		t.Fatalf("GET /api/attention returned stale tallies during warmup: %+v", res)
+	case <-time.After(60 * time.Millisecond):
+	}
+	e.s.races.scanMu.Unlock()
+
+	select {
+	case res := <-attnDone:
+		if !res.found || !res.settled {
+			t.Fatalf("concurrent GET /api/attention during warmup = %+v, want found=true settled=true", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GET /api/attention after releasing scanMu")
+	}
+	select {
+	case <-wokeSecond:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reconnected subscriber missed {\"race\":true} wakeup during concurrent GET /api/attention")
+	}
+	eventually(t, "warming clears after initial scan", func() bool {
+		e.s.races.mu.Lock()
+		defer e.s.races.mu.Unlock()
+		return e.s.races.watching && !e.s.races.warming
+	})
+	closeSecond()
+	eventually(t, "watcher stops after second disconnect", func() bool {
+		e.s.races.mu.Lock()
+		defer e.s.races.mu.Unlock()
+		return !e.s.races.watching && !e.s.races.warming
+	})
+
+	// (3) Subscribing after Server.Close() (goBG returns false) leaves watching/warming false.
+	if err := e.s.Close(); err != nil {
+		t.Fatalf("Server.Close: %v", err)
+	}
+	_, unsub := e.s.races.subscribe()
+	defer unsub()
+	e.s.races.mu.Lock()
+	watching, warming, stopCh := e.s.races.watching, e.s.races.warming, e.s.races.stopCh
+	e.s.races.mu.Unlock()
+	if watching || warming || stopCh != nil {
+		t.Fatalf("after closed subscribe: watching=%v warming=%v stopCh=%v, want false/false/nil", watching, warming, stopCh)
+	}
+}

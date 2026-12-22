@@ -569,6 +569,7 @@ try {
     `用量按 run 归到 PlanFake 和「完成登录」（${JSON.stringify({ cli: runUsage.byCli.map((r) => r.name), agent: agentRow })}）`);
   await ev(`document.querySelector('.sb-item.usage').click()`);
   await until(`[...document.querySelectorAll('.us-agents .us-rank-open')].some((b) => b.textContent.includes('完成登录'))`, '用量面板「按 Agent」有完成登录');
+  await ev(`(() => { const d = document.querySelector('details[data-key="usage-totals"]'); if (d && !d.open) d.querySelector('summary')?.click(); })()`);
   await clickText('.us-agents .us-rank-open', '完成登录');
   await until(`!document.querySelector('.usage-panel') && document.activeElement?.closest('.pane')?.dataset.term === ${JSON.stringify(planCard.terminal)}`, '点「按 Agent」的行：关闭面板并聚焦它的终端');
   ok(true, '点「按 Agent」的行：关闭面板并聚焦它的终端');
@@ -616,8 +617,9 @@ try {
   await rightClick(rowSel);
   await clickText('.menu [role^="menuitem"]', '给自己留一句');
   await fillPrompt(NOTE);
+  const notesSlotExpr = `'loom.selfNotes.' + (window.__loom?.activeHostID?.() || 'self')`;
   await until(`document.querySelector(${JSON.stringify(rowSel + ' .self-note')})?.title === ${JSON.stringify(NOTE)}`, 'Agent 行尾出现留言标记，悬停看全文');
-  ok(JSON.parse(await ev(`localStorage.getItem('loom.selfNotes')`)).agents[twins[0]]?.text === NOTE, '留言存在页面用户状态 loom.selfNotes（按 run）');
+  ok(JSON.parse(await ev(`localStorage.getItem(${notesSlotExpr})`)).agents[twins[0]]?.text === NOTE, '留言存在页面用户状态 loom.selfNotes.<host>（按 run）');
   await shot('1280-self-note-row');
   await ev(`window.loom.command('dailyDigest')`);
   await until(`document.querySelector('.dg-body')?.firstElementChild?.classList.contains('dg-self-notes')`, '回顾最前面是「留给自己的话」');
@@ -631,7 +633,7 @@ try {
   ok((after.queued || 0) === before && !JSON.stringify(after).includes(NOTE), '留言不发给 Agent（队列和 Agent 记录里都没有）');
   ok(!(await api('GET', '/api/notify/status').then((s) => JSON.stringify(s)).catch(() => '')).includes(NOTE), '留言不进通知');
   await api('DELETE', `/api/terminals/${noteCard.terminal}`);
-  await until(`!JSON.parse(localStorage.getItem('loom.selfNotes') || '{"agents":{}}').agents[${JSON.stringify(twins[0])}]`, 'Agent 终端关闭（退役）后留言被清掉', 30000);
+  await until(`!JSON.parse(localStorage.getItem(${notesSlotExpr}) || '{"agents":{}}').agents[${JSON.stringify(twins[0])}]`, 'Agent 终端关闭（退役）后留言被清掉', 30000);
   ok(true, 'Agent 终端关闭（退役）后留言被清掉');
 
   // An Agent whose terminal is gone resumes its native session.
@@ -646,8 +648,9 @@ try {
   // own boot check (5 s after ready, then one digest read) must have marked
   // the real today first: on a busy machine it can still be running, and
   // its late mark of today would overwrite the later day marked below.
+  const hintSlotExpr = `'loom.digestHintDay.' + (window.__loom?.activeHostID?.() || 'self')`;
   const realDay = await ev(`(() => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); })()`);
-  await until(`localStorage.getItem('loom.digestHintDay') === ${JSON.stringify(realDay)}`, '页面自己的当天检查已记下今天');
+  await until(`localStorage.getItem(${hintSlotExpr}) === ${JSON.stringify(realDay)}`, '页面自己的当天检查已记下今天');
   const hintJS = (days) => `(async () => (await import('/js/digest.js')).checkDigestHint({ now: new Date(Date.now() + ${days} * 86400000) }))()`;
   const n = await ev(hintJS(1));
   ok(n >= 2, `明天打开时，今天的未完成项被计数（${n}：等你处理 + 未完成计划）`);
@@ -659,9 +662,9 @@ try {
   ok(true, '点提示：打开回顾且默认「昨天」，提示消失');
   await ev(`document.querySelector('.dialog header .icon-btn')?.click()`);
   const fakeDay = await ev(`(() => { const d = new Date(Date.now() + 86400000), p = (n) => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); })()`);
-  ok(await ev(`localStorage.getItem('loom.digestHintDay')`) === fakeDay, `已读记录按本地日期写入（${fakeDay}），刷新和其它标签页当天不再提示`);
+  ok(await ev(`localStorage.getItem(${hintSlotExpr})`) === fakeDay, `已读记录按本地日期写入（${fakeDay}），刷新和其它标签页当天不再提示`);
   // The × closes it too (cleared record = a fresh day for this check).
-  await ev(`localStorage.removeItem('loom.digestHintDay')`);
+  await ev(`localStorage.removeItem(${hintSlotExpr})`);
   ok((await ev(hintJS(1))) === n, '清掉已读记录后重新到期');
   await until(`!!document.querySelector('#statusbar .dg-hint')`, '提示再次出现');
   await ev(`document.querySelector('#statusbar .dg-hint .dg-hint-close').click()`);
@@ -670,7 +673,7 @@ try {
   // FT148-02: hinted two days before the (injected) day: the window starts
   // on that day and the hint names it.
   const twoBack = await ev(`(async () => { const { addDays } = await import('/js/tz.js'); return addDays(${JSON.stringify(realDay)}, -1); })()`);
-  await ev(`localStorage.setItem('loom.digestHintDay', ${JSON.stringify(twoBack)})`);
+  await ev(`localStorage.setItem(${hintSlotExpr}, ${JSON.stringify(twoBack)})`);
   const label = await ev(`(async () => (await import('/js/digest-model.js')).hintRange(${JSON.stringify(twoBack)}, ${JSON.stringify(fakeDay)}).label)()`);
   const n2 = await ev(hintJS(1));
   ok(label.endsWith('以来') && n2 >= 1, `上次提示在两天前：窗口从那天开始（${label} ${n2} 项）`);
@@ -739,13 +742,14 @@ try {
   const TASK_NOTE = 'B 的方案还没看，先别合';
   await api('POST', `/api/workspaces/${ws.id}/tasks`, { name: 'note-task', repos: [proj] });
   await ev(`(async () => (await import('/js/state.js')).refreshProjectViews())()`);
-  await ev(`document.querySelector('button[aria-label="选择工作目录"]').click()`);
+  await ev(`void __loom.sidebar.openDirectories(__loom.app.ws)`);
+  await until(`!!document.querySelector('.dialog .directory-option')`, '工作目录选择器打开');
   const taskSel = `.directory-option[aria-label^="note-task"]`;
   await rightClick(taskSel);
   await clickText('.menu [role^="menuitem"]', '给自己留一句');
   await fillPrompt(TASK_NOTE);
   await until(`document.querySelector(${JSON.stringify(taskSel + ' .self-note')})?.title === ${JSON.stringify(TASK_NOTE)}`, '任务行出现留言标记（对话框不关也会重画）');
-  ok(JSON.parse(await ev(`localStorage.getItem('loom.selfNotes')`)).tasks[ws.id]?.['note-task']?.text === TASK_NOTE, '任务留言按 工作区 + 任务名 存');
+  ok(JSON.parse(await ev(`localStorage.getItem(${notesSlotExpr})`)).tasks[ws.id]?.['note-task']?.text === TASK_NOTE, '任务留言按 工作区 + 任务名 存');
   await shot('1280-self-note-task');
   await clickText('.dialog footer button', '关闭');
   await ev(`window.loom.command('dailyDigest')`);
@@ -754,7 +758,7 @@ try {
   await ev(`document.querySelector('.dialog header .icon-btn')?.click()`);
   await api('DELETE', `/api/workspaces/${ws.id}/tasks/note-task`);
   await ev(`(async () => (await import('/js/state.js')).refreshProjectViews())()`);
-  await until(`!JSON.parse(localStorage.getItem('loom.selfNotes')).tasks[${JSON.stringify(ws.id)}]`, '任务退役后留言被清掉');
+  await until(`!JSON.parse(localStorage.getItem(${notesSlotExpr}) || '{"tasks":{}}').tasks[${JSON.stringify(ws.id)}]`, '任务退役后留言被清掉');
   ok(true, '任务退役后留言被清掉');
 
   // 8. Settings page shows the group and the last result.

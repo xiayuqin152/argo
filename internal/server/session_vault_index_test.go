@@ -321,6 +321,68 @@ func TestVaultAttributionSymlinkRepoint(t *testing.T) {
 	}
 }
 
+// Start with the link missing, then disconnect the target of the warm index.
+// Neither reconnection advances the workspace revision or session scan.
+func TestVaultAliasReconnect(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	root := sessionRoot(t, &env{home: home}, "checkout")
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspacetest.Create(s.WS, "linked", []workspace.Root{{Path: alias}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeClaudeSession(t, home, root, "linked-session", "BODYNEEDLE", "linked")
+	if err := s.sessions.Scan(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rev, gen := s.WS.Revision(), s.sessions.SnapshotGeneration()
+	rg, calls := countRG(t)
+	s.RG = func() string { return rg }
+	list := "/api/sessions/vault?ws=" + ws.ID
+	search := list + "&body=1&q=BODYNEEDLE"
+	check := func(target string, want int) {
+		t.Helper()
+		got := decodeVaultBody(t, vaultBodyRequest(s, target))
+		if got.Total != want || len(got.Sessions) != want || got.Scan.Generation != gen || s.WS.Revision() != rev {
+			t.Fatalf("%s: want %d session(s) without rescan or workspace edit, got %+v", target, want, got)
+		}
+		if want == 1 {
+			row := got.Sessions[0]
+			if row.ID != "linked-session" || row.Context != "root:"+alias || row.WS != ws.ID ||
+				target == search && (len(row.Matches) != 1 || row.Matches[0].Snippet != "BODYNEEDLE") {
+				t.Fatalf("wrong reconnected session: %+v", row)
+			}
+		}
+	}
+	for _, path := range []string{alias, root} {
+		if err := os.Rename(path, path+".offline"); err != nil {
+			t.Fatal(err)
+		}
+		check(search, 0)
+		empty := s.vaultDecorator().body
+		check(list, 0)
+		check(search, 0)
+		if empty == nil || s.vaultDecorator().body != empty {
+			t.Fatal("unchanged offline root invalidated the empty search")
+		}
+		if err := os.Rename(path+".offline", path); err != nil {
+			t.Fatal(err)
+		}
+		check(search, 1)
+		check(list, 1)
+		check(search, 1)
+	}
+	if got := rgCalls(t, calls); got != 2 {
+		t.Fatalf("got %d searches, want one per reconnect", got)
+	}
+}
+
 // The body-search cache suppresses ripgrep only for the identical query,
 // filters and scan generation; covered pages share that search.
 func TestVaultBodySearchCache(t *testing.T) {

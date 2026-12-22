@@ -8,8 +8,7 @@
 //
 // answered by one JSON line {"ok":true,…} or {"ok":false,"error","code"}.
 // For http, connect, attach and control, the connection then carries the
-// op's bytes. Upgrade sends its entire body before the single result line;
-// a rejected header can receive an immediate error without sending a body.
+// op's bytes.
 //
 // The loomd HTTP API stays on 127.0.0.1; the http op is a byte pipe to it.
 // The Mac's local listener is 127.0.0.1:<local port>, so the requests that
@@ -38,7 +37,6 @@ import (
 	"time"
 
 	"loom/internal/control"
-	"loom/internal/preflight"
 )
 
 // Protocol is the header version this gateway speaks.
@@ -66,22 +64,9 @@ type Options struct {
 	Build            int      // monotonic build number, 0 for development builds
 	PTYD             int      // ptyd protocol version
 	Capabilities     []string // extra capabilities announced on control
-	// Upgrade installs into InstallRoot/<version>-<sha8>/loomd and points
-	// Link at it; Restart then runs with the new binary's path.
-	InstallRoot string
-	Link        string
-	Restart     func(exe, confirm string)
-	// Preflight (D68) admits the uploaded binary before it is installed:
-	// a *preflight.Error refuses it (state it cannot read, or live
-	// terminals it would strand without their confirmation code).
-	Preflight func(t preflight.Target, confirm string) error
-	// RolledBack lists the binaries the supervisor rolled back (IN-06); the
-	// hello names them and an upgrade with one of these sha256 is refused
-	// before its upload is read. nil means none.
-	RolledBack func() []RolledBack
-	Logf       func(format string, args ...any)
-	Now        func() time.Time
-	Heartbeat  time.Duration // control ping interval; 15s when zero
+	Logf             func(format string, args ...any)
+	Now              func() time.Time
+	Heartbeat        time.Duration // control ping interval; 15s when zero
 	// WarmIdle is how long an unused warm http stream may wait for its first
 	// byte before it is closed; DefaultWarmIdle when zero.
 	WarmIdle time.Duration
@@ -105,11 +90,10 @@ type Gateway struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	mu        sync.Mutex
-	streams   map[*stream]struct{}
-	controls  []*session
-	pending   map[string]*pendingStream
-	upgrading bool
+	mu       sync.Mutex
+	streams  map[*stream]struct{}
+	controls []*session
+	pending  map[string]*pendingStream
 }
 
 // New loads (or creates) the certificate in o.Dir. It does not listen yet.
@@ -308,25 +292,6 @@ type header struct {
 	Port int    `json:"port,omitempty"`
 	// attach
 	Stream string `json:"stream,omitempty"`
-	// upgrade
-	SHA256 string `json:"sha256,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	// Force is what Macs before D68 send after asking about a ptyd change;
-	// it is no confirmation any more (see ConfirmTerminals).
-	Force bool `json:"force,omitempty"`
-	// ConfirmTerminals is the code a ptyd_mismatch refusal returned: the
-	// user confirmed stranding exactly the terminals it listed.
-	ConfirmTerminals string `json:"confirmTerminals,omitempty"`
-	// AllowDowngrade accepts a loomd whose build is lower than the running
-	// one. Only a newer Mac app sets it, after the user confirms a rollback.
-	AllowDowngrade bool `json:"allowDowngrade,omitempty"`
-	// ReplaceCommit accepts a loomd with the same build number but another
-	// commit than the running one (IN-05) when it names the running commit:
-	// the user confirmed replacing exactly that build. A confirmation for a
-	// commit another Mac has replaced since does not count. Without it two
-	// Macs with such builds would replace each other's loomd on every
-	// connection.
-	ReplaceCommit string `json:"replaceCommit,omitempty"`
 	// http: the stream is opened ahead of the request that will use it (see
 	// pipeWarm). A gateway that does not know the field serves it as a plain
 	// http stream.
@@ -345,8 +310,6 @@ const (
 	CodeUnknown     = "unknown_stream"
 	CodeBusy        = "busy"
 	CodeFailed      = "failed"
-	CodePTYD        = "ptyd_mismatch"
-	CodeState       = "state_incompatible"
 )
 
 var headerReaderPool = sync.Pool{
@@ -692,7 +655,8 @@ func (g *Gateway) handle(raw net.Conn, ip, ipkey string, banned bool, release fu
 	case "attach":
 		g.handleAttach(s, h.Stream)
 	case "upgrade":
-		g.handleUpgrade(s, h)
+		s.fail(CodeUnavailable, "网关不接收安装包，请在远程执行 argo update")
+		s.Close()
 	default:
 		s.fail(CodeBadRequest, fmt.Sprintf("未知操作 %q（Argo 版本可能不匹配）", h.Op))
 		s.Close()

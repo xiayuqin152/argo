@@ -1,6 +1,6 @@
-import CFNetwork
 import Foundation
 import LoomKit
+import Network
 import WebKit
 
 /// Owns Dark Reader for one host's browser views. Agent automation remains in
@@ -101,39 +101,67 @@ final class BrowserDarkModeController {
         for content in controllers { replaceScript(in: content) }
     }
 
-    func fetchCrossOriginResource(_ body: Any) async -> [String: Any] {
+    func fetchCrossOriginResource(_ body: Any, pageURL: URL?, isMainFrame: Bool) async -> [String: Any] {
         guard !isShutdown else {
             return ["ok": false, "error": "closed"]
         }
+        guard isMainFrame else {
+            return ["ok": false, "error": "blocked frame"]
+        }
         guard configuration.darkens else {
+            return ["ok": false, "error": "dark mode disabled"]
+        }
+        guard let pageURL, configuration.forces(pageURL) else {
             return ["ok": false, "error": "dark mode disabled"]
         }
         guard let dict = body as? [String: Any],
               let rawURL = dict["url"] as? String else {
             return ["ok": false, "error": "invalid request"]
         }
-        let responseType = (dict["responseType"] as? String) == "data-url" ? "data-url" : "text"
+        let responseType: String
+        if let rawType = dict["responseType"] as? String {
+            guard rawType == "text" else {
+                return ["ok": false, "error": "unsupported responseType"]
+            }
+            responseType = rawType
+        } else {
+            responseType = "text"
+        }
         guard let socksPort else {
             return ["ok": false, "error": "network setup error"]
         }
         let remote = remoteHost
         let viaDev = viaDevMachine
-        guard let url = BrowserDarkFetchPolicy.validatedURL(rawURL, remote: remote, viaDevMachine: viaDev) else {
+        guard let url = BrowserDarkFetchPolicy.validatedURL(
+            rawURL,
+            remote: remote,
+            viaDevMachine: viaDev,
+            pageURL: pageURL,
+            isMainFrame: isMainFrame
+        ) else {
             return ["ok": false, "error": "blocked url"]
         }
-        let cacheKey = "\(responseType)\u{0}\(url.absoluteString)"
+        let cacheKey = BrowserDarkFetchPolicy.cacheKey(url: url, responseType: responseType, pageURL: pageURL)
         let now = DispatchTime.now().uptimeNanoseconds
         if let cached = fetchCache.get(cacheKey, now: now) {
             return cached
         }
         let generation = networkGeneration
-        let session = activeFetchSession(socksPort: socksPort)
+        guard let session = activeFetchSession(socksPort: socksPort) else {
+            return ["ok": false, "error": "network setup error"]
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
-        let fetcher = DarkFetchTask(remote: remote, viaDevMachine: viaDev, responseType: responseType)
+        let fetcher = DarkFetchTask(
+            remote: remote,
+            viaDevMachine: viaDev,
+            pageURL: pageURL,
+            isMainFrame: isMainFrame,
+            responseType: responseType
+        )
         // Create, bind delegate, and resume synchronously on @MainActor before
         // suspending so configureNetwork()/shutdown() cannot invalidate `session`
         // across an actor hop before task creation.
@@ -154,7 +182,7 @@ final class BrowserDarkModeController {
         fetchCache.store(key, value: payload, byteCount: byteCount, now: now)
     }
 
-    private func activeFetchSession(socksPort: Int) -> URLSession {
+    private func activeFetchSession(socksPort: Int) -> URLSession? {
         if let fetchSession { return fetchSession }
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -163,13 +191,19 @@ final class BrowserDarkModeController {
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 12
         if socksPort > 0 {
-            config.connectionProxyDictionary = [
-                kCFNetworkProxiesSOCKSEnable as String: 1,
-                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
-                kCFNetworkProxiesSOCKSPort as String: socksPort,
-            ]
-        } else {
+            guard let rawPort = UInt16(exactly: socksPort),
+                  let port = NWEndpoint.Port(rawValue: rawPort) else {
+                return nil
+            }
+            var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))
+            proxy.allowFailover = false
+            config.proxyConfigurations = [proxy]
             config.connectionProxyDictionary = nil
+        } else if socksPort == 0 {
+            config.proxyConfigurations = []
+            config.connectionProxyDictionary = nil
+        } else {
+            return nil
         }
         let session = URLSession(configuration: config)
         fetchSession = session
@@ -188,7 +222,7 @@ final class BrowserDarkModeController {
             let setJS = "globalThis.__argoDarkMode ? (globalThis.__argoDarkMode?.set(\(json)), true) : false"
             let applied: Bool
             do {
-                applied = (try await view.evaluateJavaScript(setJS, in: nil, contentWorld: Self.world)) as? Bool == true
+                applied = (try await view.evaluateJavaScript(setJS, in: nil, contentWorld: Self.world, timeout: 5.0)) as? Bool == true
             } catch {
                 return
             }
@@ -197,7 +231,7 @@ final class BrowserDarkModeController {
                   let latestJSON = Self.json(self.configuration.json),
                   let library = Self.librarySource else { return }
             let bootstrap = "if (globalThis.__argoDarkMode) { globalThis.__argoDarkMode.set(\(latestJSON)); } else { globalThis.__argoDarkConfig=\(latestJSON);\n\(library)\n } 0"
-            _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world)
+            _ = try? await view.evaluateJavaScript(bootstrap, in: nil, contentWorld: Self.world, timeout: 5.0)
         }
     }
 
@@ -250,46 +284,49 @@ private final class BrowserDarkFetchRelay: NSObject, WKScriptMessageHandlerWithR
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == BrowserDarkModeController.fetchHandlerName else {
+            replyHandler(["ok": false, "error": "invalid request"], nil)
+            return
+        }
         let body = message.body
+        let frameInfo = message.frameInfo
+        let isMainFrame = frameInfo.isMainFrame
+        let origin = frameInfo.securityOrigin
+        let pageURL = BrowserDarkFetchPolicy.resolvePageURL(
+            frameURL: frameInfo.request.url,
+            originScheme: origin.protocol,
+            originHost: origin.host,
+            originPort: origin.port,
+            webViewURL: message.webView?.url
+        )
         Task { @MainActor [weak controller] in
             guard let controller else {
                 replyHandler(["ok": false, "error": "closed"], nil)
                 return
             }
-            let result = await controller.fetchCrossOriginResource(body)
+            let result = await controller.fetchCrossOriginResource(
+                body,
+                pageURL: pageURL,
+                isMainFrame: isMainFrame
+            )
             replyHandler(result, nil)
         }
     }
 }
 
 private struct DarkFetchResult: Sendable {
-    enum Body: Sendable {
-        case text(String)
-        case dataURL(String)
-    }
-
     let statusCode: Int
     let contentType: String
-    let body: Body
+    let text: String
     let byteCount: Int
 
     func payload() -> [String: Any] {
-        switch body {
-        case .dataURL(let dataURL):
-            return [
-                "ok": true,
-                "status": statusCode,
-                "contentType": contentType,
-                "dataURL": dataURL,
-            ]
-        case .text(let text):
-            return [
-                "ok": true,
-                "status": statusCode,
-                "contentType": contentType,
-                "text": text,
-            ]
-        }
+        [
+            "ok": true,
+            "status": statusCode,
+            "contentType": contentType,
+            "text": text,
+        ]
     }
 }
 
@@ -305,6 +342,8 @@ private struct DarkFetchError: LocalizedError {
 private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let remote: Bool
     private let viaDevMachine: Bool
+    private let pageURL: URL
+    private let isMainFrame: Bool
     private let responseType: String
     private let lock = NSLock()
     private var redirects = 0
@@ -316,9 +355,11 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
     private var completedResult: Result<DarkFetchResult, Error>?
     private var continuation: CheckedContinuation<DarkFetchResult, Error>?
 
-    init(remote: Bool, viaDevMachine: Bool, responseType: String) {
+    init(remote: Bool, viaDevMachine: Bool, pageURL: URL, isMainFrame: Bool, responseType: String) {
         self.remote = remote
         self.viaDevMachine = viaDevMachine
+        self.pageURL = pageURL
+        self.isMainFrame = isMainFrame
         self.responseType = responseType
     }
 
@@ -394,7 +435,13 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
         lock.unlock()
         guard count <= BrowserDarkFetchPolicy.maxRedirects,
               let target = request.url?.absoluteString,
-              BrowserDarkFetchPolicy.validatedURL(target, remote: remote, viaDevMachine: viaDevMachine) != nil else {
+              BrowserDarkFetchPolicy.validatedURL(
+                  target,
+                  remote: remote,
+                  viaDevMachine: viaDevMachine,
+                  pageURL: pageURL,
+                  isMainFrame: isMainFrame
+              ) != nil else {
             recordFailure("blocked redirect")
             completionHandler(nil)
             return
@@ -481,25 +528,18 @@ private final class DarkFetchTask: NSObject, URLSessionDataDelegate, @unchecked 
             finish(.failure(error))
         } else if (200...299).contains(status) {
             let mime = BrowserDarkFetchPolicy.normalizedMimeType(ct)
-            if responseType == "data-url" {
-                let effectiveMime = mime.isEmpty ? "application/octet-stream" : mime
-                let dataURL = "data:\(effectiveMime);base64,\(bytes.base64EncodedString())"
-                finish(.success(DarkFetchResult(
-                    statusCode: status,
-                    contentType: effectiveMime,
-                    body: .dataURL(dataURL),
-                    byteCount: dataURL.utf8.count
-                )))
-            } else {
-                let effectiveMime = mime.isEmpty ? "text/css" : mime
-                let text = String(data: bytes, encoding: .utf8) ?? String(decoding: bytes, as: UTF8.self)
-                finish(.success(DarkFetchResult(
-                    statusCode: status,
-                    contentType: effectiveMime,
-                    body: .text(text),
-                    byteCount: text.utf8.count
-                )))
+            guard responseType == "text",
+                  BrowserDarkFetchPolicy.isAllowedContentType(ct, responseType: responseType), !mime.isEmpty else {
+                finish(.failure(DarkFetchError(message: "unsupported content-type")))
+                return
             }
+            let text = String(data: bytes, encoding: .utf8) ?? String(decoding: bytes, as: UTF8.self)
+            finish(.success(DarkFetchResult(
+                statusCode: status,
+                contentType: mime,
+                text: text,
+                byteCount: text.utf8.count
+            )))
         } else {
             finish(.failure(DarkFetchError(message: "http \(status)")))
         }

@@ -120,7 +120,7 @@ test('pending demo is kept by host and workspace, and a delayed save resumes onl
 test('terminal.new toast navigates to its source host even with identical ids and stops after another navigation', async () => {
   hosts(); const create=deferred(), move=deferred(), opened=deferred(), focused=[], app={wsId:'same',workspaces:[{id:'same',name:'x'}],projects:[]}; let action;
   const main=src('main.js'); const hook=part(main, '  showTerminal: async ', '\n  paneCtx:');
-  const ui=src('uievents.js'); const perform=part(ui,'async function perform(ev, hostID) {','\nfunction openUrl(ev)');
+  const ui=src('uievents.js'); const perform=part(ui,'async function perform(ev, hostID) {','\nfunction openUrl(');
   const sandbox={activeHostID,app,toast:(_m,_k,o)=>{if(o?.action)action=o.action.run},term:{openTerminal:(id,o)=>{focused.push([activeHostID(),id,o.hostID,o.ws]);return opened.promise}},switchWorkspace:async()=>{},openWorkspace:async(_ws,_ctx,host)=>{setActiveHost(host);await move.promise},hostFocused:h=>activeHostID()===h,stillFocused:ref=>activeHostID()===ref.hostID&&app.wsId===ref.wsID,apiFor:()=>({createTerminal:()=>create.promise}),eventWorkspace:()=>({ws:'same'}),switchesWorkspace:()=>false,ctxFor:()=> 'ctx',str:x=>typeof x==='string'&&!!x,wsLabel:()=> 'x'};
   const f=vm.runInNewContext(`const hooks = {${hook}\nsize:()=>({}), addTerminal:()=>{}}; ${perform}; ({perform,hooks})`,sandbox);
   const p=f.perform({op:'terminal.new',cwd:'/x'},'A'); setActiveHost('B'); create.resolve({id:'term'}); await p;

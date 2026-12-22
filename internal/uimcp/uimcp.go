@@ -108,7 +108,7 @@ type MCP struct {
 	Connected func()
 }
 
-const instructions = "在用户的 Argo 窗口里给用户看东西：ui_open 在右侧 VS Code 打开文件并跳到行，ui_diff 打开一个文件的改动对比，ui_preview 预览一份产物（html、图片、pdf、csv 等）。" +
+const instructions = "在用户的 Argo 窗口中，ui_open 打开文件并可跳到指定行，ui_diff 用内置审阅展示单个文件的改动，ui_preview 预览文件或报告。" +
 	"只在用户要看某个文件、某处改动或某份报告时调用，不要每改一个文件就打开。不会抢用户的键盘焦点。" +
 	"Argo 窗口没连上时返回错误，照常用文字回答即可。"
 
@@ -125,13 +125,13 @@ func Tools() []map[string]any {
 			"inputSchema": map[string]any{"type": "object", "properties": props, "required": []string{"path"}, "additionalProperties": false}}
 	}
 	return []map[string]any{
-		tool("ui_open", "在用户 Argo 窗口右侧的 VS Code 里打开文件，可跳到行列。", map[string]any{
+		tool("ui_open", "在 Argo 中打开文件，可指定行号和列号。", map[string]any{
 			"path":   pathProp("文件路径；相对路径按你的工作目录"),
 			"line":   map[string]any{"type": "integer", "minimum": 1, "description": "行号（从 1 开始）"},
-			"column": map[string]any{"type": "integer", "minimum": 1, "description": "列号（从 1 开始）"},
+			"column": map[string]any{"type": "integer", "minimum": 1, "description": "列号（从 1 开始，需同时指定行号）"},
 		}),
-		tool("ui_diff", "在用户的 Argo 窗口里打开一个文件的改动对比（HEAD ↔ 工作区）。", map[string]any{"path": pathProp("文件路径；相对路径按你的工作目录")}),
-		tool("ui_preview", "在用户的 Argo 窗口里预览一份产物（html、图片、pdf、csv 等），用户可以拖到 Finder。", map[string]any{"path": pathProp("文件路径；相对路径按你的工作目录")}),
+		tool("ui_diff", "在 Argo 的内置审阅中查看单个文件的改动（HEAD ↔ 工作区）。", map[string]any{"path": pathProp("文件路径；相对路径按你的工作目录")}),
+		tool("ui_preview", "在 Argo 中预览文件（HTML、图片、PDF、CSV 等）。", map[string]any{"path": pathProp("文件路径；相对路径按你的工作目录")}),
 	}
 }
 

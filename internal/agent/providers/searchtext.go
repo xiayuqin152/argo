@@ -13,14 +13,12 @@ var (
 	searchRoleAssistantBytes = []byte(`"role":"assistant"`)
 	searchTrueBytes          = []byte("true")
 	searchMessageAnchor      = []byte(`"message"`)
-	searchPayloadAnchor      = []byte(`"payload"`)
 	searchContentKeyBytes    = []byte(`"content"`)
 )
 
 // SearchMessage is one user-or-assistant text record of a native transcript,
 // as the history full-text search (docs/api.md v1.38) may show it. Only real
-// conversation text is exposed: tool arguments, tool results, reasoning and
-// harness-injected user turns never become a SearchMessage.
+// conversation text is exposed, including prose sent by the user-notice tool.
 type SearchMessage struct {
 	Role string
 	Text string
@@ -29,6 +27,11 @@ type SearchMessage struct {
 	// message as a response_item and an event_msg AgentMessage; the id lets
 	// the caller keep one snippet. It may be empty in synthetic fixtures.
 	ID string
+	// A notice's call ID and a progress update can both coincide with
+	// the answer ID. Only native answers can be paired across sources.
+	Notice, Commentary bool
+	Answer             CodexAnswer
+	PeerDelivery       string `json:"-"`
 }
 
 // SearchMessageOf extracts the searchable text of one decoded native record.
@@ -76,10 +79,13 @@ type searchClaudeCommon struct {
 	Origin            searchClaudeOrigin `json:"origin"`
 }
 
+// TextBlock is the text projection of a native content block.
+type TextBlock = claudeRawTextBlock
+
 type searchClaudeWireBlocks struct {
 	searchClaudeCommon
 	Message struct {
-		Content []claudeRawTextBlock `json:"content"`
+		Content []TextBlock `json:"content"`
 	} `json:"message"`
 }
 
@@ -90,34 +96,28 @@ type searchClaudeWireString struct {
 	} `json:"message"`
 }
 
-type searchCodexWireBlocks struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
+type searchCodexWire struct {
+	Type      string        `json:"type"`
+	Timestamp string        `json:"timestamp"`
+	Metadata  codexMetadata `json:"metadata"`
 	Payload   struct {
-		Type    string               `json:"type"`
-		Role    string               `json:"role"`
-		ID      string               `json:"id"`
-		Content []claudeRawTextBlock `json:"content"`
-		Item    struct {
-			Type    string               `json:"type"`
-			ID      string               `json:"id"`
-			Content []claudeRawTextBlock `json:"content"`
-		} `json:"item"`
-	} `json:"payload"`
-}
-
-type searchCodexWireString struct {
-	Type      string `json:"type"`
-	Timestamp string `json:"timestamp"`
-	Payload   struct {
-		Type    string `json:"type"`
-		Role    string `json:"role"`
-		ID      string `json:"id"`
-		Content string `json:"content"`
-		Item    struct {
-			Type    string `json:"type"`
-			ID      string `json:"id"`
-			Content string `json:"content"`
+		Type      string      `json:"type"`
+		Role      string      `json:"role"`
+		ID        string      `json:"id"`
+		TurnID    string      `json:"turn_id"`
+		Phase     string      `json:"phase"`
+		Name      string      `json:"name"`
+		Namespace string      `json:"namespace"`
+		CallID    string      `json:"call_id"`
+		Arguments string      `json:"arguments"`
+		Input     string      `json:"input"`
+		Content   []TextBlock `json:"content"`
+		Item      struct {
+			Type     string      `json:"type"`
+			ID       string      `json:"id"`
+			Phase    string      `json:"phase"`
+			Delivery string      `json:"delivery"`
+			Content  []TextBlock `json:"content"`
 		} `json:"item"`
 	} `json:"payload"`
 }
@@ -156,69 +156,39 @@ func searchParseTime(s string) time.Time {
 	return t
 }
 
-func searchClaudeUserTextFromBlocks(blocks []claudeRawTextBlock) string {
-	var first string
-	var parts []string
+// ClaudeUserText extracts the user-authored text from either native
+// content shape. Filter injected blocks before joining the rest.
+func ClaudeUserText(text string, blocks []TextBlock) string {
+	if text != "" {
+		if isHarnessInjectedUserText(text) {
+			return ""
+		}
+		return text
+	}
+	parts := make([]string, 0, 2)
 	for _, b := range blocks {
-		if b.Type != "text" {
-			continue
-		}
-		if strings.TrimSpace(b.Text) == "" || isHarnessInjectedUserText(b.Text) {
-			continue
-		}
-		if first == "" {
-			first = b.Text
-		} else {
-			if parts == nil {
-				parts = []string{first}
-			}
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" && !isHarnessInjectedUserText(b.Text) {
 			parts = append(parts, b.Text)
 		}
 	}
-	if parts != nil {
-		return strings.Join(parts, "\n")
-	}
-	return first
+	return strings.Join(parts, "\n")
 }
 
-func searchContentTextFromBlocks(blocks []claudeRawTextBlock) string {
-	return searchContentTextFromBlocksFor(blocks, false)
-}
-
-func searchContentTextFromBlocksFor(blocks []claudeRawTextBlock, stripImageFraming bool) string {
-	var first string
-	var parts []string
-	var blockType, blockText func(int) string
-	if stripImageFraming {
-		blockType = func(k int) string { return blocks[k].Type }
-		blockText = func(k int) string { return blocks[k].Text }
-	}
-	for i, b := range blocks {
+// BlockText joins visible text blocks in wire order.
+func BlockText(blocks []TextBlock) string {
+	parts := make([]string, 0, 2)
+	for _, b := range blocks {
 		switch b.Type {
 		case "input_text", "output_text", "text", "Text":
-			if b.Text == "" {
-				continue
-			}
-			if stripImageFraming && IsCodexImageFramingBlock(i, len(blocks), blockType, blockText) {
-				continue
-			}
-			if first == "" {
-				first = b.Text
-			} else {
-				if parts == nil {
-					parts = []string{first}
-				}
+			if b.Text != "" {
 				parts = append(parts, b.Text)
 			}
 		}
 	}
-	if parts != nil {
-		return strings.Join(parts, "\n")
-	}
-	return first
+	return strings.Join(parts, "\n")
 }
 
-func searchClaudeMessageFromCommon(c *searchClaudeCommon, raw []byte, isString bool, strContent string, blocks []claudeRawTextBlock) (SearchMessage, bool) {
+func searchClaudeMessageFromCommon(c *searchClaudeCommon, raw []byte, strContent string, blocks []TextBlock) (SearchMessage, bool) {
 	if c.IsSidechain {
 		return SearchMessage{}, false
 	}
@@ -238,26 +208,16 @@ func searchClaudeMessageFromCommon(c *searchClaudeCommon, raw []byte, isString b
 		if c.IsMeta {
 			return SearchMessage{}, false
 		}
-		var text string
-		if isString {
-			if strContent != "" && !isHarnessInjectedUserText(strContent) {
-				text = strContent
-			}
-		} else {
-			text = searchClaudeUserTextFromBlocks(blocks)
-		}
-		return searchMessage("user", text, c.UUID, searchParseTime(c.Timestamp))
+		text := ClaudeUserText(strContent, blocks)
+		return searchMessage("user", UnwrapPastedContent(text), c.UUID, searchParseTime(c.Timestamp))
 	case "assistant":
 		if c.IsAPIErrorMessage {
 			return SearchMessage{}, false
 		}
-		var text string
-		if isString {
-			text = strContent
-		} else {
-			text = searchContentTextFromBlocks(blocks)
+		if blocks != nil {
+			strContent = BlockText(blocks)
 		}
-		return searchMessage("assistant", text, c.UUID, searchParseTime(c.Timestamp))
+		return searchMessage("assistant", strContent, c.UUID, searchParseTime(c.Timestamp))
 	}
 	return SearchMessage{}, false
 }
@@ -270,13 +230,13 @@ func searchClaudeMessageFromJSON(raw []byte) (SearchMessage, bool) {
 			var w searchClaudeWireString
 			err = json.Unmarshal(raw, &w)
 			if err == nil {
-				return searchClaudeMessageFromCommon(&w.searchClaudeCommon, raw, true, w.Message.Content, nil)
+				return searchClaudeMessageFromCommon(&w.searchClaudeCommon, raw, w.Message.Content, nil)
 			}
 		} else {
 			var w searchClaudeWireBlocks
 			err = json.Unmarshal(raw, &w)
 			if err == nil {
-				return searchClaudeMessageFromCommon(&w.searchClaudeCommon, raw, false, "", w.Message.Content)
+				return searchClaudeMessageFromCommon(&w.searchClaudeCommon, raw, "", w.Message.Content)
 			}
 		}
 		var ut *json.UnmarshalTypeError
@@ -293,65 +253,37 @@ func searchClaudeMessageFromJSON(raw []byte) (SearchMessage, bool) {
 }
 
 func searchCodexMessageFromJSON(raw []byte) (SearchMessage, bool) {
-	tryString := searchContentLooksLikeString(raw, searchPayloadAnchor)
-	for attempt := 0; attempt < 2; attempt++ {
-		var err error
-		if tryString {
-			var w searchCodexWireString
-			err = json.Unmarshal(raw, &w)
-			if err == nil {
-				return searchCodexMessageFromFields(w.Type, w.Timestamp, w.Payload.Type, w.Payload.Role, w.Payload.ID, w.Payload.Item.Type, w.Payload.Item.ID, true, w.Payload.Content, w.Payload.Item.Content, nil, nil)
-			}
-		} else {
-			var w searchCodexWireBlocks
-			err = json.Unmarshal(raw, &w)
-			if err == nil {
-				return searchCodexMessageFromFields(w.Type, w.Timestamp, w.Payload.Type, w.Payload.Role, w.Payload.ID, w.Payload.Item.Type, w.Payload.Item.ID, false, "", "", w.Payload.Content, w.Payload.Item.Content)
-			}
-		}
+	var w searchCodexWire
+	if err := json.Unmarshal(raw, &w); err != nil {
+		// The object decoder also handles older string-valued content.
 		var ut *json.UnmarshalTypeError
-		if !errors.As(err, &ut) {
-			return SearchMessage{}, false
+		if errors.As(err, &ut) {
+			return searchFallbackFromJSON("codex", raw)
 		}
-		if attempt == 0 && (ut.Field == "payload.content" || ut.Field == "payload.item.content") {
-			tryString = !tryString
-			continue
-		}
-		return searchFallbackFromJSON("codex", raw)
+		return SearchMessage{}, false
 	}
-	return searchFallbackFromJSON("codex", raw)
-}
-
-func searchCodexMessageFromFields(topType, timestamp, payloadType, role, payloadID, itemType, itemID string, isString bool, payloadStr, itemStr string, payloadBlocks, itemBlocks []claudeRawTextBlock) (SearchMessage, bool) {
-	switch topType {
+	if w.Metadata.CompactionOutput {
+		return SearchMessage{}, false
+	}
+	p := w.Payload
+	switch w.Type {
 	case "response_item":
-		if payloadType != "message" && payloadType != "agent_message" {
+		if isCodexSearchToolCall(p.Type) {
+			return codexSearchNotice(p.Name, p.Namespace, p.Arguments, p.Input, p.CallID, w.Timestamp)
+		}
+		if p.Type != "message" && p.Type != "agent_message" {
 			return SearchMessage{}, false
 		}
-		if role != "user" && role != "assistant" {
-			return SearchMessage{}, false
+		switch p.Role {
+		case "user":
+			return searchMessage(p.Role, CodexUserChunks(p.Content).Text, p.ID, searchParseTime(w.Timestamp))
+		case "assistant":
+			return codexAssistantMessage(w.Type, p.ID, p.TurnID, p.Phase, BlockText(p.Content), searchParseTime(w.Timestamp))
 		}
-		var text string
-		if isString {
-			text = payloadStr
-		} else {
-			text = searchContentTextFromBlocksFor(payloadBlocks, role == "user")
-		}
-		if role == "user" && isCodexHarnessUserText(text) {
-			return SearchMessage{}, false
-		}
-		return searchMessage(role, text, payloadID, searchParseTime(timestamp))
 	case "event_msg":
-		if payloadType != "item_completed" || itemType != "AgentMessage" {
-			return SearchMessage{}, false
+		if p.Type == "item_completed" && p.Item.Type == "AgentMessage" && p.Item.Delivery != "async" {
+			return codexAssistantMessage(w.Type, p.Item.ID, p.TurnID, p.Item.Phase, BlockText(p.Item.Content), searchParseTime(w.Timestamp))
 		}
-		var text string
-		if isString {
-			text = itemStr
-		} else {
-			text = searchContentTextFromBlocks(itemBlocks)
-		}
-		return searchMessage("assistant", text, itemID, searchParseTime(timestamp))
 	}
 	return SearchMessage{}, false
 }
@@ -573,13 +505,19 @@ func searchCodexRecordRole(b []byte) string {
 	}
 
 payload:
-	var t1 []byte
+	var t1, name, namespace []byte
 	for {
 		i = skipSpace(b, i)
 		if i < len(b) && b[i] == ',' {
 			i = skipSpace(b, i+1)
 		}
 		if i < len(b) && b[i] == '}' {
+			if isCodexSearchToolCall(string(t1)) {
+				if isCodexSearchNotice(string(name), string(namespace)) {
+					return "assistant"
+				}
+				return ""
+			}
 			return "?"
 		}
 		key, next, ok := plainString(b, i)
@@ -612,13 +550,24 @@ payload:
 						}
 						return "?"
 					}
-					return ""
-				}
-				// event_msg
-				if string(val) != "item_completed" {
+					if !isCodexSearchToolCall(string(val)) {
+						return ""
+					}
+				} else if string(val) != "item_completed" {
 					return ""
 				}
 				t1 = val
+				i = next
+			} else if string(t0) == "response_item" && (string(key) == "name" || string(key) == "namespace") {
+				val, next, ok := plainString(b, i)
+				if !ok {
+					return "?"
+				}
+				if string(key) == "name" {
+					name = val
+				} else {
+					namespace = val
+				}
 				i = next
 			} else {
 				next, ok := skipJSONString(b, i)
@@ -651,50 +600,57 @@ payload:
 			}
 			i = j
 		}
+		if len(name) > 0 && isCodexSearchToolCall(string(t1)) {
+			if !isCodexSearchNotice(string(name), string(namespace)) {
+				return ""
+			}
+			if len(namespace) > 0 || string(name) == "functions.send_message_to_user_async" {
+				return "assistant"
+			}
+		}
 	}
 }
 
 func claudeSearchMessage(o object) (SearchMessage, bool) {
-	if side, _ := o["isSidechain"].(bool); side {
-		return SearchMessage{}, false
-	}
-	switch str(o["type"]) {
-	case "attachment":
-		p, ok := claudeQueuedPrompt(o)
-		if !ok || p.stop {
+	switch kind := str(o["type"]); kind {
+	case "user", "attachment":
+		text, persona, ok := ClaudeSessionPrompt(o)
+		if !ok {
 			return SearchMessage{}, false
 		}
-		return searchMessage("user", p.text, claudePromptID(o), claudeRecordTime(o))
-	case "user":
-		if summary, _ := o["isCompactSummary"].(bool); summary {
-			return SearchMessage{}, false
+		// Persona owner text is already the body, including literal tag examples.
+		if !persona {
+			text = UnwrapPastedContent(text)
 		}
-		if claudeTaskNotification(o) {
-			return SearchMessage{}, false
+		m, ok := searchMessage("user", text, claudePromptID(o), claudeRecordTime(o))
+		if persona {
+			m.PeerDelivery = ClaudePeerDeliveryID(o)
 		}
-		if str(nested(o["origin"], "kind")) == "peer" {
-			text, stop, ok := claudePersonaPeerUser(o)
-			if !ok || stop {
-				return SearchMessage{}, false
-			}
-			return searchMessage("user", text, str(o["uuid"]), when(o["timestamp"]))
-		}
-		if meta, _ := o["isMeta"].(bool); meta {
-			return SearchMessage{}, false
-		}
-		text, _ := claudeUserPrompt(obj(o["message"])["content"])
-		return searchMessage("user", text, str(o["uuid"]), when(o["timestamp"]))
+		return m, ok
 	case "assistant":
-		if errorRecord, _ := o["isApiErrorMessage"].(bool); errorRecord {
+		if o["isSidechain"] == true || o["isApiErrorMessage"] == true {
 			return SearchMessage{}, false
 		}
-		text := searchContentText(obj(o["message"])["content"])
+		text := MessageText(obj(o["message"])["content"])
 		return searchMessage("assistant", text, str(o["uuid"]), when(o["timestamp"]))
 	}
 	return SearchMessage{}, false
 }
 
 func codexSearchMessage(o object) (SearchMessage, bool) {
+	p := obj(o["payload"])
+	if str(o["type"]) == "response_item" && isCodexSearchToolCall(str(p["type"])) && !isCodexCompactionOutput(o) {
+		return codexSearchNotice(str(p["name"]), str(p["namespace"]), str(p["arguments"]), str(p["input"]), str(p["call_id"]), str(o["timestamp"]))
+	}
+	return codexMessage(o)
+}
+
+// Only native messages can identify an answer. A searchable tool notice
+// may have the same call ID as an unrelated message.
+func codexMessage(o object) (SearchMessage, bool) {
+	if isCodexCompactionOutput(o) {
+		return SearchMessage{}, false
+	}
 	switch str(o["type"]) {
 	case "response_item":
 		p := obj(o["payload"])
@@ -706,28 +662,53 @@ func codexSearchMessage(o object) (SearchMessage, bool) {
 		if role != "user" && role != "assistant" {
 			return SearchMessage{}, false
 		}
-		var text string
 		if role == "user" {
-			text = searchCodexUserContentText(p["content"])
-		} else {
-			text = searchContentText(p["content"])
+			return searchMessage(role, CodexUserContent(p["content"]).Text, str(p["id"]), when(o["timestamp"]))
 		}
-		if role == "user" && isCodexHarnessUserText(text) {
-			return SearchMessage{}, false
-		}
-		return searchMessage(role, text, str(p["id"]), when(o["timestamp"]))
+		return codexAssistantMessage("response_item", str(p["id"]), str(p["turn_id"]), str(p["phase"]), MessageText(p["content"]), when(o["timestamp"]))
 	case "event_msg":
 		p := obj(o["payload"])
 		if str(p["type"]) != "item_completed" {
 			return SearchMessage{}, false
 		}
 		item := obj(p["item"])
-		if str(item["type"]) != "AgentMessage" {
+		if str(item["type"]) != "AgentMessage" || str(item["delivery"]) == "async" {
 			return SearchMessage{}, false
 		}
-		return searchMessage("assistant", searchContentText(item["content"]), str(item["id"]), when(o["timestamp"]))
+		return codexAssistantMessage("event_msg", str(item["id"]), str(p["turn_id"]), str(item["phase"]), MessageText(item["content"]), when(o["timestamp"]))
 	}
 	return SearchMessage{}, false
+}
+
+func codexAssistantMessage(source, id, turn, phase, text string, at time.Time) (SearchMessage, bool) {
+	if !visibleCodexText(text) {
+		return SearchMessage{}, false
+	}
+	return SearchMessage{
+		Role: "assistant", Text: text, ID: id, At: at, Commentary: phase == "commentary",
+		Answer: codexAnswer(source, id, turn, phase, text),
+	}, true
+}
+
+func isCodexSearchToolCall(kind string) bool {
+	return kind == "function_call" || kind == "custom_tool_call"
+}
+
+func isCodexSearchNotice(name, namespace string) bool {
+	return IsUserNoticeToolName(name) && (name == "functions.send_message_to_user_async" || namespace == "" || namespace == "functions")
+}
+
+func codexSearchNotice(name, namespace, args, input, callID, timestamp string) (SearchMessage, bool) {
+	if !isCodexSearchNotice(name, namespace) {
+		return SearchMessage{}, false
+	}
+	text, ok := UserNoticeMessage(name, firstNonEmpty(args, input))
+	if !ok {
+		return SearchMessage{}, false
+	}
+	m, ok := searchMessage("assistant", text, callID, searchParseTime(timestamp))
+	m.Notice = ok
+	return m, ok
 }
 
 func searchMessage(role, text, id string, at time.Time) (SearchMessage, bool) {
@@ -737,18 +718,10 @@ func searchMessage(role, text, id string, at time.Time) (SearchMessage, bool) {
 	return SearchMessage{Role: role, Text: text, At: at, ID: id}, true
 }
 
-// searchContentText is contentText plus the plain-string form a few older
-// records use for message content.
-func searchContentText(v any) string {
+// MessageText reads decoded message blocks or the plain string used by older records.
+func MessageText(v any) string {
 	if s := str(v); s != "" {
 		return s
 	}
 	return contentText(v)
-}
-
-func searchCodexUserContentText(v any) string {
-	if s := str(v); s != "" {
-		return s
-	}
-	return codexUserContentTextAny(v)
 }

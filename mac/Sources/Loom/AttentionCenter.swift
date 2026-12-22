@@ -50,6 +50,9 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
     /// The two switches persisted per host (N-2). The page may only write the
     /// host of the window that sent the message.
     private let settingsStore = AgentNotificationSettingsStore()
+    /// Bounded per-host LRU of waiting `questionID`s already handled so
+    /// updating and relaunching the Mac app never re-posts prior prompts.
+    private let notifiedStore = NotifiedWaitingQuestionStore()
     /// Which runs each window reports as on screen and focused, per host.
     /// Several windows of one host contribute a union; the notification
     /// itself is produced once per host.
@@ -329,8 +332,12 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
         guard let snapshot = hosts[host]?.snapshot else { return }
         let effects = notifications.update(host: host, snapshot: snapshot, visible: visibleRuns(host: host),
                                            settings: settingsStore.settings(for: host), now: Date(),
-                                           fresh: fresh, visibleTerminals: visibleTerminals(host: host))
+                                           fresh: fresh, visibleTerminals: visibleTerminals(host: host),
+                                           notifiedStore: notifiedStore)
         apply(effects, host: host)
+        if snapshot.isComplete {
+            Notifier.reconcileDeliveredWaiting(hostID: host, activeQuestions: snapshot.waiting)
+        }
         scheduleTick(host: host)
     }
 
@@ -368,6 +375,8 @@ final class AttentionCenter: NSObject, ObservableObject, NSPopoverDelegate {
         tickTasks.removeValue(forKey: host)?.cancel()
         apply(notifications.remove(host: host), host: host)
         settingsStore.remove(host: host)
+        notifiedStore.remove(host: host)
+        Notifier.forgetHost(host)
         visibleByWindow.removeValue(forKey: host)
         visibleTerminalsByWindow.removeValue(forKey: host)
         update()

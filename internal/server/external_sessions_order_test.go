@@ -12,11 +12,7 @@ import (
 )
 
 func TestExternalPublicationOrder(t *testing.T) {
-	if isolate(t) {
-		return
-	}
-	e := newEnvWith(t, Timing{ExternalEvery: time.Hour})
-	b := e.s.external
+	b := &externalWatch{s: &Server{agents: &agentHub{}}, subs: map[chan struct{}]string{make(chan struct{}, 1): "fixture"}}
 	first := sessions.ExternalReport{Observation: 1, Supported: true, Sessions: []sessions.External{{Engine: "claude", ID: "s", PID: 1, Home: "/private", Live: true, Status: "waiting", WaitingFor: "q1", StatusAt: time.Unix(1, 0)}}}
 	newer := first
 	newer.Observation = 2
@@ -36,9 +32,6 @@ func TestExternalPublicationOrder(t *testing.T) {
 			var once sync.Once
 			unblock := func() { once.Do(func() { close(release) }) }
 			defer func() { unblock(); <-done }()
-			b.mu.Lock()
-			b.subs[make(chan struct{}, 1)] = "fixture"
-			b.mu.Unlock()
 			// These report fixtures hold their original observation tokens while
 			// the publication boundary is delayed; callback timing cannot reorder them.
 			go func() { defer close(done); close(blocked); <-release; b.publishLive(first) }()
@@ -99,6 +92,36 @@ func TestExternalPublicationOrder(t *testing.T) {
 			newer.Sessions[0].MetadataVersion = 0
 		})
 	}
+	t.Run("same ID in different homes", func(t *testing.T) {
+		matching := first.Sessions[0]
+		other := matching
+		other.Home, other.PID, other.StatusAt = "/other-private-home", 2, time.Unix(2, 0)
+		b.publishLive(sessions.ExternalReport{Observation: 10, Sessions: []sessions.External{matching, other}})
+		matching.StatusAt, other.StatusAt = time.Time{}, time.Time{}
+		b.publishLive(sessions.ExternalReport{Observation: 11, Sessions: []sessions.External{matching, other}})
+		rep, _, _ := b.snapshot()
+		if rep.Observation != 11 || len(rep.Sessions) != 2 {
+			t.Fatalf("unexpected published report: %+v", rep)
+		}
+		for i, row := range rep.Sessions {
+			if want := time.Unix(int64(i+1), 0); !row.StatusAt.Equal(want) {
+				t.Fatalf("waiting time crossed homes for %s: %s, want %s", row.Home, row.StatusAt, want)
+			}
+		}
+	})
+	t.Run("same process and ID switch records", func(t *testing.T) {
+		a := first.Sessions[0]
+		a.Transcript, a.Title, a.MetadataVersion = "/private/projects/a/s.jsonl", "first record", 1
+		b.publishLive(sessions.ExternalReport{Observation: 12, Sessions: []sessions.External{a}})
+		next := first.Sessions[0]
+		next.Transcript, next.StatusAt = "/private/projects/b/s.jsonl", time.Time{}
+		b.publishLive(sessions.ExternalReport{Observation: 13, Sessions: []sessions.External{next}})
+		rep, _, _ := b.snapshot()
+		row := rep.Sessions[0]
+		if row.Transcript != next.Transcript || row.Title != "" || !row.StatusAt.After(a.StatusAt) {
+			t.Fatalf("record switch inherited metadata or waiting time: %+v", row)
+		}
+	})
 }
 
 func TestServerClosesNativeOwners(t *testing.T) {

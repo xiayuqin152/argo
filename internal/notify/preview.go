@@ -52,7 +52,7 @@ func (s *Service) sampleMessage(event string) (Message, error) {
 	case EventTaskFailed:
 		return taskMessage(event, sampleAgent.Title, "失败", "编译失败：undefined: loginToken", sampleAgent, "task-example", at), nil
 	case EventTaskQuestion:
-		return taskMessage(event, sampleAgent.Title, "在等你回答", "要用 https://sso.example.com/login?token=abc123 重新登录吗？（argo task answer task-example）", AgentInfo{}, "task-example", at), nil
+		return taskMessage(event, sampleAgent.Title, "受阻", "", AgentInfo{}, "task-example", at), nil
 	case EventScheduleResult:
 		return Message{Event: event, Title: "定时任务「每日巡检」完成", Short: "Argo · 定时任务结果", Body: summary("巡检完成，没有异常"), At: at}, nil
 	case EventSCMResult:

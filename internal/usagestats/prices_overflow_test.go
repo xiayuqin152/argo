@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"loom/internal/agent/model"
 )
 
 // A finite but enormous unit price is still a legal saved value: the boundary
@@ -47,8 +50,8 @@ func TestCostNeverReturnsNonFinite(t *testing.T) {
 // finite amount as a lower bound and marks both the overflow and partial cost.
 func TestAccumDropsOverflowingCostAndStaysEncodable(t *testing.T) {
 	a := &accum{}
-	a.add(1, 0, 0, 0, 1, math.MaxFloat64/2, true)
-	a.add(1, 0, 0, 0, 1, math.MaxFloat64, true)
+	a.add(aggregate{Input: 1, Requests: 1}, charge{new(big.Rat).SetFloat64(math.MaxFloat64 / 2).Num(), big.NewInt(1)})
+	a.add(aggregate{Input: 1, Requests: 1}, charge{new(big.Rat).SetFloat64(math.MaxFloat64).Num(), big.NewInt(1)})
 	if !a.overflow {
 		t.Fatal("the finite second input must be observed as an overflowing sum")
 	}
@@ -145,15 +148,15 @@ func summaryForOverflowEvents(t *testing.T, events []overflowEvent) Summary {
 		t.Fatalf("fixture price table must load: %v", warnings)
 	}
 	for _, event := range events {
-		cost, ok := table.cost(Event{Model: event.model, Input: event.input})
+		cost := table.cost(model.ModelTokens{Model: event.model, Input: event.input}).amount()
 		if event.expectInf {
-			if !ok || !math.IsInf(cost, 0) {
-				t.Fatalf("fixture must produce a direct overflow: model=%s input=%d cost=%v ok=%v", event.model, event.input, cost, ok)
+			if !math.IsInf(cost, 0) {
+				t.Fatalf("fixture must produce a direct overflow: model=%s input=%d cost=%v", event.model, event.input, cost)
 			}
 			continue
 		}
-		if !ok || !isFinite(cost) {
-			t.Fatalf("fixture premise must be finite per event: model=%s input=%d cost=%v ok=%v", event.model, event.input, cost, ok)
+		if !isFinite(cost) {
+			t.Fatalf("fixture premise must be finite per event: model=%s input=%d cost=%v", event.model, event.input, cost)
 		}
 	}
 	svc, err := New(Options{

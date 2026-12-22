@@ -223,6 +223,10 @@ func TestProxyForTargetNoProxySemantics(t *testing.T) {
 	if u, _, err := ProxyForTarget("outside.test", 443); err != nil || u != nil {
 		t.Fatalf("NO_PROXY=*: %v %v", u, err)
 	}
+	t.Setenv("HTTPS_PROXY", "invalid")
+	if choose, via, err := ProxyFunc(); err != nil || choose != nil || !strings.Contains(via, "直连") {
+		t.Fatalf("NO_PROXY=* should bypass all downloads: %q %v", via, err)
+	}
 }
 
 func TestProxyForTargetSources(t *testing.T) {
@@ -256,7 +260,7 @@ func TestProxyForTargetSources(t *testing.T) {
 func TestConfiguredProxyHonorsNoProxy(t *testing.T) {
 	home := isolate(t)
 	writeConfig(t, home, `{"network":{"mode":"custom","proxy":"http://config.proxy:3128"}}`)
-	t.Setenv("NO_PROXY", "*.corp.example,192.0.2.0/24")
+	t.Setenv("NO_PROXY", "*.corp.example,192.0.2.0/24,example.invalid")
 	if got := proxyFor(t, "https://x.corp.example/x"); got != "" {
 		t.Fatalf("configured proxy ignored NO_PROXY: %q", got)
 	}

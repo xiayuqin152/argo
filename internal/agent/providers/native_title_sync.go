@@ -44,33 +44,17 @@ type NativeTitleTarget struct {
 	PreviousTitles []string // additional prior Argo titles in a superseded rename chain (e.g. A -> B -> "")
 }
 
-// NativeHome resolves the CLI native home directory for an observed unmanaged
-// session, deriving it from configDir, Transcript layout, or the CLI's default.
+// NativeHome uses the observed record, including a wrapper writing to a
+// different home than its process environment. A registry can precede it.
 func (s ManualSession) NativeHome() string {
-	switch s.Engine {
-	case "claude":
-		if s.configDir != "" {
-			return s.configDir
-		}
-		if s.Transcript != "" {
-			clean := filepath.Clean(s.Transcript)
-			projDir := filepath.Dir(clean)
-			projectsDir := filepath.Dir(projDir)
-			if filepath.Base(projectsDir) == "projects" {
-				if home := filepath.Dir(projectsDir); home != projectsDir {
-					return home
-				}
-			}
-		}
-		return claudeHome(model.Manifest{})
-	case "codex":
-		if s.Transcript != "" {
-			return codexHomeFor(s.Transcript)
-		}
-		return codexHome(model.Manifest{})
-	default:
-		return ""
+	if home := TranscriptHome(s.Engine, s.Transcript); home != "" {
+		return home
 	}
+	if s.Engine == "claude" && s.configDir != "" {
+		return s.configDir
+	}
+	home, _ := EffectiveHome(model.Profile{Engine: s.Engine})
+	return home
 }
 
 type nativeTitleLockEntry struct {

@@ -13,10 +13,11 @@ import { h, icon, cliLabel, cliLogo, highlight, asset, ensureStylesheet, store, 
 import { apiFor, api, writesPaused } from './api.js';
 import { activeHostID, HostScopedMap } from './host-client.js';
 import { hostView } from './hosts.js';
-import { app, hostIdentity, loadProfiles, focusRef, stillFocused } from './state.js';
+import { app, hostIdentity, focusRef, stillFocused } from './state.js';
+import { refreshProfiles as loadProfiles } from './profiles-cache.js';
 import { LINK_WAIT_MS, newAttemptID } from './link.js';
 import { register } from './commands.js';
-import { modal, toast, confirmDialog, pickFolder, keyboardFocusIn, registerDialog } from './ui.js';
+import { modal, toast, toastError, confirmDialog, pickFolder, keyboardFocusIn, registerDialog, menuOpen } from './ui.js';
 import { showError, errorView } from './error-detail.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { captureFocusTarget, restoreFocus } from './focus.js';
@@ -47,11 +48,10 @@ function commandScope() {
   return { hostID: focus.hostID, valid: () => generation === scopeGeneration && stillFocused(focus) && app.ui.ctx === ctx };
 }
 
-export function invalidateQuickCommands() { cache.clear(); }
+export function invalidateQuickCommands(hostID = activeHostID()) { cache.bound(hostID).clear(); }
 
-async function fetchList(projectId = '') {
+async function fetchList(projectId = '', hostID = activeHostID()) {
   const key = projectId || '';
-  const hostID = activeHostID();
   const view = await apiFor(hostID).quickCommands(key);
   const data = { global: Array.isArray(view?.global) ? view.global : [], project: Array.isArray(view?.project) ? view.project : [] };
   cache.bound(hostID).set(key, data);
@@ -60,25 +60,40 @@ async function fetchList(projectId = '') {
 
 // The message commands of a Project for the Agent composer's ; list: the
 // cached rows (null before the first read); loadMessageCommands reads anew.
-export function messageCommands(projectId = '') {
-  const data = cache.get(projectId || '');
+export function messageCommands(projectId = '', hostID = activeHostID()) {
+  const data = cache.bound(hostID).get(projectId || '');
   return data ? M.mergeCommands(data.global, data.project).filter(M.isMessage) : null;
 }
-export const loadMessageCommands = (projectId = '') => fetchList(projectId).then(() => messageCommands(projectId));
+export const loadMessageCommands = (projectId = '', hostID = undefined) => fetchList(projectId, hostID ?? activeHostID()).then(() => messageCommands(projectId, hostID));
 
 // FT43-04: when each command was last run from the palette or the ＋ menu
 // (id → time, page storage, this origin only).
 let recent = null;
-function recentUses() {
-  if (recent) return recent;
-  recent = M.parseRecent(store.get(M.RECENT_KEY, {}));
-  if (!recent) { store.reject(M.RECENT_KEY); recent = new Map(); }
-  return recent;
+function recentHostKey(hostID) {
+  const h = hostID || (typeof activeHostID === 'function' ? activeHostID() : '') || 'self';
+  return `${M.RECENT_KEY}.${h}`;
 }
-function noteUse(item) {
+function recentUses(hostID) {
+  if (!recent) recent = new Map();
+  const key = recentHostKey(hostID);
+  if (recent.has(key)) return recent.get(key);
+  let parsed = M.parseRecent(store.get(key, {}));
+  if (!parsed) { store.reject(key); parsed = new Map(); }
+  recent.set(key, parsed);
+  return parsed;
+}
+function noteUse(item, hostID) {
   if (!item?.id) return;
-  recent = M.recordUse(recentUses(), item.id, Date.now());
-  store.set(M.RECENT_KEY, Object.fromEntries(recent));
+  const key = recentHostKey(hostID);
+  const next = M.recordUse(recentUses(hostID), item.id, Date.now());
+  recent.set(key, next);
+  store.set(key, Object.fromEntries(next));
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts-removed', (ids = []) => {
+    if (!recent || !Array.isArray(ids)) return;
+    for (const id of ids) recent.delete(recentHostKey(id));
+  });
 }
 
 // FT32-04: commands the user keeps running in this workspace's terminals,
@@ -210,8 +225,9 @@ function messageTarget() {
 }
 
 export async function runQuickCommand(item) {
+  const hostID = typeof activeHostID === 'function' ? activeHostID() : 'self';
   const ok = await runOne(item);
-  if (ok) noteUse(item);
+  if (ok) noteUse(item, hostID);
   return ok;
 }
 
@@ -254,6 +270,7 @@ async function runOne(item) {
   if (M.isMessage(item)) {
     const p = messageTarget();
     if (!p) { toast('当前没有 Agent，先打开或切到一个 Agent 终端', 'warn'); return false; }
+    if (p.hostID && p.hostID !== hostID) { toast('请先切到该浮动 Agent 所在的主机再发送常用话术', 'warn'); return false; }
     const run = p.agent?.run;
     const targetValid = () => valid() && term.paneOf(p.id, hostID) === p && !!p.agent && p.agent.run === run && p.info?.alive !== false;
     // delivery.js pulls in the Agent views; settings.js imports this module
@@ -263,15 +280,18 @@ async function runOne(item) {
     const r = await deliver({ terminal: p.id, text: item.text || '', submit: true, source: 'quick-command', hostID, valid: targetValid });
     return r.ok;
   }
-  const ctx = app.ui.ctx;
-  if (!ctx) { toast('先选择一个目录，再运行常用命令', 'warn'); return false; }
-  const ws = app.ws;
-  if (!ws) { toast('当前没有工作区', 'warn'); return false; }
-  const project = app.projects.find((p) => p.id === ws.projectId);
   const pane = focusedTerminal();
-  const terminalCwd = pane ? (pane.info?.cwdNow || pane.info?.cwd || '') : '';
-  const cwd = M.resolveCwd(item, { projectPath: project?.path || ws.path || '', terminalCwd });
-  if (!cwd) {
+  const isCurrentTarget = item.kind !== 'agent' && (item.target || 'current') === 'current';
+  const targetHost = isCurrentTarget && pane?.hostID ? pane.hostID : hostID;
+  const ctx = app.ui.ctx;
+  if (!isCurrentTarget && !ctx) { toast('先选择一个目录，再运行常用命令', 'warn'); return false; }
+  const ws = app.ws;
+  if (!isCurrentTarget && !ws) { toast('当前没有工作区', 'warn'); return false; }
+  const project = ws ? app.projects.find((p) => p.id === ws.projectId) : null;
+  const cwdPane = isCurrentTarget ? pane : (pane && (!pane.hostID || pane.hostID === hostID) ? pane : null);
+  const terminalCwd = cwdPane ? (cwdPane.info?.cwdNow || cwdPane.info?.cwd || '') : '';
+  const cwd = M.resolveCwd(item, { projectPath: project?.path || ws?.path || '', terminalCwd });
+  if (!isCurrentTarget && !cwd) {
     toast(item.cwd?.kind === 'current' ? '当前没有可用终端目录，先打开一个终端' : '没有可用的项目目录', 'warn');
     return false;
   }
@@ -294,7 +314,7 @@ async function runOne(item) {
 
   if (!pane) { toast('当前没有终端，先打开一个终端或把这条命令改成「新终端」', 'warn'); return false; }
   if (!pane.info?.alive) { toast('当前终端已退出', 'warn'); return false; }
-  const targetValid = () => valid() && term.paneOf(pane.id, hostID) === pane && !!pane.info?.alive;
+  const targetValid = () => valid() && term.paneOf(pane.id, targetHost) === pane && !!pane.info?.alive;
   const isAgent = M.needsAgentConfirm(item, { agent: !!pane.agent, unmanagedEngine: pane.info?.unmanaged?.engine || '' });
   const running = M.runningCommand(pane.blocks);
   if (isAgent) {
@@ -304,6 +324,11 @@ async function runOne(item) {
     const choice = await askBusy(running);
     if (choice === 'new') {
       if (!valid()) return false;
+      if (targetHost !== hostID || (pane.ws && pane.ws !== app.wsId)) {
+        toast('请先切回这个终端所在的工作区再在新终端运行');
+        return false;
+      }
+      if (!cwd) { toast('没有可用的终端目录', 'warn'); return false; }
       const info = await term.newTerminal(cwd);
       if (!info || !valid()) return false;
       const created = term.paneOf(info.id);
@@ -312,8 +337,11 @@ async function runOne(item) {
     if (choice !== 'send') return false;
   }
   if (!targetValid()) return false;
-  const ok = await typeCommand(pane.id, item, { agent: isAgent, bracketedMode: !!pane.bracketedMode, hostID, valid: targetValid }, true);
-  if (ok && targetValid()) term.focusTerminal(pane.id);
+  const ok = await typeCommand(pane.id, item, { agent: isAgent, bracketedMode: !!pane.bracketedMode, hostID: targetHost, valid: targetValid }, true);
+  if (ok && targetValid()) {
+    if (pane.floating) pane.focus?.();
+    else if (targetHost === activeHostID()) term.focusTerminal(pane.id);
+  }
   return ok;
 }
 
@@ -331,21 +359,31 @@ function askBusy(running) {
 // terminal as it is after the dialog: one that ended meanwhile gets nothing.
 export async function rerunInTerminal(pane, command) {
   if (!command || !pane || pane.isAgentPane) return false;
-  if (!pane.info?.alive) { toast('这个终端已退出', 'warn'); return false; }
+  if (pane.released || !pane.info?.alive) { toast('这个终端已退出', 'warn'); return false; }
+  const hostID = pane.hostID || activeHostID();
+  const valid = () => !pane.released && term.paneOf(pane.id, hostID) === pane && !!pane.info?.alive;
   const item = { kind: 'shell', command };
   const running = M.runningCommand(pane.blocks);
   if (running) {
+    const focus = focusRef();
     const choice = await askBusy(running);
     if (choice === 'new') {
+      if (!stillFocused(focus) || (pane.hostID && pane.hostID !== focus.hostID) || (pane.ws && pane.ws !== focus.wsID)) {
+        toast('请先切回这个终端所在的主机和工作区，再在新终端里运行', 'warn');
+        return false;
+      }
       const info = await term.newTerminal(pane.info.cwdNow || pane.info.cwd);
       if (!info) return false;
-      return typeCommand(info.id, item, { bracketedMode: !!term.paneOf(info.id)?.bracketedMode });
+      return typeCommand(info.id, item, { hostID: focus.hostID, valid: () => stillFocused(focus), bracketedMode: !!term.paneOf(info.id, focus.hostID)?.bracketedMode });
     }
     if (choice !== 'send') return false;
-    if (term.paneOf(pane.id) !== pane || !pane.info?.alive) { toast('这个终端已退出，命令没有发送', 'warn'); return false; }
+    if (!valid()) { toast('这个终端已退出，命令没有发送', 'warn'); return false; }
   }
-  const ok = await typeCommand(pane.id, item, { bracketedMode: !!pane.bracketedMode }, true);
-  if (ok) term.focusTerminal(pane.id);
+  const ok = await typeCommand(pane.id, item, { hostID, valid, bracketedMode: !!pane.bracketedMode }, true);
+  if (ok) {
+    if (pane.floating) pane.focus?.();
+    else if (hostID === activeHostID()) term.focusTerminal(pane.id);
+  }
   return ok;
 }
 term.setBlockRerun(rerunInTerminal);
@@ -360,7 +398,7 @@ async function typeCommand(id, item, opts, existing = false) {
   // A whole command waits for an unknown link like the composer and is
   // typed once even if its answer is lost (FT37-01).
   const whole = submit ? { attempt: newAttemptID(), waitLink: LINK_WAIT_MS } : {};
-  if (submit && writesPaused()) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
+  if (submit && writesPaused(opts.hostID)) toast(`等连接恢复后发送（最多 ${LINK_WAIT_MS / 1000} 秒）`);
   const r = await term.quickSend(id, data, submit, { ...whole, hostID: opts.hostID, valid: opts.valid });
   if (r.code === 'dialog_enter' || r.code === 'guard' || (r.code === 'dialog' && !r.unknown)) { blocked(id, item, r, opts); return r.ok; }
   if (r.unknown) { toast('接收结果未知 · 请查看原会话', 'warn'); return true; }
@@ -379,10 +417,16 @@ function blocked(id, item, { code, message }, { hostID = activeHostID(), valid =
   const run1 = n.action === 'queue'
     ? async () => {
       if (!valid()) return false;
+      if (hostID !== activeHostID()) { toast('请先切到该 Agent 所在的主机再排队常用命令', 'warn'); return false; }
       const { deliver } = await import('./delivery.js');
       return deliver({ run, text: item.command || '', submit: item.appendEnter !== false, source: 'quick-command', when: 'queue', focus: false, hostID, valid });
     }
-    : () => valid() && term.focusTerminal(id);
+    : () => {
+      if (!valid()) return false;
+      const p = term.paneOf(id, hostID);
+      if (p?.floating) { p.focus?.(); return true; }
+      return hostID === activeHostID() ? term.focusTerminal(id) : false;
+    };
   toast(M.blockedText(item, message), 'warn', { action: { label: n.label, run: run1 } });
 }
 
@@ -398,7 +442,13 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   if (palette) { palette.input.focus(); return true; }
   const scope = focusRef();
   const shell = focusedTerminal();
-  const bound = { ctx: app.ui.ctx, key: shell?.key || (shell?.id ? 'terminal:' + shell.id : ''), shell: shell?.id || '', message: messageTarget()?.id || '' };
+  const msg = messageTarget();
+  const bound = {
+    ctx: app.ui.ctx,
+    key: shell?.key || (shell?.id ? 'terminal:' + shell.id : ''),
+    shell: shell?.id || '', shellHost: shell?.hostID || scope.hostID,
+    message: msg?.id || '', messageHost: msg?.hostID || scope.hostID,
+  };
   const projectId = app.ws?.projectId || '';
   const listId = 'qc-pal-list';
   const title = recipesOnly ? '运行 Agent 配方' : '运行常用命令';
@@ -412,7 +462,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
   bindImeGuard(input, ime);
   const ul = h('ul', { id: listId, role: 'listbox', 'aria-label': recipesOnly ? 'Agent 配方' : '常用命令' });
   const foot = h('div.p-foot', h('span', h('kbd', '↑↓'), ' 选择'), h('span', h('kbd', '↵'), ' 运行'), h('span', h('kbd', 'Esc'), ' 关闭'));
-  const back = h('div.backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === back) close(); } },
+  const back = h('div.backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === back && dialog.isTop() && !(typeof menuOpen === 'function' && menuOpen())) close(); } },
     h('div.palette', { role: 'dialog', 'aria-modal': 'true', 'aria-label': recipesOnly ? '运行 Agent 配方' : '运行常用命令' }, h('div.pinput', icon('terminal'), input), ul, foot));
   const prev = document.activeElement;
   const prevTarget = captureFocusTarget(prev);
@@ -525,7 +575,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     paint();
   }
   function onKey(e) {
-    if (!dialog.isTop()) return;
+    if (!dialog.isTop() || (typeof menuOpen === 'function' && menuOpen())) return;
     // The IME owns candidate keys, including WebKit's final unmarked Enter
     // redispatch after compositionend.
     if (ime.ownsKeyDown(e)) return;
@@ -533,6 +583,7 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); me.sel = me.items.length ? (me.sel - 1 + me.items.length) % me.items.length : 0; mark(); }
     else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(me.sel); }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); e.stopPropagation(); if (document.activeElement !== input) input.focus(); }
   }
   input.addEventListener('input', (e) => { if (!e.isComposing && !ime.composing) filter(); });
   input.addEventListener('compositionend', () => filter());
@@ -543,9 +594,9 @@ export function openQuickCommandPalette({ recipesOnly = false } = {}) {
     else if (event) onKey(event);
   } });
   document.addEventListener('keydown', onKey, true);
-  const alive = (id) => !id || !!term.paneOf(id)?.info?.alive;
+  const alive = (id, hID) => !id || !!term.paneOf(id, hID)?.info?.alive;
   const scopeChanged = () => {
-    if (!stillFocused(scope) || app.ui.ctx !== bound.ctx || !alive(bound.shell) || !alive(bound.message)) close(false);
+    if (!stillFocused(scope) || app.ui.ctx !== bound.ctx || !alive(bound.shell, bound.shellHost) || !alive(bound.message, bound.messageHost)) close(false);
   };
   const focusChanged = (key) => { if (key !== bound.key) close(false); else scopeChanged(); };
   for (const event of ['host', 'workspace', 'context', 'terminals-changed']) offScope.push(bus.on(event, scopeChanged));
@@ -638,7 +689,10 @@ export function quickCommandSettings(box) {
     h('h2.settings-h', '常用命令'),
     h('p.settings-desc', '在命令面板（运行常用命令…）、终端 ＋ 菜单里直接运行；「发给当前 Agent」的话也能在 Agent 输入框里输入 ; 选用，任何 CLI 都能用。项目命令由该项目的所有工作区共用；数据存放在 Argo 状态目录，不写入仓库。'),
     h('div.qc-toolbar',
-      h('button.btn.primary', { type: 'button', onclick: () => editDialog(null, app.ws?.projectId || '', reload) }, icon('plus'), '新建常用命令'),
+      h('button.btn.primary', { type: 'button', onclick: () => {
+        const hostID = activeHostID();
+        editDialog(null, app.ws?.projectId || '', () => { if (box.isConnected && activeHostID() === hostID) reload(); });
+      } }, icon('plus'), '新建常用命令'),
       err),
     list);
   const sync = () => {
@@ -671,7 +725,9 @@ async function loadGroups() {
 
 async function renderGroups(box, list, err, reload, isCurrent = () => true) {
   // The list's reorder and delete go to the host it was read from (L1).
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  const safeReload = () => { if (box.isConnected && activeHostID() === hostID) reload(); };
   list.textContent = '';
   list.append(h('div.qc-empty', '正在读取…'));
   let groups;
@@ -697,7 +753,7 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       ...sug.map((x) => h('div.qc-row',
         icon('terminal'),
         h('div.qc-main', h('div.qc-detail', x.command), h('div.qc-where', suggestionDetail(x) + (x.cwd ? ' · ' + x.cwd : ''))),
-        h('div.qc-acts', h('button.btn.sm', { type: 'button', 'aria-label': suggestionLabel(x), onclick: () => editDialog(null, pid, reload, M.suggestionDraft(x, app.projects.find((p) => p.id === pid)?.path || '', { taskRoots: taskRoots() })) }, '存为常用命令'))))));
+        h('div.qc-acts', h('button.btn.sm', { type: 'button', 'aria-label': suggestionLabel(x), onclick: () => editDialog(null, pid, safeReload, M.suggestionDraft(x, app.projects.find((p) => p.id === pid)?.path || '', { taskRoots: taskRoots() })) }, '存为常用命令'))))));
   }
   for (const group of groups) {
     if (!group.items.length) continue;
@@ -711,9 +767,9 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
     [ids[from], ids[to]] = [ids[to], ids[from]];
     try {
       await hostApi.reorderQuickCommands({ scope: group.projectId ? 'project' : 'global', projectId: group.projectId || undefined, ids });
-      invalidateQuickCommands();
-      reload();
-    } catch (e) { showError(err, e, '排序失败：'); }
+      invalidateQuickCommands(hostID);
+      safeReload();
+    } catch (e) { if (box.isConnected && activeHostID() === hostID) showError(err, e, '排序失败：'); }
   }
   function row(group, item, i) {
     return h('div.qc-row',
@@ -725,17 +781,17 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       h('div.qc-acts',
         h('button.btn.sm', { type: 'button', title: '上移', 'aria-label': '上移', disabled: i === 0 || undefined, onclick: () => reorder(group, i, i - 1) }, '↑'),
         h('button.btn.sm', { type: 'button', title: '下移', 'aria-label': '下移', disabled: i === group.items.length - 1 || undefined, onclick: () => reorder(group, i, i + 1) }, '↓'),
-        h('button.icon-btn', { type: 'button', title: '编辑', 'aria-label': `编辑 ${item.name}`, onclick: () => editDialog(item, group.projectId, reload) }, icon('edit')),
+        h('button.icon-btn', { type: 'button', title: '编辑', 'aria-label': `编辑 ${item.name}`, onclick: () => editDialog(item, group.projectId, safeReload) }, icon('edit')),
         h('button.icon-btn', { type: 'button', title: '删除', 'aria-label': `删除 ${item.name}`, onclick: (e) => remove(group, item, i, e.currentTarget) }, icon('trash'))));
   }
   // FT141-01: delete at once; 撤销 puts the same id back at the same place
   // (POST /api/quick-commands/restore) from the copy this page still holds.
   async function remove(group, item, index, button) {
     try { await hostApi.deleteQuickCommand(item.id); }
-    catch (e) { showError(err, e, '删除失败：'); return; }
+    catch (e) { if (box.isConnected && activeHostID() === hostID) showError(err, e, '删除失败：'); return; }
     const focus = keyboardFocusIn(button);
-    invalidateQuickCommands();
-    reload();
+    invalidateQuickCommands(hostID);
+    safeReload();
     toast(`已删除「${item.name}」`, '', { action: { label: '撤销', run: () => restore(group, item, index) }, focus });
   }
   async function restore(group, item, index) {
@@ -746,8 +802,8 @@ async function renderGroups(box, list, err, reload, isCurrent = () => true) {
       if (e.status === 409) toast(`「${item.name}」已经恢复过`, 'warn');
       else toastError('撤销失败：', e);
     }
-    invalidateQuickCommands();
-    reload();
+    invalidateQuickCommands(hostID);
+    safeReload();
   }
 }
 
@@ -875,8 +931,8 @@ async function editDialog(item, preferredProjectId, done, draft = null) {
         try {
           if (item) await hostApi.updateQuickCommand(item.id, body);
           else await hostApi.createQuickCommand(body);
-          invalidateQuickCommands();
-          done();
+          invalidateQuickCommands(focus.hostID);
+          if (done !== invalidateQuickCommands) done(focus.hostID);
           return true;
         } catch (e) {
           showError(err, e, '保存失败：');

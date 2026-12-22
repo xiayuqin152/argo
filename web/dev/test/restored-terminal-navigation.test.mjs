@@ -23,7 +23,7 @@ function fixture() {
   const app = { wsId: 'w1', workspaces: [ws('w1'), ws('w2')], ui: { ctx: root, contexts: {} },
     terms: new HostScopedMap(() => host), get ws() { return this.workspaces.find(w => w.id === this.wsId); } };
   const panes = new HostScopedMap(() => host), termCtx = new HostScopedMap(() => host);
-  const requests = [], focused = [], notices = [], events = [], created = [], launches = [], resumeChecks = [];
+  const requests = [], focused = [], notices = [], events = [], created = [], launches = [], resumeChecks = [], forgotten = [];
   const backend = new Map();
   const info = (id, extra = {}) => ({ id, hostID: host, ws: app.wsId, context: root, cwd: '/repo', alive: true, ...extra });
   let fetch = async id => {
@@ -47,7 +47,7 @@ function fixture() {
     apiFor: hostID => ({ terminal: id => { requests.push([hostID, id]); return fetch(id); },
       resumeCheck: async (id, body) => { resumeChecks.push([hostID, id, body]); return { leader: false }; },
       resumeSession: (id, body) => { launches.push([hostID, id]); return resume(id, body); } }),
-    workspaceStatus: () => ready, workspaceSettling: () => settling,
+    workspaceStatus: () => ready, workspaceSettling: () => settling, forgetTerminal: (id, hostID) => forgotten.push([id, hostID]),
     saveUiNow: () => { saves++; }, renderContext() {}, renderTab() {}, renderSoon() {},
     activate: id => { ctxUi(app.ui.ctx).active = id; },
     focusNextFrame: (fn, options) => { if (!options?.valid || options.valid()) fn(); },
@@ -75,7 +75,7 @@ function fixture() {
   vm.runInContext(section(read('main.js'), 'async function openAgentCard(', '\noverview.initOverview'), sandbox);
   vm.runInContext(section(read('sessions.js'), 'export async function launchNativeSession(', '// History is'), sandbox);
   const row = (id, extra = {}) => sandbox.openAgentRow(app.ws, { terminalId: id, context: root, ...extra });
-  return { app, sandbox, panes, backend, info, row, ctxUi, requests, focused, notices, events, created, launches, resumeChecks,
+  return { app, sandbox, panes, backend, info, row, ctxUi, requests, focused, notices, events, created, launches, resumeChecks, forgotten,
     saves: () => saves, fetch: fn => { fetch = fn; }, host: id => { host = id; },
     pick: fn => { pick = fn; }, status: value => { ready = value; },
     resume: fn => { resume = fn; }, settling: value => { settling = value; } };
@@ -122,6 +122,7 @@ test('exited and missing terminals give a history recovery hint without creating
     f.app.terms.set(value.id, { ...value, alive: true }); // stale page metadata
     if (!missing) f.backend.set(value.id, value);
     await f.row(value.id);
+    assert.deepEqual(f.forgotten, missing ? [[value.id, f.sandbox.activeHostID()]] : []);
     assert.equal(f.created.length, 0);
     assert.equal(f.saves(), 0);
     assert.deepEqual(f.focused, []);
@@ -370,7 +371,7 @@ test('digest resume does not revive after navigation during its Agent refresh', 
   f.sandbox.bus.on = (name, fn) => { assert.equal(name, 'digest-open'); digest = fn; };
   f.sandbox.agents = { refreshWs: () => new Promise(resolve => { finish = resolve; }) };
   f.sandbox.app.agents = new Map();
-  vm.runInContext(section(read('main.js'), "bus.on('digest-open'", '// FT126-03'), f.sandbox);
+  vm.runInContext(section(read('main.js'), "bus.on('digest-open'", '// WF-20'), f.sandbox);
   const pending = digest({ id: 'older-run', session: 'older-native', engine: 'claude', ws: 'w1' });
   f.sandbox.beginNavigation();
   f.host('beta'); f.app.wsId = 'w2';

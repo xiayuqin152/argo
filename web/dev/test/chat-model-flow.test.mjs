@@ -135,7 +135,7 @@ function fixture(engine = 'codex') {
   return { scope, toasts, newChat, chat, replacement, app, agent, requests, swaps, events, disposals, creations, panes, restartEntered, response, catalog, dialog, storage,
     setDelivery(fn) {
       scope.setChatDelivery(fn);
-      Object.assign(chat, { receipts: element(), receiptStatus: element(), receiptCount: element(), receiptList: element(), bottom() {}, poll() {} });
+      Object.assign(chat, { receipts: element(), receiptStatus: element(), receiptPreview: element(), receiptCount: element(), receiptList: element(), bottom() {}, poll() {} });
       // Only reconcile nodes in memory; renderPending and its actual dismissal
       // action, send, and changeModel all execute the production methods.
       chat.syncNodes = (parent, items, make) => parent.replaceChildren(...items.map(make));
@@ -605,7 +605,7 @@ test('model retry: same-session Chat disposal and reopening restores the saved l
   const selections = [];
   f.scope.modal = async options => { selections.push(field(options).value); return null; };
   f.replacement.renderModel(f.agent);
-  assert.match(f.replacement.modelBtn.textContent, /启动选择 provider\/explicit-new-model/);
+  assert.match(f.replacement.modelBtn.title, /启动选择 provider\/explicit-new-model/);
   await f.replacement.changeModel();
   f.replacement.dispose();
   const reopened = f.newChat('new-terminal');

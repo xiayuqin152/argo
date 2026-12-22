@@ -999,7 +999,7 @@ func sessionCLI(v sessionView) string {
 	return agentLabel(v.Engine)
 }
 
-// completeSessionRef is GET /api/complete/session-ref?ws=&engine=&id=:
+// completeSessionRef is GET /api/complete/session-ref?ws=&engine=&id=&source=:
 // {title, text}, the reference block of one session of the workspace.
 func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -1013,13 +1013,28 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("engine 只能是 claude 或 codex"))
 		return
 	}
-	views, all, err := s.sessionViewsWithList(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
+	views, indexed, err := s.sessionViewsWithList(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	sess, ok, err := sessions.Select(all, engine, id, sessions.Selection{Source: q.Get("source")})
+	var candidates []sessions.Session
+	for _, v := range views {
+		if v.Engine == engine && v.ID == id {
+			candidates = append(candidates, v.Session)
+		}
+	}
+	source := q.Get("source")
+	sess, ok, err := sessions.Select(candidates, engine, id, sessions.Selection{Source: source})
 	if err != nil {
+		// Preserve 404 for an exact source outside the workspace and 409
+		// for a stale source when the workspace still contains this ID.
+		if errors.Is(err, sessions.ErrSourceChanged) && slices.ContainsFunc(indexed, func(v sessions.Session) bool {
+			return v.Engine == engine && v.ID == id && sessions.SessionSource(v) == source
+		}) {
+			writeError(w, http.StatusNotFound, errors.New("当前工作区没有这个会话"))
+			return
+		}
 		fail(w, err)
 		return
 	}
@@ -1027,11 +1042,12 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("没有这个会话"))
 		return
 	}
-	i := slices.IndexFunc(views, func(v sessionView) bool { return v.Source == sessions.SessionSource(sess) })
-	if i < 0 {
-		writeError(w, http.StatusNotFound, errors.New("当前工作区没有这个会话"))
+	if !s.sessions.HasHome(sess) {
+		fail(w, sessions.ErrSourceChanged)
 		return
 	}
+	selected := sessions.SessionSource(sess)
+	i := slices.IndexFunc(views, func(v sessionView) bool { return v.Source == selected })
 	v := views[i]
 	changes, err := providers.SessionChanges(engine, id, sess.Transcript)
 	var files []string

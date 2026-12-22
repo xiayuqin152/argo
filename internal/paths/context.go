@@ -11,6 +11,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// CleanParentPath resolves an absolute path through the last ".." before
+// Join or Dir can erase a symlink. The suffix may be missing and retains
+// ordinary aliases, including a replaceable installation link.
+func CleanParentPath(ctx context.Context, path string) (string, error) {
+	if err := ctx.Err(); err != nil || path == "" {
+		return "", err
+	}
+	i := strings.LastIndex(path, "/../")
+	if strings.HasSuffix(path, "/..") {
+		i = len(path) - 3
+	}
+	if i < 0 {
+		return filepath.Clean(path), nil
+	}
+	parent, err := EvalSymlinksContext(ctx, path[:i+3])
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, path[i+3:]), nil
+}
+
 // ValidatePath checks NULs and component byte limits. A spelling may exceed
 // PathMax when symlinks shorten it, so total length is checked only on the
 // resolved prefix passed to the OS by EvalSymlinksContext.

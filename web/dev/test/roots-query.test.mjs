@@ -11,8 +11,8 @@ test('root-scoped API requests preserve complete paths as repeated query values'
   });
   await api.gitStatus('workspace', roots);
   await api.indexStatus('workspace', roots);
-  await api.vscodeUrl('workspace', 'root:' + roots[0], roots, 'iframe');
-  assert.deepEqual(requests.map(r => r.pathname), ['/api/git/status', '/api/index/status', '/api/vscode/url']);
+  await api.indexSymbols('workspace', roots, 'Open');
+  assert.deepEqual(requests.map(r => r.pathname), ['/api/git/status', '/api/index/status', '/api/index/symbols']);
   for (const request of requests) assert.deepEqual(request.searchParams.getAll('roots'), roots);
   assert.deepEqual(new URLSearchParams(qs({ ws: 'workspace', roots })).getAll('roots'), roots, 'watch uses the same query transport');
   assert.equal(new URLSearchParams(qs({ roots: [] })).has('roots'), false, 'omitted roots select the workspace scope');

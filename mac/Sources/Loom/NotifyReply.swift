@@ -54,24 +54,20 @@ enum NotifyReply {
     }
 
     private static let continueKey = "loom.agent.continue"
-    private static var continueRegistered = false
+    private static let continueCategory = UNNotificationCategory(
+        identifier: AgentContinueNotice.category,
+        actions: [UNTextInputNotificationAction(
+            identifier: AgentContinueNotice.action, title: "继续…", options: [.authenticationRequired],
+            textInputButtonTitle: "发送", textInputPlaceholder: "给 Agent 的下一条指令（在忙就排队）")],
+        intentIdentifiers: [], options: [.customDismissAction])
 
     /// MAC-05: a completion notice gets a 「继续…」 text field. One fixed
     /// category serves every run; the run travels in the payload.
     static func prepare(_ content: UNMutableNotificationContent, continuing notice: AgentContinueNotice) {
         guard let payload = try? JSONEncoder().encode(notice) else { return }
         content.userInfo[continueKey] = String(decoding: payload, as: UTF8.self)
-        if !continueRegistered {
-            continueRegistered = true
-            categories[AgentContinueNotice.category] = UNNotificationCategory(
-                identifier: AgentContinueNotice.category,
-                actions: [UNTextInputNotificationAction(
-                    identifier: AgentContinueNotice.action, title: "继续…", options: [.authenticationRequired],
-                    textInputButtonTitle: "发送", textInputPlaceholder: "给 Agent 的下一条指令（在忙就排队）")],
-                intentIdentifiers: [], options: [.customDismissAction])
-            UNUserNotificationCenter.current().setNotificationCategories(registered())
-        }
-        content.categoryIdentifier = AgentContinueNotice.category
+        UNUserNotificationCenter.current().setNotificationCategories(registered())
+        content.categoryIdentifier = continueCategory.identifier
     }
 
     /// FT21-02: 「换 CLI 接着做…」 on a stopped automatic continuation. The
@@ -108,9 +104,9 @@ enum NotifyReply {
 
     /// The categories this app uses. macOS replaces the whole registered set
     /// on every call, so each registration names all of them: a question must
-    /// not unregister the budget actions, and vice versa.
+    /// not unregister the continue, switch, or budget actions, and vice versa.
     private static func registered() -> Set<UNNotificationCategory> {
-        Set(categories.values).union([switchCLICategory, budgetCategory])
+        Set(categories.values).union([switchCLICategory, budgetCategory, continueCategory])
     }
 
     /// true means this is an Agent notification, including a dismissal. Other

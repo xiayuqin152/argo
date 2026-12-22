@@ -18,6 +18,8 @@ func TestUsageScriptHomeExpandsSimpleAssignments(t *testing.T) {
 		{"tilde and braces", "#!/bin/sh\nCODEX_HOME='~/a'\nCODEX_HOME=${HOME}/b\n", "/h/b", true},
 		{"command substitution", "#!/bin/sh\nexport CODEX_HOME=\"$(mktemp -d)\"\n", "", false},
 		{"other variable", "#!/bin/sh\nexport CODEX_HOME=\"$XDG_DATA_HOME/codex\"\n", "", false},
+		{"reassigned HOME", "export HOME=/other\nexport CODEX_HOME=$HOME/.alt\n", "", false},
+		{"indirect HOME override", "HOME=$(mktemp -d)\nCODEX_HOME=~/alt\n", "", false},
 		{"relative", "#!/bin/sh\nexport CODEX_HOME=codex\n", "", false},
 		{"comment only", "#!/bin/sh\n# export CODEX_HOME=/x\nexec codex\n", "", false},
 	} {
@@ -25,5 +27,17 @@ func TestUsageScriptHomeExpandsSimpleAssignments(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("%s: got %q %v, want %q %v", tc.name, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+func TestUsageScriptHomeWithoutUserHome(t *testing.T) {
+	for _, value := range []string{"$HOME/alt", "${HOME}/alt", "~/alt", "${ALT:-$HOME/alt}"} {
+		if got, ok := usageScriptHome([]byte("export CODEX_HOME="+value), "CODEX_HOME", "", func(string) string { return "" }); ok {
+			t.Errorf("absent HOME expanded %q to %q", value, got)
+		}
+	}
+	// A declaration independent of HOME is still evidence.
+	if got, ok := usageScriptHome([]byte("CODEX_HOME=${ALT:-$HOME/alt}"), "CODEX_HOME", "", func(string) string { return "/absolute" }); !ok || got != "/absolute" {
+		t.Fatalf("explicit override = %q, %v", got, ok)
 	}
 }
