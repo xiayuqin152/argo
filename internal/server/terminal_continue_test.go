@@ -47,11 +47,17 @@ func TestTerminalRetryPolicy(t *testing.T) {
 	}
 }
 
+// Exercise the same local destination used by the observer without starting
+// a daemon or enabling the host-wide setting.
+func (h *terminalWakes) observeContinue(info ptyd.Info, u *terminalUnmanaged, native *unmanagedNative, now time.Time) error {
+	return h.observeContinueAt(info, u, native, now, localRetryDestination(u, native))
+}
+
 func TestTerminalContinueObserve(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnvWith(t, Timing{QueueEvery: time.Hour, PollEvery: time.Hour})
+	s := newContinueServer(t)
 	now := time.Now().UTC()
 	origin := storedWakeOrigin()
 	u := &terminalUnmanaged{identity: origin, Engine: "codex", State: "error"}
@@ -59,7 +65,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 	info := ptyd.Info{ID: "observed", Alive: true}
 	observe := func() {
 		t.Helper()
-		if err := e.s.wakes.observeContinue(info, u, native, now); err != nil {
+		if err := s.wakes.observeContinue(info, u, native, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -77,7 +83,7 @@ func TestTerminalContinueObserve(t *testing.T) {
 				u.identity = terminalAgentIdentity{}
 			}
 			observe()
-			if len(e.s.wakes.list(info.ID)) != 0 {
+			if len(s.wakes.list(info.ID)) != 0 {
 				t.Fatal("scheduled without both Error and bound native upstream evidence")
 			}
 			*u, native.Snap.Agents[0] = oldU, oldA
@@ -85,23 +91,23 @@ func TestTerminalContinueObserve(t *testing.T) {
 	}
 	observe()
 	observe()
-	items := e.s.wakes.list(info.ID)
+	items := s.wakes.list(info.ID)
 	if len(items) != 1 || items[0].Retry.AutoRound != 1 || items[0].Retry.AutoLimit != autoResumeLimit || items[0].Source != terminalContinueSource || !items[0].NotBefore.Equal(now.Add(30*time.Second)) {
 		t.Fatalf("initial schedule / dedupe: %+v", items)
 	}
 	// A cancellation is a durable claim for this error, never rearmed by a poll.
-	if err := e.s.wakes.cancel(info.ID, items[0].ID); err != nil {
+	if err := s.wakes.cancel(info.ID, items[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	e.s.wakes.reload()
+	s.wakes.reload()
 	observe()
-	if len(e.s.wakes.list(info.ID)) != 1 || e.s.wakes.list(info.ID)[0].Status != "cancelled" {
+	if len(s.wakes.list(info.ID)) != 1 || s.wakes.list(info.ID)[0].Status != "cancelled" {
 		t.Fatal("restart rearmed cancelled error")
 	}
 	for round := 2; round <= 5; round++ {
 		native.Snap.Agents[0].StatusAt = native.Snap.Agents[0].StatusAt.Add(time.Second)
 		observe()
-		items = e.s.wakes.list(info.ID)
+		items = s.wakes.list(info.ID)
 		latest := items[len(items)-1]
 		if round <= autoResumeLimit && (latest.Status != "pending" || latest.Retry.AutoRound != round) {
 			t.Fatalf("round %d: %+v", round, latest)
@@ -115,14 +121,14 @@ func TestTerminalContinueObserve(t *testing.T) {
 	native.Snap.Agents[0].Status = model.Complete
 	u.State = "done"
 	observe()
-	if e.s.wakes.continueView(info.ID, origin) != nil {
+	if s.wakes.continueView(info.ID, origin, deliveryDestination{}) != nil {
 		t.Fatal("completed turn kept old retry warning")
 	}
 	native.Snap.Agents[0].StatusAt = native.Snap.Agents[0].StatusAt.Add(time.Second)
 	native.Snap.Agents[0].Status = model.Failed
 	u.State = "error"
 	observe()
-	items = e.s.wakes.list(info.ID)
+	items = s.wakes.list(info.ID)
 	if items[len(items)-1].Retry.AutoRound != 1 {
 		t.Fatal("new episode did not reset budget")
 	}
@@ -130,9 +136,51 @@ func TestTerminalContinueObserve(t *testing.T) {
 	u.identity.Session = "replacement"
 	native.Snap.Agents[0].ID = "replacement"
 	observe()
-	items = e.s.wakes.list(info.ID)
-	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || e.s.wakes.continueView(info.ID, origin).Status != "discarded" {
+	items = s.wakes.list(info.ID)
+	if items[len(items)-2].Status != "discarded" || items[len(items)-1].Retry.AutoRound != 1 || s.wakes.continueView(info.ID, origin, deliveryDestination{}).Status != "discarded" {
 		t.Fatalf("session change: %+v", items)
+	}
+}
+
+func TestTerminalContinueAfterCLIRestart(t *testing.T) {
+	s := newContinueServer(t)
+	s.external = &externalWatch{}
+	u := &terminalUnmanaged{identity: storedWakeOrigin(), State: "error"}
+	info := ptyd.Info{ID: externalRun(u.identity.Engine, u.identity.Session), Alive: true}
+	dest := deliveryDestination{Kind: "tmux", SessionSource: "A", Native: "1:2"}
+	now := time.Now().UTC()
+	observe := func(at time.Time) []terminalWake {
+		t.Helper()
+		lead := model.Agent{Status: model.Failed, Upstream: true, StatusAt: at}
+		native := &unmanagedNative{Snap: &model.Snapshot{Agents: []model.Agent{lead}}}
+		if err := s.wakes.observeContinueAt(info, u, native, now, dest); err != nil {
+			t.Fatal(err)
+		}
+		return s.wakes.list(info.ID)
+	}
+	first := now.Add(-time.Minute)
+	items := observe(first)
+	if len(items) != 1 || items[0].Status != "pending" {
+		t.Fatal(items)
+	}
+	if err := s.wakes.cancelAt(info.ID, items[0].ID, dest); err != nil {
+		t.Fatal(err)
+	}
+	s.wakes.reload()
+	u.identity.PID++
+	u.identity.Start, u.identity.Started = "restarted", now
+	if got := observe(first); len(got) != 1 || got[0].Status != "cancelled" {
+		t.Fatalf("CLI restart rearmed a cancelled error: %+v", got)
+	}
+	if got := observe(now); len(got) != 2 || got[1].Status != "pending" || got[1].Origin != u.identity || got[1].Retry.AutoRound != 2 {
+		t.Fatalf("new failure lost its process or retry budget: %+v", got)
+	}
+	if got := observe(first); len(got) != 2 || got[1].Status != "pending" {
+		t.Fatalf("stale failure superseded a newer retry: %+v", got)
+	}
+	u.identity.PID++
+	if got := observe(now); len(got) != 2 || got[1].Status != "discarded" {
+		t.Fatalf("pending retry followed a replacement CLI: %+v", got)
 	}
 }
 
@@ -224,9 +272,7 @@ func TestTerminalContinueDelivery(t *testing.T) {
 					}
 					sc.Lines[sc.CursorY] += "user draft"
 					sc.CursorX += 10
-					saved := resumeScreen
-					resumeScreen = func(*Server, string) (ptyd.Screen, error) { return sc, nil }
-					defer func() { resumeScreen = saved }()
+					defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return sc, nil })()
 				case "page-draft":
 					pageDraft(t, e.s, term.ID)
 				case "dialog":

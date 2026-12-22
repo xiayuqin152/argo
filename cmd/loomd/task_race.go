@@ -52,6 +52,9 @@ func taskRace(args []string) error {
 		return usageError(errors.New("usage: argo task race start|status|pick …\n\n" + raceHelp))
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Print(raceHelp)
+		return nil
 	case "start":
 		return raceStart(args[1:])
 	case "status":
@@ -142,6 +145,9 @@ func raceStatus(args []string) error {
 	f := flag.NewFlagSet("task race status", flag.ContinueOnError)
 	asJSON := f.Bool("json", false, "print the comparison as JSON")
 	ids, err := manyIDs(f, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
 	if err != nil || len(ids) != 1 {
 		return usageError(errors.New("usage: argo task race status <name> [--json]"))
 	}
@@ -248,6 +254,9 @@ func racePick(args []string) error {
 	ignoreOccupants := f.Bool("ignore-occupants", false, "delete loser worktrees despite normal/unknown outside processes; the refusal lists them. A live Agent always refuses")
 	into := f.String("into", "", "with --merge: merge into this integration checkout of the repository instead of the main checkout")
 	ids, err := manyIDs(f, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
 	if err != nil || len(ids) != 2 {
 		return usageError(errors.New("usage: argo task race pick <name> <member> [--merge [--into <worktree>]] [--force] [--ignore-protection] [--ignore-occupants]"))
 	}

@@ -48,6 +48,7 @@ type permissionSwitches struct {
 	args           []string
 	mode           string
 	allowed        []string
+	disallowed     []string
 	sandbox        string
 	settings       string          // the --settings value, "" without one
 	parsedSettings *claudeSettings // parsed --settings reused by lowerPermission
@@ -94,16 +95,25 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 				a == "--disallowedTools" || strings.HasPrefix(a, "--disallowedTools=") ||
 				a == "--disallowed-tools" || strings.HasPrefix(a, "--disallowed-tools="):
 				flag, value, inline := strings.Cut(a, "=")
-				if !inline && i+1 < len(p.Args) && !strings.HasPrefix(p.Args[i+1], "-") {
-					value = p.Args[i+1]
-					i++ // its value (Loom always passes one; a variadic list ends at the next flag)
+				values := []string{value}
+				if !inline {
+					// Claude also accepts a separate argument per tool.
+					start := i + 1
+					for i+1 < len(p.Args) && !strings.HasPrefix(p.Args[i+1], "-") {
+						i++
+					}
+					values = p.Args[start : i+1]
 				}
 				sw.args = append(sw.args, flag)
-				if value != "" {
-					sw.args = append(sw.args, value)
-				}
-				if flag == "--allowedTools" || flag == "--allowed-tools" {
-					sw.allowed = append(sw.allowed, toolList(value)...)
+				for _, v := range values {
+					if v != "" {
+						sw.args = append(sw.args, v)
+					}
+					if flag == "--allowedTools" || flag == "--allowed-tools" {
+						sw.allowed = append(sw.allowed, toolList(v)...)
+					} else {
+						sw.disallowed = append(sw.disallowed, toolList(v)...)
+					}
 				}
 				mark(true, flag)
 			case a == "--settings" || strings.HasPrefix(a, "--settings="):
@@ -121,7 +131,7 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 			}
 		case "codex":
 			switch {
-			case a == "--dangerously-bypass-approvals-and-sandbox":
+			case a == "--dangerously-bypass-approvals-and-sandbox" || a == "--yolo":
 				sw.args = append(sw.args, a)
 				mark(false, a)
 			case a == "--full-auto" || a == "--approve-for-me":
@@ -133,8 +143,11 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 				value := ""
 				if i+1 < len(p.Args) {
 					value = p.Args[i+1]
+					i++
+					sw.args = append(sw.args, a, value)
+				} else {
+					sw.args = append(sw.args, a)
 				}
-				sw.args = append(sw.args, a, value)
 				if a == "--sandbox" || a == "-s" {
 					sw.sandbox = value
 				}
@@ -164,17 +177,18 @@ func profilePermission(p model.Profile, cwd string) (permissionIntent, permissio
 					mark(true, a)
 				}
 			case len(a) > 2 && a[0] == '-' && a[1] != '-':
+				val := strings.TrimPrefix(a[2:], "=")
 				switch a[1] {
 				case 's', 'a', 'p':
 					sw.args = append(sw.args, a)
 					if a[1] == 's' {
-						sw.sandbox = a[2:]
+						sw.sandbox = val
 					}
 					sw.profile = sw.profile || a[1] == 'p'
 					mark(true, a)
 				case 'c':
-					if codexPermissionConfig(a[2:]) {
-						sw.noteCodexConfig("-c", a[2:])
+					if codexPermissionConfig(val) {
+						sw.noteCodexConfig("-c", val)
 						mark(true, a)
 					}
 				}
@@ -369,6 +383,15 @@ func InPlaceHasVerifiedBypass(m model.Manifest, environ ...[]string) bool {
 		return true
 	}
 	return false
+}
+
+// CheckInPlaceResume guards legacy in-place launches whose empty Autonomy
+// would otherwise select Argo's full default when starting another CLI.
+func CheckInPlaceResume(m model.Manifest, environ ...[]string) error {
+	if m.InPlace && m.Autonomy == "" && !InPlaceHasVerifiedBypass(m, environ...) {
+		return errors.New("原位托管会话未记录全权限绕过，不能静默升级为全权限续接")
+	}
+	return nil
 }
 
 // ApprovalsBypassed reports that the run's CLI was launched without its own
@@ -1436,6 +1459,20 @@ type Permission struct {
 	Allowed []string // the tools a limited (or readonly) launch allows
 }
 
+var ErrNotReadonly = errors.New("有效权限不是只读，请检查项目或 CLI 配置")
+
+// CheckReadonlyLaunch checks the current settings for a requested readonly
+// launch. A cached display of a previous launch cannot authorize a new one.
+func CheckReadonlyLaunch(m model.Manifest, environ ...[]string) error {
+	// LaunchArgs applies the picked level even when the previous CLI was
+	// managed in place. Its historical level is only for display.
+	m.InPlace = false
+	if m.Autonomy == AutonomyReadonly && launchPermission(m, environ...).Level != PermissionReadonly {
+		return ErrNotReadonly
+	}
+	return nil
+}
+
 // launchPermissions caches Permission per launch: the profile, its settings
 // file and its wrapper script are read once, not on every card refresh.
 var launchPermissions = struct {
@@ -1517,7 +1554,7 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 				}
 			}
 		}
-		v := lowerPermission(m, sw)
+		v := lowerPermission(m, sw, env)
 		v.From = "profile"
 		if m.Autonomy == AutonomyReadonly {
 			v.Level = PermissionReadonly
@@ -1549,7 +1586,7 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 		}
 		sw.settings = baseSw.settings
 		sw.parsedSettings = baseSw.parsedSettings
-		v := lowerPermission(m, sw)
+		v := lowerPermission(m, sw, env)
 		v.Args, v.From = args, "launch"
 		return v
 	}
@@ -1567,7 +1604,7 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 	case permissionExplicitFull:
 		return Permission{Level: PermissionFull, Args: sw.args, From: "profile"}
 	}
-	v := lowerPermission(m, sw)
+	v := lowerPermission(m, sw, env)
 	v.From = "profile"
 	return v
 }
@@ -1578,7 +1615,7 @@ func launchPermission(m model.Manifest, environ ...[]string) Permission {
 // tool (command line, --settings, project and user settings, merged as
 // Claude Code merges them) is a known read-only one. A defaultMode in the
 // settings applies when the command line names no mode.
-func lowerPermission(m model.Manifest, sw permissionSwitches) Permission {
+func lowerPermission(m model.Manifest, sw permissionSwitches, environ ...[]string) Permission {
 	v := Permission{Args: sw.args}
 	if m.Profile.Engine == "codex" {
 		sandbox := sw.sandbox
@@ -1600,7 +1637,10 @@ func lowerPermission(m model.Manifest, sw permissionSwitches) Permission {
 	}
 	mode, allowed := sw.mode, slices.Clone(sw.allowed)
 	disabled := false
-	layers := claudeSettingsLayers(m)
+	layers, err := claudeSettingsLayers(m, environ...)
+	if err != nil {
+		return v // An unreadable layer cannot establish read-only access.
+	}
 	if sw.parsedSettings != nil {
 		layers = append([]claudeSettings{*sw.parsedSettings}, layers...)
 	} else if sw.settings != "" {
@@ -1618,6 +1658,15 @@ func lowerPermission(m model.Manifest, sw permissionSwitches) Permission {
 			mode = l.mode
 			v.Args = append(slices.Clone(sw.args), l.source+": defaultMode "+l.mode)
 		}
+	}
+	// A whole-tool deny overrides even a scoped allow from settings. A
+	// scoped deny alone cannot remove an entire tool from the allow list.
+	// A requested read-only launch must also have clean inherited grants.
+	if len(sw.disallowed) > 0 && m.Autonomy != AutonomyReadonly {
+		allowed = slices.DeleteFunc(allowed, func(rule string) bool {
+			tool, _, _ := strings.Cut(rule, "(")
+			return slices.Contains(sw.disallowed, strings.TrimSpace(tool))
+		})
 	}
 	v.Allowed = allowed
 	switch {
@@ -1661,23 +1710,32 @@ var managedClaudeSettings = "/etc/claude-code/managed-settings.json"
 // claudeSettingsLayers are the settings files Claude Code reads besides
 // --settings, in precedence order: the managed policy, the project's local
 // and shared settings, the user's settings. A missing file is skipped.
-func claudeSettingsLayers(m model.Manifest) []claudeSettings {
-	var paths []string
+func claudeSettingsLayers(m model.Manifest, environ ...[]string) ([]claudeSettings, error) {
+	if m.NativeHome != "" {
+		m.Profile.NativeHome = m.NativeHome
+	}
+	home, _, err := taskHome(m.Profile, environ...)
+	if err != nil {
+		return nil, err
+	}
+	paths := []string{managedClaudeSettings}
 	if m.CWD != "" {
 		paths = append(paths, filepath.Join(m.CWD, ".claude", "settings.local.json"), filepath.Join(m.CWD, ".claude", "settings.json"))
 	}
-	paths = append(paths, filepath.Join(claudeHome(m), "settings.json"))
+	paths = append(paths, filepath.Join(home, "settings.json"))
 	var out []claudeSettings
-	if s, err := readClaudeSettings(managedClaudeSettings, ""); err == nil {
-		s.managed = true
+	for i, path := range paths {
+		s, err := readClaudeSettings(path, "")
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.managed = i == 0
 		out = append(out, s)
 	}
-	for _, path := range paths {
-		if s, err := readClaudeSettings(path, ""); err == nil {
-			out = append(out, s)
-		}
-	}
-	return out
+	return out, nil
 }
 
 // readClaudeSettings reads permissions.defaultMode, .allow and
@@ -1743,6 +1801,9 @@ func launchPermissionArgs(m model.Manifest, environ ...[]string) ([]string, bool
 	}
 	level, err := LaunchAutonomy(m.Profile, m.CWD, m.Autonomy, environ...)
 	if err != nil {
+		return nil, false, model.KitPermission{}, err
+	}
+	if err := CheckReadonlyLaunch(m, environ...); err != nil {
 		return nil, false, model.KitPermission{}, err
 	}
 	args, err := AutonomyArgs(m.Profile.Engine, level, m.Resume)

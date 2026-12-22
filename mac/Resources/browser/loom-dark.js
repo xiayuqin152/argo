@@ -8,37 +8,52 @@
 
   const nativeDarkFetch = globalThis.webkit?.messageHandlers?.argoDarkFetch;
   const inflightFetches = new Map();
+  const FAILED_FETCH_TTL_MS = 60_000;
+  const FAILED_FETCH_MAX = 256;
+  const failedFetches = new Map();
+
+  function rememberFailedFetch(key, message) {
+    if (failedFetches.has(key)) failedFetches.delete(key);
+    while (failedFetches.size >= FAILED_FETCH_MAX) {
+      const oldest = failedFetches.keys().next().value;
+      if (oldest === undefined) break;
+      failedFetches.delete(oldest);
+    }
+    failedFetches.set(key, { expiresAt: Date.now() + FAILED_FETCH_TTL_MS, message });
+  }
 
   async function fetchAsset(url, responseType = 'text', mimeType = '') {
+    if (responseType === 'data-url') {
+      throw new Error('image data-url fetch disabled');
+    }
     const resolved = new URL(String(url), location.href).href;
     const key = `${responseType}\0${resolved}`;
+    const failed = failedFetches.get(key);
+    if (failed) {
+      if (Date.now() < failed.expiresAt) throw new Error(failed.message);
+      failedFetches.delete(key);
+    }
     const existing = inflightFetches.get(key);
     if (existing) return existing;
     const task = (async () => {
       if (nativeDarkFetch && typeof nativeDarkFetch.postMessage === 'function') {
         const res = await nativeDarkFetch.postMessage({ url: resolved, responseType, mimeType });
         if (!res || res.ok !== true) throw new Error(res?.error || `dark fetch failed: ${resolved}`);
-        if (responseType === 'data-url') {
-          if (typeof res.dataURL === 'string') return res.dataURL;
-          throw new Error(`missing dataURL for ${resolved}`);
-        }
         return typeof res.text === 'string' ? res.text : '';
       }
       const res = await globalThis.fetch(resolved, { credentials: 'omit' });
       if (!res.ok) throw new Error(`Unable to load ${resolved} ${res.status}`);
-      if (responseType === 'data-url') {
-        const blob = await res.blob();
-        return await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
-          reader.readAsDataURL(blob);
-        });
-      }
       return await res.text();
     })();
     inflightFetches.set(key, task);
-    try { return await task; } finally { inflightFetches.delete(key); }
+    try {
+      return await task;
+    } catch (err) {
+      rememberFailedFetch(key, err?.message || `dark fetch failed: ${resolved}`);
+      throw err;
+    } finally {
+      inflightFetches.delete(key);
+    }
   }
 
   if (typeof DarkReader.setFetchMethod === 'function') {
@@ -82,10 +97,12 @@
       if (own !== revision) return;
       nativeDark = hasDarkTheme;
       if (!hasDarkTheme) DarkReader.enable({ mode: 1 }, {
+        disableStyleSheetsProxy: true,
+        disableCustomElementRegistryProxy: true,
         // Charts and canvas pixels are content, not page chrome: keep their
         // authored colors instead of running inline-style/image recoloring.
         ignoreInlineStyle: ['canvas', 'svg', 'svg *'],
-        ignoreImageAnalysis: ['canvas', 'svg', 'svg *'],
+        ignoreImageAnalysis: ['*'],
       });
     }, []);
   }

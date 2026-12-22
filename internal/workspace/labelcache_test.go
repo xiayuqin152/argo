@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,5 +52,74 @@ func TestLabelsReuseInspectionUntilTheCheckoutChanges(t *testing.T) {
 	}
 	if first[0].Kind != "repo" || again[0].Kind != "main" || again[1].Kind == first[1].Kind && again[1].Repo == first[1].Repo {
 		t.Fatalf("labels did not follow the change: %+v → %+v", first[:2], again[:2])
+	}
+}
+
+func TestStoreDiscoversGitInitializedInSavedFolder(t *testing.T) {
+	for _, mode := range []string{"warm", "reopened"} {
+		t.Run(mode, func(t *testing.T) {
+			real, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := t.TempDir()
+			root := filepath.Join(base, "saved-root")
+			if err := os.Symlink(real, root); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(base, "workspaces.json")
+			s := OpenAt(path)
+			p, w, err := s.CreateProject("project", root)
+			if err != nil || len(p.Roots) != 1 || p.Roots[0].Kind != KindFolder {
+				t.Fatalf("saved folder roots = %+v, err = %v", p.Roots, err)
+			}
+			if _, err := s.Get(w.ID); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gitIn(t, real, "init", "-q", "-b", "main")
+			if mode == "reopened" {
+				// Model a restart with the saved record and a cold inspection cache.
+				inspectMu.Lock()
+				delete(inspectCache, real)
+				inspectMu.Unlock()
+				s = OpenAt(path)
+			}
+			calls := 0
+			inspect = func(p string) (discover.Checkout, error) {
+				calls++
+				return discover.Inspect(p)
+			}
+			t.Cleanup(func() { inspect = discover.Inspect })
+
+			want := Root{Path: root, Name: filepath.Base(real), Repo: real, Kind: discover.KindRepo}
+			projects, err := s.Projects()
+			if err != nil || len(projects) != 1 || len(projects[0].Roots) != 1 || projects[0].Roots[0] != want {
+				t.Fatalf("Projects after git init = %+v, err = %v, want root %+v", projects, err, want)
+			}
+			project, err := s.GetProject(p.ID)
+			if err != nil || project.Path != root || len(project.Roots) != 1 || project.Roots[0] != want {
+				t.Fatalf("GetProject after git init = %+v, err = %v, want root %+v", project, err, want)
+			}
+			got, err := s.Get(w.ID)
+			if err != nil || got.Path != root || got.Name != w.Name || len(got.Roots) != 1 || got.Roots[0] != want {
+				t.Fatalf("Get after git init = %+v, err = %v, want root %+v", got, err, want)
+			}
+			list, err := s.List()
+			if err != nil || len(list) != 1 || len(list[0].Roots) != 1 || list[0].Roots[0] != want {
+				t.Fatalf("List after git init = %+v, err = %v, want root %+v", list, err, want)
+			}
+			if calls != 1 {
+				t.Fatalf("checkout inspected %d times after git init, want 1", calls)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("reading the checkout rewrote the saved project, err = %v", err)
+			}
+		})
 	}
 }

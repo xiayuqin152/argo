@@ -108,6 +108,13 @@ export function resolveTarget(want, { terms, agents, pick }) {
 export const queueLabel = (n, history = 0, error = '') => [n > 0 ? `排队 ${n} 条` : '', history > 0 ? `交接 ${history} 条` : '', error ? '历史读取异常' : ''].filter(Boolean).join(' · ');
 export const nativeLabel = (it) => it?.native?.state === 'accepted' ? 'Codex 已接收' : '接收结果未知';
 export const UNKNOWN_DELIVERY_MESSAGE = '接收结果未知 · 请查看原会话';
+// Normalize refusal copy from older daemons that phrased all /input guard errors
+// as quick-command refusals when the caller was actually ChatUI or composer.
+export function normalizeDeliveryError(message, source = '') {
+  const s = typeof message === 'string' ? message : '';
+  if (!s || !source || source === 'quick-command') return s;
+  return s.replaceAll('常用命令没有发送', '消息没有发送');
+}
 // Both raw queue receipts and deliver() results use this classification.
 // Native handoff receipts retain their own accepted/unknown semantics.
 export const isDeliveryUnknown = (res) => !res?.item?.native && !!(res?.unknown || res?.item?.deliveryUnknown || res?.mayHaveBeenDelivered || res?.ok === false && !res.notSent);
@@ -333,6 +340,10 @@ export const sendNowBlocked = (state) => (state === 'waiting' ? WAITING_REFUSAL 
 export function queuedActions(it) {
   if (it?.native) return { mark: nativeLabel(it), editable: false, readonly: true, withdrawn: '已移除 Argo 交接记录；Codex 消息未撤回' };
   if (it?.deliveryUnknown) return { mark: '终端接收结果未知', editable: false, readonly: true, withdrawn: '已移除 Argo 记录；没有再次发送' };
+  if (it?.parked && (it.target || it.pasted)) return {
+    mark: '保留在原会话', detached: true, editable: false,
+    withdrawn: it.pasted ? '已撤回排队消息，原终端中的草稿未更改' : '已撤回',
+  };
   if (!it?.pasted) return { send: '立即发送', sendTitle: '不等 Agent 做完，现在就写进终端', editable: true, withdrawn: '已撤回' };
   return {
     mark: '待确认：已在输入框，未回车',

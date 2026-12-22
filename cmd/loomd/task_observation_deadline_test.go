@@ -227,6 +227,14 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 				}
 			}
 			if scenario == "ancestor-settling" {
+				// A direct wait on the successor is already ready. The same ID
+				// reached via the busy ancestor must not also appear in pending.
+				out, err := capture(t, func() error {
+					return taskWait([]string{parent.ID, peer.ID, next.ID, "--any", "--json", "--process-only", "--timeout", "1ns"})
+				})
+				if err != nil || json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Ready) != 1 || envelope.Ready[0].ID != next.ID || !reflect.DeepEqual(envelope.Pending, []string{peer.ID}) {
+					t.Fatalf("overlapping wait with busy ancestor: %s %v", out, err)
+				}
 				// Also cover busy on the initial read. Releasing the ancestor
 				// cannot retroactively turn that observation into a ready one.
 				rows, err := providers.WaitAnyTask([]string{parent.ID, peer.ID}, time.Nanosecond, false)
@@ -234,7 +242,7 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 					t.Fatalf("initial-read busy snapshot: %+v %v", rows, err)
 				}
 				runner.Close()
-				out, err := capture(t, func() error { return printWaitAny(rows, true, false, false, true, nil, false) })
+				out, err = capture(t, func() error { return printWaitAny(rows, true, false, false, true, nil, false) })
 				if control.ExitCode(err) != 124 || json.Unmarshal([]byte(out), &envelope) != nil || len(envelope.Ready) != 0 || !reflect.DeepEqual(envelope.Pending, []string{next.ID, peer.ID}) {
 					t.Fatalf("CLI forgot the observed busy classification after release: %s %v", out, err)
 				}
@@ -251,6 +259,61 @@ func TestTaskWaitDeadlineReread(t *testing.T) {
 				after, err := os.ReadFile(path)
 				if err != nil || !reflect.DeepEqual(want, after) {
 					t.Errorf("observation changed metadata/cursor/ack for %s: %v", id, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTaskWaitSettlingReportExitCode(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	summaryTestEnv(t)
+	for _, outcome := range []string{providers.OutcomePartial, providers.OutcomeUnreported} {
+		t.Run(outcome, func(t *testing.T) {
+			task := summaryTestMeta("settling-" + outcome)
+			if outcome == providers.OutcomePartial {
+				task.Report.Status = "partial"
+			} else {
+				task.Report = nil
+			}
+			writeTeamTask(t, task)
+			path, err := providers.TaskFile(task.ID, "runner.lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			for _, phase := range []struct {
+				name        string
+				strictCode  int
+				processCode int
+			}{
+				{"runner locked", 124, 124},
+				{"runner released", 4, 0},
+			} {
+				if phase.name == "runner released" {
+					if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, mode := range [][]string{nil, {"--any"}, {"--process-only"}, {"--any", "--process-only"}} {
+					want := phase.strictCode
+					if len(mode) > 0 && mode[len(mode)-1] == "--process-only" {
+						want = phase.processCode
+					}
+					args := append([]string{task.ID, "--json", "--timeout", "1ms"}, mode...)
+					out, err := capture(t, func() error { return taskWait(args) })
+					if got := control.ExitCode(err); got != want {
+						t.Errorf("%s %s %v: exit=%d want=%d; output=%s", phase.name, outcome, mode, got, want, out)
+					}
 				}
 			}
 		})

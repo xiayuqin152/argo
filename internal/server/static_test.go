@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"slices"
@@ -57,7 +58,7 @@ func TestThePageCarriesTheImportMapAndHashedLinks(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	w := e.do(http.MethodGet, "/", nil, e.pageCookie())
 	page := w.Body.String()
 	raw, imports := importMap(t, page)
@@ -961,3 +962,189 @@ export default function () {}
 	}
 }
 
+func TestStaticHTTPFramingPreconditionsAndKeepAlive(t *testing.T) {
+	jsBody := strings.Repeat("export const value = 'precondition-framing-test';\n", 100)
+	s := loadFrom(t, fstest.MapFS{
+		"index.html":  {Data: []byte(testPageWithHead + strings.Repeat("<!--pad-->", 80))},
+		"favicon.svg": {Data: []byte("<svg/>")},
+		"js/app.js":   {Data: []byte(jsBody)},
+		"css/app.css": {Data: []byte("body{}")},
+	})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+
+	tr := &http.Transport{
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 1,
+		MaxConnsPerHost:     1,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+
+	doReq := func(method, target string, hdr http.Header) (*http.Response, []byte, bool) {
+		t.Helper()
+		var reused bool
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), method, ts.URL+target, nil)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, target, err)
+		}
+		for k, v := range hdr {
+			req.Header[k] = slices.Clone(v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, target, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("%s %s: reading response body failed: %v", method, target, readErr)
+		}
+		return resp, body, reused
+	}
+
+	jsFile := s.files["/js/app.js"]
+	jsTarget := "/js/app.js?v=" + jsFile.hash
+
+	// Warm connection and verify GET/HEAD 200 plain & gzip.
+	resp, body, _ := doReq(http.MethodGet, jsTarget, nil)
+	if resp.StatusCode != http.StatusOK || string(body) != jsBody {
+		t.Fatalf("GET plain: status=%d len=%d", resp.StatusCode, len(body))
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(jsBody)) {
+		t.Fatalf("GET plain Content-Length = %q, want %d", got, len(jsBody))
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("GET plain Content-Encoding = %q", got)
+	}
+	plainETag := resp.Header.Get("ETag")
+
+	resp, body, reused := doReq(http.MethodHead, jsTarget, nil)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 || resp.Header.Get("Content-Length") != strconv.Itoa(len(jsBody)) || !reused {
+		t.Fatalf("HEAD plain: status=%d len=%d cl=%q reused=%v", resp.StatusCode, len(body), resp.Header.Get("Content-Length"), reused)
+	}
+
+	resp, gzBody, reused := doReq(http.MethodGet, jsTarget, http.Header{"Accept-Encoding": {"gzip"}})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Encoding") != "gzip" || !reused {
+		t.Fatalf("GET gzip: status=%d ce=%q reused=%v", resp.StatusCode, resp.Header.Get("Content-Encoding"), reused)
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(gzBody)) || len(gzBody) == 0 {
+		t.Fatalf("GET gzip Content-Length = %q, body len = %d", got, len(gzBody))
+	}
+	zr, err := gzip.NewReader(strings.NewReader(string(gzBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(zr)
+	zr.Close()
+	if err != nil || string(decoded) != jsBody {
+		t.Fatalf("GET gzip decode: err=%v match=%v", err, string(decoded) == jsBody)
+	}
+	gzETag := resp.Header.Get("ETag")
+	if gzETag == "" || gzETag == plainETag {
+		t.Fatalf("unexpected ETags: plain=%q gzip=%q", plainETag, gzETag)
+	}
+
+	resp, body, reused = doReq(http.MethodHead, jsTarget, http.Header{"Accept-Encoding": {"gzip"}})
+	if resp.StatusCode != http.StatusOK || len(body) != 0 || resp.Header.Get("Content-Encoding") != "gzip" ||
+		resp.Header.Get("Content-Length") != strconv.Itoa(len(gzBody)) || !reused {
+		t.Fatalf("HEAD gzip: status=%d len=%d ce=%q cl=%q reused=%v",
+			resp.StatusCode, len(body), resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Length"), reused)
+	}
+
+	// 304 Not Modified on GET and HEAD (plain and gzip), preserving keep-alive.
+	for _, tc := range []struct {
+		name   string
+		method string
+		hdr    http.Header
+		etag   string
+	}{
+		{"GET plain 304", http.MethodGet, http.Header{"If-None-Match": {plainETag}}, plainETag},
+		{"HEAD plain 304", http.MethodHead, http.Header{"If-None-Match": {plainETag}}, plainETag},
+		{"GET gzip 304", http.MethodGet, http.Header{"Accept-Encoding": {"gzip"}, "If-None-Match": {gzETag}}, gzETag},
+		{"HEAD gzip 304", http.MethodHead, http.Header{"Accept-Encoding": {"gzip"}, "If-None-Match": {gzETag}}, gzETag},
+	} {
+		resp, body, reused = doReq(tc.method, jsTarget, tc.hdr)
+		if resp.StatusCode != http.StatusNotModified || len(body) != 0 || !reused {
+			t.Fatalf("%s: status=%d len=%d reused=%v", tc.name, resp.StatusCode, len(body), reused)
+		}
+		if got := resp.Header.Get("Content-Length"); got != "" {
+			t.Errorf("%s: Content-Length = %q, want empty", tc.name, got)
+		}
+		if got := resp.Header.Get("Content-Encoding"); got != "" {
+			t.Errorf("%s: Content-Encoding = %q, want empty", tc.name, got)
+		}
+		if got := resp.Header.Get("ETag"); got != tc.etag {
+			t.Errorf("%s: ETag = %q, want %q", tc.name, got, tc.etag)
+		}
+	}
+
+	// 412 Precondition Failed on mismatched If-Match (GET and HEAD, plain and
+	// gzip, for both /index.html and hashed assets): must read cleanly without
+	// io.ErrUnexpectedEOF, strip representation headers, and preserve keep-alive.
+	for _, target := range []string{"/index.html", jsTarget} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, ae := range []string{"", "gzip"} {
+				hdr := http.Header{"If-Match": {`"mismatch"`}}
+				if ae != "" {
+					hdr.Set("Accept-Encoding", ae)
+				}
+				resp, body, reused = doReq(method, target, hdr)
+				if resp.StatusCode != http.StatusPreconditionFailed || len(body) != 0 || !reused {
+					t.Fatalf("412 %s %s (ae=%q): status=%d len=%d reused=%v",
+						method, target, ae, resp.StatusCode, len(body), reused)
+				}
+				if cl := resp.Header.Get("Content-Length"); cl != "" && cl != "0" {
+					t.Errorf("412 %s %s (ae=%q): Content-Length = %q, want empty or 0", method, target, ae, cl)
+				}
+				for _, unwanted := range []string{"Content-Encoding", "Content-Type", "Cache-Control", "ETag"} {
+					if got := resp.Header.Get(unwanted); got != "" {
+						t.Errorf("412 %s %s (ae=%q): %s = %q, want empty", method, target, ae, unwanted, got)
+					}
+				}
+				if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+					t.Errorf("412 %s %s (ae=%q): missing CSP header", method, target, ae)
+				}
+				// Verify the connection stayed reusable after the 412 response.
+				probe, _, probeReused := doReq(http.MethodHead, jsTarget, nil)
+				if probe.StatusCode != http.StatusOK || !probeReused {
+					t.Fatalf("keep-alive broken after 412 %s %s (ae=%q): status=%d reused=%v",
+						method, target, ae, probe.StatusCode, probeReused)
+				}
+			}
+		}
+	}
+
+	// Matching If-Match still serves 200 OK with exact Content-Length.
+	resp, body, reused = doReq(http.MethodGet, jsTarget, http.Header{"Accept-Encoding": {"gzip"}, "If-Match": {gzETag}})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Length") != strconv.Itoa(len(gzBody)) ||
+		resp.Header.Get("Content-Encoding") != "gzip" || len(body) != len(gzBody) || !reused {
+		t.Fatalf("matching If-Match gzip: status=%d cl=%q ce=%q len=%d reused=%v",
+			resp.StatusCode, resp.Header.Get("Content-Length"), resp.Header.Get("Content-Encoding"), len(body), reused)
+	}
+
+	// 206 Partial Content and 416 Range Not Satisfiable preserve framing and keep-alive.
+	for _, ae := range []string{"", "gzip"} {
+		hdr := http.Header{"Range": {"bytes=0-9"}}
+		if ae != "" {
+			hdr.Set("Accept-Encoding", ae)
+		}
+		resp, body, reused = doReq(http.MethodGet, jsTarget, hdr)
+		if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Length") != "10" || len(body) != 10 || !reused {
+			t.Fatalf("206 (ae=%q): status=%d cl=%q len=%d reused=%v",
+				ae, resp.StatusCode, resp.Header.Get("Content-Length"), len(body), reused)
+		}
+
+		hdr = http.Header{"Range": {"bytes=999999-"}}
+		if ae != "" {
+			hdr.Set("Accept-Encoding", ae)
+		}
+		resp, _, reused = doReq(http.MethodGet, jsTarget, hdr)
+		if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || resp.Header.Get("Content-Encoding") != "" || !reused {
+			t.Fatalf("416 (ae=%q): status=%d ce=%q reused=%v", ae, resp.StatusCode, resp.Header.Get("Content-Encoding"), reused)
+		}
+	}
+}

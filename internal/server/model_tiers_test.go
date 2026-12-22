@@ -112,7 +112,7 @@ func TestModelTiersEngineProblem(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
 		t.Fatal(err)
 	}
-	profiles := `{"profiles":[{"name":"Other","command":"fake-other","engine":"other","alias":true}]}`
+	profiles := `{"profiles":[{"name":"Other","command":"true","engine":"other"}]}`
 	if err := os.WriteFile(config, []byte(profiles), 0600); err != nil {
 		t.Fatal(err)
 	}

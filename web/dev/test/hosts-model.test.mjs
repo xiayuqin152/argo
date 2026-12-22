@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ambiguousProjectNames, ageText, cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog,
+  ageText, cleanShellHosts, directoryOf, makeCatalog, mergeHosts, parseCatalog,
   sameViews, startupTarget, stateText, statusLine, summarize,
 } from '../../js/hosts-model.js';
 
@@ -69,6 +69,9 @@ test('a redraw happens exactly when something a user can see changed', () => {
   assert.equal(sameViews(a, b), true, 'capabilities of an offline host are not something the page redraws for');
   const c = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'offline', { attempt: 2 })]), router: [], pageHost: LOCAL });
   assert.equal(sameViews(a, c), false, 'the attempt counter is shown');
+  const onA = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]), router: [routed(DEV)], pageHost: LOCAL });
+  const onB = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]), router: [{ ...routed(DEV), capabilities: ['terminals.flow', 'runtime.argo-update'] }], pageHost: LOCAL });
+  assert.equal(sameViews(onA, onB), false, 'online capability additions trigger a redraw');
 });
 
 test('the shell egress flag is kept only when it is a boolean, and a flip is visible', () => {
@@ -87,17 +90,6 @@ test('the shell egress flag is kept only when it is a boolean, and a flip is vis
   assert.equal(sameViews(off, on), false, 'turning egress on/off is a redraw');
 });
 
-test('a changed editor origin is a visible host change', () => {
-  const view = (origin) => mergeHosts({
-    shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'online')]),
-    router: [{ ...routed(DEV), editorOrigin: origin }], pageHost: LOCAL,
-  });
-  const a = view('http://127.0.0.1:52001');
-  assert.equal(a[1].editorOrigin, 'http://127.0.0.1:52001');
-  assert.equal(sameViews(a, view('http://127.0.0.1:52001')), true);
-  assert.equal(sameViews(a, view('http://127.0.0.1:52002')), false, 'a re-registered host gets a new E_host');
-});
-
 test('the status bar summary counts remote hosts only and picks the worst state worth showing', () => {
   const mk = (...states) => mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), ...states.map((s, i) => shellHost(`h${i}`, s))]), router: states.map((_, i) => routed(`h${i}`)), pageHost: LOCAL });
   assert.equal(summarize(mk()), null, 'no remote host, nothing to show');
@@ -108,20 +100,15 @@ test('the status bar summary counts remote hosts only and picks the worst state 
 });
 
 // D64: a host whose loomd is below the page protocol is shown as needing an
-// upgrade, is never online, and its one action is the shell's upgrade.
-test('a host that needs an Argo upgrade offers only the upgrade', () => {
+// upgrade, is never online, and its one action retries the handshake.
+test('an incompatible host can reconnect after a server-side update', () => {
   const views = mergeHosts({ shell: cleanShellHosts([shellHost(LOCAL, 'online'), shellHost(DEV, 'needs-upgrade')]), router: [routed(DEV)], pageHost: LOCAL });
   const v = views.find((x) => x.id === DEV);
   assert.equal(v.state, 'needs-upgrade');
   assert.equal(v.online, false);
-  assert.deepEqual(v.action, { op: 'upgrade', label: '升级', interactive: true });
+  assert.deepEqual(v.action, { op: 'reconnect', label: '更新后重连', interactive: true });
   assert.equal(stateText(v), '需要升级');
   assert.equal(summarize(views).tone, 'warn');
-});
-
-test('only a project name that exists on more than one host is told apart in words', () => {
-  const by = new Map([[LOCAL, [{ name: 'loom' }, { name: 'docs' }]], [DEV, [{ name: 'Loom ' }, { name: 'api' }]]]);
-  assert.deepEqual([...ambiguousProjectNames(by)], ['loom'], 'case and padding do not make a different project');
 });
 
 test('a catalog snapshot only restores rows that can be shown, and only for its own host', () => {

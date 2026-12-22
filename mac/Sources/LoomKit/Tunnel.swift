@@ -17,7 +17,7 @@ import AppKit
 ///   SOCKS, port forwards and channels — is opened through one OpenGate.
 ///   11 gate slots plus the pool's 4 are 15 of the gateway's 16 unauthenticated
 ///   connections per address; the last one is left for control, token,
-///   upgrade and pair. Page HTTP and WebSockets keep 4 of the gate's slots
+///   and pairing. Page HTTP and WebSockets keep 4 of the gate's slots
 ///   free from SOCKS and forwards.
 /// - 127.0.0.1:<socksPort> (when not 0): SOCKS5 CONNECT, each request one
 ///   `connect` stream, so browser tabs reach the web through the dev machine.
@@ -71,7 +71,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     /// Streams opened at once for local connections. With the pool's
     /// `LocalStreamLimits.warmOpens` background opens this is 15 of the
     /// gateway's 16 per address; the sixteenth stays free for control,
-    /// token, upgrade and pair.
+    /// token and pair.
     public static let maxDirectOpens = LocalStreamLimits.directOpens
 
     private let credential: GatewayCredential
@@ -129,6 +129,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }()
     private var control: NWConnection?
     private var controlOpener: StreamOpener?
+    private var pendingOpeners: [UUID: StreamOpener] = [:]
     private var connecting = false
     private var generation = 0
     private var controlBuffer = LineBuffer(max: 1 << 20)
@@ -165,7 +166,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         if let port { header.host = stream ?? "127.0.0.1"; header.port = port }
         else { header.stream = stream }
         self.openGated(.auxiliary, header) { done($0) }
-    }, refuse: { [weak self] stream, reason in self?.send(ControlMessage.refuse(stream: stream, reason: reason)) })
+    }, refuse: { [weak self] stream, reason in self?.send(ControlMessage.refuse(stream: stream, reason: reason)) }, onActivity: { [weak self] in
+        self?.statsPump?.resumeIfNeeded()
+    })
     private var pathMonitor: NWPathMonitor?
     private var lastPathSatisfied: Bool?
     private var wakeObserver: NSObjectProtocol?
@@ -294,16 +297,17 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
 
     public func openChannel(_ spec: MacCapChannelSpec) async throws -> MacCapChannelSpec {
         let cancelled = Flag()
+        let token = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<MacCapChannelSpec, Error>) in
                 queue.async {
                     guard !self.stopped, !cancelled.value else { c.resume(throwing: CancellationError()); return }
-                    self.channelStreams.open(spec) { c.resume(with: $0) }
+                    self.channelStreams.open(spec, token: token) { c.resume(with: $0) }
                 }
             }
         } onCancel: {
             cancelled.raise()
-            self.closeChannel(spec.name)
+            self.queue.async { self.channelStreams.cancelOpening(spec.name, token: token) }
         }
     }
 
@@ -321,12 +325,23 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 self.statsPump = nil
                 return
             }
-            let pump = self.statsPump ?? ChannelStatsPump(queue: self.queue) { [weak self] in
+            let pump = self.statsPump ?? ChannelStatsPump(queue: self.queue, hasActivity: { [weak self] in
+                self?.channelStreams.hasActivity ?? false
+            }) { [weak self] in
                 self?.channelStreams.stats() ?? []
             }
             self.statsPump = pump
             pump.deliver = observe
+            pump.reset()
             pump.start()
+        }
+    }
+
+    /// Computes fresh live channel statistics asynchronously on the tunnel
+    /// queue and pushes them to the observer without blocking the caller.
+    public func publishChannelStats() {
+        queue.async {
+            self.statsPump?.publish()
         }
     }
 
@@ -335,7 +350,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
 
     public func closeChannels() {
-        queue.sync { channelStreams.closeAll() }
+        queue.sync {
+            channelStreams.closeAll()
+            statsPump?.reset()
+        }
     }
 
     /// The hello of the live control stream; waits for the next one when the
@@ -353,59 +371,11 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     public func loomdToken(timeout: TimeInterval = 10) async throws -> String {
         let opened = try await open(GatewayHeader(op: .token, credential: credential), timeout: timeout)
         opened.connection.cancel()
+        try Task.checkCancellation()
         guard let token = opened.reply.token, token.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else {
             throw GatewayError.protocolError("网关返回的访问口令格式不对（应为 64 位十六进制）")
         }
         return token
-    }
-
-    /// Pushes a loomd binary (`upgrade` op) and returns the version the
-    /// gateway reports. loomd then re-execs; the control stream drops and
-    /// comes back on its own. `progress` gets the bytes sent so far.
-    public func upgrade(file: URL, sha256: String, size: Int64, force: Bool = false,
-                        allowDowngrade: Bool = false, replaceCommit: String? = nil,
-                        confirmTerminals: String? = nil,
-                        progress: (@Sendable (Int64) -> Void)? = nil) async throws -> String? {
-        guard isHex64(sha256) else { throw GatewayError.protocolError("内部错误：sha256 格式不对") }
-        let actual = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
-        guard actual == size else { throw LoomError.message("安装包里的 \(file.lastPathComponent) 大小和清单不一致，请重新构建 Argo") }
-        let handle: FileHandle
-        do { handle = try FileHandle(forReadingFrom: file) } catch {
-            throw LoomError.message("无法读取 \(file.lastPathComponent)：\(error.localizedDescription)")
-        }
-        defer { try? handle.close() }
-        let header = GatewayHeader.upgrade(credential: credential, sha256: sha256, size: size,
-                                           force: force, allowDowngrade: allowDowngrade,
-                                           replaceCommit: replaceCommit,
-                                           confirmTerminals: confirmTerminals)
-        let request = GatewayUpgradeRequest(header: try header.line(), file: handle, size: size, queue: dataQueue, progress: progress)
-        let cancelled = Flag()
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { (c: CheckedContinuation<String?, Error>) in
-                queue.async {
-                    if cancelled.value { c.resume(throwing: CancellationError()); return }
-                    if let error = self.haltError { c.resume(throwing: error); return }
-                    guard !self.stopped, self.host.transport != .tailcat || self.control != nil,
-                          let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
-                    self.dataQueue.async {
-                        if cancelled.value { c.resume(throwing: CancellationError()); return }
-                        request.start(endpoint) { result in
-                            if cancelled.value { c.resume(throwing: CancellationError()) }
-                            else {
-                                if case .failure(let error) = result, error.isFatal {
-                                    self.queue.async { self.halt(error) }
-                                }
-                                c.resume(with: result.map { $0.version }.mapError { $0 as Error })
-                            }
-                        }
-                    }
-                }
-            }
-        } onCancel: {
-            cancelled.raise()
-            self.dataQueue.async { request.cancel() }
-        }
     }
 
     // MARK: Lifecycle
@@ -498,7 +468,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         if host.transport == .tailcat {
             guard let address = tailcatAddress else {
                 connecting = false
-                halt(.protocolError("钥匙串里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码"))
+                halt(.protocolError("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码"))
                 return
             }
             tailcat.start(address: address, port: host.gatewayPort, completion: { [weak self] result in
@@ -722,6 +692,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         channelStreams.disconnect()
         controlOpener?.cancel()
         controlOpener = nil
+        let openers = pendingOpeners
+        pendingOpeners = [:]
+        for opener in openers.values { opener.cancel() }
         connecting = false
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
@@ -988,6 +961,13 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             private let lock = NSLock()
             private var cancelled = false
             private var opener: StreamOpener?
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
             func set(_ o: StreamOpener?) {
                 lock.lock()
                 let cancelNow = cancelled
@@ -995,6 +975,13 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 lock.unlock()
                 if cancelNow { o?.cancel() }
             }
+
+            func clear() {
+                lock.lock()
+                opener = nil
+                lock.unlock()
+            }
+
             func cancel() {
                 lock.lock()
                 cancelled = true
@@ -1005,21 +992,56 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
         }
         let box = OpenerBox()
+        let openID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<OpenedStream, Error>) in
                 queue.async {
+                    if box.isCancelled || Task.isCancelled {
+                        c.resume(throwing: CancellationError())
+                        return
+                    }
                     if let e = self.haltError { c.resume(throwing: e); return }
-                    guard !self.stopped, self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else { c.resume(throwing: CancellationError()); return }
+                    if self.stopped { c.resume(throwing: CancellationError()); return }
+                    guard self.host.transport != .tailcat || self.control != nil, let endpoint = self.endpoint else {
+                        c.resume(throwing: GatewayError.network("控制连接已断开，请重试"))
+                        return
+                    }
                     let g = self.generation
                     let opener = StreamOpener.open(endpoint, header: header, queue: self.queue, timeout: timeout) { [weak self] result in
-                        guard let self, !self.stopped, g == self.generation else {
+                        box.clear()
+                        self?.pendingOpeners.removeValue(forKey: openID)
+                        if box.isCancelled {
                             if case .success(let opened) = result { opened.connection.cancel() }
-                            c.resume(throwing: CancellationError()); return
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        guard let self else {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        if let e = self.haltError {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: e)
+                            return
+                        }
+                        if self.stopped {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: CancellationError())
+                            return
+                        }
+                        guard g == self.generation else {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            c.resume(throwing: GatewayError.network("控制连接已断开，请重试"))
+                            return
                         }
                         if case .failure(let e) = result, e.isFatal { self.halt(e) }
                         c.resume(with: result.mapError { $0 as Error })
                     }
-                    box.set(opener)
+                    if let opener {
+                        self.pendingOpeners[openID] = opener
+                        box.set(opener)
+                    }
                 }
             }
         } onCancel: {
@@ -1037,7 +1059,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         }
         let g = generation
         let started = Date()
-        StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue) { [weak self] result in
+        let openID = UUID()
+        let opener = StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue) { [weak self] result in
+            self?.pendingOpeners.removeValue(forKey: openID)
             guard let self, !self.stopped, g == self.generation else {
                 if case .success(let opened) = result { opened.connection.cancel() }
                 done(.failure(.network("已断开")))
@@ -1050,6 +1074,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
             if case .failure(let e) = result, e.isFatal { self.halt(e) }
             done(result)
+        }
+        if let opener {
+            pendingOpeners[openID] = opener
         }
     }
 

@@ -58,7 +58,7 @@ function page({ beforeHostOpen = async () => {}, afterHostOpen = async () => {} 
     app, apiFor, hostFocused, stampHost, HostScopedMap, activeHostID, workspaceKey, agentsEtags: new Map(), autoResumeNote, prepareAgentMembers,
     keepUnread: (list) => keepUnread(new Map(), list), catalogOf: () => ({ workspaces: app.workspaces }),
     autoLimitNotified: new HostScopedMap(), SWITCH_CLI_LABEL: '换 CLI 接着做…',
-    allPanes: () => [], confirmAgents() {}, scheduleExpiry() {}, updateBadge() {}, bus: { emit() {} },
+    inspector: null, allPanes: () => [], confirmAgents() {}, scheduleExpiry() {}, updateBadge() {}, bus: { emit() {} },
     toast: (...args) => warnings.push(args), agentNotice: (...args) => notices.push(args),
   });
   const term = vm.runInNewContext(cut(source('terminals.js'), 'export function focusTerminal(', '// N7: a press on a sidebar row')
@@ -98,7 +98,7 @@ function page({ beforeHostOpen = async () => {}, afterHostOpen = async () => {} 
     openSessionView() {}, overview: { openOverview() {} }, openSessions() {}, browser: { showTab() {} },
     openForkDialog, toast: (...args) => warnings.push(args),
   };
-  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n});') + '\n  }),';
+  const entry = cut(main, '  attention: (target, intent = beginNavigation()) => ready.then(async () => {', '\n  }),\n}') + '\n  }),';
   const attention = vm.runInNewContext(cut(main, 'async function openWorkspace(', '\n// U133 P2:')
     + '\n' + cut(main, 'const attentionIO = {', '\ninstallKeys({')
     + '\n({' + entry + '\n}).attention;', globals);

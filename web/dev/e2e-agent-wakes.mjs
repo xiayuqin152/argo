@@ -87,7 +87,7 @@ try {
   await page.goto(`http://127.0.0.1:${port}/?t=${encodeURIComponent(token)}`);
   await page.waitForFunction(() => document.documentElement.dataset.ready === '1');
   await page.evaluate((id) => __loom.switchWorkspace(id), ws.id);
-  await page.locator('.agent-scheduled').filter({ hasText: '定时 1 条，下一条' }).first().waitFor();
+  await page.getByRole('button', { name: /^定时 1 条，下一条/ }).first().waitFor();
   ok(await page.locator('.agent-row.unmanaged .agent-scheduled').count() === 1, 'unmanaged sidebar shows timer count and next time');
   ok(await page.locator('.agent-row:not(.unmanaged) .agent-scheduled').count() >= 1, 'managed sidebar shows timer count and next time');
   await page.screenshot({ path: `${shots}/scheduled.png` });
@@ -105,10 +105,15 @@ try {
   await page.waitForFunction(() => document.documentElement.dataset.ready === '1');
   await page.evaluate((id) => __loom.switchWorkspace(id), ws.id);
   for (const selector of ['.agent-row.unmanaged .agent-scheduled', '.agent-row:not(.unmanaged) .agent-scheduled']) {
-    await page.locator(selector).first().click();
+    const timer = page.locator(selector).first();
+    await timer.waitFor();
+    assert.match(await timer.getAttribute('aria-label'), /^定时 1 条，下一条/);
+    assert.match(await timer.innerText(), /\d{1,2}:\d{2}/);
+    await timer.click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await dialog.getByText('没有待发的定时消息').waitFor();
+    await timer.waitFor({ state: 'detached' });
     await dialog.getByRole('button', { name: '关闭', exact: true }).last().click();
   }
   ok((await api('GET', `/api/terminals/${term.id}/wakes`)).items.find((it) => it.id === u.id).status === 'cancelled', 'page cancels unmanaged timer and retains receipt');

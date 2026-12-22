@@ -329,7 +329,7 @@ final class BrowserCapturePlanTests: XCTestCase {
 
         let prep = try LoomSource.slice(auto, from: "private func prepareOffscreenCapture(", to: "private func captureRegion(")
         XCTAssertTrue(prep.contains("tabs.loopbackRefusalMessage(for: sourceURL)"))
-        XCTAssertTrue(prep.contains("tabs.makeOffscreenCaptureView(size: size)"))
+        XCTAssertTrue(prep.contains("tabs.makeOffscreenCaptureView(size: size, sourceTab: sourceTab)"))
         XCTAssertTrue(prep.contains("BrowserCapturePlan.looksLikeLoginRedirect(source: sourceURL, final: finalURL)"))
         XCTAssertTrue(prep.contains("离屏截图页面未能加载任何内容"))
         XCTAssertTrue(prep.contains("var commitsAtHide = captureView.commits"))

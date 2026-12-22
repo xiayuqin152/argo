@@ -26,16 +26,21 @@ func TestSpellings(t *testing.T) {
 	}
 	realU := filepath.Join(realBase, "srvdata", "u")
 	for _, tc := range []struct {
-		in   string
-		want []string
+		in       string
+		want     []string
+		complete bool
 	}{
-		{filepath.Join(alias, "repo"), []string{filepath.Join(alias, "repo"), filepath.Join(realU, "repo")}},
-		{filepath.Join(alias, "wt", "gone"), []string{filepath.Join(alias, "wt", "gone"), filepath.Join(realU, "wt", "gone")}},
-		{filepath.Join(realU, "repo") + "/", []string{filepath.Join(realU, "repo")}},
-		{filepath.Join(realU, "gone"), []string{filepath.Join(realU, "gone")}},
+		{filepath.Join(alias, "repo"), []string{filepath.Join(alias, "repo"), filepath.Join(realU, "repo")}, true},
+		{filepath.Join(alias, "wt", "gone"), []string{filepath.Join(alias, "wt", "gone"), filepath.Join(realU, "wt", "gone")}, false},
+		{filepath.Join(realU, "repo") + "/", []string{filepath.Join(realU, "repo")}, true},
+		{filepath.Join(realU, "gone"), []string{filepath.Join(realU, "gone")}, false},
 	} {
 		if got := Spellings(tc.in); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("Spellings(%s) = %v, want %v", tc.in, got, tc.want)
+		}
+		want := tc.want[len(tc.want)-1]
+		if got, complete := CanonicalWithStatus(tc.in); got != want || complete != tc.complete {
+			t.Errorf("CanonicalWithStatus(%s) = (%q, %t), want (%q, %t)", tc.in, got, complete, want, tc.complete)
 		}
 	}
 }

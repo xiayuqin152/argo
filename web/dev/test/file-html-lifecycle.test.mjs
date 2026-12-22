@@ -25,7 +25,7 @@ test('HTML auto-refresh preserves the loaded iframe when its status note expires
   await prepare(await readHTML(f));
   f.reads.find(r => r.kind === 'stat').resolve({ mtime: 1, size: 15 });
   await flush();
-  const first = frame(p), firstURL = first.getAttribute('src');
+  const first = frame(p);
   p.checkChanged();
   f.reads.filter(r => r.kind === 'stat').at(-1).resolve({ mtime: 2, size: 20 });
   await flush();
@@ -35,7 +35,7 @@ test('HTML auto-refresh preserves the loaded iframe when its status note expires
   const refreshed = frame(p);
   assert.ok(refreshed);
   assert.notEqual(refreshed, first, 'changed disk content gets a fresh document');
-  assert.deepEqual(f.revoked, [firstURL]);
+  assert.equal(refreshed.getAttribute('srcdoc'), '<h1>New report</h1>');
 
   f.tick(4000);
   assert.doesNotMatch(p.statusEl.textContent, /文件已更新，已重新加载/);
@@ -45,7 +45,7 @@ test('HTML auto-refresh preserves the loaded iframe when its status note expires
   assert.equal(frame(p), refreshed, 'status-only renders keep the same browsing context');
   assert.equal(previews(f).length, 2);
   assert.equal(downloads(f).length, 2);
-  assert.equal(f.urls.length, 2);
+  assert.equal(f.urls.length, 0);
 });
 
 test('HTML source switches cancel stale preparation and release each completed preview', async t => {
@@ -61,17 +61,18 @@ test('HTML source switches cancel stale preparation and release each completed p
 
   p.sourceButton.click();
   const current = previews(f).at(-1);
-  assert.notEqual(current, stale);
+  assert.ok(current !== stale, 'returning to preview must prepare a new frame');
+  assert.equal(downloads(f).length, 1, 'a read-only source uses the document already in memory');
   await prepare(current);
-  const url = frame(p).getAttribute('src');
+  assert.equal(frame(p).getAttribute('sandbox'), '');
   p.sourceButton.click();
   assert.equal(current.signal.aborted, true);
-  assert.deepEqual(f.revoked, [url]);
+  assert.equal(frame(p), null);
   p.sourceButton.click();
   await prepare(previews(f).at(-1));
-  const lastURL = frame(p).getAttribute('src');
+  const latest = previews(f).at(-1);
   p.dispose();
-  assert.deepEqual(f.revoked, [url, lastURL]);
+  assert.equal(latest.signal.aborted, true);
 });
 
 test('bounded source search reuses base DOM without retaining an HTML preview across mode changes', async t => {
@@ -79,36 +80,81 @@ test('bounded source search reuses base DOM without retaining an HTML preview ac
   t.after(() => p.dispose());
   const text = `<p>${'x'.repeat(2001)}</p>`;
   await prepare(await readHTML(f, text), text);
-  const first = frame(p), url = first.getAttribute('src');
+  const first = frame(p);
   p.sourceButton.click();
   const root = p.body.querySelector('.file-code'), code = p.body.querySelector('code');
   p.find.value = 'x'; p.render();
-  assert.equal(p.body.querySelector('.file-code'), root);
+  assert.ok(p.body.querySelector('.file-code') === root, 'reuse the read-only source');
   assert.equal(p.body.querySelectorAll('mark').length, 2000);
   assert.equal(p.statusEl.textContent, '共2001处，仅高亮前2000处');
   assert.equal(code.textContent, text);
   p.find.value = 'absent'; p.render();
-  assert.equal(p.body.querySelector('code'), code);
+  assert.ok(p.body.querySelector('code') === code, 'changing the search reuses the same node');
   assert.equal(code.textContent, text);
   assert.equal(p.body.querySelectorAll('mark').length, 0);
   p.sourceButton.click();
   assert.equal(p.plainView, null);
   await prepare(previews(f).at(-1), text);
-  const second = frame(p), nextURL = second.getAttribute('src');
+  const second = frame(p);
   assert.notEqual(second, first);
   p.render();
-  assert.equal(frame(p), second);
-  assert.deepEqual(f.revoked, [url]);
+  assert.ok(frame(p) === second);
+  assert.equal(second.getAttribute('srcdoc'), text);
   p.sourceButton.click();
-  assert.notEqual(p.body.querySelector('.file-code'), root);
+  assert.ok(p.body.querySelector('.file-code') !== root);
   p.find.value = 'x'; p.render();
   assert.equal(p.body.querySelectorAll('mark').length, 2000);
   assert.equal(p.statusEl.textContent, '共2001处，仅高亮前2000处');
   assert.equal(p.body.querySelector('code').textContent, text);
-  assert.deepEqual(f.revoked, [url, nextURL]);
+  assert.equal(frame(p), null);
 });
 
-test('HTML reload and disposal retire pending preparation without creating stale URLs', async t => {
+test('toggling while a new read is pending never reuses the previous HTML', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  await prepare(await readHTML(f));
+  const reload = p.load();
+  p.sourceButton.click();
+  p.sourceButton.click();
+  assert.equal(frame(p), null);
+  assert.equal(previews(f).length, 1);
+  const next = await readHTML(f, '<main>Next</main>');
+  await reload;
+  assert.equal(next.text, '<main>Next</main>');
+  await prepare(next, next.text);
+  assert.equal(frame(p).getAttribute('srcdoc'), next.text);
+});
+
+test('switching to source during download reads the current document only once', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  p.sourceButton.click();
+  await readHTML(f, '<main>Once</main>');
+  assert.equal(previews(f).length, 0);
+  assert.equal(downloads(f).length, 1);
+  assert.equal(p.body.querySelector('code').textContent, '<main>Once</main>');
+  p.sourceButton.click();
+  assert.equal(previews(f)[0].text, '<main>Once</main>');
+});
+
+test('an old text response cannot replace a preview the reader returned to', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  await prepare(await readHTML(f));
+  let fail;
+  p.readText = () => new Promise((resolve, reject) => { fail = reject; });
+  p.sourceButton.click();
+  p.sourceButton.click();
+  await prepare(previews(f).at(-1));
+  const expected = frame(p);
+  assert.ok(expected);
+  fail(Object.assign(new Error('read only'), { status: 403 }));
+  await flush();
+  assert.ok(frame(p) === expected, 'keep the selected preview visible');
+  assert.equal(downloads(f).length, 1);
+});
+
+test('HTML reload and disposal retire pending preparation without restoring a stale document', async t => {
   const f = await fixture({ realPanes: true }), p = openHTML(f);
   t.after(() => p.dispose());
   const stale = await readHTML(f);
@@ -117,10 +163,10 @@ test('HTML reload and disposal retire pending preparation without creating stale
   const current = await readHTML(f, '<h1>Latest</h1>');
   assert.equal(await loading, true);
   await prepare(stale);
-  assert.equal(f.urls.length, 0);
+  assert.equal(frame(p), null);
   await prepare(current, '<h1>Latest</h1>');
-  const url = frame(p).getAttribute('src');
-  assert.equal(await f.urls[0].blob.text(), '<h1>Latest</h1>');
+  const latest = frame(p);
+  assert.equal(latest.getAttribute('srcdoc'), '<h1>Latest</h1>');
 
   const lastLoad = p.load();
   const disposed = await readHTML(f);
@@ -128,6 +174,54 @@ test('HTML reload and disposal retire pending preparation without creating stale
   p.dispose();
   assert.equal(disposed.signal.aborted, true);
   await prepare(disposed);
-  assert.equal(f.urls.length, 1);
-  assert.deepEqual(f.revoked, [url]);
+  assert.equal(frame(p), null);
+  assert.equal(f.urls.length, 0);
+});
+
+test('HTML renders a complete long last line and keeps a UTF-8 aligned source prefix', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  const head = '<!doctype html>\n<main>';
+  const prefix = head + 'A'.repeat((1 << 20) - head.length - 1);
+  const text = prefix + '结尾</main>';
+  const preview = await readHTML(f, text);
+  assert.equal(preview.text, text);
+  await prepare(preview, text);
+  assert.equal(frame(p).getAttribute('srcdoc'), text);
+  assert.doesNotMatch(p.statusEl.textContent, /开头/);
+  p.sourceButton.click();
+  assert.equal(p.text, prefix);
+  assert.match(p.statusEl.textContent, /开头/);
+  p.sourceButton.click();
+  assert.equal(previews(f).at(-1).text, text);
+  assert.equal(downloads(f).length, 1);
+});
+
+test('HTML preview preserves content after 10,000 lines while source view stays bounded', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  const text = '<br>\n'.repeat(10000) + '<footer>Done</footer>';
+  const preview = await readHTML(f, text);
+  assert.equal(preview.text, text);
+  await prepare(preview, text);
+  assert.equal(p.loadedLines.lines.length, 10000);
+  assert.doesNotMatch(p.statusEl.textContent, /开头/);
+});
+
+test('an oversized HTML response offers source and download instead of parsing a cut document', async t => {
+  const f = await fixture({ realPanes: true }), p = openHTML(f);
+  t.after(() => p.dispose());
+  const request = downloads(f).at(-1);
+  assert.equal(request.init.headers.Range, 'bytes=0-20971519');
+  const bytes = new TextEncoder().encode('<style>\nbody{');
+  const headers = new Headers({ 'Content-Range': `bytes 0-${bytes.length - 1}/20971521` });
+  request.resolve({ ok: true, headers, arrayBuffer: async () => bytes.buffer });
+  await flush();
+  assert.equal(previews(f).length, 0);
+  assert.equal(frame(p), null);
+  assert.match(p.statusEl.textContent, /20 MiB/);
+  assert.match(p.body.textContent, /下载/);
+  p.sourceButton.click();
+  assert.equal(p.text, '<style>\nbody{');
+  assert.match(p.statusEl.textContent, /开头/);
 });

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
-	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -53,7 +52,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := openDownload(real, owned)
 	if err != nil {
-		fail(w, err)
+		failText(w, err)
 		return
 	}
 	defer f.Close()
@@ -71,9 +70,11 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cache-Control", "private, no-store")
-	// SectionReader pins the response length: a growing log cannot bypass
-	// the size limit. ServeContent also supports HEAD and bounded ranges.
-	http.ServeContent(w, r, st.Name(), st.ModTime(), io.NewSectionReader(f, 0, st.Size()))
+	w.Header().Set("X-Loom-File-Stamp", previewStamp(st))
+	// Pin the length so a growing file cannot bypass the limit. A replacement
+	// can share the same HTTP date, so don't validate cached bytes or ranges
+	// with the file's modification time.
+	artifact.ServeContent(w, r, st.Name(), f, st.Size())
 }
 
 func (s *Server) downloadPath(ws workspace.Workspace, path, terminal string) (string, bool, error) {
@@ -140,6 +141,7 @@ func (s *Server) downloadPathFor(ws workspace.Workspace, path, terminal string, 
 	if err != nil {
 		return "", false, err
 	}
+	info = s.resolveExternalTerminal(info, ws.ID)
 	scope, err := artifact.NewScope(ws, &info, func(p string) (bool, error) {
 		ok, err := s.PTY.FileInRecentOutput(terminal, p)
 		if !ok && err == nil && dir {
@@ -174,9 +176,18 @@ func openDownload(real string, allowLinks bool) (*os.File, error) {
 		f.Close()
 		return nil, workspace.ErrForbidden
 	}
-	if st.Sys().(*syscall.Stat_t).Nlink != 1 && !allowLinks {
+	links := st.Sys().(*syscall.Stat_t).Nlink
+	if links != 1 && !allowLinks {
 		f.Close()
 		return nil, fmt.Errorf("%w: 工作区外（临时目录）的文件不允许有多个硬链接", workspace.ErrForbidden)
+	}
+	// installLinkedText edits the inode in place. Keep its aliases on one
+	// revision until Close, including across streamed download chunks.
+	if links > 1 {
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("无法锁定文件，请稍后读取：%w", err)
+		}
 	}
 	return f, nil
 }

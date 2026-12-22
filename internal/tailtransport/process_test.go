@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"loom/internal/control"
 )
 
 func fakeHelper(t *testing.T, body string) string {
@@ -92,9 +98,58 @@ func TestChildOwnsOnlyItsProcessAndStdin(t *testing.T) {
 	default:
 	}
 }
+func TestManagerSendsGatewayListenerToHelper(t *testing.T) {
+	for _, tt := range []struct {
+		ip       string
+		wantFlag string
+	}{
+		{"::1", "true"},
+		{"127.0.0.1", ""},
+		{"::ffff:127.0.0.1", ""},
+		{"::", ""},
+		{"2001:db8::1", ""},
+	} {
+		t.Run(tt.ip, func(t *testing.T) {
+			dir := t.TempDir()
+			m := New(dir, &net.TCPAddr{IP: net.ParseIP(tt.ip), Port: 4321})
+			defer m.Close()
+			exe := fakeHelper(t, `IFS= read -r config
+printf '%s\n' "$config" > "${0%/*}/config.json"
+printf '%s\n' '{"address":"fixture-relay"}'
+while read line; do :; done
+`)
+			m.helper = func(string) (string, error) { return exe, nil }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := m.start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(fields["ipv6Loopback"]); got != tt.wantFlag {
+				t.Fatalf("IPv6 loopback flag = %q, want %q", got, tt.wantFlag)
+			}
+			var cfg Config
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Mode != "serve" || cfg.Port != 4321 || cfg.KeyFile != filepath.Join(dir, "tailcat", "identity.json") {
+				t.Fatalf("unexpected serve config: %+v", cfg)
+			}
+		})
+	}
+}
+
 func TestManagerSavedIntentAndRedactedStatus(t *testing.T) {
 	dir := t.TempDir()
-	m := New(dir, 4321)
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}
+	m := New(dir, addr)
 	defer m.Close()
 	exe := fakeHelper(t, "read config\nprintf '%s\\n' '{\"address\":\"tcPRIVATE_PSK_must_not_leak\"}'\nwhile read line; do :; done\n")
 	m.helper = func(string) (string, error) { return exe, nil }
@@ -109,7 +164,7 @@ func TestManagerSavedIntentAndRedactedStatus(t *testing.T) {
 		t.Fatalf("status %s", data)
 	}
 	m.Close()
-	n := New(dir, 4321)
+	n := New(dir, addr)
 	n.helper = m.helper
 	defer n.Close()
 	n.StartSaved()
@@ -137,5 +192,136 @@ func TestCodeEnvelope(t *testing.T) {
 	var got Code
 	if err = json.Unmarshal(b, &got); err != nil || got != c {
 		t.Fatal("envelope round trip")
+	}
+}
+
+func waitForPIDFile(t *testing.T, path string, within time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+			if perr == nil && pid > 0 {
+				t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+				return pid
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for helper pid file %s", path)
+	return 0
+}
+
+func waitForProcessGone(t *testing.T, pid int, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("helper process %d still alive after %v", pid, within)
+}
+
+func TestManagerCloseCancelsBlockedStartSaved(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "helper.pid")
+	m := New(dir, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321})
+	if err := os.MkdirAll(m.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.dir, "enabled"), []byte("enabled\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exe := fakeHelper(t, fmt.Sprintf("IFS= read -r config\nprintf '%%d\\n' \"$$\" > %q.tmp && mv %q.tmp %q\nexec sleep 60\n", pidFile, pidFile, pidFile))
+	m.helper = func(string) (string, error) { return exe, nil }
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.StartSaved()
+	}()
+	pid := waitForPIDFile(t, pidFile, 2*time.Second)
+
+	start := time.Now()
+	m.Close()
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("Close blocked for %v while StartSaved was waiting for readiness, want < 3s", elapsed)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StartSaved did not return after Manager.Close")
+	}
+	waitForProcessGone(t, pid, time.Second)
+}
+
+func TestManagerCloseCancelsBlockedEnableRPC(t *testing.T) {
+	ctlState, err := os.MkdirTemp("", "tc-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(ctlState) })
+	t.Setenv("XDG_STATE_HOME", ctlState)
+
+	sock, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := control.NewServer()
+	if err := ctl.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctl.Close() })
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "helper.pid")
+	m := New(dir, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321})
+	exe := fakeHelper(t, fmt.Sprintf("IFS= read -r config\nprintf '%%d\\n' \"$$\" > %q.tmp && mv %q.tmp %q\nexec sleep 60\n", pidFile, pidFile, pidFile))
+	m.helper = func(string) (string, error) { return exe, nil }
+	m.Register(ctl)
+
+	callErr := make(chan error, 1)
+	go func() {
+		var st Status
+		callErr <- control.Call(context.Background(), "gateway.tailcat", map[string]string{"action": "enable"}, &st)
+	}()
+	pid := waitForPIDFile(t, pidFile, 2*time.Second)
+
+	start := time.Now()
+	m.Close()
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("Close blocked for %v while gateway.tailcat enable was waiting for readiness, want < 3s", elapsed)
+	}
+	select {
+	case err := <-callErr:
+		if err == nil {
+			t.Fatal("gateway.tailcat enable succeeded despite Manager.Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("gateway.tailcat enable RPC did not return after Manager.Close")
+	}
+	if _, err := os.Stat(filepath.Join(m.dir, "enabled")); !os.IsNotExist(err) {
+		t.Fatalf("enabled marker should not exist after canceled enable: %v", err)
+	}
+	waitForProcessGone(t, pid, time.Second)
+
+	// Calling StartSaved after Close must not spawn the helper.
+	called := false
+	m.helper = func(string) (string, error) {
+		called = true
+		return exe, nil
+	}
+	if err := os.MkdirAll(m.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.dir, "enabled"), []byte("enabled\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.StartSaved()
+	if called {
+		t.Fatal("StartSaved spawned helper after Manager.Close")
 	}
 }

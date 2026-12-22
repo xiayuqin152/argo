@@ -1,13 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,17 +120,23 @@ func TestPlanContinueGivesWayToQueuedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.mu.Lock()
-	q.doc = queueDoc{Items: []queueItem{}, SubmittedAt: time.Now(), SubmittedRev: "rev-1"}
+	q.doc = queueDoc{Items: []queueItem{}, SubmittedAt: time.Now()}
 	q.mu.Unlock()
 	c.handleDone("ws1", "runq")
 	if len(*writes) != 0 {
 		t.Fatalf("「继续」 written after a just-delivered message: %q", *writes)
 	}
-	// Once the Agent worked on it (a new revision), the next stop continues.
-	// (The write itself checks again under the queue's lock:
-	// TestDeliverUserFirstGivesWayUnderTheQueueLock.)
+	// A revision without fresh completion evidence must not release the queue.
 	team.Revision = "rev-2"
 	continueTeamView = func(*Server, string, string) (teamView, error) { return team, nil }
+	c.handleDone("ws1", "runq")
+	if len(*writes) != 0 {
+		t.Fatal("unrelated revision triggered continuation")
+	}
+	// A completed turn can fall between polls, leaving StateStartedAt unchanged.
+	// (The write itself checks again under the queue's lock:
+	// TestDeliverUserFirstGivesWayUnderTheQueueLock.)
+	team.evidenceAt = time.Now().UTC()
 	c.handleDone("ws1", "runq")
 	e.s.queue.release("runq", q)
 	if len(*writes) != 1 || !strings.Contains((*writes)[0], notMyStop) {
@@ -172,7 +179,7 @@ func TestPlanContinueCannotInterleaveWithTheQueue(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	q.doc.Items = []queueItem{}
-	q.doc.SubmittedAt, q.doc.SubmittedRev = time.Now(), "rev-1"
+	q.doc.SubmittedAt = time.Now()
 	q.mu.Unlock()
 	<-done
 	if len(*writes) != 0 {
@@ -282,10 +289,8 @@ func TestInterruptAndSend(t *testing.T) {
 	// The fake CLI: busy until it reads Esc; then its interrupted turn ends
 	// (done at once) and the prompt comes back a little later.
 	var escAt time.Time
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	gapDone := false
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		b, _ := os.ReadFile(log)
 		if !strings.Contains(string(b), "\x1b") {
 			return busy, nil
@@ -307,7 +312,7 @@ func TestInterruptAndSend(t *testing.T) {
 			return busy, nil
 		}
 		return idleScreen, nil
-	}
+	}))
 	post := func(body map[string]any) *httptest.ResponseRecorder {
 		t.Helper()
 		return e.do(http.MethodPost, "/api/agents/"+run+"/queue", body, bearer)
@@ -402,25 +407,22 @@ func TestQueueWaitsForTheUsersDraft(t *testing.T) {
 	t.Setenv("LOOM_LAUNCH_ID", launch)
 	hook := func(name string) { sendHook(t, map[string]any{"hook_event_name": name, "session_id": session}) }
 	draft := ptyd.Screen{Lines: []string{"", "❯ 我还没写完"}, CursorX: 10, CursorY: 1}
-	var screensMu sync.Mutex
-	var screens []ptyd.Screen // what the CLI shows at each look; the last one repeats
-	setScreens := func(next ...ptyd.Screen) {
-		screensMu.Lock()
-		screens = next
-		screensMu.Unlock()
-	}
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-		screensMu.Lock()
-		s := screens[0]
-		if len(screens) > 1 {
-			screens = screens[1:]
+	var screen atomic.Value
+	screen.Store(draft)
+	send := queueWriteAgentInput
+	t.Cleanup(func() { queueWriteAgentInput = send })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+		return screen.Load().(ptyd.Screen), nil
+	}))
+	// A draft can appear after the first paste, regardless of how many
+	// checks the daemon handshake needed before writing it.
+	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+		err := send(s, ctx, info, data, user, check)
+		if err == nil && string(data) == ps+"A"+pe {
+			screen.Store(draft)
 		}
-		screensMu.Unlock()
-		return s, nil
+		return err
 	}
-	setScreens(draft)
 
 	hook("UserPromptSubmit")
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Working })
@@ -431,17 +433,17 @@ func TestQueueWaitsForTheUsersDraft(t *testing.T) {
 	if v := getQueue(t, e, run); len(v.Items) != 1 || !strings.Contains(v.Hold, "还没发出") {
 		t.Fatalf("hold with a draft: %+v", v)
 	}
-	setScreens(idleScreen)
+	screen.Store(idleScreen)
 	waitLog(t, log, ps+"排队的消息"+pe+"\r")
 
 	// Two paste-only messages: the user starts typing after the first one.
 	hook("UserPromptSubmit")
 	hook("Stop")
 	waitCard(t, e, ws, run, func(c agentCard) bool { return c.State == state.Done })
-	setScreens(draft)
+	screen.Store(draft)
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "A", "when": "queue"}, nil)
 	e.api(http.MethodPost, "/api/agents/"+run+"/queue", map[string]any{"text": "B", "when": "queue"}, nil)
-	setScreens(idleScreen, draft)
+	screen.Store(idleScreen)
 	want := ps + "排队的消息" + pe + "\r" + ps + "A" + pe
 	waitLog(t, log, want)
 	stayLog(t, log, want, 300*time.Millisecond)
@@ -649,4 +651,3 @@ func TestComposerNotSentClassificationAndPreWriteRefusals(t *testing.T) {
 		t.Fatalf("writeError(maybeSent) unexpectedly set notSent: %s", rec2.Body.String())
 	}
 }
-

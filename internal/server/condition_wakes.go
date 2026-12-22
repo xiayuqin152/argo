@@ -48,7 +48,7 @@ type conditionRequest struct {
 
 func (s *Server) conditionIdentity(info ptyd.Info) terminalAgentIdentity {
 	if m := agentOf(info); m != nil {
-		if man, err := s.agents.manifest(m.Run); err == nil {
+		if man, err := s.agents.manifest(m.Run); err == nil && m.matchesLaunch(info.WS, man) {
 			return managedOrigin(man)
 		}
 	} else if u := s.unmanagedOf(info); u != nil {
@@ -75,20 +75,34 @@ func (s *Server) postConditionWake(w http.ResponseWriter, r *http.Request, text 
 		fail(w, err)
 		return
 	}
-	source = s.resolveExternalTerminal(source, "")
 	target, err := s.PTY.Get(p.Terminal)
-	if err == nil {
-		target = s.resolveExternalTerminal(target, source.WS)
+	if err != nil {
+		writeError(w, http.StatusForbidden, errors.New("条件目标必须是本主机同工作区的终端"))
+		return
 	}
-	if err != nil || target.WS != source.WS || source.WS == "" {
+	preferredWS := target.WS
+	if preferredWS == "" {
+		preferredWS = source.WS
+	}
+	if preferredWS == "" {
+		preferredWS = cliCallerFrom(r.Context()).Workspace
+	}
+	source = s.resolveExternalTerminal(source, preferredWS)
+	target = s.resolveExternalTerminal(target, source.WS)
+	if target.WS != source.WS || source.WS == "" {
 		writeError(w, http.StatusForbidden, errors.New("条件目标必须是本主机同工作区的终端"))
 		return
 	}
 	var origin terminalAgentIdentity
+	var destination deliveryDestination
 	if m := agentOf(source); m != nil {
-		origin, err = s.captureManagedOrigin(m.Run)
+		origin, err = s.captureManagedTerminalOrigin(source, m)
 	} else {
-		origin, err = s.captureTerminalOrigin(source.ID, cliCallerFrom(r.Context()).Peer)
+		var u *terminalUnmanaged
+		u, destination, err = s.captureTerminalUnmanaged(source.ID, cliCallerFrom(r.Context()).Peer)
+		if err == nil {
+			origin = u.identity
+		}
 	}
 	if err != nil {
 		fail(w, err)
@@ -108,7 +122,7 @@ func (s *Server) postConditionWake(w http.ResponseWriter, r *http.Request, text 
 			return
 		}
 	}
-	it, err := s.wakes.addCondition(source.ID, origin, text, c, now)
+	it, err := s.wakes.addCondition(source.ID, origin, destination, text, c, now)
 	if err != nil {
 		queueFail(w, err)
 		return
@@ -122,7 +136,7 @@ func conditionPending(it terminalWake) bool {
 
 // Lock order: wake.writeMu -> run queue.mu. Ordinary queue additions only
 // read wake.mu, so concurrent timed/conditional additions share one budget.
-func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, text string, c wakeCondition, now time.Time) (terminalWake, error) {
+func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, destination deliveryDestination, text string, c wakeCondition, now time.Time) (terminalWake, error) {
 	text, err := checkQueueText(text)
 	if err != nil {
 		return terminalWake{}, err
@@ -161,7 +175,7 @@ func (h *terminalWakes) addCondition(id string, origin terminalAgentIdentity, te
 	if n >= agentPendingMax {
 		return terminalWake{}, invalid("Agent 待发消息最多 %d 条", agentPendingMax)
 	}
-	it := terminalWake{ID: "cw-" + queueID(), Terminal: id, Origin: origin, Text: text, Source: conditionSource, CreatedAt: now, Status: "observing", Condition: c}
+	it := terminalWake{ID: "cw-" + queueID(), Terminal: id, Origin: origin, Destination: destination, Text: text, Source: conditionSource, CreatedAt: now, Status: "observing", Condition: c}
 	it.Condition.Content = conditionContent(it)
 	if err := h.save(append(items, it), now); err != nil {
 		return terminalWake{}, err
@@ -187,22 +201,28 @@ func (h *terminalWakes) conditionCount(run string) int {
 
 // Source can be busy, but its terminal/workspace/native identity must remain
 // the one that created the wait. Target replacement ends observation too.
-func (s *Server) conditionSource(it terminalWake, ready bool) error {
-	if it.Condition.Content != conditionContent(it) {
+func (s *Server) conditionSource(it *terminalWake) error {
+	if it.Condition.Content != conditionContent(*it) {
 		return errConditionContent
 	}
 	info, err := s.PTY.Get(it.Terminal)
-	if err != nil || !info.Alive {
+	if err != nil {
+		if ptyd.NotFound(err) {
+			return errWakeClosed
+		}
+		return errHeld{"终端服务暂时不可用，条件结果继续等待"}
+	}
+	if !info.Alive {
 		return errWakeClosed
 	}
 	info = s.resolveExternalTerminal(info, it.Condition.Workspace)
-	if info.WS != it.Condition.Workspace || !it.Origin.Matches(s.conditionIdentity(info)) {
+	if info.WS != it.Condition.Workspace {
 		return errWakeOrigin
 	}
-	if !ready {
-		return nil
-	}
 	if m := agentOf(info); m != nil {
+		if !it.Origin.Matches(s.conditionIdentity(info)) {
+			return errWakeOrigin
+		}
 		v, err := s.agents.team(m.Run, info.ID)
 		if err != nil {
 			return err
@@ -222,8 +242,15 @@ func (s *Server) conditionSource(it terminalWake, ready bool) error {
 		if held || why != "" {
 			return errHeld{"先处理源 Agent 已有的消息或打断，条件结果继续等待"}
 		}
-	} else if u := s.unmanagedOf(info); u == nil || u.State != "done" || u.Ask != nil {
-		return errHeld{"源 Agent 正忙或在等你，条件结果继续等待"}
+	} else {
+		u, native := s.readUnmanagedTerminal(context.Background(), info)
+		body := terminalInput{origin: it.Origin, destination: &it.Destination}
+		if !body.matchesUnmanaged(u, native) {
+			return errWakeOrigin
+		}
+		if u.State != string(state.Done) || u.Ask != nil {
+			return errHeld{"源 Agent 正忙或在等你，条件结果继续等待"}
+		}
 	}
 	if !s.composerIdle(info.ID, model.Profile{Engine: it.Origin.Engine}) {
 		return errHeld{"源 Agent 输入框有内容或对话框，条件结果继续等待"}
@@ -233,6 +260,8 @@ func (s *Server) conditionSource(it terminalWake, ready bool) error {
 
 func conditionResolved(it *terminalWake, outcome string, now time.Time) {
 	it.Condition.Outcome, it.Condition.ResolvedAt = outcome, now.UTC()
+	it.Condition.Context = ""
+	it.Condition.Content = conditionContent(*it)
 	it.Status, it.NotBefore, it.Reason = "pending", now.UTC(), ""
 }
 
@@ -268,6 +297,7 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 		alive    bool
 		ws       string
 		identity terminalAgentIdentity
+		err      error
 	}
 	type observedTarget struct {
 		info           ptyd.Info
@@ -304,7 +334,9 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 		}
 		if _, ok := sources[sk]; !ok {
 			var sp sourceProbe
-			if info, err := h.s.PTY.Get(sk.terminal); err == nil && info.Alive {
+			if info, err := h.s.PTY.Get(sk.terminal); err != nil {
+				sp.err = err
+			} else if info.Alive {
 				info = h.s.resolveExternalTerminal(info, sk.workspace)
 				sp = sourceProbe{
 					alive:    true,
@@ -450,6 +482,10 @@ func (h *terminalWakes) advanceConditions(now time.Time) []terminalWake {
 				continue
 			}
 			switch {
+			case sp.err != nil && !ptyd.NotFound(sp.err):
+				if it.Status == "observing" && !now.Before(it.Condition.Deadline) {
+					conditionResolved(it, "timeout", now)
+				}
 			case !sourceValid(sp, *it):
 				it.Status, it.FinishedAt, it.Reason = "discarded", now.UTC(), errWakeOrigin.Error()
 			case it.Status != "observing":
@@ -535,11 +571,12 @@ func conditionMessage(it terminalWake) string {
 // unmanaged idle/deadlines. No per-wake goroutine and no shell execution.
 type conditionHub struct {
 	s      *Server
+	pty    *ptyd.Client
 	kickCh chan struct{}
 }
 
 func newConditionHub(s *Server) *conditionHub {
-	return &conditionHub{s: s, kickCh: make(chan struct{}, 1)}
+	return &conditionHub{s: s, pty: s.PTY, kickCh: make(chan struct{}, 1)}
 }
 func (c *conditionHub) kick() {
 	select {
@@ -587,7 +624,7 @@ func (c *conditionHub) loop() {
 				next = at
 			}
 		}
-		wantPTY := observing || (c.s.PTY != nil && c.s.PTY.SupportsDocEvents())
+		wantPTY := c.pty != nil && (observing || c.pty.SupportsDocEvents())
 		if wantPTY && stopPTY == nil {
 			now := time.Now()
 			if !subRetryAfter.IsZero() && now.Before(subRetryAfter) {
@@ -596,7 +633,7 @@ func (c *conditionHub) loop() {
 				}
 			} else {
 				ctx, cancel := context.WithCancel(c.s.ctx)
-				ch, err := c.s.PTY.Subscribe(ctx)
+				ch, err := c.pty.Subscribe(ctx)
 				if err != nil {
 					cancel()
 					if observing {
@@ -655,6 +692,9 @@ func (c *conditionHub) loop() {
 				if ev.Type == "title" && ev.Source == "herdr-app" {
 					c.s.applyHerdrAppTitleEvent(ev)
 					continue
+				}
+				if ev.Type == "removed" && ev.ID != "" {
+					c.s.onTerminalRemoved(ev.ID)
 				}
 				if (ev.Type == "agent-released" || ev.Type == "agent-attached") && c.s.agents != nil {
 					c.s.agents.wakeSoon()

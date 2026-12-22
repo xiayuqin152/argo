@@ -56,7 +56,7 @@ export function createImeGuard({ schedule = frame } = {}) {
       return false;
     },
     onKeyUp(e) {
-      if (e?.key === 'Process' && e.keyCode === 229) { pending = null; return; }
+      if (e?.key === 'Process' && e.keyCode === 229 && (e.shiftKey || (e.code !== 'Enter' && e.code !== 'NumpadEnter'))) { pending = null; return; }
       const token = pending;
       if (!token) return;
       schedule(() => { if (pending === token) pending = null; });

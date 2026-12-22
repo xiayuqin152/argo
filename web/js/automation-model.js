@@ -128,5 +128,9 @@ export function handoffCache({ on, get, put }) {
       try { const answer = await put(pane.id, seq, value); remember(pane.id, answer); return answer; }
       catch (e) { if (prev) states.set(pane.id, prev); else states.delete(pane.id); throw e; }
     },
+    delete(id) {
+      states.delete(id);
+      changes.delete(id);
+    },
   };
 }

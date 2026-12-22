@@ -26,6 +26,9 @@ export function h(sel, attrs, ...kids) {
     for (const k in attrs) {
       if (!Object.hasOwn(attrs, k)) continue;
       const v = attrs[k];
+      // draggable is enumerated. An empty attribute uses the default
+      // (off for file rows and on for images), reversing both intentions.
+      if (k === 'draggable' && typeof v === 'boolean') { el.draggable = v; continue; }
       if (v === undefined || v === null || v === false) continue;
       if (k === 'key') el._key = String(v);
       else if (k.startsWith('on') && typeof v === 'function') listen(el, k.slice(2).toLowerCase(), v);
@@ -783,6 +786,13 @@ const P = {
   filter: '<path d="M4 5h16l-6.2 7.4v5.3l-3.6 1.9v-7.2z"/>',
   git: '<circle cx="6" cy="6" r="2.4"/><circle cx="6" cy="18" r="2.4"/><circle cx="18" cy="8" r="2.4"/><path d="M6 8.4v7.2M18 10.4c0 4-4 4.6-9.8 6.4"/>',
   branch: '<circle cx="6" cy="5.5" r="2.2"/><circle cx="6" cy="18.5" r="2.2"/><circle cx="18" cy="7" r="2.2"/><path d="M6 7.7v8.6M18 9.2c0 4.2-5 4.6-10.4 7.6"/>',
+  paperclip: '<path d="M20.5 11 11 20.5a6 6 0 0 1-8.5-8.5l10-10a4 4 0 1 1 5.7 5.7l-10 10a2 2 0 1 1-2.8-2.8l9-9"/>',
+  tune: '<path d="M3 5h5m4 0h9M3 12h10m4 0h4M3 19h3m4 0h11"/><circle cx="10" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="19" r="2"/>',
+  signal: '<circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M7.7 7.7a6 6 0 0 0 0 8.6m8.6-8.6a6 6 0 0 1 0 8.6M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>',
+  shield: '<path d="M12 2 3.5 5.5v6Q4 18 12 22q8-4 8.5-10.5v-6Z"/><path d="M12 7v5m0 4h.01"/>',
+  meter: '<path d="M3 18a10 10 0 1 1 18 0M12 14l5-6"/><circle cx="12" cy="14" r="1.5"/>',
+  stopwatch: '<circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 4V2m6 5 1.5-1.5M12 14l3-3"/>',
+  arrowUp: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
   agents: '<rect x="4" y="7" width="16" height="12" rx="3.5"/><path d="M12 7V3.8"/><circle cx="12" cy="3.4" r=".9"/><path d="M9 12.5v1.5M15 12.5v1.5M2 12v3M22 12v3"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -794,6 +804,7 @@ const P = {
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
   folderOpen: '<path d="M3.5 17V7.5a2 2 0 0 1 2-2h3.6l2 2h6.4a2 2 0 0 1 2 2v1"/><path d="M3.5 17l2.3-5.4a1.6 1.6 0 0 1 1.5-1h12.4a1 1 0 0 1 .9 1.4L18.4 17.8a1.8 1.8 0 0 1-1.7 1.2H5.3a1.8 1.8 0 0 1-1.8-2z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  layers: '<path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/>',
@@ -819,6 +830,7 @@ const P = {
   paste: '<path d="M9 4.5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-12a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="3" rx="1"/><path d="M9 11h6M9 15h4"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2.2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
   trash: '<path d="M4.5 7h15M10 11v6M14 11v6M6 7l1 12.2a2 2 0 0 0 2 1.8h6a2 2 0 0 0 2-1.8L18 7M9 7V4.5h6V7"/>',
+  compose: '<path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"/><path d="m9 15 1-4 8.2-8.2a2.1 2.1 0 0 1 3 3L13 14zM16.5 4.5l3 3"/>',
   edit: '<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/>',
   back: '<path d="m15 6-6 6 6 6"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1-1"/>',
@@ -843,41 +855,35 @@ const P = {
   open: '<path d="M14 4h6v6M20 4l-8.5 8.5"/><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/>',
   phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 5.5h3M11 18.5h2"/>',
   home: '<path d="M4 10.5 12 4l8 6.5"/><path d="M6.5 9.5V20h11V9.5"/>',
+  outline: '<path d="M9 6h11M9 12h8M9 18h11M4 6h.4M4 12h.4M4 18h.4"/>',
+  quote: '<path d="M5 12h5V5H4v7c0 3 0 5 4 7M15 12h5V5h-6v7c0 3 0 5 4 7"/>',
   recents: '<rect x="4.5" y="4.5" width="15" height="15" rx="2"/><path d="M9 4.5v15"/>',
   chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   server: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7 7.2h.01M7 16.8h.01"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
   keyboard: '<rect x="2.5" y="6" width="19" height="12.5" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/>',
 };
-const ICON_PROTOS = new Map();
-export function icon(name, cls = '') {
-  const key = P[name] ? name : 'dot';
-  let proto = ICON_PROTOS.get(key);
-  if (!proto && typeof document !== 'undefined') {
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    p.setAttribute('viewBox', '0 0 24 24');
-    p.setAttribute('aria-hidden', 'true');
-    p.innerHTML = P[key];
-    if (typeof p.cloneNode === 'function') {
-      ICON_PROTOS.set(key, p);
-      proto = p;
-    }
+const iconTemplates = new Map();
+function svgIcon(signature, paths, cls) {
+  let template = iconTemplates.get(signature);
+  if (!template) {
+    template = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    template.setAttribute('viewBox', '0 0 24 24');
+    template.setAttribute('aria-hidden', 'true');
+    template.innerHTML = paths;
+    if (template.cloneNode) iconTemplates.set(signature, template);
   }
-  const s = proto ? proto.cloneNode(true) : (() => {
-    const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    p.setAttribute('viewBox', '0 0 24 24');
-    p.setAttribute('aria-hidden', 'true');
-    p.innerHTML = P[key];
-    return p;
-  })();
-  s.setAttribute('class', 'i ' + cls);
-  s._childrenSignature = 'icon:' + key;
-  return s;
+  const svg = template.cloneNode ? template.cloneNode(true) : template;
+  svg.setAttribute('class', cls);
+  svg._childrenSignature = signature;
+  return svg;
 }
 
-// Agent CLI logos (from magpie, MIT; see vendor/icons/LICENSE), matched by
-// display name or command (clis.js). A CLI of another engine without its own
-// logo gets the terminal icon; an unknown one the Claude Code logo.
+export function icon(name, cls = '') {
+  const key = Object.hasOwn(P, name) ? name : 'dot';
+  return svgIcon('icon:' + key, P[key], 'i ' + cls);
+}
+
 const LABELS = {
   claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode',
   'cursor-agent': 'Cursor CLI', amp: 'Amp', qwen: 'Qwen Code', copilot: 'GitHub Copilot CLI',
@@ -885,41 +891,12 @@ const LABELS = {
   'kiro-cli': 'Kiro CLI', agy: 'Antigravity',
 };
 export const cliLabel = (name) => LABELS[name] || name;
-const BRAND_PROTOS = new Map();
 export function cliLogo(name, engine = '') {
-  const file = cliIcon(name) || (engine === 'codex' ? 'codex-color' : engine === 'other' ? '' : 'claudecode-color');
-  if (!file) return icon('terminal', 'logo');
-  if (CLI_BRAND_PATHS[file]) {
-    let proto = BRAND_PROTOS.get(file);
-    if (!proto && typeof document !== 'undefined') {
-      const p = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      p.setAttribute('viewBox', '0 0 24 24');
-      p.setAttribute('class', 'logo cli-brand');
-      p.setAttribute('aria-hidden', 'true');
-      p.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
-      p.innerHTML = CLI_BRAND_PATHS[file];
-      if (typeof p.cloneNode === 'function') {
-        BRAND_PROTOS.set(file, p);
-        proto = p;
-      }
-    }
-    if (proto) {
-      const clone = proto.cloneNode(true);
-      clone._childrenSignature = 'brand:' + file;
-      return clone;
-    }
-    const logo = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    logo.setAttribute('viewBox', '0 0 24 24');
-    logo.setAttribute('class', 'logo cli-brand');
-    logo.setAttribute('aria-hidden', 'true');
-    logo.dataset.cli = file === 'codex-color' ? 'codex' : 'claude';
-    logo.innerHTML = CLI_BRAND_PATHS[file];
-    logo._childrenSignature = 'brand:' + file;
-    return logo;
-  }
-  const logo = h('img.logo', { src: asset(`/vendor/icons/${file}.svg`), alt: '', 'aria-hidden': 'true' });
-  logo.addEventListener('error', () => logo.replaceWith(icon('terminal', 'logo')), { once: true });
-  return logo;
+  const brand = cliIcon(name) || cliIcon(engine);
+  if (!brand) return icon('terminal', 'logo');
+  const svg = svgIcon('brand:' + brand, CLI_BRAND_PATHS[brand], 'logo cli-brand');
+  svg.dataset.cli = brand;
+  return svg;
 }
 
 // The URL a shipped file is requested at. loomd serves /js, /css and /vendor
@@ -948,7 +925,32 @@ export function ensureStylesheet(id, href) {
 }
 
 // ---------- paths ----------
-export const basename = (p) => p.replace(/\/+$/, '').split('/').pop();
+export const basename = (p) => String(p ?? '').replace(/\/+$/, '').split('/').pop();
+
+// Two worktrees for the same task often share a final directory name.
+// Prefer the repository label and qualify collisions with just enough path.
+export function fileRootLabels(paths, roots = []) {
+  if (paths.length < 2) return new Map(paths.map(path => [path, basename(path) || path]));
+  const byPath = new Map(roots.map(r => [r.path, r]));
+  const labels = new Map();
+  for (const path of paths) {
+    const root = byPath.get(path);
+    const suffix = root?.worktree && ' · ' + root.worktree;
+    const name = suffix && root.name?.endsWith(suffix) ? root.name.slice(0, -suffix.length) : '';
+    labels.set(path, name || basename(path) || path);
+  }
+  for (let depth = 2;; depth++) {
+    const seen = new Set(), clashes = new Set();
+    for (const name of labels.values()) {
+      if (seen.has(name)) clashes.add(name);
+      seen.add(name);
+    }
+    if (!clashes.size) return labels;
+    for (const [path, name] of labels) {
+      if (clashes.has(name)) labels.set(path, path.split('/').slice(-depth).join('/'));
+    }
+  }
+}
 export const dirname = (p) => { const s = p.replace(/\/+$/, ''); const i = s.lastIndexOf('/'); return i <= 0 ? '/' : s.slice(0, i); };
 export const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
 export function relPath(p, base) {

@@ -62,6 +62,12 @@ func newNotify(f *features, token string) (*notify.Service, error) {
 			}
 			return s.ObserveExternalSessions(ctx)
 		},
+		WorkspaceName: func(id string) string {
+			if s := f.srv.Load(); s != nil {
+				return s.WorkspaceName(id)
+			}
+			return ""
+		},
 		WorkspaceOf: func(path string) (string, string) {
 			s := f.srv.Load()
 			if s == nil {

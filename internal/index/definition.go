@@ -5,6 +5,7 @@ import (
 	"context"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -53,26 +54,14 @@ func identAtCursor(content []byte, line, column int) (cursorIdent, bool) {
 		return cursorIdent{}, false
 	}
 	i := byteOffsetOfColumn(l, column)
-	if i >= len(l) || !isIdentByte(l[i]) {
-		if i > 0 && i-1 < len(l) && isIdentByte(l[i-1]) {
-			i--
-		} else {
-			return cursorIdent{}, false
-		}
-	}
-	a, b := i, i
-	for a > 0 && isIdentByte(l[a-1]) {
-		a--
-	}
-	for b < len(l) && isIdentByte(l[b]) {
-		b++
-	}
-	for a < b && isDigit(l[a]) {
-		a++ // not an identifier start
-	}
-	if a == b {
+	// Scan both sides of the cursor by rune, keeping byte offsets for slicing.
+	a := len(bytes.TrimRightFunc(l[:i], IsIdentifierPart))
+	b := len(l) - len(bytes.TrimLeftFunc(l[i:], IsIdentifierPart))
+	first := bytes.IndexFunc(l[a:b], IsIdentifierStart)
+	if first < 0 {
 		return cursorIdent{}, false
 	}
+	a += first
 	id := cursorIdent{name: string(l[a:b]), start: lineStart + a, line: line, col: utf16Len(l[:a]) + 1}
 	id.scoped = b+1 < len(l) && l[b] == ':' && l[b+1] == ':'
 	if a > 0 && l[a-1] == '~' {
@@ -93,10 +82,7 @@ func identAtCursor(content []byte, line, column int) (cursorIdent, bool) {
 	if j < a {
 		// dotQ is the receiver identifier, or "." / "->" when the receiver is
 		// an expression; only a plain identifier can name a Go package.
-		k := j
-		for k > 0 && isIdentByte(l[k-1]) {
-			k--
-		}
+		k := len(bytes.TrimRightFunc(l[:j], IsIdentifierPart))
 		id.recv = string(l[k:j])
 		switch {
 		case l[j] == '-':
@@ -108,49 +94,82 @@ func identAtCursor(content []byte, line, column int) (cursorIdent, bool) {
 		}
 		return id, true
 	}
-	// "A::B::name".
-	var segs []string
+	// Keep the original slice for "A::B::name", even for long qualifiers.
 	for j >= 2 && l[j-1] == ':' && l[j-2] == ':' {
-		k := j - 2
-		e := k
-		for k > 0 && isIdentByte(l[k-1]) {
-			k--
-		}
+		e := j - 2
+		k := len(bytes.TrimRightFunc(l[:e], IsIdentifierPart))
 		if k == e {
 			break
 		}
-		segs = append([]string{string(l[k:e])}, segs...)
 		j = k
 	}
-	id.scopeQ = strings.Join(segs, "::")
+	if j < a {
+		id.scopeQ = string(l[j : a-2])
+	}
 	return id, true
 }
 
 type defCand struct {
-	root  int // index into snaps; -1 for the current buffer
-	file  *fileData
-	sym   *entry
-	tier  int
-	keys  [6]int
-	match Match
+	location
+	root string // empty for the current buffer, whose path is already absolute
+	keys [7]int
 }
 
-type rawDefCand struct {
-	root int
-	file *fileData
-	sym  *entry
+// Keep just the best eligible definitions even for very common names.
+// Inserting after equal candidates preserves traversal order.
+func (c defCand) insert(list []defCand, limit int, last *matchFile) []defCand {
+	before := func(i int) bool {
+		other := &list[i]
+		if cmp := slices.Compare(c.keys[:], other.keys[:]); cmp != 0 {
+			return cmp < 0
+		}
+		// Only overlapping prefixes need the full absolute path.
+		a, b := filepath.FromSlash(c.file.path), filepath.FromSlash(other.file.path)
+		if c.root != other.root {
+			if !strings.HasPrefix(c.root, other.root) && !strings.HasPrefix(other.root, c.root) {
+				return c.root < other.root
+			}
+			a, b = filepath.Join(c.root, a), filepath.Join(other.root, b)
+		}
+		if a != b {
+			return a < b
+		}
+		return c.sym.line < other.sym.line
+	}
+	if len(list) == limit && !before(len(list)-1) {
+		return list
+	}
+	if last.resolve != nil {
+		c.real = last.path(c.root, c.file)
+		if c.real == "" {
+			return list
+		}
+		for i, old := range list {
+			if c.same(old.location) {
+				if !before(i) {
+					return list
+				}
+				list = slices.Delete(list, i, i+1)
+				break
+			}
+		}
+	}
+	if len(list) == limit {
+		list = list[:len(list)-1]
+	}
+	return slices.Insert(list, sort.Search(len(list), before), c)
 }
 
 // findDefinitions resolves the identifier at the cursor of the file at
 // path (absolute, with the given current content) against the snapshots.
-func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, content []byte, line, column int) ([]Match, error) {
+func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, content []byte, line, column, limit int, resolve resolveFile) ([]Match, error) {
 	id, ok := identAtCursor(content, line, column)
-	if !ok {
+	if !ok || limit <= 0 {
 		return nil, nil
 	}
 	lang := LangOf(filePath)
 	langFam := langFamily(lang)
-	fileDir := filepath.Dir(filePath)
+	fileDir, fileBase := filepath.Dir(filePath), filepath.Base(filePath)
 	ownRoot := -1
 	for i, rs := range snaps {
 		if within(filePath, rs.root) && (ownRoot < 0 || len(rs.root) > len(snaps[ownRoot].root)) {
@@ -158,51 +177,82 @@ func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, con
 		}
 	}
 
-	// Go "pkg.Name": resolve pkg through the file's imports.
-	goImport := ""
-	if lang == LangGo && id.dotQ != "" && id.dotQ != "." && id.dotQ != "->" {
-		if imps := goImports(content); imps != nil {
-			goImport = imps[id.dotQ]
+	// Resolve Go selectors before applying the result cap. A distant
+	// package or receiver type can outrank every local spelling.
+	var local []Symbol
+	var goImport, recvType, recvPkg string
+	if lang == LangGo && id.recv != "" && id.recv == id.dotQ {
+		var sel goSelector
+		goImport = sel.importedPackage(content, id)
+		if goImport == "" {
+			// Reuse a full parse for both local declarations and bindings.
+			if goMayDeclare(content, id.name) {
+				sel.resolve(content, id.start)
+				e := newEmitter(content)
+				sel.file.emit(e)
+				local = e.syms
+			}
+			recvType, recvPkg = sel.receiverType(content, id)
 		}
+	} else {
+		local = extractLang(lang, content)
 	}
 	var mods []goModule
-	fallbackWant := ""
-	if goImport != "" {
+	var fallbackWant string
+	if goImport != "" || recvPkg != "" {
 		mods = goModules(snaps)
 		fallbackWant = goPackageNameGuess(goImport)
 	}
+	testCaller := strings.HasSuffix(filePath, "_test.go")
 
 	scopeSuffix := ""
 	if id.scopeQ != "" {
 		scopeSuffix = "::" + id.scopeQ
 	}
-	wantMask := charMask(id.name)
 	recvNorm := ""
 	if id.recv != "" {
 		recvNorm = normName(id.recv)
 	}
 
-	makeCand := func(ri int, rootPath string, f *fileData, e *entry, resolveGoImport bool) defCand {
-		abs := filePath
-		absDir := fileDir
-		if ri >= 0 {
-			abs = filepath.Join(rootPath, filepath.FromSlash(f.path))
-			absDir = filepath.Dir(abs)
+	// Exact hits arrive in path order. Reuse the directory ranking for
+	// consecutive siblings and defer path checks until a hit can rank.
+	var prevRoot, prevDir, absDir string
+	var sharedDirs int
+	makeCand := func(ri int, rootPath string, f *fileData, e *entry, goRank int) defCand {
+		dir, base := filepath.Split(filepath.FromSlash(f.path))
+		if rootPath != prevRoot || dir != prevDir {
+			prevRoot, prevDir = rootPath, dir
+			absDir = filepath.Join(rootPath, dir)
+			sharedDirs = commonDirs(fileDir, absDir)
 		}
-		c := defCand{root: ri, file: f, sym: e}
+		tier := 3
 		switch {
-		case abs == filePath:
-			c.tier = 0
+		case absDir == fileDir && base == fileBase:
+			tier = 0
 		case absDir == fileDir:
-			c.tier = 1
+			tier = 1
 		case ri >= 0 && ri == ownRoot:
-			c.tier = 2
-		default:
-			c.tier = 3
+			tier = 2
 		}
 		qualMiss := 0
 		if id.scopeQ != "" && !(e.container == id.scopeQ || strings.HasSuffix(e.container, scopeSuffix)) {
 			qualMiss = 1
+		}
+		// Imported packages do not supply test-only declarations. Keep
+		// them as alternatives for edited code, below production matches.
+		testFile := lang == LangGo && strings.HasSuffix(f.path, "_test.go")
+		if testFile && !(testCaller && absDir == fileDir) {
+			qualMiss = 1
+		}
+		if recvType != "" && f.lang == LangGo && e.container == recvType {
+			if recvPkg == "" && absDir == fileDir {
+				goRank = goExact
+			} else if recvPkg != "" {
+				goRank = goDirRank(mods, ri, path.Dir(f.path), recvPkg)
+			}
+		}
+		if testFile && (goImport != "" || recvPkg != "") {
+			goRank = 0
 		}
 		langMiss := 0
 		if f.lang != lang && langFamily(f.lang) != langFam {
@@ -213,13 +263,13 @@ func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, con
 			decl = 1
 		}
 		memberMiss := 0
-		if id.dotQ != "" && !resolveGoImport && e.container == "" {
+		if id.dotQ != "" && goImport == "" && e.container == "" {
 			memberMiss = 1 // "x.name" usually names a method or field
 		}
 		// "creative_meta_operator_->init()" most likely calls
 		// CreativeMetaOperator::init.
 		recvMiss := 0
-		if id.recv != "" && !resolveGoImport && !nameLikeNorm(recvNorm, lastContainerSegment(e.container)) {
+		if id.recv != "" && goImport == "" && !nameLikeNorm(recvNorm, lastContainerSegment(e.container)) {
 			recvMiss = 1
 		}
 		// "Foo::" names the class, not its constructor.
@@ -233,29 +283,29 @@ func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, con
 			ctor = 1
 		}
 		// Within a tier, nearer directories first.
-		c.keys = [6]int{qualMiss, recvMiss, c.tier, -commonDirs(fileDir, absDir), langMiss, decl*4 + ctor*2 + memberMiss}
-		c.match = Match{Name: e.name, Kind: e.kind, Path: abs, Line: int(e.line), Column: int(e.col), Container: e.container, Lang: f.lang}
-		if ri >= 0 {
-			c.match.Root = rootPath
-		} else if ownRoot >= 0 {
-			c.match.Root = snaps[ownRoot].root
+		return defCand{
+			root: rootPath, location: location{file: f, sym: e},
+			keys: [7]int{-goRank, qualMiss, recvMiss, tier, -sharedDirs, langMiss, decl*4 + ctor*2 + memberMiss},
 		}
-		return c
 	}
 
-	var cands []defCand
+	var cands, self, fallback []defCand
+	last := matchFile{resolve: resolve}
+	add := func(list *[]defCand, c defCand) {
+		*list = c.insert(*list, limit, &last)
+	}
 	// The current buffer may be unsaved: use its own symbols, not the index.
-	if goImport == "" || goDirMatches(mods, -1, path.Dir(filePath), goImport) {
-		cur := &fileData{path: filePath, lang: lang, syms: toEntries(extractLang(lang, content))}
-		for k := range cur.syms {
-			e := &cur.syms[k]
-			if e.mask != wantMask || e.name != id.name {
-				continue
-			}
-			if goImport != "" && (cur.lang != LangGo || e.container != "" || e.kind == KindField) {
-				continue
-			}
-			cands = append(cands, makeCand(-1, "", cur, e, goImport != ""))
+	cur := &fileData{path: filePath, lang: lang}
+	for _, sym := range local {
+		if sym.Name != id.name {
+			continue
+		}
+		e := newEntry(sym.Name, sym.Container, sym.Kind, sym.Line, sym.Column)
+		c := makeCand(-1, "", cur, &e, 0)
+		if sym.Line == id.line && sym.Column == id.col {
+			add(&self, c)
+		} else {
+			add(&cands, c)
 		}
 	}
 
@@ -263,95 +313,77 @@ func findDefinitions(ctx context.Context, snaps []rootSnap, filePath string, con
 		return nil, err
 	}
 
-	ownPaths := make([]string, len(snaps))
-	for ri, rs := range snaps {
-		if within(filePath, rs.root) {
-			if r, err := filepath.Rel(rs.root, filePath); err == nil {
-				ownPaths[ri] = filepath.ToSlash(r)
-			}
+	// The same file may be indexed below a parent root and a symlinked
+	// nested root. Exclude both copies before ranking the current buffer.
+	realFile := filePath
+	if ownRoot >= 0 {
+		rs := snaps[ownRoot]
+		if rs.snap.realRoot != "" && rs.snap.realRoot != rs.root {
+			rel, _ := filepath.Rel(rs.root, filePath)
+			realFile = filepath.Join(rs.snap.realRoot, rel)
 		}
 	}
 
-	var fallback []rawDefCand
 	for ri, rs := range snaps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		own := ownPaths[ri]
-		if goImport != "" {
-			lastDir := ""
-			lastPrimary := false
-			lastFallback := false
-			rs.snap.forEachExactName(id.name, func(f *fileData, e *entry) bool {
+		root, current := rs.root, filePath
+		if rs.snap.realRoot != "" {
+			root, current = rs.snap.realRoot, realFile
+		}
+		own := ""
+		if within(current, root) {
+			rel, _ := filepath.Rel(root, current)
+			own = filepath.ToSlash(rel)
+		}
+		var lastDir string
+		var rank int
+		rs.snap.forEachExactName(id.name, func(f *fileData, e *entry) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if f.path == own {
+				return true
+			}
+			if goImport != "" {
 				if f.lang != LangGo || e.container != "" || e.kind == KindField {
 					return true
 				}
 				dir := path.Dir(f.path)
 				if dir != lastDir {
 					lastDir = dir
-					lastPrimary = goDirMatches(mods, ri, dir, goImport)
-					lastFallback = path.Base(dir) == fallbackWant
+					rank = goDirRank(mods, ri, dir, goImport)
 				}
-				if lastPrimary && f.path != own {
-					cands = append(cands, makeCand(ri, rs.root, f, e, true))
-				} else if lastFallback && len(cands) == 0 {
-					fallback = append(fallback, rawDefCand{root: ri, file: f, sym: e})
+				if rank == 0 {
+					if len(cands) == 0 && path.Base(dir) == fallbackWant {
+						add(&fallback, makeCand(ri, rs.root, f, e, 0))
+					}
+					return true
 				}
-				return true
-			})
-			continue
-		}
-		rs.snap.forEachExactName(id.name, func(f *fileData, e *entry) bool {
-			if f.path == own {
-				return true
 			}
-			cands = append(cands, makeCand(ri, rs.root, f, e, false))
+			add(&cands, makeCand(ri, rs.root, f, e, rank))
 			return true
 		})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if goImport != "" && len(cands) == 0 {
+	if len(cands) == 0 {
+		cands = self
+	}
+	if len(cands) == 0 {
 		// Import not resolvable to an indexed directory (e.g. the standard
 		// library): fall back to package-level Go symbols in directories
 		// named like the package.
-		for _, rc := range fallback {
-			cands = append(cands, makeCand(rc.root, snaps[rc.root].root, rc.file, rc.sym, false))
-		}
-	}
-
-	// Drop the declaration under the cursor itself when anything else exists.
-	if len(cands) > 1 {
-		out := cands[:0]
-		for _, c := range cands {
-			if c.root == -1 && int(c.sym.line) == id.line && int(c.sym.col) == id.col {
-				continue
-			}
-			out = append(out, c)
-		}
-		if len(out) > 0 {
-			cands = out
-		}
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		a, b := cands[i], cands[j]
-		for k := range a.keys {
-			if a.keys[k] != b.keys[k] {
-				return a.keys[k] < b.keys[k]
-			}
-		}
-		if a.match.Path != b.match.Path {
-			return a.match.Path < b.match.Path
-		}
-		return a.match.Line < b.match.Line
-	})
-	if len(cands) > MaxDefinitions {
-		cands = cands[:MaxDefinitions]
+		cands = fallback
 	}
 	out := make([]Match, len(cands))
 	for i, c := range cands {
-		out[i] = c.match
+		out[i] = toMatch(c.root, c.file, c.sym)
+		if c.root == "" && ownRoot >= 0 {
+			out[i].Root = snaps[ownRoot].root
+		}
 	}
 	return out, nil
 }
@@ -394,8 +426,11 @@ func goModules(snaps []rootSnap) []goModule {
 			}
 		}
 	}
-	// Longest directory first so the innermost module wins.
-	sort.Slice(mods, func(i, j int) bool { return len(mods[i].dir) > len(mods[j].dir) })
+	// The root "." must follow even single-character subdirectories.
+	sort.Slice(mods, func(i, j int) bool {
+		a, b := mods[i].dir, mods[j].dir
+		return a != "." && (b == "." || len(a) > len(b))
+	})
 	return mods
 }
 
@@ -403,17 +438,27 @@ func goModules(snaps []rootSnap) []goModule {
 // is the package with import path imp: via the innermost go.mod module, a
 // vendor/ prefix, or, outside any module, a path suffix.
 func goDirMatches(mods []goModule, ri int, dir, imp string) bool {
+	return goDirRank(mods, ri, dir, imp) != 0
+}
+
+const (
+	goSuffix = 1
+	goExact  = 2
+)
+
+// A suffix outside a module is weaker evidence than a go.mod or vendor path.
+func goDirRank(mods []goModule, ri int, dir, imp string) int {
 	if dir == "vendor" || strings.HasSuffix(dir, "/vendor") {
 		if imp == "" {
-			return true
+			return goExact
 		}
 	} else if i := strings.LastIndex(dir, "/vendor/"); i >= 0 {
 		if dir[i+len("/vendor/"):] == imp {
-			return true
+			return goExact
 		}
 	} else if strings.HasPrefix(dir, "vendor/") {
 		if dir[len("vendor/"):] == imp {
-			return true
+			return goExact
 		}
 	}
 	for _, m := range mods {
@@ -429,18 +474,16 @@ func goDirMatches(mods []goModule, ri int, dir, imp string) bool {
 		} else if dir == "." {
 			rel = ""
 		}
-		if rel == "" {
-			return m.path == imp
+		rest, ok := strings.CutPrefix(imp, m.path)
+		if ok && (rel == "" && rest == "" || rel != "" && strings.HasPrefix(rest, "/") && rest[1:] == rel) {
+			return goExact
 		}
-		return len(imp) == len(m.path)+1+len(rel) &&
-			imp[:len(m.path)] == m.path &&
-			imp[len(m.path)] == '/' &&
-			imp[len(m.path)+1:] == rel
+		return 0
 	}
-	if dir == imp {
-		return true
+	if dir == imp || len(imp) > len(dir) && imp[len(imp)-len(dir)-1] == '/' && strings.HasSuffix(imp, dir) {
+		return goSuffix
 	}
-	return len(imp) > len(dir) && imp[len(imp)-len(dir)-1] == '/' && strings.HasSuffix(imp, dir)
+	return 0
 }
 
 func isTypeKind(k Kind) bool {

@@ -104,8 +104,8 @@ export function jsonTree(root, { copy = clipboardCopy } = {}) {
     item.group.append(frag);
   }
   function expand(item, open = true) {
-    const first = open && item.jsonTag && item.node.inner === undefined;
-    if (first) openString(item);
+    const first = open && item.jsonTag && !item.stringOpened;
+    if (first) { item.stringOpened = true; openString(item); }
     if (!childCount(item.node) || !item.row) return;
     if (open && !item.group) {
       item.group = h('div', { role: 'group' });
@@ -266,11 +266,20 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
   const textBar = [input, errBtn, warnBtn, count, copyBtn, sendBtn].filter(Boolean);
   const el = h('div.dv-text', h('div.dv-bar', ...textBar, asRecords), scroller);
   let tree = null;
+  const hasJSONLines = () => lines.slice(0, 200).some((l) => /^\s*[{[]/.test(l));
   function showRecords(on) {
     if (on && !tree) {
-      if (text.length > MAX_PARSE_BYTES) { toast(`内容超过 ${MB}，不按 JSON 记录解析`, 'warn'); return; }
+      if (text.length > MAX_PARSE_BYTES) {
+        toast(`内容超过 ${MB}，不按 JSON 记录解析`, 'warn');
+        if (asRecords.getAttribute('aria-pressed') === 'true') showRecords(false);
+        return;
+      }
       const r = parseRecords(lines, { partial });
-      if (r.bad === r.root.items.length) { toast('没有能解析成 JSON 的行', 'warn'); return; }
+      if (r.bad === r.root.items.length) {
+        toast('没有能解析成 JSON 的行', 'warn');
+        if (asRecords.getAttribute('aria-pressed') === 'true') showRecords(false);
+        return;
+      }
       tree = jsonTree(r.root, { copy });
       tree.el.classList.add('dv-records-tree');
       if (r.bad) tree.el.querySelector('.dv-bar').append(h('span.dv-count.dv-bad', `${r.bad} 行无法解析`));
@@ -278,6 +287,7 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
     }
     asRecords.setAttribute('aria-pressed', String(on));
     asRecords.textContent = on ? '看原文' : 'JSON 记录';
+    if (!on) asRecords.hidden = !hasJSONLines();
     for (const x of [...textBar, scroller]) x.hidden = on;
     if (tree) tree.el.hidden = !on;
     (on ? tree : { focus: () => input.focus() }).focus();
@@ -304,7 +314,7 @@ export function textView(text, { firstLine = 1, partial = false, copy = clipboar
     });
     body.replaceChildren(...rows);
     // Shown when some line looks like JSON, or while the records view is on (it is 「看原文」 then).
-    asRecords.hidden = asRecords.getAttribute('aria-pressed') !== 'true' && !lines.slice(0, 200).some((l) => /^\s*[{[]/.test(l));
+    asRecords.hidden = asRecords.getAttribute('aria-pressed') !== 'true' && !hasJSONLines();
   }
   const lineNodes = (line) => (hinted ? timeNodes(line) : [line]);
   function apply() {
@@ -385,12 +395,13 @@ function markText(el, line, lq, low = line.toLowerCase()) {
 // actions (FT145-01): [{label, icon, title, onClick(ctl)}] on the title row,
 // e.g. a file preview's 在 VS Code 中打开 / 下载 / 复制路径 / 重新读取.
 // sub: text or a node the caller keeps updating.
-export function openViewer({ title, sub = '', view, actions = [] }) {
+export function openViewer({ title, sub = '', view, actions = [], onDispose }) {
   ensureStylesheet('data-viewer', asset('/css/data-viewer.css'));
   return modal({
     title,
     body: h('div.dv', sub ? h('div.dv-sub', sub) : null, view.el),
     init: (ctl) => { ctl.box.classList.add('dv-dialog'); headerActions(ctl, actions); setTimeout(() => view.focus(), 0); },
+    onDispose,
   });
 }
 

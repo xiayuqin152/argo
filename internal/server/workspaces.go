@@ -13,6 +13,7 @@ import (
 
 	"loom/internal/discover"
 	"loom/internal/gitx"
+	"loom/internal/paths"
 	"loom/internal/workspace"
 )
 
@@ -654,29 +655,22 @@ type browseRepo struct {
 // maxRepoProbes bounds the second-level directories looked at for repos.
 const maxRepoProbes = 5000
 
-// checkoutKind reads only dir's own .git: "" when there is none, "worktree"
-// for a linked worktree (a .git file pointing into <common>/worktrees/),
-// "repo" otherwise (a .git directory, or a submodule's .git file).
+// checkoutKind checks only dir's own .git. A gitfile's path alone cannot
+// distinguish a linked worktree from a separate Git directory.
 func checkoutKind(dir string) string {
-	gitPath := filepath.Join(dir, ".git")
-	info, err := os.Lstat(gitPath)
+	info, err := os.Lstat(filepath.Join(dir, ".git"))
 	if err != nil {
 		return ""
 	}
 	if info.IsDir() {
 		return "repo"
 	}
-	if info.Mode().IsRegular() {
-		b := make([]byte, 512)
-		f, err := os.Open(gitPath)
-		if err == nil {
-			n, _ := f.Read(b)
-			f.Close()
-			if line := strings.TrimSpace(strings.SplitN(string(b[:n]), "\n", 2)[0]); strings.HasPrefix(line, "gitdir:") &&
-				strings.Contains(filepath.ToSlash(line), "/worktrees/") {
-				return "worktree"
-			}
-		}
+	checkout, err := discover.Inspect(dir)
+	if err != nil {
+		return ""
+	}
+	if checkout.Linked {
+		return "worktree"
 	}
 	return "repo"
 }
@@ -715,7 +709,11 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 		fail(w, workspace.ErrForbidden)
 		return
 	}
-	dir = filepath.Clean(dir)
+	dir, err := paths.CleanParentPath(r.Context(), dir)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -751,7 +749,7 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 		if hi != hj {
 			return hj
 		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		return lessFoldStrings(out[i].Name, out[j].Name)
 	})
 	parent := filepath.Dir(dir)
 	if parent == dir {

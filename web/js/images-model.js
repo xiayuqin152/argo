@@ -1,5 +1,6 @@
 import { findPathTokens, resolveTermPath } from './linkage.js';
 import { clientFor } from './host-client.js';
+import { mention, safeForTerminal } from './drop-format.js';
 import { skillFilePath } from './skills-model.js';
 
 export const isImage = (path) => /\.(png|jpe?g|gif|webp|svg)$/i.test(path || '');
@@ -16,7 +17,7 @@ export function imagePathTokens(text) {
     if (raw.startsWith('@') && raw.length > 1) add(raw.slice(1), m.index + 2, m.index + 1 + raw.length);
     else add(raw, m.index + 1, m.index + 1 + raw.length);
   }
-  for (const m of text.matchAll(/[~\/.@\p{L}\p{N}_+-]+\.(?:png|jpe?g|gif|webp|svg)(?::\d+(?::\d+)?)?(?![\p{L}\p{N}_.])/giu)) {
+  for (const m of text.matchAll(/[~\/.@\p{L}\p{N}_+%-]+\.(?:png|jpe?g|gif|webp|svg)(?::\d+(?::\d+)?)?(?![\p{L}\p{N}_.])/giu)) {
     const raw = m[0];
     if (raw.startsWith('@') && raw.length > 1) add(raw.slice(1), m.index + 1, m.index + raw.length);
     else add(raw, m.index, m.index + raw.length);
@@ -49,13 +50,14 @@ export function fileURL({ ws, path, terminal, hostID, session, engine, source, s
   return leaf ? client.leafPath(pathURL) : client.path(pathURL);
 }
 
-// Markdown destinations and quoted paths retain spaces and Unicode; plain
-// terminal-style tokens share the existing path parser. Never load web URLs.
+// Markdown destinations retain spaces and Unicode and URI-decode once. Quoted
+// and plain terminal-style tokens are literal filesystem names, including `%`.
 export function referencedFiles(text, cwd, home) {
   const paths = new Set();
-  const add = (raw) => {
+  const add = (raw, uriEncoded = false) => {
     if (!raw || /^[a-z][\w+.-]*:/i.test(raw) || raw.startsWith('//') || /[\x00-\x1f]/.test(raw)) return;
-    let p; try { p = decodeURIComponent(raw); } catch { return; }
+    let p = raw;
+    if (uriEncoded) { try { p = decodeURIComponent(raw); } catch { return; } }
     if (/^[a-z][\w+.-]*:/i.test(p) || p.startsWith('//') || /[\x00-\x1f]/.test(p)) return;
     if (!previewKind(p)) return;
     if (!p.startsWith('/') && !cwd && !p.startsWith('~/')) return;
@@ -63,7 +65,7 @@ export function referencedFiles(text, cwd, home) {
     if (abs) paths.add(abs);
   };
   const rest = String(text || '').replace(/!?\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)|["'`]([^"'`\n]+)["'`]/g,
-    (all, angle, dest, quote) => { add(angle || dest || quote); return ' '.repeat(all.length); });
+    (all, angle, dest, quote) => { add(angle || dest || quote, angle !== undefined || dest !== undefined); return ' '.repeat(all.length); });
   const images = imagePathTokens(rest);
   for (const t of images) add(t.path);
   for (const t of findPathTokens(rest)) if (rest[t.start - 1] !== '/' && !images.some((i) => t.start < i.end && t.end > i.start)) add(t.path);
@@ -512,7 +514,7 @@ function replaceOutsideFences(text, fn) {
 
 export function extractChatImagePaths(text, cwd = '', home = '') {
   const rawText = String(text || '');
-  const paths = [];
+  const paths = [], files = [];
   const seen = new Set();
   const addPath = (abs) => {
     if (abs && !seen.has(abs)) { seen.add(abs); paths.push(abs); }
@@ -568,6 +570,18 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       continue;
     }
     const trimmed = stripped.trim();
+    // Only collapse the exact attachment lines emitted by the composer.
+    // Examples inside code fences and ordinary mentions stay in the prose.
+    if (stripped.startsWith('文件引用：')) {
+      const ref = stripped.slice('文件引用：'.length);
+      const path = parseExplicitAttachmentPath(ref);
+      if (path?.startsWith('/') && !path.endsWith('/') && safeForTerminal(path)
+        && (ref === mention(path) || ref === JSON.stringify(path))) {
+        files.push(path);
+        strippedAny = true;
+        continue;
+      }
+    }
     const prefix = CHAT_IMAGE_PREFIXES.find((p) => trimmed.startsWith(p));
     if (prefix) {
       const cand = parseExplicitAttachmentPath(trimmed.slice(prefix.length));
@@ -599,7 +613,7 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       .replace(/^\s*\n+|\n+\s*$/g, '');
     if (!displayText.trim()) displayText = '';
   }
-  return { paths, displayText };
+  return files.length ? { paths, displayText, files } : { paths, displayText };
 }
 
 export function chatImageURL({ hostID, terminal, session, offset, item, index, path } = {}, { leaf = false } = {}) {

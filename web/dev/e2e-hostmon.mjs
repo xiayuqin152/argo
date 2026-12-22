@@ -416,45 +416,34 @@ async function runEngine(pw, engine) {
       });
     }
     await check('resources.argo-parts-release', async () => {
-      // FT65-05: three editors (one shown, two hidden; one hidden has unsaved
-      // changes). 「释放后台的」 frees only the clean hidden one.
+      // FT65-05: native Argo page counts live terminals (without embedded
+      // editor iframes) and 「释放后台的」 runs registered background releases.
       await page.setViewportSize({ width: 1440, height: 900 });
       await mock.api('POST', `/api/projects/${project.id}/roots`, { paths: [mock.roots.api, mock.roots.web, mock.roots.tools] });
       await page.reload();
       await until(() => document.documentElement.dataset.ready === '1', '页面就绪');
-      // The right panel now defaults to files. Open the editor explicitly
-      // before measuring its live/hidden resources (docs/api.md, file panes).
-      await ev(() => window.loom.command('toggleCode'));
-      const paths = [mock.roots.api, mock.roots.web, mock.roots.tools];
-      for (const p of paths) await ev(async (p) => { await __loom.code.selectRoot('root:' + p, p); await __loom.code.show(); return true; }, p);
-      const wsId = await ev(() => __loom.app.wsId);
-      const wins = await until(async (n) => {
-        const log = await (await fetch(location.origin + '/__mock/bridge/log?ws=' + n.ws, { headers: { Authorization: 'Bearer ' + n.token } })).json();
-        return log.windows?.filter((w) => w.workspaceFile).length >= 3 ? log.windows : null;
-      }, '三个编辑器窗口连上', { ws: wsId, token: mock.info.token });
-      const dirty = wins.find((w) => w.context === 'root:' + mock.roots.api);
-      await mock.api('POST', '/__mock/bridge/inject', { ws: wsId, msg: { type: 'selection', context: dirty.context, window: dirty.window, folders: dirty.folders, path: path.join(mock.roots.api, 'a.txt'), dirty: true } });
-      // E-01: the frame asks its own connection, never an older iframe's one
-      // of the same scope that openvscode keeps for hours (here: clean).
-      await mock.api('POST', '/__mock/bridge/windows', { ws: wsId, context: dirty.context, window: dirty.window, host: 'host-now', seq: 10 });
-      await mock.api('POST', '/__mock/bridge/windows', { ws: wsId, context: dirty.context, window: 'window-orphan', workspaceFile: dirty.workspaceFile, folders: dirty.folders, host: 'host-old', seq: 5 });
-      await page.locator('#statusbar .sb-item.hostmon').click();
-      await page.locator('.monitor-tab', { hasText: '资源' }).click();
-      const line = await until(() => document.querySelector('.rs-argo-parts')?.textContent, 'Argo 自身一行');
-      if (!/^编辑器 3 个（隐藏 2 个） · 实时终端 \d+ 个$/.test(line)) throw new Error('计数 ' + line);
-      const label = await ev(() => document.querySelector('.rs-argo .rs-kind').textContent);
-      if (label !== '本页面') throw new Error('浏览器里的标签 ' + label);
-      await page.locator('.rs-argo button', { hasText: '释放后台的' }).click();
-      const t = await until(() => [...document.querySelectorAll('.toast')].map((x) => x.textContent).find((x) => x.includes('已释放')), '释放提示');
-      if (!t.includes('已释放 1 个编辑器；1 个编辑器有未保存的改动或在使用中，保留')) throw new Error('提示 ' + t);
-      const after = await until(() => /^编辑器 2 个（隐藏 1 个）/.test(document.querySelector('.rs-argo-parts')?.textContent) && __loom.code.frameKeys(), '释放后计数');
-      const kept = await ev((ctx) => __loom.code.frameKeys().length === 2 && !!__loom.code.source() && document.querySelectorAll(`.code-frame[data-ctx="${CSS.escape(ctx)}"]`).length === 1, dirty.context);
-      if (!kept) throw new Error('有未保存改动的编辑器应保留：' + JSON.stringify(after));
-      // BG103-01: the released tab is known clean, so the 12-tab cap may close it.
-      const clean = await ev(() => __loom.code.cleanUnloadedKeys());
-      if (clean.length !== 1 || after.includes(clean[0])) throw new Error('释放的编辑器应记为已知无改动：' + JSON.stringify({ clean, after }));
-      await shot(page, 'resources-argo');
-      await page.keyboard.press('Escape');
+      await page.evaluate(async () => {
+        const rel = await import('/js/release-background.js');
+        rel.registerRelease('web', { label: '网页标签', release: async () => ({ released: 1, kept: 1 }) });
+      });
+      try {
+        await page.locator('#statusbar .sb-item.hostmon').click();
+        await page.locator('.monitor-tab', { hasText: '资源' }).click();
+        const line = await until(() => document.querySelector('.rs-argo-parts')?.textContent, 'Argo 自身一行');
+        if (!/^实时终端 \d+ 个$/.test(line)) throw new Error('计数 ' + line);
+        const label = await ev(() => document.querySelector('.rs-argo .rs-kind').textContent);
+        if (label !== '本页面') throw new Error('浏览器里的标签 ' + label);
+        await page.locator('.rs-argo button', { hasText: '释放后台的' }).click();
+        const t = await until(() => [...document.querySelectorAll('.toast')].map((x) => x.textContent).find((x) => x.includes('已释放')), '释放提示');
+        if (!t.includes('已释放 1 个网页标签；1 个网页标签有未保存的改动或在使用中，保留')) throw new Error('提示 ' + t);
+        await shot(page, 'resources-argo');
+        await page.keyboard.press('Escape');
+      } finally {
+        await page.evaluate(async () => {
+          const rel = await import('/js/release-background.js');
+          rel._resetRelease();
+        });
+      }
     });
     await check('browser.remote-workspace-binds-its-own-host', async () => {
       const fixture = await mock.api('GET', '/api/host/metrics');
@@ -663,7 +652,7 @@ async function runEngine(pw, engine) {
       if (!argo) throw new Error('Argo');
       // FT65-05: under the Mac, this window's parts, web tabs included.
       const parts = await nuntil(() => document.querySelector('.rs-argo')?.textContent, 'Argo 本窗口一行');
-      if (!/^Argo 本窗口编辑器 \d+ 个.* · 网页标签 \d+ 个 · 实时终端 \d+ 个释放后台的$/.test(parts)) throw new Error('本窗口 ' + parts);
+      if (!/^Argo 本窗口网页标签 \d+ 个 · 实时终端 \d+ 个(释放后台的)?$/.test(parts)) throw new Error('本窗口 ' + parts);
       const whats = await npage.evaluate(() => [...new Set(window.__posts.filter((m) => m.type === 'hostMetrics' && m.host === 'h-mac').map((m) => m.what))].join());
       if (whats !== 'metrics,processes') throw new Error('本地读取 ' + whats);
       await shot(npage, 'resources-mac');

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The page setting 「网页暗色」.
 ///   app   跟随 Argo 外观 (default): Dark Reader runs while Argo is dark, pages keep their own theme while it is light
@@ -17,11 +22,14 @@ public enum BrowserDarkMode: String, Equatable, Sendable {
         return BrowserDarkMode(rawValue: raw == "force" ? "app" : raw)
     }
 
-    /// A site exception is a hostname, not a URL, port, path or wildcard.
+    /// A site exception is a hostname (or IPv6 literal), not a URL, port, path or wildcard.
     public static func site(host raw: String) -> String? {
         let host = raw.lowercased()
-        guard !host.isEmpty, host.count <= 253, host == raw,
-              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
+        guard !host.isEmpty, host.count <= 253, host == raw else { return nil }
+        if host.contains(":") {
+            return canonicalIPv6Site(host)
+        }
+        guard host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
               let url = URL(string: "https://\(host)"),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.host?.lowercased() == host, components.port == nil,
@@ -34,6 +42,64 @@ public enum BrowserDarkMode: String, Equatable, Sendable {
         guard let url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host else { return nil }
         return site(host: host.lowercased())
+    }
+
+    /// Normalizes a bracketed or unbracketed lowercase IPv6 literal into its
+    /// canonical WHATWG/RFC 5952 bracketed form (matching `location.hostname`).
+    private static func canonicalIPv6Site(_ host: String) -> String? {
+        let bare: String
+        if host.hasPrefix("[") || host.hasSuffix("]") {
+            guard host.hasPrefix("["), host.hasSuffix("]") else { return nil }
+            bare = String(host.dropFirst().dropLast())
+        } else {
+            bare = host
+        }
+        guard !bare.isEmpty, bare.contains(":"),
+              bare.allSatisfy({ ch in
+                  ch.isASCII && ((ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || ch == ":" || ch == ".")
+              }) else {
+            return nil
+        }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, bare, &address) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        guard bytes.count == 16 else { return nil }
+        var pieces: [UInt16] = []
+        pieces.reserveCapacity(8)
+        for i in stride(from: 0, to: 16, by: 2) {
+            pieces.append((UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1]))
+        }
+        var bestStart: Int?
+        var bestLen = 1
+        var i = 0
+        while i < 8 {
+            if pieces[i] == 0 {
+                let start = i
+                while i < 8 && pieces[i] == 0 { i += 1 }
+                let len = i - start
+                if len > bestLen {
+                    bestLen = len
+                    bestStart = start
+                }
+            } else {
+                i += 1
+            }
+        }
+        var out = "["
+        var ignore0 = false
+        for idx in 0..<8 {
+            if ignore0 && pieces[idx] == 0 { continue }
+            if ignore0 { ignore0 = false }
+            if bestStart == idx {
+                out += (idx == 0) ? "::" : ":"
+                ignore0 = true
+                continue
+            }
+            out += String(pieces[idx], radix: 16)
+            if idx != 7 { out += ":" }
+        }
+        out += "]"
+        return out
     }
 }
 
@@ -60,7 +126,15 @@ public struct BrowserDarkModeConfiguration: Equatable, Sendable {
 
     public func forces(_ url: URL?) -> Bool {
         guard darkens, let site = BrowserDarkMode.site(of: url) else { return false }
-        return !excludedSites.contains(site)
+        if excludedSites.contains(site) { return false }
+        if site.hasPrefix("["), site.hasSuffix("]") {
+            let bare = String(site.dropFirst().dropLast())
+            if excludedSites.contains(bare) { return false }
+            if excludedSites.contains(where: { $0.contains(":") && BrowserDarkMode.site(host: $0) == site }) {
+                return false
+            }
+        }
+        return true
     }
 
     /// True when pages already show what `other` would make them show: a change
@@ -142,41 +216,295 @@ public enum BrowserDarkFetchPolicy {
     public static let maxResponseBytes = 4 * 1024 * 1024
     public static let maxRedirects = 8
 
+    /// Resolves the invoking frame's page URL from `WKFrameInfo` and `WKWebView`.
+    /// Prefers `frameURL` (`frameInfo.request.url`); when it is nil (for example
+    /// on an early document load), derives an origin URL from `securityOrigin`
+    /// (`protocol`, `host`, `port`), and falls back to `webViewURL` only when
+    /// both `frameURL` and `securityOrigin` are absent. Non-nil non-http(s)
+    /// `frameURL` values (such as `about:blank` or `file:`) are preserved so
+    /// callers reject them rather than inheriting `webViewURL`.
+    public static func resolvePageURL(
+        frameURL: URL?,
+        originScheme: String?,
+        originHost: String?,
+        originPort: Int = 0,
+        webViewURL: URL?
+    ) -> URL? {
+        if let frameURL { return frameURL }
+        let scheme = originScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let rawHost = originHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !scheme.isEmpty || !rawHost.isEmpty {
+            guard scheme == "http" || scheme == "https", !rawHost.isEmpty else { return nil }
+            let bareHost: String
+            if rawHost.hasPrefix("["), rawHost.hasSuffix("]") {
+                bareHost = String(rawHost.dropFirst().dropLast())
+            } else {
+                bareHost = rawHost
+            }
+            guard !bareHost.isEmpty, !bareHost.contains("/"), !bareHost.contains("@"),
+                  !bareHost.contains("\\"), !bareHost.contains("%") else {
+                return nil
+            }
+            let formattedHost = bareHost.contains(":") ? "[\(bareHost)]" : bareHost
+            let portPart: String
+            if originPort == 0 {
+                portPart = ""
+            } else if (1...65535).contains(originPort) {
+                portPart = ":\(originPort)"
+            } else {
+                return nil
+            }
+            return URL(string: "\(scheme)://\(formattedHost)\(portPart)/")
+        }
+        return webViewURL
+    }
+
+    public static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host, !host.isEmpty else { return false }
+        return isLoopbackHost(host)
+    }
+
+    public static func isLoopbackHost(_ raw: String) -> Bool {
+        if BrowserEgress.isLoopbackHost(raw) { return true }
+        guard let host = normalizeHost(raw) else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") { return true }
+        if host.contains(":") {
+            guard let bytes = parseIPv6(host) else { return false }
+            if bytes.allSatisfy({ $0 == 0 }) { return true }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
+            if let v4 = embeddedIPv4(bytes) {
+                return v4[0] == 127 || v4[0] == 0
+            }
+            return false
+        }
+        guard let bytes = parseIPv4(host) else { return false }
+        return bytes[0] == 127 || bytes[0] == 0
+    }
+
+    /// True for RFC 3927 IPv4 link-local (169.254/16), RFC 4291 IPv6 link-local
+    /// (fe80::/10), their embedded IPv6 forms, and cloud metadata endpoints.
+    /// Always blocked regardless of page origin or host egress mode.
+    public static func isLinkLocalOrMetadata(_ url: URL) -> Bool {
+        guard let host = url.host, !host.isEmpty else { return false }
+        return isLinkLocalOrMetadataHost(host)
+    }
+
+    public static func isLinkLocalOrMetadataHost(_ raw: String) -> Bool {
+        guard let host = normalizeHost(raw) else { return false }
+        if host == "metadata.google.internal" || host == "metadata.goog" { return true }
+        if host.contains(":") {
+            guard let bytes = parseIPv6(host) else { return false }
+            // fe80::/10
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
+            // Cloud IPv6 metadata endpoint (fd00:ec2::254)
+            if bytes == [0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54] {
+                return true
+            }
+            if let v4 = embeddedIPv4(bytes) {
+                return v4[0] == 169 && v4[1] == 254
+            }
+            return false
+        }
+        guard let bytes = parseIPv4(host) else { return false }
+        return bytes[0] == 169 && bytes[1] == 254
+    }
+
     public static func validatedURL(_ raw: String, remote: Bool, viaDevMachine: Bool) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.utf8.count <= maxURLBytes,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty,
-              url.user == nil, url.password == nil else {
+        guard let parsed = parseHTTPURL(raw) else { return nil }
+        if isLinkLocalOrMetadataHost(parsed.host) { return nil }
+        if BrowserEgress.refusesLoopback(url: parsed.url, remote: remote, viaDevMachine: viaDevMachine) {
             return nil
         }
-        if BrowserEgress.refusesLoopback(url: url, remote: remote, viaDevMachine: viaDevMachine) {
+        return parsed.url
+    }
+
+    /// Origin-scoped validation for `argoDarkFetch` (both initial requests and
+    /// HTTP redirects):
+    /// - Requires main-frame execution (`isMainFrame == true`) and an `http`/`https` `pageURL`.
+    /// - Always blocks link-local and cloud-metadata addresses (169.254/16, fe80::/10, v4-mapped).
+    /// - Always blocks loopback targets on remote hosts so native `URLSession`
+    ///   can never reach the local Mac's loopback instead of the remote machine.
+    /// - Blocks non-loopback pages from fetching loopback targets.
+    /// - Blocks mixed-content downgrades (`https` page fetching non-loopback `http` target).
+    public static func validatedURL(
+        _ raw: String,
+        remote: Bool,
+        viaDevMachine: Bool,
+        pageURL: URL?,
+        isMainFrame: Bool = true
+    ) -> URL? {
+        guard isMainFrame,
+              let pageURL,
+              let pageScheme = pageURL.scheme?.lowercased(),
+              pageScheme == "http" || pageScheme == "https",
+              let pageHost = pageURL.host, !pageHost.isEmpty else {
             return nil
         }
-        return url
+        guard let parsed = parseHTTPURL(raw) else { return nil }
+        if isLinkLocalOrMetadataHost(parsed.host) {
+            return nil
+        }
+        let targetIsLoopback = isLoopbackHost(parsed.host)
+        if targetIsLoopback {
+            if remote { return nil }
+            if !isLoopbackHost(pageHost) { return nil }
+        }
+        if BrowserEgress.refusesLoopback(url: parsed.url, remote: remote, viaDevMachine: viaDevMachine) {
+            return nil
+        }
+        if pageScheme == "https" && parsed.scheme == "http" && !targetIsLoopback {
+            return nil
+        }
+        return parsed.url
+    }
+
+    /// Cache key scoped by response type and the invoking page's security class
+    /// (scheme and loopback vs public), so a local loopback or HTTP page cannot
+    /// populate cached redirects that would be forbidden for a public or HTTPS page.
+    public static func cacheKey(url: URL, responseType: String, pageURL: URL) -> String {
+        let pageScheme = pageURL.scheme?.lowercased() ?? ""
+        let pageScope = isLoopback(pageURL) ? "loopback" : "public"
+        return "\(responseType)\u{0}\(pageScheme)\u{0}\(pageScope)\u{0}\(url.absoluteString)"
     }
 
     public static func normalizedMimeType(_ headerValue: String?) -> String {
         guard let raw = headerValue else { return "" }
-        return raw.split(separator: ";", maxSplits: 1).first?
+        return raw.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     }
 
     public static func isAllowedContentType(_ headerValue: String?, responseType: String) -> Bool {
         let mime = normalizedMimeType(headerValue)
-        if mime.isEmpty { return true }
+        guard !mime.isEmpty else { return false }
         if responseType == "data-url" {
-            return mime.hasPrefix("image/") || mime.hasPrefix("font/") || mime == "application/octet-stream"
+            return isAllowedDataURLMime(mime)
         }
-        return mime == "text/css" || mime == "text/plain" || mime == "application/octet-stream"
+        guard responseType == "text" else { return false }
+        return mime == "text/css"
     }
 
     public static func isTextResponse(_ headerValue: String?, responseType: String) -> Bool {
         if responseType == "data-url" { return false }
         let mime = normalizedMimeType(headerValue)
-        return mime.isEmpty || mime.hasPrefix("text/") || mime.hasSuffix("+xml")
+        guard !mime.isEmpty else { return false }
+        return mime.hasPrefix("text/") || mime.hasSuffix("+xml")
+    }
+
+    // MARK: Private URL & Host Helpers
+
+    private static func parseHTTPURL(_ raw: String) -> (url: URL, scheme: String, host: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= maxURLBytes,
+              let url = URL(string: trimmed),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil,
+              components.user == nil, components.password == nil else {
+            return nil
+        }
+        if let encodedHost = components.percentEncodedHost, encodedHost.contains("%") {
+            return nil
+        }
+        return (url, scheme, host)
+    }
+
+    private static func isAllowedDataURLMime(_ mime: String) -> Bool {
+        if mime == "application/vnd.ms-fontobject" { return true }
+        for prefix in ["image/", "font/", "application/font-", "application/x-font-"] where mime.hasPrefix(prefix) {
+            let suffix = mime.dropFirst(prefix.count)
+            return !suffix.isEmpty && suffix.allSatisfy(isMimeSubtypeChar)
+        }
+        return false
+    }
+
+    private static func isMimeSubtypeChar(_ ch: Character) -> Bool {
+        ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-" || ch == "+" || ch == "_")
+    }
+
+    private static func normalizeHost(_ raw: String) -> String? {
+        var host = raw.precomposedStringWithCompatibilityMapping.lowercased()
+            .replacingOccurrences(of: "\u{3002}", with: ".")
+        host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host.contains(":"), let pct = host.firstIndex(of: "%") {
+            host = String(host[..<pct])
+        }
+        while host.hasSuffix(".") { host.removeLast() }
+        return host.isEmpty ? nil : host
+    }
+
+    private static func parseIPv6(_ host: String) -> [UInt8]? {
+        var text = host
+        if text.contains("."), let colon = text.lastIndex(of: ":") {
+            let tail = String(text[text.index(after: colon)...])
+            guard let v4 = parseIPv4(tail), v4.count == 4 else { return nil }
+            let pair = String(format: "%x:%x", (Int(v4[0]) << 8) | Int(v4[1]),
+                              (Int(v4[2]) << 8) | Int(v4[3]))
+            text = String(text[...colon]) + pair
+        }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, text, &address) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        return bytes.count == 16 ? bytes : nil
+    }
+
+    private static func embeddedIPv4(_ bytes: [UInt8]) -> [UInt8]? {
+        // ::ffff:0:0/96 (IPv4-mapped)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            return Array(bytes[12..<16])
+        }
+        // ::/96 (IPv4-compatible)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return Array(bytes[12..<16])
+        }
+        // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xff && bytes[9] == 0xff && bytes[10] == 0 && bytes[11] == 0 {
+            return Array(bytes[12..<16])
+        }
+        // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            return Array(bytes[12..<16])
+        }
+        return nil
+    }
+
+    private static func parseIPv4(_ host: String) -> [UInt8]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard (1...4).contains(parts.count) else { return nil }
+        var values: [UInt64] = []
+        for part in parts {
+            guard !part.isEmpty else { return nil }
+            let value: UInt64?
+            if part.hasPrefix("0x") {
+                let digits = part.dropFirst(2)
+                value = digits.isEmpty ? 0 : UInt64(digits, radix: 16)
+            } else if part.count > 1 && part.hasPrefix("0") {
+                value = UInt64(part.dropFirst(), radix: 8)
+            } else {
+                value = UInt64(part, radix: 10)
+            }
+            guard let value else { return nil }
+            values.append(value)
+        }
+        let lastMax: UInt64
+        switch values.count {
+        case 1: lastMax = 0xffff_ffff
+        case 2: lastMax = 0x00ff_ffff
+        case 3: lastMax = 0x0000_ffff
+        default: lastMax = 0xff
+        }
+        guard values[values.count - 1] <= lastMax, values.dropLast().allSatisfy({ $0 <= 0xff }) else { return nil }
+        var number: UInt64 = 0
+        for (index, value) in values.enumerated() {
+            if index == values.count - 1 { number |= value }
+            else { number |= value << UInt64(8 * (3 - index)) }
+        }
+        return [UInt8((number >> 24) & 0xff), UInt8((number >> 16) & 0xff),
+                UInt8((number >> 8) & 0xff), UInt8(number & 0xff)]
     }
 }
 
@@ -284,12 +612,16 @@ public struct BrowserDarkFetchCache<Value> {
         })?.key
     }
 
-    private mutating func pruneExpired(now: UInt64) {
+    public mutating func pruneExpired(now: UInt64) {
         let expiredKeys = entries.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
         for key in expiredKeys {
             if let removed = entries.removeValue(forKey: key) {
                 totalBytes -= removed.byteCount
             }
+        }
+        if entries.isEmpty {
+            entries.removeAll(keepingCapacity: false)
+            totalBytes = 0
         }
     }
 }

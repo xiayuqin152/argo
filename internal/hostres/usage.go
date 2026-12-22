@@ -1,9 +1,11 @@
 package hostres
 
 import (
+	"context"
 	"errors"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Task admission (tasks.maxCPU / tasks.maxMem) reads the machine here, from
@@ -32,33 +34,47 @@ type Usage struct {
 	SpanSec    float64
 }
 
-var usageState struct {
-	mu   sync.Mutex
-	last *counters
-}
+// A cold reading holds the sampler for the entire interval. Waiters must
+// be able to leave before that reading finishes.
+var (
+	usageLock = semaphore.NewWeighted(1)
+	lastUsage *counters
+)
 
 // ReadUsage samples CPU over at least usageSampleSpan and memory now. An
 // error means the machine cannot be sampled; admission holds new work and
 // says so instead of starting blind.
 func ReadUsage() (Usage, error) {
-	usageState.mu.Lock()
-	defer usageState.mu.Unlock()
-	base := usageState.last
+	return ReadUsageContext(context.Background())
+}
+
+// ReadUsageContext lets a queue observer stop waiting for the CPU sample
+// without making an admission decision from a shortened interval.
+func ReadUsageContext(ctx context.Context) (Usage, error) {
+	if err := usageLock.Acquire(ctx, 1); err != nil {
+		return Usage{}, err
+	}
+	defer usageLock.Release(1)
+	base := lastUsage
 	if base == nil || time.Since(base.at) < usageSampleSpan || time.Since(base.at) > usageReuse {
 		c, err := readCPUCounters(usageProc)
 		if err != nil {
 			return Usage{}, err
 		}
 		c.at = time.Now()
-		base, usageState.last = &c, &c
-		time.Sleep(usageSampleSpan)
+		base, lastUsage = &c, &c
+		select {
+		case <-ctx.Done():
+			return Usage{}, ctx.Err()
+		case <-time.After(usageSampleSpan):
+		}
 	}
 	cur, err := readCPUCounters(usageProc)
 	if err != nil {
 		return Usage{}, err
 	}
 	cur.at = time.Now()
-	usageState.last = &cur
+	lastUsage = &cur
 	mem, err := readMemory(usageProc)
 	if err != nil {
 		return Usage{}, err

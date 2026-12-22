@@ -136,7 +136,7 @@ test('chatReceiptStatus reports steer outcomes and queued fallback notes without
 });
 
 test('normalizeEchoText and chatEchoMatchSpan handle exact, merged rapid sends, duplicate isolation, and ClipMasked prefix', () => {
- assert.equal(normalizeEchoText('<attached_images>\n/tmp/a.png\n</attached_images>\n<pasted_content>hello</pasted_content> [Image #1]  world'), 'helloworld');
+ assert.equal(normalizeEchoText('<attached_images>\n/tmp/a.png\n</attached_images>\n<pasted_content>hello</pasted_content> [Image #1]  world'), 'hello world');
 
  // Exact short match works, but short text never matches a longer residual.
  assert.equal(chatEchoMatchSpan('ok', 'ok')?.residual, '');
@@ -145,7 +145,7 @@ test('normalizeEchoText and chatEchoMatchSpan handle exact, merged rapid sends, 
  // Merged rapid sends consume only their slice; duplicate identical send cannot reuse consumed text.
  const m1 = chatEchoMatchSpan('rapid one', 'rapid one\nrapid two');
  assert.equal(m1?.kind, 'substring');
- assert.equal(m1?.residual, 'rapidtwo');
+ assert.equal(m1?.residual, 'rapid two');
  assert.equal(chatEchoMatchSpan('rapid one', m1.residual), null);
  const m2 = chatEchoMatchSpan('rapid two', m1.residual);
  assert.equal(m2?.kind, 'exact');
@@ -155,15 +155,21 @@ test('normalizeEchoText and chatEchoMatchSpan handle exact, merged rapid sends, 
  const mid = chatEchoMatchSpan('middle123', 'aaaa middle123 bbbb');
  assert.equal(mid?.kind, 'substring');
  assert.equal(chatEchoMatchSpan('aaaabbbb', mid.residual), null);
+ assert.equal(chatEchoMatchSpan('aaaa bbbb', mid.residual), null);
  assert.equal(chatEchoMatchSpan('aaaa', mid.residual)?.residual, 'bbbb');
 
- // ClipMasked prefix match requires trailing '…' OR allowPrefix=true, and >=8 codepoints.
+ // ClipMasked prefix match requires trailing '…' OR allowPrefix=true, and >=8 non-whitespace codepoints.
  const longSent = 'abcdefghij'.repeat(20);
  assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5) + '…')?.kind, 'prefix');
  assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5)), null);
  assert.equal(chatEchoMatchSpan(longSent, 'abcdefghij'.repeat(5), { allowPrefix: true })?.kind, 'prefix');
  assert.equal(chatEchoMatchSpan(longSent, 'abcdefg…'), null);
  assert.equal(chatEchoMatchSpan('please run tests and fix failures', 'please run tests'), null);
+
+ // Space-padded short strings (<8 non-whitespace codepoints) cannot bypass substring or prefix guards.
+ assert.equal(chatEchoMatchSpan('a b c d e', 'a b c d e extra'), null);
+ assert.equal(chatEchoMatchSpan('a b c d e f g h i', 'a b c d e…'), null);
+ assert.equal(chatEchoMatchSpan('a b c d e', 'a b c d e')?.kind, 'exact');
 });
 
 test('reconcileChatReceipts enforces boundaryOffset, 1-to-1 claiming, state guards, and idle grace', () => {
@@ -358,4 +364,196 @@ test('projectChat merges consecutive user items sharing numeric offset while pre
   { id: 'x2', type: 'message', role: 'user', text: 'two' },
  ]);
  assert.equal(noOff.groups.length, 2);
+});
+
+test('Bug 04: whitespace-preserving tiered receipt matching separates A B vs AB and A  B vs A B while preserving framing, CRLF, multi-block, merged sends, and guards', () => {
+ for (const [engine, kind, status] of [
+  ['claude', 'steered', '已插话 · 等待 Agent 看到'],
+  ['codex', 'native-accepted', 'Codex 已接收'],
+ ]) {
+  const id = { run: `r-${engine}`, engine, session: `s-${engine}` };
+  const mk = (extra) => ({
+   id: 'a1', text: '', kind, status, boundaryOffset: 100, deliveredAt: 1000,
+   context: { identity: id, source: 'src1' }, ...extra,
+  });
+
+  // 1. ["打印字符串 'A B'", "打印字符串 'AB'"] with echo "打印字符串 'AB'" clears ONLY receipt #2.
+  const r1 = mk({ id: 'r-space', text: "打印字符串 'A B'", boundaryOffset: 100 });
+  const r2 = mk({ id: 'r-compact', text: "打印字符串 'AB'", boundaryOffset: 100 });
+  const resAB = reconcileChatReceipts([r1, r2], [row("打印字符串 'AB'", 120, 'u-ab')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+  assert.equal(resAB.changed, true, `${engine}: receipt #2 clears`);
+  assert.deepEqual(resAB.remaining.map((r) => r.id), ['r-space'], `${engine}: 'A B' receipt must not be cleared by 'AB' echo`);
+
+  // 2. Single pending "打印字符串 'A B'" with echo "打印字符串 'AB'" stays pending.
+  const singleRes = reconcileChatReceipts([r1], [row("打印字符串 'AB'", 120, 'u-ab-single')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+  assert.equal(singleRes.changed, false, `${engine}: single 'A B' stays pending on 'AB' echo`);
+  assert.deepEqual(singleRes.remaining.map((r) => r.id), ['r-space']);
+
+  // 3. ["打印字符串 'A  B'", "打印字符串 'A B'"] with echo "打印字符串 'A B'" clears ONLY receipt #2 (Pass 1a strict beats Pass 1b collapsed).
+  const rDouble = mk({ id: 'r-double', text: "打印字符串 'A  B'", boundaryOffset: 100 });
+  const rSingle = mk({ id: 'r-single', text: "打印字符串 'A B'", boundaryOffset: 100 });
+  const resTier = reconcileChatReceipts([rDouble, rSingle], [row("打印字符串 'A B'", 130, 'u-single')], { identity: id, source: 'src1', claimed: new Map(), now: 2000 });
+  assert.equal(resTier.changed, true, `${engine}: strict exact wins`);
+  assert.deepEqual(resTier.remaining.map((r) => r.id), ['r-double'], `${engine}: double-space receipt stays pending`);
+ }
+
+ const id = { run: 'r1', engine: 'claude', session: 's1' };
+ const mk = (extra) => ({
+  id: 'a1', text: '', kind: 'delivered', status: '已投递 · 等待原生确认', boundaryOffset: 100, deliveredAt: 1000,
+  context: { identity: id, source: 'src1' }, ...extra,
+ });
+
+ // 4. CRLF and trailing spaces normalize strictly (Pass 1a).
+ const crlfRes = reconcileChatReceipts(
+  [mk({ id: 'crlf', text: 'first line\r\nsecond line   ' })],
+  [row('  first line\nsecond line\r\n', 110, 'u-crlf')],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(crlfRes.changed, true);
+ assert.equal(crlfRes.remaining.length, 0);
+
+ // 5. Multi-block '\n' vs space and <image>/[Image #1] framing double spaces match via Pass 1b collapsed exact.
+ const frameRes = reconcileChatReceipts(
+  [
+   mk({ id: 'multi-nl', text: 'alpha beta\ngamma delta' }),
+   mk({ id: 'img-frame', text: 'check screenshot please' }),
+  ],
+  [
+   row('alpha beta  gamma delta', 120, 'u-multi'),
+   row('<image name=[Image #1] path="/tmp/x.png"></image> [Image #1]  check  [Image #2]  screenshot   please', 130, 'u-img'),
+  ],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(frameRes.changed, true);
+ assert.equal(frameRes.remaining.length, 0);
+
+ // 6. Hyphenated custom tags remain untouched by stripEchoFraming.
+ assert.equal(normalizeEchoText('<image-preview>a  b</image-preview> <pasted_content-foo>c</pasted_content-foo>'), '<image-preview>a b</image-preview> <pasted_content-foo>c</pasted_content-foo>');
+
+ // 7. Merged rapid sends with collapsed substring back-map to strict residual preserving internal whitespace for subsequent strict matching.
+ const claimedMerged = new Map();
+ const mergedRes = reconcileChatReceipts(
+  [
+   mk({ id: 'm-first', text: 'rapid  alpha  one' }),
+   mk({ id: 'm-second', text: "check 'A  B'" }),
+   mk({ id: 'm-third', text: "check 'A B'" }),
+  ],
+  [row("rapid alpha one\ncheck 'A B'", 140, 'u-merged')],
+  { identity: id, source: 'src1', claimed: claimedMerged, now: 2000 },
+ );
+ assert.equal(mergedRes.changed, true);
+ assert.deepEqual(mergedRes.remaining.map((r) => r.id), ['m-second'], 'collapsed back-mapped residual still prefers strict match');
+
+ // 8. NUL stitch guard blocks both 'aaaabbbb' and 'aaaa bbbb' across removed middle slice.
+ const claimedMid = new Map();
+ const midRows = [row('aaaa middle123 bbbb', 150, 'u-mid')];
+ const midFirst = reconcileChatReceipts(
+  [mk({ id: 'mid', text: 'middle123' }), mk({ id: 'stitch-tight', text: 'aaaabbbb' }), mk({ id: 'stitch-space', text: 'aaaa bbbb' })],
+  midRows,
+  { identity: id, source: 'src1', claimed: claimedMid, now: 2000 },
+ );
+ assert.equal(midFirst.changed, true);
+ assert.deepEqual(midFirst.remaining.map((r) => r.id), ['stitch-tight', 'stitch-space']);
+ assert.equal(claimedMid.get('150:u-mid'), 'aaaa\u0000bbbb');
+
+ // 9. Short space-padded string ('a b c d e', 5 non-ws codepoints) cannot substring-match or prefix-match.
+ const shortPadRes = reconcileChatReceipts(
+  [mk({ id: 'pad-sub', text: 'a b c d e' })],
+  [row('a b c d e extra words here', 160, 'u-pad')],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(shortPadRes.changed, false);
+ assert.equal(shortPadRes.remaining.length, 1);
+
+ const shortTruncRes = reconcileChatReceipts(
+  [mk({ id: 'pad-trunc', text: 'a b c d e f g h i j' })],
+  [{ ...row('a b c d e', 170, 'u-pad-trunc'), truncated: true }],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(shortTruncRes.changed, false);
+ assert.equal(shortTruncRes.remaining.length, 1);
+
+ // 10. Pass 2a strict prefix beats Pass 2b collapsed prefix on truncated records.
+ const prefRes = reconcileChatReceipts(
+  [
+   mk({ id: 'pref-single', text: 'alpha beta gamma delta epsilon' }),
+   mk({ id: 'pref-double', text: 'alpha  beta  gamma delta epsilon' }),
+  ],
+  [{ ...row('alpha  beta  gamma', 180, 'u-pref'), truncated: true }],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(prefRes.changed, true);
+ assert.deepEqual(prefRes.remaining.map((r) => r.id), ['pref-single']);
+
+ // 11. matchCollapsedPrefix preserves trailing whitespace before ellipsis so whitespace-distinct receipts never cross-match.
+ assert.equal(chatEchoMatchSpan('请帮我打印字符串AB的内容', '请帮我打印字符串 …'), null);
+ assert.equal(chatEchoMatchSpan('请帮我打印字符串AB的内容', '请帮我打印字符串\n…'), null);
+ const wsPrefixHit = chatEchoMatchSpan('请帮我打印字符串\nXY 的内容', '请帮我打印字符串 …');
+ assert.ok(wsPrefixHit && wsPrefixHit.kind === 'prefix', 'newline before XY collapses to single space matching trailing space before ellipsis');
+
+ const wsPrefixSingle = reconcileChatReceipts(
+  [mk({ id: 'ws-ab', text: '请帮我打印字符串AB的内容' })],
+  [{ ...row('请帮我打印字符串 …', 190, 'u-ws-pref1'), truncated: true }],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(wsPrefixSingle.changed, false, 'trailing space before ellipsis must not clear non-space receipt');
+ assert.deepEqual(wsPrefixSingle.remaining.map((r) => r.id), ['ws-ab']);
+
+ const wsPrefixPair = reconcileChatReceipts(
+  [
+   mk({ id: 'ws-ab', text: '请帮我打印字符串AB的内容' }),
+   mk({ id: 'ws-nl-xy', text: '请帮我打印字符串\nXY 的内容' }),
+  ],
+  [{ ...row('请帮我打印字符串 …', 195, 'u-ws-pref2'), truncated: true }],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(wsPrefixPair.changed, true);
+ assert.deepEqual(wsPrefixPair.remaining.map((r) => r.id), ['ws-ab'], 'whitespace-separated receipt claims trailing-space truncated prefix');
+
+ // 12. Pass 1c/1d sweep strict exact and full-residual collapsed exact after each substring cut (no tier-steal).
+ const t1 = reconcileChatReceipts(
+  [mk({ id: 'r1', text: 'A  B' }), mk({ id: 'r2', text: 'A B' }), mk({ id: 'r3', text: 'please run tests' })],
+  [row('A B\nplease run tests', 200, 'u-t1')],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(t1.changed, true);
+ assert.deepEqual(t1.remaining.map((r) => r.id), ['r1'], 'Pass 1c strict cut sweeps strict exact before Pass 1d collapsed exact');
+
+ const t2 = reconcileChatReceipts(
+  [mk({ id: 'r1', text: 'please  run  tests' }), mk({ id: 'r2', text: 'A  B' }), mk({ id: 'r3', text: 'A B' })],
+  [row('please run tests\nA B', 210, 'u-t2')],
+  { identity: id, source: 'src1', claimed: new Map(), now: 2000 },
+ );
+ assert.equal(t2.changed, true);
+ assert.deepEqual(t2.remaining.map((r) => r.id), ['r2'], 'Pass 1d collapsed cut sweeps strict exact for <8cp residual before earlier collapsed-exact receipt');
+
+ const claimedT3 = new Map();
+ const t3 = reconcileChatReceipts(
+  [mk({ id: 'r1', text: 'prefix1234' }), mk({ id: 'r2', text: 'alpha  beta  gamma' }), mk({ id: 'r3', text: 'alpha beta gamma delta' })],
+  [row('prefix1234\nalpha beta  gamma delta', 220, 'u-t3')],
+  { identity: id, source: 'src1', claimed: claimedT3, now: 2000 },
+ );
+ assert.equal(t3.changed, true);
+ assert.deepEqual(t3.remaining.map((r) => r.id), ['r2'], 'post-Pass-1c collapsed-exact sweep beats Pass 1d collapsed-substring');
+ assert.equal(claimedT3.get('220:u-t3'), '');
+
+ const claimedT4 = new Map();
+ const t4 = reconcileChatReceipts(
+  [mk({ id: 'r1', text: 'prefix1234' }), mk({ id: 'r2', text: 'alpha beta gamma' }), mk({ id: 'r3', text: 'alpha beta gamma delta' })],
+  [row('prefix1234\nalpha beta gamma delta', 230, 'u-t4')],
+  { identity: id, source: 'src1', claimed: claimedT4, now: 2000 },
+ );
+ assert.equal(t4.changed, true);
+ assert.deepEqual(t4.remaining.map((r) => r.id), ['r2'], 'intra-Pass-1c strict-exact sweep beats later strict-substring');
+ assert.equal(claimedT4.get('230:u-t4'), '');
+
+ const claimedT5 = new Map();
+ const t5 = reconcileChatReceipts(
+  [mk({ id: 'r1', text: 'prefix  1234' }), mk({ id: 'r2', text: 'alpha  beta  gamma' }), mk({ id: 'r3', text: 'alpha beta gamma delta' })],
+  [row('prefix 1234\nalpha beta  gamma delta', 240, 'u-t5')],
+  { identity: id, source: 'src1', claimed: claimedT5, now: 2000 },
+ );
+ assert.equal(t5.changed, true);
+ assert.deepEqual(t5.remaining.map((r) => r.id), ['r2'], 'intra-Pass-1d >=8cp collapsed-exact sweep beats later collapsed-substring');
+ assert.equal(claimedT5.get('240:u-t5'), '');
 });

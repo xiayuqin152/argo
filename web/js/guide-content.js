@@ -58,7 +58,7 @@ export const SECTIONS = [
   },
   {
     id: 'keys', title: '常用快捷键',
-    keys: ['switchContext', 'commandPalette', 'newAgent', 'newTerminal', 'splitTerminal', 'closeTab', 'reopenClosedTerminal', 'toggleCode', 'overview', 'sessionLibrary'],
+    keys: ['switchContext', 'commandPalette', 'newAgent', 'newTerminal', 'splitTerminal', 'closeTab', 'reopenClosedTerminal', 'workspaceFiles', 'quickOpen', 'overview', 'sessionLibrary'],
     items: [
       '{key:switchContext} 找地方：搜仓库、任务或分支，回车切过去。{key:commandPalette} 找命令：所有功能都能按名字搜到；在 {key:switchContext} 里先输入 > 也一样。',
     ],

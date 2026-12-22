@@ -3,6 +3,7 @@
 // so node tests cover the behaviour without a browser.
 import { fuzzy } from './fuzzy.js';
 import { store } from './util.js';
+import { storageSlot } from './host-storage.js';
 
 export const RECENT_MAX = 50;
 export const QUICK_LIMIT = 100;
@@ -19,7 +20,10 @@ function asciiMask(s, start) {
   return mask;
 }
 
-function buildMeta(target) {
+function metaOf(f) {
+  const target = f.rel || f.path || '';
+  const cached = entryMeta.get(f);
+  if (cached?.target === target) return cached;
   const relLower = target.toLowerCase();
   const base = relLower.lastIndexOf('/') + 1;
   const baseMask = asciiMask(relLower, base);
@@ -28,20 +32,7 @@ function buildMeta(target) {
     const c = relLower.charCodeAt(i);
     if (c < 128) mask |= 1 << (c & 31);
   }
-  return { target, relLower, base, mask, baseMask };
-}
-
-function cacheEntryMeta(entry) {
-  const meta = buildMeta(entry.rel || entry.path || '');
-  entryMeta.set(entry, meta);
-  return meta;
-}
-
-function metaOf(f) {
-  const target = f.rel || f.path || '';
-  const cached = entryMeta.get(f);
-  if (cached && cached.target === target) return cached;
-  const meta = buildMeta(target);
+  const meta = { target, relLower, base, mask, baseMask };
   entryMeta.set(f, meta);
   return meta;
 }
@@ -67,27 +58,24 @@ function fuzzyScore(qNorm, qCpLen, qMask, t, base, baseMask) {
     }
     return score - tLen * 0.01;
   }
-  const qLen = qNorm.length;
-  for (let pass = 0; pass < 2; pass++) {
-    if (pass === 0 && (baseMask & qMask) !== qMask) continue;
-    const start = pass === 0 ? base : 0;
-    if (pass === 1 && base === 0) break;
-    let qi = 0;
-    let qCh = qNorm.charCodeAt(0);
-    let score = 0;
-    let prev = -2;
-    for (let i = start; i < tLen; i++) {
-      if (t.charCodeAt(i) === qCh) {
-        score += 1;
-        if (i === prev + 1) score += 3;
-        if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
-        if (i >= base) score += 2;
-        prev = i;
-        qi++;
-        if (qi === qLen) return score - tLen * 0.01;
-        qCh = qNorm.charCodeAt(qi);
-      }
+  if (qNorm.length === 1) return NaN;
+  // Match UTF-16 positions like fuzzy(). Search the basename first, then
+  // the full path. indexOf skips runs of unrelated directory characters.
+  const basenameFirst = base && (baseMask & qMask) === qMask;
+  for (let start = basenameFirst ? base : 0; ; start = 0) {
+    let prev = -2, score = 0, next = start;
+    for (let j = 0; j < qNorm.length; j++) {
+      const i = t.indexOf(qNorm[j], next);
+      if (i < 0) break;
+      score += 1;
+      if (i === prev + 1) score += 3;
+      if (i === 0 || isBoundaryCode(t.charCodeAt(i - 1))) score += 2;
+      if (i >= base) score += 2;
+      if (j + 1 === qNorm.length) return score - tLen * 0.01;
+      prev = i;
+      next = i + 1;
     }
+    if (start === 0) break;
   }
   return NaN;
 }
@@ -127,13 +115,13 @@ function heapSiftDown(heap, i) {
   heap[i] = item;
 }
 
-// parseQuery splits the trailing :line off a query ("src/app.js:120"). A bare
+// parseQuery splits a trailing :line or :line:column off a query. A bare
 // ":42" keeps an empty query (the recent list) and only sets the line.
 export function parseQuery(raw) {
   const s = String(raw ?? '').trim();
-  const m = /^(.*?):(\d+)$/.exec(s);
+  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(s);
   if (!m) return { q: s.replace(/\\/g, '/'), line: 0 };
-  return { q: m[1].replace(/\\/g, '/'), line: Number(m[2]) || 0 };
+  return { q: m[1].replace(/\\/g, '/'), line: Number(m[2]) || 0, ...(m[3] ? { column: Number(m[3]) } : {}) };
 }
 
 export function normalizeRoots(roots) {
@@ -166,23 +154,18 @@ export function relativePath(path, roots) {
 // `root + '/'` prefixes) without re-normalizing on every file.
 export function entryOfSorted(path, sorted, prefixes) {
   const name = fastBasename(path);
-  const list = sorted || [];
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i];
-    if (path === r) {
-      const entry = { path, name, rel: name, root: r };
-      cacheEntryMeta(entry);
-      return entry;
-    }
+  let root = '', rel = path;
+  for (let i = 0; i < (sorted?.length || 0); i++) {
+    const r = sorted[i];
     const prefix = prefixes ? prefixes[i] : r + '/';
-    if (path.startsWith(prefix)) {
-      const entry = { path, name, rel: path.slice(prefix.length), root: r };
-      cacheEntryMeta(entry);
-      return entry;
+    if (path === r || path.startsWith(prefix)) {
+      root = r;
+      rel = path === r ? name : path.slice(prefix.length);
+      break;
     }
   }
-  const entry = { path, name, rel: path, root: '' };
-  cacheEntryMeta(entry);
+  const entry = { path, name, rel, root };
+  metaOf(entry);
   return entry;
 }
 
@@ -194,10 +177,17 @@ export function entryOf(path, roots) {
 
 // recentKey keeps one MRU per host and workspace; absolute paths are unique
 // inside it and the picker filters to the current context's roots.
-const recentKey = (hostID, ws) => `loom.quickOpen.recent.${hostID}|${ws}`;
+const recentKey = (hostID, ws) => {
+  if (!hostID || !ws) return '';
+  try { return storageSlot('loom.quickOpen.recent', hostID, ws); }
+  catch { return ''; }
+};
+const legacyRecentKey = (hostID, ws) => `loom.quickOpen.recent.${hostID}|${ws}`;
 
 export function readRecent(hostID, ws) {
-  const list = store.get(recentKey(hostID, ws), []);
+  const key = recentKey(hostID, ws);
+  let list = key ? store.get(key, null) : null;
+  if (list === null) list = store.get(legacyRecentKey(hostID, ws), []);
   return Array.isArray(list) ? list.filter((p) => typeof p === 'string' && p.startsWith('/')).slice(0, RECENT_MAX) : [];
 }
 
@@ -205,9 +195,12 @@ export function readRecent(hostID, ws) {
 export function noteRecentFile(file) {
   if (!file?.path || !file.hostID || !file.ws) return;
   const key = recentKey(file.hostID, file.ws);
+  if (!key) return;
   const list = readRecent(file.hostID, file.ws).filter((p) => p !== file.path);
   list.unshift(file.path);
-  store.set(key, list.slice(0, RECENT_MAX));
+  if (store.set(key, list.slice(0, RECENT_MAX))) {
+    try { globalThis.localStorage?.removeItem?.(legacyRecentKey(file.hostID, file.ws)); } catch { /* ignore */ }
+  }
 }
 
 // rankFiles answers the picker: parsed query, the selected line, how many
@@ -217,7 +210,8 @@ export function noteRecentFile(file) {
 // match that was never opened, and the fuzzy score keeps the filename and
 // consecutive runs in front.
 export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {}) {
-  const { q, line } = parseQuery(query);
+  const parsed = parseQuery(query);
+  const { q } = parsed;
   const src = Array.isArray(files) ? files : [];
   if (!q) {
     const cap = Math.max(0, limit);
@@ -250,7 +244,7 @@ export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {
         items.push({ ...f, recent: false, score: 0, pos: [] });
       }
     }
-    return { q, line, total, items };
+    return { ...parsed, total, items };
   }
   const cap = Math.max(0, limit);
   const qNorm = q.replace(/\s+/g, '').toLowerCase();
@@ -297,5 +291,5 @@ export function rankFiles(query, files, { limit = QUICK_LIMIT, recent = [] } = {
     const m = fuzzy(q, w.f.rel || w.f.path);
     items[i] = { ...w.f, recent: w.recent, score: w.score, pos: m ? m.pos : [] };
   }
-  return { q, line, total, items };
+  return { ...parsed, total, items };
 }

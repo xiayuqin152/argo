@@ -110,9 +110,15 @@ func TestRetireLegacyLeavesWhatTheUserOwns(t *testing.T) {
 // resolving, to the new binary, until nothing needs it.
 func TestRetireLegacyKeepsALinkThatIsStillInUseAndRepointsIt(t *testing.T) {
 	l := layout(t)
-	legacyInstall(t, l, "1.0.9")
+	old := legacyInstall(t, l, "1.0.9")
 	v2, err := l.Install(binary(t, "#!/bin/sh\nexit 0\n"), "2.0.0")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(old, filepath.Join(filepath.Dir(l.Link), "step")); err != nil {
+		t.Fatal(err)
+	}
+	if err := symlinkAtomic("step/../"+filepath.Base(v2)+"/argo", l.Link); err != nil {
 		t.Fatal(err)
 	}
 	res, err := l.RetireLegacy(func() bool { return true })
@@ -147,25 +153,33 @@ func TestRetireLegacyMovesALinkWhoseVersionWasPruned(t *testing.T) {
 	}
 }
 
-// The first upgrade from an install that only has the loomd name: the old
-// version is the "previous" one that pruning must keep, and a later
-// install prunes it like any other (either binary name makes a managed dir).
+// Cold updates switch argo without retiring loomd. Old callbacks can still
+// run through that link until RetireLegacy explicitly removes it.
 func TestInstallOverALoomdInstallKeepsAndLaterPrunesTheOldVersion(t *testing.T) {
 	l := layout(t)
 	old := legacyInstall(t, l, "1.0.9")
-	src := binary(t, "#!/bin/sh\nexit 0\n")
-	if _, err := l.Install(src, "2.0.0"); err != nil {
-		t.Fatal(err)
+	cli := filepath.Join(filepath.Dir(l.Link), "argo-cli")
+	for _, link := range []string{l.Link, cli} {
+		if err := os.Symlink("loomd", link); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(old); err != nil {
-		t.Fatalf("the version the machine ran before the upgrade was pruned: %v", err)
+	for _, version := range []string{"2.0.0", "3.0.0"} {
+		dir := installVersion(t, l, version)
+		if got := target(t, l); got != filepath.Join(dir, "argo") {
+			t.Fatalf("argo after %s: %s", version, got)
+		}
+		if got, err := os.ReadFile(cli); err != nil || string(got) != version {
+			t.Fatalf("argo-cli after %s: %q, %v", version, got, err)
+		}
+		if err := exec.Command(l.LegacyLink()).Run(); err != nil {
+			t.Fatalf("loomd after %s: %v", version, err)
+		}
 	}
-	if _, err := l.Install(binary(t, "#!/bin/sh\nexit 1\n"), "3.0.0"); err != nil {
-		t.Fatal(err)
+	if res, err := l.RetireLegacy(nil); err != nil || res != LegacyRemoved {
+		t.Fatalf("retire loomd: %v, %v", res, err)
 	}
-	if _, err := l.Install(binary(t, "#!/bin/sh\nexit 2\n"), "4.0.0"); err != nil {
-		t.Fatal(err)
-	}
+	installVersion(t, l, "4.0.0")
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
 		t.Fatalf("the loomd version directory is never pruned: %v", err)
 	}
@@ -177,7 +191,11 @@ func TestAdoptGivesALoomdVersionTheArgoName(t *testing.T) {
 	l := layout(t)
 	v := legacyInstall(t, l, "1.0.9")
 	exe := filepath.Join(v, "loomd")
-	if err := l.Adopt(exe); err != nil {
+	step := filepath.Join(t.TempDir(), "step")
+	if err := os.Symlink(v, step); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Adopt(step + "/../" + filepath.Base(v) + "/loomd"); err != nil {
 		t.Fatal(err)
 	}
 	want, _ := os.ReadFile(exe)

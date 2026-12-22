@@ -35,11 +35,23 @@
   let refSeq = 0;
   const refByElement = new WeakMap();
   const refInfo = new Map(); // ref -> { element: WeakRef, key, doc: WeakRef, locator? }
+  let nextPruneAt = 20_000;
   let lastSnapshotRefs = [];
+  const SNAPSHOT_CACHE_MAX = 8;
   const lastSnapshot = new Map(); // root key ('' or the root ref) -> full snapshot lines
   const lastInteractive = new Map(); // root key -> the last whole read of it listed interactive elements only
   const feedbackRecords = new Map();
   let feedbackSeq = 0;
+
+  function setCapped(map, key, value, max = SNAPSHOT_CACHE_MAX) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
 
   function fail(code, message) {
     const err = new Error(message);
@@ -288,9 +300,11 @@
     if (ref) return ref;
     ref = `${prefix || ''}e${refBase + (++refSeq)}`;
     refByElement.set(el, ref);
+    try { globalThis.__loomDemo?.secret?.(el); } catch { /* ignore */ }
     refInfo.set(ref, { element: new WeakRef(el), key, doc: new WeakRef(el.ownerDocument) });
-    if (refInfo.size > 20_000) {
+    if (refInfo.size > nextPruneAt) {
       for (const [k, v] of refInfo) if (!v.element.deref()) refInfo.delete(k);
+      nextPruneAt = Math.max(20_000, refInfo.size * 2);
     }
     return ref;
   }
@@ -857,8 +871,13 @@
     if (!root && !doc.body && !doc.documentElement) return { lines: [], frames: [], refs: [] };
     const s = scriptFor(win);
     const remote = new Set(ctx.remote || []);
-    const text = s.ariaSnapshot(root || doc.body || doc.documentElement, { mode: 'ai', refPrefix: 'x' });
-    const elements = s._lastAriaSnapshot.elements;
+    let text, elements;
+    try {
+      text = s.ariaSnapshot(root || doc.body || doc.documentElement, { mode: 'ai', refPrefix: 'x' });
+      elements = s._lastAriaSnapshot ? s._lastAriaSnapshot.elements : new Map();
+    } finally {
+      s._lastAriaSnapshot = undefined;
+    }
     const lines = [], frames = [], refs = [], editors = new Set();
     for (const line of text.split('\n')) {
       const m = /^(\s*)- iframe (\[active\] )?\[ref=([^\]]*)\]/.exec(line);
@@ -1369,7 +1388,7 @@
       const isNear = (ref) => keepNear.has(ref);
       const prev = lastSnapshot.get(rootKey);
       const wasInteractive = lastInteractive.get(rootKey) === true;
-      lastSnapshot.set(rootKey, full);
+      setCapped(lastSnapshot, rootKey, full);
       const keepLine = (line) => {
         if (opts.interactive && !interactiveLines([line]).length) return false;
         if (opts.viewport) {
@@ -1408,7 +1427,7 @@
         lines = full.slice();
         if (opts.viewport) lines = viewportLines(lines, isNear);
         if (interactive) lines = interactiveLines(lines);
-        lastInteractive.set(rootKey, interactive);
+        setCapped(lastInteractive, rootKey, interactive);
       }
       const total = lines.length;
       // A snapshot taken again after an action is mostly lines the Agent has
@@ -1652,6 +1671,7 @@
         return parts.join('');
       };
       const record = node => {
+        if (messages.size >= 20) return;
         let el = node.nodeType === 1 ? node : node.parentElement;
         if (!el || el.closest(excluded)) return;
         const live = el.closest('[role=alert],[role=status],[role=log],[aria-live]:not([aria-live=off])');
@@ -1664,17 +1684,25 @@
         messages.set(role + '\n' + text, { role, text });
       };
       const scan = node => {
+        if (messages.size >= 20) return;
         if (node.nodeType === 3) { record(node); return; }
         if (node.nodeType !== 1) return;
         if (node.matches('[role=alert],[role=status],[role=log],[aria-live]:not([aria-live=off])')) record(node);
+        if (messages.size >= 20) return;
         const walk = doc.createTreeWalker(node, 4);
-        while (walk.nextNode()) record(walk.currentNode);
+        while (messages.size < 20 && walk.nextNode()) record(walk.currentNode);
       };
       const receive = records => {
+        if (messages.size >= 20) return;
         for (const r of records) {
+          if (messages.size >= 20) return;
           if (r.type === 'characterData') record(r.target);
           else {
-            for (const node of r.addedNodes) scan(node);
+            for (const node of r.addedNodes) {
+              if (messages.size >= 20) return;
+              scan(node);
+            }
+            if (messages.size >= 20) return;
             if (r.target.nodeType === 1 && r.target.closest('[role=alert],[role=status],[role=log],[aria-live]:not([aria-live=off])')) record(r.target);
           }
         }

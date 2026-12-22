@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/configfile"
@@ -162,7 +163,7 @@ func FetchRemoteBase(ctx context.Context, root, branch string) (RemoteBase, erro
 		return RemoteBase{}, failed("git fetch origin "+name+" ", err)
 	}
 	rb.Base, rb.Fetched = "origin/"+name, true
-	if rb.Commit, err = revCommit(root, rb.Base); err != nil {
+	if rb.Commit, err = revCommit(root, "refs/remotes/"+rb.Base); err != nil {
 		return RemoteBase{}, fmt.Errorf("%w：fetch 后仓库 %s 里没有 %s", ErrFetch, root, rb.Base)
 	}
 	rb.FastForward = fastForwardWithSwitch(ctx, root, rb.Base)
@@ -218,7 +219,8 @@ func fastForwardLocal(ctx context.Context, root, remoteRef string) *FastForward 
 	if !gitx.BranchExists(root, branch) {
 		return ffSkip(branch, fmt.Sprintf("本地没有 %s 分支，未快进", branch))
 	}
-	want, err := revCommit(root, remoteRef)
+	fullRemoteRef := "refs/remotes/" + remoteRef
+	want, err := revCommit(root, fullRemoteRef)
 	if err != nil {
 		return ffSkip(branch, fmt.Sprintf("没有 %s，未快进", remoteRef))
 	}
@@ -300,8 +302,10 @@ func fastForwardLocal(ctx context.Context, root, remoteRef string) *FastForward 
 				len(overwritten), pathList(overwritten)))
 		}
 		// The main checkout has the branch: move the branch and its working
-		// tree together, exactly as git merge --ff-only does.
-		if _, err := gitx.Run(ctx, main.Path, nil, "merge", "--ff-only", remoteRef); err != nil {
+		// tree together, exactly as git merge --ff-only does. Pass the
+		// validated commit OID rather than the mutable remote ref so a
+		// concurrent fetch cannot fast-forward past ignoredMergeOverwrites.
+		if _, err := gitx.Run(ctx, main.Path, nil, "merge", "--ff-only", want); err != nil {
 			return ffSkip(branch, "更新本地 "+branch+" 失败："+oneLine(err.Error())+"，未快进")
 		}
 	} else {
@@ -322,24 +326,86 @@ func fastForwardLocal(ctx context.Context, root, remoteRef string) *FastForward 
 // those without asking, so the caller skips instead of losing user data. Only
 // the paths the merge touches are inspected: an ignored node_modules nowhere
 // near the merge is not a reason to skip, and it is never walked.
+//
+// When incoming commits introduce tracked files under a new directory (e.g.
+// out/x.txt), git merge --ff-only also silently unlinks a local ignored file
+// or symlink at an ancestor path (e.g. out). We inspect ancestor components
+// top-down with os.Lstat and only pass non-directory ancestors to git ls-files;
+// real directories are never passed as pathspecs so unrelated ignored trees
+// inside them (such as sub/node_modules) are never walked.
 func ignoredMergeOverwrites(ctx context.Context, main, old, want string) ([]string, error) {
 	out, err := gitx.Run(ctx, main, nil, "diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", old, want)
 	if err != nil {
 		return nil, err
 	}
 	changed := splitNUL(out)
+	query := make([]string, 0, len(changed))
+	queued := make(map[string]bool, len(changed))
+	addQuery := func(p string) {
+		if p != "" && !queued[p] {
+			queued[p] = true
+			query = append(query, p)
+		}
+	}
+	const (
+		ancDir  = 1
+		ancStop = 2
+	)
+	ancStatus := map[string]int{}
+	for _, p := range changed {
+		blocked := false
+		for i := 0; i < len(p); i++ {
+			if p[i] != '/' || i == 0 {
+				continue
+			}
+			anc := p[:i]
+			if st, ok := ancStatus[anc]; ok {
+				if st == ancStop {
+					blocked = true
+					break
+				}
+				continue
+			}
+			info, statErr := os.Lstat(filepath.Join(main, filepath.FromSlash(anc)))
+			if statErr == nil {
+				if info.IsDir() {
+					ancStatus[anc] = ancDir
+					continue
+				}
+				ancStatus[anc] = ancStop
+				addQuery(anc)
+				blocked = true
+				break
+			}
+			if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+				ancStatus[anc] = ancStop
+				blocked = true
+				break
+			}
+			return nil, statErr
+		}
+		if !blocked {
+			addQuery(p)
+		}
+	}
 	var hits []string
+	seenHit := map[string]bool{}
 	// A large fast-forward can name more paths than one command line holds.
-	for len(changed) > 0 {
-		n := min(len(changed), 512)
-		batch := changed[:n]
-		changed = changed[n:]
+	for len(query) > 0 {
+		n := min(len(query), 512)
+		batch := query[:n]
+		query = query[n:]
 		args := append([]string{"--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"}, batch...)
 		out, err := gitx.Run(ctx, main, nil, args...)
 		if err != nil {
 			return nil, err
 		}
-		hits = append(hits, splitNUL(out)...)
+		for _, hit := range splitNUL(out) {
+			if !seenHit[hit] {
+				seenHit[hit] = true
+				hits = append(hits, hit)
+			}
+		}
 	}
 	return hits, nil
 }

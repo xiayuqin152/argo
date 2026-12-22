@@ -2,7 +2,7 @@
 // points. One state and write queue per host/resource survives page closes.
 import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
-import { app, saveSettings, DEFAULT_SETTINGS } from './state.js';
+import { app, saveSettings, setTransientSetting, DEFAULT_SETTINGS } from './state.js';
 import { bus } from './util.js';
 
 const CHECKPOINT = { fields: { checkpointAuto: 'auto', checkpointKeep: 'keep' },
@@ -57,19 +57,28 @@ function applyHost(src, v, host, state, versions, initialOnly = false) {
   if (all && (!initialOnly || !state.answer)) state.answer = v;
   return all;
 }
-function showHostSource(src, state) {
-  for (const [key, field] of Object.entries(state.fields)) app.settings[key] = field.value;
+function showHostSource(src, state, { persist = true } = {}) {
+  for (const [key, field] of Object.entries(state.fields)) {
+    if (persist && field.confirmed) app.settings[key] = field.value;
+    else setTransientSetting(key, field.value);
+  }
   if (src === CHECKPOINT && state.answer) {
     // The fields above have already been merged with pending choices. Only
     // metadata comes from the full response; it cannot reapply old auto/keep.
-    app.settings.checkpointAutoError = state.answer.autoError?.message || '';
+    const autoErr = state.answer.autoError?.message || '';
+    if (persist) app.settings.checkpointAutoError = autoErr;
+    else setTransientSetting('checkpointAutoError', autoErr);
     app.checkpointHintAnswered = !!state.answer.hintAnswered;
     app.checkpointSynced = true;
   }
 }
 export function restoreHostSettings() {
+  for (const src of HOST) {
+    for (const key of Object.keys(src.fields)) setTransientSetting(key, DEFAULT_SETTINGS[key]);
+  }
+  setTransientSetting('checkpointAutoError', '');
   const host = hostState();
-  for (const [src, state] of host.sources) showHostSource(src, state);
+  for (const [src, state] of host.sources) showHostSource(src, state, { persist: false });
 }
 function refreshHostSource(src, state, id, { batch = false } = {}) {
   if (id !== activeHostID()) return;
@@ -85,7 +94,8 @@ export function writeHost(src, body, { hostID: id = activeHostID(), onError } = 
   const patch = { ...body }, versions = {};
   for (const [key, name] of Object.entries(src.fields)) {
     if (!(name in patch)) continue;
-    const field = state.fields[key] ||= { value: app.settings[key], fallback: app.settings[key], version: 0, pending: 0, confirmed: false };
+    const def = DEFAULT_SETTINGS[key];
+    const field = state.fields[key] ||= { value: def, fallback: def, version: 0, pending: 0, confirmed: false };
     if (!field.confirmed && !field.pending) field.fallback = field.value;
     versions[key] = ++field.version;
     field.pending++;
@@ -174,6 +184,5 @@ bus.on('host', () => {
   settingsHost = activeHostID();
   app.checkpointSynced = false;
   app.checkpointHintAnswered = false;
-  app.settings.checkpointAutoError = '';
   restoreHostSettings();
 });

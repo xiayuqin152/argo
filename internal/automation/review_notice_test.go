@@ -83,6 +83,42 @@ func TestHandOffDeliversOnceAndSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestHandOffRestoresEachTaskRound(t *testing.T) {
+	f := newFixture(t)
+	f.enable(true, false)
+	ev := stopEvent()
+	ev.Member, ev.Chain = "task:t1", "task:t1"
+	n := f.review(ev, []Finding{finding("P1", 7)})
+	got, err := f.s.HandOff(context.Background(), n.ID)
+	if err != nil || got.Review.HandedAt == nil {
+		t.Fatalf("first handoff: %+v %v", got, err)
+	}
+
+	// task send changes the member, keeping the chain and its round budget.
+	ev.Member = "task:t2"
+	ev.At = ev.At.Add(time.Second)
+	f.changes.Revision = "v2"
+	next := f.review(ev, []Finding{finding("P2", 8)})
+	if next.ID == n.ID || next.Review.Round != 2 || next.Review.HandedAt != nil {
+		t.Fatalf("new round: %s %+v", next.ID, next.Review)
+	}
+	f.restart()
+	history := f.s.Status().Notices
+	if len(history) != 2 || history[0].ID != n.ID || history[1].ID != next.ID {
+		t.Fatalf("rounds after restart: %+v", history)
+	}
+	first, second := history[0].Review, history[1].Review
+	if first == nil || first.HandedAt == nil || !first.HandedAt.Equal(*got.Review.HandedAt) || second == nil || second.HandedAt != nil {
+		t.Fatalf("handoff state after restart: %+v, %+v", first, second)
+	}
+	if _, err := f.s.HandOff(context.Background(), next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.texts) != 2 || !strings.Contains(f.texts[1], "argo task send t2 -t") || !strings.Contains(f.texts[1], "[P2] file.go:8") {
+		t.Fatalf("second round delivery: %q", f.texts)
+	}
+}
+
 func TestHandOffFailedDeliveryCanRetry(t *testing.T) {
 	f := newFixture(t)
 	f.enable(true, false)

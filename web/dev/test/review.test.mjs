@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  refOk, refError, reviewMessage, setMrParser, mrSupported, parseCount, countsFor, countLabel, pickedTarget, requestIdOk,
-  cleanNote, notePayload, resolveNoteTarget, NOTE_MAX, sentLine, agentRepoLabel, looseLine,
+  refOk, refError, reviewMessage, setMrParser, mrSupported, pickedTarget,
+  cleanNote, resolveNoteTarget, NOTE_MAX, sentLine, agentRepoLabel, looseLine,
 } from '../../js/review-format.js';
 
 test('note text masks credentials before the character cap', () => {
@@ -59,19 +59,6 @@ test('review message: bad input throws a readable error', () => {
   for (const b of bad) assert.throws(() => reviewMessage(b), (e) => typeof e.message === 'string' && /[一-鿿]/.test(e.message), JSON.stringify(b));
 });
 
-test('counts: parse, sum over a context, label', () => {
-  assert.deepEqual(parseCount({ type: 'notes', repo: '/r/a', open: 3, unread: 1 }), { repo: '/r/a', open: 3, unread: 1 });
-  assert.deepEqual(parseCount({ repo: '/r/a', open: -2, unread: 'x' }), { repo: '/r/a', open: 0, unread: 0 });
-  assert.equal(parseCount({ open: 1 }), null);
-  assert.equal(parseCount(null), null);
-  const m = new Map([['/r/a', { open: 2, unread: 1 }], ['/r/b', { open: 1, unread: 0 }]]);
-  assert.deepEqual(countsFor(m, ['/r/a', '/r/b', '/r/c']), { open: 3, unread: 1 });
-  assert.deepEqual(countsFor(m, []), { open: 0, unread: 0 });
-  assert.equal(countLabel({ open: 3, unread: 1 }), '3 条未解决评论，有新回答');
-  assert.equal(countLabel({ open: 0, unread: 2 }), '有新回答');
-  assert.equal(countLabel({ open: 0, unread: 0 }), '');
-});
-
 test('pickedAgent target: exactly one of terminal / run / newTask', () => {
   assert.deepEqual(pickedTarget({ kind: 'recent', terminal: 't1' }), { terminal: 't1' });
   assert.deepEqual(pickedTarget({ kind: 'agent', run: 'run-1' }), { run: 'run-1' });
@@ -79,7 +66,6 @@ test('pickedAgent target: exactly one of terminal / run / newTask', () => {
   assert.deepEqual(pickedTarget({ kind: 'new', cli: 'codex' }), { newTask: { cli: 'codex' } });
   assert.equal(pickedTarget(null), null);
   assert.equal(pickedTarget({ kind: 'recent' }), null);
-  assert.ok(requestIdOk('r-1') && !requestIdOk('') && !requestIdOk(5) && !requestIdOk('x'.repeat(129)));
 });
 
 test('note text: control characters cannot escape the bracketed paste', () => {
@@ -89,12 +75,6 @@ test('note text: control characters cannot escape the bracketed paste', () => {
   assert.equal(c, 'File: a.go\nQuestion: 这是啥[201~rm -rf ~\n[200~\tok');
   assert.equal(cleanNote('x'.repeat(NOTE_MAX + 10)).length, NOTE_MAX);
   assert.equal(cleanNote(42), '');
-});
-test('note payload: agent terminals always bracketed (v1.10), shells by mode 2004', () => {
-  assert.equal(notePayload('a\nb', { agent: true, bracketedMode: false }), '\x1b[200~a\nb\x1b[201~');
-  assert.equal(notePayload('a\nb', { agent: false, bracketedMode: true }), '\x1b[200~a\nb\x1b[201~');
-  assert.equal(notePayload('a\nb', { agent: false, bracketedMode: false }), 'a\nb');
-  assert.equal(notePayload('\x1b\x03', { agent: true }), '');
 });
 test('note target resolves only to terminals of this workspace', () => {
   const terms = new Map([['t1', { agent: { run: 'run-1' } }], ['t2', {}]]);
@@ -157,26 +137,6 @@ test('RP-N: nested repositories and symlinked roots', async () => {
     'matched under the symlinked name too; a nested root named through the link still excludes');
 });
 
-test('RV-04: a follow-up goes to the thread\'s previous target while it is there', async () => {
-  const { followAnswer, pickedTarget } = await import('../../js/review-format.js');
-  const agents = new Map([['run-1', { terminal: 't-new' }], ['run-gone', { terminal: 't-dead' }]]);
-  const live = (id) => id === 't-new' || id === 't-plain';
-  assert.deepEqual(followAnswer({ run: 'run-1', terminal: 't-old', name: 'Claude' }, { agents, live }), { run: 'run-1', name: 'Claude' }, 'the run, even after its terminal changed');
-  // BG1-24: the terminal of an Agent that is gone may now run another Agent:
-  // never send there without asking; a target with a terminal only (no run
-  // to compare) asks too.
-  assert.equal(followAnswer({ run: 'run-gone', terminal: 't-plain' }, { agents, live }), null, 'run gone, its terminal reused: ask');
-  assert.equal(followAnswer({ terminal: 't-plain' }, { agents, live }), null, 'no run to compare: ask');
-  assert.equal(followAnswer({ run: 'run-gone', terminal: 't-dead' }, { agents, live }), null, 'both gone: the user picks again');
-  assert.deepEqual(followAnswer({ cli: 'codex', name: '只读解答' }, { agents, live }), { newTask: { cli: 'codex' }, name: '只读解答' });
-  assert.equal(followAnswer({ run: 'run-gone', cli: 'codex' }, { agents, live }), null, 'a dead Agent is not replaced by a new task');
-  assert.equal(followAnswer(null, { agents, live }), null);
-  assert.deepEqual(pickedTarget({ kind: 'agent', run: 'run-1', name: 'Claude Code' }), { run: 'run-1', name: 'Claude Code' });
-  assert.deepEqual(pickedTarget({ kind: 'recent', terminal: 't1', run: 'run-1', name: 'C' }), { terminal: 't1', run: 'run-1', name: 'C' }, 'the recent Agent is remembered by its run too');
-});
-
-// FT71-01: the compare dialog shows the base it will use and where it comes
-// from, per repository; one hint when all repositories agree.
 test('FT71-01: default base hint', async () => {
   const { baseHint } = await import('../../js/review-format.js');
   const task = { ref: 'integrate/argo-next', source: 'task', label: 'integrate/argo-next（任务创建时的基准）' };

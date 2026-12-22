@@ -15,6 +15,7 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
     private var previewURL: URL?
     private var temporary: [URL] = []
     private var quickLookGeneration: UInt64 = 0
+    private var quickLookTaskKey: UUID?
     private var promises: [ArtifactPromise] = []
     private var mouseEvent: NSEvent?
     private var monitor: Any?
@@ -39,15 +40,25 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
             if op == "drag" { try drag(source); return }
             let quickLookGen: UInt64
             if op == "quickLook" {
+                if let prior = quickLookTaskKey {
+                    tasks.removeValue(forKey: prior)?.cancel()
+                    quickLookTaskKey = nil
+                }
                 quickLookGeneration &+= 1
                 quickLookGen = quickLookGeneration
             } else {
                 quickLookGen = 0
             }
             let key = UUID()
+            if op == "quickLook" {
+                quickLookTaskKey = key
+            }
             tasks[key] = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.tasks[key] = nil }
+                defer {
+                    self.tasks[key] = nil
+                    if self.quickLookTaskKey == key { self.quickLookTaskKey = nil }
+                }
                 do {
                     if op == "preview" {
                         guard source.request != nil else { throw ArtifactError("产物预览需要文件路径") }
@@ -126,9 +137,9 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
                     }
                     self.reply(id, error: nil)
                 } catch {
-                    if op == "quickLook", !Task.isCancelled, !self.closed, self.quickLookGeneration != quickLookGen {
+                    if op == "quickLook", !self.closed, self.quickLookGeneration != quickLookGen {
                         self.reply(id, error: nil)
-                    } else {
+                    } else if !Task.isCancelled {
                         self.reply(id, error: error.localizedDescription)
                     }
                 }
@@ -173,8 +184,13 @@ final class ArtifactPreviewController: NSObject, @preconcurrency QLPreviewPanelD
         for preview in windows { preview.close() }
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        mouseEvent = nil
+        quickLookTaskKey = nil
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
+        let pendingPromises = promises
+        promises.removeAll()
+        for promise in pendingPromises { promise.cancel() }
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.dataSource === self {
             panel.orderOut(nil); panel.dataSource = nil; panel.delegate = nil
         }
@@ -275,10 +291,13 @@ struct ArtifactSource: @unchecked Sendable {
         return data
     }
 
+    static let maxBytes = 20 * 1024 * 1024
+
     func content() async throws -> (Data, String) {
         if let rawURI = inlineURI {
             let prefixLen = inlinePrefixLen
             let mime = inlineType ?? "application/octet-stream"
+            let limit = Self.maxBytes
             let decoded = try await Task.detached(priority: .userInitiated) { () throws -> Data in
                 var raw = rawURI
                 let data: Data? = raw.withUTF8 { buf in
@@ -287,7 +306,7 @@ struct ArtifactSource: @unchecked Sendable {
                                        count: buf.count - prefixLen, deallocator: .none)
                     return Data(base64Encoded: payload)
                 }
-                guard let data, !data.isEmpty, data.count <= 20 * 1024 * 1024 else {
+                guard let data, !data.isEmpty, data.count <= limit else {
                     throw ArtifactError("无效的图片")
                 }
                 return data
@@ -301,39 +320,206 @@ struct ArtifactSource: @unchecked Sendable {
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.httpShouldSetCookies = false
-        let delegate = ArtifactDownloadDelegate()
+        let delegate = ArtifactDownloadDelegate(maxBytes: Self.maxBytes)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw ArtifactError("产物读取失败或授权已过期") }
-        guard data.count <= 20 * 1024 * 1024 else { throw ArtifactError("产物超过 20 MiB") }
-        return (data, http.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: ";").first ?? "application/octet-stream")
+        return try await delegate.run(request: request, on: session)
     }
 }
 
-private final class ArtifactDownloadDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ArtifactDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var gotResponse = false
+    private var contentType = "application/octet-stream"
+    private var data = Data()
+    private var failure: Error?
+    private var cancelled = false
+    private var completedResult: Result<(Data, String), Error>?
+    private var continuation: CheckedContinuation<(Data, String), Error>?
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    func run(request: URLRequest, on session: URLSession) async throws -> (Data, String) {
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let done = completedResult {
+                    lock.unlock()
+                    cont.resume(with: done)
+                    return
+                }
+                if cancelled {
+                    lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            data = Data()
+            let cont = continuation
+            continuation = nil
+            if completedResult == nil {
+                completedResult = .failure(CancellationError())
+            }
+            lock.unlock()
+            task.cancel()
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func recordFailure(_ error: Error) {
+        lock.lock()
+        if failure == nil {
+            failure = error
+        }
+        data = Data()
+        lock.unlock()
+    }
+
+    private func finish(_ result: Result<(Data, String), Error>) {
+        lock.lock()
+        guard completedResult == nil else {
+            lock.unlock()
+            return
+        }
+        completedResult = result
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
     // Never forward an Authorization header through a redirect.
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            recordFailure(ArtifactError("产物读取失败或授权已过期"))
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            recordFailure(ArtifactError("产物超过 20 MiB"))
+            completionHandler(.cancel)
+            return
+        }
+        let mime = http.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: ";").first ?? "application/octet-stream"
+        lock.lock()
+        if failure != nil || cancelled {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        gotResponse = true
+        contentType = mime
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock()
+        if failure != nil || cancelled {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        if data.count + chunk.count > maxBytes {
+            failure = ArtifactError("产物超过 20 MiB")
+            data = Data()
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let explicit = failure
+        let okResponse = gotResponse
+        let mime = contentType
+        let bytes = data
+        data = Data()
+        lock.unlock()
+        if let explicit {
+            finish(.failure(explicit))
+        } else if let error {
+            finish(.failure(error))
+        } else if !okResponse {
+            finish(.failure(ArtifactError("产物读取失败或授权已过期")))
+        } else {
+            finish(.success((bytes, mime)))
+        }
+    }
 }
 
-private final class ArtifactPromise: NSObject, NSFilePromiseProviderDelegate {
+private final class ArtifactPromise: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
     let source: ArtifactSource
-    var started = false
+    private let lock = NSLock()
+    private var _started = false
+    private var cancelled = false
+    private var task: Task<Void, Never>?
     var finished: (() -> Void)?
+
+    var started: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _started
+    }
+
     init(source: ArtifactSource) { self.source = source }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let running = task
+        task = nil
+        lock.unlock()
+        running?.cancel()
+    }
+
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { source.name }
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { .main }
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-        started = true
-        // AppKit invokes this only when Finder/Feishu accepts the promise.
-        Task {
+        lock.lock()
+        _started = true
+        if cancelled {
+            lock.unlock()
+            completionHandler(CancellationError())
+            finished?()
+            return
+        }
+        let source = self.source
+        let running = Task { [weak self] in
             do {
                 let data = try await source.download()
+                try Task.checkCancellation()
                 try data.write(to: url, options: .withoutOverwriting)
                 completionHandler(nil)
-            } catch { completionHandler(error) }
-            finished?()
+            } catch {
+                completionHandler(error)
+            }
+            if let self {
+                self.lock.withLock { self.task = nil }
+                self.finished?()
+            }
         }
+        task = running
+        lock.unlock()
     }
 }
 
@@ -417,6 +603,16 @@ private final class ArtifactPreviewWindow: NSWindowController, NSWindowDelegate,
     func windowWillClose(_ notification: Notification) {
         view.stopLoading()
         view.navigationDelegate = nil
+        view.uiDelegate = nil
+        let content = view.configuration.userContentController
+        content.removeAllScriptMessageHandlers()
+        content.removeAllUserScripts()
+        if !view.closeWebPage() {
+            view.loadHTMLString("", baseURL: nil)
+        }
+        view.removeFromSuperview()
+        window?.contentView = nil
+        window?.delegate = nil
         onClose?()
     }
 }

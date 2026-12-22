@@ -24,15 +24,19 @@ export async function openSessionExport({ ws = app.wsId, run = '', session = nul
   opening = true;
   // 所有续传都归属于打开导出时的 host/workspace。
   const scope = focusRef(), hostApi = apiFor(scope.hostID);
-  let view, summary = '', summaryNote = '';
+  let view, summary = '', summaryNote = '', redactedTitle = '';
   try {
     view = session ? await hostApi.sessionExport(session.id, { ws, engine: session.engine, source: session.source }) : await hostApi.agentExport(run);
+    if (!view.title && title) {
+      try { redactedTitle = (await hostApi.redact(title)).text || ''; } catch { redactedTitle = ''; }
+    }
+    const safeTitle = view.title || redactedTitle || '';
     const owner = view.run || run;
     if (owner) {
       // FT17-01's summary, masked by the same rule before it is shown.
       try {
         const detail = await hostApi.agent(owner);
-        summary = (await hostApi.redact(summaryMarkdown({ title: title || detail?.title, detail, plan: detail?.plan }))).text;
+        summary = (await hostApi.redact(summaryMarkdown({ title: safeTitle || detail?.title, detail, plan: detail?.plan }))).text;
       } catch (e) { summaryNote = '工作摘要没有生成：' + (e?.message || e); }
     }
   } catch (e) {
@@ -42,7 +46,7 @@ export async function openSessionExport({ ws = app.wsId, run = '', session = nul
     opening = false;
   }
   if (!stillFocused(scope)) return;
-  const name = title || view.title || '会话';
+  const name = view.title || redactedTitle || '会话';
   if (!view.turns.length) { toast('这个会话还没有消息', 'warn'); return; }
 
   const range = { id: 'all', n: DEFAULT_LAST, offset: null };

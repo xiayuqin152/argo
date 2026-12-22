@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -74,7 +75,19 @@ type debateItemJSON struct {
 	Text string `json:"text"`
 }
 
+// argoReviewDebate is invoked by reviewMain (`argo review debate ...`), which
+// prints top-level reviewHelp on flag.ErrHelp. Subcommands print their own
+// debate help, so flag.ErrHelp is absorbed here to avoid double output.
 func argoReviewDebate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if err := runReviewDebate(args, stdin, stdout, stderr); !errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return nil
+}
+
+// runReviewDebate runs `argo-cli review debate ...` and preserves flag.ErrHelp
+// so argoCLI callers and schema tests observe the standard help sentinel.
+func runReviewDebate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		_, err := io.WriteString(stdout, reviewDebateHelp)
 		return err
@@ -175,6 +188,9 @@ func reviewDebateShow(action string, args []string, stdout, stderr io.Writer) er
 	f, asJSON := reviewDebateFlags(action, stderr)
 	pos, err := parseInterleaved(f, args, func(s string, a ...any) error { return usageError(fmt.Errorf(s, a...)) })
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, reviewDebateHelp)
+		}
 		return err
 	}
 	if len(pos) > 1 {

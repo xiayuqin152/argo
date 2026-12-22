@@ -3,13 +3,31 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/workspace"
 )
+
+// These metadata requests use the authenticated handler directly. They need
+// a private task store, but no PTY daemon, CLI or HTTP listener.
+func taskMetadataEnv(t *testing.T) *env {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	s, err := New(testToken, workspace.OpenAt(filepath.Join(dir, "workspaces.json")), nil, nil, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return &env{t: t, home: dir, s: s, host: "127.0.0.1"}
+}
 
 // UT-03/UT-07: the team's cards know their family round, and the board
 // endpoint reads one row per family of a run.
@@ -17,7 +35,7 @@ func TestTaskCardRoundsAndBoard(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	at := time.Now().Add(-time.Hour)
 	for i, id := range []string{"r1", "r2", "r3"} {
 		m := providers.TaskMeta{ID: id, TaskID: "r1", Name: "fix", ProtocolVersion: 1, Run: "lead", Engine: "claude", CLI: "claude", Status: providers.TaskDone, Outcome: providers.OutcomeReportedDone, Created: at.Add(time.Duration(i) * time.Minute),
@@ -44,15 +62,39 @@ func TestTaskCardRoundsAndBoard(t *testing.T) {
 		t.Fatalf("solo: %+v %+v", c, c.Worktree)
 	}
 
+	notes := filepath.Join(e.home, "review notes.md")
+	write(t, notes, "第一行\r\n第二行\n")
+	if _, err := providers.SetTaskReview("r2", providers.ReviewChange{State: providers.ReviewChanges, Notes: notes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := providers.SetTaskReview("r3", providers.ReviewChange{State: providers.ReviewPending}); err != nil {
+		t.Fatal(err)
+	}
+	// The board projects the review of the family, without reading the copy
+	// or publishing the private timestamp used for delivery recovery.
+	copyPath, err := providers.TaskFile("r1", "review-notes.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(copyPath); err != nil {
+		t.Fatal(err)
+	}
 	var board struct {
 		Rows       []providers.BoardRow `json:"rows"`
 		Unreadable []string             `json:"unreadable"`
 	}
-	e.api(http.MethodGet, "/api/tasks/board?run=lead", nil, &board)
+	response := e.do(http.MethodGet, "/api/tasks/board?run=lead", nil, bearer)
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &board) != nil ||
+		strings.Contains(response.Body.String(), `"notes_at"`) || strings.Contains(response.Body.String(), `"recorded_at"`) {
+		t.Fatalf("review board response: %d %s", response.Code, response.Body)
+	}
 	if len(board.Rows) != 2 || board.Unreadable == nil {
 		t.Fatalf("board: %+v", board)
 	}
 	fix, solo := board.Rows[0], board.Rows[1]
+	if r := fix.Review; r == nil || r.State != providers.ReviewPending || r.Notes == nil || r.Notes.Source != notes || r.Notes.Attached != "" || fix.ReviewError != "" || solo.Review != nil {
+		t.Fatalf("family review: %+v, %q", r, fix.ReviewError)
+	}
 	if fix.Family != "r1" || fix.Rounds != 3 || fix.Latest != "r3" || fix.Summary != "round r3" || fix.Worktree != nil || fix.ReportFile != "/w/notes/report.md" {
 		t.Fatalf("fix row: %+v", fix)
 	}
@@ -105,7 +147,7 @@ func TestTaskCheckFixAndSendEndpoints(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	code := 1
 	fixture := func(id, status string, check *providers.TaskCheck) {
 		protocolTaskFixture(t, providers.TaskMeta{ID: id, ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude", CLI: "claude", Autonomy: providers.AutonomyFull,

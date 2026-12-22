@@ -39,9 +39,11 @@ func (m *Manager) Revoke(phoneOnly bool) {
 		l.stopOnce.Do(func() { close(l.stop) })
 		closed = append(closed, l)
 	}
+	m.pendingUnbind = append(m.pendingUnbind, closed...)
 	m.mu.Unlock()
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.drainPendingUnbind()
 	for _, l := range closed {
 		m.unbind(l)
 	}
@@ -104,12 +106,31 @@ type Stats struct {
 func (m *Manager) UpdateStats(stats []Stats) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var (
+		hasEpoch bool
+		curEpoch uint64
+	)
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		var liveHost bool
+		curEpoch, liveHost = em.CurrentHostEpoch()
+		cbEpoch := em.ActiveCallbackEpoch()
+		if !liveHost || (cbEpoch != 0 && curEpoch != cbEpoch) {
+			return
+		}
+		hasEpoch = true
+	}
 	for _, s := range stats {
 		l := m.open[s.Name]
 		if l == nil || s.Conns < 0 || s.Conns > maxConns || s.BytesIn < 0 || s.BytesOut < 0 || (s.State != "ready" && s.State != "opening" && s.State != "error") {
 			continue
 		}
+		if hasEpoch && l.stateEpoch > curEpoch {
+			continue
+		}
 		l.info.State = s.State
+		if hasEpoch {
+			l.stateEpoch = curEpoch
+		}
 		if l.info.Kind == ToMac {
 			l.info.LastError = s.LastError
 			l.info.Conns = s.Conns
@@ -128,13 +149,46 @@ func (m *Manager) UpdateStats(stats []Stats) {
 func (m *Manager) HostChanged(connected bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var (
+		hasEpoch bool
+		curEpoch uint64
+	)
+	if em, ok := m.opts.Mac.(hostEpochMac); ok {
+		var liveHost bool
+		curEpoch, liveHost = em.CurrentHostEpoch()
+		cbEpoch := em.ActiveCallbackEpoch()
+		if !connected {
+			if liveHost {
+				return
+			}
+		} else {
+			if !liveHost {
+				for _, l := range m.open {
+					if l.opening {
+						continue
+					}
+					l.stateEpoch = 0
+					l.info.State = "disconnected"
+				}
+				return
+			}
+			if cbEpoch != 0 && curEpoch != cbEpoch {
+				return
+			}
+		}
+		hasEpoch = true
+	}
 	for _, l := range m.open {
-		if l.info.State == "opening" {
+		if l.opening {
 			continue
 		}
 		if connected {
+			if hasEpoch && l.stateEpoch >= curEpoch && (l.info.State == "ready" || l.info.State == "error") {
+				continue
+			}
 			l.info.State = "restoring"
 		} else {
+			l.stateEpoch = 0
 			l.info.State = "disconnected"
 		}
 	}
