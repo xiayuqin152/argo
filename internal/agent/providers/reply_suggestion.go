@@ -62,8 +62,8 @@ Rules:
 - Reply ONLY with the user's message text, matching the language of the conversation (Chinese or English).
 - Maximum 80 characters, single line, plain text only (no quotes, no backticks, no markdown, no labels like "Suggestion:" or "User:").
 - Write strictly in the user's voice (never the assistant's voice like "Let me..." or "我来...").
-- If the assistant asked a question, offered choices, or proposed concrete next steps, predict the most useful concise user reply.
-- If there is no clear next step or only pure pleasantries would fit, output exactly: NONE
+- Predict a concrete, natural engineering follow-up both when the assistant asked a question / offered choices AND when the assistant just finished implementing, debugging, analyzing, or reporting results (for example: running tests, committing or pushing changes, verifying an edge case, checking logs/metrics, or inspecting the next item grounded in the conversation context).
+- Output exactly NONE ONLY when the conversation is pure small-talk or a farewell with no plausible follow-up action.
 - Never suggest destructive commands (such as rm -rf, git reset --hard, git push --force, or drop table).`
 
 // SuggestionEndpoint describes a resolved local model API endpoint used for
@@ -2195,6 +2195,7 @@ var suggestionWrapPairs = [][2]string{
 	{`"`, `"`},
 	{`'`, `'`},
 	{"`", "`"},
+	{"**", "**"},
 	{"“", "”"},
 	{"‘", "’"},
 	{"「", "」"},
@@ -2279,6 +2280,9 @@ func stripWrappingQuotes(s string) (string, bool) {
 	for _, pair := range suggestionWrapPairs {
 		if len(s) > len(pair[0])+len(pair[1]) && strings.HasPrefix(s, pair[0]) && strings.HasSuffix(s, pair[1]) {
 			inner := strings.TrimSpace(s[len(pair[0]) : len(s)-len(pair[1])])
+			if pair[0] == "**" && strings.Contains(inner, "**") {
+				continue
+			}
 			return inner, true
 		}
 	}
@@ -2356,9 +2360,8 @@ type suggestionCacheEntry struct {
 }
 
 type suggestionFlight struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	waiters int
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 type suggestionGatewayState struct {
@@ -2673,9 +2676,10 @@ func (p *Predictor) ClearCache() {
 	p.lru.Init()
 	clear(p.entries)
 	clear(p.gateways)
-	for key := range p.flights {
+	for key, fc := range p.flights {
 		delete(p.flights, key)
 		p.sf.Forget(key)
+		fc.cancel()
 	}
 }
 
@@ -3035,7 +3039,6 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 		fc = &suggestionFlight{ctx: callCtx, cancel: cancel}
 		p.flights[key] = fc
 	}
-	fc.waiters++
 	ch := p.sf.DoChan(key, func() (any, error) {
 		val, cacheable := p.execute(fc.ctx, req, excerpt)
 		p.mu.Lock()
@@ -3054,22 +3057,14 @@ func (p *Predictor) Suggest(ctx context.Context, req SuggestionRequest) string {
 
 	select {
 	case res := <-ch:
-		p.mu.Lock()
-		fc.waiters--
-		p.mu.Unlock()
 		if s, ok := res.Val.(string); ok {
 			return s
 		}
 		return ""
 	case <-ctx.Done():
-		p.mu.Lock()
-		fc.waiters--
-		if fc.waiters <= 0 && p.flights[key] == fc {
-			delete(p.flights, key)
-			p.sf.Forget(key)
-			fc.cancel()
-		}
-		p.mu.Unlock()
+		// Keep the bounded (<= p.timeout) singleflight running in the background
+		// so transient client aborts (e.g. rapid tab switches or AbortController
+		// resets) still populate the LRU cache for instant subsequent hits.
 		return ""
 	}
 }

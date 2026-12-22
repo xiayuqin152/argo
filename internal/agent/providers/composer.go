@@ -2329,16 +2329,17 @@ func claudeBoxHasAcceptHint(lines []string, prompt, end int, afterPrompt string,
 	return hasTrailingClaudeAcceptHint(claudeBoxRowText(lines[end-1], sideBordered, true))
 }
 
-func codexSingleRowBox(lines []string, prompt, end int) bool {
+func codexBoxRowCount(lines []string, prompt, end int) int {
 	if isBoxBorder(lines[end]) {
-		return end == prompt+1
+		return end - prompt
 	}
+	rows := 1
 	for i := prompt + 1; i < end; i++ {
 		if strings.TrimSpace(lines[i]) != "" {
-			return false
+			rows++
 		}
 	}
-	return true
+	return rows
 }
 
 // SuggestionBoxIdleWithoutDim reports that a Claude Code or Codex composer box
@@ -2348,7 +2349,10 @@ func codexSingleRowBox(lines []string, prompt, end int) bool {
 //  1. Valid single-row box with no dialog and not ComposerBusy where the cursor
 //     stands right after the prompt marker ("❯ " / "› "), ahead of any ghost
 //     placeholder or suggestion text.
-//  2. Valid idle Claude box whose text ends with Claude Code's trailing
+//  2. Valid 1–2 row box with no dialog and not ComposerBusy where Ink/Ratatui
+//     hid the VT cursor and parked it outside the input box (cursorY > end,
+//     cursorY >= end on borderless Codex footers, or origin (0, 0)).
+//  3. Valid idle Claude box whose text ends with Claude Code's trailing
 //     "tab to accept" / "tab to accept · ↵ send" / "tab to accept · ⏎ send"
 //     ghost-suggestion hint.
 func SuggestionBoxIdleWithoutDim(engine string, lines []string, cursorX, cursorY int) bool {
@@ -2375,11 +2379,18 @@ func SuggestionBoxIdleWithoutDim(engine string, lines []string, cursorX, cursorY
 	if !found {
 		return false
 	}
-	singleRow := end == prompt+1
+	boxRows := end - prompt
 	if engine == "codex" {
-		singleRow = codexSingleRowBox(lines, prompt, end)
+		boxRows = codexBoxRowCount(lines, prompt, end)
 	}
-	if singleRow && cursorY == prompt && cursorX == promptVisualCol(marker, lines[prompt])+2 {
+	if boxRows == 1 && cursorY == prompt && cursorX == promptVisualCol(marker, lines[prompt])+2 {
+		return true
+	}
+	cursorParkedOutside := cursorY > end || (cursorX == 0 && cursorY == 0)
+	if engine == "codex" && !isBoxBorder(lines[end]) && cursorY >= end {
+		cursorParkedOutside = true
+	}
+	if boxRows >= 1 && boxRows <= 2 && cursorParkedOutside {
 		return true
 	}
 	if engine == "claude" {

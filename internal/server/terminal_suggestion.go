@@ -111,6 +111,8 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	chatSurface := r.URL.Query().Get("surface") == "chat"
+	allowTier1 := false
 	if len(screen.Lines) > 0 {
 		if terminalDialogOpen(engine, screen) || providers.ComposerBusy(engine, screen.Lines) {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
@@ -123,23 +125,26 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		case "codex":
 			empty = providers.CodexInputBoxEmptyWithDim(screen.Lines, screen.DimRows)
 		}
-		if !empty && (len(screen.DimRows) > 0 || !providers.SuggestionBoxIdleWithoutDim(engine, screen.Lines, screen.CursorX, screen.CursorY)) {
+		allowTier1 = empty || (len(screen.DimRows) == 0 && providers.SuggestionBoxIdleWithoutDim(engine, screen.Lines, screen.CursorX, screen.CursorY))
+		if !allowTier1 && !chatSurface {
 			writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 			return
 		}
 	}
-	// Tier 1: native dim ghost prompt suggestion extracted directly from screen.
-	nativeText := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows)
-	if nativeText == "" && len(screen.DimRows) == 0 {
-		nativeText = providers.PromptSuggestionFromAcceptHint(engine, screen.Lines)
-	}
-	if nativeText != "" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"suggestion": nativeText,
-			"engine":     engine,
-			"source":     "native",
-		})
-		return
+	if allowTier1 {
+		// Tier 1: native dim ghost prompt suggestion extracted directly from screen.
+		nativeText := providers.PromptSuggestion(engine, screen.Lines, screen.DimRows)
+		if nativeText == "" && len(screen.DimRows) == 0 {
+			nativeText = providers.PromptSuggestionFromAcceptHint(engine, screen.Lines)
+		}
+		if nativeText != "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"suggestion": nativeText,
+				"engine":     engine,
+				"source":     "native",
+			})
+			return
+		}
 	}
 	// Tier 2: transcript-backed model prediction (works for Claude + Codex,
 	// managed + unmanaged, and even when DimRows is nil).

@@ -308,6 +308,12 @@ func TestSanitizeReplySuggestion(t *testing.T) {
 		{"valid english", "Run go test ./... to verify", "Run go test ./... to verify"},
 		{"strip prefix and quotes", "建议：\"推送分支并提交 PR\"", "推送分支并提交 PR"},
 		{"strip english prefix and backticks", "Next reply: `Run the integration suite`", "Run the integration suite"},
+		{"strip markdown bold wrap zh", "**运行单元测试验证修复**", "运行单元测试验证修复"},
+		{"strip markdown bold wrap en", "**Run go test ./...**", "Run go test ./..."},
+		{"strip prefix and bold wrap", "建议：**推送分支并提交 PR**", "推送分支并提交 PR"},
+		{"bold wrapped sentinel rejected", "**NONE**", ""},
+		{"inline single backticks preserved zh", "检查 `orders_daily` 表数据", "检查 `orders_daily` 表数据"},
+		{"inline single backticks preserved en", "Run `go test ./...` now", "Run `go test ./...` now"},
 		{"strip recommendation prefix", "推荐回复：「选方案 B，保留现有接口」", "选方案 B，保留现有接口"},
 		{"strip user prefix", "User: Add unit tests for the cache", "Add unit tests for the cache"},
 		{"collapse whitespace", "  继续修复\n\t剩下的   2 个测试  ", "继续修复 剩下的 2 个测试"},
@@ -492,7 +498,7 @@ func TestPredictorAnthropicOpenAISingleflightCacheAndCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("ctx cancel aborts upstream immediately and does not poison cache", func(t *testing.T) {
+	t.Run("uncached ctx cancel aborts upstream immediately", func(t *testing.T) {
 		clearSuggestionEnv(t)
 		var calls atomic.Int32
 		firstStarted := make(chan struct{})
@@ -523,8 +529,7 @@ func TestPredictorAnthropicOpenAISingleflightCacheAndCancel(t *testing.T) {
 
 		pred := NewPredictor(srv.Client())
 		req := SuggestionRequest{
-			CacheKey: "t3|s3|200",
-			Engine:   "claude",
+			Engine: "claude",
 			Turns: []SuggestionTurn{
 				{Role: "user", Text: "Fix lint"},
 				{Role: "assistant", Text: "Lint is clean. Ready to commit?"},
@@ -542,18 +547,161 @@ func TestPredictorAnthropicOpenAISingleflightCacheAndCancel(t *testing.T) {
 		select {
 		case <-firstCanceled:
 		case <-time.After(2 * time.Second):
-			t.Fatal("upstream request was not canceled on ctx cancel")
+			t.Fatal("uncached upstream request was not canceled on ctx cancel")
 		}
 		if got := <-done; got != "" {
-			t.Fatalf("canceled Suggest = %q, want empty", got)
+			t.Fatalf("canceled uncached Suggest = %q, want empty", got)
 		}
 
-		// Retry with same cacheKey must NOT have cached empty from ctx.Canceled.
 		if got := pred.Suggest(context.Background(), req); got != "Commit and push changes" {
-			t.Fatalf("retry after cancel = %q, want %q", got, "Commit and push changes")
+			t.Fatalf("retry after uncached cancel = %q, want %q", got, "Commit and push changes")
 		}
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("upstream calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("cached ctx cancel returns promptly while background singleflight populates cache", func(t *testing.T) {
+		clearSuggestionEnv(t)
+		var (
+			calls            atomic.Int32
+			upstreamCanceled atomic.Bool
+			gateMu           sync.Mutex
+			gate             = make(chan struct{})
+			started          = make(chan struct{}, 4)
+			responded        = make(chan struct{}, 4)
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			calls.Add(1)
+			started <- struct{}{}
+			gateMu.Lock()
+			g := gate
+			gateMu.Unlock()
+			select {
+			case <-g:
+			case <-r.Context().Done():
+				upstreamCanceled.Store(true)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"Commit and push changes"}]}`))
+			responded <- struct{}{}
+		}))
+		defer func() {
+			gateMu.Lock()
+			select {
+			case <-gate:
+			default:
+				close(gate)
+			}
+			gateMu.Unlock()
+			srv.CloseClientConnections()
+			srv.Close()
+		}()
+
+		t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-cancel-cached-123456")
+
+		pred := NewPredictor(srv.Client())
+		req1 := SuggestionRequest{
+			CacheKey: "t3|s3|200",
+			Engine:   "claude",
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "Fix lint"},
+				{Role: "assistant", Text: "Lint is clean. Ready to commit?"},
+			},
+		}
+
+		// Case 1: first caller aborts mid-flight -> returns "" promptly without canceling upstream;
+		// once background singleflight completes, second caller gets cached result with 1 total upstream call.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan string, 1)
+		go func() {
+			done1 <- pred.Suggest(ctx1, req1)
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first cached upstream request")
+		}
+		cancel1()
+		select {
+		case got := <-done1:
+			if got != "" {
+				t.Fatalf("canceled first caller = %q, want empty", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled first caller did not return promptly")
+		}
+
+		close(gate)
+		select {
+		case <-responded:
+		case <-time.After(2 * time.Second):
+			t.Fatal("background singleflight did not complete after caller abort")
+		}
+		if upstreamCanceled.Load() {
+			t.Fatal("cached upstream singleflight was canceled on transient caller abort")
+		}
+		// Wait briefly for cache publication (or join the completing flight) and assert 1 total upstream call.
+		if got := pred.Suggest(context.Background(), req1); got != "Commit and push changes" {
+			t.Fatalf("second caller after background singleflight = %q, want %q", got, "Commit and push changes")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream calls after cached singleflight = %d, want 1", got)
+		}
+
+		// Case 2: second caller arrives while background singleflight is STILL in-flight after first caller aborted -> coalesces onto same flight.
+		gateMu.Lock()
+		gate = make(chan struct{})
+		gateMu.Unlock()
+		req2 := req1
+		req2.CacheKey = "t3|s3|201"
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		done2 := make(chan string, 1)
+		go func() {
+			done2 <- pred.Suggest(ctx2, req2)
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second key upstream request")
+		}
+		cancel2()
+		select {
+		case got := <-done2:
+			if got != "" {
+				t.Fatalf("canceled caller on req2 = %q, want empty", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled caller on req2 did not return promptly")
+		}
+
+		done3 := make(chan string, 1)
+		go func() {
+			done3 <- pred.Suggest(context.Background(), req2)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		gateMu.Lock()
+		close(gate)
+		gateMu.Unlock()
+
+		select {
+		case got := <-done3:
+			if got != "Commit and push changes" {
+				t.Fatalf("coalesced second caller = %q, want %q", got, "Commit and push changes")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("coalesced second caller timed out")
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("total upstream calls across both keys = %d, want 2", got)
 		}
 	})
 

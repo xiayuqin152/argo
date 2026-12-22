@@ -86,8 +86,10 @@ function createChatFixture() {
     return node;
   };
   const card = { state: 'done', engine: 'claude', stateStartedAt: '2026-12-20T10:00:00Z', lastReply: '已完成修改' };
+  let terminalChatHandler = async () => ({ items: [], start: 0, end: 0, newer: false, identity: { run: 'run-1', engine: 'claude', pid: 1, start: '1', started: '2026-12-20T09:00:00Z', session: 'sess-1' } });
   const apiStub = {
     terminalSuggestion: async () => { suggestionCalls++; return suggestionReply; },
+    terminalChat: async (...args) => terminalChatHandler(...args),
   };
   const busListeners = new Map();
   const bus = {
@@ -97,6 +99,7 @@ function createChatFixture() {
   let ioCallback = null;
   const context = {
     document,
+    AbortController,
     window: { localStorage: { getItem: () => null }, addEventListener: (n, fn) => on(windowListeners, n, fn), removeEventListener: (n, fn) => off(windowListeners, n, fn) },
     h, icon: () => new Node('svg'), ChatWindow, chatScope: () => 'fixture', apiFor: () => apiStub, isMac: true,
     createImeGuard: () => createImeGuard({ schedule: (fn) => fn() }), bindImeGuard, askChoices, askLabels,
@@ -104,8 +107,10 @@ function createChatFixture() {
     activeHostID: () => 'host-1', visiblePane: () => true, bus,
     chatModelOptions, chatModelBlock, chatModelNameOK, toast() {}, cleanText: (s) => String(s || ''),
     fallbackIsSlashText: (s) => String(s || '').trimStart().startsWith('/'),
+    loadDrafts: () => new Map(), setDraft() {}, draftKey: (h) => `loom.drafts:${h}`, hostIdentity: () => 'host-1', store: {},
+    nearChatBottom: () => true, isUserNotice: () => false,
     newAttemptID: () => 'attempt', LINK_WAIT_MS: 1, questionAnswered() {}, chatElapsed: () => '1 秒',
-    ChatNavigation: class { constructor() { this.el = new Node('nav'); this.panel = new Node('panel', { hidden: true }); this.ime = createImeGuard(); } dispose() {} updateReady() {} pause() {} resume() {} },
+    ChatNavigation: class { constructor() { this.el = new Node('nav'); this.panel = new Node('panel', { hidden: true }); this.ime = createImeGuard(); } dispose() {} updateReady() {} pause() {} resume() {} reset() {} },
     IntersectionObserver: class { constructor(cb) { ioCallback = cb; } observe() {} disconnect() {} }, ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (fn) => { const id = nextTimerId++; timers.set(id, fn); return id; },
     clearTimeout: (id) => { timers.delete(id); },
@@ -125,6 +130,7 @@ function createChatFixture() {
     chat, card, timers, bus,
     setIntersecting: (isIntersecting) => ioCallback?.([{ isIntersecting }]),
     setSuggestion: (s) => { suggestionReply = { suggestion: s }; },
+    setTerminalChat: (fn) => { terminalChatHandler = fn; },
     getCalls: () => suggestionCalls,
     flushTimer: async () => {
       const entries = [...timers.entries()];
@@ -346,7 +352,7 @@ test('trackFields dynamically respects [data-draft="off"] toggled on receipt con
 });
 
 test('Round 33 Web fixes (#6-#9) and DECSET 1004 FocusOut suppression contracts', () => {
-  assert.match(readJS('api.js'), /terminalSuggestion:\s*\(id,\s*signal\s*=\s*null\)\s*=>\s*req\('GET',\s*`\/api\/terminals\/\$\{enc\(id\)\}\/suggestion`/);
+  assert.match(readJS('api.js'), /terminalSuggestion:\s*\(id,\s*signal\s*=\s*null(?:,\s*opts\s*=\s*null)?\)\s*=>\s*req\('GET',\s*`\/api\/terminals\/\$\{enc\(id\)\}\/suggestion(?:\$\{opts\?\.surface\s*\?\s*`\?\$\{qs\(\{\s*surface:\s*opts\.surface\s*\}\)\}`\s*:\s*''\})?`/);
   assert.match(readJS('terminals.js'), /if\s*\(d\s*===\s*'\\x1b\[O'[\s\S]{0,160}this\.chat\?\.active/);
   assert.match(readJS('terminals.js'), /bus\.emit\('terminal-disposed',\s*\{\s*hostID:\s*this\.hostID,\s*id:\s*this\.id,\s*closed,\s*dropDraft\s*\}\)/);
   assert.match(readJS('delivery.js'), /bus\.on\('terminal-disposed',\s*\(\{\s*hostID,\s*id,\s*closed\s*=\s*false,\s*dropDraft\s*=\s*false\s*\}\s*=\s*\{\}\)/);
@@ -359,3 +365,126 @@ test('Round 33 Web fixes (#6-#9) and DECSET 1004 FocusOut suppression contracts'
   assert.match(readJS('workspace-notes.js'), /wsIme = createImeGuard\(\);/);
   assert.match(readJS('workspace-notes.js'), /if\s*\(pop\.contains\(e\.target\)\s*&&\s*wsIme\?\.ownsKeyDown\(e\)\)/);
 });
+
+test('computeGhostStintKey and load() hydration guard handle unboundWritable, TerminalAgentIdentity.session, tailEnd, and identityChanged cleanly', async () => {
+  const f = createChatFixture();
+  f.chat.poll = () => {};
+  f.chat.schedulePoll = () => {};
+  f.chat.syncQueue = () => {};
+  f.chat.renderItems = () => {};
+  f.chat.renderPending = () => {};
+  f.chat.renderApprovals = () => {};
+  f.chat.loadApprovals = () => {};
+  f.chat.pinToBottomAfterLayout = () => {};
+  f.chat.bottom = () => {};
+
+  // 1. Unbound writable session (!identity, end === 0) falls back to card timestamp and includes unboundWritable.run.
+  f.chat.identity = null;
+  f.chat.identityKey = null;
+  f.chat.p.agent = null;
+  f.chat.p.info = { unmanaged: { state: 'done', engine: 'codex', stateStartedAt: '2026-12-22T10:00:00Z', lastReply: '第一轮完成' } };
+  f.chat.unboundWritable = { engine: 'codex', run: 'run-unbound-1' };
+  f.chat.end = 0;
+  assert.equal(f.chat.computeGhostStintKey(), 't-1|run-unbound-1|s:2026-12-22T10:00:00Z');
+  f.chat.unboundWritable = { engine: 'codex', run: '' };
+  f.setSuggestion('第一轮建议');
+  f.chat.updateComposer();
+  assert.equal(f.chat.computeGhostStintKey(), 't-1||s:2026-12-22T10:00:00Z');
+  await f.flushTimer();
+  assert.equal(f.getCalls(), 1);
+  assert.equal(f.chat.ghostSuggestion, '第一轮建议');
+  // Consume the suggestion; next turn updates stateStartedAt without an observed working state.
+  assert.equal(f.chat.dismissGhostSuggestion(), true);
+  f.chat.p.info.unmanaged.stateStartedAt = '2026-12-22T10:05:00Z';
+  f.setSuggestion('第二轮建议');
+  f.chat.updateComposer();
+  assert.equal(f.chat.computeGhostStintKey(), 't-1||s:2026-12-22T10:05:00Z');
+  await f.flushTimer();
+  assert.equal(f.getCalls(), 2);
+  assert.equal(f.chat.ghostSuggestion, '第二轮建议');
+
+  // 2. Server TerminalAgentIdentity ({engine, pid, start, started, session}, no .id) uses session and tailEnd without churn.
+  const idA = { engine: 'claude', pid: 101, start: '11', started: '2026-12-22T10:00:00Z', session: 'sess-a' };
+  const idB = { engine: 'claude', pid: 102, start: '12', started: '2026-12-22T10:06:00Z', session: 'sess-b' };
+  f.chat.unboundWritable = null;
+  f.chat.identity = idA;
+  f.chat.end = 100;
+  f.chat.tailEnd = 240;
+  assert.equal(f.chat.computeGhostStintKey(), 't-1|sess-a|e:240');
+  f.chat.tailEnd = undefined;
+  f.chat.end = 240;
+  assert.equal(f.chat.computeGhostStintKey(), 't-1|sess-a|e:240', 'jumping back to latest preserves stint key');
+  f.chat.identity = idB;
+  assert.equal(f.chat.computeGhostStintKey(), 't-1|sess-b|e:240', 'distinct unmanaged sessions do not collide');
+
+  // 3. load() on identityChanged suppresses unsettled e:0 probe during resetWindow()/updateComposer()
+  //    and schedules a single probe under the settled page.end after showWindow().
+  const observedKeys = [];
+  const origSync = f.chat.syncGhostSuggestionProbe.bind(f.chat);
+  f.chat.syncGhostSuggestionProbe = (card) => {
+    const res = origSync(card);
+    if (f.chat.ghostStintKey) observedKeys.push(f.chat.ghostStintKey);
+    return res;
+  };
+  f.chat.cancelGhostProbe({ clearState: true });
+  f.chat.identity = null;
+  f.chat.identityKey = null;
+  f.chat.end = 0;
+  f.chat.p.info = { unmanaged: { state: 'done', engine: 'claude', stateStartedAt: '2026-12-22T10:10:00Z', lastReply: '完成' } };
+  f.setSuggestion('新会话建议');
+  const callsBeforeLoad = f.getCalls();
+  f.setTerminalChat(async () => ({
+    identity: { engine: 'claude', pid: 201, start: '21', started: '2026-12-22T10:10:00Z', session: 'sess-hydrated' },
+    items: [{ id: 'm1', type: 'message', role: 'assistant', text: '完成', offset: 0 }],
+    start: 0,
+    end: 320,
+    newer: false,
+    alive: true,
+  }));
+  await f.chat.load('latest');
+  assert.equal(f.chat.hydratingTranscript, false);
+  assert.equal(f.chat.end, 320);
+  assert.equal(f.chat.ghostStintKey, 't-1|sess-hydrated|e:320');
+  assert.ok(observedKeys.length > 0 && observedKeys.every((k) => k === 't-1|sess-hydrated|e:320'),
+    `expected only settled stint key, saw: ${JSON.stringify(observedKeys)}`);
+  assert.equal(f.timers.size, 1, 'schedules exactly one probe timer after hydration settles');
+  await f.flushTimer();
+  assert.equal(f.getCalls(), callsBeforeLoad + 1);
+  assert.equal(f.chat.ghostSuggestion, '新会话建议');
+
+  // 4. Scrolled up (!stuck): tail poll advancing tailEnd updates stint key and probes once;
+  //    subsequent jump to latest with same page.end preserves stint key without re-probing.
+  f.chat.stuck = false;
+  f.setSuggestion('新回合滚动建议');
+  f.setTerminalChat(async () => ({
+    identity: { engine: 'claude', pid: 201, start: '21', started: '2026-12-22T10:10:00Z', session: 'sess-hydrated' },
+    items: [{ id: 'm2', type: 'message', role: 'assistant', text: '第二回合', offset: 320 }],
+    start: 320,
+    end: 480,
+    newer: false,
+    alive: true,
+  }));
+  await f.chat.load('tail');
+  assert.equal(f.chat.tailEnd, 480);
+  assert.equal(f.chat.ghostStintKey, 't-1|sess-hydrated|e:480');
+  await f.flushTimer();
+  assert.equal(f.getCalls(), callsBeforeLoad + 2);
+  assert.equal(f.chat.ghostSuggestion, '新回合滚动建议');
+
+  f.chat.stuck = true;
+  f.setTerminalChat(async () => ({
+    identity: { engine: 'claude', pid: 201, start: '21', started: '2026-12-22T10:10:00Z', session: 'sess-hydrated' },
+    items: [{ id: 'm2', type: 'message', role: 'assistant', text: '第二回合', offset: 320 }],
+    start: 320,
+    end: 480,
+    newer: false,
+    alive: true,
+  }));
+  await f.chat.load('latest');
+  assert.equal(f.chat.tailEnd, undefined);
+  assert.equal(f.chat.end, 480);
+  assert.equal(f.chat.ghostStintKey, 't-1|sess-hydrated|e:480');
+  assert.equal(f.timers.size, 0, 'jumping to latest with unchanged max offset must not re-probe');
+  assert.equal(f.chat.ghostSuggestion, '新回合滚动建议');
+});
+

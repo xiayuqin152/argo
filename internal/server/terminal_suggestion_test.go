@@ -299,7 +299,16 @@ type suggestionResponse struct {
 
 func getSuggestionFull(t *testing.T, mux *http.ServeMux, termID string) (int, suggestionResponse) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/api/terminals/"+termID+"/suggestion", nil)
+	return getSuggestionFullWithQuery(t, mux, termID, "")
+}
+
+func getSuggestionFullWithQuery(t *testing.T, mux *http.ServeMux, termID, rawQuery string) (int, suggestionResponse) {
+	t.Helper()
+	target := "/api/terminals/" + termID + "/suggestion"
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	req := httptest.NewRequest(http.MethodGet, target, nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 	var body suggestionResponse
@@ -465,13 +474,23 @@ func TestTerminalSuggestionTier2ClaudeManagedPriorityCacheRedactionAndGuards(t *
 		t.Fatalf("dialog screen = (%d, %+v), want empty", code, resp)
 	}
 
-	// 4. User draft in input box must block Tier 2.
+	// 4. User draft in input box must block Tier 2 on terminal surface (both when
+	//    older ptyd has cursor inside the box and when newer ptyd populates DimRows).
 	draftScreen := renderClaudeSuggestionScreen(t, "❯ my draft message")
 	draftScreen.DimRows = nil
+	draftScreen.CursorX = 20
+	draftScreen.CursorY = 2
 	setScreen(draftScreen)
 	code, resp = getSuggestionFull(t, mux, term.ID)
 	if code != http.StatusOK || resp.Suggestion != "" || resp.Source != "" {
 		t.Fatalf("draft screen = (%d, %+v), want empty", code, resp)
+	}
+	draftScreenWithDim := renderClaudeSuggestionScreen(t, "❯ my draft message")
+	draftScreenWithDim.DimRows = []int{4}
+	setScreen(draftScreenWithDim)
+	code, resp = getSuggestionFull(t, mux, term.ID)
+	if code != http.StatusOK || resp.Suggestion != "" || resp.Source != "" {
+		t.Fatalf("draft screen with DimRows = (%d, %+v), want empty", code, resp)
 	}
 
 	// 5. Assistant-voice rejection returns empty suggestion on a new turn offset.
@@ -626,12 +645,12 @@ func TestTerminalSuggestionTier2UnmanagedAndContextCancel(t *testing.T) {
 	clearServerSuggestionEnv(t)
 
 	var (
-		calls         atomic.Int32
-		blockFirst    atomic.Bool
-		firstStarted  = make(chan struct{})
-		firstCanceled = make(chan struct{})
+		calls            atomic.Int32
+		upstreamCanceled atomic.Bool
+		firstStarted     = make(chan struct{})
+		releaseFirst     = make(chan struct{})
+		firstFinished    = make(chan struct{})
 	)
-	blockFirst.Store(true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
 			w.WriteHeader(http.StatusNotFound)
@@ -639,16 +658,28 @@ func TestTerminalSuggestionTier2UnmanagedAndContextCancel(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		n := calls.Add(1)
-		if n == 1 && blockFirst.Load() {
+		if n == 1 {
 			close(firstStarted)
-			<-r.Context().Done()
-			close(firstCanceled)
+			select {
+			case <-releaseFirst:
+			case <-r.Context().Done():
+				upstreamCanceled.Store(true)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"部署到测试环境验证"}]}`))
+			close(firstFinished)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"部署到测试环境验证"}]}`))
 	}))
 	defer func() {
+		select {
+		case <-releaseFirst:
+		default:
+			close(releaseFirst)
+		}
 		srv.CloseClientConnections()
 		srv.Close()
 	}()
@@ -704,7 +735,8 @@ func TestTerminalSuggestionTier2UnmanagedAndContextCancel(t *testing.T) {
 	mux := http.NewServeMux()
 	s.registerTerminalRoutes(mux)
 
-	// 1. Aborting the HTTP request cancels upstream immediately and does not cache empty.
+	// 1. Aborting the HTTP request returns promptly WITHOUT canceling the bounded
+	//    background singleflight so the work still populates the LRU cache.
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/terminals/"+term.ID+"/suggestion", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
@@ -722,20 +754,28 @@ func TestTerminalSuggestionTier2UnmanagedAndContextCancel(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-firstCanceled:
+	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("upstream HTTP request was not canceled when client aborted GET /suggestion")
+		t.Fatal("ServeHTTP did not return promptly when client aborted GET /suggestion")
 	}
-	<-done
 
-	// 2. Subsequent GET on the same unmanaged terminal succeeds with Tier 2 model suggestion.
-	blockFirst.Store(false)
+	// 2. Releasing upstream completes the background singleflight; subsequent GET
+	//    on the same unmanaged terminal hits the LRU cache with 1 total upstream call.
+	close(releaseFirst)
+	select {
+	case <-firstFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background singleflight did not complete after client abort")
+	}
+	if upstreamCanceled.Load() {
+		t.Fatal("cached upstream HTTP request was canceled on transient client abort")
+	}
 	code, resp := getSuggestionFull(t, mux, term.ID)
 	if code != http.StatusOK || resp.Suggestion != "部署到测试环境验证" || resp.Engine != "claude" || resp.Source != "model" {
 		t.Fatalf("unmanaged Tier 2 after cancel = (%d, %+v)", code, resp)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("upstream calls = %d, want 2", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (cached from background singleflight)", calls.Load())
 	}
 
 	// 3. Unmanaged Codex terminal with DimRows==nil falls back to host Claude gateway cleanly.
@@ -1844,6 +1884,80 @@ func TestTerminalSuggestionOlderPtydHintsNewerCodexFooterAndUserVoice(t *testing
 	code, resp = getSuggestionFull(t, mux, curCodexTerm.ID)
 	if code != http.StatusOK || resp.Suggestion != "" {
 		t.Fatalf("codex real draft = (%d, %+v), want empty", code, resp)
+	}
+
+	// 9. Older ptyd (DimRows == nil) with Claude Code Ink parked cursor on status line
+	//    (cursorY > end) or origin (0, 0) on a 1–2 row box falls through to Tier 2.
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ Run unit tests", rule, "  status"},
+		CursorX: 0, CursorY: 4,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Source != "model" {
+		t.Fatalf("claude ink parked footer 1-row = (%d, %+v), want model suggestion", code, resp)
+	}
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ Run unit tests in", "  internal/server", rule, "  status"},
+		CursorX: 0, CursorY: 0,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Source != "model" {
+		t.Fatalf("claude ink parked origin 2-row = (%d, %+v), want model suggestion", code, resp)
+	}
+
+	// 10. 3-row multi-line terminal draft with Ink parked cursor blocks non-chat surface,
+	//     while ?surface=chat bypasses !empty and returns Tier 2 without scraping Tier 1.
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ line 1", "  line 2", "  line 3", rule, "  status"},
+		CursorX: 0, CursorY: 6,
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("claude 3-row draft on terminal surface = (%d, %+v), want empty", code, resp)
+	}
+	code, resp = getSuggestionFullWithQuery(t, mux, termClaude.ID, "surface=chat")
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Source != "model" {
+		t.Fatalf("claude 3-row draft on surface=chat = (%d, %+v), want model suggestion", code, resp)
+	}
+
+	// 11. Newer ptyd non-dim terminal draft (even containing "tab to accept") blocks terminal surface,
+	//     and on ?surface=chat must NEVER be scraped as Tier 1 native suggestion (must use Tier 2).
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"● Done.", rule, "❯ my real terminal draft      tab to accept", rule, "  status"},
+		CursorX: 0, CursorY: 4,
+		DimRows: []int{4},
+	})
+	code, resp = getSuggestionFull(t, mux, termClaude.ID)
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("newer ptyd non-dim draft on terminal surface = (%d, %+v), want empty", code, resp)
+	}
+	code, resp = getSuggestionFullWithQuery(t, mux, termClaude.ID, "surface=chat")
+	if code != http.StatusOK || resp.Suggestion != "好的，我们按方案 A 推进" || resp.Source != "model" {
+		t.Fatalf("newer ptyd non-dim draft on surface=chat = (%d, %+v), want model suggestion (never scraped as native)", code, resp)
+	}
+
+	// 12. Dialog open and ComposerBusy MUST still return "" even on ?surface=chat.
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{"✻ Thinking… (esc to interrupt)", rule, "❯ ", rule, "  status"},
+		CursorX: 0, CursorY: 4,
+	})
+	code, resp = getSuggestionFullWithQuery(t, mux, termClaude.ID, "surface=chat")
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("busy screen on surface=chat = (%d, %+v), want empty", code, resp)
+	}
+	setClaudeScreen(ptyd.Screen{
+		Cols: 80, Rows: 12,
+		Lines:   []string{" Do you want to proceed?", " ❯ 1. Yes", "   2. No", " Esc to cancel"},
+		CursorX: 0, CursorY: 3,
+	})
+	code, resp = getSuggestionFullWithQuery(t, mux, termClaude.ID, "surface=chat")
+	if code != http.StatusOK || resp.Suggestion != "" {
+		t.Fatalf("dialog screen on surface=chat = (%d, %+v), want empty", code, resp)
 	}
 }
 

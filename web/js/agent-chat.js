@@ -420,6 +420,7 @@ export class AgentChat {
     this.seq = 0;
     this.stuck = true;
     this.start = this.end = 0;
+    this.hydratingTranscript = false;
     this.mode = 'latest';
     this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(false, true) }, icon('terminal'));
     this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(true, true) }, icon('chat'));
@@ -1091,6 +1092,7 @@ export class AgentChat {
     if (this.queuePanel) { this.queuePanel.hidden = true; this.queuePanel.replaceChildren(); }
     this.approvalCards = null; this.approvalKey = null;
     this.approvals.replaceChildren();
+    this.cancelGhostProbe?.({ clearState: true });
   }
   cancelUploads() {
     for (const ctl of this.uploadControllers || []) ctl.abort();
@@ -2056,6 +2058,7 @@ export class AgentChat {
     let q = dir === 'around' ? { around: location.offset } : dir === 'before' ? { before: this.start } : dir === 'after' || dir === 'tail' ? { after } : {};
     if (this.identity && dir !== 'latest') q.session = this.identity.session;
     let identityChanged = false;
+    let hydratingHere = false;
     try {
       let page = await this.api.terminalChat(this.p.id, q, ctl.signal);
       if (this.disposed || seq !== this.seq) return;
@@ -2139,6 +2142,8 @@ export class AgentChat {
         this.clearedSession = null;
         this.clearedBoundary = 0;
         if (this.clearedBar) { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
+        hydratingHere = true;
+        this.hydratingTranscript = true;
         this.identity = page.identity; this.lastIdentity = page.identity; this.identityKey = identityKey; this.source = source; this.resetSessionActions();
         this.resetWindow();
         if (carryUnboundDraft) {
@@ -2157,7 +2162,12 @@ export class AgentChat {
         this.clearedBanner = '已开启新对话，发送下一条消息后自动绑定新会话记录';
         this.clearedSession = page.identity?.session || null;
         this.clearedBoundary = 0;
-        if (this.items.size || this.end > 0 || (this.tailEnd ?? 0) > 0) { this.resetWindow(); this.renderItems(true); }
+        if (this.items.size || this.end > 0 || (this.tailEnd ?? 0) > 0) {
+          hydratingHere = true;
+          this.hydratingTranscript = true;
+          this.cancelGhostProbe?.({ clearState: true });
+          this.resetWindow(); this.renderItems(true);
+        }
         if (this.clearedBar) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
       } else if (this.clearedSession && page.identity?.session === this.clearedSession) {
         const freshItems = (page.items || []).filter((it) => !Number.isFinite(it.offset) || it.offset >= (this.clearedBoundary || 0));
@@ -2183,6 +2193,12 @@ export class AgentChat {
       this.waiting = false;
       const disabled = this.isDead();
       if (this.input.disabled !== disabled) this.input.disabled = disabled;
+      const settledEnd = Math.max(this.end || 0, this.tailEnd || 0);
+      if (!hydratingHere && !page.cleared && (dir === 'tail' || (dir === 'latest' && this.stuck))
+        && Number.isFinite(page.end) && page.end !== settledEnd) {
+        hydratingHere = true;
+        this.hydratingTranscript = true;
+      }
       this.updateComposer();
       const readNote = page.skipped ? `有 ${page.skipped} 条超大记录已略过，请到终端查看` : '';
       if ((!this.notice.textContent || this.notice.textContent === this.readNote) && this.notice.textContent !== readNote) this.notice.textContent = readNote;
@@ -2190,12 +2206,19 @@ export class AgentChat {
       if (dir === 'latest' && !this.stuck) {
         // Latest is not a sequential page from the displayed cursor. Keep that
         // window and the detached scan cursor without skipping pending records.
-        this.tailEnd ??= this.end; this.jump.hidden = false; return;
+        if (identityChanged && !page.cleared && Number.isFinite(page.end)) this.tailEnd = page.end;
+        else this.tailEnd ??= this.end;
+        if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
+        this.jump.hidden = false;
+        this.syncGhostSuggestionProbe?.();
+        this.syncGhostOverlay?.();
+        return;
       }
       if (dir === 'tail' && !this.stuck && (page.items.length || this.tailEnd !== undefined)) {
         // Keep checking the native session without downloading the same pending
         // records. The displayed cursor stays put until following resumes.
         this.tailEnd = page.end; this.jump.hidden = false;
+        if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
         if (this.jumpLabel && page.items.length) {
           const message = page.items.some(it => it.type === 'message' || isUserNotice(it));
           if (message || !this.jump.dataset.unseen) {
@@ -2204,6 +2227,8 @@ export class AgentChat {
           }
         }
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
+        this.syncGhostSuggestionProbe?.();
+        this.syncGhostOverlay?.();
         return;
       }
       if (dir === 'tail' && page.newer && !page.cleared && this.stuck && this.mode === 'latest') {
@@ -2270,6 +2295,7 @@ export class AgentChat {
       this.readNote = this.notice.textContent;
       return;
     } finally {
+      if (hydratingHere) this.hydratingTranscript = false;
       if (onLocationAbort) locationSignal.removeEventListener?.('abort', onLocationAbort);
       if (seq === this.seq) {
         this.loading = false;
@@ -2347,6 +2373,7 @@ export class AgentChat {
     this.claimedEchoRows?.clear?.();
     this.pruneAttachmentPreviews(true);
     this.identityKey = null; this.identity = null; this.source = ''; this.unboundWritable = null;
+    this.hydratingTranscript = false;
     this.renderPending();
     this.renderModel();
     this.resetSessionActions(); this.clearUploadState();
@@ -2374,7 +2401,10 @@ export class AgentChat {
     this.clearUnread();
     if (dir === 'tail' && !changed) {
       this.renderPerformance(this.latestPerformance);
+      const prevEnd = this.end;
+      const wasHydrating = !!this.hydratingTranscript;
       this.end = this.windowPage.end;
+      this.hydratingTranscript = false;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
       this.syncRun();
@@ -2400,6 +2430,7 @@ export class AgentChat {
         && typeof nearChatBottom === 'function' && !nearChatBottom(this.scroller)) {
         this.pinToBottomAfterLayout({ immediate: true });
       }
+      if (wasHydrating || this.end !== prevEnd) { this.syncGhostSuggestionProbe?.(); this.syncGhostOverlay?.(); }
       return;
     }
     const keepLatest = fill && this.stuck && !this.windowPage.later && !this.hasRecentUserScrollAwayIntent();
@@ -2409,7 +2440,10 @@ export class AgentChat {
     const visible = this.windowPage.visible;
     for (let i = 0; i < visible.length; i++) nextItems.set(visible[i].id, visible[i]);
     this.items = nextItems;
+    const prevEnd = this.end;
+    const wasHydrating = !!this.hydratingTranscript;
     this.start = this.windowPage.start; this.end = this.windowPage.end;
+    this.hydratingTranscript = false;
     this.earlier.hidden = !this.windowPage.older;
     this.next.hidden = !this.windowPage.later;
     if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
@@ -2418,6 +2452,7 @@ export class AgentChat {
     this.reconcilePending(this.windowPage.items);
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
+    if (wasHydrating || this.end !== prevEnd) { this.syncGhostSuggestionProbe?.(); this.syncGhostOverlay?.(); }
     if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
     if ((dir === 'latest' || dir === 'tail' || keepLatest) && this.stuck && !this.hasRecentUserScrollAwayIntent()) {
       if (this.active && this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: true });
@@ -6940,7 +6975,13 @@ export class AgentChat {
     }
   }
   computeGhostStintKey(card = this.currentCard()) {
-    return this.p?.id ? `${this.p.id}|${this.identity?.id || this.p?.agent?.run || ''}|${card?.stateStartedAt || card?.stateAt || ''}|${this.end ?? ''}` : '';
+    if (!this.p?.id) return '';
+    const end = this.identity ? Math.max(this.end || 0, this.tailEnd || 0) : 0;
+    const rev = this.identity && end > 0
+      ? `e:${end}`
+      : `s:${card?.stateStartedAt || card?.stateAt || ''}`;
+    const who = this.identity?.session || this.identity?.id || this.identity?.run || this.p?.agent?.run || this.unboundWritable?.run || '';
+    return `${this.p.id}|${who}|${rev}`;
   }
   supportsTerminalSuggestion() {
     if (typeof hasCap !== 'function' || typeof CAP !== 'object' || !CAP?.terminalSuggestion) return true;
@@ -7097,9 +7138,11 @@ export class AgentChat {
   syncGhostSuggestionProbe(card = this.currentCard()) {
     const engine = this.currentEngine();
     const plainTextWaiting = this.isPlainTextAsk?.(card) && !this.screenDialog;
+    const settledTranscript = !this.hydratingTranscript && (!this.identity || (this.end !== undefined && this.end !== null));
     const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
       || card?.state === 'unread-done' || card?.lastReply || card?.reply || plainTextWaiting);
     const eligible = this.active && this.visible !== false && !this.disposed && !this.ghostUnsupported
+      && settledTranscript
       && this.supportsTerminalSuggestion()
       && (typeof document === 'undefined' || !document.hidden)
       && this.isComposerReady()
@@ -7112,7 +7155,7 @@ export class AgentChat {
       && !card?.compacting && (!card?.ask || plainTextWaiting) && !this.screenDialog
       && (this.runStatus ? this.runStatus.hidden : true);
     if (!eligible) {
-      this.cancelGhostProbe({ clearState: card?.state === 'working' || (card?.state === 'waiting' && !plainTextWaiting) || this.isDead() || !this.identity && !this.unboundWritable });
+      this.cancelGhostProbe({ clearState: card?.state === 'working' || (card?.state === 'waiting' && !plainTextWaiting) || this.isDead() || (!this.identity && !this.unboundWritable) });
       return;
     }
     const stintKey = this.computeGhostStintKey(card);
@@ -7121,7 +7164,7 @@ export class AgentChat {
     this.ghostStintKey = stintKey;
     if (this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey) return;
     this.ghostSuggestion = '';
-    const delays = [60, 900, 2200, 4500];
+    const delays = [700, 1800, 3500];
     let attempt = 0;
     const context = this.sessionContext();
     const runProbe = () => {
@@ -7133,7 +7176,7 @@ export class AgentChat {
         return;
       }
       const ctl = this.ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
-      Promise.resolve(this.api.terminalSuggestion(this.p.id, ctl.signal)).then((res) => {
+      Promise.resolve(this.api.terminalSuggestion(this.p.id, ctl.signal, { surface: 'chat' })).then((res) => {
         if (this.ghostProbe !== ctl) return;
         this.ghostProbe = null;
         if (this.disposed || this.ghostStintKey !== stintKey || !this.sameSession(context)) return;
@@ -7156,7 +7199,7 @@ export class AgentChat {
       });
     };
     if (typeof setTimeout === 'function') {
-      this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
+      this.ghostRetryTimer = setTimeout(runProbe, 10);
     } else {
       runProbe();
     }
