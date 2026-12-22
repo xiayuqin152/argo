@@ -154,7 +154,7 @@ final class StreamOpener: @unchecked Sendable {
     private let headerLine: Data
     private let queue: DispatchQueue
     private let callbackQueue: DispatchQueue
-    private let completion: (Result<OpenedStream, GatewayError>) -> Void
+    private var completion: ((Result<OpenedStream, GatewayError>) -> Void)?
     private let mismatch = Flag()
     private var buffer = LineBuffer(max: GatewayHeader.maxLine)
     private var connection: NWConnection?
@@ -263,10 +263,11 @@ final class StreamOpener: @unchecked Sendable {
         if case .failure = result { connection?.cancel() }
         connection = nil
         let completion = self.completion
+        self.completion = nil
         if callbackQueue === queue {
-            completion(result)
+            completion?(result)
         } else {
-            callbackQueue.async { completion(result) }
+            callbackQueue.async { completion?(result) }
         }
     }
 }
@@ -278,6 +279,7 @@ final class StreamOpener: @unchecked Sendable {
 final class Splice: @unchecked Sendable {
     private static let chunkSize = 256 * 1024
     private static let maxInFlight = 512 * 1024
+    static let halfCloseTimeout: TimeInterval = 30
 
     private final class PipeState {
         var inFlightBytes = 0
@@ -292,6 +294,8 @@ final class Splice: @unchecked Sendable {
     private let queue: DispatchQueue
     private var open = 2
     private var closed = false
+    private var halfCloseWork: DispatchWorkItem?
+    private var lastActivity: TimeInterval = MonotonicClock.now()
     private let pipeBtoA = PipeState()
     private let pipeAtoB = PipeState()
     var onClose: (() -> Void)?
@@ -346,6 +350,7 @@ final class Splice: @unchecked Sendable {
             state.reading = false
             guard !closed else { return }
             if let data, !data.isEmpty {
+                lastActivity = MonotonicClock.now()
                 pipelinedSend(data, from: from, to: to, state: state)
             }
             if isComplete {
@@ -370,6 +375,7 @@ final class Splice: @unchecked Sendable {
 
     private func pipelinedSend(_ data: Data, from: NWConnection, to: NWConnection, state: PipeState) {
         guard !closed else { return }
+        lastActivity = MonotonicClock.now()
         let count = data.count
         state.inFlightBytes += count
         state.inFlightSends += 1
@@ -382,6 +388,7 @@ final class Splice: @unchecked Sendable {
                 closeOnQueue()
                 return
             }
+            lastActivity = MonotonicClock.now()
             transferred?(toA, count)
             if state.inFlightSends == 0 {
                 if state.eofReceived {
@@ -401,8 +408,16 @@ final class Splice: @unchecked Sendable {
 
     private func send(_ data: Data, to: NWConnection, then: @escaping () -> Void) {
         guard !data.isEmpty else { then(); return }
+        lastActivity = MonotonicClock.now()
         to.send(content: data, completion: .contentProcessed { [self] error in
-            if error != nil { closeOnQueue() } else { transferred?(to === a, data.count); then() }
+            guard !closed else { return }
+            if error != nil {
+                closeOnQueue()
+            } else {
+                lastActivity = MonotonicClock.now()
+                transferred?(to === a, data.count)
+                then()
+            }
         })
     }
 
@@ -420,6 +435,7 @@ final class Splice: @unchecked Sendable {
                 }
             }
             if let data, !data.isEmpty {
+                lastActivity = MonotonicClock.now()
                 filteredSend(data, from: from, to: to, then: next)
             } else {
                 next()
@@ -443,10 +459,15 @@ final class Splice: @unchecked Sendable {
 
     private func finishDirection(_ to: NWConnection) {
         guard !closed else { return }
-        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [self] _ in
+        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [self] error in
             guard !closed else { return }
+            if error != nil {
+                closeOnQueue()
+                return
+            }
             open -= 1
             if open == 0 { closeOnQueue() }
+            else if open == 1 { armHalfCloseTimeout() }
         })
     }
 
@@ -456,13 +477,34 @@ final class Splice: @unchecked Sendable {
         queue.async { [self] in closeOnQueue() }
     }
 
+    private func armHalfCloseTimeout(after delay: TimeInterval = Splice.halfCloseTimeout) {
+        guard !closed, halfCloseWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed else { return }
+            self.halfCloseWork = nil
+            let idle = MonotonicClock.now() - self.lastActivity
+            if idle >= Self.halfCloseTimeout {
+                self.closeOnQueue()
+            } else {
+                self.armHalfCloseTimeout(after: Self.halfCloseTimeout - idle)
+            }
+        }
+        halfCloseWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func closeOnQueue() {
         guard !closed else { return }
         closed = true
+        halfCloseWork?.cancel()
+        halfCloseWork = nil
         a.stateUpdateHandler = nil
         b.stateUpdateHandler = nil
         a.cancel()
         b.cancel()
+        transferred = nil
+        filterAtoB = nil
+        filterBtoA = nil
         let onClose = self.onClose
         self.onClose = nil
         onClose?()

@@ -95,12 +95,12 @@ public enum Health {
         let cancelBox = LoopbackCancelBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let timeoutWork = DispatchWorkItem {
+                let timeoutWork = DispatchWorkItem { [weak cancelBox] in
                     once.resume(continuation, .failure(timeoutFailure))
-                    cancelBox.cancelTask()
+                    cancelBox?.cancelTask()
                 }
                 let task = session.dataTask(with: request) { data, response, error in
-                    timeoutWork.cancel()
+                    cancelBox.finish()
                     if let data, let response {
                         once.resume(continuation, .success((data, response)))
                     } else if (error as? URLError)?.code == .timedOut || (error as NSError?)?.code == NSURLErrorTimedOut {
@@ -182,25 +182,40 @@ final class Once<T>: @unchecked Sendable {
 final class LoopbackCancelBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var finished = false
     private var task: URLSessionDataTask?
     private var timeout: DispatchWorkItem?
 
     func install(task: URLSessionDataTask, timeout: DispatchWorkItem) {
         lock.lock()
-        let alreadyCancelled = cancelled
-        if !alreadyCancelled {
+        let shouldCancel = cancelled
+        let alreadyDone = cancelled || finished
+        if !alreadyDone {
             self.task = task
             self.timeout = timeout
         }
         lock.unlock()
-        if alreadyCancelled {
+        if shouldCancel {
             timeout.cancel()
             task.cancel()
+        } else if alreadyDone {
+            timeout.cancel()
         }
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let w = timeout
+        task = nil
+        timeout = nil
+        lock.unlock()
+        w?.cancel()
     }
 
     func cancelTask() {
         lock.lock()
+        finished = true
         let t = task
         task = nil
         timeout = nil
@@ -211,6 +226,7 @@ final class LoopbackCancelBox: @unchecked Sendable {
     func cancelAll() {
         lock.lock()
         cancelled = true
+        finished = true
         let t = task
         let w = timeout
         task = nil

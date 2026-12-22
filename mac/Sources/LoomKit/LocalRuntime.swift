@@ -1019,31 +1019,41 @@ public struct LocalShellPathHydrator: Sendable {
     }
 }
 
+/// Classifies whether a child command run by `DarwinLocalCommandRunner` should
+/// be placed in its own process group so timeout/cancellation can signal `-pid`
+/// (reaping hung login-shell rc subprocesses) without ever touching daemonized
+/// `serve --daemon` launches.
+public enum LocalRuntimeProcessGroupPolicy {
+    public static func shouldIsolateProcessGroup(executable: URL, arguments: [String]) -> Bool {
+        if arguments.contains("--daemon") { return false }
+        if arguments.first == "serve" { return false }
+        return true
+    }
+}
+
 #if canImport(Darwin)
 // MARK: - Darwin command runner / hasher
 
-/// Runs one owned child process with a hard timeout. Timeout/cancel signals
-/// only that child (and its direct process), never a guessed PID or unrelated
-/// process. stdout/stderr are bounded for diagnostics.
+/// Runs one owned child process with a hard timeout. Short-lived probes and
+/// login-shell PATH hydration run in an isolated process group so timeout or
+/// cancellation signals `-pid` (when `getpgid(pid) == pid`) and prevents hung
+/// shell rc subprocesses from surviving as orphans; daemonized `serve --daemon`
+/// launches are never group-signalled. stdout/stderr are bounded for diagnostics.
 public final class DarwinLocalCommandRunner: LocalRuntimeCommandRunning, @unchecked Sendable {
     public init() {}
 
     public func run(executable: URL, arguments: [String], environment: [String: String],
                     timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
         let outPipe = Pipe(), errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
+        let isolateProcessGroup = LocalRuntimeProcessGroupPolicy.shouldIsolateProcessGroup(
+            executable: executable, arguments: arguments)
         let state = CommandRunState(outPipe: outPipe, errPipe: errPipe)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard state.install(continuation) else { return }
-                state.spawn(process, command: executable.lastPathComponent, timeout: timeout)
+                state.spawn(executable: executable, arguments: arguments, environment: environment,
+                            command: executable.lastPathComponent,
+                            isolateProcessGroup: isolateProcessGroup, timeout: timeout)
             }
         } onCancel: {
             state.cancel(command: executable.lastPathComponent)
@@ -1065,7 +1075,9 @@ private final class CommandRunState: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "argo.local-command.io")
     private var continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>?
     private var pending: Result<LocalRuntimeCommandResult, Error>?
-    private var process: Process?
+    private var spawnedPID: pid_t?
+    private var isolatedProcessGroup = false
+    private var procSource: DispatchSourceProcess?
     private var timer: DispatchWorkItem?
     private var finished = false
     private var out = Data(), err = Data()
@@ -1093,15 +1105,17 @@ private final class CommandRunState: @unchecked Sendable {
         return true
     }
 
-    func spawn(_ process: Process, command: String, timeout: TimeInterval) {
+    func spawn(executable: URL, arguments: [String], environment: [String: String],
+               command: String, isolateProcessGroup: Bool, timeout: TimeInterval) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
-        self.process = process
         let outHandle = outPipe.fileHandleForReading
         let errHandle = errPipe.fileHandleForReading
         guard setNonBlocking(outHandle), setNonBlocking(errHandle) else {
             try? outHandle.close()
             try? errHandle.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
             lock.unlock()
             finish(.failure(LocalRuntimeError.commandFailed(
                 command: command, status: -1, stderr: "无法设置本地命令非阻塞管道")))
@@ -1120,21 +1134,134 @@ private final class CommandRunState: @unchecked Sendable {
         outStream = Stream(source: outSource, handle: outHandle)
         errStream = Stream(source: errSource, handle: errHandle)
         outSource.resume(); errSource.resume()
-        process.terminationHandler = { [self] exited in
-            ioQueue.async { self.processExited(status: exited.terminationStatus) }
-        }
-        do {
-            try process.run()
-        } catch {
+
+        isolatedProcessGroup = isolateProcessGroup
+        let spawnError = spawnProcessLocked(executable: executable, arguments: arguments,
+                                            environment: environment,
+                                            isolateProcessGroup: isolateProcessGroup)
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        if let spawnError {
             lock.unlock()
             finish(.failure(LocalRuntimeError.commandFailed(
-                command: command, status: -1, stderr: error.localizedDescription)))
+                command: command, status: -1, stderr: spawnError)))
             return
         }
         let work = DispatchWorkItem { [weak self] in self?.timedOut(command) }
         timer = work
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + max(0.1, timeout), execute: work)
+    }
+
+    /// Spawns one owned child via `posix_spawn`. When `isolateProcessGroup` is
+    /// true, places the child in its own process group (`POSIX_SPAWN_SETPGROUP`
+    /// with `pgroup = 0`) so `getpgid(pid) == pid`; daemonized `serve --daemon`
+    /// launches keep the inherited process group and are never group-signalled.
+    /// Must be called with `lock` held.
+    private func spawnProcessLocked(executable: URL, arguments: [String],
+                                    environment: [String: String],
+                                    isolateProcessGroup: Bool) -> String? {
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            return "posix_spawn_file_actions_init 失败"
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            return "posix_spawnattr_init 失败"
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        let outWriteFD = outPipe.fileHandleForWriting.fileDescriptor
+        let errWriteFD = errPipe.fileHandleForWriting.fileDescriptor
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        if outWriteFD == STDOUT_FILENO {
+            posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO)
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, outWriteFD, STDOUT_FILENO)
+        }
+        if errWriteFD == STDERR_FILENO {
+            posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO)
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, errWriteFD, STDERR_FILENO)
+        }
+        var flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        if isolateProcessGroup {
+            flags |= Int16(POSIX_SPAWN_SETPGROUP)
+            posix_spawnattr_setpgroup(&attr, 0)
+        }
+        posix_spawnattr_setflags(&attr, flags)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) }
+        cArgs.append(nil)
+        defer { for ptr in cArgs { free(ptr) } }
+
+        var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+        defer { for ptr in cEnv { free(ptr) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executable.path, &actions, &attr, &cArgs, &cEnv)
+        guard rc == 0 else {
+            return String(cString: strerror(rc))
+        }
+        spawnedPID = pid
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: ioQueue)
+        source.setEventHandler { [weak self] in self?.handleSpawnedExit(fromExitEvent: true) }
+        procSource = source
+        source.resume()
+        ioQueue.async { [weak self] in self?.handleSpawnedExit(fromExitEvent: false) }
+        return nil
+    }
+
+    private func handleSpawnedExit(fromExitEvent: Bool) {
+        var reapedStatus: Int32?
+        var sourceToCancel: DispatchSourceProcess?
+        var retryReap = false
+        lock.lock()
+        if !finished, let pid = spawnedPID {
+            if fromExitEvent {
+                sourceToCancel = procSource
+                procSource = nil
+            }
+            var wstatus: Int32 = 0
+            let got = waitpid(pid, &wstatus, WNOHANG)
+            if got == pid {
+                spawnedPID = nil
+                if sourceToCancel == nil {
+                    sourceToCancel = procSource
+                    procSource = nil
+                }
+                reapedStatus = Self.decodeWaitStatus(wstatus)
+            } else if got < 0 && errno == ECHILD {
+                spawnedPID = nil
+                if sourceToCancel == nil {
+                    sourceToCancel = procSource
+                    procSource = nil
+                }
+                reapedStatus = -1
+            } else if fromExitEvent && (got == 0 || (got < 0 && errno == EINTR)) {
+                retryReap = true
+            }
+        }
+        lock.unlock()
+        sourceToCancel?.cancel()
+        if let status = reapedStatus {
+            processExited(status: status)
+        } else if retryReap {
+            ioQueue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                self?.handleSpawnedExit(fromExitEvent: true)
+            }
+        }
+    }
+
+    private static func decodeWaitStatus(_ status: Int32) -> Int32 {
+        let low7 = status & 0x7f
+        if low7 == 0 {
+            return (status >> 8) & 0xff
+        }
+        return low7
     }
 
     private func setNonBlocking(_ handle: FileHandle) -> Bool {
@@ -1243,16 +1370,23 @@ private final class CommandRunState: @unchecked Sendable {
         let continuation = self.continuation
         self.continuation = nil
         timer?.cancel(); timer = nil
-        let process = self.process
-        self.process = nil
+        let pid = self.spawnedPID
+        self.spawnedPID = nil
+        let isolated = self.isolatedProcessGroup
+        let procSource = self.procSource
+        self.procSource = nil
         if continuation == nil { pending = result }
         lock.unlock()
 
-        process?.terminationHandler = nil
-        if terminate, process?.isRunning == true {
-            process?.terminate()
+        procSource?.cancel()
+        if terminate, let pid, pid > 1 {
+            let groupOwned = isolated && getpgid(pid) == pid && pid != getpgrp()
+            let target: pid_t = groupOwned ? -pid : pid
+            _ = kill(target, SIGTERM)
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                if process?.isRunning == true { kill(process!.processIdentifier, SIGKILL) }
+                _ = kill(target, SIGKILL)
+                var status: Int32 = 0
+                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
             }
         }
         ioQueue.async { [self] in

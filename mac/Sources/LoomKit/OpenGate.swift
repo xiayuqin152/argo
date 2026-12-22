@@ -49,45 +49,117 @@ public enum LocalStreamLimits {
 ///
 /// Not thread-safe: every call runs on the owner's serial queue.
 public final class OpenGate {
+    public static let defaultMaxWaiting = 256
+
     private struct Job {
         let start: (@escaping () -> Void) -> Void
         let cancelled: () -> Void
         let auxiliary: Bool
     }
 
+    /// O(1) amortized FIFO queue backed by a head-indexed array. Cleared slots
+    /// are nilled immediately so popped job closures release captured objects
+    /// before periodic compaction runs (when `head >= 64`).
+    private struct Queue {
+        static let compactThreshold = 64
+        private var storage: [Job?] = []
+        private var head = 0
+
+        var count: Int { storage.count - head }
+        var isEmpty: Bool { head >= storage.count }
+        var backingCount: Int { storage.count }
+        var headIndex: Int { head }
+
+        mutating func append(_ job: Job) {
+            storage.append(job)
+        }
+
+        mutating func popFirst() -> Job? {
+            guard head < storage.count else { return nil }
+            let job = storage[head]
+            storage[head] = nil
+            head += 1
+            if head == storage.count {
+                storage.removeAll(keepingCapacity: false)
+                head = 0
+            } else if head >= Self.compactThreshold && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            return job
+        }
+
+        mutating func drainAll() -> [Job] {
+            guard head < storage.count else {
+                storage.removeAll(keepingCapacity: false)
+                head = 0
+                return []
+            }
+            let remaining = storage[head...].compactMap { $0 }
+            storage.removeAll(keepingCapacity: false)
+            head = 0
+            return remaining
+        }
+    }
+
     private let limit: Int
     private let auxiliaryLimit: Int
+    private let maxWaiting: Int?
     private var running = 0
     private var runningAuxiliary = 0
-    private var page: [Job] = []
-    private var auxiliary: [Job] = []
+    private var page = Queue()
+    private var auxiliary = Queue()
     /// Bumped by `cancelAll`, so a release from before it cannot free a slot
     /// that no longer exists.
     private var epoch = 0
 
     /// `auxiliaryLimit` caps how many `.auxiliary` streams run at once; nil
     /// means the same limit as everything else (no page reserve).
-    public init(limit: Int, auxiliaryLimit: Int? = nil) {
+    /// `maxWaiting` caps how many jobs may wait per queue class (`.page` and
+    /// `.auxiliary` independently); defaults to `256` and `nil` disables the cap.
+    public init(limit: Int, auxiliaryLimit: Int? = nil, maxWaiting: Int? = OpenGate.defaultMaxWaiting) {
         self.limit = max(1, limit)
         self.auxiliaryLimit = max(1, min(auxiliaryLimit ?? limit, limit))
+        self.maxWaiting = maxWaiting.map { max(0, $0) }
     }
 
     public var runningCount: Int { running }
     public var runningAuxiliaryCount: Int { runningAuxiliary }
     public var waitingCount: Int { page.count + auxiliary.count }
+    var pageHeadIndex: Int { page.headIndex }
+    var pageBackingCount: Int { page.backingCount }
 
     /// Runs `start` now, or when a slot frees up. `start` receives the
     /// function that gives its slot back; it must call it exactly once when
     /// its open has finished, whatever the outcome (calling it twice is harmless).
-    /// `cancelled` runs instead if the gate is cancelled while the job waits.
+    /// `cancelled` runs instead if the gate is cancelled while the job waits or
+    /// if the queue class has reached `maxWaiting`.
     /// Page jobs are served before auxiliary ones, FIFO within each class.
     public func submit(priority: OpenGatePriority = .page,
                        start: @escaping (_ release: @escaping () -> Void) -> Void,
                        cancelled: @escaping () -> Void) {
         let job = Job(start: start, cancelled: cancelled, auxiliary: priority == .auxiliary)
         switch priority {
-        case .page: page.append(job)
-        case .auxiliary: auxiliary.append(job)
+        case .page:
+            if running < limit && page.isEmpty {
+                run(job)
+                return
+            }
+            if let maxWaiting, page.count >= maxWaiting {
+                cancelled()
+                return
+            }
+            page.append(job)
+        case .auxiliary:
+            if running < limit && runningAuxiliary < auxiliaryLimit && page.isEmpty && auxiliary.isEmpty {
+                run(job)
+                return
+            }
+            if let maxWaiting, auxiliary.count >= maxWaiting {
+                cancelled()
+                return
+            }
+            auxiliary.append(job)
         }
         drain()
     }
@@ -98,18 +170,16 @@ public final class OpenGate {
         epoch += 1
         running = 0
         runningAuxiliary = 0
-        let jobs = page + auxiliary
-        page = []
-        auxiliary = []
+        let jobs = page.drainAll() + auxiliary.drainAll()
         for job in jobs { job.cancelled() }
     }
 
     private func drain() {
         while running < limit {
-            if !page.isEmpty {
-                run(page.removeFirst())
-            } else if !auxiliary.isEmpty, runningAuxiliary < auxiliaryLimit {
-                run(auxiliary.removeFirst())
+            if let job = page.popFirst() {
+                run(job)
+            } else if runningAuxiliary < auxiliaryLimit, let job = auxiliary.popFirst() {
+                run(job)
             } else {
                 return
             }

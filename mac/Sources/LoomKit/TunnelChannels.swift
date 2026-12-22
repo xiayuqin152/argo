@@ -172,6 +172,7 @@ final class TunnelChannels: @unchecked Sendable {
     private let ports: ArgoLocalPorts
     private let openStream: Open
     private let refuse: (String, String) -> Void
+    private let onActivity: (() -> Void)?
     var authorizePairRecord: (@Sendable (String) async throws -> Void)?
     private var errors: [String: String] = [:]
     private var listenerRetry = ChannelListenerRetry()
@@ -180,7 +181,8 @@ final class TunnelChannels: @unchecked Sendable {
 
     init(queue: DispatchQueue, dataQueue: DispatchQueue? = nil, host: UUID, hostName: String,
          ports: ArgoLocalPorts = .shared,
-         open: @escaping Open, refuse: @escaping (String, String) -> Void) {
+         open: @escaping Open, refuse: @escaping (String, String) -> Void,
+         onActivity: (() -> Void)? = nil) {
         self.queue = queue
         self.dataQueue = dataQueue ?? queue
         self.host = host
@@ -188,12 +190,18 @@ final class TunnelChannels: @unchecked Sendable {
         self.ports = ports
         openStream = open
         self.refuse = refuse
+        self.onActivity = onActivity
     }
+
+    var hasActivity: Bool { !entries.isEmpty || !flows.isEmpty }
 
     func setTarget(_ name: String, _ target: ChannelTarget?) {
         if let target, entries[name]?.target == target { return }
         close(name)
-        if let target { entries[name] = Entry(target: target) }
+        if let target {
+            entries[name] = Entry(target: target)
+            onActivity?()
+        }
     }
 
     func open(_ spec: MacCapChannelSpec, token: UUID? = nil, done: @escaping (Result<MacCapChannelSpec, Error>) -> Void) {
@@ -210,16 +218,19 @@ final class TunnelChannels: @unchecked Sendable {
         let target: ChannelTarget?
         do { target = try spec.reverseTarget } catch {
             errors[spec.name] = Self.errorMessage(error)
+            onActivity?()
             done(.failure(error))
             return
         }
         let entry = Entry(spec: spec, target: target, openToken: token)
         entries[spec.name] = entry
+        onActivity?()
         guard spec.kind == .toMac else { done(.success(spec)); return }
         let plan: ChannelListenerPlan
         do { plan = try ChannelListenerPlan(spec) } catch {
             close(spec.name)
             errors[spec.name] = Self.errorMessage(error)
+            onActivity?()
             done(.failure(error))
             return
         }
@@ -228,6 +239,7 @@ final class TunnelChannels: @unchecked Sendable {
            let refusal = ports.refusal(target: own, channelHost: host) {
             entries[spec.name] = nil
             errors[spec.name] = refusal.message
+            onActivity?()
             done(.failure(refusal))
             return
         }
@@ -370,6 +382,7 @@ final class TunnelChannels: @unchecked Sendable {
         }
         let id = ObjectIdentifier(flow)
         flows[id] = flow
+        onActivity?()
         flow.onClose = { [weak self] in self?.flows[id] = nil }
         return flow
     }

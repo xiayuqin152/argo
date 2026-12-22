@@ -612,12 +612,16 @@ public struct BrowserDarkFetchCache<Value> {
         })?.key
     }
 
-    private mutating func pruneExpired(now: UInt64) {
+    public mutating func pruneExpired(now: UInt64) {
         let expiredKeys = entries.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
         for key in expiredKeys {
             if let removed = entries.removeValue(forKey: key) {
                 totalBytes -= removed.byteCount
             }
+        }
+        if entries.isEmpty {
+            entries.removeAll(keepingCapacity: false)
+            totalBytes = 0
         }
     }
 }

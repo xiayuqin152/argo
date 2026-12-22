@@ -1,8 +1,10 @@
 import AppKit
+import ImageIO
 import LoomKit
 import Network
 import QuartzCore
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 struct BrowserAdoptRequest {
@@ -282,6 +284,8 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// covers the pane while a woken tab loads again.
     private var sleepBook = BrowserSleepBook()
     private var sleepTimer: Timer?
+    private var sleepQueueTail: Task<Void, Never>?
+    private var sleepQueueSeq: UInt64 = 0
     private var sleepCovers: [String: BrowserSnapshotView] = [:]
     private let sleepSettings = BrowserSleepSettings()
     /// Tabs evicted by `BrowserMemoryWatchdog` for exceeding the hard 3.5 GB
@@ -661,6 +665,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         lastHostPushed = nil
         takeoverTimer?.invalidate(); takeoverTimer = nil
         sleepTimer?.invalidate(); sleepTimer = nil
+        sleepQueueTail?.cancel(); sleepQueueTail = nil
         memoryWatchdogTimer?.invalidate(); memoryWatchdogTimer = nil
         if let memoryPressureObserver { NotificationCenter.default.removeObserver(memoryPressureObserver) }
         memoryPressureObserver = nil
@@ -681,6 +686,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         sleepBook = BrowserSleepBook()
         for cover in sleepCovers.values { cover.removeFromSuperview() }
         sleepCovers.removeAll()
+        for box in pointBoxes.values { box.removeFromSuperview() }
+        pointBoxes.removeAll()
+        pointTracks.removeAll()
         for armed in armedUploads.values where armed.outcome == nil { armed.outcome = "浏览器窗口已关闭" }
         armedUploads.removeAll()
         uploadReservations.clearAll()
@@ -1176,7 +1184,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             pushSleeping(tab.ws)
             if load {
                 view.restoredLoad = true
-                view.wakeRecord = woken
+                var cleanRecord = woken
+                cleanRecord.frame = nil
+                view.wakeRecord = cleanRecord
                 if let frame = woken.frame, let image = NSImage(data: frame) {
                     let cover = BrowserSnapshotView(frame: .zero)
                     cover.image = image
@@ -1184,7 +1194,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 }
             }
         }
-        if load { loadInitial(view, tab: tab, url: woken?.url) }
+        if load {
+            loadInitial(view, tab: tab, url: woken?.url)
+            if !view.loaded {
+                removeSleepCover(view)
+            }
+        }
         if panes.shownPane(for: id, ws: tab.ws) != nil { layout() }
         return view
     }
@@ -1292,6 +1307,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         if pick?.tab == view.tabID { stopPick() }
         if demoStartingTab == view.tabID { cancelPendingDemoStart() }
         if demo?.tab == view.tabID { stopDemo(closingView: view) }
+        clearPoint(view.tabID)
         // FT119-01: the user's recording ends with the tab.
         userObserved.remove(view.tabID)
         shownProblems[view.tabID] = nil
@@ -1379,6 +1395,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for capture in ownedCaptures { releaseOffscreenCaptureView(capture) }
         cueBoxes.removeValue(forKey: id)?.removeFromSuperview()
         cueGenerations.forget(id)
+        clearPoint(id)
         sleepBook.forget(id)
         sleepCovers.removeValue(forKey: id)?.removeFromSuperview()
         if let armed = armedUploads.removeValue(forKey: id), armed.outcome == nil {
@@ -2334,7 +2351,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 : BrowserSleep.hold(sleepFacts(id, view: view)) == nil
             guard allowed, let ticket = sleepBook.begin(id, now: now, limit: limit) else { continue }
             begun += 1
-            Task { @MainActor [weak self] in await self?.putToSleep(view, ticket: ticket, underMemoryPressure: critical) }
+            enqueueSleep(view, ticket: ticket, underMemoryPressure: critical)
         }
         return begun
     }
@@ -2343,6 +2360,10 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// an Agent may have started on it or a dialog opened while this ran.
     private func putToSleep(_ view: LoomBrowserView, ticket: BrowserSleepBook.Ticket, underMemoryPressure: Bool = false) async {
         let id = ticket.tab
+        guard !closed, !pendingClose.contains(id), views[id] === view, view.parked, !view.crashPending, catalog.tab(id) != nil else {
+            sleepBook.abort(ticket)
+            return
+        }
         holdRender(view)
         var unsaved = !underMemoryPressure
         var scroll = (x: 0.0, y: 0.0)
@@ -2359,16 +2380,16 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
                 if !unsaved {
                     let config = WKSnapshotConfiguration()
                     config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
+                    let cg: CGImage?
                     if underMemoryPressure {
-                        if let snap = try? await view.takeSnapshot(configuration: config, timeout: 2.5),
-                           let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                            frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
-                        }
+                        let snap = try? await view.takeSnapshot(configuration: config, timeout: 2.5)
+                        cg = snap?.cgImage(forProposedRect: nil, context: nil, hints: nil)
                     } else {
                         let snap = try await view.takeSnapshot(configuration: config, timeout: 2.5)
-                        if let cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                            frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
-                        }
+                        cg = snap.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                    }
+                    if let cg {
+                        frame = await Task.detached(priority: .utility) { Self.encodeSleepJPEG(cg) }.value
                     }
                 }
             } catch {
@@ -2405,7 +2426,36 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     nonisolated private static func encodeSleepJPEG(_ cg: CGImage) -> Data? {
-        NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.6])
+        autoreleasepool {
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.6]
+            CGImageDestinationAddImage(dest, cg, options as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return out as Data
+        }
+    }
+
+    private func enqueueSleep(_ view: LoomBrowserView, ticket: BrowserSleepBook.Ticket, underMemoryPressure: Bool) {
+        let previous = sleepQueueTail
+        sleepQueueSeq &+= 1
+        let seq = sleepQueueSeq
+        sleepQueueTail = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                if self.sleepQueueSeq == seq {
+                    self.sleepQueueTail = nil
+                }
+            }
+            if self.closed || Task.isCancelled {
+                self.sleepBook.abort(ticket)
+                return
+            }
+            await self.putToSleep(view, ticket: ticket, underMemoryPressure: underMemoryPressure)
+        }
     }
 
     private func pushSleeping(_ ws: String) {
@@ -2473,6 +2523,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func checkMemoryWatchdog(pressure: MemoryPressureLevel = .normal) {
         guard !closed else { return }
+        if pressure == .critical {
+            darkMode.clearFetchCache()
+        }
         guard !views.isEmpty || !provisional.isEmpty || !ephemeralCaptures.isEmpty else { return }
         let pagePID = page.webProcessPID()
         var footprints: [pid_t: UInt64] = [:]
@@ -2569,9 +2622,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         let now = Self.uptimeSeconds()
         sleepBook.hidden(id, now: now)
         guard let ticket = sleepBook.begin(id, now: now, limit: 0) else { return }
-        Task { @MainActor [weak self] in
-            await self?.putToSleep(view, ticket: ticket, underMemoryPressure: true)
-        }
+        enqueueSleep(view, ticket: ticket, underMemoryPressure: true)
     }
 
     // MARK: Page bridge

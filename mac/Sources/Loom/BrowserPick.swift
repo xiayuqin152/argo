@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import LoomKit
+import UniformTypeIdentifiers
 import WebKit
 
 /// The user picks an element on a tab to send to an Agent (toolbar 选取元素,
@@ -129,13 +131,25 @@ final class BrowserPickSession {
         config.rect = rect
         config.afterScreenUpdates = true
         config.snapshotWidth = NSNumber(value: Double(rect.width))
-        guard let image = try? await view.takeSnapshot(configuration: config, timeout: 5.0),
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        let cg: CGImage?
+        do {
+            let image = try? await view.takeSnapshot(configuration: config, timeout: 5.0)
+            cg = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+        guard let cg else {
             selection.screenshotError = "元素截图失败"
             return
         }
-        guard let png = await Task.detached(priority: .userInitiated, operation: {
-            NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        guard let png = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
+            autoreleasepool {
+                let out = NSMutableData()
+                guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+                    return nil
+                }
+                CGImageDestinationAddImage(dest, cg, nil)
+                guard CGImageDestinationFinalize(dest) else { return nil }
+                return out as Data
+            }
         }).value else {
             selection.screenshotError = "元素截图失败"
             return

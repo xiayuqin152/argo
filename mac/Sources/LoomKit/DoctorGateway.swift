@@ -88,6 +88,11 @@ public enum DoctorGateway {
                 lock.unlock()
                 return !cancelNow
             }
+            func clear() {
+                lock.lock()
+                reader = nil
+                lock.unlock()
+            }
             func cancel() {
                 lock.lock()
                 cancelled = true
@@ -108,6 +113,7 @@ public enum DoctorGateway {
                         return
                     }
                     let reader = DoctorResponseReader(http, queue: queue, maxBytes: maxBytes, seconds: seconds, what: what) { result in
+                        box.clear()
                         if box.isCancelled {
                             continuation.resume(throwing: CancellationError())
                             return
@@ -141,6 +147,11 @@ public enum DoctorGateway {
                 if !cancelNow { openers = list }
                 lock.unlock()
                 if cancelNow { for o in list { o.cancel() } }
+            }
+            func clear() {
+                lock.lock()
+                openers = []
+                lock.unlock()
             }
             func cancel() {
                 lock.lock()
@@ -179,6 +190,7 @@ public enum DoctorGateway {
                             }
                             pending -= 1
                             if pending == 0 {
+                                box.clear()
                                 if box.isCancelled {
                                     continuation.resume(throwing: CancellationError())
                                 } else {
@@ -211,6 +223,11 @@ public enum DoctorGateway {
                 lock.unlock()
                 if cancelNow { o?.cancel() }
             }
+            func clear() {
+                lock.lock()
+                opener = nil
+                lock.unlock()
+            }
             func cancel() {
                 lock.lock()
                 cancelled = true
@@ -229,6 +246,7 @@ public enum DoctorGateway {
                         return
                     }
                     let opener = StreamOpener.open(endpoint, header: header, queue: queue, timeout: 5) { result in
+                        box.clear()
                         if box.isCancelled {
                             if case .success(let opened) = result { opened.connection.cancel() }
                             continuation.resume(throwing: CancellationError())
@@ -248,7 +266,7 @@ public enum DoctorGateway {
 private final class DoctorResponseReader {
     private let connection: NWConnection
     private let queue: DispatchQueue
-    private let completion: (Result<Data, Error>) -> Void
+    private var completion: ((Result<Data, Error>) -> Void)?
     private let maxBytes: Int
     private let seconds: Int
     private let what: String
@@ -275,7 +293,10 @@ private final class DoctorResponseReader {
 
     func start(path: String, token: String) {
         guard !done else { return }
-        let timer = DispatchWorkItem { [self] in finish(.failure(LoomError.message("\(what) \(seconds) 秒内未返回"))) }
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.finish(.failure(LoomError.message("\(self.what) \(self.seconds) 秒内未返回")))
+        }
         self.timer = timer
         queue.asyncAfter(deadline: .now() + .seconds(seconds), execute: timer)
         let request = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(token)\r\nConnection: close\r\n\r\n"
@@ -294,7 +315,9 @@ private final class DoctorResponseReader {
             } else if let error {
                 finish(.failure(error))
             } else if complete {
-                finish(.success(data))
+                let payload = data
+                data = Data()
+                finish(.success(payload))
             } else {
                 receive()
             }
@@ -306,8 +329,11 @@ private final class DoctorResponseReader {
         done = true
         timer?.cancel()
         timer = nil
+        data = Data()
         connection.cancel()
-        completion(result)
+        let completion = self.completion
+        self.completion = nil
+        completion?(result)
     }
 }
 #endif

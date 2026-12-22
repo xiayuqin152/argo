@@ -59,6 +59,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var occlusionSnapshotInFlightVisible = false
     private var occlusionRevealEpoch: UInt64 = 0
     private var occlusionRevealTimerTask: Task<Void, Never>?
+    private var occlusionRevealTask: Task<Void, Never>?
     private var occlusionRevealHoldingRender = false
     private var occlusionSchedulingHolds = 0
     private var occlusionSchedulingPrevious: WKPreferences.InactiveSchedulingPolicy?
@@ -152,6 +153,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var pasteKeys = PasteKeyGate()
     /// FT22-03: one `screencapture -i` at a time per window.
     private var capturing = false
+    private var captureScreenTask: Task<Void, Never>?
 
     /// Height of the title bar strip the page keeps free of controls.
     static let titlebarHeight: CGFloat = 28
@@ -313,9 +315,14 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             evaluate(NativeBridge.screenCapture(id: id, .denied))
         case .capture:
             capturing = true
-            Task { @MainActor [weak self] in
+            captureScreenTask?.cancel()
+            captureScreenTask = Task { @MainActor [weak self] in
+                defer {
+                    self?.captureScreenTask = nil
+                    self?.capturing = false
+                }
                 let outcome = await ScreenCapture.run()
-                guard let self else { return }
+                guard let self, !self.closed, !Task.isCancelled else { return }
                 self.capturing = false
                 self.evaluate(NativeBridge.screenCapture(id: id, .outcome(outcome)))
             }
@@ -1156,7 +1163,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Returns what was released, for the log line.
     func relieveMemory(_ level: MemoryPressureLevel, mode: PerformanceMode? = nil) -> String {
         let mode = mode ?? PerformanceModeCenter.shared.mode
-        if MemoryPressurePlan.clearsOcclusionSnapshot(level, mode: mode) && (retainedHidden || occlusionCover.isHidden) {
+        if MemoryPressurePlan.clearsOcclusionSnapshot(level, mode: mode) {
             clearOcclusionSnapshot()
         }
         var done: [String] = []
@@ -1278,6 +1285,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         occlusionRevealEpoch &+= 1
         occlusionRevealTimerTask?.cancel()
         occlusionRevealTimerTask = nil
+        occlusionRevealTask?.cancel()
+        occlusionRevealTask = nil
         if occlusionRevealHoldingRender {
             occlusionRevealHoldingRender = false
             releaseOcclusionRender()
@@ -1486,15 +1495,23 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 self.occlusionSnapshotStale = false
             } else if isKeyInitially && self.window?.isVisible == true && self.window?.isMiniaturized == false {
                 self.occlusionCover.hide()
+                self.occlusionSnapshotImage = nil
+                self.occlusionSnapshotMeta = nil
+                self.occlusionSnapshotStale = false
             }
         }
-        Task { @MainActor [weak self] in
-            guard let self, !self.closed, self.occlusionRevealEpoch == epoch else { return }
+        occlusionRevealTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.occlusionRevealEpoch == epoch {
+                    self.occlusionRevealTask = nil
+                }
+            }
+            guard !Task.isCancelled, let self, !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let res = try? await self.webView.callAsyncJavaScript(
                 "return window.__loomRepaintSurface ? !!(await window.__loomRepaintSurface(\(jsTimeoutMs))) : true;",
                 arguments: [:], in: nil, contentWorld: .page, timeout: 2.0)
             let repainted = (res as? Bool) == true
-            guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
+            guard !Task.isCancelled, !self.closed, self.occlusionRevealEpoch == epoch else { return }
             let keyNow = self.window?.isKeyWindow == true
             let visibleNow = self.window?.occlusionState.contains(.visible) == true
             if keyNow {
@@ -1514,7 +1531,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             probe.afterScreenUpdates = true
             probe.snapshotWidth = 64
             let snap = try? await self.webView.takeSnapshot(configuration: probe, timeout: 2.0)
-            guard !self.closed, self.occlusionRevealEpoch == epoch else { return }
+            guard !Task.isCancelled, !self.closed, self.occlusionRevealEpoch == epoch else { return }
             self.cancelOcclusionReveal()
             if self.window?.isKeyWindow == true {
                 self.cancelOcclusionSnapshotTask()
@@ -1528,7 +1545,9 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                   let cg = snap?.cgImage(forProposedRect: nil, context: nil, hints: nil),
                   !Self.isUniformDarkFrame(cg) else { return }
             self.occlusionCover.hide()
-            self.occlusionSnapshotStale = true
+            self.occlusionSnapshotImage = nil
+            self.occlusionSnapshotMeta = nil
+            self.occlusionSnapshotStale = false
         }
     }
 
@@ -2692,7 +2711,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 guard let self else { return }
                 self.closeFlushPending = false
                 let action = WindowRetention.onClose(
-                    forced: false, fullScreen: self.window?.styleMask.contains(.fullScreen) == true,
+                    forced: self.watchdog.incident != nil, fullScreen: self.window?.styleMask.contains(.fullScreen) == true,
                     pageLoaded: self.pageLoaded, memoryPressure: MemoryPressureCenter.shared.level,
                     mode: PerformanceModeCenter.shared.mode)
                 if action == .hide { self.hideForReuse(); return }
@@ -2753,6 +2772,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         for case .abandoned(let incident) in watchdog.reset(now: Date()) { recordHang(incident) }
         displayRecoveryTask?.cancel()
         displayRecoveryTask = nil
+        captureScreenTask?.cancel()
+        captureScreenTask = nil
         artifacts.close()
         browserDownloads.close()
         // Close only detaches the UI: every host session keeps its tunnel,
@@ -2770,6 +2791,8 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         if !webView.closeWebPage() {
             webView.loadHTMLString("", baseURL: nil)
         }
+        webView.removeFromSuperview()
+        window?.delegate = nil
         if Self.current === self { Self.current = nil }
         onClose?(self)
     }

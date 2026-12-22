@@ -549,7 +549,7 @@ extension TunnelWiringTests {
         let finish = try LoomSource.slice(conn, from: "private func finishDirection(", to: "func close()")
         let entryGuard = try XCTUnwrap(finish.range(of: "guard !closed else { return }")).lowerBound
         let sendCall = try XCTUnwrap(finish.range(of: "to.send(content: nil, contentContext: .finalMessage")).lowerBound
-        let contentProcessed = try XCTUnwrap(finish.range(of: "completion: .contentProcessed { [self] _ in")).lowerBound
+        let contentProcessed = try XCTUnwrap(finish.range(of: "completion: .contentProcessed { [self] error in")).lowerBound
         let decrement = try XCTUnwrap(finish.range(of: "open -= 1")).lowerBound
         let closeCall = try XCTUnwrap(finish.range(of: "if open == 0 { closeOnQueue() }")).lowerBound
         XCTAssertLessThan(entryGuard, sendCall)

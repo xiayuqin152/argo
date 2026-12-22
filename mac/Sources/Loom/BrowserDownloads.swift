@@ -399,7 +399,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     }
 
     private func stopTimerIfIdle() {
-        guard active.isEmpty else { return }
+        guard !active.values.contains(where: \.started) else { return }
         timer?.invalidate(); timer = nil
     }
 
@@ -437,7 +437,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
             active[key] = entry
             emit(entry, state: "inProgress", received: received, total: total)
         }
-        if !pending && active.isEmpty { stopTimerIfIdle() }
+        if !pending { stopTimerIfIdle() }
     }
 
     private func emit(_ entry: Entry, state: String, received: Int64, total: Int64, error: String? = nil) {

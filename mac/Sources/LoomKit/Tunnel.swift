@@ -166,7 +166,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         if let port { header.host = stream ?? "127.0.0.1"; header.port = port }
         else { header.stream = stream }
         self.openGated(.auxiliary, header) { done($0) }
-    }, refuse: { [weak self] stream, reason in self?.send(ControlMessage.refuse(stream: stream, reason: reason)) })
+    }, refuse: { [weak self] stream, reason in self?.send(ControlMessage.refuse(stream: stream, reason: reason)) }, onActivity: { [weak self] in
+        self?.statsPump?.resumeIfNeeded()
+    })
     private var pathMonitor: NWPathMonitor?
     private var lastPathSatisfied: Bool?
     private var wakeObserver: NSObjectProtocol?
@@ -323,7 +325,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 self.statsPump = nil
                 return
             }
-            let pump = self.statsPump ?? ChannelStatsPump(queue: self.queue) { [weak self] in
+            let pump = self.statsPump ?? ChannelStatsPump(queue: self.queue, hasActivity: { [weak self] in
+                self?.channelStreams.hasActivity ?? false
+            }) { [weak self] in
                 self?.channelStreams.stats() ?? []
             }
             self.statsPump = pump
@@ -1055,7 +1059,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         }
         let g = generation
         let started = Date()
-        StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue) { [weak self] result in
+        let openID = UUID()
+        let opener = StreamOpener.open(endpoint, header: header, queue: dataQueue, callbackQueue: queue) { [weak self] result in
+            self?.pendingOpeners.removeValue(forKey: openID)
             guard let self, !self.stopped, g == self.generation else {
                 if case .success(let opened) = result { opened.connection.cancel() }
                 done(.failure(.network("已断开")))
@@ -1068,6 +1074,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
             if case .failure(let e) = result, e.isFatal { self.halt(e) }
             done(result)
+        }
+        if let opener {
+            pendingOpeners[openID] = opener
         }
     }
 

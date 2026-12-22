@@ -34,6 +34,7 @@ final class BrowserDarkModeController {
     private var viaDevMachine = false
     private var socksPort: Int? = 0
     private var fetchSession: URLSession?
+    private var currentMode: PerformanceMode
     private var fetchCache: BrowserDarkFetchCache<[String: Any]>
     private var networkGeneration: UInt64 = 0
     private var isShutdown = false
@@ -41,11 +42,17 @@ final class BrowserDarkModeController {
     init(settings: BrowserDarkModeSettings = BrowserDarkModeSettings()) {
         self.settings = settings
         configuration = settings.configuration
+        currentMode = PerformanceModeCenter.shared.mode
         fetchCache = BrowserDarkFetchCache<[String: Any]>(mode: PerformanceModeCenter.shared.mode)
     }
 
     func applyPerformanceMode(_ mode: PerformanceMode) {
+        currentMode = mode
         fetchCache.apply(mode: mode, now: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    func clearFetchCache() {
+        fetchCache = BrowserDarkFetchCache(mode: currentMode)
     }
 
     func install(into configuration: WKWebViewConfiguration) {
@@ -89,6 +96,12 @@ final class BrowserDarkModeController {
         let previous = configuration
         let repaint = !next.rendersAs(configuration)
         configuration = next
+        if !next.darkens {
+            networkGeneration &+= 1
+            fetchSession?.invalidateAndCancel()
+            fetchSession = nil
+            fetchCache = BrowserDarkFetchCache(mode: currentMode)
+        }
         guard repaint else { return }
         var controllers: [WKUserContentController] = []
         for view in views {
@@ -185,6 +198,7 @@ final class BrowserDarkModeController {
     private func activeFetchSession(socksPort: Int) -> URLSession? {
         if let fetchSession { return fetchSession }
         let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
