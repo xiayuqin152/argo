@@ -1138,6 +1138,7 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	}
 	s.remotes.keep(alive)
 	s.terminalObservations.keep(alive)
+	s.keepSubmitLocks(alive)
 	writeConditionalJSON(w, r, out)
 }
 
@@ -1781,8 +1782,7 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 		// reached the requested state. An approved Agent replay that races the
 		// terminal's own exit/close must therefore succeed, not record a 404
 		// failure. Run the local cleanup the live path would have run.
-		s.terminalObservations.remove(id)
-		s.dropSubmitLock(id)
+		s.onTerminalRemoved(id)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
@@ -1809,16 +1809,14 @@ func (s *Server) deleteTerminal(w http.ResponseWriter, r *http.Request) {
 		if ptyd.NotFound(err) {
 			// A concurrent delete won the race between Get and Kill. The
 			// requested end state already holds; finish local cleanup.
-			s.terminalObservations.remove(id)
-			s.dropSubmitLock(id)
+			s.onTerminalRemoved(id)
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
 		fail(w, err)
 		return
 	}
-	s.terminalObservations.remove(id)
-	s.dropSubmitLock(id)
+	s.onTerminalRemoved(id)
 	unboundExternal := info.External && info.WS == ""
 	info = s.resolveExternalTerminal(info, "")
 	s.agentTerminalEnded(info, true)

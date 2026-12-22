@@ -524,7 +524,9 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	for _, info := range list {
 		alive[info.ID] = info.Alive
 	}
+	s.remotes.keep(alive)
 	s.terminalObservations.keep(alive)
+	s.keepSubmitLocks(alive)
 	var upstream *usagestats.UpstreamBurst
 	if s.UpstreamAttention != nil {
 		upstream = s.UpstreamAttention()

@@ -1093,7 +1093,7 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 		}
 		if u.State == string(state.Waiting) && u.WaitingIDs == nil && u.waitingCurrent == nil && (u.Ask == nil || u.Ask.QuestionID == "") && h.s != nil {
 			if snap == nil && u.Session != nil && h.s.ctx != nil {
-				if o := h.s.terminalObservations.entry(info.ID); o != nil {
+				if o := h.s.terminalObservations.lookup(info.ID); o != nil {
 					o.mu.Lock()
 					ms, msOK := o.session, o.sessionOK && o.sessionPID == info.PID
 					o.mu.Unlock()
@@ -1189,6 +1189,13 @@ func (h *agentHub) poll(ctx context.Context) {
 			return
 		}
 		if err == nil {
+			listed := make(map[string]bool, len(list))
+			for _, info := range list {
+				listed[info.ID] = info.Alive
+			}
+			h.s.remotes.keep(listed)
+			h.s.terminalObservations.keep(listed)
+			h.s.keepSubmitLocks(listed)
 			var procScan manualRunTitles
 			fg := procScan.foregroundReader()
 			var polled map[string]*terminalUnmanaged

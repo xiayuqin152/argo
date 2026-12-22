@@ -934,7 +934,7 @@ export class AgentChat {
             this.pinToBottomAfterLayout({ immediate: true });
           }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); if (this.visible !== false) this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); if (this.active && this.visible) this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -942,7 +942,10 @@ export class AgentChat {
       if (d?.hostID && d.hostID !== this.p.hostID) return;
       if (d?.wsID && d.wsID !== this.p.ws) return;
       if (this.active) {
-        this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.syncQueue();
+        if (this.canRender()) {
+          this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard());
+        }
+        this.syncQueue();
         if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
           const card = this.currentCard();
           if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
@@ -977,17 +980,29 @@ export class AgentChat {
       if (items) {
         if (snapshot <= (this.approvalSnapshotBase || 0) || snapshot <= (this.approvalGlobalSnapshot || 0)) return;
         this.approvalGlobalSnapshot = snapshot;
-        this.approvalItems = new Map(items.map((it) => [it.id, it]));
+        const own = this.p.ws ? items.filter((it) => !it?.workspace || it.workspace === this.p.ws) : items;
+        this.approvalItems = new Map(own.map((it) => [it.id, it]));
+        if (!this.approvalsLoading && !this.approvalsInFlight) this.approvalVersions?.clear?.();
         this.approvalsLoaded = true;
         this.renderApprovals();
         return;
       }
+      if (!item || (this.p.ws && item.workspace && item.workspace !== this.p.ws)) return;
       this.approvalItems ||= new Map();
       if (live) {
         this.approvalVersions ||= new Map();
         this.approvalVersions.set(item.id, this.approvalSeq = (this.approvalSeq || 0) + 1);
       }
       this.approvalItems.set(item.id, item);
+      if (this.approvalItems.size > 32) {
+        for (const [id, it] of this.approvalItems) {
+          if (this.approvalItems.size <= 32) break;
+          if (it?.status !== 'pending' && it?.status !== 'approved' && !this.approvalCards?.has(id)) {
+            this.approvalItems.delete(id);
+            if (!this.approvalsLoading && !this.approvalsInFlight) this.approvalVersions?.delete?.(id);
+          }
+        }
+      }
       this.renderApprovals();
     });
     this.unsubReplySuggestionSettings = typeof bus?.on === 'function' ? bus.on('reply-suggestion-settings-changed', (d) => {
@@ -1723,6 +1738,7 @@ export class AgentChat {
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
     this.chatBtn.setAttribute('aria-pressed', String(active));
     if (active) {
+      this.p.dropWebgl?.();
       this.delegations?.sync();
       if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
       if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
@@ -2484,6 +2500,14 @@ export class AgentChat {
     const card = this.currentCard?.();
     const turnRunning = processTurnRunning(card);
     if (this.latestProcessTurnID !== latestTurnID) {
+      if (this.latestProcessTurnID) {
+        const prevTurn = Array.from(this.list.children || []).find((child) => child.dataset?.id === this.latestProcessTurnID);
+        for (const msg of prevTurn?.querySelectorAll?.('.chat-message') || []) {
+          msg._mdCache = undefined;
+          msg._mdCacheKey = undefined;
+          msg._mdPrevText = undefined;
+        }
+      }
       for (const proc of this.latestProcessNodes || []) proc._procSetLive?.(false);
       this.latestProcessNodes = [];
     }
@@ -2679,7 +2703,7 @@ export class AgentChat {
         strip._turnImagesKey = it.key;
         return strip;
       }
-      return this.itemNode(it, previous);
+      return this.itemNode(it, previous, turnLive);
     }, (node, it) => {
       if (it.kind === 'turn-changes') {
         node = node.querySelector('.chat-changes');
@@ -2707,7 +2731,7 @@ export class AgentChat {
         return true;
       }
       if (it.type === 'message' || isUserNotice(it)) {
-        return this.updateMessageNode(node, it);
+        return this.updateMessageNode(node, it, turnLive);
       }
       return false;
     }, true);
@@ -2955,7 +2979,7 @@ export class AgentChat {
     this.revealProcessReads(node, { programmatic: true });
     return true;
   }
-  updateMessageNode(node, it) {
+  updateMessageNode(node, it, keepMdCache = false) {
     const userNotice = isUserNotice(it);
     if (!!node?._userNotice !== userNotice) return false;
     it = chatMessageModel(it);
@@ -2994,17 +3018,23 @@ export class AgentChat {
         if (prevCache[i]?.node !== curKids[i]) { canReuse = false; break; }
       }
     }
-    const nextCache = [];
+    const nextCache = keepMdCache ? [] : null;
     const rawText = it.text || '';
     const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
     const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
       reuse: canReuse ? prevCache : null,
       prevText: canReuse ? (node._mdPrevText || '') : '',
-      cacheOut: nextCache,
+      ...(nextCache ? { cacheOut: nextCache } : {}),
     }));
-    node._mdCache = nextCache;
-    node._mdCacheKey = cacheKey;
-    node._mdPrevText = normText;
+    if (nextCache) {
+      node._mdCache = nextCache;
+      node._mdCacheKey = cacheKey;
+      node._mdPrevText = normText;
+    } else {
+      node._mdCache = undefined;
+      node._mdCacheKey = undefined;
+      node._mdPrevText = undefined;
+    }
     // Reuse unchanged leading block DOM nodes during streaming so text
     // selection on completed paragraphs and <pre> scroll positions survive.
     let prefix = 0;
@@ -3158,10 +3188,16 @@ export class AgentChat {
   // changes and narrow splits can all change whether there is more to read.
   foldPrompt(article, content, body) {
     this.promptObserver ??= new ResizeObserver(entries => {
+      const updates = [];
       for (const { target, contentRect } of entries) {
         if (!contentRect.width) continue;
+        const btn = target.parentElement?.nextElementSibling;
+        if (!btn) continue;
         const limit = 12 * parseFloat(getComputedStyle(target).lineHeight);
-        target.parentElement.nextElementSibling.hidden = contentRect.height <= limit + 1;
+        updates.push([btn, contentRect.height <= limit + 1]);
+      }
+      for (const [btn, hide] of updates) {
+        if (btn.hidden !== hide) btn.hidden = hide;
       }
     });
     const clip = h('div.chat-prompt-clip', body);
@@ -3183,7 +3219,7 @@ export class AgentChat {
     content.append(clip, toggle);
     this.promptObserver.observe(body);
   }
-  itemNode(it, previous) {
+  itemNode(it, previous, keepMdCache = false) {
     const userNotice = isUserNotice(it);
     it = chatMessageModel(it);
     if (it.type === 'message') {
@@ -3211,9 +3247,9 @@ export class AgentChat {
         displayText = media.displayText;
         copyRawText = media.copyText;
       } else {
-        mdCache = [];
+        mdCache = keepMdCache ? [] : null;
         mdPrevText = displayText.includes('\r') ? displayText.replace(/\r\n?/g, '\n') : displayText;
-        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery, { cacheOut: mdCache });
+        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery, mdCache ? { cacheOut: mdCache } : {});
       }
       const body = h('div.sv-text', ...renderMarkdown(isUser ? displayText : mdPrevText, mdOpts));
       const noticeFailure = userNotice ? h('span.chat-user-notice-failure', { role: 'status', hidden: !it.failed }, '通知发送失败') : null;
@@ -3263,7 +3299,7 @@ export class AgentChat {
       if (isUser && (displayText.length > 160 || countNewlines(displayText) >= 10)) this.foldPrompt(article, content, body);
       article._msgActions = actions;
       article._msgImagesBar = imagesBar;
-      if (!isUser) {
+      if (!isUser && mdCache) {
         article._mdCache = mdCache;
         article._mdCacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
         article._mdPrevText = mdPrevText;
@@ -3605,9 +3641,14 @@ export class AgentChat {
     return entries;
   }
   toolImageOpts() {
-    return {
-      session: this.identity?.session || '',
-      home: this.hostHome(),
+    const session = this.identity?.session || '';
+    const home = this.hostHome();
+    const key = `${session}\0${home}`;
+    if (this._toolImageOptsKey === key && this._toolImageOpts) return this._toolImageOpts;
+    this._toolImageOptsKey = key;
+    return this._toolImageOpts = {
+      session,
+      home,
       imageURL: (spec) => this.buildChatImageEntry(spec),
       openImage: (file, viewOpts) => this.openChatImage(file, viewOpts),
     };
@@ -5707,6 +5748,7 @@ export class AgentChat {
   async loadApprovals() {
     this.approvalItems ||= new Map();
     this.approvalsLoading = true;
+    this.approvalsInFlight = (this.approvalsInFlight || 0) + 1;
     const context = this.sessionContext();
     const snapshot = approvalSnapshotVersion(this.p.hostID);
     const seq = this.approvalSeq || 0, request = this.approvalRequestSeq = (this.approvalRequestSeq || 0) + 1;
@@ -5726,6 +5768,7 @@ export class AgentChat {
       this.approvalsLoaded = false;
       if (seq === (this.approvalSeq || 0)) this.notice.textContent = `读取审批卡失败：${e.message}`;
     } finally {
+      this.approvalsInFlight = Math.max(0, (this.approvalsInFlight || 1) - 1);
       if (this.approvalRequestSeq === request) this.approvalsLoading = false;
     }
   }
@@ -7242,7 +7285,7 @@ export class AgentChat {
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
     if (saveDraft && !this.dropDraft) this.saveDraft();
     else if (this.draftSaveTimer && typeof clearTimeout === 'function') { clearTimeout(this.draftSaveTimer); this.draftSaveTimer = 0; }
-    this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
+    this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.(); this.pendingScrollRestore = null; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
     this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval(); this.unsubReplySuggestionSettings?.(); this.unsubSettingsVisibility?.();
@@ -7252,6 +7295,13 @@ export class AgentChat {
     this.navigation.dispose();
     this.rail?.dispose?.();
     this.selectionBar?.dispose?.();
+    this.items?.clear?.();
+    this.windowPage?.clear?.();
+    this.projected = this.projectedRows = this.renderedProjection = null;
+    this.latestProcessNodes = [];
+    this.approvalItems?.clear?.();
+    this.approvalVersions?.clear?.();
+    this.approvalCards = null;
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);

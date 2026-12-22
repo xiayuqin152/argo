@@ -66,6 +66,21 @@ bus.on('hosts-removed', (ids) => {
     for (const k of cache.keys()) if (k.startsWith(p)) cache.delete(k);
   }
 });
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+  if (!wsID) return;
+  const p = `${hostID || activeHostID()}|${wsID}|`;
+  for (const k of cache.keys()) if (k.startsWith(p)) cache.delete(k);
+});
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('loom:native', (e) => {
+    if (e.detail?.type !== 'memoryPressure') return;
+    const level = e.detail.level;
+    if (level === 'warning' || level === 'critical') {
+      pruneQuickOpenCache();
+      if (level === 'critical') for (const v of cache.values()) delete v.compiled;
+    }
+  });
+}
 
 function entriesForRoot(hit, sortedRoots, sortedPrefixes, rootsKey) {
   if (hit.compiled && hit.compiled.rootsKey === rootsKey) return hit.compiled.list;
@@ -89,6 +104,7 @@ export function openQuickOpen() {
   const sortedPrefixes = sortedRoots.map((r) => r + '/');
   const rootsKey = sortedRoots.join('\0');
   const recent = readRecent(host, ws);
+  pruneQuickOpenCache();
   // A picker may span more roots than the global cache can retain.
   const lists = new Map(roots.map(root => [root, cache.get(cacheKey(host, ws, root))]));
   let abort, forcing = false;

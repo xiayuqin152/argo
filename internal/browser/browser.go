@@ -205,11 +205,17 @@ type Hub struct {
 	openLocks map[string]*sessionOpen
 	state     catalog
 	saved     []byte
-	subs      map[*subscription]struct{}
-	host      *host
-	nextID    int64
-	closed    bool
-	asks      map[string]bool
+	// Async coalesced tabs.json persistence for non-structural URL/title churn.
+	stateDirtySeq  uint64
+	stateSavedSeq  uint64
+	stateCommitGen uint64
+	stateFlushStop func()
+	stateFlushing  *stateFlush
+	subs           map[*subscription]struct{}
+	host           *host
+	nextID         int64
+	closed         bool
+	asks           map[string]bool
 	// askMu guards the Agent-facing view of pending ask-user requests (B-01),
 	// by tab. It is never held with mu, so Agent views can read it under
 	// their own locks.
@@ -1002,9 +1008,15 @@ func (h *Hub) Close() {
 		return
 	}
 	h.closed = true
-	h.unhookGuides()
+	if h.unhookGuides != nil {
+		h.unhookGuides()
+	}
 	if h.stopReap != nil {
 		h.stopReap()
+	}
+	if h.stateFlushStop != nil {
+		h.stateFlushStop()
+		h.stateFlushStop = nil
 	}
 	var dead *host
 	if hs := h.host; hs != nil {
@@ -1017,6 +1029,7 @@ func (h *Hub) Close() {
 	}
 	h.subs = map[*subscription]struct{}{}
 	h.mu.Unlock()
+	h.flushState()
 	h.flushDownloads()
 	h.flushAudit()
 	if dead != nil {

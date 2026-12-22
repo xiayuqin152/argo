@@ -173,7 +173,13 @@ class SessionPane {
       if (this.disposed || seq !== this.seq) return;
       this.apply(page);
       this.relayIds = new Set();
-      this.listEl.replaceChildren(...page.items.map((it) => this.itemNode(it)));
+      const pageRelayIds = [];
+      const nodes = page.items.map((it) => {
+        if (it.type === 'event' && it.name === 'persona_relay' && it.id) pageRelayIds.push(it.id);
+        return this.itemNode(it);
+      });
+      this.pages = [{ start: page.start, end: page.end, nodes, relayIds: pageRelayIds }];
+      this.listEl.replaceChildren(...nodes);
       this.edges();
       this.stEl.textContent = '';
       // Layout first: scrolling needs the rendered heights.
@@ -265,18 +271,48 @@ class SessionPane {
       if (this.disposed || seq !== this.seq) return;
       // The CLI can write the queued copy and delivery in different pages.
       // Only the relay's delivery ID is shared. Keep identical owner prompts.
+      const pageRelayIds = [];
       const nodes = page.items.filter(it => !(it.type === 'event' && it.name === 'persona_relay' && this.relayIds.has(it.id)))
-        .map(it => this.itemNode(it));
+        .map(it => {
+          if (it.type === 'event' && it.name === 'persona_relay' && it.id) pageRelayIds.push(it.id);
+          return this.itemNode(it);
+        });
+      this.pages ||= [];
+      const maxDomNodes = 240;
+      const dropRelays = (dropped) => {
+        if (!dropped.relayIds?.length) return;
+        const kept = new Set();
+        for (const p of this.pages) for (const id of p.relayIds || []) kept.add(id);
+        for (const id of dropped.relayIds) if (!kept.has(id)) this.relayIds.delete(id);
+      };
       if (dir === 'before') {
         const from = this.body.scrollHeight - this.body.scrollTop;
         this.listEl.prepend(...nodes);
+        this.pages.unshift({ start: page.start, end: page.end, nodes, relayIds: pageRelayIds });
         this.start = page.start;
         this.older = page.older;
         this.body.scrollTop = this.body.scrollHeight - from;
+        while (this.pages.length > 2 && this.listEl.children.length > maxDomNodes) {
+          const dropped = this.pages.pop();
+          for (const n of dropped.nodes) n.remove();
+          dropRelays(dropped);
+          this.end = this.pages[this.pages.length - 1].end;
+          this.newer = true;
+        }
       } else {
         this.listEl.append(...nodes);
+        this.pages.push({ start: page.start, end: page.end, nodes, relayIds: pageRelayIds });
         this.end = page.end;
         this.newer = page.newer;
+        while (this.pages.length > 2 && this.listEl.children.length > maxDomNodes) {
+          const from = this.body.scrollHeight - this.body.scrollTop;
+          const dropped = this.pages.shift();
+          for (const n of dropped.nodes) n.remove();
+          dropRelays(dropped);
+          this.start = this.pages[0].start;
+          this.older = true;
+          this.body.scrollTop = Math.max(0, this.body.scrollHeight - from);
+        }
       }
       continuePaging = dir === 'before' ? this.start < cursor : this.end > cursor;
     } catch (e) {

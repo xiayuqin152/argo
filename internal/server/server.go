@@ -612,7 +612,13 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		}
 	}
 	if pty != nil {
-		pty.OnRemoved = s.dropSubmitLock
+		prevOnRemoved := pty.OnRemoved
+		pty.OnRemoved = func(id string) {
+			if prevOnRemoved != nil {
+				prevOnRemoved(id)
+			}
+			s.onTerminalRemoved(id)
+		}
 	}
 	s.closePTYObservation = closePTYObservation
 	if includeErr != nil {

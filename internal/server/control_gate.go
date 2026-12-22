@@ -140,13 +140,13 @@ func isInheritedDaemonScope(unit string) bool {
 // tests can stand in a verified supervisor peer without spawning a parent.
 var supervisorParentPID = os.Getppid
 
-// isVerifiedSupervisor verifies that peer is the live supervisor process that
-// spawned this serve (same parent PID, matching supervise.Service PID, held
-// flock on supervisor.pid, matching kernel start token and reported Supervisor
-// PID). Pre-identity-file legacy supervisors remain accepted only when both
+// isVerifiedSupervisorPeer verifies that peer is the live supervisor process
+// that spawned this serve (same parent PID, matching supervise.Service PID,
+// held flock on supervisor.pid, and matching kernel start token).
+// Pre-identity-file legacy supervisors remain accepted only when both
 // supervisor.start and supervisor.exec are absent and peer still holds the
 // supervisor.pid flock.
-func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
+func (s *Server) isVerifiedSupervisorPeer(peer int) bool {
 	if peer <= 1 || peer != supervisorParentPID() {
 		return false
 	}
@@ -158,10 +158,6 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 		}
 	}
 	if !supervised {
-		return false
-	}
-	var st supervise.Status
-	if json.Unmarshal(params, &st) != nil || st.Supervisor != peer {
 		return false
 	}
 	stateDir, err := paths.StateDir()
@@ -190,6 +186,16 @@ func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
 		return false
 	}
 	return paths.LockOwnedBy(supervise.PIDFile(sdir), peer, wantStart)
+}
+
+// isVerifiedSupervisor verifies that peer is the live supervisor process that
+// spawned this serve and that params reports the matching Supervisor PID.
+func (s *Server) isVerifiedSupervisor(peer int, params json.RawMessage) bool {
+	var st supervise.Status
+	if json.Unmarshal(params, &st) != nil || st.Supervisor != peer {
+		return false
+	}
+	return s.isVerifiedSupervisorPeer(peer)
 }
 
 type cliScopeIdentity struct {
@@ -338,10 +344,15 @@ func (s *Server) cliPeerTerminal(peer int) (cliScopeIdentity, error) {
 // ControlGate is the control.Gate of serve's socket.
 func (s *Server) ControlGate(peer int, req *control.Request) error {
 	if req.Method == supervise.MethodReport {
-		if req.Run == "" && req.Terminal == "" && req.Task == "" && s.isVerifiedSupervisor(peer, req.Params) {
+		if s.isVerifiedSupervisor(peer, req.Params) {
+			req.Run, req.Terminal, req.Task = "", "", ""
 			return nil
 		}
 		return &control.Error{Msg: "supervise.report 仅允许当前 serve 的看护进程调用", Code: control.CodeFailed}
+	}
+	if req.Method == "ui.notify" && s.isVerifiedSupervisorPeer(peer) {
+		req.Run, req.Terminal, req.Task = "", "", ""
+		return nil
 	}
 	if req.Method == "cli.operator" || req.Method == "supervise.update" {
 		return s.controlGateOperator(peer, req)

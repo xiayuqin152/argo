@@ -3,10 +3,12 @@ package browser
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"loom/internal/paths"
 	"loom/internal/statefile"
@@ -270,8 +272,126 @@ func parseTabNumber(id string) (uint64, bool) {
 	return n, err == nil && n > 0
 }
 
-// saveLocked is the only writer of tabs.json. Caller holds h.mu.
+const stateFlushDelay = 250 * time.Millisecond
+
+// stateFlush tracks an in-flight async tabs.json write running outside h.mu.
+// done is closed immediately after WriteRaw returns (before re-acquiring h.mu),
+// so synchronous saveLocked can drain it while holding h.mu without deadlock.
+type stateFlush struct {
+	done chan struct{}
+	seq  uint64
+	gen  uint64
+	raw  []byte
+	err  error
+}
+
+// finishStateFlushLocked records the outcome of a completed async write.
+// Caller holds h.mu and has observed <-f.done.
+func (h *Hub) finishStateFlushLocked(f *stateFlush) {
+	if h.stateFlushing != f {
+		return
+	}
+	h.stateFlushing = nil
+	if f.err == nil && h.stateCommitGen == f.gen {
+		h.saved = f.raw
+		h.stateCommitGen++
+		if f.seq > h.stateSavedSeq {
+			h.stateSavedSeq = f.seq
+		}
+	}
+}
+
+func (h *Hub) markStateDirtyLocked() {
+	h.stateDirtySeq++
+	h.scheduleStateFlushLocked()
+}
+
+func (h *Hub) scheduleStateFlushLocked() {
+	if h.closed || h.layout.State == "" || h.stateFlushStop != nil || h.stateFlushing != nil {
+		return
+	}
+	after := h.after
+	if after == nil {
+		after = func(d time.Duration, f func()) func() {
+			t := time.AfterFunc(d, f)
+			return func() { t.Stop() }
+		}
+	}
+	h.stateFlushStop = after(stateFlushDelay, h.flushState)
+}
+
+// flushState persists coalesced non-structural tab state (URL/title) to
+// tabs.json outside h.mu. Close calls it synchronously so clean shutdown never
+// drops pending tab metadata.
+func (h *Hub) flushState() {
+	for {
+		h.mu.Lock()
+		if f := h.stateFlushing; f != nil {
+			h.mu.Unlock()
+			<-f.done
+			h.mu.Lock()
+			h.finishStateFlushLocked(f)
+			h.mu.Unlock()
+			continue
+		}
+		if h.stateFlushStop != nil {
+			h.stateFlushStop()
+			h.stateFlushStop = nil
+		}
+		seq := h.stateDirtySeq
+		if seq <= h.stateSavedSeq || h.layout.State == "" {
+			h.mu.Unlock()
+			return
+		}
+		for i := range h.state.Tabs {
+			t := &h.state.Tabs[i]
+			t.Active = h.state.Active[t.WS] == t.ID
+		}
+		b, err := json.MarshalIndent(h.state, "", "  ")
+		if err != nil {
+			h.mu.Unlock()
+			log.Printf("browser: 编码标签状态失败：%v", err)
+			return
+		}
+		f := &stateFlush{
+			done: make(chan struct{}),
+			seq:  seq,
+			gen:  h.stateCommitGen,
+			raw:  b,
+		}
+		h.stateFlushing = f
+		stateDir := h.layout.State
+		h.mu.Unlock()
+
+		f.err = tabsKind.WriteRaw(filepath.Join(stateDir, "tabs.json"), f.raw)
+		close(f.done)
+
+		h.mu.Lock()
+		h.finishStateFlushLocked(f)
+		failed := f.err != nil
+		moreDirty := h.stateDirtySeq > h.stateSavedSeq
+		closed := h.closed
+		if !failed && moreDirty && !closed {
+			h.scheduleStateFlushLocked()
+		}
+		h.mu.Unlock()
+		if failed {
+			log.Printf("browser: 异步保存标签状态失败：%v", f.err)
+			return
+		}
+		if !moreDirty || !closed {
+			return
+		}
+	}
+}
+
+// saveLocked persists structural catalog changes to tabs.json synchronously.
+// Caller holds h.mu.
 func (h *Hub) saveLocked() (err error) {
+	if f := h.stateFlushing; f != nil {
+		<-f.done
+		h.finishStateFlushLocked(f)
+	}
 	prev := h.saved
 	defer func() {
 		if err != nil {
@@ -280,6 +400,11 @@ func (h *Hub) saveLocked() (err error) {
 				restored = newCatalog()
 			}
 			h.state = restored
+			h.stateSavedSeq = h.stateDirtySeq
+			if h.stateFlushStop != nil {
+				h.stateFlushStop()
+				h.stateFlushStop = nil
+			}
 		}
 	}()
 	for i := range h.state.Tabs {
@@ -294,6 +419,12 @@ func (h *Hub) saveLocked() (err error) {
 		return err
 	}
 	h.saved = b
+	h.stateCommitGen++
+	h.stateSavedSeq = h.stateDirtySeq
+	if h.stateFlushStop != nil {
+		h.stateFlushStop()
+		h.stateFlushStop = nil
+	}
 	h.cancelInvalidCallsLocked()
 	return nil
 }

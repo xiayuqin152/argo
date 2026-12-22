@@ -2265,6 +2265,8 @@ function onTabs(ev) {
   for (const id of histories.keys()) if (!nextIds.has(id)) histories.delete(id);
   for (const id of zooms.keys()) if (!nextIds.has(id)) zooms.delete(id);
   for (const id of loadErrors.keys()) if (!nextIds.has(id)) loadErrors.delete(id);
+  if (typeof problems !== 'undefined') for (const id of problems.keys()) if (!nextIds.has(id)) problems.delete(id);
+  if (typeof actionCues !== 'undefined') for (const id of actionCues.keys()) if (!nextIds.has(id)) actionCues.delete(id);
   for (const [id, request] of assistance) if (request.ws === workspace && !nextIds.has(id)) assistance.delete(id);
   tabs = next; groups = nextGroups; pushed = true;
   syncTakeoverControl();
@@ -3777,4 +3779,11 @@ export function onNativeBrowser(ev) {
 }
 export const paneCount = () => bpanes.size; // freezewatch: what the page tells the shell about itself
 export const tabCount = () => tabs.length; // FT65-05: this workspace's web tabs, one shell web view each
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+  if (wsID) snapshots.bound(hostID || activeHostID()).delete(wsID);
+});
+bus.on('hosts-removed', (ids = []) => {
+  if (!Array.isArray(ids)) return;
+  for (const id of ids) snapshots.bound(id).clear();
+});
 export const _debug = { get tabs() { return tabs; }, get findBar() { return findBar; }, get host() { return host; }, get picking() { return picking; }, get recording() { return recording; }, loadErrors, panes: bpanes, activity, flushFrames, renderAll, overlayRects, publishOverlay, onEvent, get socket() { return sock; }, get revision() { return revision; } };

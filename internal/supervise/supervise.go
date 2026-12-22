@@ -287,11 +287,12 @@ type supervisor struct {
 	flushCh chan struct{}
 	flushWG sync.WaitGroup
 
-	mu       sync.Mutex
-	status   Status
-	pending  []string // ids of alerts not yet shown on the Mac
-	healthy  bool     // the running serve answered
-	flushCtx context.Context
+	mu            sync.Mutex
+	status        Status
+	pending       []string // ids of alerts not yet shown on the Mac
+	healthy       bool     // the running serve answered
+	flushCtx      context.Context
+	lastReportErr string
 }
 
 // Run supervises serve until ctx ends, then stops serve and undoes any
@@ -637,6 +638,7 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode, watchUnti
 	pid := cmd.Process.Pid
 	s.mu.Lock()
 	s.healthy = false
+	s.lastReportErr = ""
 	s.status.Serve, s.status.Exe = pid, exe
 	s.mu.Unlock()
 	s.logf("serve %d 已启动（%s）", pid, exe)
@@ -1297,10 +1299,24 @@ func (s *supervisor) flush(ctx context.Context) {
 	s.mu.Unlock()
 	if s.o.Report != nil {
 		rc, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := s.o.Report(rc, st); err != nil && ctx.Err() == nil {
-			s.logf("向 serve 报告状态失败：%v", err)
-		}
+		err := s.o.Report(rc, st)
 		cancel()
+		if ctx.Err() == nil {
+			if err != nil {
+				msg := err.Error()
+				s.mu.Lock()
+				dup := s.lastReportErr == msg
+				s.lastReportErr = msg
+				s.mu.Unlock()
+				if !dup {
+					s.logf("向 serve 报告状态失败：%v", err)
+				}
+			} else {
+				s.mu.Lock()
+				s.lastReportErr = ""
+				s.mu.Unlock()
+			}
+		}
 	}
 	if s.o.Notify == nil || ctx.Err() != nil {
 		return

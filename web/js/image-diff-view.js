@@ -63,7 +63,10 @@ function loadImage(side) {
     const img = new Image();
     img.decoding = 'async';
     img.alt = side.label;
-    img.onload = () => { side.img = img; side.width = img.naturalWidth; side.height = img.naturalHeight; resolve(); };
+    img.onload = () => {
+      if (side.destroyed) { resolve(); return; }
+      side.img = img; side.width = img.naturalWidth; side.height = img.naturalHeight; resolve();
+    };
     img.onerror = () => { side.error = '图片无法读取'; resolve(); };
     img.src = side.url;
   });
@@ -346,7 +349,11 @@ export function createImageDiff(opts = {}) {
         }
         return;
       }
-      if (state.destroyed || run !== state.diffRun) return;
+      if (state.destroyed || run !== state.diffRun) {
+        canvas.width = 0; canvas.height = 0;
+        return;
+      }
+      canvas.width = 0; canvas.height = 0;
       ({ canvas, ctx } = makeCanvas());
       try { a = draw(before); b = draw(after); } catch (e2) {
         if (run === state.diffRun) {
@@ -429,9 +436,24 @@ export function createImageDiff(opts = {}) {
     clearTimeout(diffTimer);
     state.diffRun++;
     ro?.disconnect();
+    if (state.diff?.canvas) {
+      state.diff.canvas.width = 0;
+      state.diff.canvas.height = 0;
+    }
+    state.diff = null;
     for (const side of [before, after]) {
-      if (side?.revoke && side.url) { URL.revokeObjectURL(side.url); side.url = ''; }
-      if (side?.pixelURL) { URL.revokeObjectURL(side.pixelURL); side.pixelURL = ''; }
+      if (!side) continue;
+      side.destroyed = true;
+      for (const el of [side.img, side.pixelImg]) {
+        if (!el) continue;
+        el.onload = null;
+        el.onerror = null;
+        el.removeAttribute?.('src');
+      }
+      side.img = null;
+      side.pixelImg = null;
+      if (side.revoke && side.url) { URL.revokeObjectURL(side.url); side.url = ''; }
+      if (side.pixelURL) { URL.revokeObjectURL(side.pixelURL); side.pixelURL = ''; }
     }
   };
 

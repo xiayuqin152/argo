@@ -23,6 +23,14 @@ function pruneDraftEntry(key, draft) {
   drafts.delete(key);
   draft.onPrune?.();
 }
+function bindDraftPrune(box) {
+  if (typeof WeakRef !== 'function') return () => { if (box.isConnected) box._onDraftPrune?.(); };
+  const ref = new WeakRef(box);
+  return () => {
+    const el = ref.deref();
+    if (el?.isConnected) el._onDraftPrune?.();
+  };
+}
 bus.on('hosts-removed', (ids) => {
   if (!Array.isArray(ids) || !ids.length) return;
   for (const [key, draft] of [...drafts]) {
@@ -194,13 +202,14 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
     sync();
     observe();
   }
-  draft.onPrune = () => {
+  box._onDraftPrune = () => {
     if (!box.isConnected) return;
     text.value = '';
     warning = '';
     paintImages();
     sync();
   };
+  draft.onPrune = bindDraftPrune(box);
   paintImages();
   fill();
   const initialCLI = cli.value;

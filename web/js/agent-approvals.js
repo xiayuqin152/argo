@@ -131,6 +131,15 @@ function show(client, item, live = false, snapshot = 0) {
   // decisions and exact readbacks take priority over an older pending list.
   if (live) state.versions.set(item.id, ++state.seq);
   if (item.status === 'pending') state.items.set(item.id, item); else state.items.delete(item.id);
+  if (state.decisions.size > 64) {
+    for (const [id, d] of state.decisions) {
+      if (state.decisions.size <= 64) break;
+      if (!d.busy && !d.uncertain && d.item?.status !== 'pending' && d.item?.status !== 'approved') {
+        state.decisions.delete(id);
+        state.versions.delete(id);
+      }
+    }
+  }
   if (!snapshot) bus.emit('agent-approval', { hostID, item, live });
   if (activeClient().hostID !== hostID) return;
   const shown = cards.get(key);
@@ -248,7 +257,15 @@ bus.on('floating-terminal', (st) => {
   syncFloatingApprovals();
 });
 bus.on('hosts-removed', (ids = []) => {
-  if (Array.isArray(ids) && ids.includes(floatingApprovalHost)) {
+  if (!Array.isArray(ids)) return;
+  for (const id of ids) {
+    states.delete(id);
+    const prefix = `${id}:`;
+    for (const [k, card] of cards) {
+      if (k.startsWith(prefix)) { card.remove(); cards.delete(k); }
+    }
+  }
+  if (ids.includes(floatingApprovalHost)) {
     floatingApprovalHost = null;
     syncFloatingApprovals();
   }

@@ -519,8 +519,13 @@ func (h *agentHub) forget(keep map[string]bool) {
 		h.filesGen.Add(1)
 	}
 	h.mu.Unlock()
-	if len(evicted) > 0 && h.s != nil && h.s.trust != nil {
-		h.s.trust.dropRuns(evicted)
+	if len(evicted) > 0 && h.s != nil {
+		if h.s.trust != nil {
+			h.s.trust.dropRuns(evicted)
+		}
+		if h.s.nativeTitles != nil {
+			h.s.nativeTitles.dropRuns(evicted)
+		}
 	}
 }
 
@@ -602,8 +607,13 @@ func (h *agentHub) prune(keep map[string]bool) {
 	}
 	h.mu.Unlock()
 
-	if len(evicted) > 0 && h.s != nil && h.s.trust != nil {
-		h.s.trust.dropRuns(evicted)
+	if len(evicted) > 0 && h.s != nil {
+		if h.s.trust != nil {
+			h.s.trust.dropRuns(evicted)
+		}
+		if h.s.nativeTitles != nil {
+			h.s.nativeTitles.dropRuns(evicted)
+		}
 	}
 
 	// Drop live PTY observation caches outside h.mu to preserve e.mu -> h.mu

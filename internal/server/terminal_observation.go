@@ -77,6 +77,13 @@ func compareScreenKey(a, b terminalScreenKey) int {
 // input/output and an exited/replaced observed process invalidate immediately.
 const quietProcessCheck = 5 * time.Second
 
+func (c *terminalObservations) lookup(id string) *terminalObservation {
+	c.mu.Lock()
+	o := c.terms[id]
+	c.mu.Unlock()
+	return o
+}
+
 func (c *terminalObservations) entry(id string) *terminalObservation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -221,7 +228,10 @@ func (s *Server) claimedByPeer(ctx context.Context, id string, ms providers.Manu
 // probe started at `at` proved no session is bound, without clobbering newer
 // observations.
 func (c *terminalObservations) clearManualSession(id string, at time.Time) {
-	o := c.entry(id)
+	o := c.lookup(id)
+	if o == nil {
+		return
+	}
 	o.mu.Lock()
 	if o.sessionOK && !o.sessionChecked.After(at) {
 		o.session = providers.ManualSession{}
@@ -249,7 +259,10 @@ func (s *Server) peekManualSession(ctx context.Context, id, engine string, owner
 	if id == "" {
 		return providers.ManualSession{}, false
 	}
-	o := s.terminalObservations.entry(id)
+	o := s.terminalObservations.lookup(id)
+	if o == nil {
+		return providers.ManualSession{}, false
+	}
 	o.mu.Lock()
 	cached := o.session
 	same := o.sessionOK && o.sessionEngine == engine &&
@@ -366,7 +379,10 @@ func (s *Server) peekManualScreen(info ptyd.Info) (ptyd.Screen, bool) {
 	if info.OutputAt.IsZero() {
 		return ptyd.Screen{}, false
 	}
-	o := s.terminalObservations.entry(info.ID)
+	o := s.terminalObservations.lookup(info.ID)
+	if o == nil {
+		return ptyd.Screen{}, false
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	key := terminalScreenKey{PID: info.PID, Cols: info.Cols, Rows: info.Rows, Input: info.InputAt.UTC(), Output: info.OutputAt.UTC()}

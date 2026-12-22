@@ -214,7 +214,7 @@ func (s *Server) closeTerminal(info ptyd.Info) error {
 	if err := s.PTY.Kill(info.ID); err != nil && !ptyd.NotFound(err) {
 		return err
 	}
-	s.dropSubmitLock(info.ID)
+	s.onTerminalRemoved(info.ID)
 	s.agentTerminalEnded(info, true)
 	if s.OnTerminalClosed != nil {
 		s.OnTerminalClosed(info.WS, info.ID)

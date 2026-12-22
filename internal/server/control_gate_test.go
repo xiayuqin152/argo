@@ -236,20 +236,10 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 			peer: child.Process.Pid,
 			req:  control.Request{Method: supervise.MethodReport, Params: params},
 		},
-		"non-empty-task-claim": {
+		"wrong-peer-with-claims": {
 			srv:  s,
-			peer: me,
-			req:  control.Request{Method: supervise.MethodReport, Task: "worker", Params: params},
-		},
-		"non-empty-run-claim": {
-			srv:  s,
-			peer: me,
-			req:  control.Request{Method: supervise.MethodReport, Run: "lead", Params: params},
-		},
-		"non-empty-terminal-claim": {
-			srv:  s,
-			peer: me,
-			req:  control.Request{Method: supervise.MethodReport, Terminal: "term-1", Params: params},
+			peer: child.Process.Pid,
+			req:  control.Request{Method: supervise.MethodReport, Run: "lead", Terminal: "term-1", Task: "worker", Params: params},
 		},
 		"mismatched-status-supervisor": {
 			srv:  s,
@@ -273,16 +263,28 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 		},
 	}
 
+	assertAllowedAndStripped := func(label string, req control.Request) {
+		t.Helper()
+		if err := s.ControlGate(me, &req); err != nil {
+			t.Fatalf("%s unexpectedly rejected: %v", label, err)
+		}
+		if req.Run != "" || req.Terminal != "" || req.Task != "" {
+			t.Fatalf("%s did not strip inherited claims: run=%q terminal=%q task=%q", label, req.Run, req.Terminal, req.Task)
+		}
+	}
+
 	// Phase 1: Make TasksDir unreadable so any TaskCapOf call MUST fail closed,
-	// verifying that a real supervisor fast-paths around TasksDir scanning while
-	// non-supervise methods still hit TaskCapOf.
+	// verifying that a real supervisor fast-paths around TasksDir scanning for
+	// both supervise.report and ui.notify (even with inherited ambient claims
+	// from pre-CallWithoutClaims supervisors) while non-supervise methods still
+	// hit TaskCapOf.
 	if os.Geteuid() != 0 {
 		if err := os.Chmod(tasksRoot, 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
-			t.Fatalf("verified supervisor supervise.report did not fast-path: %v", err)
-		}
+		assertAllowedAndStripped("unreadable-tasks/report", control.Request{Method: supervise.MethodReport, Params: params})
+		assertAllowedAndStripped("unreadable-tasks/report-with-claims", control.Request{Method: supervise.MethodReport, Run: "lead", Terminal: "term-1", Task: "worker", Params: params})
+		assertAllowedAndStripped("unreadable-tasks/ui.notify-with-claims", control.Request{Method: "ui.notify", Run: "lead", Terminal: "term-1", Task: "worker"})
 		for name, tc := range negativeCases {
 			req := tc.req
 			assertRejectedReport("unreadable-tasks/"+name, tc.srv.ControlGate(tc.peer, &req))
@@ -296,23 +298,35 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	}
 
 	// Phase 2: With a normal readable tasks/ directory, supervise.report must
-	// still fail closed for every non-supervisor or claim-bearing caller
-	// (never falling through to ordinary ControlGate checks).
-	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
-		t.Fatalf("verified supervisor supervise.report rejected with readable TasksDir: %v", err)
+	// still fail closed for every non-supervisor caller (never falling through to
+	// ordinary ControlGate checks), while the verified supervisor succeeds and
+	// has inherited ambient claims stripped on both supervise.report and ui.notify.
+	assertAllowedAndStripped("readable-tasks/report", control.Request{Method: supervise.MethodReport, Params: params})
+	assertAllowedAndStripped("readable-tasks/report-task-claim", control.Request{Method: supervise.MethodReport, Task: "worker", Params: params})
+	assertAllowedAndStripped("readable-tasks/report-run-claim", control.Request{Method: supervise.MethodReport, Run: "lead", Params: params})
+	assertAllowedAndStripped("readable-tasks/report-terminal-claim", control.Request{Method: supervise.MethodReport, Terminal: "term-1", Params: params})
+	assertAllowedAndStripped("readable-tasks/ui.notify-claims", control.Request{Method: "ui.notify", Run: "lead", Terminal: "term-1", Task: "worker"})
+	if err := s.ControlGate(child.Process.Pid, &control.Request{Method: "ui.notify", Run: "lead"}); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("non-supervisor ui.notify with forged Run: got err=%v (code %d), want CodeUsage", err, control.ExitCode(err))
 	}
 	for name, tc := range negativeCases {
 		req := tc.req
 		assertRejectedReport("readable-tasks/"+name, tc.srv.ControlGate(tc.peer, &req))
 	}
 
-	// End-to-end socket check with readable tasks/: supervise.Report succeeds
-	// even when outer LOOM_* env vars were inherited, whereas control.Call
-	// carrying those ambient claims and spoofed non-supervisor peers both fail
+	// End-to-end socket check with readable tasks/: both supervise.Report and a
+	// pre-CallWithoutClaims control.Call from the verified supervisor succeed
+	// even when outer LOOM_* env vars were inherited (stripping those claims on
+	// supervise.report and ui.notify), whereas spoofed non-supervisor peers fail
 	// closed without mutating sv.View().
 	ctrl := control.NewServer()
 	ctrl.SetGate(s.ControlGate)
 	sv.RegisterControl(ctrl)
+	var seenNotify control.Request
+	ctrl.Handle("ui.notify", func(_ context.Context, req control.Request) (any, error) {
+		seenNotify = req
+		return map[string]bool{"ok": true}, nil
+	})
 	ctrlSock, err := control.SocketPath()
 	if err != nil {
 		t.Fatal(err)
@@ -331,19 +345,31 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
 		t.Fatalf("view after legitimate supervise.Report: %+v", v)
 	}
-	err = control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 99}, nil)
-	assertRejectedReport("socket/ambient-claims", err)
-	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
-		t.Fatalf("ambient-claim call mutated view: %+v", v)
+	if err := control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 4}, nil); err != nil {
+		t.Fatalf("verified supervisor control.Call with ambient claims failed: %v", err)
+	}
+	if v := sv.View(); v.Status == nil || v.Status.Restarts != 4 {
+		t.Fatalf("view after verified supervisor ambient-claim report: %+v", v)
+	}
+	if err := control.Call(context.Background(), "ui.notify", map[string]string{"title": "alert", "body": "ok"}, nil); err != nil {
+		t.Fatalf("verified supervisor ui.notify with ambient claims failed: %v", err)
+	}
+	if seenNotify.Run != "" || seenNotify.Terminal != "" || seenNotify.Task != "" {
+		t.Fatalf("verified supervisor ui.notify retained ambient claims: %+v", seenNotify)
+	}
+
+	supervisorParentPID = func() int { return child.Process.Pid }
+	err = control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 88}, nil)
+	assertRejectedReport("socket/non-supervisor-spoof-with-claims", err)
+	if err := control.Call(context.Background(), "ui.notify", map[string]string{"title": "alert", "body": "bad"}, nil); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("non-supervisor ui.notify with ambient claims: got %v (code %d), want CodeUsage", err, control.ExitCode(err))
 	}
 	t.Setenv("LOOM_RUN_ID", "")
 	t.Setenv("LOOM_TERMINAL_ID", "")
 	t.Setenv("LOOM_TASK_ID", "")
-
-	supervisorParentPID = func() int { return child.Process.Pid }
 	err = control.Call(context.Background(), supervise.MethodReport, supervise.Status{Supervisor: me, Serve: me, Restarts: 88}, nil)
 	assertRejectedReport("socket/non-supervisor-spoof", err)
-	if v := sv.View(); v.Status == nil || v.Status.Restarts != 3 {
+	if v := sv.View(); v.Status == nil || v.Status.Restarts != 4 {
 		t.Fatalf("spoofed non-supervisor socket call mutated view: %+v", v)
 	}
 	supervisorParentPID = func() int { return me }
@@ -397,19 +423,19 @@ func TestControlGateSuperviseReportFastPath(t *testing.T) {
 	assertRejectedReport("partial-empty-exec", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}))
 
 	// Legacy 1.0.9 supervisor (both supervisor.start and supervisor.exec absent):
-	// verified lock-holding parent passes, while wrong peers, non-empty claims,
-	// and non-lock-holders still fail closed.
+	// verified lock-holding parent passes (and strips inherited ambient claims on
+	// both supervise.report and ui.notify), while wrong peers and non-lock-holders
+	// still fail closed.
 	if err := os.Remove(startPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(execPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Params: params}); err != nil {
-		t.Fatalf("legacy supervisor (no start/exec files) unexpectedly rejected: %v", err)
-	}
+	assertAllowedAndStripped("legacy/report", control.Request{Method: supervise.MethodReport, Params: params})
+	assertAllowedAndStripped("legacy/report-with-claims", control.Request{Method: supervise.MethodReport, Run: "lead", Terminal: "term-1", Task: "worker", Params: params})
+	assertAllowedAndStripped("legacy/ui.notify-with-claims", control.Request{Method: "ui.notify", Run: "lead", Terminal: "term-1", Task: "worker"})
 	assertRejectedReport("legacy/wrong-peer", s.ControlGate(child.Process.Pid, &control.Request{Method: supervise.MethodReport, Params: params}))
-	assertRejectedReport("legacy/non-empty-task", s.ControlGate(me, &control.Request{Method: supervise.MethodReport, Task: "worker", Params: params}))
 
 	// All PID fields can agree while this directory's lock still belongs to the
 	// original parent — both in legacy mode and with populated identity files.

@@ -543,7 +543,18 @@ bus.on('review-replied', ({ hostID, ws, run, note, repo, path, line } = {}) => {
 });
 bus.on('hosts-removed', (ids) => {
   if (!Array.isArray(ids)) return;
-  for (const id of ids) repliedByHost.delete(id || 'self');
+  for (const id of ids) {
+    const h = id || 'self';
+    repliedByHost.delete(h);
+    for (const [k, v] of sentSums) if (sameHost(v?.scope?.hostID, h)) sentSums.delete(k);
+    for (const [k, v] of looseLists) if (sameHost(v?.scope?.hostID, h)) looseLists.delete(k);
+  }
+});
+bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+  if (!wsID) return;
+  const h = hostID || currentHostID();
+  for (const [k, v] of sentSums) if (v?.scope?.wsID === wsID && sameHost(v?.scope?.hostID, h)) sentSums.delete(k);
+  for (const [k, v] of looseLists) if (v?.scope?.wsID === wsID && sameHost(v?.scope?.hostID, h)) looseLists.delete(k);
 });
 bus.on('terminals-changed', () => { for (const p of allPanes()) if (repliedBtns.has(p)) paintReplied(p); });
 

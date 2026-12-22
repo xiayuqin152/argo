@@ -693,6 +693,9 @@ func (c *conditionHub) loop() {
 					c.s.applyHerdrAppTitleEvent(ev)
 					continue
 				}
+				if ev.Type == "removed" && ev.ID != "" {
+					c.s.onTerminalRemoved(ev.ID)
+				}
 				if (ev.Type == "agent-released" || ev.Type == "agent-attached") && c.s.agents != nil {
 					c.s.agents.wakeSoon()
 				}

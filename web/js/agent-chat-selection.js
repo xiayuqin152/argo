@@ -14,6 +14,7 @@ const PENDING_HIGHLIGHT = 'chat-selection-pending';
 const ANCHOR_HIGHLIGHT = 'chat-comment-anchor';
 const INTERACTIVE_DRAG_IGNORE = 'button, input, textarea, select, a, summary, [role="button"]';
 const liveSelectionBars = new Set();
+const registeredHighlights = new Set();
 
 function isLiveRange(range) {
   return !!range && range.collapsed !== true && !!range.startContainer?.isConnected && !!range.endContainer?.isConnected;
@@ -21,12 +22,15 @@ function isLiveRange(range) {
 
 function applyHighlight(name, ranges) {
   if (!ranges.length) {
+    if (!registeredHighlights.delete(name)) return;
     try { CSS.highlights.delete(name); } catch { /* unsupported */ }
     return;
   }
   try {
     CSS.highlights.set(name, new Highlight(...ranges));
+    registeredHighlights.add(name);
   } catch {
+    registeredHighlights.delete(name);
     try { CSS.highlights.delete(name); } catch { /* unsupported */ }
   }
 }
@@ -609,7 +613,9 @@ export class ChatSelectionBar {
       const range = this.rangeByComment.get(a);
       if (isLiveRange(range)) next.push(range);
     }
+    const prevLen = this.activeCommentAnchors.length;
     this.activeCommentAnchors = next;
+    if (prevLen === 0 && next.length === 0) return;
     syncGlobalHighlights();
   }
 

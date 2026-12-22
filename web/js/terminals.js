@@ -1372,6 +1372,10 @@ class TerminalPane {
     // After flow.closed(): a pending replay was just queued and belongs to no
     // screen any more.
     termBatch.drop(this);
+    if (typeof bg !== 'undefined') {
+      bg.shown.delete(this);
+      if (bg.started.delete(this) && typeof bgPump === 'function') bgPump();
+    }
   }
   revive() {
     if (!this.released) return;
@@ -1805,6 +1809,16 @@ class TerminalPane {
           this.chat?.onLifecycleChange?.();
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           bus.emit('terminal-ended');
+          const mounted = typeof panes !== 'undefined' ? (typeof panes.bound === 'function' ? panes.bound(this.hostID) : panes) : null;
+          if (mounted && mounted.get(this.key) !== this && (typeof isFloating !== 'function' || !isFloating(this))) {
+            const v = typeof visited !== 'undefined' ? (typeof visited.bound === 'function' ? visited.bound(this.hostID) : visited) : null;
+            const cached = v?.get?.(this.ws);
+            if (Array.isArray(cached)) {
+              const next = cached.filter((t) => t.id !== this.id);
+              if (next.length) v.set(this.ws, next); else v.delete(this.ws);
+            }
+            this.dispose({ closed: true });
+          }
           return;
         }
         this.refreshLinkNotice();
@@ -2850,7 +2864,16 @@ class TerminalPane {
       clearTimeout(gl._renderer._contextRestorationTimeout);
       gl._renderer._contextRestorationTimeout = undefined;
     }
+    const renderer = gl?._renderer;
+    const glCtx = renderer?._gl;
+    const glCanvas = renderer?._canvas;
+    const layers = renderer?._renderLayers;
     try { gl?.dispose(); } catch { /* the terminal is being disposed */ }
+    try { if (glCtx && !glCtx.isContextLost?.()) glCtx.getExtension?.('WEBGL_lose_context')?.loseContext?.(); } catch {}
+    if (glCanvas) { glCanvas.width = 0; glCanvas.height = 0; }
+    if (Array.isArray(layers)) {
+      for (const layer of layers) if (layer?._canvas) { layer._canvas.width = 0; layer._canvas.height = 0; }
+    }
     // DOM measures fractional glyph widths. WebGL rounds to device pixels.
     // Switching renderers doesn't fire ResizeObserver on a fixed-size host.
     if (gl) {
@@ -4016,7 +4039,7 @@ class TerminalPane {
     return out;
   }
   deactivate() { leaveImage(); leavePath(true); }
-  dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed, dropDraft }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
+  dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed, dropDraft }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof bg !== 'undefined') { bg.shown.delete(this); if (bg.started.delete(this) && typeof bgPump === 'function') bgPump(); } if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -6625,7 +6648,7 @@ function clearWorkspaceView() {
   pendingNewTabs.clear();
   pendingNewTab = null;
   if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
-  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); } else p.dispose(); }
+  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   for (const s of spaces.values()) s.el.remove();
   panes.clear(); spaces.clear(); termCtx.clear();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
@@ -6648,7 +6671,7 @@ export function retireHost(hostID) {
     ownSplits.clear();
   }
   const own = panes.bound(hostID);
-  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); } else p.dispose(); }
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
   own.clear();
   spaces.bound(hostID).clear();
@@ -6825,7 +6848,7 @@ export function showWorkspace(list, { save = true, prune = true, startedAt } = {
   }
   if (observations.dirtyTabs) renderTabs();
   if (observations.changed) bus.emit('terminals-changed');
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if ((p.released || p.gone) && panes.bound(p.hostID).get(p.key) !== p && !isFloating(p)) p.dispose({ closed: !!p.gone }); }
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
     if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
@@ -6919,7 +6942,7 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   // Pool-only released panes never mounted a view this settle (LRU evicted, no
   // socket to learn the delete off-screen). Symmetric with showWorkspace's
   // sweep; the removedPanes pass above already covered any that were mounted.
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if ((p.released || p.gone) && panes.bound(p.hostID).get(p.key) !== p && !isFloating(p)) p.dispose({ closed: !!p.gone }); }
   for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
     applyBroadcast(tab);
     reconcileBroadcast(tab);
@@ -9022,7 +9045,10 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     for (const p of shownPanes()) p.reattachWebgl?.();
     reclaimDisplay();
-  } else switchTimings.hidden();
+  } else {
+    switchTimings.hidden();
+    for (const p of [...webglPool.panes.values()]) p.dropWebgl?.();
+  }
 });
 // The Mac shell reports whether its window is key (NativeBridge.windowFocus).
 // A window that is active but whose WKWebView lost the first responder to a
@@ -9181,9 +9207,16 @@ let lastPressureLevel = 'normal';
 function applyPoolBudgets(level = lastPressureLevel, { log = false } = {}) {
   const mode = app.settings.performanceMode;
   const before = pool.live().length;
-  const shown = shownPanes().length;
+  const shownList = shownPanes();
+  const shown = shownList.length;
   pool.setMax(pressureBudget(level, { mode, shown }));
   webglPool.setMax(webglPressureBudget(level, { mode, shown }));
+  if (level !== 'normal' && webglPool.panes?.size) {
+    const shownSet = new Set(shownList);
+    for (const p of [...webglPool.panes.values()]) {
+      if (!shownSet.has(p) && typeof p?.dropWebgl === 'function') p.dropWebgl();
+    }
+  }
   if (log && level !== 'normal') console.info(`memory pressure ${level} (${mode}): xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
 }
 bus.on('performance-mode', () => applyPoolBudgets());

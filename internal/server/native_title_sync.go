@@ -112,6 +112,24 @@ func (n *nativeTitleSyncer) cancel(runID string) {
 	n.mu.Unlock()
 }
 
+// dropRuns removes cached synced-title entries for evicted runs that have no
+// in-flight sync, watcher, or pending delayed sync.
+func (n *nativeTitleSyncer) dropRuns(runs []string) {
+	if n == nil || len(runs) == 0 {
+		return
+	}
+	n.mu.Lock()
+	for _, id := range runs {
+		if id == "" {
+			continue
+		}
+		if n.active[id] == 0 && !n.watching[id] && n.pending[id] == nil {
+			delete(n.synced, id)
+		}
+	}
+	n.mu.Unlock()
+}
+
 func (n *nativeTitleSyncer) finishSync(runID string) {
 	n.mu.Lock()
 	if n.active[runID] <= 1 {

@@ -870,7 +870,7 @@ func (s *Server) lockSubmitContext(ctx context.Context, id string) (func(), erro
 	s.submitMu.Lock()
 	l := s.submitLocks[id]
 	for (l == nil || l.closed) && s.PTY != nil {
-		pty, gen, wasClosed := s.PTY, s.submitDropGen, l != nil && l.closed
+		pty, gen := s.PTY, s.submitDropGen
 		s.submitMu.Unlock()
 
 		// Only a definitive not-found answer skips locking a live request.
@@ -893,7 +893,10 @@ func (s *Server) lockSubmitContext(ctx context.Context, id string) (func(), erro
 			if s.submitLocks == nil {
 				s.submitLocks = map[string]*submitLock{}
 			}
-			l = &submitLock{closed: wasClosed && getErr != nil}
+			// Do not retain a permanent unclosed entry when pty.GetContext failed
+			// with a transient error; serialize in-flight callers and reap on last
+			// release unless a subsequent successful probe reopens it.
+			l = &submitLock{closed: getErr != nil}
 			s.submitLocks[id] = l
 			if l.closed {
 				break
@@ -947,6 +950,37 @@ func (s *Server) dropSubmitLock(id string) {
 	if l.waiters == 0 {
 		delete(s.submitLocks, id)
 	}
+}
+
+// keepSubmitLocks drops idle submit locks for terminals that are no longer
+// alive in a full ptyd listing. Hosted tmux locks ("tmux:...") manage their
+// own lifecycle in lockHostedSubmit and are skipped; locks with active waiters
+// stay intact until their last waiter releases.
+func (s *Server) keepSubmitLocks(alive map[string]bool) {
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+	deleted := false
+	for id, l := range s.submitLocks {
+		if strings.HasPrefix(id, "tmux:") || alive[id] || l.waiters > 0 {
+			continue
+		}
+		delete(s.submitLocks, id)
+		deleted = true
+	}
+	if deleted {
+		s.submitDropGen++
+	}
+}
+
+// onTerminalRemoved cleans up per-terminal caches and submit locks once a PTY
+// is removed from ptyd.
+func (s *Server) onTerminalRemoved(id string) {
+	if id == "" {
+		return
+	}
+	s.terminalObservations.remove(id)
+	s.remotes.remove(id)
+	s.dropSubmitLock(id)
 }
 
 // setAdopting marks terminal id as being taken over (on) or not; submits

@@ -807,18 +807,20 @@ func (h *Hub) handleState(hs *host, m hostMessage) {
 	}
 	ws := t.WS
 	takeover := t.Takeover
-	persistedChanged := t.URL != oldURL || t.Title != oldTitle || takeover != oldTakeover
-	anyChanged := persistedChanged || t.Loading != oldLoading || t.CanGoBack != oldBack || t.CanGoForward != oldForward || t.AgentWaiting != oldWaiting
-	if persistedChanged {
+	changedTakeover := oldTakeover != takeover
+	urlOrTitleChanged := t.URL != oldURL || t.Title != oldTitle
+	anyChanged := changedTakeover || urlOrTitleChanged || t.Loading != oldLoading || t.CanGoBack != oldBack || t.CanGoForward != oldForward || t.AgentWaiting != oldWaiting
+	if changedTakeover {
 		if err := h.saveLocked(); err != nil {
 			h.mu.Unlock()
 			h.publishEvent(ws, map[string]any{"type": "notice", "tab": id, "code": "persistence_failed", "message": err.Error()})
 			h.broadcastCatalog()
 			return
 		}
+	} else if urlOrTitleChanged {
+		h.markStateDirtyLocked()
 	}
 	hs.seq[id] = m.Seq
-	changedTakeover := oldTakeover != takeover
 	if changedTakeover {
 		delete(hs.idle, id)
 		h.auditTakeoverLocked(hs, t, takeover)

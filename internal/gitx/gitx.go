@@ -36,6 +36,23 @@ func Run(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte,
 	return RunEnv(ctx, dir, nil, stdin, args...)
 }
 
+// configureProcessGroup isolates git and its child helpers (ssh,
+// git-remote-https, credential helpers) into their own process group so context
+// cancellation or timeout kills the whole group instead of leaking orphans.
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+}
+
 // RunEnv is Run with extra environment variables (GIT_INDEX_FILE…).
 func RunEnv(ctx context.Context, dir string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -43,6 +60,7 @@ func RunEnv(ctx context.Context, dir string, env []string, stdin []byte, args ..
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
+	configureProcessGroup(cmd)
 	// A fetch's ssh/credential helper inherits the output pipes; once the
 	// deadline kills git, stop waiting for them.
 	cmd.WaitDelay = time.Second
