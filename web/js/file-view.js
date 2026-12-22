@@ -223,6 +223,9 @@ class FilePane {
       else if (parked && survivor && parked.file === this.file) parked.file = survivor.file;
     }
     if (this.blob) URL.revokeObjectURL(this.blob);
+    this.blob = null;
+    this.richEditor = null;
+    this.htmlText = undefined;
   }
   syncSelectedLine() {
     const pv = this.plainView;
@@ -576,7 +579,7 @@ class FilePane {
     if (this.edit && !this.markdown) {
       this.text = this.edit.draft;
       this.updateEditUI();
-      if (this.source) { this.clearHTMLPreview(); this.renderCode(viewState); }
+      if (this.source) { this.htmlText = undefined; this.clearHTMLPreview(); this.renderCode(viewState); }
       else {
         if (this.htmlText !== this.text) this.clearHTMLPreview();
         this.htmlText = this.text;

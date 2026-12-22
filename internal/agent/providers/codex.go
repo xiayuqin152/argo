@@ -123,11 +123,13 @@ func (r *recentMap[T]) put(k string, v T) {
 		r.m = make(map[string]T)
 	}
 	if _, ok := r.m[k]; !ok {
-		r.order = append(r.order, k)
-		if len(r.order) > recentKeep {
+		if len(r.order) >= recentKeep {
 			delete(r.m, r.order[0])
-			r.order = r.order[1:]
+			copy(r.order, r.order[1:])
+			r.order[len(r.order)-1] = ""
+			r.order = r.order[:len(r.order)-1]
 		}
+		r.order = append(r.order, k)
 	}
 	r.m[k] = v
 }
@@ -841,9 +843,20 @@ func codexThreadTitles(f *os.File) (map[string]string, error) {
 	}
 	// Keep just one line of the native index and accept a final row with
 	// no newline, as the whole-file reader did.
-	r := bufio.NewReader(f)
+	r := acquireJSONLReader(f, jsonlBufSmall)
+	defer releaseJSONLReader(r)
+	var long bytes.Buffer
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := r.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			long.Reset()
+			long.Write(line)
+			for err == bufio.ErrBufferFull {
+				line, err = r.ReadSlice('\n')
+				long.Write(line)
+			}
+			line = long.Bytes()
+		}
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
@@ -851,24 +864,27 @@ func codexThreadTitles(f *os.File) (map[string]string, error) {
 			return out, nil
 		}
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var row indexRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			var te *json.UnmarshalTypeError
-			if errors.As(err, &te) {
-				var o map[string]any
-				if json.Unmarshal(line, &o) == nil {
-					if id := str(o["id"]); id != "" {
-						out[id] = model.TitleLine(str(o["thread_name"]))
+		if len(line) > 0 {
+			var row indexRow
+			if uerr := json.Unmarshal(line, &row); uerr != nil {
+				var te *json.UnmarshalTypeError
+				if errors.As(uerr, &te) {
+					var o map[string]any
+					if json.Unmarshal(line, &o) == nil {
+						if id := str(o["id"]); id != "" {
+							out[id] = model.TitleLine(str(o["thread_name"]))
+						}
 					}
 				}
+			} else if row.ID != "" {
+				out[row.ID] = model.TitleLine(row.ThreadName)
 			}
-			continue
 		}
-		if row.ID != "" {
-			out[row.ID] = model.TitleLine(row.ThreadName)
+		if long.Cap() > jsonlBufLarge {
+			long = bytes.Buffer{}
+		}
+		if err == io.EOF {
+			return out, nil
 		}
 	}
 }
@@ -1255,15 +1271,10 @@ type codexMetaCacheEntry struct {
 	meta  codexSessionMetaWire
 }
 
-var (
-	codexMetaReaderPool = sync.Pool{
-		New: func() any { return bufio.NewReaderSize(nil, 16*1024) },
-	}
-	codexMetaCache = struct {
-		mu      sync.Mutex
-		entries map[string]codexMetaCacheEntry
-	}{}
-)
+var codexMetaCache = struct {
+	mu      sync.Mutex
+	entries map[string]codexMetaCacheEntry
+}{}
 
 func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
 	codexMetaCache.mu.Lock()
@@ -1279,12 +1290,19 @@ func readCodexMetaWire(path string) (codexSessionMetaWire, error) {
 	defer f.Close()
 	stamp := StampTranscript(info)
 	stable := stamp.Stable()
-	r := codexMetaReaderPool.Get().(*bufio.Reader)
-	r.Reset(f)
-	line, err := r.ReadBytes('\n')
-	r.Reset(nil)
-	codexMetaReaderPool.Put(r)
-	if err != nil && len(line) == 0 {
+	r := acquireJSONLReader(f, min(info.Size(), jsonlBufMedium))
+	defer releaseJSONLReader(r)
+	line, err := r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		var long bytes.Buffer
+		long.Write(line)
+		for err == bufio.ErrBufferFull {
+			line, err = r.ReadSlice('\n')
+			long.Write(line)
+		}
+		line = long.Bytes()
+	}
+	if err != nil && (err != io.EOF || len(line) == 0) {
 		return codexSessionMetaWire{}, err
 	}
 	meta, parseErr := parseCodexMetaLine(line)
@@ -3379,7 +3397,7 @@ func (c *codexCollector) finishCall(f *codexFile, a *model.Agent, kind, id, turn
 	if call.custom {
 		text := strings.TrimSpace(firstNonEmpty(lazy.str(), lazy.contentText()))
 		if m := scriptRunningID.FindStringSubmatch(text); m != nil {
-			c.cells.put(m[1], tool.Activity)
+			c.cells.put(strings.Clone(m[1]), tool.Activity)
 		}
 		failed, known := codexScriptStatus(text)
 		if call.ran || !known {

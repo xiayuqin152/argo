@@ -481,7 +481,8 @@ func scanPromptLines(path string, offset int64, keep func([]byte) bool, visit fu
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
-	r := bufio.NewReaderSize(f, int(min(max(info.Size()-offset, 4<<10), 256<<10)))
+	r := acquireJSONLReader(f, info.Size()-offset)
+	defer releaseJSONLReader(r)
 	var long bytes.Buffer
 	next = offset
 	for {
@@ -512,7 +513,7 @@ func scanPromptLines(path string, offset int64, keep func([]byte) bool, visit fu
 				}
 				if long.Len()+len(line) > maxRecord {
 					oversized = true
-					long.Reset()
+					long = bytes.Buffer{}
 					continue
 				}
 				long.Write(line)
@@ -529,11 +530,11 @@ func scanPromptLines(path string, offset int64, keep func([]byte) bool, visit fu
 			}
 		}
 		next += size
-		if skip || oversized {
-			continue
-		}
-		if visit(line, next-size) {
+		if !skip && !oversized && visit(line, next-size) {
 			return next, nil
+		}
+		if long.Cap() > jsonlBufLarge {
+			long = bytes.Buffer{}
 		}
 	}
 }

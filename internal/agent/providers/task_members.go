@@ -198,7 +198,13 @@ func (x *taskRunIndex) refreshDir(ctx context.Context, dir string, info os.FileI
 			continue
 		}
 		metaPath := filepath.Join(dir, id, "meta.json")
-		meta, err := taskCachedMeta(metaPath, true, nil)
+		if info, statErr := os.Lstat(metaPath); statErr == nil && info.Mode().IsRegular() {
+			if cached, ok := taskListedCache.get(metaPath, taskFileStamp(info)); ok {
+				probedRun[id] = cached.Run
+				continue
+			}
+		}
+		meta, _, _, err := taskReadPath(metaPath, true, 0)
 		if err != nil {
 			stillPending[id] = struct{}{}
 			continue

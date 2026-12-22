@@ -163,13 +163,19 @@ const SLOW_READ = { timeoutMs: SLOW_READ_TIMEOUT_MS };
 // AbortSignal.any() is not available in every WKWebView the Mac shell embeds;
 // the fallback keeps the caller's abort and ours as one signal.
 function anySignal(signals) {
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals);
+  if (typeof AbortSignal.any === 'function') return { signal: AbortSignal.any(signals), cleanup: null };
   const ctl = new AbortController();
+  const pairs = [];
   for (const s of signals) {
     if (s.aborted) { ctl.abort(s.reason); break; }
-    s.addEventListener('abort', () => ctl.abort(s.reason), { once: true });
+    const onAbort = () => ctl.abort(s.reason);
+    s.addEventListener('abort', onAbort, { once: true });
+    pairs.push([s, onAbort]);
   }
-  return ctl.signal;
+  return {
+    signal: ctl.signal,
+    cleanup: () => { for (const [s, fn] of pairs) s.removeEventListener('abort', fn); pairs.length = 0; },
+  };
 }
 
 // The page gave up on one GET attempt: no headers in time, or the body went
@@ -197,7 +203,8 @@ function dedupeRead(key, run) {
 // One GET attempt on one host: headers within timeoutMs, then a body that keeps moving.
 async function readOnce(hostClient, path, init, signal, timeoutMs, idleMs) {
   const ctl = new AbortController();
-  const call = signal ? anySignal([signal, ctl.signal]) : ctl.signal;
+  const merged = signal ? anySignal([signal, ctl.signal]) : null;
+  const call = merged ? merged.signal : ctl.signal;
   let phase = '', timer;
   const arm = (ms, why) => {
     clearTimeout(timer);
@@ -230,7 +237,7 @@ async function readOnce(hostClient, path, init, signal, timeoutMs, idleMs) {
       if (phase) throw new ReadStall(phase);
       throw e;
     }
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); merged?.cleanup?.(); }
 }
 
 // A host's transport went away or came back. A background host's failure is
@@ -1035,7 +1042,17 @@ export class EarlySocket {
     this.events = ws.readyState === WebSocket.OPEN ? [['open', {}]] : [];
     ws.onopen = (e) => this.events.push(['open', e]);
     ws.onmessage = (e) => this.events.push(['message', e]);
-    ws.onclose = (e) => this.events.push(['close', e]);
+    ws.onclose = (e) => {
+      if (this.path !== null) {
+        this.ws = null;
+        this.events = [];
+        this._forget();
+        earlyCounts.dropped++;
+        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        return;
+      }
+      this.events.push(['close', e]);
+    };
     ws.onerror = () => { /* onclose follows */ };
   }
   _forget() { if (this.path !== null && early.get(this.path) === this) early.delete(this.path); }
@@ -1045,8 +1062,11 @@ export class EarlySocket {
     const ws = this.ws;
     if (!ws) return null;
     this.ws = null;
+    const events = this.events;
+    this.events = [];
     this._forget();
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) { earlyCounts.adopted++; return { ws, events: this.events }; }
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) { earlyCounts.adopted++; return { ws, events }; }
     earlyCounts.dropped++;
     try { ws.close(); } catch { /* already gone */ }
     return null;
@@ -1059,7 +1079,7 @@ export class EarlySocket {
     this.events = [];
     this._forget();
     earlyCounts.dropped++;
-    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     try { ws.close(); } catch { /* already gone */ }
   }
 }
@@ -1133,6 +1153,21 @@ export const WS_CONNECT_TIMEOUT_MS = 10000;
 // shell reports the host as unknown, page sockets wait without spending their
 // own budget and try once when the shell reports a live link.
 export class LiveSocket {
+  static _detachSocket(ws) {
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+  }
+  static _scheduleEarlyReplay(events, isCurrent, install, onopen, onmessage, onclose) {
+    queueMicrotask(() => {
+      try {
+        if (!isCurrent()) return;
+        install();
+        for (const [kind, e] of events) (kind === 'open' ? onopen : kind === 'message' ? onmessage : onclose)(e);
+      } finally {
+        events.length = 0;
+      }
+    });
+  }
   // `client` binds the socket to one host for its whole life, reconnects included.
   constructor(path, { onOpen, onText, onBinary, onState, onReconnect, core = false, client, adopt = null } = {}) {
     if (!client) throw new HostError('host_missing', 'LiveSocket 需要明确的宿主客户端', '', 400);
@@ -1187,8 +1222,10 @@ export class LiveSocket {
     const g = ++this.generation;
     this.connecting = true;
     const path = this._path();
-    const taken = adopt?.take() || early.get(`${this.client.hostID}|${path}`)?.take() || null;
+    let taken = adopt?.take() || early.get(`${this.client.hostID}|${path}`)?.take() || null;
     let ws = taken?.ws;
+    let earlyEvents = taken ? taken.events : null;
+    taken = null;
     if (!ws) {
       try { ws = this.client.openSocket(keyURL(path)); } catch (e) { this.connecting = false; this._failed(e); return; }
       ws.binaryType = 'arraybuffer';
@@ -1204,11 +1241,12 @@ export class LiveSocket {
       this.connecting = false;
       this.ws = null;
       this.generation += 1; // ignore the stale onclose of the socket we close
+      LiveSocket._detachSocket(ws);
       try { ws.close(); } catch { /* already gone */ }
       this._failed(new Error(`连接超时（${Math.round(WS_CONNECT_TIMEOUT_MS / 1000)} 秒）`));
     }, WS_CONNECT_TIMEOUT_MS);
     const onopen = () => {
-      if (!current()) { try { ws.close(); } catch { /* stale */ } return; }
+      if (!current()) { LiveSocket._detachSocket(ws); try { ws.close(); } catch { /* stale */ } return; }
       clearTimeout(this.connectTimer); this.connectTimer = null;
       this.connecting = false;
       const wasReconnect = this.lostAfterOpen;
@@ -1240,20 +1278,25 @@ export class LiveSocket {
       if (this.ws !== ws || g !== this.generation) return;
       this.ws = null;
       this.connecting = false;
+      LiveSocket._detachSocket(ws);
       clearTimeout(this.stableTimer); this.stableTimer = null;
       if (this.closed) return;
       if (e.code === 4005) { // the daemon cannot provide this feature (e.g. inotify exhausted): definitive, not a transport failure
         // Out of the connection state first: a socket that ended is not a
         // lost link (only a core feed that ended counts as stopped).
         this.closed = true;
+        this._clearTimers();
         sockets.delete(this);
         this._notify('unavailable', { message: e.reason || '功能不可用' });
+        this.h = {};
         return;
       }
       if (e.code === 4004 || e.code === 4003) { // resource gone / not allowed
         this.closed = true;
+        this._clearTimers();
         sockets.delete(this);
         this._notify('gone');
+        this.h = {};
         return;
       }
       this._failed(e);
@@ -1262,15 +1305,13 @@ export class LiveSocket {
       ws.onopen = onopen; ws.onmessage = onmessage; ws.onclose = onclose;
       ws.onerror = () => { /* onclose follows */ };
     };
-    if (!taken) { install(); return; }
+    if (!earlyEvents) { install(); return; }
     // An early socket: replay what it buffered, in order, one microtask later
     // (the caller has not stored this LiveSocket yet). No socket event can
     // run in between, so nothing is lost or reordered.
-    queueMicrotask(() => {
-      const events = taken.events;
-      install();
-      for (const [kind, e] of events) (kind === 'open' ? onopen : kind === 'message' ? onmessage : onclose)(e);
-    });
+    const pendingEvents = earlyEvents;
+    earlyEvents = null;
+    LiveSocket._scheduleEarlyReplay(pendingEvents, current, install, onopen, onmessage, onclose);
   }
   _failed(error) {
     if (this.closed) return;
@@ -1303,6 +1344,7 @@ export class LiveSocket {
       this.generation += 1;
       this.ws = null;
       this.connecting = false;
+      LiveSocket._detachSocket(ws);
       try { ws.close(); } catch { /* already gone */ }
     }
     this._waitHost();
@@ -1336,6 +1378,7 @@ export class LiveSocket {
       this.ws = null;
       if (this.everOpened) this.lostAfterOpen = true;
       this.recovering = true;
+      LiveSocket._detachSocket(ws);
       try { ws.close(); } catch { /* already gone */ }
     }
     this.cycle.reset();
@@ -1370,6 +1413,8 @@ export class LiveSocket {
     const ws = this.ws;
     this.ws = null;
     this.connecting = false;
+    this.h = {};
+    LiveSocket._detachSocket(ws);
     try { ws?.close(); } catch { /* already gone */ }
     sockets.delete(this);
     this.state = 'closed';

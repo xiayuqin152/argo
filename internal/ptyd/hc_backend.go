@@ -1372,6 +1372,7 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	}
 	t.vt.Resize(cols, rows)
 	t.titleSig = titleSignature(t.meta.Title)
+	t.refreshAgentMetaCacheLocked()
 	t.cond = sync.NewCond(&t.mu)
 	sess.BindTerminal(t)
 

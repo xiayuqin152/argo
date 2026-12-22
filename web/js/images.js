@@ -92,6 +92,7 @@ function imgDataURL(img) {
   canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
   try { canvas.getContext('2d').drawImage(img, 0, 0); return canvas.toDataURL('image/png'); }
   catch { return null; }
+  finally { canvas.width = 0; canvas.height = 0; }
 }
 
 function imageTitle(file) {
@@ -156,7 +157,16 @@ async function copyImage(file, src, img) {
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
     if (!canvas.width || !canvas.height) { reject(new Error('图片还未加载')); return; }
-    try { canvas.getContext('2d').drawImage(img, 0, 0); canvas.toBlob((b) => b ? resolve(b) : reject(new Error('无法复制图片')), 'image/png'); } catch (e) { reject(e); }
+    try {
+      canvas.getContext('2d').drawImage(img, 0, 0);
+      canvas.toBlob((b) => {
+        canvas.width = 0; canvas.height = 0;
+        if (b) resolve(b); else reject(new Error('无法复制图片'));
+      }, 'image/png');
+    } catch (e) {
+      canvas.width = 0; canvas.height = 0;
+      reject(e);
+    }
   });
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
 }

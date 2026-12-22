@@ -181,16 +181,16 @@ func workflowMeta(script string) (string, []string) {
 		if end >= 0 {
 			var phases []string
 			for _, m := range metaTitle.FindAllStringSubmatch(meta[loc[1]:loc[1]+end], -1) {
-				phases = append(phases, quotedText(m))
+				phases = append(phases, strings.Clone(quotedText(m)))
 			}
 			if m := metaName.FindStringSubmatch(meta[:phasesAt]); m != nil {
-				name = quotedText(m)
+				name = strings.Clone(quotedText(m))
 			}
 			return name, phases
 		}
 	}
 	if m := metaName.FindStringSubmatch(meta[:phasesAt]); m != nil {
-		name = quotedText(m)
+		name = strings.Clone(quotedText(m))
 	}
 	return name, nil
 }
@@ -279,7 +279,7 @@ func (f *claudeFile) workflowStarted(pending *claudeWorkflowCall, result object,
 	if runID == "" && pending != nil && claudeContentHasRunIDHint(content) {
 		if t := loadText(); strings.Contains(t, "Run ID:") {
 			if m := runIDText.FindStringSubmatch(t); m != nil {
-				runID = m[1]
+				runID = strings.Clone(m[1])
 			}
 		}
 	}
@@ -290,7 +290,7 @@ func (f *claudeFile) workflowStarted(pending *claudeWorkflowCall, result object,
 		if lazy, ok := content.(*claudeLazyContent); !ok || bytes.Contains(lazy.raw, claudeTaskIDNeedle) {
 			if t := loadText(); strings.Contains(t, "Task ID:") {
 				if m := taskIDText.FindStringSubmatch(t); m != nil {
-					taskID = m[1]
+					taskID = strings.Clone(m[1])
 				}
 			}
 		}

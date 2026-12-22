@@ -168,6 +168,7 @@ export class CommandBlocks {
   dropRec(r) {
     r.dropped = true;
     r.deco?.dispose();
+    r.deco = null; r.el = null; r._paintedEl = null; r._paintSig = ''; r.ruled = false;
     for (const f of FIELDS) r.marks[f]?.marker.dispose();
   }
 
@@ -304,13 +305,18 @@ export class CommandBlocks {
     marker.onDispose(() => {
       if (r.dropped) return; // reset()/dispose() is dropping the whole block
       if (r.marks[field]?.marker !== marker) return; // replaced by a newer mark
-      const wasAnchor = field === anchorField(r);
+      const wasAnchor = field === 'prompt' || (field === 'start' && !r.marks.prompt);
       delete r.marks[field];
       if (wasAnchor) {
         // The anchor scrolled out of the buffer: move the bar to the next
-        // mark that is still there (prompt → start), else just repaint.
+        // mark that is still there (prompt → start), else release the decoration.
         const a = r.marks[anchorField(r)];
-        if (a && !a.marker.isDisposed) this.decorate(r); else this.paint(r);
+        if (a && !a.marker.isDisposed) {
+          this.decorate(r);
+        } else {
+          r.deco?.dispose();
+          r.deco = null; r.el = null; r._paintedEl = null; r._paintSig = ''; r.ruled = false;
+        }
       }
     });
     if (field === 'prompt' || (field === 'start' && !r.marks.prompt)) this.decorate(r);
@@ -328,6 +334,11 @@ export class CommandBlocks {
     r.ruled = failed;
     if (!deco) return;
     r.deco = deco;
+    deco.onDispose?.(() => {
+      if (r.deco === deco) {
+        r.deco = null; r.el = null; r._paintedEl = null; r._paintSig = ''; r.ruled = false;
+      }
+    });
     deco.onRender((el) => {
       if (r.el !== el) {
         r.el = el;

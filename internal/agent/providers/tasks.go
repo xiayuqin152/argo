@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -414,20 +415,35 @@ func decodeTaskMeta(path string, doc statefile.Doc, readOnly bool) (TaskMeta, er
 	return t, nil
 }
 
+const taskListedCacheMax = 1024
+
 type taskMetaCacheEntry struct {
 	stamp string
 	meta  TaskMeta
+	elem  *list.Element
 }
 
 type taskMetaCache struct {
 	mu    sync.Mutex
 	tasks map[string]taskMetaCacheEntry
+	order list.List // front = oldest, back = newest
+	limit int       // 0 uses taskListedCacheMax
+}
+
+func (c *taskMetaCache) maxEntries() int {
+	if c.limit > 0 {
+		return c.limit
+	}
+	return taskListedCacheMax
 }
 
 func (c *taskMetaCache) get(path, stamp string) (TaskMeta, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if entry, ok := c.tasks[path]; ok && entry.stamp == stamp {
+		if entry.elem != nil {
+			c.order.MoveToBack(entry.elem)
+		}
 		return taskCloneMeta(entry.meta), true
 	}
 	return TaskMeta{}, false
@@ -440,13 +456,42 @@ func (c *taskMetaCache) set(path, stamp string, meta TaskMeta) {
 	if c.tasks == nil {
 		c.tasks = map[string]taskMetaCacheEntry{}
 	}
-	c.tasks[path] = taskMetaCacheEntry{stamp: stamp, meta: cloned}
+	if prev, ok := c.tasks[path]; ok {
+		elem := prev.elem
+		if elem != nil {
+			c.order.MoveToBack(elem)
+		} else {
+			elem = c.order.PushBack(path)
+		}
+		c.tasks[path] = taskMetaCacheEntry{stamp: stamp, meta: cloned, elem: elem}
+	} else {
+		elem := c.order.PushBack(path)
+		c.tasks[path] = taskMetaCacheEntry{stamp: stamp, meta: cloned, elem: elem}
+	}
+	capLimit := c.maxEntries()
+	for len(c.tasks) > capLimit {
+		if front := c.order.Front(); front != nil {
+			oldest := front.Value.(string)
+			c.order.Remove(front)
+			delete(c.tasks, oldest)
+			continue
+		}
+		for k := range c.tasks {
+			delete(c.tasks, k)
+			break
+		}
+	}
 }
 
 func (c *taskMetaCache) delete(path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.tasks, path)
+	if entry, ok := c.tasks[path]; ok {
+		if entry.elem != nil {
+			c.order.Remove(entry.elem)
+		}
+		delete(c.tasks, path)
+	}
 }
 
 func (c *taskMetaCache) forget(seen map[string]bool) {
@@ -454,10 +499,14 @@ func (c *taskMetaCache) forget(seen map[string]bool) {
 	defer c.mu.Unlock()
 	if len(seen) == 0 {
 		clear(c.tasks)
+		c.order.Init()
 		return
 	}
-	for path := range c.tasks {
+	for path, entry := range c.tasks {
 		if !seen[path] {
+			if entry.elem != nil {
+				c.order.Remove(entry.elem)
+			}
 			delete(c.tasks, path)
 		}
 	}
@@ -467,6 +516,7 @@ func (c *taskMetaCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.tasks)
+	c.order.Init()
 }
 
 // taskListedCache is shared between ListTasks and ListTasksReadOnly for clean

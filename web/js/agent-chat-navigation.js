@@ -226,6 +226,12 @@ export class ChatNavigation {
     if (this.el) this.el.hidden = true;
     this.searchBtn.setAttribute('aria-pressed', 'false'); this.outlineBtn.setAttribute('aria-pressed', 'false');
     this.clearHighlights();
+    this.window.clear();
+    this.selected = null;
+    this.hasPage = false;
+    this.rows.replaceChildren();
+    this.rowsKey = '';
+    this.retry.replaceChildren();
     if (restore) {
       const saved = this.returnFocus;
       if (saved?.el?.isConnected && (this.chat.el.contains(saved.el) || this.actions?.contains?.(saved.el))) {
@@ -244,7 +250,8 @@ export class ChatNavigation {
     // A completed failure has no active read to pause; keep its manual recovery.
     if (this.failedRead) return;
     const reading = this.paused || this.reading || (this.timer ? { dir: 'latest', pick: false } : null);
-    this.cancel(); this.paused = reading; this.paint();
+    this.cancel(); this.paused = reading;
+    if (!this.panel.hidden) this.paint();
   }
   resume() {
     const reading = this.paused;
@@ -390,7 +397,13 @@ export class ChatNavigation {
     this.unsubRightPanel?.();
     this.unsubRightPanel = null;
     this.cancel();
+    this.window.clear();
+    this.rows.replaceChildren();
+    this.retry.replaceChildren();
+    this.selected = null;
+    this.returnFocus = null;
     this.unbindIme();
     this.actions?.remove?.();
+    this.el?.remove?.();
   }
 }

@@ -531,8 +531,8 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 	terms := make([]termSnapshot, 0, len(rawTerms))
 	for _, rt := range rawTerms {
 		rt.t.mu.Lock()
-		run, _ := agentIdentityFromMeta(rt.t.meta.Agent)
-		endedRun, _ := agentIdentityFromMeta(rt.t.meta.EndedAgent)
+		run, _ := rt.t.agentIdentityLocked()
+		endedRun := rt.t.endedAgentRunLocked()
 		terms = append(terms, termSnapshot{
 			id:            rt.t.meta.ID,
 			run:           run,
@@ -547,6 +547,19 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 			ownerStart:    rt.t.agentOwnerStart,
 		})
 		rt.t.mu.Unlock()
+	}
+
+	var ancestors ancestorChain
+	ancestorsWalked := false
+	peerDescendsFrom := func(ancestorPID int, ancestorStart string) bool {
+		if peer.PID <= 1 || ancestorPID <= 1 || peer.PID == ancestorPID {
+			return false
+		}
+		if !ancestorsWalked {
+			ancestors = walkAncestors(peer.PID)
+			ancestorsWalked = true
+		}
+		return ancestors.contains(ancestorPID, ancestorStart)
 	}
 
 	isOwnWrapper := false
@@ -571,7 +584,7 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 				addRun(lt.run)
 				continue
 			}
-			if isDescendantOf(peer.PID, lt.ownerPID, lt.ownerStart) {
+			if peerDescendsFrom(lt.ownerPID, lt.ownerStart) {
 				if lt.run == "" {
 					return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
 				}
@@ -598,7 +611,7 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 				}
 				continue
 			}
-			if isDescendantOf(peer.PID, lt.pid, lt.start) {
+			if peerDescendsFrom(lt.pid, lt.start) {
 				if lt.isAgent {
 					if lt.run == "" {
 						return peerRestriction{}, errors.New("受管 Agent 终端缺少有效身份，ptyd 拒绝连接")
@@ -797,6 +810,8 @@ func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
 		})
 		rt.t.mu.Unlock()
 	}
+	var ancestors ancestorChain
+	ancestorsWalked := false
 	matchesProc := func(rootPID int, rootStart string) bool {
 		if rootPID <= 1 {
 			return false
@@ -804,7 +819,11 @@ func (s *Server) isPeerInLiveAgentTerminal(pid int) bool {
 		if pid == rootPID {
 			return rootStart == "" || procid.Start(pid) == rootStart
 		}
-		return isDescendantOf(pid, rootPID, rootStart)
+		if !ancestorsWalked {
+			ancestors = walkAncestors(pid)
+			ancestorsWalked = true
+		}
+		return ancestors.contains(rootPID, rootStart)
 	}
 	for _, tp := range procs {
 		inShell := (tp.alive || tp.start != "") && matchesProc(tp.pid, tp.start)
@@ -1408,6 +1427,7 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 		t.meta.ViewerDeadline = time.Now().UTC().Add(ViewerWaitTimeout)
 	}
 	t.titleSig = titleSignature(t.meta.Title)
+	t.refreshAgentMetaCacheLocked()
 	t.cond = sync.NewCond(&t.mu)
 	sess.BindTerminal(t)
 	s.mu.Lock()
@@ -1538,6 +1558,7 @@ func (s *Server) releaseAgent(req Request, peer peercred.Process) Response {
 	command, env := s.integratedLogin(argv, env)
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
+	t.refreshAgentMetaCacheLocked()
 	t.meta.Command = argv
 	t.loginShell = true
 	t.inputHandoff++ // cancel the unwritten remainder of every in-flight input
@@ -1593,19 +1614,131 @@ func agentIdentityFromMeta(raw json.RawMessage) (run, launch string) {
 	return meta.Run, meta.Launch
 }
 
+// agentIdentityLocked returns the cached (run, launch) parsed from t.meta.Agent,
+// re-parsing only when t.meta.Agent has changed. Caller must hold t.mu.
+func (t *terminal) agentIdentityLocked() (run, launch string) {
+	if len(t.meta.Agent) == 0 {
+		if t.agentMetaValid {
+			t.agentMetaCached = nil
+			t.agentRunCached = ""
+			t.agentLaunchCached = ""
+			t.agentMetaValid = false
+		}
+		return "", ""
+	}
+	if t.agentMetaValid && bytes.Equal(t.agentMetaCached, t.meta.Agent) {
+		return t.agentRunCached, t.agentLaunchCached
+	}
+	run, launch = agentIdentityFromMeta(t.meta.Agent)
+	t.agentMetaCached = bytes.Clone(t.meta.Agent)
+	t.agentRunCached = run
+	t.agentLaunchCached = launch
+	t.agentMetaValid = true
+	return run, launch
+}
+
+// endedAgentRunLocked returns the cached run parsed from t.meta.EndedAgent,
+// re-parsing only when t.meta.EndedAgent has changed. Caller must hold t.mu.
+func (t *terminal) endedAgentRunLocked() string {
+	if len(t.meta.EndedAgent) == 0 {
+		if t.endedMetaValid {
+			t.endedMetaCached = nil
+			t.endedAgentRunCached = ""
+			t.endedMetaValid = false
+		}
+		return ""
+	}
+	if t.endedMetaValid && bytes.Equal(t.endedMetaCached, t.meta.EndedAgent) {
+		return t.endedAgentRunCached
+	}
+	run, _ := agentIdentityFromMeta(t.meta.EndedAgent)
+	t.endedMetaCached = bytes.Clone(t.meta.EndedAgent)
+	t.endedAgentRunCached = run
+	t.endedMetaValid = true
+	return run
+}
+
+// refreshAgentMetaCacheLocked refreshes cached agentRun/endedAgentRun strings
+// immediately after t.meta.Agent or t.meta.EndedAgent changes. Caller must hold
+// t.mu (or own t exclusively before registration).
+func (t *terminal) refreshAgentMetaCacheLocked() {
+	_, _ = t.agentIdentityLocked()
+	_ = t.endedAgentRunLocked()
+}
+
+type ancestorEntry struct {
+	pid   int
+	start string
+}
+
+// ancestorChain holds up to 63 strict live non-zombie ancestors of a process
+// collected in one procid.StatMeta walk with zero heap allocations.
+type ancestorChain struct {
+	entries [64]ancestorEntry
+	n       int
+}
+
+func walkAncestors(pid int) ancestorChain {
+	var chain ancestorChain
+	if pid <= 1 {
+		return chain
+	}
+	var seen [64]int
+	seenN := 0
+	cur := pid
+	for hop := 0; hop < 64 && cur > 1; hop++ {
+		for i := 0; i < seenN; i++ {
+			if seen[i] == cur {
+				return chain
+			}
+		}
+		seen[seenN] = cur
+		seenN++
+		st, ok := procid.StatMeta(cur)
+		if !ok || st.Zombie {
+			return chain
+		}
+		if hop > 0 {
+			chain.entries[chain.n] = ancestorEntry{pid: cur, start: st.Start}
+			chain.n++
+		}
+		if st.PPID == cur {
+			return chain
+		}
+		cur = st.PPID
+	}
+	return chain
+}
+
+func (c *ancestorChain) contains(ancestorPID int, ancestorStart string) bool {
+	if ancestorPID <= 1 {
+		return false
+	}
+	for i := 0; i < c.n; i++ {
+		if c.entries[i].pid == ancestorPID {
+			return ancestorStart == "" || c.entries[i].start == ancestorStart
+		}
+	}
+	return false
+}
+
 // isDescendantOf reports whether pid is a live strict descendant of ancestorPID
 // (verified against ancestorStart when non-empty).
 func isDescendantOf(pid, ancestorPID int, ancestorStart string) bool {
 	if pid <= 1 || ancestorPID <= 1 || pid == ancestorPID {
 		return false
 	}
-	seen := map[int]bool{}
+	var seen [64]int
+	seenN := 0
 	cur := pid
 	for hop := 0; hop < 64 && cur > 1; hop++ {
-		if seen[cur] {
-			return false
+		for i := 0; i < seenN; i++ {
+			if seen[i] == cur {
+				return false
+			}
 		}
-		seen[cur] = true
+		seen[seenN] = cur
+		seenN++
 		st, ok := procid.StatMeta(cur)
 		if !ok || st.Zombie {
 			return false
@@ -1671,6 +1804,8 @@ func (s *Server) isPeerInLiveTerminal(pid int) bool {
 		t.mu.Unlock()
 	}
 	s.mu.Unlock()
+	var ancestors ancestorChain
+	ancestorsWalked := false
 	for _, tp := range procs {
 		if pid == tp.pid {
 			if tp.start == "" || procid.Start(pid) == tp.start {
@@ -1678,7 +1813,11 @@ func (s *Server) isPeerInLiveTerminal(pid int) bool {
 			}
 			continue
 		}
-		if isDescendantOf(pid, tp.pid, tp.start) {
+		if !ancestorsWalked {
+			ancestors = walkAncestors(pid)
+			ancestorsWalked = true
+		}
+		if ancestors.contains(tp.pid, tp.start) {
 			return true
 		}
 	}
@@ -1760,7 +1899,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 		}
 		other.mu.Lock()
 		alive := other.meta.Alive
-		otherRun, _ := agentIdentityFromMeta(other.meta.Agent)
+		otherRun, _ := other.agentIdentityLocked()
 		otherPID, otherStart := other.agentOwnerPID, other.agentOwnerStart
 		other.mu.Unlock()
 		if !alive {
@@ -1811,6 +1950,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 	t.prevAutoTitle = t.autoTitle
 	t.meta.Agent = agentRaw
 	t.meta.EndedAgent = nil
+	t.refreshAgentMetaCacheLocked()
 	t.agentOwnerPID = req.PID
 	t.agentOwnerStart = req.Start
 	t.inputHandoff++
@@ -1842,6 +1982,7 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 		if t.agentOwnerPID == req.PID && t.agentOwnerStart == req.Start {
 			t.meta.Agent = nil
 			t.meta.EndedAgent = prevEnded
+			t.refreshAgentMetaCacheLocked()
 			t.agentOwnerPID = 0
 			t.agentOwnerStart = ""
 			t.prevAutoTitle = ""
@@ -1917,7 +2058,7 @@ func (s *Server) detachAgent(req Request, peer peercred.Process) Response {
 	}
 	t.inputMu.Lock()
 	t.mu.Lock()
-	metaRun, metaLaunch := agentIdentityFromMeta(t.meta.Agent)
+	metaRun, metaLaunch := t.agentIdentityLocked()
 	if !t.meta.Alive || t.agentOwnerPID <= 0 || peer.PID != t.agentOwnerPID || peer.Start == "" || peer.Start != t.agentOwnerStart || procid.Start(peer.PID) != peer.Start || metaRun != req.Run || metaLaunch != req.Launch {
 		t.mu.Unlock()
 		t.inputMu.Unlock()
@@ -1937,7 +2078,7 @@ func (s *Server) detachAgent(req Request, peer peercred.Process) Response {
 		return errResponse(fmt.Errorf("清理 Agent 未消费的终端输入失败：%w", err))
 	}
 	t.mu.Lock()
-	metaRun, metaLaunch = agentIdentityFromMeta(t.meta.Agent)
+	metaRun, metaLaunch = t.agentIdentityLocked()
 	if !t.meta.Alive || t.agentOwnerPID <= 0 || peer.PID != t.agentOwnerPID || peer.Start != t.agentOwnerStart || procid.Start(peer.PID) != peer.Start || metaRun != req.Run || metaLaunch != req.Launch {
 		t.mu.Unlock()
 		t.inputMu.Unlock()
@@ -1963,6 +2104,7 @@ func (t *terminal) demoteInPlaceLocked() demoteResult {
 	t.stopAgentOwnerWatcherLocked()
 	t.meta.EndedAgent = t.meta.Agent
 	t.meta.Agent = nil
+	t.refreshAgentMetaCacheLocked()
 	t.agentOwnerPID = 0
 	t.agentOwnerStart = ""
 	t.inputHandoff++
@@ -2232,9 +2374,16 @@ func (s *Server) subscribe(conn net.Conn) {
 type terminal struct {
 	server *Server
 
-	mu            sync.Mutex
-	meta          Info
-	wsName          string
+	mu                  sync.Mutex
+	meta                Info
+	agentMetaCached     json.RawMessage
+	agentRunCached      string
+	agentLaunchCached   string
+	agentMetaValid      bool
+	endedMetaCached     json.RawMessage
+	endedAgentRunCached string
+	endedMetaValid      bool
+	wsName              string
 	shellEnv        []string
 	shellStart      string
 	autoTitle       string
@@ -3195,9 +3344,13 @@ func (t *terminal) resize(cols, rows int) error {
 		return err
 	}
 	tr := t.trust
+	var trustSlot *screenEmuSlot
 	if tr != nil {
 		tr.mu.Lock()
-		defer tr.mu.Unlock()
+		defer func() {
+			tr.mu.Unlock()
+			releaseScreenEmulatorSlot(trustSlot)
+		}()
 	}
 	t.mu.Lock()
 	if !t.meta.Alive || t.extResizeGen != t.resizeStartGen || (t.meta.Cols == cols && t.meta.Rows == rows) {
@@ -3211,7 +3364,7 @@ func (t *terminal) resize(cols, rows int) error {
 	if tr != nil {
 		// Do not feed or evaluate the old screen at the new boundary; wait for
 		// real output after the resize.
-		tr.resizeLocked(cols, rows)
+		trustSlot = tr.resizeLocked(cols, rows)
 	}
 	return nil
 }
@@ -3221,9 +3374,13 @@ func (t *terminal) applyExternalResize(cols, rows int) {
 		return
 	}
 	tr := t.trust
+	var trustSlot *screenEmuSlot
 	if tr != nil {
 		tr.mu.Lock()
-		defer tr.mu.Unlock()
+		defer func() {
+			tr.mu.Unlock()
+			releaseScreenEmulatorSlot(trustSlot)
+		}()
 	}
 	t.mu.Lock()
 	t.extResizeGen++
@@ -3236,6 +3393,6 @@ func (t *terminal) applyExternalResize(cols, rows int) {
 	t.queueLocked(Event{Type: "resize", Cols: cols, Rows: rows})
 	t.mu.Unlock()
 	if tr != nil {
-		tr.resizeLocked(cols, rows)
+		trustSlot = tr.resizeLocked(cols, rows)
 	}
 }

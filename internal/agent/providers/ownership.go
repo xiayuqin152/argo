@@ -128,7 +128,9 @@ type promptIndex struct {
 func (x *promptIndex) record(file *jsonlFile, owner *model.PromptRef) {
 	if n := len(x.spans); n == 0 || x.spans[n-1].owner != owner {
 		if n == recentKeep {
-			x.spans = x.spans[1:]
+			copy(x.spans, x.spans[1:])
+			x.spans[n-1] = promptSpan{}
+			x.spans = x.spans[:n-1]
 		}
 		x.spans = append(x.spans, promptSpan{file.recordStart, owner})
 	}

@@ -371,8 +371,11 @@ export class ChatDelegations {
       if (merged.open) this.showExtra(merged);
       groups.add(merged);
       dockGroups = [merged];
-    } else if (this.mergedDockGroup?.parentNode) {
+    } else if (this.mergedDockGroup) {
       this.mergedDockGroup.remove();
+      this.mergedDockGroup.additional = [];
+      this.mergedDockGroup.extra?.replaceChildren?.();
+      this.mergedDockGroup = null;
     }
     let sameDock = this.dock.children.length === dockGroups.length;
     if (sameDock) {

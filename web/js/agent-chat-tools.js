@@ -246,18 +246,20 @@ function buildToolImages(it, pane, opts) {
 export function chatToolNode(it, pane, previous, opts = null) {
   const saved = previous ? rememberView(previous) : null;
   const node = toolNode(it, pane, saved?.views, opts);
-  node.chatRestoreFocus = () => {
-    if (!saved) return;
-    for (const box of node.querySelectorAll('.chat-output')) {
-      const view = saved.views.get(box.closest('.chat-tool').dataset.id)?.outputs.get(box.dataset.output);
-      if (view) { const pre = box.querySelector('pre'); pre.scrollTop = view.top; pre.scrollLeft = view.left; }
-    }
-    for (const pre of node.querySelectorAll('.chat-diff')) {
-      const view = saved.views.get(pre.closest('.chat-tool').dataset.id);
-      if (view) { pre.scrollTop = view.diffTop; pre.scrollLeft = view.diffLeft; }
-    }
-    if (saved.focus) [...node.querySelectorAll('[data-chat-focus]')].find((el) => el.dataset.chatFocus === saved.focus.key && el.closest('.chat-tool').dataset.id === saved.focus.tool)?.focus({ preventScroll: true });
-  };
+  if (saved) {
+    node.chatRestoreFocus = () => {
+      delete node.chatRestoreFocus;
+      for (const box of node.querySelectorAll('.chat-output')) {
+        const view = saved.views.get(box.closest('.chat-tool').dataset.id)?.outputs.get(box.dataset.output);
+        if (view) { const pre = box.querySelector('pre'); pre.scrollTop = view.top; pre.scrollLeft = view.left; }
+      }
+      for (const pre of node.querySelectorAll('.chat-diff')) {
+        const view = saved.views.get(pre.closest('.chat-tool').dataset.id);
+        if (view) { pre.scrollTop = view.diffTop; pre.scrollLeft = view.diffLeft; }
+      }
+      if (saved.focus) [...node.querySelectorAll('[data-chat-focus]')].find((el) => el.dataset.chatFocus === saved.focus.key && el.closest('.chat-tool').dataset.id === saved.focus.tool)?.focus({ preventScroll: true });
+    };
+  }
   return node;
 }
 function toolNode(it, pane, views, opts = null) {

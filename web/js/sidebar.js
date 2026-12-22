@@ -329,7 +329,10 @@ export function initSidebar(node, hk) {
     bumpHold(true);
   });
   el.addEventListener('pointerleave', releaseHold);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && wordTimer === 0) render(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearTimeout(wordTimer); wordTimer = 0; return; }
+    if (wordTimer === 0) render();
+  });
   // Rows without a menu, the gaps between them and the header must not open
   // the WebView's own menu; text fields keep theirs (copy/paste).
   el.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
@@ -543,8 +546,13 @@ export function initSidebar(node, hk) {
   bus.on('hosts-removed', ids => {
     for (const id of ids) {
       repoHints.bound(id).clear();
+      agentTerminalCache.bound(id).clear();
+      seenRows.bound(id).clear();
       for (const key of [COLLAPSED_PROJECTS, COLLAPSED_WORKSPACES, REPO_HINT_OFF]) sidebarSets.delete(storageSlot(key, id));
     }
+  });
+  bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+    if (wsID) seenRows.bound(hostID || activeHostID()).delete(wsID);
   });
   bus.on('choose-project-repos', (id) => { const p = app.projects.find((x) => x.id === id); if (p) chooseProjectRepos(p); });
   hints();
@@ -1559,6 +1567,8 @@ const hintsOff = hostID => sidebarSet(REPO_HINT_OFF, hostID);
 async function refreshRepoHints() {
   const hostID = activeHostID(), hostApi = apiFor(hostID);
   const hints = repoHints.bound(hostID), hidden = hintsOff(hostID);
+  const activeProjectIds = new Set((app.projects || []).map((p) => p.id));
+  for (const id of [...hints.keys()]) if (!activeProjectIds.has(id)) hints.delete(id);
   for (const p of app.projects) {
     const folders = hidden.has(p.id) ? [] : repoHintFolders(p);
     if (!folders.length) { if (hints.delete(p.id) && hostFocused(hostID)) renderSoon(); continue; }
@@ -2069,6 +2079,7 @@ function projectMenu(x, y, p) {
         await apiFor(hostID).deleteProject(p.id);
         if (!hostFocused(hostID)) return; // deleted there; this page shows another host now
         app.projects = app.projects.filter((x) => x.id !== p.id);
+        repoHints.bound(hostID).delete(p.id);
         collapsedProjects().delete(p.id); saveCollapsed();
         hooks.workspacesChanged(null);
       } catch (e) { toastError('删除项目失败：', e); }

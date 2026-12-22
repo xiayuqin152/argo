@@ -1634,21 +1634,34 @@ func (r RuleCommandReader) Returned(a *model.Agent, call string, result func() (
 }
 
 func extractBuildVersion(out string) string {
-	out = strings.ReplaceAll(strings.ReplaceAll(out, `\\`, `\`), `\"`, `"`)
-	out = strings.ReplaceAll(out, `\"`, `"`)
+	if strings.Contains(out, `\\`) {
+		out = strings.ReplaceAll(out, `\\`, `\`)
+	}
+	if strings.Contains(out, `\"`) {
+		out = strings.ReplaceAll(out, `\"`, `"`)
+		if strings.Contains(out, `\"`) {
+			out = strings.ReplaceAll(out, `\"`, `"`)
+		}
+	}
 	seen := map[string]bool{}
 	for _, m := range ruleBuildVersionRE.FindAllStringSubmatch(out, -1) {
 		seen[m[1]] = true
 	}
 	if len(seen) == 1 {
 		for v := range seen {
-			return v
+			return strings.Clone(v)
 		}
 	}
 	if len(seen) > 1 {
 		return ""
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for rest := out; len(rest) > 0; {
+		var line string
+		if i := strings.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			line, rest = rest, ""
+		}
 		var v struct {
 			Data struct {
 				Version string `json:"version"`

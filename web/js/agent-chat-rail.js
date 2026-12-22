@@ -344,8 +344,7 @@ export class ChatRail {
         this.el.focus();
       }
     };
-    document.addEventListener('pointerdown', this.onDocPointerDown, true);
-    document.addEventListener('keydown', this.onDocKeyDown, true);
+    this.docListenersBound = false;
 
     this.onScroll = () => {
       if (this.disposed || !this.visible || !this.turns.length) return;
@@ -453,6 +452,7 @@ export class ChatRail {
         this.turnsStale = true;
       }
       this.close();
+      this._excerptCache?.clear?.();
       this.el.hidden = true;
       this.el.dataset.state = 'hidden';
     }
@@ -953,12 +953,16 @@ export class ChatRail {
 
   // ---- Hover preview, answer excerpt & actions ----------------------------
 
-  cachedMarkdownExcerpt(text) {
+  cachedMarkdownExcerpt(text, slotKey = null) {
     const cache = this._excerptCache ||= new Map();
-    if (cache.has(text)) return cache.get(text);
+    const key = slotKey ? `slot:${slotKey}` : text;
+    const hit = cache.get(key);
+    if (slotKey ? (hit && hit.text === text) : hit !== undefined) {
+      return slotKey ? hit.excerpt : hit;
+    }
     const ex = plainMarkdownExcerpt(text, 220);
-    if (cache.size >= 256) cache.clear();
-    cache.set(text, ex);
+    if (!cache.has(key) && cache.size >= 128) cache.clear();
+    cache.set(key, slotKey ? { text, excerpt: ex } : ex);
     return ex;
   }
 
@@ -975,10 +979,11 @@ export class ChatRail {
       if (uIdx >= 0) {
         const next = groups[uIdx + 1];
         if (next?.kind === 'assistant' && Array.isArray(next.children)) {
+          const slot = turn.nativeId || turn.id || `idx:${index}`;
           for (let i = next.children.length - 1; i >= 0; i--) {
             const child = next.children[i];
             if (child?.type === 'message' && child.role === 'assistant' && typeof child.text === 'string' && child.text.trim()) {
-              const ex = this.cachedMarkdownExcerpt(child.text);
+              const ex = this.cachedMarkdownExcerpt(child.text, slot);
               if (ex) return ex;
             }
           }
@@ -995,7 +1000,7 @@ export class ChatRail {
     const live = this.liveAnswerForTurn(turn, index);
     if (live) return live;
     if (typeof turn.answer === 'string' && turn.answer.trim()) {
-      return this.cachedMarkdownExcerpt(turn.answer);
+      return this.cachedMarkdownExcerpt(turn.answer, `ans:${turn.nativeId || turn.id || index}`);
     }
     return cleaned.rest || '';
   }
@@ -1060,6 +1065,11 @@ export class ChatRail {
     excerpt ? h('p.chat-rail-card-excerpt', excerpt) : null);
     this.preview.replaceChildren(card);
     this.preview.hidden = false;
+    if (!this.docListenersBound && !this.disposed) {
+      this.docListenersBound = true;
+      document.addEventListener('pointerdown', this.onDocPointerDown, true);
+      document.addEventListener('keydown', this.onDocKeyDown, true);
+    }
     this.positionPreview(btn);
   }
 
@@ -1104,7 +1114,13 @@ export class ChatRail {
   }
 
   close() {
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
     const hadActive = this.activeIndex !== null;
+    if (!hadActive && this.focusIndex === null && this.preview.hidden && !this.preview.firstChild) return;
     if (hadActive) {
       this.tickEl(this.activeIndex)?.classList?.toggle?.('on', false);
     }
@@ -1450,8 +1466,19 @@ export class ChatRail {
     this.loadCtl?.abort();
     this.loadCtl = null;
     this.chat.scroller?.removeEventListener?.('scroll', this.onScroll);
-    document.removeEventListener('pointerdown', this.onDocPointerDown, true);
-    document.removeEventListener('keydown', this.onDocKeyDown, true);
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
+    this._excerptCache?.clear?.();
+    this.turns = [];
+    this.shown = [];
+    this._turnById?.clear?.();
+    this._turnByOffset?.clear?.();
+    this._markTurnsRef = null;
+    this._turnIndexSource = null;
+    this._previewFull = '';
     this.el.remove();
   }
 }

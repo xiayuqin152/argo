@@ -3733,7 +3733,7 @@ func claudeTaskOutput(transcript, text, id string) string {
 	if len(parts) != 4 || parts[0] == ".." || parts[1] != session || parts[2] != "tasks" || parts[3] != id+".output" {
 		return ""
 	}
-	return path
+	return strings.Clone(path)
 }
 
 // failureMark finds the line that names a failure in a command's output.
@@ -3744,26 +3744,38 @@ var failureMark = regexp.MustCompile(`(?i)\bFAIL\b|error|panic|fatal|错误|失�
 // the failure wins, else the first output line, else the header itself.
 func failureLine(text string) string {
 	text = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "<tool_use_error>"), "</tool_use_error>")
-	var lines []string
-	for _, l := range strings.Split(model.Clean(text), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			lines = append(lines, l)
+	var header, first string
+	seenFirst := false
+	for len(text) > 0 {
+		var raw string
+		if i := strings.IndexByte(text, '\n'); i >= 0 {
+			raw, text = text[:i], text[i+1:]
+		} else {
+			raw, text = text, ""
 		}
-	}
-	if len(lines) == 0 {
-		return ""
-	}
-	header, rest := "", lines
-	if strings.HasPrefix(lines[0], "Exit code ") {
-		header, rest = lines[0], lines[1:]
-	}
-	for _, l := range rest {
+		l := strings.TrimSpace(model.Clean(raw))
+		if l == "" {
+			continue
+		}
+		if !seenFirst {
+			seenFirst = true
+			if strings.HasPrefix(l, "Exit code ") {
+				header = l
+				continue
+			}
+		}
 		if failureMark.MatchString(l) {
-			return l
+			return strings.Clone(l)
+		}
+		if first == "" {
+			first = l
 		}
 	}
-	if len(rest) > 0 {
-		return rest[0]
+	if first != "" {
+		return strings.Clone(first)
 	}
-	return header
+	if header != "" {
+		return strings.Clone(header)
+	}
+	return ""
 }

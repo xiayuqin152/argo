@@ -16,6 +16,29 @@ import { navigationIntent } from './navigation.js';
 // briefly, but let a new file become clickable as soon as it exists.
 const routes = new Map();
 const lastStatStatus = new Map();
+function pruneRoutes(now = Date.now()) {
+  if (routes.size <= 512) return;
+  for (const [k, v] of routes) if (now - v.at >= 15000) routes.delete(k);
+  if (routes.size > 1024) routes.clear();
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts-removed', (ids = []) => {
+    if (!Array.isArray(ids) || !ids.length) return;
+    const set = new Set(ids);
+    for (const k of [...routes.keys()]) {
+      try { if (set.has(JSON.parse(k)[0])) routes.delete(k); } catch {}
+    }
+  });
+  bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
+    if (!closed || !id) return;
+    for (const k of [...routes.keys()]) {
+      try {
+        const parsed = JSON.parse(k);
+        if (parsed[3] === id && (!hostID || parsed[0] === hostID)) routes.delete(k);
+      } catch {}
+    }
+  });
+}
 function noteStatStatus(key, status) {
   if (lastStatStatus.size >= 128 && !lastStatStatus.has(key)) lastStatStatus.clear();
   lastStatStatus.set(key, status);
@@ -101,6 +124,7 @@ export function pathRoute(file) {
     }
     return route;
   });
+  pruneRoutes();
   routes.set(key, { p, at: Date.now() });
   return p;
 }
@@ -112,6 +136,7 @@ export function pathRoute(file) {
 const STATS_MAX = 64; // loomd's maxStatPaths
 export function pathRoutes(files) {
   const now = Date.now();
+  pruneRoutes(now);
   const out = files.map(() => Promise.resolve(null));
   const batch = new Map(); // ws -> [{i, key, path, preview, file}]
   files.forEach((file, i) => {

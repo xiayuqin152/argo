@@ -150,8 +150,12 @@ export class RichMarkdownEditor {
     this.offWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeMenu()) : null;
     this.onWindowBlur = () => this.closeMenu();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('blur', this.onWindowBlur);
+    let lastDark = darkTheme();
     this.themeObserver = new MutationObserver(() => {
       if (this.isDead()) return;
+      const nextDark = darkTheme();
+      if (nextDark === lastDark) return;
+      lastDark = nextDark;
       // Rebuild node previews for a theme change without changing the document.
       this.view.setProps({ nodeViews: { ...this.view.props.nodeViews, code_block: (n) => codeView(n) } });
     });

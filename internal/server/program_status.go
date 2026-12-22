@@ -356,10 +356,14 @@ func (s *Server) dropSignals(id string, w *signalWatch) {
 	if s.signalWatch[id] == w {
 		delete(s.signalWatch, id)
 		if w.signals.final {
-			if len(s.signalFinal) == defaultClosedCachedRuns {
-				s.signalFinal = s.signalFinal[1:]
+			next := finalSignals{id, w.owner, w.snapshotLocked()}
+			if len(s.signalFinal) >= defaultClosedCachedRuns {
+				drop := len(s.signalFinal) - defaultClosedCachedRuns + 1
+				kept := copy(s.signalFinal, s.signalFinal[drop:])
+				clear(s.signalFinal[kept:])
+				s.signalFinal = s.signalFinal[:kept]
 			}
-			s.signalFinal = append(s.signalFinal, finalSignals{id, w.owner, w.snapshotLocked()})
+			s.signalFinal = append(s.signalFinal, next)
 		}
 	}
 	if !w.signals.final {

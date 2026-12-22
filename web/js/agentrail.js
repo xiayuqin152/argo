@@ -29,7 +29,7 @@ import { copyText } from './clipboard.js';
 import { directPayload } from './delivery-model.js';
 import {
   MAX_TICKS, MATCH_MAX_LINES, normalizeUserTurns, compactWindow, previewText, logicalLines, locateTurns,
-  makeTurnIndex, locateTurnRow, autoLabel, stepTurn, readHintRow,
+  autoLabel, stepTurn, readHintRow,
 } from './agentrail-model.js';
 import { shortcutOf } from './commands.js';
 import { count } from './perf.js';
@@ -98,9 +98,6 @@ export class AgentRail {
     this.locateKey = '';
     this.writeSeq = 0;
     this.turnsEpoch = 0;
-    // Duplicate-group index (keys/counts) rebuilt only when the transcript
-    // changes: a hover needs it to answer for one turn in one buffer scan.
-    this.turnIndex = makeTurnIndex(this.turns);
     this.termRef = null;
     this.termHooks = [];
     this.highlight = null;
@@ -131,17 +128,18 @@ export class AgentRail {
     this.el.addEventListener('keydown', (e) => this.onKeyDown(e));
     this.el.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     this.pane.host?.addEventListener('wheel', () => this.hideHint(), { passive: true, signal: this.ac.signal });
-    document.addEventListener('pointerdown', (e) => {
+    this.onDocPointerDown = (e) => {
       if (!this.el.contains(e.target)) this.close();
-    }, { capture: true, signal: this.ac.signal });
-    document.addEventListener('keydown', (e) => {
+    };
+    this.onDocKeyDown = (e) => {
       if (e.key === 'Escape' && this.el.contains(document.activeElement) && !this.preview.hidden) {
         e.preventDefault();
         e.stopPropagation();
         this.close();
         this.el.focus();
       }
-    }, { capture: true, signal: this.ac.signal });
+    };
+    this.docListenersBound = false;
     document.addEventListener('visibilitychange', () => this.applyVisible(), { signal: this.ac.signal });
     this.unsubs.push(
       bus.on('workspace', () => this.applyVisible()),
@@ -186,6 +184,8 @@ export class AgentRail {
       if (!this.turnsLoaded || this.turnsStale) this.loadTurns();
       else this.renderTicks();
     } else {
+      clearTimeout(this.leaveTimer);
+      this.leaveTimer = 0;
       clearTimeout(this.loadTimer);
       this.loadTimer = null;
       if (this.loadCtl) {
@@ -210,7 +210,6 @@ export class AgentRail {
     this.activeIndex = null;
     this.windowStart = null;
     this.located.clear();
-    this.turnIndex = makeTurnIndex([]);
     this.turnsEpoch++;
     this.nav = null;
   }
@@ -337,7 +336,6 @@ export class AgentRail {
         if (this.activeIndex !== null) this.activeIndex = at(this.activeIndex);
         this.located.clear();
         this.turns = next;
-        this.turnIndex = makeTurnIndex(next);
         this.turnsLoaded = true;
         this.turnsEpoch++;
         this.nav = null;
@@ -507,6 +505,11 @@ export class AgentRail {
     ]);
     this.preview.classList.toggle('noloc', !found);
     this.preview.hidden = false;
+    if (!this.docListenersBound && !this.disposed) {
+      this.docListenersBound = true;
+      document.addEventListener('pointerdown', this.onDocPointerDown, true);
+      document.addEventListener('keydown', this.onDocKeyDown, true);
+    }
     this.setTickLocated(index, found, btn);
     this.positionPreview(btn);
   }
@@ -909,6 +912,12 @@ export class AgentRail {
   }
 
   close() {
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
+    if (this.activeIndex === null && this.preview.hidden && !this.preview.firstChild) return;
     if (this.activeIndex !== null) this.tickset(this.activeIndex, false);
     this.activeIndex = null;
     this.preview.hidden = true;
@@ -935,6 +944,14 @@ export class AgentRail {
     this.unsubs = [];
     this.io?.disconnect();
     this.ro?.disconnect();
+    if (this.docListenersBound) {
+      this.docListenersBound = false;
+      document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+      document.removeEventListener('keydown', this.onDocKeyDown, true);
+    }
+    this.turns = [];
+    this.located.clear();
+    this.rowByTurn.clear();
     this.ac.abort();
     visibleRails.delete(this.el);
     this.el.remove();

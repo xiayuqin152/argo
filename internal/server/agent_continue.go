@@ -152,11 +152,14 @@ type continueEngine struct {
 	errorClaims    sync.RWMutex
 	settingsMu     sync.Mutex // serializes continueSettingsKind.Load/Reject/Write
 	runLocks       keyedLocks // serializes per-run store.Read/store.Write
-	hostedMu       sync.Mutex
-	hostedAt       time.Time
-	hostedLive     *sessions.Live
-	hostedWake     chan struct{}
-	hostedExternal func(context.Context, time.Time) (sessions.ExternalReport, error) // nil: c.hostedLive.External
+	hostedMu        sync.Mutex
+	hostedAt        time.Time
+	hostedLive      *sessions.Live
+	hostedLiveBound *sessions.Live
+	hostedHCRoundMu sync.Mutex
+	hostedHCRound   *hostedHCRoundSnap
+	hostedWake      chan struct{}
+	hostedExternal  func(context.Context, time.Time) (sessions.ExternalReport, error) // nil: c.hostedLive.External
 
 	mu             sync.Mutex
 	settings       continueSettings
@@ -220,10 +223,45 @@ func (c *continueEngine) runHostedErrors() {
 	if every <= 0 {
 		every = 5 * time.Second
 	}
-	t := time.NewTicker(every)
-	defer t.Stop()
+	var t *time.Ticker
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	for {
+		st, err := c.settingsSnapshot()
+		if err != nil || !st.Errors {
+			if t != nil {
+				t.Stop()
+				t = nil
+			}
+			c.closeHostedLive()
+			select {
+			case <-c.s.ctx.Done():
+				return
+			case <-c.hostedWake:
+			}
+			continue
+		}
 		c.observeHostedErrors(c.now())
+		st, err = c.settingsSnapshot()
+		if err != nil || !st.Errors {
+			if t != nil {
+				t.Stop()
+				t = nil
+			}
+			c.closeHostedLive()
+			select {
+			case <-c.s.ctx.Done():
+				return
+			case <-c.hostedWake:
+			}
+			continue
+		}
+		if t == nil {
+			t = time.NewTicker(every)
+		}
 		select {
 		case <-c.s.ctx.Done():
 			return
@@ -242,11 +280,7 @@ func (c *continueEngine) Close() {
 		delete(c.retries, run)
 	}
 	c.mu.Unlock()
-	c.hostedMu.Lock()
-	if c.hostedLive != nil {
-		c.hostedLive.Close()
-	}
-	c.hostedMu.Unlock()
+	c.closeHostedLive()
 	if c.stopState != nil {
 		c.stopState()
 		c.stopState = nil
@@ -449,47 +483,57 @@ type continueSettingsFile struct {
 }
 
 func (c *continueEngine) updateSettings(plan *bool, limit *int, errs *bool) (continueSettings, error) {
-	c.errorClaims.Lock()
-	defer c.errorClaims.Unlock()
-
 	st, err := func() (continueSettings, error) {
-		c.settingsMu.Lock()
-		defer c.settingsMu.Unlock()
-		cur, err := c.ensureSettingsWithLock()
+		c.errorClaims.Lock()
+		defer c.errorClaims.Unlock()
+
+		st, err := func() (continueSettings, error) {
+			c.settingsMu.Lock()
+			defer c.settingsMu.Unlock()
+			cur, err := c.ensureSettingsWithLock()
+			if err != nil {
+				return cur, err
+			}
+			// The engine takes the new settings only once they are on disk, so a
+			// failed write leaves it on what the file still says.
+			next := cur
+			if plan != nil {
+				next.Plan = *plan
+			}
+			if limit != nil {
+				next.PlanLimit = *limit
+			}
+			if errs != nil {
+				next.Errors = *errs
+			}
+			next = next.withDefaults()
+			if err := c.saveSettings(next); err != nil {
+				return cur, err
+			}
+			c.mu.Lock()
+			c.settings = next
+			c.loaded = true
+			c.mu.Unlock()
+			return next, nil
+		}()
 		if err != nil {
-			return cur, err
+			return st, err
 		}
-		// The engine takes the new settings only once they are on disk, so a
-		// failed write leaves it on what the file still says.
-		next := cur
-		if plan != nil {
-			next.Plan = *plan
+		c.reconcileRetries()
+		if !st.Errors {
+			if err := c.s.wakes.cancelContinues(); err != nil {
+				return st, err
+			}
 		}
-		if limit != nil {
-			next.PlanLimit = *limit
-		}
-		if errs != nil {
-			next.Errors = *errs
-		}
-		next = next.withDefaults()
-		if err := c.saveSettings(next); err != nil {
-			return cur, err
-		}
-		c.mu.Lock()
-		c.settings = next
-		c.loaded = true
-		c.mu.Unlock()
-		return next, nil
+		return st, nil
 	}()
 	if err != nil {
 		return st, err
 	}
-	c.reconcileRetries()
 	if !st.Errors {
-		if err := c.s.wakes.cancelContinues(); err != nil {
-			return st, err
-		}
-	} else if c.hostedWake != nil {
+		c.tryCloseHostedLive()
+	}
+	if c.hostedWake != nil {
 		select {
 		case c.hostedWake <- struct{}{}:
 		default:

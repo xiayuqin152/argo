@@ -38,7 +38,13 @@ export function automationSettings() {
       render();
     },
   });
+  let mountedOnce = false;
   function render() {
+    if (group.isConnected) mountedOnce = true;
+    else if (mountedOnce) {
+      if (repaint === render) { repaint = null; repaintHost = null; }
+      return;
+    }
     const focus = group.contains(document.activeElement) ? document.activeElement?.dataset?.key : null;
     group.replaceChildren(h('h3', 'Agent 自动化'));
     for (const key of Object.keys(labels)) {
@@ -169,6 +175,9 @@ function noticesFor(hostID) {
   }
   return notices;
 }
+bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
+  if (closed && hostID && id) handoffs.get(hostID)?.delete?.(id);
+});
 bus.on('hosts-removed', (ids) => {
   for (const id of ids || []) {
     hostEpoch.set(id, (hostEpoch.get(id) || 0) + 1);

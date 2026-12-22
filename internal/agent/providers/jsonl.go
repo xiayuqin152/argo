@@ -11,9 +11,61 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 )
+
+const (
+	jsonlBufSmall  = 4 << 10
+	jsonlBufMedium = 32 << 10
+	jsonlBufLarge  = 256 << 10
+)
+
+var (
+	jsonlReaderPoolSmall = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, jsonlBufSmall) },
+	}
+	jsonlReaderPoolMedium = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, jsonlBufMedium) },
+	}
+	jsonlReaderPoolLarge = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, jsonlBufLarge) },
+	}
+)
+
+func jsonlReaderPool(hint int64) *sync.Pool {
+	switch {
+	case hint <= jsonlBufSmall:
+		return &jsonlReaderPoolSmall
+	case hint <= jsonlBufMedium:
+		return &jsonlReaderPoolMedium
+	default:
+		return &jsonlReaderPoolLarge
+	}
+}
+
+func acquireJSONLReader(src io.Reader, hint int64) *bufio.Reader {
+	r := jsonlReaderPool(hint).Get().(*bufio.Reader)
+	r.Reset(src)
+	return r
+}
+
+func releaseJSONLReader(r *bufio.Reader) {
+	if r == nil {
+		return
+	}
+	size := r.Size()
+	r.Reset(nil)
+	switch size {
+	case jsonlBufSmall:
+		jsonlReaderPoolSmall.Put(r)
+	case jsonlBufMedium:
+		jsonlReaderPoolMedium.Put(r)
+	case jsonlBufLarge:
+		jsonlReaderPoolLarge.Put(r)
+	}
+}
 
 // TranscriptStamp binds cached native records to the file we opened. The
 // change time detects in-place edits even when the writer restores mtime.
@@ -256,7 +308,8 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 	if f.reader != nil {
 		source = f.reader(f.ctx, file) // background loads have no request context
 	}
-	r := bufio.NewReaderSize(source, int(min(max(info.Size()-f.offset, 4<<10), 256<<10)))
+	r := acquireJSONLReader(source, info.Size()-f.offset)
+	defer releaseJSONLReader(r)
 	var long bytes.Buffer
 	started := time.Now()
 	limitOffset := int64(-1)
@@ -293,6 +346,9 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 						oversized = true
 					default:
 						long.Write(line)
+					}
+					if oversized && long.Cap() > jsonlBufLarge {
+						long = bytes.Buffer{}
 					}
 				}
 				if readErr != bufio.ErrBufferFull {
@@ -342,6 +398,9 @@ func (f *jsonlFile) readRecords(keep func([]byte) bool, visit func([]byte) error
 				}
 				f.bad++
 			}
+		}
+		if long.Cap() > jsonlBufLarge {
+			long = bytes.Buffer{}
 		}
 		if f.maxOffset > 0 && f.offset >= limitOffset && f.offset < info.Size() {
 			return errScanLimit

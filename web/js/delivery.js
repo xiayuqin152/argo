@@ -1131,9 +1131,22 @@ function closeComposer(termId, { refocus = true, hostID } = {}) {
 bus.on('terminal-disposed', ({ hostID, id, closed = false, dropDraft = false } = {}) => {
   if (!hostID) return;
   if (typeof discussPanes !== 'undefined') discussPanes.delete(`${hostID}\0${id}`);
-  if (closed) imageOwners.bound(hostID).delete(id);
+  let prunedImages = false;
+  if (closed) {
+    imageOwners.bound(hostID).delete(id);
+    if (typeof resourceKey === 'function' && typeof imageStore !== 'undefined' && typeof imageStorage !== 'undefined' && typeof M !== 'undefined' && typeof M.setImages === 'function') {
+      const imgKey = resourceKey(hostID, 'terminal', id);
+      if (imageStore.has(imgKey)) {
+        M.setImages(imageStore, imageStorage, imgKey, []);
+        prunedImages = true;
+      }
+    }
+  }
   const own = composers.bound(hostID), c = own.get(id);
-  if (!c) return;
+  if (!c) {
+    if (prunedImages) bus.emit('composer-draft');
+    return;
+  }
   if (closed) {
     c.keepDraft.cancel();
     if (!dropDraft) {
