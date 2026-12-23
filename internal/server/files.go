@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -9,6 +10,13 @@ import (
 )
 
 func mtime(t time.Time) int64 { return t.UnixMilli() }
+
+// A preview may be atomically replaced with the same size and mtime.
+// This cheap change detector is not a content revision for writing a file.
+func previewStamp(info os.FileInfo) string {
+	s := stampFromInfo(info)
+	return fmt.Sprintf("%x-%x-%x-%x-%x-%x", s.dev, s.ino, s.ctimeSec, s.ctimeNsec, s.mod, s.size)
+}
 
 // stat reports one path inside the workspace (terminal path links).
 func (s *Server) stat(w http.ResponseWriter, r *http.Request) {
@@ -66,5 +74,9 @@ func statIn(ws workspace.Workspace, path string) (map[string]any, error) {
 	if info.IsDir() {
 		size = 0
 	}
-	return map[string]any{"path": res.Path, "dir": info.IsDir(), "size": size, "mtime": mtime(info.ModTime())}, nil
+	out := map[string]any{"path": res.Path, "dir": info.IsDir(), "size": size, "mtime": mtime(info.ModTime())}
+	if info.Mode().IsRegular() {
+		out["stamp"] = previewStamp(info)
+	}
+	return out, nil
 }

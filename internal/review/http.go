@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"loom/internal/apierr"
 	"loom/internal/workspace"
@@ -20,6 +21,7 @@ import (
 // integrator notes). The mux sits behind loomd's auth guard.
 func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/review/files", s.httpFiles)
+	mux.HandleFunc("GET /api/review/patch", s.httpPatch)
 	mux.HandleFunc("GET /api/review/grep", s.httpGrep)
 	mux.HandleFunc("GET /api/review/default-base", s.httpDefaultBase)
 	mux.HandleFunc("GET /api/review/agent-repos", s.httpAgentRepos)
@@ -239,6 +241,8 @@ func fail(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	extra := map[string]any{}
 	switch {
+	case errors.Is(err, ErrSendTarget):
+		status = http.StatusForbidden
 	case errors.Is(err, workspace.ErrForbidden):
 		status, err = http.StatusForbidden, apierr.Wrap(err, "forbidden", "拒绝访问：路径不在工作区内")
 	case errors.Is(err, workspace.ErrNotFound), errors.Is(err, ErrNoNote):
@@ -247,7 +251,7 @@ func fail(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, errInvalid), errors.Is(err, workspace.ErrInvalid):
 		status = http.StatusBadRequest
-	case errors.Is(err, errMRMoved), errors.Is(err, errMRConflict), errors.Is(err, ErrIdentityChanged), errors.Is(err, errNotListed):
+	case errors.Is(err, errMRMoved), errors.Is(err, errMRConflict), errors.Is(err, ErrIdentityChanged), errors.Is(err, errNotListed), errors.Is(err, errSelectionChanged):
 		status = http.StatusConflict
 		if errors.Is(err, ErrIdentityChanged) {
 			extra["identity"] = "1"
@@ -293,7 +297,7 @@ func (s *Service) wsRepo(r *http.Request) (workspace.Workspace, string, error) {
 	if err != nil {
 		return ws, "", err
 	}
-	top, err := repoIn(ws, q.Get("repo"))
+	top, err := repoInContext(r.Context(), ws, q.Get("repo"))
 	return ws, top, err
 }
 
@@ -309,15 +313,28 @@ type filesResponse struct {
 	Unchanged []string `json:"unchanged,omitempty"`
 }
 
-func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
+func (s *Service) requestCompare(r *http.Request, idxCache *worktreeIndexCache) (Compare, error) {
 	_, top, err := s.wsRepo(r)
 	if err != nil {
-		fail(w, err)
-		return
+		return Compare{}, err
 	}
+	return s.resolveWithCache(r.Context(), top, specOf(r), idxCache)
+}
+
+// JSON replaces invalid bytes with U+FFFD, which can name a different file.
+func checkUTF8Paths(paths ...string) error {
+	for _, p := range paths {
+		if !utf8.ValidString(p) {
+			return invalid("文件路径 %q 不是有效的 UTF-8", p)
+		}
+	}
+	return nil
+}
+
+func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
 	idxCache := &worktreeIndexCache{}
 	defer idxCache.close()
-	c, err := s.resolveWithCache(r.Context(), top, specOf(r), idxCache)
+	c, err := s.requestCompare(r, idxCache)
 	if err != nil {
 		fail(w, err)
 		return
@@ -334,7 +351,36 @@ func (s *Service) httpFiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, f := range files {
+		if err := checkUTF8Paths(f.Path, f.OldPath); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	for _, paths := range [][]string{c.Paths, c.Shell, resp.Unchanged} {
+		if err := checkUTF8Paths(paths...); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) httpPatch(w http.ResponseWriter, r *http.Request) {
+	idxCache := &worktreeIndexCache{}
+	defer idxCache.close()
+	c, err := s.requestCompare(r, idxCache)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	q := r.URL.Query()
+	res, err := filePatch(r.Context(), c, q.Get("path"), q.Get("status"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // httpDefaultBase is the base a branch comparison of repo uses when none is
@@ -458,18 +504,16 @@ func (s *Service) httpSetViewed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.Notes.SetViewed(top, req.Path, blob); err != nil {
+	if req.Viewed && req.Ref == "" {
+		err = s.markViewed(r.Context(), top, req.Path, blob)
+	} else {
+		unlock := s.lockReviewPoint(top)
+		err = s.Notes.SetViewed(top, req.Path, blob)
+		unlock()
+	}
+	if err != nil {
 		fail(w, err)
 		return
-	}
-	if req.Viewed && req.Ref == "" {
-		// RV-01: the review point's snapshot also stores the viewed content
-		// in the object store, which a later point puts back for a file
-		// changed since. The mark is stored; a failed snapshot keeps the
-		// previous point.
-		if err := s.markReviewed(r.Context(), top, SinceViewed); err != nil {
-			log.Printf("review: review point of %s: %v", top, err)
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"path": req.Path, "viewed": req.Viewed, "blob": blob})
 }
@@ -577,6 +621,7 @@ func (s *Service) httpUpdateNote(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	var anchor *Anchor
 	if l := req.Patch.Reanchor; l != nil {
 		// RV-08: the user picked the lines of the current code this thread
 		// is about; the anchor is taken from the file as it is now.
@@ -590,12 +635,9 @@ func (s *Service) httpUpdateNote(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		if n, err = s.Notes.Reanchor(n.ID, l.StartLine, l.EndLine, a); err != nil {
-			fail(w, err)
-			return
-		}
+		anchor = &a
 	}
-	n, err = s.Notes.Update(n.ID, req.Patch)
+	n, err = s.Notes.applyPatch(n.ID, req.Patch, anchor)
 	if err != nil {
 		fail(w, err)
 		return

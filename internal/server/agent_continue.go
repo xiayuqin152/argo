@@ -34,6 +34,7 @@ const (
 
 	continuePlanDefaultLimit = 3
 	continuePlanMaxLimit     = 10
+	maxContinueCachedStates  = 512
 )
 
 // continueSettings is the server-owned global switch file
@@ -134,6 +135,14 @@ type continueTimer struct {
 // continueEngine owns the persisted state. Plan continuation is event-driven
 // by the run's existing state stream; a stop inside the run cooldown arms one
 // timer for that run, and there is no background terminal scan.
+//
+// Lock hierarchy (strictly acyclic):
+//   - errorClaims -> settingsMu -> mu
+//   - errorClaims -> runLocks -> mu (via reconcileRetries)
+//   - agentHub.mu -> mu (via drop only)
+//
+// mu is a strictly in-memory leaf lock: it never acquires another lock or
+// performs disk I/O.
 type continueEngine struct {
 	s *Server
 
@@ -141,18 +150,31 @@ type continueEngine struct {
 	// check and write of a daemon error claim. Initial transcript/screen reads
 	// stay outside it, so switching off can cancel an evaluation in flight.
 	errorClaims    sync.RWMutex
-	hostedMu       sync.Mutex
-	hostedAt       time.Time
-	hostedLive     *sessions.Live
-	hostedWake     chan struct{}
-	hostedExternal func(context.Context, time.Time) (sessions.ExternalReport, error) // nil: c.hostedLive.External
+	settingsMu     sync.Mutex // serializes continueSettingsKind.Load/Reject/Write
+	runLocks       keyedLocks // serializes per-run store.Read/store.Write
+	hostedMu        sync.Mutex
+	hostedAt        time.Time
+	hostedLive      *sessions.Live
+	hostedLiveBound *sessions.Live
+	hostedHCRoundMu sync.Mutex
+	hostedHCRound   *hostedHCRoundSnap
+	hostedWake      chan struct{}
+	hostedExternal  func(context.Context, time.Time) (sessions.ExternalReport, error) // nil: c.hostedLive.External
 
-	mu       sync.Mutex
-	settings continueSettings
-	loaded   bool
-	states   map[string]*continueState
-	retries  map[string]*continueTimer
-	retrySeq uint64
+	mu             sync.Mutex
+	settings       continueSettings
+	loaded         bool
+	states         map[string]*continueState
+	stateAccess    map[string]uint64
+	stateAccessSeq uint64
+	inFlight       map[string]*bool
+	retries        map[string]*continueTimer
+	retrySeq       uint64
+
+	// Test hooks for deterministic I/O concurrency tests (nil uses disk I/O).
+	writeStateFn    func(run, name string, value any) error
+	readStateFn     func(run, name string, value any) error
+	writeSettingsFn func(path string, value any) error
 
 	now   func() time.Time
 	after func(time.Duration, func()) *continueTimer
@@ -163,11 +185,13 @@ type continueEngine struct {
 
 func newContinueEngine(s *Server) *continueEngine {
 	c := &continueEngine{
-		s:          s,
-		states:     map[string]*continueState{},
-		retries:    map[string]*continueTimer{},
-		hostedWake: make(chan struct{}, 1),
-		now:        time.Now,
+		s:           s,
+		states:      map[string]*continueState{},
+		stateAccess: map[string]uint64{},
+		inFlight:    map[string]*bool{},
+		retries:     map[string]*continueTimer{},
+		hostedWake:  make(chan struct{}, 1),
+		now:         time.Now,
 	}
 	c.after = func(d time.Duration, f func()) *continueTimer {
 		// The callback runs as a Server goroutine, so Close waits for one
@@ -199,10 +223,45 @@ func (c *continueEngine) runHostedErrors() {
 	if every <= 0 {
 		every = 5 * time.Second
 	}
-	t := time.NewTicker(every)
-	defer t.Stop()
+	var t *time.Ticker
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	for {
+		st, err := c.settingsSnapshot()
+		if err != nil || !st.Errors {
+			if t != nil {
+				t.Stop()
+				t = nil
+			}
+			c.closeHostedLive()
+			select {
+			case <-c.s.ctx.Done():
+				return
+			case <-c.hostedWake:
+			}
+			continue
+		}
 		c.observeHostedErrors(c.now())
+		st, err = c.settingsSnapshot()
+		if err != nil || !st.Errors {
+			if t != nil {
+				t.Stop()
+				t = nil
+			}
+			c.closeHostedLive()
+			select {
+			case <-c.s.ctx.Done():
+				return
+			case <-c.hostedWake:
+			}
+			continue
+		}
+		if t == nil {
+			t = time.NewTicker(every)
+		}
 		select {
 		case <-c.s.ctx.Done():
 			return
@@ -221,11 +280,7 @@ func (c *continueEngine) Close() {
 		delete(c.retries, run)
 	}
 	c.mu.Unlock()
-	c.hostedMu.Lock()
-	if c.hostedLive != nil {
-		c.hostedLive.Close()
-	}
-	c.hostedMu.Unlock()
+	c.closeHostedLive()
 	if c.stopState != nil {
 		c.stopState()
 		c.stopState = nil
@@ -285,10 +340,21 @@ func (c *continueEngine) fireRetry(run string, gen uint64) {
 }
 
 // drop forgets a run that left the hub: its counters and any pending retry.
+// Runs in one purely in-memory c.mu critical section so agentHub.prune/forget
+// never block on disk I/O and concurrent I/Os cannot resurrect dropped runs.
 func (c *continueEngine) drop(run string) {
-	c.cancelRetry(run)
 	c.mu.Lock()
+	if t := c.retries[run]; t != nil {
+		if t.stop != nil {
+			t.stop()
+		}
+		delete(c.retries, run)
+	}
 	delete(c.states, run)
+	delete(c.stateAccess, run)
+	if d := c.inFlight[run]; d != nil {
+		*d = true
+	}
 	c.mu.Unlock()
 }
 
@@ -298,55 +364,91 @@ func (c *continueEngine) settingsPath() (string, error) {
 	return paths.State("auto-continue.json")
 }
 
-func (c *continueEngine) loadSettings() error {
+func (c *continueEngine) ensureSettings() (continueSettings, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.loadSettingsLocked()
+	if c.loaded {
+		st := c.settings
+		c.mu.Unlock()
+		return st, nil
+	}
+	c.mu.Unlock()
+
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	return c.ensureSettingsWithLock()
 }
 
-func (c *continueEngine) loadSettingsLocked() error {
+func (c *continueEngine) ensureSettingsWithLock() (continueSettings, error) {
+	c.mu.Lock()
 	if c.loaded {
-		return nil
+		st := c.settings
+		c.mu.Unlock()
+		return st, nil
 	}
+	c.mu.Unlock()
+
+	defaults := continueSettings{}.withDefaults()
 	path, err := c.settingsPath()
 	if err != nil {
-		return err
+		return defaults, err
 	}
 	var st continueSettingsFile
 	doc, err := continueSettingsKind.Load(path)
 	if err != nil {
-		c.settings = continueSettings{}.withDefaults()
-		return fmt.Errorf("读取自动续跑设置 %s：%v；自动续跑先按关闭处理，文件可读后下次读取自动恢复", path, err)
+		c.mu.Lock()
+		if !c.loaded {
+			c.settings = defaults
+		}
+		cur := c.settings
+		c.mu.Unlock()
+		return cur, fmt.Errorf("读取自动续跑设置 %s：%v；自动续跑先按关闭处理，文件可读后下次读取自动恢复", path, err)
 	}
 	if doc.Data != nil {
 		if err := json.Unmarshal(doc.Data, &st); err != nil {
 			// Set aside and reported (/api/health); the engine runs on the
 			// safe defaults (automatic continuation off).
 			if _, err := continueSettingsKind.Reject(path, doc, err); err != nil {
-				c.settings = continueSettings{}.withDefaults()
-				return err
+				c.mu.Lock()
+				if !c.loaded {
+					c.settings = defaults
+				}
+				cur := c.settings
+				c.mu.Unlock()
+				return cur, err
 			}
 			st = continueSettingsFile{}
 		}
 	}
-	c.settings = st.continueSettings.withDefaults()
+	loaded := st.continueSettings.withDefaults()
+	c.mu.Lock()
+	c.settings = loaded
 	c.loaded = true
-	return nil
+	c.mu.Unlock()
+	return loaded, nil
+}
+
+func (c *continueEngine) loadSettings() error {
+	_, err := c.ensureSettings()
+	return err
 }
 
 func (c *continueEngine) settingsSnapshot() (continueSettings, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	err := c.loadSettingsLocked()
-	return c.settings, err
+	return c.ensureSettings()
 }
 
-func (c *continueEngine) saveSettingsLocked(st continueSettings) error {
+func (c *continueEngine) saveSettings(st continueSettings) error {
 	path, err := c.settingsPath()
 	if err != nil {
 		return err
 	}
-	return continueSettingsKind.Write(path, continueSettingsFile{Version: continueSettingsKind.Current, continueSettings: st})
+	v := continueSettingsFile{Version: continueSettingsKind.Current, continueSettings: st}
+	c.mu.Lock()
+	fn := c.writeSettingsFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(path, v)
+	}
+	return continueSettingsKind.Write(path, v)
 }
 
 // continueSettingsKind is auto-continue.json (D68); A2 wrote it without a
@@ -381,42 +483,57 @@ type continueSettingsFile struct {
 }
 
 func (c *continueEngine) updateSettings(plan *bool, limit *int, errs *bool) (continueSettings, error) {
-	c.errorClaims.Lock()
-	defer c.errorClaims.Unlock()
-	c.mu.Lock()
-	if err := c.loadSettingsLocked(); err != nil {
-		st := c.settings
-		c.mu.Unlock()
-		return st, err
-	}
-	// The engine takes the new settings only once they are on disk, so a
-	// failed write leaves it on what the file still says.
-	next := c.settings
-	if plan != nil {
-		next.Plan = *plan
-	}
-	if limit != nil {
-		next.PlanLimit = *limit
-	}
-	if errs != nil {
-		next.Errors = *errs
-	}
-	next = next.withDefaults()
-	err := c.saveSettingsLocked(next)
-	if err == nil {
-		c.settings = next
-	}
-	st := c.settings
-	c.mu.Unlock()
+	st, err := func() (continueSettings, error) {
+		c.errorClaims.Lock()
+		defer c.errorClaims.Unlock()
+
+		st, err := func() (continueSettings, error) {
+			c.settingsMu.Lock()
+			defer c.settingsMu.Unlock()
+			cur, err := c.ensureSettingsWithLock()
+			if err != nil {
+				return cur, err
+			}
+			// The engine takes the new settings only once they are on disk, so a
+			// failed write leaves it on what the file still says.
+			next := cur
+			if plan != nil {
+				next.Plan = *plan
+			}
+			if limit != nil {
+				next.PlanLimit = *limit
+			}
+			if errs != nil {
+				next.Errors = *errs
+			}
+			next = next.withDefaults()
+			if err := c.saveSettings(next); err != nil {
+				return cur, err
+			}
+			c.mu.Lock()
+			c.settings = next
+			c.loaded = true
+			c.mu.Unlock()
+			return next, nil
+		}()
+		if err != nil {
+			return st, err
+		}
+		c.reconcileRetries()
+		if !st.Errors {
+			if err := c.s.wakes.cancelContinues(); err != nil {
+				return st, err
+			}
+		}
+		return st, nil
+	}()
 	if err != nil {
 		return st, err
 	}
-	c.reconcileRetries()
 	if !st.Errors {
-		if err := c.s.wakes.cancelContinues(); err != nil {
-			return st, err
-		}
-	} else if c.hostedWake != nil {
+		c.tryCloseHostedLive()
+	}
+	if c.hostedWake != nil {
 		select {
 		case c.hostedWake <- struct{}{}:
 		default:
@@ -427,52 +544,189 @@ func (c *continueEngine) updateSettings(plan *bool, limit *int, errs *bool) (con
 
 // ---- per-run state ----
 
-func (c *continueEngine) loadStateLocked(run string) (*continueState, error) {
-	if st := c.states[run]; st != nil {
-		return st, nil
-	}
-	st := &continueState{}
-	if err := store.Read(run, continueStateFile, st); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	c.states[run] = st
-	return st, nil
+func cloneContinueState(st continueState) continueState {
+	st.PlanOverride = cloneBool(st.PlanOverride)
+	return st
 }
 
-func (c *continueEngine) saveLocked(run string, st *continueState) error {
-	return store.Write(run, continueStateFile, st)
+func (c *continueEngine) touchStateLocked(run string) {
+	if c.stateAccess == nil {
+		c.stateAccess = map[string]uint64{}
+	}
+	c.stateAccessSeq++
+	c.stateAccess[run] = c.stateAccessSeq
+}
+
+func (c *continueEngine) putStateLocked(run string, st continueState) {
+	if c.states == nil {
+		c.states = map[string]*continueState{}
+	}
+	cp := cloneContinueState(st)
+	c.states[run] = &cp
+	c.touchStateLocked(run)
+	for len(c.states) > maxContinueCachedStates {
+		var victim string
+		var minSeq uint64
+		found := false
+		for k := range c.states {
+			if k == run || c.retries[k] != nil {
+				continue
+			}
+			seq := c.stateAccess[k]
+			if !found || seq < minSeq || (seq == minSeq && k < victim) {
+				victim = k
+				minSeq = seq
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(c.states, victim)
+		delete(c.stateAccess, victim)
+	}
+}
+
+func (c *continueEngine) loadState(run string) (continueState, error) {
+	c.mu.Lock()
+	if cur := c.states[run]; cur != nil {
+		cp := cloneContinueState(*cur)
+		c.touchStateLocked(run)
+		c.mu.Unlock()
+		return cp, nil
+	}
+	c.mu.Unlock()
+
+	unlock := c.runLocks.lock(run)
+	defer unlock()
+
+	c.mu.Lock()
+	if cur := c.states[run]; cur != nil {
+		cp := cloneContinueState(*cur)
+		c.touchStateLocked(run)
+		c.mu.Unlock()
+		return cp, nil
+	}
+	dropped := false
+	if c.inFlight == nil {
+		c.inFlight = map[string]*bool{}
+	}
+	c.inFlight[run] = &dropped
+	readFn := c.readStateFn
+	c.mu.Unlock()
+
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			c.mu.Lock()
+			if c.inFlight[run] == &dropped {
+				delete(c.inFlight, run)
+			}
+			c.mu.Unlock()
+		}
+	}()
+
+	var st continueState
+	var err error
+	if readFn != nil {
+		err = readFn(run, continueStateFile, &st)
+	} else {
+		err = store.Read(run, continueStateFile, &st)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return continueState{}, err
+	}
+
+	c.mu.Lock()
+	if c.inFlight[run] == &dropped {
+		delete(c.inFlight, run)
+	}
+	cleaned = true
+	if !dropped && c.states[run] == nil {
+		c.putStateLocked(run, st)
+	}
+	c.mu.Unlock()
+	return cloneContinueState(st), nil
 }
 
 // stateFor returns a copy, safe to use after the engine lock is released.
 func (c *continueEngine) stateFor(run string) (continueState, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	st, err := c.loadStateLocked(run)
-	if err != nil {
-		return continueState{}, err
-	}
-	return *st, nil
+	return c.loadState(run)
 }
 
-// mutate applies fn under the engine lock and persists the result.
+// mutate applies fn under the run's lock, persists the result outside c.mu,
+// and publishes the updated snapshot on success.
 func (c *continueEngine) mutate(run string, fn func(*continueState)) (continueState, error) {
+	unlock := c.runLocks.lock(run)
+	defer unlock()
+
+	var base continueState
+	haveBase := false
+	dropped := false
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	st, err := c.loadStateLocked(run)
+	if cur := c.states[run]; cur != nil {
+		base = cloneContinueState(*cur)
+		haveBase = true
+	}
+	if c.inFlight == nil {
+		c.inFlight = map[string]*bool{}
+	}
+	c.inFlight[run] = &dropped
+	readFn := c.readStateFn
+	writeFn := c.writeStateFn
+	c.mu.Unlock()
+
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			c.mu.Lock()
+			if c.inFlight[run] == &dropped {
+				delete(c.inFlight, run)
+			}
+			c.mu.Unlock()
+		}
+	}()
+
+	if !haveBase {
+		var err error
+		if readFn != nil {
+			err = readFn(run, continueStateFile, &base)
+		} else {
+			err = store.Read(run, continueStateFile, &base)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return continueState{}, err
+		}
+	}
+
+	next := cloneContinueState(base)
+	fn(&next)
+	var err error
+	if writeFn != nil {
+		err = writeFn(run, continueStateFile, &next)
+	} else {
+		err = store.Write(run, continueStateFile, &next)
+	}
 	if err != nil {
-		return continueState{}, err
+		return cloneContinueState(next), err
 	}
-	fn(st)
-	if err := c.saveLocked(run, st); err != nil {
-		return *st, err
+
+	c.mu.Lock()
+	if c.inFlight[run] == &dropped {
+		delete(c.inFlight, run)
 	}
-	return *st, nil
+	cleaned = true
+	if !dropped {
+		c.putStateLocked(run, next)
+	}
+	c.mu.Unlock()
+	return cloneContinueState(next), nil
 }
 
 func (c *continueEngine) setOverride(run string, plan *bool, set bool) (continueState, error) {
 	st, err := c.mutate(run, func(st *continueState) {
 		if set {
-			st.PlanOverride = plan
+			st.PlanOverride = cloneBool(plan)
 		}
 	})
 	if err != nil {
@@ -480,11 +734,8 @@ func (c *continueEngine) setOverride(run string, plan *bool, set bool) (continue
 	}
 	// Turning this run's switch off also drops a deferred re-evaluation that
 	// was armed while it was on (a nil override may inherit a global off).
-	c.mu.Lock()
-	_ = c.loadSettingsLocked()
-	enabled := c.planEnabledLocked(&st)
-	c.mu.Unlock()
-	if !enabled {
+	settings, _ := c.ensureSettings()
+	if !planEnabled(settings, &st) {
 		c.cancelRetry(run)
 	}
 	return st, nil
@@ -494,42 +745,73 @@ func (c *continueEngine) setOverride(run string, plan *bool, set bool) (continue
 // off after the global setting changed.
 func (c *continueEngine) reconcileRetries() {
 	c.mu.Lock()
-	var runs []string
+	runs := make([]string, 0, len(c.retries))
 	for run := range c.retries {
-		if st, err := c.loadStateLocked(run); err == nil && !c.planEnabledLocked(st) && !c.settings.Errors {
-			runs = append(runs, run)
-		}
+		runs = append(runs, run)
 	}
 	c.mu.Unlock()
 	for _, run := range runs {
-		c.cancelRetry(run)
+		settings, _, enabled, settingsErr, stateErr := c.planCheck(run)
+		if settingsErr == nil && stateErr == nil && !enabled && !settings.Errors {
+			c.cancelRetry(run)
+		}
 	}
 }
 
 // ---- effective switch and view ----
 
-func (c *continueEngine) planEnabledLocked(st *continueState) bool {
+func planEnabled(settings continueSettings, st *continueState) bool {
 	if st != nil && st.PlanOverride != nil {
 		return *st.PlanOverride
 	}
-	return c.settings.Plan
+	return settings.Plan
 }
 
 // planCheck loads global settings, the run's persisted continuation state, and
-// the effective plan switch under a single lock acquisition.
+// the effective plan switch, using a single-lock in-memory fast path when warm.
 func (c *continueEngine) planCheck(run string) (settings continueSettings, st continueState, enabled bool, settingsErr, stateErr error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	settingsErr = c.loadSettingsLocked()
-	settings = c.settings
+	if c.loaded {
+		if cur := c.states[run]; cur != nil {
+			settings = c.settings
+			st = cloneContinueState(*cur)
+			c.touchStateLocked(run)
+			c.mu.Unlock()
+			return settings, st, planEnabled(settings, &st), nil, nil
+		}
+	}
+	c.mu.Unlock()
+
+	settings, settingsErr = c.ensureSettings()
 	if settingsErr != nil {
 		return settings, continueState{}, false, settingsErr, nil
 	}
-	loaded, err := c.loadStateLocked(run)
-	if err != nil {
-		return settings, continueState{}, false, nil, err
+	st, stateErr = c.loadState(run)
+	if stateErr != nil {
+		return settings, continueState{}, false, nil, stateErr
 	}
-	return settings, *loaded, c.planEnabledLocked(loaded), nil, nil
+	return settings, st, planEnabled(settings, &st), nil, nil
+}
+
+func buildContinueView(settings continueSettings, st *continueState) continueView {
+	plan := planContinueView{
+		Enabled:    planEnabled(settings, st),
+		Limit:      settings.PlanLimit,
+		Sent:       st.Plan.Sent,
+		NoProgress: st.Plan.NoProgress,
+		Status:     st.Plan.Status,
+		Reason:     st.Plan.Reason,
+		UpdatedAt:  st.Plan.UpdatedAt,
+		Override:   cloneBool(st.PlanOverride),
+	}
+	errs := errorContinueView{
+		Enabled:   settings.Errors,
+		Error:     st.Error.Error,
+		Status:    st.Error.Status,
+		Reason:    st.Error.Reason,
+		UpdatedAt: st.Error.UpdatedAt,
+	}
+	return continueView{Plan: plan, Error: errs}
 }
 
 // view returns the API state for a run. A corrupt per-run state file returns
@@ -537,13 +819,23 @@ func (c *continueEngine) planCheck(run string) (settings continueSettings, st co
 // the card ignores the error, the HTTP/control paths report it.
 func (c *continueEngine) view(run string) (continueView, error) {
 	c.mu.Lock()
-	if err := c.loadSettingsLocked(); err != nil {
+	if c.loaded {
+		if cur := c.states[run]; cur != nil {
+			settings := c.settings
+			st := cloneContinueState(*cur)
+			c.touchStateLocked(run)
+			c.mu.Unlock()
+			return buildContinueView(settings, &st), nil
+		}
+	}
+	c.mu.Unlock()
+
+	settings, err := c.ensureSettings()
+	if err != nil {
 		log.Printf("auto-continue settings: %v", err)
 	}
-	settings := c.settings
-	st, err := c.loadStateLocked(run)
+	st, err := c.loadState(run)
 	if err != nil {
-		c.mu.Unlock()
 		log.Printf("auto-continue state %s: %v", run, err)
 		limit := settings.PlanLimit
 		if limit <= 0 {
@@ -551,15 +843,7 @@ func (c *continueEngine) view(run string) (continueView, error) {
 		}
 		return continueView{Plan: planContinueView{Enabled: false, Limit: limit}, Error: errorContinueView{Enabled: settings.Errors}}, fmt.Errorf("读取自动续跑状态失败：%v；这个 run 的自动续跑已暂停，%s 保持原样；%s", err, continueStateFile, runContinueKind.RestoreHint(runFile(run, continueStateFile)))
 	}
-	plan := planContinueView{
-		Enabled: c.planEnabledLocked(st), Limit: settings.PlanLimit,
-		Sent: st.Plan.Sent, NoProgress: st.Plan.NoProgress, Status: st.Plan.Status,
-		Reason: st.Plan.Reason, UpdatedAt: st.Plan.UpdatedAt,
-		Override: cloneBool(st.PlanOverride),
-	}
-	errs := errorContinueView{Enabled: settings.Errors, Error: st.Error.Error, Status: st.Error.Status, Reason: st.Error.Reason, UpdatedAt: st.Error.UpdatedAt}
-	c.mu.Unlock()
-	return continueView{Plan: plan, Error: errs}, nil
+	return buildContinueView(settings, &st), nil
 }
 
 func cloneBool(p *bool) *bool {
@@ -757,6 +1041,10 @@ func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) 
 	if !info.Alive || v.State != state.Done || v.Interrupted {
 		return
 	}
+	if v.autoContinueHeld || v.Wakeup != nil {
+		c.cancelRetry(run)
+		return
+	}
 	settings, st, enabled, settingsErr, stateErr := c.planCheck(run)
 	if settingsErr != nil {
 		log.Printf("auto-continue settings: %v", settingsErr)
@@ -830,6 +1118,9 @@ func (c *continueEngine) handleDoneView(run string, info ptyd.Info, v teamView) 
 		return
 	}
 	res := c.sendContinue(run, v, resumeText(stopCause{Clock: c.s.userClock(doneAt, now), PlanLeft: plan.Total - plan.Done}))
+	if res.Reason == "duplicate" {
+		return
+	}
 	if res.Reason == "queued" {
 		// The user's own message goes first (AG-04). This stopped turn is
 		// not claimed and nothing is consumed: the turn the message starts
@@ -1013,7 +1304,7 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 	}
 	q.mu.Lock()
 	stoppedNow := q.heldNow()
-	why := userFirst(q, target{info: info, view: v.View, rev: v.Revision}, time.Now())
+	why := userFirst(q, target{info: info, view: v.View, evidenceAt: v.evidenceAt}, time.Now())
 	q.mu.Unlock()
 	c.s.queue.release(run, q)
 	if stoppedNow {
@@ -1023,20 +1314,28 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 		return resumeResult{Reason: "queued", Message: why}
 	}
 	e.mu.Lock()
+	if e.resuming {
+		e.mu.Unlock()
+		return resumeResult{Reason: "duplicate"}
+	}
 	if !e.marks.AutoResumeAt.IsZero() {
 		if wait := autoResumeWait - now.Sub(e.marks.AutoResumeAt); wait > 0 {
 			e.mu.Unlock()
 			return resumeResult{Reason: "cooldown", RetryAfterMS: wait.Milliseconds()}
 		}
 	}
-	if e.resuming || c.s.pageDraftHold(info.ID) != "" || !c.s.composerIdle(info.ID, e.manifest.Profile) {
+	if c.s.pageDraftHold(info.ID) != "" || !c.s.composerIdle(info.ID, e.manifest.Profile) {
 		e.mu.Unlock()
 		return resumeResult{Reason: "needs-you", Message: managedAutomaticInputUnavailable}
 	}
 	// The same writer as 「续跑」 (claimResume): Deliver needs mu.
 	e.resuming = true
 	e.mu.Unlock()
-	err = c.s.autoContinue(run, model.AutoInput{At: now.UTC(), Text: text, Reason: model.AutoPlanContinue}, func() error { return continueInput(c.s, run, text) })
+	if c.s.agents.stoppedDuringResume(e) {
+		err = errInterruptHeld{}
+	} else {
+		err = c.s.autoContinue(run, model.AutoInput{At: now.UTC(), Text: text, Reason: model.AutoPlanContinue}, func() error { return continueInput(c.s, run, text) })
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.resuming = false
@@ -1047,8 +1346,7 @@ func (c *continueEngine) sendContinue(run string, v teamView, text string) resum
 	case err != nil && (terminalGone(err) || errors.Is(err, errNoAgent)):
 		return resumeResult{Reason: "exited", Message: "终端已退出"}
 	case errors.As(err, &stopped):
-		// 「打断」 landed after the check above (BG411-01): Deliver saw it
-		// under the queue lock and wrote nothing.
+		// Persona Stop or 「打断」 landed during the checks. Nothing was typed.
 		return resumeResult{Reason: "held", Message: heldContinue}
 	case errors.As(err, &first):
 		return resumeResult{Reason: "queued", Message: first.msg}

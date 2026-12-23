@@ -25,10 +25,7 @@ const (
 	PairMaxFailures = 5  // wrong secrets one source address may try per code
 	PairMaxTotal    = 50 // wrong secrets from all addresses that void a code
 	codePrefix      = "argo1:"
-	// legacyCodePrefix is what a remote still running Argo 1.0.9 prints. A
-	// new Mac pairs with such a remote before it can push the upgrade (the
-	// pairing is what lets it connect at all), so parsing must read both;
-	// this is the only place that does.
+	// Argo 1.0.9 pairing codes still use the original prefix.
 	legacyCodePrefix = "loom1:"
 )
 
@@ -62,15 +59,19 @@ func normalizePairingHost(host string) (string, error) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return host, nil
 	}
-	if strings.IndexFunc(host, func(r rune) bool { return r > 127 }) < 0 {
-		return host, nil
+	if strings.IndexFunc(host, func(r rune) bool { return r > 127 }) >= 0 {
+		host = cases.Lower(language.Und).String(norm.NFC.String(host))
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return "", fmt.Errorf("配对主机名无效: %w", err)
+		}
+		host = ascii
 	}
-	host = cases.Lower(language.Und).String(norm.NFC.String(host))
-	ascii, err := idna.Lookup.ToASCII(host)
-	if err != nil {
-		return "", fmt.Errorf("配对主机名无效: %w", err)
+	// Issuing a new code would invalidate the previous one even for a bad host.
+	if !validConnectHost(host) {
+		return "", errors.New("配对主机名无效，请填写主机名或 IP 地址，不要包含协议或端口")
 	}
-	return ascii, nil
+	return host, nil
 }
 
 // ParseCode parses a pairing code. The last three fields have no colons, so

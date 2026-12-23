@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
 	"loom/internal/procid"
@@ -24,6 +23,8 @@ type hostedExpectation struct {
 	Origin terminalAgentIdentity `json:"origin"`
 	Native string                `json:"native"`
 }
+
+var errHostedIdentity = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
 
 func (e hostedExpectation) valid() bool {
 	return e.Origin.Valid() && e.Origin.Run == "" && (e.Origin.Engine == "claude" || e.Origin.Engine == "codex") && e.Native != ""
@@ -61,60 +62,52 @@ func nativeSource(path string) string {
 
 // Membership is established separately from liveness: lawful attempts whose
 // target has just disappeared still belong in the existing delivery receipts.
-func (s *Server) hostedRecord(wsID, engine, id string, selections ...sessions.Selection) (sessions.Session, error) {
+func (s *Server) hostedRecord(wsID, engine, id string, selections ...sessions.Selection) (sessions.Session, deliveryDestination, error) {
 	ws, err := s.workspaceOf(wsID)
 	if err != nil {
-		return sessions.Session{}, err
+		return sessions.Session{}, deliveryDestination{}, err
 	}
 	if engine != "claude" && engine != "codex" {
-		return sessions.Session{}, invalid("engine 只能是 claude 或 codex")
+		return sessions.Session{}, deliveryDestination{}, invalid("engine 只能是 claude 或 codex")
 	}
 	s.addProfileHomes()
 	sess, ok, err := s.sessions.Lookup(s.ctx, engine, id, selections...)
 	if err != nil {
-		return sess, err
+		return sess, deliveryDestination{}, err
 	}
 	if !ok || newSessionScope(ws).context(sess.CWD) == "" {
-		return sess, errHeld{"会话不在这个工作区，无法发送"}
+		return sess, deliveryDestination{}, errHeld{"会话不在这个工作区，无法发送"}
 	}
-	return sess, nil
+	d := deliveryDestination{Kind: "unavailable", WS: wsID, SessionSource: sessions.SessionSource(sess), Native: nativeSource(sess.Transcript)}
+	return sess, d, nil
 }
 
 // hostedSession rebinds a native conversation to its current same-user CLI.
 // Display labels and the sidebar's cached process observation grant no writes.
 func (s *Server) hostedSession(wsID, engine, id string, selections ...sessions.Selection) (sessions.Session, terminalAgentIdentity, deliveryDestination, error) {
-	sess, err := s.hostedRecord(wsID, engine, id, selections...)
+	sess, d, err := s.hostedRecord(wsID, engine, id, selections...)
 	if err != nil {
 		return sess, terminalAgentIdentity{}, deliveryDestination{}, err
 	}
-	origin, d, err := s.resolveHostedSession(wsID, sess)
+	origin, d, err := s.resolveHostedSession(sess, d, nil)
 	return sess, origin, d, err
 }
 
-func (s *Server) resolveHostedSession(wsID string, sess sessions.Session) (terminalAgentIdentity, deliveryDestination, error) {
+// A hard link in a second home shares a device/inode, while replacing
+// the selected file preserves its path. Both identities must agree.
+func (d deliveryDestination) binds(ms providers.ManualSession) bool {
+	return d.Native != "" && nativeSource(ms.Transcript) == d.Native && manualSessionSource(ms) == d.SessionSource
+}
+
+func (s *Server) resolveHostedSession(sess sessions.Session, d deliveryDestination, expected *hostedExpectation) (terminalAgentIdentity, deliveryDestination, error) {
 	var origin terminalAgentIdentity
 	var err error
-	d := deliveryDestination{Kind: "unavailable", WS: wsID}
 	engine, id := sess.Engine, sess.ID
 	// A native ID is scoped to its file/home. Another CLI may legitimately
 	// run a copy of that ID in a different home; it must never receive this
-	// workspace's input. Skip it while resolving the owner, before selecting
-	// any socket or pane.
-	owner, ok := s.sessions.SessionOwner(engine, id, func(pid int) bool {
-		p, ok := procid.Stat(pid)
-		if !ok {
-			return true
-		}
-		ms, ok := providers.BindManualSession(engine, []providers.ForegroundProcess{{PID: pid, PPID: p.PPID, Start: p.Start, Name: p.Name, Argv: procid.Args(pid)}})
-		if !ok || ms.ID != id {
-			return true
-		}
-		want, err := os.Stat(sess.Transcript)
-		if err != nil {
-			return true
-		}
-		actual, err := os.Stat(ms.Transcript)
-		return err != nil || !os.SameFile(want, actual)
+	// workspace's input. Require a unique binding before selecting a pane.
+	owner, _, ok := s.sessions.BoundSession(engine, func(ms providers.ManualSession) bool {
+		return ms.ID == id && d.binds(ms)
 	})
 	if !ok || owner.Where == providers.OwnerArgo || owner.Where == providers.OwnerArgoTerminal {
 		return origin, d, errWakeClosed
@@ -128,20 +121,19 @@ func (s *Server) resolveHostedSession(wsID string, sess sessions.Session) (termi
 		return origin, d, errWakeOrigin
 	}
 	origin = terminalAgentIdentity{Engine: engine, Session: id, PID: p.PID, Start: p.Start, Started: started.UTC()}
+	// Do not attribute a refusal to a replacement process or its pane.
+	if expected != nil && !expected.matches(origin, d) {
+		return terminalAgentIdentity{}, d, errHostedIdentity
+	}
 	env, ok := procid.Env(p.PID, p.Start, "TMUX", "TMUX_PANE", "STY")
 	if !ok {
 		return origin, d, errWakeOrigin
 	}
 	if env["TMUX"] != "" {
-		d, err = tmuxDestination(env)
-		if err != nil {
-			d = deliveryDestination{Kind: "unavailable"}
-		}
-		d.WS = wsID
+		var pane deliveryDestination
+		pane, err = tmuxDestination(env)
 		if err == nil {
-			d.Host = "tmux:" + d.Pane
-		}
-		if err == nil {
+			d.Kind, d.Socket, d.Pane = pane.Kind, pane.Socket, pane.Pane
 			var b []byte
 			b, err = tmuxCommand(s.ctx, d.Socket, "display-message", "-p", "-t", d.Pane, "#{session_name}:#{window_index}.#{pane_index}")
 			if err == nil {
@@ -149,16 +141,13 @@ func (s *Server) resolveHostedSession(wsID string, sess sessions.Session) (termi
 			}
 		}
 	} else if env["STY"] != "" {
-		d = deliveryDestination{Kind: "screen", WS: wsID, Host: "screen:" + env["STY"]}
+		d.Kind, d.Host = "screen", "screen:"+env["STY"]
 		err = errHeld{"screen 暂时无法可靠读取当前输入框，请在原终端里发送"}
 	} else {
 		err = errHeld{"这个会话的终端暂不支持发送，请在原终端里回答"}
 	}
-	if err == nil {
-		d.Native = nativeSource(sess.Transcript)
-		if d.Native == "" {
-			err = errWakeOrigin
-		}
+	if err == nil && nativeSource(sess.Transcript) != d.Native {
+		err = errWakeOrigin
 	}
 	return origin, d, err
 }
@@ -198,7 +187,7 @@ func (s *Server) hostedReady(sess sessions.Session, origin terminalAgentIdentity
 		if !settings.Errors {
 			return errHeld{"已关闭出错后自动续跑"}
 		}
-		if st.State != state.Error || lead.Status != model.Failed || !lead.Upstream || lead.Quota || !lead.StatusAt.Equal(body.errorAt) {
+		if st.State != state.Error || !terminalRetryable(&lead) || !lead.StatusAt.Equal(body.errorAt) {
 			return errHeld{"原上游错误已不再等待续跑"}
 		}
 	} else if st.State != state.Done || st.Interrupted || lead.Wakeup != nil || endsAsking(lead) != "" {
@@ -233,9 +222,18 @@ func (s *Server) lockHostedSubmit(key string) func() {
 	}
 }
 
-func (s *Server) requestHostedSession(r *http.Request) (sessions.Session, terminalAgentIdentity, deliveryDestination, error) {
+// A self-wake caller is bound to the source observed on its own process.
+// The native ID and workspace alone can be shared by another home.
+func (s *Server) requestHostedRecord(r *http.Request) (sessions.Session, deliveryDestination, error) {
 	q := r.URL.Query()
-	return s.hostedSession(q.Get("ws"), q.Get("engine"), r.PathValue("id"), sessions.Selection{Source: q.Get("source")})
+	source := q.Get("source")
+	if caller := cliCallerFrom(r.Context()).External; caller != nil {
+		if source != "" && source != caller.Source {
+			return sessions.Session{}, deliveryDestination{}, errHeld{"调用进程不属于这个会话"}
+		}
+		source = caller.Source
+	}
+	return s.hostedRecord(q.Get("ws"), q.Get("engine"), r.PathValue("id"), sessions.Selection{Source: source})
 }
 
 func (s *Server) sendHostedSession(w http.ResponseWriter, r *http.Request) {
@@ -261,20 +259,22 @@ func (s *Server) sendHostedSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("压缩命令只能是 /compact"))
 		return
 	}
-	engine, id, ws := r.URL.Query().Get("engine"), r.PathValue("id"), r.URL.Query().Get("ws")
 	if !body.Expected.valid() {
 		fail(w, invalid("缺少会话身份或原生来源，请重新打开这个会话"))
 		return
 	}
-	sess, err := s.hostedRecord(ws, engine, id, sessions.Selection{Source: r.URL.Query().Get("source")})
+	sess, d, err := s.requestHostedRecord(r)
 	if err != nil {
 		hostedFail(w, err)
 		return
 	}
-	origin, d, admission := s.resolveHostedSession(ws, sess)
-	if admission == nil && !body.Expected.matches(origin, d) {
-		admission = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
+	// Even a discarded receipt contains the message. Check the selected
+	// record before persisting anything, including when the CLI has exited.
+	if body.Expected.Origin.Engine != sess.Engine || body.Expected.Origin.Session != sess.ID || body.Expected.Native != d.Native {
+		hostedFail(w, errHostedIdentity)
+		return
 	}
+	origin, d, admission := s.resolveHostedSession(sess, d, &body.Expected)
 	if body.Source == "" {
 		body.Source = "reply"
 	}
@@ -333,18 +333,13 @@ func (h *terminalWakes) sendHosted(sess sessions.Session, d deliveryDestination,
 }
 
 func (s *Server) hostedWakes(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	sess, d, err := s.requestHostedRecord(r)
 	if err != nil {
-		fail(w, err)
+		hostedFail(w, err)
 		return
 	}
-	engine, id := r.URL.Query().Get("engine"), r.PathValue("id")
-	sess, ok, err := s.sessions.Lookup(r.Context(), engine, id)
-	if err != nil || !ok || newSessionScope(ws).context(sess.CWD) == "" {
-		hostedFail(w, errHeld{"会话不在这个工作区，无法读取发送记录"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": s.wakes.list(externalRun(engine, id))})
+	items := s.wakes.listAt(externalRun(sess.Engine, sess.ID), d)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) postHostedWake(w http.ResponseWriter, r *http.Request) {
@@ -365,10 +360,12 @@ func (s *Server) postHostedWake(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("缺少会话身份或原生来源，请重新打开这个会话"))
 		return
 	}
-	_, origin, d, err := s.requestHostedSession(r)
-	if err == nil && !body.Expected.matches(origin, d) {
-		err = errHeld{"会话身份或原生来源已变化，请重新打开这个会话"}
+	sess, d, err := s.requestHostedRecord(r)
+	if err != nil {
+		hostedFail(w, err)
+		return
 	}
+	origin, d, err := s.resolveHostedSession(sess, d, &body.Expected)
 	if err == nil {
 		if peer := cliCallerFrom(r.Context()).Peer; peer > 0 {
 			caller := s.externalPeer(peer)
@@ -397,18 +394,16 @@ func (s *Server) postHostedWake(w http.ResponseWriter, r *http.Request) {
 func (s *Server) cancelHostedWake(w http.ResponseWriter, r *http.Request) {
 	// Cancellation must still work after the CLI exits; only native workspace
 	// membership is needed here, not a live terminal destination.
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
+	sess, d, err := s.requestHostedRecord(r)
 	if err != nil {
-		fail(w, err)
+		hostedFail(w, err)
 		return
 	}
-	engine, id := r.URL.Query().Get("engine"), r.PathValue("id")
-	sess, ok, err := s.sessions.Lookup(r.Context(), engine, id)
-	if err != nil || !ok || newSessionScope(ws).context(sess.CWD) == "" {
-		hostedFail(w, errHeld{"会话不在这个工作区，无法取消"})
-		return
-	}
-	if err := s.wakes.cancel(externalRun(engine, id), r.PathValue("wake")); err != nil {
+	if err := s.wakes.cancelAt(externalRun(sess.Engine, sess.ID), r.PathValue("wake"), d); err != nil {
+		if errors.Is(err, errNoItem) {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
 		queueFail(w, err)
 		return
 	}
@@ -421,11 +416,12 @@ type hostedCaller struct {
 	Engine    string            `json:"engine"`
 	Session   string            `json:"session"`
 	Workspace string            `json:"workspace"`
+	Source    string            `json:"source"`
 	Expected  hostedExpectation `json:"expected"`
 }
 
 func (s *Server) externalPeer(peer int) *hostedCaller {
-	if peer <= 0 {
+	if s == nil || s.WS == nil || peer <= 0 {
 		return nil
 	}
 	distances := processAncestorDistances(peer)
@@ -434,7 +430,6 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 		ancestors = append(ancestors, pid)
 	}
 	sort.Slice(ancestors, func(i, j int) bool { return distances[ancestors[i]] < distances[ancestors[j]] })
-	s.addProfileHomes()
 	workspaces, err := s.WS.List()
 	if err != nil {
 		return nil
@@ -452,19 +447,37 @@ func (s *Server) externalPeer(peer int) *hostedCaller {
 			continue
 		}
 		ms, ok := providers.BindManualSession(engine, fg)
+		if ok && ms.Binding == "new-transcript" {
+			s.addProfileHomes()
+			_, ms, ok = s.sessions.BoundSession(engine, func(m providers.ManualSession) bool {
+				return m.PID == pid && m.ProcessStart == p.Start
+			})
+		}
 		if !ok {
 			continue
 		}
+		selection := sessions.Selection{Source: manualSessionSource(ms)}
 		for _, ws := range workspaces {
 			if newSessionScope(ws).context(ms.CWD) == "" {
 				continue
 			}
-			_, origin, d, err := s.hostedSession(ws.ID, ms.Engine, ms.ID)
-			if err == nil && d.Kind == "tmux" && origin.PID == pid && origin.Start == p.Start && d.Native == nativeSource(ms.Transcript) {
-				return &hostedCaller{Engine: ms.Engine, Session: ms.ID, Workspace: ws.ID, Expected: hostedExpectation{Origin: origin, Native: d.Native}}
+			_, origin, d, err := s.hostedSession(ws.ID, ms.Engine, ms.ID, selection)
+			if err == nil && d.Kind == "tmux" && origin.PID == pid && origin.Start == p.Start && d.binds(ms) {
+				return &hostedCaller{Engine: ms.Engine, Session: ms.ID, Workspace: ws.ID, Source: d.SessionSource, Expected: hostedExpectation{Origin: origin, Native: d.Native}}
 			}
 		}
 		return nil
 	}
 	return nil
+}
+
+// ExternalPeerWorkspace resolves a live external hosted Agent peer (e.g. a
+// Claude Code or Codex CLI running in local tmux) to its verified workspace ID.
+// Non-hosted peers return ("", false).
+func (s *Server) ExternalPeerWorkspace(peer int) (string, bool) {
+	ext := s.externalPeer(peer)
+	if ext == nil {
+		return "", false
+	}
+	return ext.Workspace, true
 }

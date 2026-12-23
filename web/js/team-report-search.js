@@ -28,6 +28,7 @@ export class TeamReportSearch {
     this.closed = true; this.cancel(); this.off.forEach((off) => off());
     if (this.pane.teamReportSearch === this) this.pane.teamReportSearch = null;
     this.pane.teamSearchComposing = false;
+    this.pane.reportControl.reset();
   }
   changed() {
     this.cancel(); this.rows = []; this.data = null; this.error = '';
@@ -36,11 +37,11 @@ export class TeamReportSearch {
     if (!this.current()) return;
     this.cancel();
     const query = this.query.trim(), history = this.history;
-    if (!query) { this.changed(); this.pane.renderSummary(); return; }
+    if (!query) { this.changed(); this.update(); return; }
     const seq = this.seq, controller = this.abort = new AbortController();
     this.loading = true; this.error = '';
     if (!offset) { this.rows = []; this.data = null; }
-    this.pane.renderSummary();
+    this.update();
     try {
       const data = await apiFor(this.hostID).teamReportSearch(this.run, this.wsID, query,
         { history, offset, signal: controller.signal });
@@ -57,27 +58,30 @@ export class TeamReportSearch {
       this.error = '搜索失败：' + errorLine(e);
     } finally {
       if (this.current() && seq === this.seq) {
-        this.loading = false; this.abort = null; this.pane.renderSummary();
+        this.loading = false; this.abort = null; this.update();
       }
     }
   }
   input() {
     const change = (e) => {
       this.query = e.currentTarget.value; this.changed();
-      if (!this.pane.teamSearchComposing && !e.isComposing) this.pane.renderSummary();
+      if (!this.pane.teamSearchComposing && !e.isComposing) this.update();
     };
     return h('input.text.team-search', { key: 'team-report-query', type: 'search', value: this.query, maxlength: '200',
-      placeholder: '结论词或文件路径，按 Enter 搜索', 'aria-label': '搜索团队汇报与文件', dataset: { key: 'team-report-query' },
+      placeholder: '结论词或文件路径，按 Enter 搜索', 'aria-label': '搜索团队汇报与文件', dataset: { key: 'team-report-query', localEscape: '1' },
       oninput: change, oncompositionstart: () => { this.pane.teamSearchComposing = true; },
       oncompositionend: (e) => { this.pane.teamSearchComposing = false; change(e); },
       onkeydown: (e) => {
         if (e.isComposing || e.keyCode === 229 || this.pane.teamSearchComposing) return;
         if (e.key === 'Enter') { e.preventDefault(); this.search(); }
         else if (e.key === 'Escape') {
-          e.preventDefault(); this.close(); this.pane.renderSummary();
-          this.pane.body.querySelector('[data-key="team-search"]')?.focus();
+          e.preventDefault(); e.stopPropagation(); this.close();
+          this.pane.reportControl.toggle.focus();
         }
       } });
+  }
+  update() {
+    if (this.current()) this.pane.reportControl.results.replaceChildren(this.render(this.pane.ctx));
   }
   render(ctx) {
     const c = this.data?.coverage;
@@ -94,7 +98,7 @@ export class TeamReportSearch {
       h('div.team-report-actions', h('button.btn.sm', { type: 'button', onclick: () => this.search() }, '搜索'),
         h('label', h('input', { type: 'checkbox', checked: this.history, dataset: { key: 'team-report-history' },
           onchange: (e) => { this.history = e.currentTarget.checked; this.changed(); this.search(); } }), ' 包括历史轮次'),
-        this.loading ? h('button.btn.sm', { type: 'button', onclick: () => { this.cancel(); this.error = '搜索已取消'; this.pane.renderSummary(); } }, '取消搜索') : null),
+        this.loading ? h('button.btn.sm', { type: 'button', onclick: () => { this.cancel(); this.error = '搜索已取消'; this.update(); } }, '取消搜索') : null),
       h('p.team-note', '仅查已接收的结论、报告与产物路径、改动路径；按字面子串匹配，忽略大小写。'),
       h('p.team-note', { role: 'status', 'aria-live': 'polite', dataset: { key: 'team-report-status' } },
         this.loading ? '正在搜索…' : this.error || (this.data ? count + coverage : '输入结论词或文件路径后搜索。')),
@@ -123,4 +127,34 @@ export class TeamReportSearch {
       onclick: () => this.search(this.data.next) }, '更多结果'));
     return box;
   }
+}
+
+// Keep this input out of the summary morph. Only the user starts a search,
+// and a feed refresh must leave both its selection and IME composition alone.
+export function reportControl(pane) {
+  const results = h('div');
+  const toggle = h('button.btn.sm', { type: 'button', dataset: { key: 'team-report-mode' }, onclick() {
+    if (pane.teamReportSearch) {
+      pane.teamReportSearch.close();
+      toggle.focus();
+      return;
+    }
+    const search = pane.teamReportSearch = new TeamReportSearch(pane);
+    const input = search.input();
+    toggle.textContent = '收起';
+    toggle.setAttribute('aria-expanded', 'true');
+    row.replaceChildren(input, toggle);
+    search.update();
+    input.focus();
+  } });
+  const row = h('div.team-report-actions');
+  const el = h('div.session-reports', { dataset: { draft: 'off' } }, row, results);
+  function reset() {
+    toggle.textContent = '查找汇报与文件';
+    toggle.setAttribute('aria-expanded', 'false');
+    row.replaceChildren(toggle);
+    results.replaceChildren();
+  }
+  reset();
+  return { el, toggle, results, reset };
 }

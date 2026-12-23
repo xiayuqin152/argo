@@ -64,6 +64,12 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 		return PingResult{}, err
 	}
 	res := PingResult{CLI: p.Name}
+	if p.NativeHome != "" {
+		p.NativeHome, _, err = taskHome(p)
+		if err != nil {
+			return res, err
+		}
+	}
 	dir, err := os.MkdirTemp("", "loom-ping-")
 	if err != nil {
 		return res, err
@@ -75,7 +81,11 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 	case "claude":
 		args = append(args, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk", "--no-session-persistence", "--tools", "")
 	case "codex":
-		args = append(args, "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-C", dir, "-o", output, "-")
+		cliOutput, err := codexLastMessagePath(output)
+		if err != nil {
+			return res, err
+		}
+		args = append(args, "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-C", dir, "-o", cliOutput, "-")
 	default:
 		return res, fmt.Errorf("%s (engine %s) is not a Claude or Codex CLI", p.Name, p.Engine)
 	}
@@ -84,7 +94,8 @@ func PingCLI(ctx context.Context, cli string) (PingResult, error) {
 	stream := &pingStream{engine: p.Engine, stop: stop}
 	var cmd *exec.Cmd
 	if p.Alias {
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
+		argv := LoginShellCommand(append([]string{p.Command}, args...), TaskProfileEnvironment(nil, p)...)
+		argv = headlessAliasCommand(argv, dir, "")
 		cmd = exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	} else {
 		command, err := Executable(p)

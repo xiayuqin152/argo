@@ -130,7 +130,9 @@ func TestCodexContextDoesNotReachNativeFork(t *testing.T) {
 	if err := store.Create(source); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Write(source.ID, "binding.json", Binding{SessionID: "source-session", Transcript: filepath.Join(source.NativeHome, "sessions", "rollout-source-session.jsonl")}); err != nil {
+	path := filepath.Join(source.NativeHome, "sessions", "rollout-source-session.jsonl")
+	writeLines(t, path, codexMeta("source-session", "", ""))
+	if err := store.Write(source.ID, "binding.json", Binding{SessionID: "source-session", Transcript: path}); err != nil {
 		t.Fatal(err)
 	}
 	fork, err := ForkManifest(source)

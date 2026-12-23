@@ -1478,3 +1478,204 @@ func TestSiblingPreToolUsePreservesParallelPermissionsAndWorkerPrompts(t *testin
 		t.Fatalf("standalone worker_permission_prompt wiped by lead PreToolUse: %+v", s4.Agents[0].Ask)
 	}
 }
+
+func TestSettleBeforeLaunchClearsPreLaunchPermission(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	launched := base.Add(10 * time.Second)
+	snap := model.Snapshot{
+		Agents: []model.Agent{
+			{
+				ID:         "root",
+				Status:     model.Waiting,
+				StatusAt:   base.Add(5 * time.Second),
+				Ask:        &model.Ask{Kind: "question", Text: "old q", At: base.Add(4 * time.Second)},
+				Permission: &model.Ask{Kind: "permission", Text: "old perm", At: base.Add(5 * time.Second)},
+			},
+			{
+				ID:         "post-launch",
+				ParentID:   "root",
+				Status:     model.Waiting,
+				StatusAt:   launched.Add(time.Second),
+				Ask:        &model.Ask{Kind: "question", Text: "new q", At: launched.Add(time.Second)},
+				Permission: &model.Ask{Kind: "permission", Text: "new perm", At: launched.Add(2 * time.Second)},
+			},
+			{
+				ID:         "runner",
+				ParentID:   "root",
+				Kind:       "task:claude",
+				Status:     model.Waiting,
+				StatusAt:   base.Add(5 * time.Second),
+				Permission: &model.Ask{Kind: "permission", Text: "runner perm", At: base.Add(5 * time.Second)},
+			},
+		},
+	}
+	settleBeforeLaunch(&snap, launched)
+	if snap.Agents[0].Ask != nil || snap.Agents[0].Permission != nil {
+		t.Fatalf("pre-launch Ask/Permission not cleared: ask=%+v perm=%+v", snap.Agents[0].Ask, snap.Agents[0].Permission)
+	}
+	if snap.Agents[1].Ask == nil || snap.Agents[1].Permission == nil {
+		t.Fatalf("post-launch Ask/Permission cleared prematurely: ask=%+v perm=%+v", snap.Agents[1].Ask, snap.Agents[1].Permission)
+	}
+	if snap.Agents[2].Permission == nil {
+		t.Fatalf("OwnsRunner Permission cleared by lead relaunch: %+v", snap.Agents[2].Permission)
+	}
+}
+
+func TestLeadLifecycleHooksClearSubagentAsksAndBoundWorkerPermissionPrompt(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+	runParity := func(t *testing.T, name string, evs []HookEvent, makeSnap func() model.Snapshot, openCalls map[string]map[string]bool) model.Snapshot {
+		t.Helper()
+		m := hookRun(t, "perm-clean-"+name)
+		writeHookEvents(t, m, evs...)
+		sCompact := makeSnap()
+		readHooksWith(m, &sCompact, &hookLog{compactOnly: true}, openCalls)
+		sFull := makeSnap()
+		readHooksWith(m, &sFull, &hookLog{replayUnordered: true}, openCalls)
+		if !reflect.DeepEqual(sCompact, sFull) {
+			t.Fatalf("%s: compactOnly diverged from full replay:\ncompact=%+v\nfull=%+v", name, sCompact.Agents, sFull.Agents)
+		}
+		return sCompact
+	}
+
+	// 1. Lead SessionStart (startup/resume/clear/fork), UserPromptSubmit, Stop,
+	//    and StopFailure clear pre-existing non-runner subagent asks & perms,
+	//    while preserving detached OwnsRunner entries and post-barrier asks.
+	leadEvents := []struct {
+		name string
+		ev   HookEvent
+	}{
+		{"sessionstart-startup", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "startup"}},
+		{"sessionstart-resume", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "resume"}},
+		{"sessionstart-clear", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "clear"}},
+		{"sessionstart-fork", HookEvent{Received: at(10), Event: "SessionStart", SessionID: "root", Source: "fork"}},
+		{"userpromptsubmit", HookEvent{Received: at(10), Event: "UserPromptSubmit", SessionID: "root"}},
+		{"stop", HookEvent{Received: at(10), Event: "Stop", SessionID: "root"}},
+		{"stopfailure", HookEvent{Received: at(10), Event: "StopFailure", SessionID: "root", Error: "rate_limit"}},
+	}
+	for _, tc := range leadEvents {
+		t.Run(tc.name, func(t *testing.T) {
+			makeSnap := func() model.Snapshot {
+				return model.Snapshot{Agents: []model.Agent{
+					{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base},
+					{ID: "sub-q", ParentID: "root", Kind: "worker", Status: model.Waiting, StatusAt: base,
+						Ask: &model.Ask{ID: "sq1", Kind: "question", Text: "Sub q?", At: at(1)}},
+					{ID: "task:detached", ParentID: "root", Kind: "task:claude", Status: model.Active, StatusAt: base},
+				}}
+			}
+			evs := []HookEvent{
+				{Received: at(1), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+				{Received: at(2), Event: "PermissionRequest", SessionID: "root", AgentID: "sub1", Tool: "Bash", Message: "sub1 bash"},
+				// Side permission in perms["sub-q"] beside sub-q's transcript question.
+				{Received: at(3), Event: "PermissionRequest", SessionID: "root", AgentID: "sub-q", Tool: "Bash", Message: "sub-q side bash"},
+				// Detached runner permission must NOT be wiped by lead turn barrier.
+				{Received: at(4), Event: "PermissionRequest", SessionID: "root", AgentID: "task:detached", Tool: "Bash", Message: "runner bash"},
+				tc.ev,
+			}
+			got := runParity(t, tc.name, evs, makeSnap, nil)
+			if sub1 := agentByID(&got, "sub1"); sub1 == nil || sub1.Ask != nil {
+				t.Fatalf("%s did not clear sub1 ask: %+v", tc.name, sub1)
+			}
+			if subQ := agentByID(&got, "sub-q"); subQ == nil || subQ.Permission != nil {
+				t.Fatalf("%s did not clear sub-q side perm: %+v", tc.name, subQ)
+			}
+			if runner := agentByID(&got, "task:detached"); runner == nil || runner.Ask == nil || runner.Ask.Text != "runner bash" {
+				t.Fatalf("%s cleared detached OwnsRunner ask: %+v", tc.name, runner)
+			}
+		})
+	}
+
+	// 2. worker_permission_prompt is bounded across subsequent tool/subagent transitions.
+	t.Run("worker-perm-cleared-after-max-pretools", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		// 2 quick PreToolUse calls preserve it; 3rd clears it.
+		evs2 := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(3), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r1"},
+			{Received: at(4), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r2"},
+		}
+		got2 := runParity(t, "wp-2", evs2, makeSnap, nil)
+		if got2.Agents[0].Ask == nil || got2.Agents[0].Ask.Text != "Worker needs Bash" {
+			t.Fatalf("2 quick PreToolUse cleared worker_permission_prompt prematurely: %+v", got2.Agents[0].Ask)
+		}
+		evs3 := append(evs2, HookEvent{Received: at(5), Event: "PreToolUse", SessionID: "root", Tool: "Edit", ToolUseID: "e1"})
+		got3 := runParity(t, "wp-3", evs3, makeSnap, nil)
+		if got3.Agents[0].Ask != nil {
+			t.Fatalf("3rd PreToolUse did not clear worker_permission_prompt: %+v", got3.Agents[0].Ask)
+		}
+	})
+
+	t.Run("worker-perm-cleared-past-time-window", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		evs := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(2).Add(workerPermPreToolWindow + time.Second), Event: "PreToolUse", SessionID: "root", Tool: "Read", ToolUseID: "r-late"},
+		}
+		got := runParity(t, "wp-late", evs, makeSnap, nil)
+		if got.Agents[0].Ask != nil {
+			t.Fatalf("late PreToolUse did not clear worker_permission_prompt: %+v", got.Agents[0].Ask)
+		}
+	})
+
+	t.Run("worker-perm-cleared-on-last-subagent-stop-and-agent-posttool", func(t *testing.T) {
+		makeSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base}}}
+		}
+		// While sub2 is still active, sub1 stopping keeps worker_permission_prompt;
+		// once sub2 also stops, worker_permission_prompt clears.
+		evsPartial := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "SubagentStart", SessionID: "root", AgentID: "sub1", AgentType: "worker"},
+			{Received: at(3), Event: "SubagentStart", SessionID: "root", AgentID: "sub2", AgentType: "worker"},
+			{Received: at(4), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(5), Event: "SubagentStop", SessionID: "root", AgentID: "sub1"},
+		}
+		gotPartial := runParity(t, "wp-sub-partial", evsPartial, makeSnap, nil)
+		if gotPartial.Agents[0].Ask == nil {
+			t.Fatalf("worker_permission_prompt cleared while another subagent is still active")
+		}
+		evsAll := append(evsPartial, HookEvent{Received: at(6), Event: "SubagentStop", SessionID: "root", AgentID: "sub2"})
+		gotAll := runParity(t, "wp-sub-all", evsAll, makeSnap, nil)
+		if gotAll.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt survived last SubagentStop: %+v", gotAll.Agents[0].Ask)
+		}
+
+		// PostToolUse(Agent) with no remaining open Agent/Task tool clears worker_permission_prompt.
+		evsAgent := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+			{Received: at(3), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+			{Received: at(4), Event: "PostToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+		}
+		gotAgent := runParity(t, "wp-agent-post", evsAgent, makeSnap, nil)
+		if gotAgent.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt survived PostToolUse(Agent): %+v", gotAgent.Agents[0].Ask)
+		}
+
+		// Native transcript advancing past worker_permission_prompt supersedes it even
+		// if the lead's long-lived Agent tool is still in openCalls.
+		makeSeenSnap := func() model.Snapshot {
+			return model.Snapshot{Agents: []model.Agent{{ID: "root", Kind: "claude", Status: model.Active, StatusAt: base, Seen: at(10)}}}
+		}
+		evsOpenAgent := []HookEvent{
+			{Received: at(1), Event: "UserPromptSubmit", SessionID: "root"},
+			{Received: at(2), Event: "PreToolUse", SessionID: "root", Tool: "Agent", ToolUseID: "ag1"},
+			{Received: at(3), Event: "Notification", SessionID: "root", NotificationType: "worker_permission_prompt", Message: "Worker needs Bash"},
+		}
+		gotSeen := runParity(t, "wp-native-seen", evsOpenAgent, makeSeenSnap, map[string]map[string]bool{"": {"ag1": true}})
+		if gotSeen.Agents[0].Ask != nil {
+			t.Fatalf("worker_permission_prompt hijacked Agent callID and resisted newer native Seen: %+v", gotSeen.Agents[0].Ask)
+		}
+	})
+}

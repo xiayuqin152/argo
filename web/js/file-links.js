@@ -10,17 +10,35 @@ import { inNativeShell } from './bridge.js';
 import { contextExists, contextRoots } from './contexts.js';
 import { resolveTermPath } from './linkage.js';
 import { isImage, previewKind, previewsPath, fileURL } from './images-model.js';
-import { previewArtifact } from './images.js';
 import { navigationIntent } from './navigation.js';
 
-// pathRoute is where a click on file goes: 'preview' when the artifact viewer
-// can read it, else 'code' when it exists ('dir' for a directory), else null
-// (not a link). Markdown
-// previews inside VS Code, so it only has to exist; a table or log is read
-// by range through /api/download (FT3-04). Positive answers live 15 s; null
-// results are never negative-cached so newly created files open immediately.
+// Folder, document preview and source links share the reader. Cache hits
+// briefly, but let a new file become clickable as soon as it exists.
 const routes = new Map();
 const lastStatStatus = new Map();
+function pruneRoutes(now = Date.now()) {
+  if (routes.size <= 512) return;
+  for (const [k, v] of routes) if (now - v.at >= 15000) routes.delete(k);
+  if (routes.size > 1024) routes.clear();
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts-removed', (ids = []) => {
+    if (!Array.isArray(ids) || !ids.length) return;
+    const set = new Set(ids);
+    for (const k of [...routes.keys()]) {
+      try { if (set.has(JSON.parse(k)[0])) routes.delete(k); } catch {}
+    }
+  });
+  bus.on('terminal-disposed', ({ hostID, id, closed = false } = {}) => {
+    if (!closed || !id) return;
+    for (const k of [...routes.keys()]) {
+      try {
+        const parsed = JSON.parse(k);
+        if (parsed[3] === id && (!hostID || parsed[0] === hostID)) routes.delete(k);
+      } catch {}
+    }
+  });
+}
 function noteStatStatus(key, status) {
   if (lastStatStatus.size >= 128 && !lastStatStatus.has(key)) lastStatStatus.clear();
   lastStatStatus.set(key, status);
@@ -106,6 +124,7 @@ export function pathRoute(file) {
     }
     return route;
   });
+  pruneRoutes();
   routes.set(key, { p, at: Date.now() });
   return p;
 }
@@ -117,6 +136,7 @@ export function pathRoute(file) {
 const STATS_MAX = 64; // loomd's maxStatPaths
 export function pathRoutes(files) {
   const now = Date.now();
+  pruneRoutes(now);
   const out = files.map(() => Promise.resolve(null));
   const batch = new Map(); // ws -> [{i, key, path, preview, file}]
   files.forEach((file, i) => {
@@ -155,7 +175,7 @@ export function pathRoutes(files) {
   return Promise.all(out);
 }
 
-export async function openLocalPath(file, { intent = navigationIntent() } = {}) {
+export async function openLocalPath(file, { intent = navigationIntent(), pin = false } = {}) {
   try {
     if (!intent() || !file || typeof file !== 'object') return;
     const source = { hostID: file.hostID || activeHostID(), ws: file.ws, ctx: file.ctx };
@@ -183,7 +203,7 @@ export async function openLocalPath(file, { intent = navigationIntent() } = {}) 
         }
       }
     }
-    if (route === 'preview' || route === 'code') (await import('./file-view.js')).openFileView(targetFile, { intent });
+    if (route === 'preview' || route === 'code') (await import('./file-view.js')).openFileView(targetFile, { intent, pin });
     else if (route === 'dir') {
       // The file explorer browses the current scope; file panes accept their source context.
       if (source.hostID !== activeHostID() || source.ws !== app.wsId || source.ctx !== app.ui.ctx || !contextExists(app.ws, source.ctx)) throw new Error('请先切回文件夹所在的主机、工作区和上下文');

@@ -18,7 +18,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("POST /api/dependencies/{name}/retry", s.retryDependency)
+	mux.HandleFunc("POST /api/dependencies/rg/retry", s.retryRGInstall)
 
 	// Managed device-bridge tools (R9): status + in-settings self-update.
 	mux.HandleFunc("GET /api/device-tools", s.handleDeviceTools)
@@ -28,8 +28,9 @@ func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/runtime/herdr-core/update", s.handleRuntimeHerdrCoreUpdate)
 
 	mux.HandleFunc("GET /api/browse", s.browse)
-	s.registerNetwork(mux) // U132: dev-machine proxy settings
-	s.registerRedact(mux)  // FT119-01: page text for an Agent, masked like outbound text
+	s.registerNetwork(mux)                 // U132: dev-machine proxy settings
+	s.registerReplySuggestionSettings(mux) // global reply suggestion settings (UI-only)
+	s.registerRedact(mux)                  // FT119-01: page text for an Agent, masked like outbound text
 	// 性能诊断: the page's own 20 s sample, stored under <state>/diag.
 	s.registerPerfDiag(mux)
 
@@ -37,7 +38,6 @@ func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/storage/{id}/clean", s.cleanStorage) // the module's own expiry sweep
 	mux.HandleFunc("GET /api/app/latest", s.appLatest)
 	mux.HandleFunc("GET /api/app/download", s.appDownload)
-	mux.HandleFunc("POST /api/app/publish", s.appPublish)
 
 	s.registerQuickCommands(mux)  // v1.29
 	s.registerConfigTransfer(mux) // FT28-01 导出配置 / 导入配置
@@ -115,8 +115,12 @@ func (s *Server) registerFileAndGitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/redact/spans", s.redactSpans)
 	mux.HandleFunc("GET /api/files/writer", s.FileWriter) // FT85-01
 	mux.HandleFunc("GET /api/files/tree", s.fileTree)
-	mux.HandleFunc("GET /api/files/content", s.markdownContent)
-	mux.HandleFunc("PUT /api/files/content", s.saveMarkdownContent)
+	markdown := fileEditor{server: s, markdownOnly: true}
+	text := fileEditor{server: s}
+	mux.HandleFunc("GET /api/files/content", markdown.content)
+	mux.HandleFunc("PUT /api/files/content", markdown.save)
+	mux.HandleFunc("GET /api/files/text", text.content)
+	mux.HandleFunc("PUT /api/files/text", text.save)
 	mux.HandleFunc("GET /api/files/mermaid.js", s.markdownMermaid)
 	mux.HandleFunc("GET /api/files/search", s.fileSearch)
 	mux.HandleFunc("GET /api/git/status", s.gitStatus)
@@ -130,6 +134,9 @@ func (s *Server) registerFileAndGitRoutes(mux *http.ServeMux) {
 	s.registerWorktrees(mux) // v1.44: list/remove/prune Git worktrees of a Project
 
 	mux.HandleFunc("GET /api/index/status", s.indexStatus)
+	mux.HandleFunc("GET /api/index/symbols", s.indexNavigation(s.indexSymbols))
+	mux.HandleFunc("POST /api/index/outline", s.indexNavigation(s.indexOutline))
+	mux.HandleFunc("POST /api/index/definition", s.indexNavigation(s.indexDefinition))
 
 	mux.HandleFunc("POST /api/upload", s.upload)
 	mux.HandleFunc("GET /api/download", s.download)
@@ -148,10 +155,13 @@ func (s *Server) registerTerminalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/terminals/{id}/chat/navigation", s.terminalChatNavigation)
 	mux.HandleFunc("GET /api/terminals/{id}/chat/image", s.terminalChatImage)
 	mux.HandleFunc("GET /api/terminals/{id}/chat/models", s.terminalChatModels)
-	mux.HandleFunc("POST /api/terminals/{id}/model", s.terminalModel)
-	mux.HandleFunc("POST /api/terminals/{id}/cancel-dialog", s.cancelTerminalDialog)
+	mux.HandleFunc("POST /api/terminals/{id}/model", s.idempotent(s.terminalModel))
+	mux.HandleFunc("GET /api/terminals/{id}/dialog", s.terminalDialog)
+	mux.HandleFunc("POST /api/terminals/{id}/dialog", s.idempotent(s.answerTerminalDialog))
+	mux.HandleFunc("GET /api/terminals/{id}/suggestion", s.terminalSuggestion)
+	mux.HandleFunc("POST /api/terminals/{id}/cancel-dialog", s.idempotent(s.cancelTerminalDialog))
 	mux.HandleFunc("GET /api/terminals/{id}/user-turns", s.terminalUserTurns)
-	mux.HandleFunc("POST /api/terminals/{id}/interrupt", s.interruptTerminal)
+	mux.HandleFunc("POST /api/terminals/{id}/interrupt", s.idempotent(s.interruptTerminal))
 	mux.HandleFunc("PUT /api/terminals/{id}", s.renameTerminal)
 	mux.HandleFunc("DELETE /api/terminals/{id}", s.deleteTerminal)
 	mux.HandleFunc("POST /api/terminals/{id}/input", s.idempotent(s.inputTerminal))
@@ -205,8 +215,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/agents/{run}/ledger/{item}/split", s.splitAgentLedger) // FT159-02
 	s.registerLedgerDispatch(mux)
 	mux.HandleFunc("POST /api/agents/{run}/reset", s.agentReset)
-	mux.HandleFunc("POST /api/agents/{run}/interrupt", s.agentInterrupt) // FT13-01
-	mux.HandleFunc("POST /api/agents/{run}/restart", s.agentRestart)     // FT13-02
+	mux.HandleFunc("POST /api/agents/{run}/interrupt", s.idempotent(s.agentInterrupt)) // FT13-01
+	mux.HandleFunc("POST /api/agents/{run}/restart", s.agentRestart)                   // FT13-02
 	mux.HandleFunc("GET /api/agents/profile-switch", s.agentProfileSwitch)
 	mux.HandleFunc("POST /api/agents/{run}/seen", s.agentSeen)
 	mux.HandleFunc("GET /api/agents/{run}/trust-notice", s.getTrustNotice)
@@ -216,7 +226,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agents/{run}/handoff", s.agentHandoff)
 	mux.HandleFunc("PUT /api/agents/{run}/handed", s.markHandOff)
 	mux.HandleFunc("DELETE /api/agents/{run}/handed", s.clearHandOff)
-	mux.HandleFunc("POST /api/agents/{run}/model", s.agentModel)
+	mux.HandleFunc("POST /api/agents/{run}/model", s.idempotent(s.agentModel))
 	mux.HandleFunc("POST /api/agents/ping", s.pingCLI)
 	mux.HandleFunc("GET /api/agents/{run}/export", s.agentExport)
 	mux.HandleFunc("PUT /api/agents/{run}/follow", s.agentFollow)

@@ -93,7 +93,22 @@ try {
   const after = 'C04-AFTER-中文-🙂-' + 'B'.repeat(Math.max(150, old.cols * 2));
   await api('POST', `/api/terminals/${terminal.id}/input`, { data: before + '\n', user: true });
   await until(() => page.evaluate(`__resumeWire.some(x=>x.type==='bytes' && new TextDecoder().decode(new Uint8Array(x.bytes)).includes('C04-BEFORE'))`), 'hidden pre-resize output');
-  await page.evaluate(`__resumePane.sock.sendJSON({type:'resize',cols:${target.cols},rows:${target.rows}})`);
+  // A different viewer resizes the PTY while our parser is paused. Use a
+  // separate, ungrouped connection, exactly as a legacy client would.
+  await page.evaluate(`(async () => {
+    const url = new URL(__resumePane.sock.ws.url);
+    url.searchParams.delete('focusGroup');
+    url.searchParams.delete('since');
+    const viewer = new WebSocket(url);
+    await new Promise((resolve, reject) => {
+      viewer.onerror = () => reject(new Error('second viewer failed to attach'));
+      viewer.onopen = () => {
+        viewer.send(JSON.stringify({type:'resize',cols:${target.cols},rows:${target.rows}}));
+        viewer.close();
+        resolve();
+      };
+    });
+  })()`);
   await until(() => page.evaluate(`__resumeWire.some(x=>x.type==='resize'&&x.cols===${target.cols})`), 'split resize queued');
   await api('POST', `/api/terminals/${terminal.id}/input`, { data: after + '\n', user: true });
   await until(() => page.evaluate(`__resumeWire.some(x=>x.type==='bytes' && new TextDecoder().decode(new Uint8Array(x.bytes)).includes('C04-AFTER'))`), 'hidden post-resize output');

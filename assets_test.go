@@ -15,6 +15,16 @@ func TestWebEmbeddedFilesAreReleaseAssets(t *testing.T) {
 	required := []string{
 		"web/index.html",
 		"web/favicon.svg",
+		"web/docs/licenses/mermaid-LICENSE.txt",
+		"web/docs/licenses/mermaid-NOTICE.txt",
+		"web/docs/licenses/tailcat.txt",
+		"web/vendor/code-editor/dist/editor.mjs",
+		"web/vendor/code-editor/dist/patch.mjs",
+		"web/vendor/code-editor/LICENSES.txt",
+		"web/vendor/rich-markdown/rich-markdown.mjs",
+		"web/vendor/rich-markdown/katex.mjs",
+		"web/vendor/rich-markdown/diff3.mjs",
+		"web/vendor/rich-markdown/LICENSES.txt",
 	}
 	for _, p := range required {
 		if _, err := fs.Stat(Web, p); err != nil {
@@ -53,6 +63,10 @@ func TestWebEmbeddedFilesAreReleaseAssets(t *testing.T) {
 			return nil
 		}
 		name := path.Base(p)
+		switch name {
+		case "package.json", "package-lock.json", "build.mjs", "BUILD.md", "entry.js", "diff3.js", "katex.js":
+			return fmt.Errorf("build input embedded: %s", p)
+		}
 		if strings.Contains(name, ".test.") || strings.Contains(name, "_test.") || strings.HasSuffix(name, ".map") {
 			return fmt.Errorf("non-release file embedded: %s", p)
 		}

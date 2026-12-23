@@ -278,7 +278,13 @@ func testTaskProcessOwner(t *testing.T, mode string) {
 			}
 		}
 		if mode == "stop_then_runner_killed" {
-			if err := RunTask(meta.ID); err == nil || !strings.Contains(err.Error(), "runner_busy") {
+			if err := RunTask(meta.ID); err == nil {
+				t.Fatal("unassigned caller accepted after coordinator loss")
+			}
+			if lock, err := taskRunnerLock(meta.ID); err == nil || !strings.Contains(err.Error(), "runner_busy") {
+				if lock != nil {
+					lock.Close()
+				}
 				t.Fatalf("second runner ignored active owner: %v", err)
 			}
 			if err := StopTask(meta.ID); err != nil {

@@ -191,6 +191,7 @@ enum OpenInAppService {
     // MARK: launching
 
     static func run(_ plan: OpenInAppLaunch) async throws {
+        try Task.checkCancellation()
         guard FileManager.default.isExecutableFile(atPath: plan.executable) else {
             throw OpenInAppFailure(kind: .notFound, message: "命令不可执行：\(plan.executable)")
         }
@@ -216,6 +217,7 @@ enum OpenInAppService {
             }
             errors.append(chunk)
         }
+        defer { errorPipe.fileHandleForReading.readabilityHandler = nil }
         do {
             try process.run()
         } catch {
@@ -223,9 +225,14 @@ enum OpenInAppService {
             throw OpenInAppFailure(kind: .failed, message: "无法启动 \(plan.executable)：\(error.localizedDescription)")
         }
         let deadline = Date().addingTimeInterval(8)
-        while process.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+        while process.isRunning && Date() < deadline && !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            } catch {
+                break
+            }
         }
+        try Task.checkCancellation()
         guard !process.isRunning else { return } // a long-running launcher: it started
         errorPipe.fileHandleForReading.readabilityHandler = nil
         if process.terminationStatus != 0 {

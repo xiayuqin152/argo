@@ -15,7 +15,7 @@ import (
 // is pinned here. Each assertion names the line that makes the corresponding
 // review item true; deleting or bypassing that line turns this test red.
 //
-// Mutation: remove `applyReady(ready.connected(` from runRemote → red.
+// Mutation: remove `activateHostServices()` from runRemote → red.
 
 func readMacSource(t *testing.T, rel string) string {
 	t.Helper()
@@ -84,22 +84,15 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 		layoutStore = "LoomKit/HostLayoutStore.swift"
 	)
 
-	// F1: the successful remote pass runs the page-dependent work itself, and a
-	// new pass starts from a clean delivery state.
+	// Host services must start whether the connection or the page finishes first.
 	hs := readMacSource(t, hostSession)
 	remote := sectionFrom(t, hostSession, hs, "private func runRemote(seq: Int) async {", 150)
-	requireContains(t, hostSession, remote, "applyReady(ready.connected(")
-	connect := sectionFrom(t, hostSession, hs, "private func connect(manual: Bool) {", 30)
-	requireContains(t, hostSession, connect, "ready.beginConnect()")
-
-	// F1/F7: binding an already-loaded page marks the session loaded, and an
-	// online host whose upgrade was deferred gets its retry pass.
+	requireContains(t, hostSession, remote, "activateHostServices()")
+	page := sectionFrom(t, hostSession, hs, "func pageDidLoad() {", 6)
+	requireContains(t, hostSession, page, "activateHostServices()")
 	lw := readMacSource(t, window)
 	bind := sectionFrom(t, window, lw, "func bind(_ session: HostSession) {", 30)
 	requireContains(t, window, bind, "session.pageDidLoad()")
-	requireContains(t, window, bind, "upgradeDeferred")
-	requireContains(t, window, bind, "startIfNeeded()")
-
 	// F2: page-driven focus changes and host removal all go through the one
 	// place that yields the other hosts' native browser views.
 	setTitle := sectionFrom(t, window, lw, `case "setTitle":`, 5)
@@ -131,7 +124,7 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 		"TailcatCredentialStore.delete(id)",
 		"MacCapCenter.shared.forget(id)",
 		"MacCapCenter.shared.audit.remove(host: id.uuidString)",
-		"layouts.delete(hostID: id)",
+		"HostLayoutWriter.delete(hostID: id, from: layouts)",
 		"PageHangStore().delete(hostID: id)",
 		"DomainCleanupJournal.file(host: id)",
 		"BrowserCookieSettings(host: id).remove()",
@@ -148,7 +141,7 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 	forget := sectionFrom(t, macCap, cap, "func forget(_ host: UUID) {", 12)
 	for _, want := range []string{
 		"policies.removeValue(forKey: host)",
-		"UserDefaults.standard.removeObject(forKey: MacCapPolicyStore.key(host))",
+		"policyStore.remove(host)",
 		"MacCapChannelService.revokeSaved(host: host)",
 	} {
 		requireContains(t, macCap, forget, want)
@@ -164,42 +157,20 @@ func TestMacShellWiringRoundTwo(t *testing.T) {
 	requireContains(t, browserTabs, purge, "completion(error)")
 }
 
-// Editor E_host lifecycle (E9/E7): the origin is retired with the host, its// cookie is deleted from the shared store, and iframe navigation is bound to
-// the initiating frame. Removing any line below turns this test red.
-func TestEditorOriginRetirementWiring(t *testing.T) {
-	const (
-		center = "Loom/HostSessionCenter.swift"
-		window = "Loom/LoomWindow.swift"
-	)
-	cs := readMacSource(t, center)
-	reg := sectionFrom(t, center, cs, "session.core.onRegistration = {", 12)
-	for _, want := range []string{"retireEditorOrigin(id)", "retireEditorOrigin(registration.hostID)"} {
-		requireContains(t, center, reg, want)
-	}
-	remove := sectionFrom(t, center, cs, "func remove(_ id: UUID) {", 8)
-	requireContains(t, center, remove, "retireEditorOrigin(id)")
-	retire := sectionFrom(t, center, cs, "private func retireEditorOrigin(_ id: UUID) {", 5)
-	requireContains(t, center, retire, "onEditorOriginRetired?(id, origin)")
-	prune := sectionFrom(t, center, cs, "private func publish() {", 8)
-	requireContains(t, center, prune, "retireEditorOrigin(id)")
-
+// Repository previews never inherit the workspace page's native permissions.
+func TestWorkspaceOriginWiring(t *testing.T) {
+	const window = "Loom/LoomWindow.swift"
 	lw := readMacSource(t, window)
-	hook := sectionFrom(t, window, lw, "HostSessionCenter.shared.onEditorOriginRetired", 3)
-	requireContains(t, window, hook, "deleteEditorCookie(origin)")
-	del := sectionFrom(t, window, lw, "private func deleteEditorCookie(_ origin: String) {", 12)
-	for _, want := range []string{"loom_editor_\\(port)", "getAllCookies", "store.delete(cookie"} {
-		requireContains(t, window, del, want)
-	}
 	requireContains(t, window, lw, "private var committedLocalOrigin: String?")
 	commit := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!)", "\n    }")
-	requireContains(t, window, commit, "if let origin = webView.url.flatMap(EditorOrigins.origin(of:))")
+	requireContains(t, window, commit, "if let origin = webView.url.flatMap(WorkspaceOrigin.origin(of:))")
 	requireContains(t, window, commit, "committedLocalOrigin = origin")
 
 	policy := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async", "\n    }")
 	for _, want := range []string{
-		"sourceEditor", "currentEditor", "pageOrigin", "acceptsFrame(isMainFrame: false",
-		"Self.frameOrigin(action.sourceFrame)", "action.targetFrame.flatMap(Self.frameOrigin)",
-		"EditorOrigins.allowsAboutFrame(", "EditorOrigins.targetsLocalPort(url, port: session.localPort)",
+		"Self.frameOrigin(action.sourceFrame)", "FilePreviewNavigation.allowsBlobFrame(",
+		"action.sourceFrame.isMainFrame, let local, source == local",
+		"WorkspaceOrigin.allowsAboutFrame(", "WorkspaceOrigin.targetsLocalPort(url, port: session.localPort)",
 		"action.sourceFrame.isMainFrame && (source == nil || sameLocal || source == committedLocalOrigin)",
 		"return sameLocal ? .allow : .cancel",
 	} {
@@ -210,28 +181,23 @@ func TestEditorOriginRetirementWiring(t *testing.T) {
 
 	frameOrigin := sectionUntil(t, window, lw, "private static func frameOrigin(_ frame: WKFrameInfo) -> String? {", "\n    }")
 	requireContains(t, window, frameOrigin, "frame.securityOrigin")
-	requireContains(t, window, frameOrigin, "EditorOrigins.origin(protocol: origin.protocol, host: origin.host, port: origin.port)")
+	requireContains(t, window, frameOrigin, "WorkspaceOrigin.origin(protocol: origin.protocol, host: origin.host, port: origin.port)")
 	requireNotContains(t, window, frameOrigin, "request.url")
 
 	popup := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,", "\n    }")
 	for _, want := range []string{
-		"EditorOrigins.targetsLocalPort(url, port: session.localPort)",
-		"EditorOrigins.resolvePopupHost(",
-		"HostSessionCenter.shared.editorHostID(forOrigin:",
-		"openLink(url, action.modifierFlags, host: targetHost)",
+		"WorkspaceOrigin.targetsLocalPort(url, port: session.localPort)",
+		"guard trustedWorkspaceFrame(action.sourceFrame) else { return nil }",
+		"openLink(url, action.modifierFlags)",
 	} {
 		requireContains(t, window, popup, want)
 	}
 	requireNotContains(t, window, popup, `url.host == "127.0.0.1" && url.port == session.localPort`)
 
 	panelHelper := sectionUntil(t, window, lw, "private func jsPanelMessage(_ message: String, initiatedByFrame frame: WKFrameInfo) -> String? {", "\n    }")
-	for _, want := range []string{
-		"EditorOrigins.resolvePanelMessage(",
-		"sourceOrigin: Self.frameOrigin(frame)",
-		"HostSessionCenter.shared.editorHostName(forOrigin: $0)",
-	} {
-		requireContains(t, window, panelHelper, want)
-	}
+	requireContains(t, window, panelHelper, "trustedWorkspaceFrame(frame) ? message : nil")
+	trusted := sectionUntil(t, window, lw, "private func trustedWorkspaceFrame(", "\n    }")
+	requireContains(t, window, trusted, "WorkspaceOrigin.trustedMainFrame(isMainFrame: frame.isMainFrame, sourceOrigin: Self.frameOrigin(frame)")
 
 	uiSection := sectionUntil(t, window, lw, "func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage", "private func showJSModalAlert(")
 	for _, want := range []string{
@@ -241,10 +207,6 @@ func TestEditorOriginRetirementWiring(t *testing.T) {
 	} {
 		requireContains(t, window, uiSection, want)
 	}
-	requireNotContains(t, window, uiSection, "editorHostName(for: frame.request.url)")
-	requireNotContains(t, window, uiSection, "EditorOrigins.panelMessage(")
-
-	requireContains(t, center, cs, "func editorHostID(forOrigin origin: String?) -> UUID?")
 }
 
 // R1: the page learns the browser egress that is actually applied, not the
@@ -356,7 +318,7 @@ func TestLoopbackEgressBoundaryWiring(t *testing.T) {
 
 	// r40: ephemeral offscreen screenshot views enforce the same loopback
 	// and network egress boundary without showing UI alerts.
-	offscreenMake := sectionFrom(t, tabs, bt, "func makeOffscreenCaptureView(size: CGSize)", 32)
+	offscreenMake := sectionFrom(t, tabs, bt, "func makeOffscreenCaptureView(size: CGSize, sourceTab: String? = nil)", 35)
 	requireContains(t, tabs, offscreenMake, "config.websiteDataStore = store")
 	requireContains(t, tabs, offscreenMake, "if let networkError = networkSetupError")
 	requireContains(t, tabs, offscreenMake, "OffscreenCaptureDelegate(tabs: self)")
@@ -392,7 +354,7 @@ func TestForwardedSystemOpenWiring(t *testing.T) {
 	openPort := sectionFrom(t, window, lw, `case "openPort":`, 10)
 	requireContains(t, window, openPort, `path: body["path"] as? String`)
 	requireContains(t, window, openPort, `secure: body["secure"] as? Bool == true`)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 24)
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 24)
 	// U159: openLink needs the target host's own session (no fallback to this Mac's).
 	requireContains(t, window, link, "BrowserEgress.systemOpen(url: url, remote: !routed.isLocal)")
 	requireContains(t, window, link, "case .refused(let reason):")
@@ -410,11 +372,10 @@ func TestForwardedSystemOpenWiring(t *testing.T) {
 // history removal from HostStore.delete → red.
 func TestMultiHostMergeWiring(t *testing.T) {
 	const (
-		window  = "Loom/LoomWindow.swift"
-		app     = "Loom/AppDelegate.swift"
-		tabs    = "Loom/BrowserTabs.swift"
-		purge   = "Loom/DomainCleanup/Purge.swift"
-		session = "Loom/HostSession.swift"
+		window = "Loom/LoomWindow.swift"
+		app    = "Loom/AppDelegate.swift"
+		tabs   = "Loom/BrowserTabs.swift"
+		purge  = "Loom/DomainCleanup/Purge.swift"
 	)
 	lw := readMacSource(t, window)
 	// S1: the shared page committing a new document or losing its renderer
@@ -430,10 +391,6 @@ func TestMultiHostMergeWiring(t *testing.T) {
 	requireContains(t, window, save, "layoutWriter.save(hostID: id, snapshot: snapshot, merge:")
 	flush := sectionFrom(t, window, lw, `case "layoutFlush":`, 10)
 	requireContains(t, window, flush, "layoutWriter.barrier")
-	// K-3: 「降级…」 reaches the host the page names.
-	requireContains(t, window, lw, "routed?.allowDowngradeNow()")
-	requireContains(t, window, lw, "session.confirmDowngrade = { [weak self] skew in await self?.confirmDowngrade(skew, host: id)")
-
 	// D46: an install in progress refuses quit before the one window's layout flush.
 	ad := readMacSource(t, app)
 	term := sectionFrom(t, app, ad, "func applicationShouldTerminate(", 20)
@@ -468,14 +425,14 @@ func TestMultiHostMergeWiring(t *testing.T) {
 	// Background checks use saved providers; an explicit user check may name
 	// the current remote and carries that choice through to installation.
 	upd := readMacSource(t, "Loom/AppUpdateCenter.swift")
-	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "guard session.host.offersAppUpdates || session.hostID == requestedHost,")
-	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "session.isOnline, let request = session.resourceRequest else { return nil }")
+	online := sectionFrom(t, "Loom/AppUpdateCenter.swift", upd, "private func onlineSessions(", 12)
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "guard session.host.offersAppUpdates || session.hostID == requestedHost,")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "session.isOnline,")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "session.capabilities.contains(ShellCapability.appUpdate),")
+	requireContains(t, "Loom/AppUpdateCenter.swift", online, "let request = session.resourceRequest else { return nil }")
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "explicitlyRequested: id == requestedHost")
 	requireContains(t, "Loom/AppUpdateCenter.swift", upd, "guard offer.allowsDownload(providerEnabled: session.host.offersAppUpdates) else {")
 
-	// The loomd version warning is one per host.
-	hs := readMacSource(t, session)
-	requireContains(t, session, hs, "NativeBridge.loomdMismatch(loomdNotice, hostID: hostID)")
 }
 
 // U159: a loopback URL opens on the machine of the project it was opened in.
@@ -515,8 +472,8 @@ func TestLoopbackEntriesWiring(t *testing.T) {
 	requireContains(t, hs, sectionFrom(t, hs, h, "private func startBrowserHost() {", 4), "BrowserHostConnection(port: localPort, token: token, tabs: tabs,")
 
 	lw := readMacSource(t, window)
-	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags, host: UUID? = nil) {", 25)
-	requireContains(t, window, link, "let targetHost = host ?? focusedHost")
+	link := sectionFrom(t, window, lw, "private func openLink(_ url: URL, _ flags: NSEvent.ModifierFlags) {", 25)
+	requireContains(t, window, link, "let targetHost = focusedHost")
 	requireContains(t, window, link, "browsers[targetHost]?.openUserTab(url)")
 	requireNotContains(t, window, link, "?? browsers[hostID]")
 	requireContains(t, window, link, "guard let routed = bound[targetHost] else { return }")
@@ -592,7 +549,5 @@ func TestLoomdAPIGateWiring(t *testing.T) {
 		t.Errorf("%s: the protocol gate must run before the token read, route registration and page", hs)
 	}
 	requireContains(t, hs, run, "core.needsUpgrade(reason: refusal)")
-	requireContains(t, hs, run, "autoInstall: host.autoInstall || forceUpgrade)")
-	requireContains(t, hs, sectionFrom(t, hs, h, "func manualReconnect() {", 6), "if case .needsUpgrade = core.state { forceUpgrade = true }")
 	requireContains(t, actions, readMacSource(t, actions), `case "reconnect", "upgrade":`)
 }

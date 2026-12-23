@@ -33,7 +33,7 @@ export const paneZoomHint = (zoomed) => (zoomed ? '还原窗格，恢复拆分�
 export const escRestoresZoom = ({ key, zoomed, defaultPrevented, inside }) =>
   key === 'Escape' && !!zoomed && !defaultPrevented && !inside;
 // Where Esc keeps its own meaning (Element.closest selector).
-export const ESC_OWNERS = '.xterm, input, textarea, select, [contenteditable="true"], .cm-editor, #overlays';
+export const ESC_OWNERS = '.xterm, input, textarea, select, [contenteditable="true"], .cm-editor, #overlays, .floating-terminal, .floating-terminal-trigger, #overview, #settings, #activity-timeline, .usage-pop';
 
 // The pane chrome a double-click zooms from: the pane head (terminal, Agent,
 // browser with a tab strip), the file pane's bar and the browser's toolbar (the

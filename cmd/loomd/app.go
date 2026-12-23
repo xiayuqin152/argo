@@ -113,6 +113,9 @@ func appCommand(args []string, stdout io.Writer) error {
 	if *arch != "" && !appupdate.ValidArch(*arch) {
 		return usageError(appupdate.ErrInvalidArch)
 	}
+	if err := requireOperatorCLI("argo app publish", false, "发布 Mac 客户端更新包属于全局操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
+	}
 	notes, err := readNotes(*notesFile)
 	if err != nil {
 		return err

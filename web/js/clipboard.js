@@ -4,9 +4,12 @@
 // after an await (NotAllowedError, measured for FT2-02).
 import { toast } from './ui.js';
 
-export async function copyText(text, done) {
-  try { await navigator.clipboard.writeText(text); toast(done); return true; }
-  catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
+export async function copyText(text, done = '已复制') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(done);
+    return true;
+  } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
 }
 
 // copyLater resolves with the fetched value (text: its string) or rejects

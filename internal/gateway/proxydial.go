@@ -240,6 +240,39 @@ func dialViaHTTPConnect(ctx context.Context, pu *url.URL, host string, port int)
 	return &bufferedConn{Conn: conn, rest: rest}, nil
 }
 
+// captureDialer wraps *net.Dialer to record the underlying transport net.Conn
+// dialed for a SOCKS5 tunnel while implementing both xproxy.Dialer and
+// xproxy.ContextDialer so xproxy.SOCKS5 invokes DialContext directly.
+type captureDialer struct {
+	*net.Dialer
+	conn net.Conn
+}
+
+func (d *captureDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := d.Dialer.DialContext(ctx, network, addr)
+	if err == nil {
+		d.conn = c
+	}
+	return c, err
+}
+
+func (d *captureDialer) Dial(network, addr string) (net.Conn, error) {
+	c, err := d.Dialer.Dial(network, addr)
+	if err == nil {
+		d.conn = c
+	}
+	return c, err
+}
+
+// halfCloseConn restores CloseWrite on a wrapped net.Conn (such as x/net's
+// *socks.Conn) when the underlying transport supports half-close.
+type halfCloseConn struct {
+	net.Conn
+	closeWrite func() error
+}
+
+func (c *halfCloseConn) CloseWrite() error { return c.closeWrite() }
+
 // dialViaSOCKS5 opens a SOCKS5 tunnel. socks5h hands the hostname to the
 // proxy; socks5 resolves it here first, matching curl's distinction. Both
 // honor the proxy URL's username/password.
@@ -249,7 +282,7 @@ func dialViaSOCKS5(ctx context.Context, pu *url.URL, host string, port int) (net
 		auth = &xproxy.Auth{User: pu.User.Username()}
 		auth.Password, _ = pu.User.Password()
 	}
-	forward := &net.Dialer{Timeout: dialTimeout}
+	forward := &captureDialer{Dialer: &net.Dialer{Timeout: dialTimeout}}
 	d, err := xproxy.SOCKS5("tcp", proxyAddress(pu, "1080"), auth, forward)
 	if err != nil {
 		return nil, err
@@ -267,10 +300,21 @@ func dialViaSOCKS5(ctx context.Context, pu *url.URL, host string, port int) (net
 		}
 		target = net.JoinHostPort(ips[0], strconv.Itoa(port))
 	}
+	var conn net.Conn
 	if cd, ok := d.(xproxy.ContextDialer); ok {
-		return cd.DialContext(ctx, "tcp", target)
+		conn, err = cd.DialContext(ctx, "tcp", target)
+	} else {
+		conn, err = d.Dial("tcp", target)
 	}
-	return d.Dial("tcp", target)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := conn.(interface{ CloseWrite() error }); !ok {
+		if cw, ok := forward.conn.(interface{ CloseWrite() error }); ok {
+			return &halfCloseConn{Conn: conn, closeWrite: cw.CloseWrite}, nil
+		}
+	}
+	return conn, nil
 }
 
 func httpStatusText(code int) string { return http.StatusText(code) }

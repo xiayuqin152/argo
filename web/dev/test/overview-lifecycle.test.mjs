@@ -490,3 +490,89 @@ test('morph() preserves _childrenSignature and skips held registration on no-op 
   list.remove();
   host.remove();
 });
+
+test('Escape respects upper popovers/dialogs, external sidebar controls, IME, and hidden background dialogs; seen-undone invalidates 304 ETag', async t => {
+  const f = await fixture(t);
+  const { h } = f.util;
+  const recentDone = new Date(Date.now() - 5 * 60_000).toISOString();
+  let etag = 'etag-seen-1';
+  let serverUnread = false;
+  f.state.read = (hostID, opts) => {
+    if (opts?.conditional?.etag === etag) return { notModified: true, etag };
+    return {
+      notModified: false,
+      etag,
+      data: [{ ...f.card(hostID), run: 'done-run', state: 'done', unread: serverUnread, stateStartedAt: recentDone }],
+    };
+  };
+  f.overview.openOverview();
+  await flush();
+  const ov = f.document.querySelector('#overview');
+  const filter = ov.querySelector('.ov-filter');
+  assert.equal(ov.hidden, false);
+
+  // 1. Open .ws-details-pop[role="dialog"] in #overlays: Escape must NOT close Overview!
+  const wsPop = h('div.ws-details-pop', { role: 'dialog', tabindex: '-1' }, h('button.pop-btn', 'ok'));
+  f.document.getElementById('overlays').append(wsPop);
+  let popClosed = false;
+  const popKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); popClosed = true; } };
+  f.document.addEventListener('keydown', popKey, true);
+  wsPop.querySelector('.pop-btn').focus();
+  f.dispatch(wsPop.querySelector('.pop-btn'), 'keydown', { key: 'Escape' });
+  assert.equal(popClosed, true, 'popover owns Escape');
+  assert.equal(ov.hidden, false, 'Overview remains open while .ws-details-pop handles Escape');
+  f.document.removeEventListener('keydown', popKey, true);
+  wsPop.remove();
+
+  // 2. External #sidebar input: Escape must NOT close Overview!
+  const sidebar = h('aside#sidebar', h('input.sb-search', { value: 'abc' }));
+  f.document.body.append(sidebar);
+  const sbInput = sidebar.querySelector('.sb-search');
+  let sbEsc = false;
+  sbInput.addEventListener('keydown', (e) => { if (e.key === 'Escape') sbEsc = true; });
+  sbInput.focus();
+  f.dispatch(sbInput, 'keydown', { key: 'Escape' });
+  assert.equal(sbEsc, true, 'sidebar input receives Escape without Overview consuming it');
+  assert.equal(ov.hidden, false, 'Overview stays open when Escape is pressed inside #sidebar');
+  sidebar.remove();
+
+  // 3. IME-owned Escape on a non-filter target inside Overview must NOT close Overview!
+  const cardEl = ov.querySelector('.ov-card');
+  cardEl.focus();
+  f.dispatch(cardEl, 'keydown', { key: 'Escape', isComposing: true });
+  assert.equal(ov.hidden, false, 'IME-owned Escape does not close Overview');
+  f.dispatch(cardEl, 'keydown', { key: 'Escape', keyCode: 229 });
+  assert.equal(ov.hidden, false, 'keyCode 229 Escape does not close Overview');
+
+  // 4. Process / keyCode 229 on .ov-card still focuses .ov-filter!
+  cardEl.focus();
+  f.dispatch(cardEl, 'keydown', { key: 'Process', keyCode: 229 });
+  assert.equal(f.document.activeElement, filter, 'CJK IME start on card still focuses filter input');
+
+  // 5. Hidden or #terminal-grid [role="dialog"] under Overview does NOT block Overview's own Escape!
+  const termGrid = h('div#terminal-grid',
+    h('div.chat-selection-bar', { role: 'dialog' }),
+    h('div.chat-effort-popover', { role: 'dialog', hidden: true }),
+  );
+  f.document.body.append(termGrid);
+
+  // 6. seen-undone clears cached agentsEtag so a 304 server response does not strand undone unread state.
+  // Verify that before seen-undone, emitting 'agents' hits 304 short-circuit; after seen-undone, ETag is cleared and 200 reloads!
+  const readsBefore = f.calls.filter((c) => c.kind === 'agents').length;
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  assert.equal(f.calls.filter((c) => c.kind === 'agents').at(-1).options?.conditional?.etag, 'etag-seen-1');
+
+  f.bus.emit('seen-undone', { hostIDs: [f.app.hostID] });
+  f.bus.emit('agents');
+  await f.clock.advance(200);
+  assert.equal(f.calls.filter((c) => c.kind === 'agents').at(-1).options?.conditional?.etag, '', 'seen-undone clears cached agentsEtag');
+  assert.ok(f.calls.filter((c) => c.kind === 'agents').length > readsBefore + 1);
+
+  // Now test Overview's own Escape closes cleanly even with #terminal-grid role=dialog underneath!
+  ov.focus();
+  f.dispatch(ov, 'keydown', { key: 'Escape' });
+  assert.equal(ov.hidden, true, 'Overview closes on Escape when focus is inside Overview');
+  termGrid.remove();
+});
+

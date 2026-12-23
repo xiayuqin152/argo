@@ -20,8 +20,6 @@ final class AppUpdateCenter {
     private var checkedHosts: Set<UUID> = []
     private var checkTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
-    /// IN-04: this Mac uploading its own package to dev machines.
-    private var publishTask: Task<Void, Never>?
     /// FT45-03: 「等 Agent 都空闲时提醒我」 is armed; `idleReady` once it fired.
     /// Both belong to the exact offer on the menu (`idleWatchOffer`) and end
     /// when that offer changes, clears, or the user acts on it.
@@ -29,13 +27,13 @@ final class AppUpdateCenter {
         let hostID: UUID
         let build: String
         let sha256: String
-        let remoteLoomd: LoomdVersion?
+        let localLoomd: LoomdVersion?
 
         init(_ offer: AppUpdateOffer) {
             self.hostID = offer.hostID
             self.build = offer.manifest.build
             self.sha256 = offer.manifest.sha256
-            self.remoteLoomd = offer.manifest.remoteLoomd
+            self.localLoomd = offer.manifest.localLoomd
         }
     }
     private var idleWatch: AppUpdateIdleWatch?
@@ -126,7 +124,7 @@ final class AppUpdateCenter {
                 if idleReady { return .idleReady(build: offer.manifest.build, host: offer.hostName) }
                 if let idleWatch {
                     return .awaitingIdle(build: offer.manifest.build, host: offer.hostName,
-                                         remaining: idleWatch.remaining(agentHosts(next: offer.manifest.remoteLoomd)))
+                                         remaining: idleWatch.remaining(agentHosts(next: offer.manifest.localLoomd)))
                 }
             }
             return .available(build: offer.manifest.build, host: offer.hostName)
@@ -197,10 +195,8 @@ final class AppUpdateCenter {
         signingTask = nil
         checkTask?.cancel()
         installTask?.cancel()
-        publishTask?.cancel()
         checkTask = nil
         installTask = nil
-        publishTask = nil
         panel.close()
     }
 
@@ -222,21 +218,22 @@ final class AppUpdateCenter {
         guard retry.ready(at: now) else { return }
         let due = lastCheck.map { now.timeIntervalSince($0) >= checkInterval } ?? true
         if !due {
-            let unseen = HostSessionCenter.shared.remoteSessions.contains {
-                $0.host.offersAppUpdates && $0.isOnline && $0.resourceRequest != nil && !checkedHosts.contains($0.hostID)
-            }
+            let unseen = onlineSessions().contains { !checkedHosts.contains($0.host.hostID) }
             guard unseen else { return }
         }
         check(manual: false)
     }
 
-    /// The connected hosts the user allowed to offer updates (D50 Q2).
+    /// The connected hosts the user allowed to offer updates (D50 Q2) that
+    /// advertise `ShellCapability.appUpdate` (S-7).
     private func onlineSessions(requestedHost: UUID? = nil) -> [(host: HostSession, endpoint: AppUpdateEndpoint)] {
         HostSessionCenter.shared.remoteSessions.compactMap { session in
             // Clicking a host's update button authorizes that one check.
             // Background checks still use only the saved update providers.
             guard session.host.offersAppUpdates || session.hostID == requestedHost,
-                  session.isOnline, let request = session.resourceRequest else { return nil }
+                  session.isOnline,
+                  session.capabilities.contains(ShellCapability.appUpdate),
+                  let request = session.resourceRequest else { return nil }
             guard let endpoint = try? AppUpdateEndpoint(port: request.port, token: request.token) else { return nil }
             return (session, endpoint)
         }
@@ -261,23 +258,18 @@ final class AppUpdateCenter {
             if manual { alert(reason) }
             return
         }
-        guard checkTask == nil, installTask == nil, publishTask == nil else { return }
-        let sessions = onlineSessions(requestedHost: requestedHost)
+        guard checkTask == nil, installTask == nil else { return }
         // S-7: an old loomd answers 404 for /api/app/*, which must not be
-        // reported as 「还没有发布更新包」. Ask a real capability first.
-        // GitHub Releases is always queried concurrently, so checks work even
-        // when 0 remote hosts are connected.
-        let capable = sessions.filter { $0.host.capabilities.contains(ShellCapability.appUpdate) }
+        // reported as 「还没有发布更新包」. `onlineSessions` checks the real
+        // capability first. GitHub Releases is always queried concurrently, so
+        // checks work even when 0 remote hosts are connected.
+        let capable = onlineSessions(requestedHost: requestedHost)
         guard flow.apply(.checkStarted) else { return }
         onChange?()
         let intent = AppUpdateCheckIntent(manual: manual, reconfirm: reconfirm)
         let hosts = capable.map { ($0.host.hostID, $0.host.host.labeledName, $0.endpoint) }
-        let seedHosts = capable.map {
-            AppUpdateSeedHost(id: $0.host.hostID, name: $0.host.host.labeledName,
-                              canPublish: $0.host.capabilities.contains(AppUpdateSeed.capability))
-        }
         checkTask = Task { [weak self] in
-            await self?.runCheck(hosts: hosts, seedHosts: seedHosts, intent: intent, requestedHost: requestedHost)
+            await self?.runCheck(hosts: hosts, intent: intent, requestedHost: requestedHost)
         }
     }
 
@@ -286,7 +278,7 @@ final class AppUpdateCenter {
         case failed(id: UUID, message: String)
     }
 
-    private func runCheck(hosts: [(UUID, String, AppUpdateEndpoint)], seedHosts: [AppUpdateSeedHost],
+    private func runCheck(hosts: [(UUID, String, AppUpdateEndpoint)],
                           intent: AppUpdateCheckIntent, requestedHost: UUID?) async {
         defer { checkTask = nil }
         guard let build = currentBuild else { return }
@@ -409,10 +401,10 @@ final class AppUpdateCenter {
                     text = "已是最新版本（build \(build)，版本 \(currentVersion)）。"
                 }
             } else if split.foreign.isEmpty {
-                text = "还没有发布 Argo 更新包。" + AppUpdateSeed.whereFrom
+                text = "还没有发布 Argo 更新包。"
             }
         } else {
-            text = "还没有发布 Argo 更新包。" + AppUpdateSeed.whereFrom
+            text = "还没有发布 Argo 更新包。"
         }
         if !split.foreign.isEmpty {
             let note = AppUpdateSigner.foreignNote(split.foreign)
@@ -421,95 +413,7 @@ final class AppUpdateCenter {
         if !result.failures.isEmpty {
             text += "\n部分更新源检查失败：\n" + result.failures.joined(separator: "\n")
         }
-        // IN-04: this Mac can seed the hosts that have nothing newer. The
-        // same dialog asks; nothing is uploaded without the click.
-        let targets = AppUpdateSeed.targets(currentBuild: build, hosts: seedHosts, result: result, ownSigner: ownSigner)
-        guard !targets.isEmpty else {
-            alert(text)
-            return
-        }
-        let app = Bundle.main.bundleURL
-        let prompt = AppUpdateSeed.prompt(version: currentVersion, build: build, targets: targets)
-        let endpoints = Dictionary(uniqueKeysWithValues: hosts.map { ($0.0, $0.2) })
-        let fullMessage = text + "\n\n" + prompt
-        let shouldPublish = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            AppDelegate.performOnMainRunLoop { [weak self] in
-                guard let self, AppDelegate.shared?.isTerminating != true else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                guard ask(title: "Argo 更新", message: fullMessage, confirm: "发布到远程", cancel: "不发布") else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                continuation.resume(returning: true)
-            }
-        }
-        guard !Task.isCancelled, shouldPublish else { return }
-        publishTask = Task { [weak self] in
-            await self?.runPublish(app: app, build: build, targets: targets, endpoints: endpoints)
-        }
-    }
-
-    // MARK: Publish (IN-04)
-
-    /// Zips the running bundle the way `mac/build.sh` does, without resource
-    /// forks or extended attributes (a quarantine flag would otherwise ride
-    /// along as an AppleDouble entry), then uploads it to every target.
-    private func runPublish(app: URL, build: String, targets: [AppUpdateSeedTarget],
-                            endpoints: [UUID: AppUpdateEndpoint]) async {
-        var tempDir: URL?
-        defer {
-            publishTask = nil
-            if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
-        }
-        var published: [(name: String, build: String)] = []
-        var failures: [String] = []
-        do {
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("argo-publish-" + UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            tempDir = dir
-            let zip = dir.appendingPathComponent("Argo-macos-\(AppUpdateManifest.currentArch).zip")
-            panel.show("正在打包这台 Mac 上的 Argo…", progress: nil, cancellable: true) { [weak self] in
-                self?.publishTask?.cancel()
-            }
-            let log = dir.appendingPathComponent("ditto.log")
-            let (ok, detail) = await Task.detached(priority: .userInitiated) {
-                Self.runDitto(["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", app.path, zip.path], log: log)
-            }.value
-            guard ok else { throw LoomError.message("打包失败：\(detail)") }
-            for target in targets {
-                try Task.checkCancellation()
-                guard let endpoint = endpoints[target.hostID] else { continue }
-                let name = target.hostName
-                panel.update("正在发布到「\(name)」…", progress: 0)
-                do {
-                    let manifest = try await AppUpdateClient.publish(to: endpoint, zip: zip) { [weak self] sent, total in
-                        Task { @MainActor in
-                            let fraction = Double(sent) / Double(max(total, 1))
-                            self?.panel.update("正在发布到「\(name)」… \(Int((fraction * 100).rounded()))%", progress: fraction)
-                        }
-                    }
-                    published.append((name, manifest.build))
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    failures.append("「\(name)」没有发布：\(error.localizedDescription)")
-                }
-            }
-        } catch is CancellationError {
-            panel.close()
-            if !published.isEmpty { alert(AppUpdateSeed.summary(published: published, failures: ["其余已取消"])) }
-            return
-        } catch {
-            failures.append(error.localizedDescription)
-        }
-        panel.close()
-        // The hosts now publish this build; the next check sees it as current.
-        checkedHosts.subtract(targets.map(\.hostID))
-        alert(AppUpdateSeed.summary(published: published, failures: failures))
+        alert(text)
     }
 
     // MARK: Install
@@ -519,7 +423,7 @@ final class AppUpdateCenter {
     /// legal after `confirmed` (F4/F5).
     func confirmAndInstall() {
         guard AppDelegate.shared?.isTerminating != true else { return }
-        guard installTask == nil, publishTask == nil else { return }
+        guard installTask == nil else { return }
         // The conflict row explains the disagreement; it never offers install.
         if case .conflict(let offers) = flow.phase {
             showConflict(offers)
@@ -532,7 +436,7 @@ final class AppUpdateCenter {
         // `.common`-mode timer ticks, connection changes, and duplicate menu
         // clicks from re-entering or replacing the offer while waiting.
         if let watch = idleWatch, idleWatchOffer == IdleWatchOfferKey(offer) {
-            switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.remoteLoomd))) {
+            switch askWhileWaiting(watch.remaining(agentHosts(next: offer.manifest.localLoomd))) {
             case .now:
                 break
             case .cancelReminder:
@@ -554,13 +458,10 @@ final class AppUpdateCenter {
         idleReady = false
         idleWatchOffer = nil
         onChange?()
-        let next = offer.manifest.remoteLoomd
+        let next = offer.manifest.localLoomd
         let hosts = agentHosts(next: next)
-        let upgraded = hosts.filter { !$0.isLocal && ($0.loomd?.replaces ?? false) }
-        let choice = confirm(offer, impact: AppUpdateImpact.text(hosts), remind: AppUpdateIdleWatch(hosts: hosts) != nil,
-                             skipRemote: upgraded.map(\.name))
-        let skipRemoteIDs = choice.skipRemote ? upgraded.map(\.id) : []
-        switch choice.action {
+        let choice = confirm(offer, impact: AppUpdateImpact.text(hosts), remind: AppUpdateIdleWatch(hosts: hosts) != nil)
+        switch choice {
         case .install:
             break
         case .cancel:
@@ -614,7 +515,7 @@ final class AppUpdateCenter {
         panel.show("正在下载 Argo \(offer.manifest.version)（build \(offer.manifest.build)）…",
                    progress: 0, cancellable: true) { [weak self] in self?.cancelInstall() }
         installTask = Task { [weak self] in
-            await self?.runInstall(offer: offer, target: target, skipRemote: skipRemoteIDs)
+            await self?.runInstall(offer: offer, target: target)
         }
     }
 
@@ -623,7 +524,7 @@ final class AppUpdateCenter {
         case github(URL)
     }
 
-    private func runInstall(offer: AppUpdateOffer, target: DownloadTarget, skipRemote: [UUID] = []) async {
+    private func runInstall(offer: AppUpdateOffer, target: DownloadTarget) async {
         let manifest = offer.manifest
         let currentApp = Bundle.main.bundleURL
         let currentBundleID = Bundle.main.bundleIdentifier ?? ""
@@ -733,9 +634,7 @@ final class AppUpdateCenter {
             }
             flow.apply(.installSucceeded)
             onChange?()
-            // Persist host autoInstall suppression and installed notes only
-            // after the replacement bundle is on disk.
-            if !skipRemote.isEmpty { keepRemoteLoomd(skipRemote) }
+            // Save installed notes after the replacement bundle is on disk.
             AppUpdateInstalledNotes.save(manifest)
 
             panel.update("正在重启 Argo…", progress: nil)
@@ -816,20 +715,7 @@ final class AppUpdateCenter {
     }
 
     private enum ConfirmAction { case install, cancel, remindWhenIdle }
-    private struct ConfirmChoice {
-        var action: ConfirmAction
-        /// FT138-01 「这次不升级」: the hosts named in the checkbox keep their
-        /// loomd (automatic upgrade off for them), so the reconnect asks
-        /// nothing a second time.
-        var skipRemote: Bool
-    }
-
-    /// FT45-01: 「查看全部」 shows every note line and comes back here. FT45-03:
-    /// the text says what the restart does to running Agents, and while an
-    /// Agent it would interrupt is working the user can ask to be reminded
-    /// instead (FT146-02). FT138-01: when the reconnect would replace remote
-    /// loomds, a checkbox keeps them. Only the first button installs.
-    private func confirm(_ offer: AppUpdateOffer, impact: String, remind: Bool, skipRemote hosts: [String]) -> ConfirmChoice {
+    private func confirm(_ offer: AppUpdateOffer, impact: String, remind: Bool) -> ConfirmAction {
         enum Button { case install, cancel, viewAll, remind }
         var buttons: [(String, Button)] = [("更新并重启", .install), ("取消", .cancel)]
         if offer.hiddenNotes > 0 { buttons.append(("查看全部", .viewAll)) }
@@ -842,20 +728,14 @@ final class AppUpdateCenter {
             alert.messageText = "安装 Argo 新版本？"
             alert.informativeText = offer.confirmationText + "\n\n" + impact
             for (title, _) in buttons { alert.addButton(withTitle: title) }
-            if !hosts.isEmpty {
-                alert.showsSuppressionButton = true
-                alert.suppressionButton?.title = AppUpdateImpact.keepRemoteLabel(hosts)
-                alert.suppressionButton?.state = .off
-            }
             let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-            let skip = !hosts.isEmpty && alert.suppressionButton?.state == .on
             switch buttons.indices.contains(index) ? buttons[index].1 : .cancel {
             case .install:
-                return ConfirmChoice(action: .install, skipRemote: skip)
+                return .install
             case .cancel:
-                return ConfirmChoice(action: .cancel, skipRemote: false)
+                return .cancel
             case .remind:
-                return ConfirmChoice(action: .remindWhenIdle, skipRemote: false)
+                return .remindWhenIdle
             case .viewAll:
                 let all = NSAlert()
                 all.alertStyle = .informational
@@ -869,23 +749,19 @@ final class AppUpdateCenter {
 
     // MARK: Idle reminder (FT45-03)
 
-    /// Every saved host with the Agents its attention stream reports (nil
-    /// when not connected or no snapshot yet) and what the update does to its
-    /// loomd: remote from the session's hello against the package's loomd,
-    /// local from the loomd this app carries.
+    /// Only the local runtime changes with a Mac update.
     private func agentHosts(next: LoomdVersion?) -> [AppUpdateAgentHost] {
-        let current = RemoteBundle.main?.manifest.loomd
+        let current: LoomdVersion? = Arch.current.flatMap { arch in
+            try? LocalRuntimeBundle.loadManifest(resources: Bundle.main.resourceURL, arch: arch).manifest.loomd
+        }
         return HostStore.shared.hosts.map { host in
             let attention = AttentionCenter.shared.hosts[host.id]
             let agents = attention?.online == true ? attention?.snapshot?.agents?.map(AppUpdateAgent.init) : nil
             let loomd: AppUpdateLoomdChange?
             if host.isLocal {
                 loomd = .local(current: current, next: next)
-            } else if let session = HostSessionCenter.shared.all.first(where: { $0.hostID == host.id }),
-                      session.isOnline, let hello = session.gatewayHello {
-                loomd = .remote(hello: hello, next: next, autoInstall: host.autoInstall)
             } else {
-                loomd = nil
+                loomd = .unchanged
             }
             return AppUpdateAgentHost(id: host.id, name: host.displayName, isLocal: host.isLocal, agents: agents, loomd: loomd)
         }
@@ -910,19 +786,6 @@ final class AppUpdateCenter {
         }
     }
 
-    /// FT138-01: 「这次不升级」 turns automatic loomd upgrade off for these
-    /// hosts, the setting the reconnect already honours and the user can turn
-    /// back on in 「管理远程… → 编辑…」.
-    private func keepRemoteLoomd(_ ids: [UUID]) {
-        for id in ids {
-            guard var host = HostStore.shared.host(id) else { continue }
-            host.autoInstall = false
-            do { try HostStore.shared.save(host) } catch {
-                NSLog("Argo: 无法关闭 %@ 的自动升级：%@", host.displayName, error.localizedDescription)
-            }
-        }
-    }
-
     private func clearIdleWatch() {
         idleWatch = nil
         idleReady = false
@@ -938,7 +801,7 @@ final class AppUpdateCenter {
             onChange?()
             return
         }
-        guard watch.isDue(agentHosts(next: offer.manifest.remoteLoomd)) else { return }
+        guard watch.isDue(agentHosts(next: offer.manifest.localLoomd)) else { return }
         idleWatch = nil
         idleReady = true
         onChange?()
@@ -952,18 +815,6 @@ final class AppUpdateCenter {
 
     private func alert(_ message: String) {
         alert(title: "Argo 更新", message: message)
-    }
-
-    private func ask(title: String, message: String, confirm: String, cancel: String) -> Bool {
-        panel.close()
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: confirm)
-        alert.addButton(withTitle: cancel)
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func alert(title: String, message: String) {

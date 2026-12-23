@@ -1,34 +1,9 @@
-// Image diff rules and the byte-identical copies carried by the two runtime
-// packages (web/js for Argo's page, vscode-ext/loom-bridge for the webview).
+import * as core from '../../js/image-diff-core.js';
+import * as view from '../../js/image-diff-view.js';
 // The viewer itself needs a DOM; web/dev/e2e-image-diff.mjs and the WebKit
 // scenario drive it in real browsers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../../..');
-const WEB = path.join(REPO, 'web');
-const EXT = path.join(REPO, 'vscode-ext/loom-bridge');
-
-const core = await import(path.join(WEB, 'js/image-diff-core.js'));
-const coreExt = await import(path.join(EXT, 'image-diff-core.js'));
-const view = await import(path.join(WEB, 'js/image-diff-view.js'));
-
-const bytes = (p) => fs.readFileSync(p);
-
-test('the shared viewer files are byte-identical in both runtime packages', () => {
-  for (const [a, b] of [
-    [path.join(WEB, 'js/image-diff-core.js'), path.join(EXT, 'image-diff-core.js')],
-    [path.join(WEB, 'js/image-diff-view.js'), path.join(EXT, 'image-diff-view.js')],
-    [path.join(WEB, 'css/image-diff.css'), path.join(EXT, 'image-diff.css')],
-  ]) {
-    assert.deepEqual(bytes(a), bytes(b), `${path.relative(REPO, a)} and ${path.relative(REPO, b)} drifted`);
-  }
-});
-
 test('isImagePath and mimeFor accept the five formats and nothing else', () => {
   for (const [name, mime] of [['a.png', 'image/png'], ['b.JPG', 'image/jpeg'], ['c.jpeg', 'image/jpeg'], ['d.gif', 'image/gif'], ['e.webp', 'image/webp'], ['f.svg', 'image/svg+xml']]) {
     assert.equal(core.isImagePath(name), true, name);
@@ -131,9 +106,8 @@ test('diffSummary reads as one status line', () => {
   assert.equal(core.diffSummary(0, 0).percent, 0);
 });
 
-test('the viewer module exports the one entry both runtimes mount', () => {
+test('the file tab can mount the image diff viewer', () => {
   assert.equal(typeof view.createImageDiff, 'function');
-  assert.equal(typeof coreExt.sniffMime, 'function');
 });
 
 test('diffRows matches reference compositing across all 256 alpha values, white parity, partial alpha, and buffer aliasing', () => {

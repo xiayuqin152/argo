@@ -31,6 +31,7 @@ func TestAnswerKeysChooseTheClickedOptionPerCLI(t *testing.T) {
 		fails        bool
 	}{
 		{"claude option is its number", "claude", q(nil), "Beta", "2", false},
+		{"claude duplicate option label is ambiguous", "claude", q(func(a *model.Ask) { a.Options = []string{"Beta", "Beta"} }), "Beta", "", true},
 		{"codex option is its number", "codex", q(nil), "Gamma", "3", false},
 		// Review WF-1, measured with option previews: a number only moves the
 		// highlight, Enter submits, and there is no "Type something" row.
@@ -58,6 +59,56 @@ func TestAnswerKeysChooseTheClickedOptionPerCLI(t *testing.T) {
 	}
 }
 
+func TestAnswerKeyStepsSplitClaudeInteractiveSequences(t *testing.T) {
+	opts := []string{"Alpha", "Beta", "Gamma"}
+	stepData := func(steps []replyKeyStep) []string {
+		out := make([]string, len(steps))
+		for i, s := range steps {
+			out[i] = string(s.data)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name, engine string
+		ask          *model.Ask
+		text         string
+		want         []string
+	}{
+		{"claude normal option is one step", "claude", &model.Ask{Options: opts}, "Beta", []string{"2"}},
+		{"claude preview option splits number and Enter", "claude", &model.Ask{Options: opts, Preview: true}, "Beta", []string{"2", "\r"}},
+		{"claude custom text splits open, paste, Enter", "claude", &model.Ask{Options: opts}, "my own", []string{"4", "\x1b[200~my own\x1b[201~", "\r"}},
+		{"codex option is one step", "codex", &model.Ask{Options: opts}, "Gamma", []string{"3"}},
+		{"codex custom text stays one step", "codex", &model.Ask{Options: opts}, "my own", []string{"\x7f\x1b[B\x1b[B\x1b[B\x1b[B\x1b[200~my own\x1b[201~\r"}},
+		{"no options stays one step", "claude", &model.Ask{Text: "token?"}, "tok", []string{"\x1b[200~tok\x1b[201~\r"}},
+	} {
+		steps, err := answerKeySteps(tc.engine, tc.ask, tc.text)
+		if err != nil {
+			t.Fatalf("%s: unexpected err %v", tc.name, err)
+		}
+		got := stepData(steps)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %d steps %q, want %d steps %q", tc.name, len(got), got, len(tc.want), tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Errorf("%s step %d: got %q, want %q", tc.name, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestReviewPositionRefusal(t *testing.T) {
+	if err := reviewPositionRefusal(providers.DialogPosition{}, false); err != errScreenUnknown {
+		t.Fatalf("unknown screen: got %v, want %v", err, errScreenUnknown)
+	}
+	if err := reviewPositionRefusal(providers.DialogPosition{Index: 1}, true); err != errMovedOn(1) {
+		t.Fatalf("not on review: got %v, want %v", err, errMovedOn(1))
+	}
+	if err := reviewPositionRefusal(providers.DialogPosition{Review: true}, true); err != nil {
+		t.Fatalf("on review: got %v, want nil", err)
+	}
+}
+
 // The refusals every remote entry shares (D69, WF-2/WF-4, BG1-02, BG1-20).
 func TestRemoteRefusal(t *testing.T) {
 	reset := time.Now().Add(-time.Minute)
@@ -78,6 +129,8 @@ func TestRemoteRefusal(t *testing.T) {
 		{"permission before the reset", claude, []model.Agent{lead(question, &model.Ask{Kind: "permission", At: reset.Add(-time.Second)})}, question, nil},
 		{"ended member's permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Status: model.Complete, Ask: &model.Ask{Kind: "permission", At: now}}}, question, nil},
 		{"two questions", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Ask: question}}, question, errQueuedDialogs},
+		{"external runner permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Kind: "external:cli", Permission: &model.Ask{Kind: "permission", At: now}}}, question, nil},
+		{"native member permission", claude, []model.Agent{lead(question, nil), {ID: "w", ParentID: "root", Permission: &model.Ask{Kind: "permission", At: now}}}, question, errRemotePermission},
 		{"multiSelect", claude, []model.Agent{lead(question, nil)}, &model.Ask{Multi: true}, errMultiSelect},
 		{"codex showing approvals", model.Manifest{Profile: model.Profile{Engine: "codex", Args: []string{"--full-auto"}}}, []model.Agent{lead(question, nil)}, question, errCodexApprovals},
 		{"codex default launch", model.Manifest{Profile: model.Profile{Engine: "codex"}}, []model.Agent{lead(question, nil)}, question, nil},

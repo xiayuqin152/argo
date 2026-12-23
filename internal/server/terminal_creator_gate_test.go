@@ -194,8 +194,8 @@ func TestTerminalCreatorGateIntegration(t *testing.T) {
 				calls++
 				return map[string]string{"terminal": "mock-result"}, nil
 			}
-			s.TerminalSplit = func(_ context.Context, caller control.Caller, id, direction string) (any, error) {
-				if action != "split" || caller.Run != run || id != "mock-source" || direction != "down" {
+			s.TerminalSplit = func(_ context.Context, caller control.Caller, targetWS, id, direction string) (any, error) {
+				if action != "split" || caller.Run != run || targetWS != ws.ID || id != "mock-source" || direction != "down" {
 					t.Error("split lost caller or UI arguments")
 				}
 				calls++

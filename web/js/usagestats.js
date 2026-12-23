@@ -4,10 +4,11 @@
 // is used — the bars are CSS.
 import { h, morph, icon, bus, store } from './util.js';
 import { app, hostFocused } from './state.js';
-import { apiFor, api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { register } from './commands.js';
-import { toast, toastError } from './ui.js';
+import { toast, toastError, registerDialog, menuOpen } from './ui.js';
+import { createImeGuard, bindImeGuard } from './ime.js';
 import { formatTokens } from './usage.js';
 import { focusableElements, captureFocusTarget, restoreFocus } from './focus.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
@@ -43,6 +44,7 @@ let forceNext = false;
 let activeRead = null;
 let claiming = null;
 let removing = null;
+const addingProjects = new Set();
 // The inline price-table editor (feat/usage-by-repo); null when closed.
 let pricingEdit = null;
 const pricingRowKeys = new WeakMap();
@@ -122,14 +124,14 @@ export function load(force = false) {
 // the item stays short when nothing runs.
 export function usageIndicator() {
   if (app.settings.usageIndicator === false) return null;
-  const speed = speedSuffixText();
+  const speed = app.settings.workspaceMode === 'session' ? '' : speedSuffixText();
   const text = (error ? '今日 —' : usageIndicatorText(summary)) + speed;
   const base = error ? '用量统计读取失败：' + error : usageIndicatorTitle(summary);
   const title = speed ? base + '\n' + speedSuffixTitle() : base;
   return h('button.sb-item.usage', {
     type: 'button', dataset: { key: 'usage' }, title, 'aria-label': title,
     onclick: () => openUsagePanel(),
-  }, icon('chart'), text);
+  }, app.settings.workspaceMode === 'session' ? null : icon('chart'), text);
 }
 
 function metric(label, value, title) {
@@ -208,10 +210,11 @@ function otherItem(r, itemKey) {
     : h('span.us-rank-name', r.name);
   const last = otherLastDay(r.row);
   const title = `${r.row.path || r.name}\n${rowTitle(r)}${last ? ` · 最后活动 ${last}` : ''}`;
+  const adding = addingProjects.has(`${activeHostID()}\0${r.row.path}`);
   return h('div.us-other-item', { key: itemKey },
     h('div.us-other-row', { title },
       name, h('span.us-rank-val', r.tokens),
-      r.row.addable ? h('button.us-add', { type: 'button', title: `把 ${r.row.path} 添加为项目，之后它的用量单独成行`, onclick: () => addProject(r.row) }, '添加为项目') : null),
+      r.row.addable ? h('button.us-add', { type: 'button', disabled: adding, title: `把 ${r.row.path} 添加为项目，之后它的用量单独成行`, onclick: () => addProject(r.row) }, adding ? '添加中…' : '添加为项目') : null),
     open ? otherChildren(r) : null);
 }
 
@@ -237,15 +240,25 @@ function toggleOther(path) {
 
 async function addProject(row) {
   const path = row.path;
+  const hostID = activeHostID();
+  const pendingKey = `${hostID}\0${path}`;
+  if (!path || addingProjects.has(pendingKey)) return;
   // A repository row is added as that repository, under its displayed name;
   // a directory row keeps its basename.
   const name = row.repo ? row.name : (path.split('/').filter(Boolean).pop() || path);
+  addingProjects.add(pendingKey);
+  panel?.render();
   try {
-    await api.createProject({ name, path });
-    toast(`已添加项目「${name}」`);
-    load(true);
+    await apiFor(hostID).createProject({ name, path });
+    if (hostFocused(hostID)) {
+      toast(`已添加项目「${name}」`);
+      load(true);
+    }
   } catch (e) {
-    toastError('添加项目失败：', e);
+    if (hostFocused(hostID)) toastError('添加项目失败：', e);
+  } finally {
+    addingProjects.delete(pendingKey);
+    if (hostFocused(hostID)) panel?.render();
   }
 }
 
@@ -253,7 +266,8 @@ async function addProject(row) {
 // session (the review rows' path); usage of other sessions is per cwd.
 function agentRowOptions(r) {
   if (r.row.kind !== 'agent') return { tag: h('span.us-tag', { title: '不是 Argo 启动的会话，按工作目录合计' }, '外部') };
-  return { onclick: () => { closePanel(false); bus.emit('digest-open', { kind: 'agent', id: r.row.run, ws: r.row.workspace || '', engine: r.row.engine || '', session: r.row.session || '' }); } };
+  const hostID = activeHostID();
+  return { onclick: () => { closePanel(false); bus.emit('digest-open', { kind: 'agent', id: r.row.run, ws: r.row.workspace || '', engine: r.row.engine || '', session: r.row.session || '', hostID }); } };
 }
 
 function cliRowOptions(r) {
@@ -334,8 +348,10 @@ async function saveClaim() {
   try {
     await apiFor(current.hostID).editProfile({ action: 'models', command: profile.command, models });
     if (claiming === current) claiming = null;
-    toast(`已把 ${current.model} 归到 ${profile.name}`);
-    if (hostFocused(current.hostID)) load(true);
+    if (hostFocused(current.hostID)) {
+      toast(`已把 ${current.model} 归到 ${profile.name}`);
+      load(true);
+    }
   } catch (e) {
     if (claiming !== current) return;
     current.saving = false;
@@ -353,10 +369,12 @@ async function removeAttribution(row) {
   panel?.render();
   try {
     await apiFor(current.hostID).editProfile({ action: 'models', command: owner.command, models: [] });
-    toast(`已移除 ${owner.name} 的全部模型归属`);
-    if (hostFocused(current.hostID)) load(true);
+    if (hostFocused(current.hostID)) {
+      toast(`已移除 ${owner.name} 的全部模型归属`);
+      load(true);
+    }
   } catch (e) {
-    toastError('移除归属失败：', e);
+    if (hostFocused(current.hostID)) toastError('移除归属失败：', e);
   } finally {
     if (removing === current) {
       removing = null;
@@ -745,7 +763,9 @@ function closePanel(restore = true) {
   claiming = null;
   removing = null;
   pricingEdit = null;
-  const { root, onKey, prev, prevTarget } = panel;
+  const { root, onKey, dialog, unbindIme, prev, prevTarget } = panel;
+  dialog.remove();
+  unbindIme();
   root.remove();
   document.removeEventListener('keydown', onKey, true);
   panel = null;
@@ -768,9 +788,16 @@ export function openUsagePanel() {
   const box = h('section.usage-panel', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '用量统计', tabindex: '-1' },
     h('header.usage-head', h('h2', '用量统计'), h('span.us-range', '本地原生 transcript'), refreshBtn, closeBtn),
     body);
-  const root = h('div.usage-backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === root) closePanel(); } }, box);
+  const ime = createImeGuard();
+  const unbindIme = typeof box.addEventListener === 'function' ? bindImeGuard(box, ime) : () => {};
+  const dialog = registerDialog({
+    close: () => closePanel(false),
+    onShortcut: (id) => { if (id === 'closeTab' || id === 'usageStats') closePanel(); },
+  });
+  const root = h('div.usage-backdrop', { 'data-native-overlay': true, onmousedown: (e) => { if (e.target === root && dialog.isTop() && !menuOpen()) closePanel(); } }, box);
   // A-05: the backdrop covers the page, so Tab cycles inside the panel (ui.js modal rule).
   const onKey = (e) => {
+    if (!dialog.isTop() || menuOpen() || ime.ownsKeyDown(e)) return;
     if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); closePanel(); return; }
     // Only while the keyboard is in the panel (or lost to <body>): a palette or dialog above keeps its own Tab.
     const a = document.activeElement;
@@ -787,7 +814,7 @@ export function openUsagePanel() {
   // Begin on an available control, using the same rules as the Tab cycle.
   // Disabled model selectors and closed disclosures cannot take focus.
   const start = () => (focusableElements(body)[0] || box).focus();
-  panel = { root, body, onKey, prev, prevTarget: captureFocusTarget(prev), render: () => {
+  panel = { root, body, onKey, dialog, unbindIme, prev, prevTarget: captureFocusTarget(prev), render: () => {
     const a = document.activeElement, held = a === box || body.contains(a);
     const target = captureFocusTarget(a);
     const selection = a?.selectionStart == null ? null : [a.selectionStart, a.selectionEnd];

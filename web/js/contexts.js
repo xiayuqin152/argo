@@ -1,7 +1,7 @@
 // Contexts (docs/api.md v1.3): every item of the Orca-style sidebar tree is a
 // context — a trunk repo, a task (worktrees of the same
 // name across repos) or one worktree of a task. Each context owns its own
-// terminal tabs and its own VS Code window. Pure module (node-testable).
+// terminal and file tabs. Pure module (node-testable).
 import { fuzzy } from './fuzzy.js';
 import { opText } from './git-op-model.js';
 import { uiStatus, maxAttention, topAgent, freshSince, isUnread, isNeedsYou } from './agentstate.js';
@@ -22,54 +22,14 @@ export function parseKey(key) {
 export const kindOf = (r) => r.kind || (r.worktree ? 'worktree' : 'repo');
 const within = (p, root) => p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
 
-// Editor defaults (2026-10 feedback): a repository context opens its own
-// editor; a manual folder starts terminal-only
-// and ask for a directory the first time the user opens the editor.
-const REPO_KINDS = new Set(['main', 'worktree', 'repo']);
-const TRUNK_KINDS = new Set(['main', 'repo', 'folder']);
-export function contextKind(ws, key) {
-  const k = parseKey(key);
-  if (!k) return null;
-  if (k.type === 'task') return 'task';
-  const r = ws?.roots?.find((x) => x.path === k.path);
-  return r ? kindOf(r) : null;
-}
-// Directories the editor may show for one context. A multi-repo task offers
-// its own repos; a plain folder offers every authorized workspace root so the
-// user can pick a repository; a single repo context offers only that root.
-export function editorRoots(ws, key) {
-  if (!ws) return [];
-  const kind = contextKind(ws, key);
-  if (kind === 'folder') return (ws.roots || []).map((r) => r.path);
-  return contextRoots(ws, key);
-}
-const rootOfContext = (ws, key) => {
-  const k = parseKey(key);
-  return k?.type === 'root' ? ws?.roots?.find((r) => r.path === k.path) || null : null;
-};
-// A real Git checkout (root.git from the workspace API) opens its matching
-// code directory by default. An ordinary manual folder/workspace, including a
-// plain parent of repositories, starts terminal-only and requires an explicit
-// editor open/directory choice.
-export const editorOpensByDefault = (ws, key) => {
-  const kind = contextKind(ws, key);
-  if (kind === 'task') return true;
-  if (!REPO_KINDS.has(kind)) return false;
-  return !!rootOfContext(ws, key)?.git;
-};
-// A task keeps its existing multi-root window: review and file links for the
-// whole task rely on every task folder being present, and the bar names it
-// instead of picking one repository. The workspace directory picker
-// is where a multi-repo workspace chooses a concrete directory.
-export const editorUsesAllRoots = (ws, key) => contextKind(ws, key) === 'task';
-export function editorDefaultRoot(ws, key, preferred) {
-  const kind = contextKind(ws, key);
-  if (kind === 'task') return null;
-  if (!REPO_KINDS.has(kind) || !rootOfContext(ws, key)?.git) return null;
-  const roots = editorRoots(ws, key);
-  return roots.includes(preferred) ? preferred : roots[0] || null;
+// Contexts may include both a project directory and a checkout under it.
+export function containingRoot(roots, path) {
+  let best = '';
+  for (const root of roots) if (root.length > best.length && within(path, root)) best = root;
+  return best;
 }
 
+const TRUNK_KINDS = new Set(['main', 'repo', 'folder']);
 export function contextRoots(ws, key) {
   const k = parseKey(key);
   if (!ws || !k) return [];
@@ -86,34 +46,16 @@ export function contextRoots(ws, key) {
   const rootSet = new Set(roots.map((r) => r?.path).filter(Boolean));
   return taskRoots.filter((p) => rootSet.has(p));
 }
-export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
-
-// The editor tab an explicit file link opens in (WF-11). An existing tab that
-// already has the file's repository as one of its folders keeps cross-repo
-// search and navigation: the active tab first, then one of the link's own
-// context, then the widest. Without one, a task link opens the task's
-// multi-root editor; anything else opens the repository's own tab. A tab only
-// counts when it has the file's deepest root itself, so a parent folder tab
-// does not swallow a repository's links. Null when no root holds the path.
-export function editorTabForPath(ws, tabs, active, ctx, path) {
-  const root = contextOf(ws, path);
-  if (!root) return null;
-  const repo = root.slice(5);
-  let rootSet = null;
-  const authorized = (t) => {
-    if (!rootSet) rootSet = new Set((ws.roots || []).map((r) => r.path));
-    return t.roots.every((p) => rootSet.has(p));
-  };
-  const score = (t) => [t.id === active, t.context === ctx, t.roots.length];
-  const best = (tabs || []).filter((t) => t.roots.includes(repo) && authorized(t))
-    .sort((a, b) => { const x = score(a), y = score(b); return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); })[0];
-  if (best) return { context: best.context, roots: [...best.roots] };
-  if (editorUsesAllRoots(ws, ctx)) {
-    const roots = contextRoots(ws, ctx);
-    if (roots.includes(repo)) return { context: ctx, roots };
-  }
-  return { context: root, roots: [repo] };
+// Prefer a live checkout of the same task when the last one went offline.
+// Keep an unavailable path when all are missing so the launch reports it.
+export function launchRoot(ws, key, preferred) {
+  const roots = contextRoots(ws, key);
+  if (roots.length < 2) return roots[0];
+  const missing = new Set(ws.roots.filter(r => r.missing).map(r => r.path));
+  if (roots.includes(preferred) && !missing.has(preferred)) return preferred;
+  return roots.find(path => !missing.has(path)) || roots[0];
 }
+export const contextExists = (ws, key) => contextRoots(ws, key).length > 0;
 
 // The context a path belongs to: the deepest root containing it.
 export function contextOf(ws, path) {
@@ -186,8 +128,8 @@ const MORE_THRESHOLD = 8;
 
 // A workspace's explicitly focused directories (server field). The current
 // contract always returns an array; an empty one means no repository has been
-// selected for requirement/editor navigation yet. It never removes directory
-// authorization, terminals, Agents or already-open editor tabs.
+// selected for requirement navigation yet. It never removes directory
+// authorization, terminals, Agents or open file tabs.
 export const focusPaths = (ws) => {
   const roots = new Set((ws?.roots || []).map((r) => r.path));
   return (Array.isArray(ws?.focus) ? ws.focus : []).filter((p) => roots.has(p));

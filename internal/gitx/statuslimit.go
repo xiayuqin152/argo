@@ -35,6 +35,7 @@ func readStatusLimit(ctx context.Context, dir string, limit int) (st Status, top
 	cmd := exec.CommandContext(cmdCtx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	configureProcessGroup(cmd)
 	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

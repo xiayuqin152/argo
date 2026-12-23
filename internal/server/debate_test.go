@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,11 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/debate"
 	"loom/internal/events"
@@ -1133,4 +1136,845 @@ func TestDebatePutBriefReloadsUnderLockAndDropsQueuedOutBrief(t *testing.T) {
 	if got := e.s.queue.count(cur.Author.Run); got != 1 {
 		t.Fatalf("conflicting putDebateBrief mutated author queue: count=%d, want 1", got)
 	}
+}
+
+// OutClosing queued in the author's run queue while the author cannot drain
+// immediately must remain deliverable once the next debateHub.step transitions
+// StatusRunning -> StatusStopped via StopConclusion or StopQuiet, while
+// non-closing stops (StopUser / StopTokenBudget) must withdraw any queued
+// OutClosing from queue.json and reject it in queueHold.
+func TestDebateOutClosingQueueHoldAndStopWithdraw(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	setupClosingQueued := func(t *testing.T, reason string, extra map[string]any) (*env, string, debate.Debate, int, *debateFake, *debateFake, *debateHub) {
+		t.Helper()
+		e := newEnvWith(t, Timing{
+			LoadEvery:    time.Millisecond,
+			PollEvery:    20 * time.Millisecond,
+			QueueEvery:   time.Hour,
+			EnterDelay:   time.Millisecond,
+			DebateTokens: time.Millisecond,
+			DebateGrace:  time.Nanosecond,
+		})
+		fakeAgent(t, e)
+		e.s.Native = nil
+		svc, err := usagestats.New(usagestats.Options{
+			StateFile:  filepath.Join(e.home, "usage-state.json"),
+			ConfigFile: filepath.Join(e.home, "usage-config.json"),
+			Homes:      []usagestats.Home{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+		e.s.SessionUsage = svc.UsageOfFiles
+
+		bin := filepath.Dir(e.s.Exe)
+		writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+		cfg := map[string]any{"profiles": []map[string]string{
+			{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+		}}
+		b, _ := json.Marshal(cfg)
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+
+		root, _ := e.repos()
+		ws := e.workspace(root)
+		_, man, af := e.managedSide(ws, root)
+		af.turn("impl", "done")
+
+		body := map[string]any{
+			"author":   map[string]any{"run": man.ID},
+			"reviewer": "Fake CC",
+			"brief":    debateBrief,
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		d := e.startDebate(ws, body)
+		rf := e.confirmDebate(ws, d.ID)
+		h := e.s.debates
+
+		// Step 1: enqueue OutReview into reviewer's queue and drain it to reviewer CLI.
+		h.step(d.ID)
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, ok := h.store.Get(d.ID)
+		if !ok {
+			t.Fatal("debate missing after confirm")
+		}
+		if _, err := e.s.queue.deliverReady(cur.Reviewer.Run, terms); err != nil {
+			t.Fatalf("deliverReady reviewer: %v", err)
+		}
+		reviewMsg := rf.waitMessage(1)
+
+		// Reviewer replies with a new suggestion so Decide chooses ActionClosing.
+		reply := "[F1][建议] 变量名 cnt 可以更清楚。"
+		if reason == debate.StopConclusion {
+			reply += "\n【审阅结论】无阻塞问题"
+		}
+		rf.turn(reviewMsg, reply)
+
+		// Advance until the reviewer reply is collected and OutClosing is pending.
+		deadline := time.Now().Add(10 * time.Second)
+		var closingSeq int
+		for {
+			h.step(d.ID)
+			cur, ok = h.store.Get(d.ID)
+			if !ok {
+				t.Fatal("debate missing while waiting for OutClosing")
+			}
+			if p := cur.Pending(); p != nil && p.Kind == debate.OutClosing {
+				if cur.Closing != reason {
+					t.Fatalf("cur.Closing = %q, want %q", cur.Closing, reason)
+				}
+				closingSeq = p.Seq
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for pending OutClosing: status=%s closing=%q outs=%+v", cur.Status, cur.Closing, cur.Outs)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Make the author busy (Working) before h.step sends OutClosing so
+		// Deliver(..., When: "queue") queues OutClosing without draining it.
+		af.start("author busy turn")
+		waitAuthorState := func(want state.State) {
+			t.Helper()
+			waitDeadline := time.Now().Add(10 * time.Second)
+			for {
+				if e.s.agents.ensureLoadedBy(cur.Author.Run, time.Now()) {
+					if v, err := e.s.agents.team(cur.Author.Run, cur.Author.Terminal); err == nil && v.View.State == want {
+						return
+					}
+				}
+				if time.Now().After(waitDeadline) {
+					t.Fatalf("author never reached state %s", want)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		waitAuthorState(state.Working)
+
+		// Step 2: h.send queues OutClosing into author's run queue while author
+		// is busy, and marks Sent=true, Done=true.
+		h.step(d.ID)
+		cur, ok = h.store.Get(d.ID)
+		if !ok {
+			t.Fatal("debate missing after queueing OutClosing")
+		}
+		if cur.Status != debate.StatusRunning || cur.Closing != reason {
+			t.Fatalf("expected StatusRunning with Closing=%q after queueing OutClosing, got status=%s closing=%q", reason, cur.Status, cur.Closing)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 1 {
+			t.Fatalf("author queue count = %d, want 1", got)
+		}
+		return e, ws, cur, closingSeq, af, rf, h
+	}
+
+	for _, reason := range []string{debate.StopConclusion, debate.StopQuiet} {
+		t.Run("drains_after_"+reason, func(t *testing.T) {
+			e, _, cur, closingSeq, af, _, h := setupClosingQueued(t, reason, nil)
+
+			// Also hold author drain with an active page draft before author finishes
+			// its busy turn and before the next step transitions the debate to stopped.
+			sub := &debateSub{hub: h, sink: discardDebateSink{}}
+			h.mu.Lock()
+			h.subs[sub] = true
+			h.mu.Unlock()
+			defer sub.Close()
+			draftJSON, _ := json.Marshal(map[string]any{"drafts": []string{cur.Author.Terminal}})
+			sub.Inbound(draftJSON)
+
+			// Next step sees Pending()==nil, Awaiting()==nil, Closing==reason -> StatusStopped.
+			h.step(cur.ID)
+			stopped, ok := h.store.Get(cur.ID)
+			if !ok || stopped.Status != debate.StatusStopped || stopped.Stop == nil || stopped.Stop.Reason != reason {
+				t.Fatalf("debate did not stop with %q: %+v", reason, stopped)
+			}
+
+			// Author finishes its busy turn and returns to Done; the active page
+			// draft still holds OutClosing in the queue.
+			af.finish("author busy turn done")
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if e.s.agents.ensureLoadedBy(cur.Author.Run, time.Now()) {
+					if v, err := e.s.agents.team(cur.Author.Run, cur.Author.Terminal); err == nil && v.View.State == state.Done {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("author never returned to state.Done")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			authorInfo, err := e.s.PTY.Get(cur.Author.Terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			qid := debateQueueID(cur.ID, closingSeq)
+
+			// Identity check must still be enforced for OutClosing after natural stop.
+			if why := h.queueHold(target{run: cur.Reviewer.Run, info: authorInfo}, qid); !strings.Contains(why, "不再投递") {
+				t.Fatalf("queueHold with wrong run = %q, want identity refusal", why)
+			}
+
+			// Page draft hold must still be enforced while draft is present.
+			if why := h.queueHold(target{run: cur.Author.Run, info: authorInfo}, qid); !strings.Contains(why, "草稿") {
+				t.Fatalf("queueHold with active draft = %q, want draft hold", why)
+			}
+			terms, err := e.s.agentTerminals()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.s.queue.deliverReady(cur.Author.Run, terms); err != nil {
+				t.Fatalf("deliverReady while draft held: %v", err)
+			}
+			if got := e.s.queue.count(cur.Author.Run); got != 1 {
+				t.Fatalf("OutClosing drained while draft held: queue count=%d, want 1", got)
+			}
+
+			// Clearing the draft lets queueHold pass and deliverReady drain OutClosing.
+			sub.Inbound(json.RawMessage(`{"drafts":[]}`))
+			if why := h.queueHold(target{run: cur.Author.Run, info: authorInfo}, qid); why != "" {
+				t.Fatalf("queueHold after draft cleared = %q, want empty", why)
+			}
+			terms, err = e.s.agentTerminals()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.s.queue.deliverReady(cur.Author.Run, terms); err != nil {
+				t.Fatalf("deliverReady after draft cleared: %v", err)
+			}
+			if got := e.s.queue.count(cur.Author.Run); got != 0 {
+				t.Fatalf("OutClosing remained wedged after draft cleared: queue count=%d", got)
+			}
+			contains(t, "closing to author", af.waitMessage(1), "终局，无需回复", "[F1][建议]")
+		})
+	}
+
+	t.Run("stop_user_withdraws_and_rejects", func(t *testing.T) {
+		e, ws, cur, closingSeq, af, _, h := setupClosingQueued(t, debate.StopConclusion, nil)
+		qid := debateQueueID(cur.ID, closingSeq)
+		runDir, err := store.Dir(cur.Author.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeSession, err := os.ReadFile(filepath.Join(runDir, sessionQueueFile))
+		if err != nil || !strings.Contains(string(beforeSession), qid) {
+			t.Fatalf("fixture: expected %s in %s before stop: err=%v body=%s", qid, sessionQueueFile, err, beforeSession)
+		}
+
+		e.api(http.MethodPost, e.debatePath(ws, cur.ID)+"/stop", map[string]any{}, nil)
+		stopped, ok := h.store.Get(cur.ID)
+		if !ok || stopped.Status != debate.StatusStopped || stopped.Stop == nil || stopped.Stop.Reason != debate.StopUser {
+			t.Fatalf("debate not stopped by user: %+v", stopped)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 0 {
+			t.Fatalf("StopUser left OutClosing in author queue: count=%d", got)
+		}
+		for _, fname := range []string{queueFileName, sessionQueueFile} {
+			afterJSON, err := os.ReadFile(filepath.Join(runDir, fname))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(afterJSON), qid) {
+				t.Fatalf("StopUser left %s in %s: %s", qid, fname, afterJSON)
+			}
+		}
+		authorInfo, err := e.s.PTY.Get(cur.Author.Terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if why := h.queueHold(target{run: cur.Author.Run, info: authorInfo}, qid); why != "对抗审阅已停止转话" {
+			t.Fatalf("queueHold for StopUser = %q, want %q", why, "对抗审阅已停止转话")
+		}
+		af.quiet(0, 150*time.Millisecond)
+	})
+
+	t.Run("stop_token_budget_withdraws_and_rejects", func(t *testing.T) {
+		e, _, cur, closingSeq, af, rf, h := setupClosingQueued(t, debate.StopConclusion, map[string]any{"tokenBudget": 1000})
+		qid := debateQueueID(cur.ID, closingSeq)
+		runDir, err := store.Dir(cur.Author.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeSession, err := os.ReadFile(filepath.Join(runDir, sessionQueueFile))
+		if err != nil || !strings.Contains(string(beforeSession), qid) {
+			t.Fatalf("fixture: expected %s in %s before stop: err=%v body=%s", qid, sessionQueueFile, err, beforeSession)
+		}
+
+		// Exceed tokenBudget on the reviewer side while author stays Working so
+		// advance finishes with StopTokenBudget before OutClosing can drain.
+		rf.append(rf.answerRecord("budget spent", 1500))
+		time.Sleep(5 * time.Millisecond)
+		h.step(cur.ID)
+
+		stopped, ok := h.store.Get(cur.ID)
+		if !ok || stopped.Status != debate.StatusStopped || stopped.Stop == nil || stopped.Stop.Reason != debate.StopTokenBudget {
+			t.Fatalf("debate did not stop for tokenBudget: %+v", stopped)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 0 {
+			t.Fatalf("StopTokenBudget left OutClosing in author queue: count=%d", got)
+		}
+		for _, fname := range []string{queueFileName, sessionQueueFile} {
+			afterJSON, err := os.ReadFile(filepath.Join(runDir, fname))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(afterJSON), qid) {
+				t.Fatalf("StopTokenBudget left %s in %s: %s", qid, fname, afterJSON)
+			}
+		}
+		authorInfo, err := e.s.PTY.Get(cur.Author.Terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if why := h.queueHold(target{run: cur.Author.Run, info: authorInfo}, qid); why != "对抗审阅已停止转话" {
+			t.Fatalf("queueHold for StopTokenBudget = %q, want %q", why, "对抗审阅已停止转话")
+		}
+		af.quiet(0, 150*time.Millisecond)
+	})
+}
+
+func TestDebateDeliverRunRejectsDeadOrSwitchedSideForClosingAndVerdict(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	newBase := func(t *testing.T) (*env, string, string, *debateFake, *debateHub, debate.Debate, *debateFake) {
+		t.Helper()
+		e := newEnvWith(t, Timing{
+			LoadEvery:    time.Millisecond,
+			PollEvery:    20 * time.Millisecond,
+			QueueEvery:   time.Hour,
+			EnterDelay:   time.Millisecond,
+			DebateTokens: time.Millisecond,
+			DebateGrace:  time.Nanosecond,
+		})
+		fakeAgent(t, e)
+		e.s.Native = nil
+		svc, err := usagestats.New(usagestats.Options{
+			StateFile:  filepath.Join(e.home, "usage-state.json"),
+			ConfigFile: filepath.Join(e.home, "usage-config.json"),
+			Homes:      []usagestats.Home{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+		e.s.SessionUsage = svc.UsageOfFiles
+
+		bin := filepath.Dir(e.s.Exe)
+		writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+		cfg := map[string]any{"profiles": []map[string]string{
+			{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+		}}
+		b, _ := json.Marshal(cfg)
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+
+		root, _ := e.repos()
+		ws := e.workspace(root)
+		_, man, af := e.managedSide(ws, root)
+		af.turn("impl", "done")
+		d := e.startDebate(ws, map[string]any{
+			"author":   map[string]any{"run": man.ID},
+			"reviewer": "Fake CC",
+			"brief":    debateBrief,
+		})
+		rf := e.confirmDebate(ws, d.ID)
+		h := e.s.debates
+
+		// Send OutReview to reviewer and deliver it so reviewer is bound.
+		h.step(d.ID)
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, ok := h.store.Get(d.ID)
+		if !ok {
+			t.Fatal("debate missing after confirm")
+		}
+		if _, err := e.s.queue.deliverReady(cur.Reviewer.Run, terms); err != nil {
+			t.Fatalf("deliverReady reviewer: %v", err)
+		}
+		reviewMsg := rf.waitMessage(1)
+		rf.turn(reviewMsg, "[F1][建议] 变量名 cnt 可以更清楚。\n【审阅结论】无阻塞问题")
+
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			h.step(d.ID)
+			cur, ok = h.store.Get(d.ID)
+			if !ok {
+				t.Fatal("debate missing while waiting for OutClosing")
+			}
+			if p := cur.Pending(); p != nil && p.Kind == debate.OutClosing {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for pending OutClosing: status=%s outs=%+v", cur.Status, cur.Outs)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return e, ws, root, af, h, cur, rf
+	}
+
+	breakSide := func(t *testing.T, e *env, root string, side debate.Side, mode string) {
+		t.Helper()
+		switch mode {
+		case "session_switched":
+			newSID := store.UUID()
+			newTr := filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), newSID+".jsonl")
+			write(t, newTr, `{"type":"user","sessionId":"`+newSID+`","cwd":`+strconvQuote(root)+`,"message":{"role":"user","content":"fresh"}}`+"\n")
+			if err := store.Write(side.Run, "binding.json", providers.Binding{SessionID: newSID, Transcript: newTr}); err != nil {
+				t.Fatal(err)
+			}
+		case "runtime_exited":
+			man, err := store.Manifest(side.Run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			rt, err := store.ReadWrapperProcess(side.Run)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			rt.LaunchID = man.LaunchID
+			rt.Exited = &now
+			if err := store.Write(side.Run, "runtime.json", rt); err != nil {
+				t.Fatal(err)
+			}
+		case "pty_not_alive":
+			info, err := e.s.PTY.Get(side.Terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Kill(info.PID, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				cur, err := e.s.PTY.Get(side.Terminal)
+				if err == nil && !cur.Alive {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("terminal %s never transitioned to !Alive: info=%+v err=%v", side.Terminal, cur, err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		default:
+			t.Fatalf("unknown mode %q", mode)
+		}
+	}
+
+	assertNoQueueOrphan := func(t *testing.T, e *env, run, qid string) {
+		t.Helper()
+		if got := e.s.queue.count(run); got != 0 {
+			t.Fatalf("run %s queue count = %d, want 0 (orphaned %s)", run, got, qid)
+		}
+		runDir, err := store.Dir(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fname := range []string{queueFileName, sessionQueueFile} {
+			raw, err := os.ReadFile(filepath.Join(runDir, fname))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), qid) {
+				t.Fatalf("run %s left orphaned %s in %s: %s", run, qid, fname, raw)
+			}
+		}
+	}
+
+	modes := []string{"session_switched", "runtime_exited", "pty_not_alive"}
+
+	for _, mode := range modes {
+		t.Run("closing_author_"+mode, func(t *testing.T) {
+			e, _, root, _, h, cur, _ := newBase(t)
+			pending := cur.Pending()
+			if pending == nil || pending.Kind != debate.OutClosing {
+				t.Fatalf("expected pending OutClosing: %+v", cur.Outs)
+			}
+			qid := debateQueueID(cur.ID, pending.Seq)
+
+			breakSide(t, e, root, cur.Author, mode)
+
+			sent, _, err := h.deliver(cur, *pending)
+			if sent || !errors.Is(err, errDebateGone) {
+				t.Fatalf("deliver(OutClosing, %s) = (%v, %v), want (false, errDebateGone)", mode, sent, err)
+			}
+			assertNoQueueOrphan(t, e, cur.Author.Run, qid)
+
+			// First step records gone timestamp; OutClosing remains unsent and unqueued.
+			h.step(cur.ID)
+			mid, _ := h.store.Get(cur.ID)
+			if p := mid.Pending(); p == nil || p.Seq != pending.Seq || p.Sent {
+				t.Fatalf("after first step (%s), OutClosing must stay unsent: %+v", mode, mid.Outs)
+			}
+			assertNoQueueOrphan(t, e, cur.Author.Run, qid)
+
+			// Second step passes DebateGrace -> sideGone marks debate StatusInterrupted.
+			time.Sleep(time.Millisecond)
+			h.step(cur.ID)
+			after, _ := h.store.Get(cur.ID)
+			if after.Status != debate.StatusInterrupted {
+				t.Fatalf("after sideGone (%s), status = %s, want StatusInterrupted", mode, after.Status)
+			}
+			assertNoQueueOrphan(t, e, cur.Author.Run, qid)
+		})
+	}
+
+	for _, role := range []string{debate.RoleAuthor, debate.RoleReviewer} {
+		for _, mode := range modes {
+			t.Run("verdict_"+role+"_"+mode, func(t *testing.T) {
+				e, ws, root, af, h, cur, rf := newBase(t)
+				// Stop the debate cleanly and enqueue pending OutVerdict messages
+				// (one for Author, one for Reviewer) directly on StatusStopped.
+				e.api(http.MethodPost, e.debatePath(ws, cur.ID)+"/stop", map[string]any{}, nil)
+				otherRole := debate.RoleReviewer
+				otherFake, wantOtherMsg := rf, 2 // reviewer already received OutReview (#1)
+				if role == debate.RoleReviewer {
+					otherRole = debate.RoleAuthor
+					otherFake, wantOtherMsg = af, 1
+				}
+				var targetSeq int
+				if _, err := h.store.Update(cur.ID, func(x *debate.Debate) error {
+					a := x.Enqueue(role, debate.OutVerdict, "ruling for "+role, false)
+					_ = x.Enqueue(otherRole, debate.OutVerdict, "ruling for "+otherRole, false)
+					targetSeq = a.Seq
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				cur, _ = h.store.Get(cur.ID)
+				if cur.Status != debate.StatusStopped {
+					t.Fatalf("expected StatusStopped, got %s", cur.Status)
+				}
+				pending := cur.Pending()
+				if pending == nil || pending.Kind != debate.OutVerdict || pending.Seq != targetSeq {
+					t.Fatalf("expected pending OutVerdict seq=%d for %s, got %+v", targetSeq, role, pending)
+				}
+				targetSide := cur.Side(role)
+				qid := debateQueueID(cur.ID, targetSeq)
+
+				breakSide(t, e, root, targetSide, mode)
+
+				sent, _, err := h.deliver(cur, *pending)
+				if sent || !errors.Is(err, errDebateGone) {
+					t.Fatalf("deliver(OutVerdict %s/%s) = (%v, %v), want (false, errDebateGone)", role, mode, sent, err)
+				}
+				assertNoQueueOrphan(t, e, targetSide.Run, qid)
+
+				// Step 1: records gone time; ruling stays unsent and unqueued.
+				h.step(cur.ID)
+				mid, _ := h.store.Get(cur.ID)
+				if p := mid.Pending(); p == nil || p.Seq != targetSeq || p.Sent {
+					t.Fatalf("after first step (verdict %s/%s), ruling must stay unsent: %+v", role, mode, mid.Outs)
+				}
+				assertNoQueueOrphan(t, e, targetSide.Run, qid)
+
+				// Step 2: passes DebateGrace -> sideGone drops undelivered ruling for the
+				// dead/switched side on StatusStopped without touching its queue.json.
+				time.Sleep(time.Millisecond)
+				h.step(cur.ID)
+				afterDrop, _ := h.store.Get(cur.ID)
+				if afterDrop.Status != debate.StatusStopped {
+					t.Fatalf("status after dropping verdict = %s, want StatusStopped", afterDrop.Status)
+				}
+				assertNoQueueOrphan(t, e, targetSide.Run, qid)
+
+				// Step 3: the surviving other side's OutVerdict is still delivered normally,
+				// and the debate becomes non-busy afterwards.
+				h.step(cur.ID)
+				final, _ := h.store.Get(cur.ID)
+				if final.Busy() {
+					t.Fatalf("debate remained busy after verdict handling: outs=%+v", final.Outs)
+				}
+				assertNoQueueOrphan(t, e, targetSide.Run, qid)
+				contains(t, "surviving "+otherRole+" verdict", otherFake.waitMessage(wantOtherMsg), "ruling for "+otherRole)
+			})
+		}
+	}
+}
+
+func TestDebateInactiveQueueSessionSwitchDiscarded(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+
+	setupDebate := func(t *testing.T) (*env, string, string, *debateFake, *debateFake, *debateHub, debate.Debate) {
+		t.Helper()
+		e := newEnvWith(t, Timing{
+			LoadEvery:    time.Millisecond,
+			PollEvery:    20 * time.Millisecond,
+			QueueEvery:   time.Hour,
+			EnterDelay:   time.Millisecond,
+			DebateTokens: time.Millisecond,
+			DebateGrace:  time.Nanosecond,
+		})
+		fakeAgent(t, e)
+		e.s.Native = nil
+		svc, err := usagestats.New(usagestats.Options{
+			StateFile:  filepath.Join(e.home, "usage-state.json"),
+			ConfigFile: filepath.Join(e.home, "usage-config.json"),
+			Homes:      []usagestats.Home{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+		e.s.SessionUsage = svc.UsageOfFiles
+
+		bin := filepath.Dir(e.s.Exe)
+		writeExec(t, filepath.Join(bin, "fakecc"), debateFakeCLI)
+		cfg := map[string]any{"profiles": []map[string]string{
+			{"name": "Fake CC", "engine": "claude", "command": "fakecc", "native_home": filepath.Join(e.home, ".claude")},
+		}}
+		b, _ := json.Marshal(cfg)
+		write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(b))
+
+		root, _ := e.repos()
+		ws := e.workspace(root)
+		_, man, af := e.managedSide(ws, root)
+		af.turn("impl", "done")
+		d := e.startDebate(ws, map[string]any{
+			"author":   map[string]any{"run": man.ID},
+			"reviewer": "Fake CC",
+			"brief":    debateBrief,
+		})
+		rf := e.confirmDebate(ws, d.ID)
+		h := e.s.debates
+
+		h.step(d.ID)
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, _ := h.store.Get(d.ID)
+		if _, err := e.s.queue.deliverReady(cur.Reviewer.Run, terms); err != nil {
+			t.Fatalf("deliverReady reviewer: %v", err)
+		}
+		reviewMsg := rf.waitMessage(1)
+		rf.turn(reviewMsg, "[F1][建议] 变量名 cnt 可以更清楚。\n【审阅结论】无阻塞问题")
+
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			h.step(d.ID)
+			cur, _ = h.store.Get(d.ID)
+			if p := cur.Pending(); p != nil && p.Kind == debate.OutClosing {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for OutClosing: %+v", cur.Outs)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return e, ws, root, af, rf, h, cur
+	}
+
+	switchSession := func(t *testing.T, e *env, root, run string) {
+		t.Helper()
+		newSID := store.UUID()
+		newTr := filepath.Join(e.home, ".claude", "projects", providers.ClaudeProjectPath(root), newSID+".jsonl")
+		write(t, newTr, `{"type":"user","sessionId":"`+newSID+`","cwd":`+strconvQuote(root)+`,"message":{"role":"user","content":"new session"}}`+"\n")
+		if err := store.Write(run, "binding.json", providers.Binding{SessionID: newSID, Transcript: newTr}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stopped_out_closing_discarded_after_session_switch", func(t *testing.T) {
+		e, _, root, af, _, h, cur := setupDebate(t)
+		closingSeq := cur.Pending().Seq
+		qid := debateQueueID(cur.ID, closingSeq)
+
+		// Hold draft so OutClosing stays in author's queue across StopConclusion.
+		af.start("author busy")
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if e.s.agents.ensureLoadedBy(cur.Author.Run, time.Now()) {
+				if v, err := e.s.agents.team(cur.Author.Run, cur.Author.Terminal); err == nil && v.View.State == state.Working {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("author never reached Working")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Enqueue OutClosing while author is live, then transition debate to StatusStopped.
+		h.step(cur.ID)
+		h.step(cur.ID)
+		stopped, _ := h.store.Get(cur.ID)
+		if stopped.Status != debate.StatusStopped || stopped.Busy() {
+			t.Fatalf("expected inactive StatusStopped debate, got status=%s busy=%v", stopped.Status, stopped.Busy())
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 1 {
+			t.Fatalf("fixture: author queue count = %d, want 1", got)
+		}
+
+		// User switches native session before OutClosing drains.
+		switchSession(t, e, root, cur.Author.Run)
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.queue.deliverReady(cur.Author.Run, terms); err != nil {
+			t.Fatalf("deliverReady after session switch: %v", err)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 0 {
+			t.Fatalf("orphaned OutClosing %s remained in queue after session switch: count=%d", qid, got)
+		}
+		runDir, err := store.Dir(cur.Author.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fname := range []string{queueFileName, sessionQueueFile} {
+			raw, err := os.ReadFile(filepath.Join(runDir, fname))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), qid) {
+				t.Fatalf("orphaned %s remained in %s: %s", qid, fname, raw)
+			}
+		}
+		af.quiet(0, 150*time.Millisecond)
+	})
+
+	t.Run("stopped_out_verdict_discarded_after_session_switch", func(t *testing.T) {
+		e, ws, root, af, _, h, cur := setupDebate(t)
+		e.api(http.MethodPost, e.debatePath(ws, cur.ID)+"/stop", map[string]any{}, nil)
+
+		// Keep author Working so OutVerdict stays queued when h.step sends it.
+		af.start("author busy")
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if e.s.agents.ensureLoadedBy(cur.Author.Run, time.Now()) {
+				if v, err := e.s.agents.team(cur.Author.Run, cur.Author.Terminal); err == nil && v.View.State == state.Working {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("author never reached Working")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		var verdictSeq int
+		if _, err := h.store.Update(cur.ID, func(x *debate.Debate) error {
+			o := x.Enqueue(debate.RoleAuthor, debate.OutVerdict, "user verdict for author", false)
+			verdictSeq = o.Seq
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		qid := debateQueueID(cur.ID, verdictSeq)
+
+		// Step delivers OutVerdict into author's queue while live; debate becomes non-busy.
+		h.step(cur.ID)
+		stopped, _ := h.store.Get(cur.ID)
+		if stopped.Status != debate.StatusStopped || stopped.Busy() {
+			t.Fatalf("expected non-busy StatusStopped debate, got status=%s busy=%v", stopped.Status, stopped.Busy())
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 1 {
+			t.Fatalf("fixture: author queue count = %d, want 1", got)
+		}
+
+		// User switches native session before OutVerdict drains.
+		switchSession(t, e, root, cur.Author.Run)
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.queue.deliverReady(cur.Author.Run, terms); err != nil {
+			t.Fatalf("deliverReady after verdict session switch: %v", err)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 0 {
+			t.Fatalf("orphaned OutVerdict %s remained in queue after session switch: count=%d", qid, got)
+		}
+		runDir, err := store.Dir(cur.Author.Run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fname := range []string{queueFileName, sessionQueueFile} {
+			raw, err := os.ReadFile(filepath.Join(runDir, fname))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), qid) {
+				t.Fatalf("orphaned %s remained in %s: %s", qid, fname, raw)
+			}
+		}
+		af.quiet(0, 150*time.Millisecond)
+	})
+
+	t.Run("active_debate_remains_owned_by_debateHub_grace", func(t *testing.T) {
+		e, _, root, af, _, h, cur := setupDebate(t)
+		var relaySeq int
+		if _, err := h.store.Update(cur.ID, func(x *debate.Debate) error {
+			// Clear OutClosing and enqueue an active OutRelay awaiting author's reply.
+			x.Closing = ""
+			for i := range x.Outs {
+				x.Outs[i].Sent, x.Outs[i].Done = true, true
+			}
+			o := x.Enqueue(debate.RoleAuthor, debate.OutRelay, "active relay", true)
+			o.Sent, o.SentAt = true, time.Now()
+			relaySeq = o.Seq
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Hold a page draft while enqueueing so Deliver does not drain immediately.
+		sub := &debateSub{hub: h, sink: discardDebateSink{}}
+		h.mu.Lock()
+		h.subs[sub] = true
+		h.mu.Unlock()
+		defer sub.Close()
+		draftJSON, _ := json.Marshal(map[string]any{"drafts": []string{cur.Author.Terminal}})
+		sub.Inbound(draftJSON)
+
+		qid := debateQueueID(cur.ID, relaySeq)
+		if _, err := e.s.Deliver(cur.Author.Run, cur.Marker(relaySeq)+" active relay", DeliverOptions{
+			ID: qid, Submit: true, When: "queue", Source: debateSource, Target: &cur.Author.Origin,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 1 {
+			t.Fatalf("fixture: active relay queue count = %d, want 1", got)
+		}
+
+		// Switch session and clear draft, then run deliverReady.
+		switchSession(t, e, root, cur.Author.Run)
+		sub.Inbound(json.RawMessage(`{"drafts":[]}`))
+		terms, err := e.s.agentTerminals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.queue.deliverReady(cur.Author.Run, terms); err != nil {
+			t.Fatalf("deliverReady on active debate: %v", err)
+		}
+		// Must not deliver to switched session AND must remain owned by debateHub
+		// (not prematurely discarded before DebateGrace/sideGone).
+		if got := e.s.queue.count(cur.Author.Run); got != 1 {
+			t.Fatalf("active debate item was prematurely discarded before sideGone: count=%d", got)
+		}
+		af.quiet(0, 150*time.Millisecond)
+
+		// Stepping debateHub past DebateGrace interrupts the debate and drops the queued item.
+		h.step(cur.ID)
+		time.Sleep(time.Millisecond)
+		h.step(cur.ID)
+		after, _ := h.store.Get(cur.ID)
+		if after.Status != debate.StatusInterrupted {
+			t.Fatalf("expected StatusInterrupted after sideGone, got %s", after.Status)
+		}
+		if got := e.s.queue.count(cur.Author.Run); got != 0 {
+			t.Fatalf("sideGone failed to drop active relay: count=%d", got)
+		}
+	})
 }

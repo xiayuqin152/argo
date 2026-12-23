@@ -146,7 +146,7 @@ test('agent-chat.css defines Persona-grade prose wrapping and tiered table sizin
   assert.match(css, /\.chat-message \.sv-table th code,\s*\.chat-message \.sv-table td code \{[^}]*padding:\s*0\.5px 5px;/);
   assert.match(css, /\.chat-message \.sv-table td code\[data-chip\] \{[^}]*white-space:\s*nowrap;/);
   assert.match(css, /\.chat-message \.sv-table th:last-child \{[^}]*padding-right:\s*34px;/);
-  assert.match(css, /@media \(hover: none\) \{[^}]*\.chat-message \.sv-table-copy/);
+  assert.match(css, /@media \(hover: none\) and \(pointer: coarse\) \{[^}]*\.chat-message \.sv-table-copy/);
 });
 
 test('GFM task lists render ul.sv-task-list > li.sv-task[data-checked] without changing parseMarkdown AST', () => {

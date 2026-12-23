@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -12,17 +13,32 @@ import (
 // extractGo uses go/parser. A file with syntax errors still yields the
 // declarations parsed before the error, which matters for unsaved buffers.
 func extractGo(e *emitter, src []byte) {
+	parseGo(src, parser.SkipObjectResolution).emit(e)
+}
+
+type goFile struct {
+	*ast.File
+	tok *token.File
+}
+
+func parseGo(src []byte, mode parser.Mode) goFile {
 	fset := token.NewFileSet()
-	f, _ := parser.ParseFile(fset, "", src, parser.SkipObjectResolution)
+	f, _ := parser.ParseFile(fset, "", src, mode)
 	if f == nil {
+		return goFile{}
+	}
+	return goFile{f, fset.File(f.Pos())}
+}
+
+func (f goFile) emit(e *emitter) {
+	if f.tok == nil {
 		return
 	}
-	file := fset.File(f.Pos())
 	off := func(p token.Pos) int {
-		if !p.IsValid() || file == nil {
+		if !p.IsValid() {
 			return -1
 		}
-		return file.Offset(p)
+		return f.tok.Offset(p)
 	}
 	for _, d := range f.Decls {
 		switch d := d.(type) {
@@ -31,7 +47,8 @@ func extractGo(e *emitter, src []byte) {
 				continue
 			}
 			if d.Recv != nil && len(d.Recv.List) > 0 {
-				e.add(d.Name.Name, KindMethod, goRecvName(d.Recv.List[0].Type), off(d.Name.Pos()))
+				name, _ := goTypeName(d.Recv.List[0].Type, false)
+				e.add(d.Name.Name, KindMethod, name, off(d.Name.Pos()))
 			} else {
 				e.add(d.Name.Name, KindFunction, "", off(d.Name.Pos()))
 			}
@@ -58,18 +75,10 @@ func extractGo(e *emitter, src []byte) {
 
 func goTypeSpec(e *emitter, s *ast.TypeSpec, off func(token.Pos) int) {
 	name := s.Name.Name
-	switch t := s.Type.(type) {
+	switch t := ast.Unparen(s.Type).(type) {
 	case *ast.StructType:
 		e.add(name, KindStruct, "", off(s.Name.Pos()))
-		if t.Fields != nil {
-			for _, fld := range t.Fields.List {
-				for _, n := range fld.Names {
-					if n.Name != "_" {
-						e.add(n.Name, KindField, name, off(n.Pos()))
-					}
-				}
-			}
-		}
+		goStructFields(e, name, t, off)
 	case *ast.InterfaceType:
 		e.add(name, KindInterface, "", off(s.Name.Pos()))
 		if t.Methods != nil {
@@ -87,54 +96,231 @@ func goTypeSpec(e *emitter, s *ast.TypeSpec, off func(token.Pos) int) {
 	}
 }
 
-// goRecvName returns the type name of a method receiver: *T, T[K] and
-// *T[K, V] all give "T".
-func goRecvName(x ast.Expr) string {
+// The index keeps one path per level. Bound the display path without
+// dropping deep fields from name lookup or inventing an exact parent.
+func fieldPath(parent, name string) string {
+	if len(parent)+1+len(name) <= MaxQueryBytes {
+		return parent + "." + name
+	}
+	const omitted = "…"
+	if len(omitted)+1+len(name) > MaxQueryBytes {
+		return omitted
+	}
+	return omitted + "." + name
+}
+
+func goStructFields(e *emitter, container string, t *ast.StructType, off func(token.Pos) int) {
+	if t.Fields == nil {
+		return
+	}
+	e.syms = slices.Grow(e.syms, len(t.Fields.List))
+	for _, field := range t.Fields.List {
+		for _, n := range field.Names {
+			if n.Name != "_" {
+				e.add(n.Name, KindField, container, off(n.Pos()))
+			}
+		}
+		// A, B struct{...} has no unique path for its inner fields.
+		if len(field.Names) == 1 && field.Names[0].Name != "_" {
+			if nested := goFieldStruct(field.Type); nested != nil {
+				goStructFields(e, fieldPath(container, field.Names[0].Name), nested, off)
+			}
+		}
+	}
+}
+
+func goFieldStruct(x ast.Expr) *ast.StructType {
 	for {
-		switch t := x.(type) {
+		switch t := ast.Unparen(x).(type) {
 		case *ast.StarExpr:
 			x = t.X
-		case *ast.ParenExpr:
+		case *ast.ArrayType:
+			x = t.Elt
+		case *ast.MapType:
+			x = t.Value
+		case *ast.StructType:
+			return t
+		default:
+			return nil
+		}
+	}
+}
+
+// Unwrap pointers and type arguments, keeping the qualifier of *pkg.T[K, V].
+func goTypeName(x ast.Expr, resolveAliases bool) (name, qualifier string) {
+	seen := map[*ast.Object]bool{}
+	for {
+		switch t := ast.Unparen(x).(type) {
+		case *ast.StarExpr:
 			x = t.X
 		case *ast.IndexExpr:
 			x = t.X
 		case *ast.IndexListExpr:
 			x = t.X
 		case *ast.Ident:
-			return t.Name
+			// Preserve the declared spelling when emitting symbols. A use
+			// through a type alias refers to the original type's members.
+			if resolveAliases && t.Obj != nil && !seen[t.Obj] {
+				if d, ok := t.Obj.Decl.(*ast.TypeSpec); ok && d.Assign.IsValid() {
+					seen[t.Obj] = true
+					x = d.Type
+					continue
+				}
+			}
+			return t.Name, ""
+		case *ast.SelectorExpr:
+			if pkg, ok := t.X.(*ast.Ident); ok {
+				return t.Sel.Name, pkg.Name
+			}
+			return "", ""
 		default:
-			return ""
+			return "", ""
 		}
 	}
 }
 
-// goImports returns the import path for each package name visible in src.
-// The name is the explicit alias or a guess from the path (last element,
-// skipping a /vN major version and dropping go-/-go affixes and .vN).
-func goImports(src []byte) map[string]string {
-	fset := token.NewFileSet()
-	f, _ := parser.ParseFile(fset, "", src, parser.ImportsOnly|parser.SkipObjectResolution)
-	if f == nil {
-		return nil
+// Later imports win for duplicate aliases in an edited buffer.
+func (f goFile) importPath(qual string) string {
+	if f.tok == nil || qual == "_" || qual == "." {
+		return ""
 	}
-	m := map[string]string{}
-	for _, imp := range f.Imports {
+	for i := len(f.Imports) - 1; i >= 0; i-- {
+		imp := f.Imports[i]
 		p, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
 			continue
 		}
-		name := ""
-		if imp.Name != nil {
-			name = imp.Name.Name
-			if name == "_" || name == "." {
-				continue
-			}
-		} else {
-			name = goPackageNameGuess(p)
+		if imp.Name != nil && imp.Name.Name == qual || imp.Name == nil && goPackageNameGuess(p) == qual {
+			return p
 		}
-		m[name] = p
 	}
-	return m
+	return ""
+}
+
+// Selector components and parts of longer identifiers cannot declare name.
+func goMayDeclare(src []byte, name string) bool {
+	for {
+		before, after, ok := bytes.Cut(src, []byte(name))
+		if !ok {
+			return false
+		}
+		if (len(before) == 0 || before[len(before)-1] != '.' && !isIdentByte(before[len(before)-1])) &&
+			(len(after) == 0 || after[0] != '.' && !isIdentByte(after[0])) {
+			return true
+		}
+		src = after
+	}
+}
+
+// Share the parse for lexical bindings and unsaved declarations. Most
+// package selectors only need the import header.
+type goSelector struct {
+	file goFile
+	recv *ast.Object
+}
+
+func (s *goSelector) importedPackage(src []byte, id cursorIdent) string {
+	start := id.start - len(id.recv) - 1
+	if bytes.HasSuffix(bytes.TrimRight(src[:start], " \t\r\n"), []byte(".")) {
+		return "" // x.pkg.Name
+	}
+	header := parseGo(src, parser.ImportsOnly|parser.SkipObjectResolution)
+	pkg := header.importPath(id.recv)
+	if pkg == "" {
+		return ""
+	}
+	end := header.tok.Offset(header.End())
+	if end < start && goMayDeclare(src[end:start], id.recv) {
+		s.resolve(src, id.start)
+		if s.recv != nil {
+			return "" // shadowed import
+		}
+	}
+	return pkg
+}
+
+func (s *goSelector) resolve(src []byte, start int) {
+	if s.file.File != nil {
+		return
+	}
+	s.file = parseGo(src, 0)
+	if s.file.tok == nil {
+		return
+	}
+	pos := s.file.tok.Pos(start)
+	var recv *ast.Object
+	ast.Inspect(s.file.File, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl, ast.Stmt:
+			return n.Pos() <= pos && pos < n.End()
+		case *ast.SelectorExpr:
+			if n.Sel.Pos() == pos {
+				if x, ok := n.X.(*ast.Ident); ok {
+					recv = x.Obj
+				}
+				return false
+			}
+		}
+		return true
+	})
+	s.recv = recv
+}
+
+func (s goSelector) receiverType(src []byte, id cursorIdent) (name, pkg string) {
+	if s.file.File != nil {
+		return s.boundType()
+	}
+	// Local bindings precede the use. A package variable or a type alias
+	// may be declared later, so only parse the rest if it could define one.
+	line, tail, _ := bytes.Cut(src[id.start:], nlBytes)
+	prefix := src[:id.start+len(line)]
+	if goMayDeclare(prefix, id.recv) {
+		s.resolve(prefix, id.start)
+		name, pkg = s.boundType()
+	}
+	unresolved := name
+	if s.recv == nil {
+		unresolved = id.recv
+	}
+	if pkg == "" && unresolved != "" && goMayDeclare(tail, unresolved) {
+		s = goSelector{}
+		s.resolve(src, id.start)
+		return s.boundType()
+	}
+	return name, pkg
+}
+
+func (s goSelector) boundType() (name, pkg string) {
+	if s.recv == nil {
+		return "", ""
+	}
+	var typ ast.Expr
+	var values []ast.Expr
+	switch d := s.recv.Decl.(type) {
+	case *ast.Field:
+		typ = d.Type
+	case *ast.ValueSpec:
+		typ, values = d.Type, d.Values
+	case *ast.AssignStmt:
+		values = d.Rhs
+	}
+	if typ == nil && len(values) == 1 {
+		v := ast.Unparen(values[0])
+		if addr, ok := v.(*ast.UnaryExpr); ok && addr.Op == token.AND {
+			v = ast.Unparen(addr.X)
+		}
+		if lit, ok := v.(*ast.CompositeLit); ok {
+			typ = lit.Type
+		}
+	}
+	name, qual := goTypeName(typ, true)
+	if qual == "" {
+		return name, ""
+	}
+	if pkg = s.file.importPath(qual); pkg == "" {
+		return "", ""
+	}
+	return name, pkg
 }
 
 func goPackageNameGuess(p string) string {

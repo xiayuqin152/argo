@@ -1,120 +1,98 @@
 package tpsmeter
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 const (
-	// backfillWindow is where the binary search stops narrowing: the start
-	// it returns is at most this far before the first recent record.
+	// Stop narrowing once a normal forward read can cover the window.
 	backfillWindow = 256 << 10
-	// contextSearch bounds the backward search for the Codex turn_context
-	// that names the model of the calls after the backfill start.
+	probeSize      = 64 << 10
+	// contextSearch bounds the backward search for Codex model context.
 	contextSearch = 4 << 20
 )
 
-// backfillOffset finds where to start reading a transcript so the calls of
-// the Retention before now are read without reading the older part: a
-// binary search over the records' timestamps (a transcript is written in time
-// order) for the last record older than cutoff, returning its offset (0 when
-// the file starts recent). For Codex the start moves back to the
-// turn_context naming the model in use, when one is within contextSearch.
-// read counts the bytes the search read.
-func backfillOffset(path, engine string, cutoff time.Time) (offset, read int64, err error) {
+// backfillOffset finds an old record from which to read the recent tail.
+// Only a complete, dated line can move the start forward. A probe landing
+// inside a giant line narrows toward the older side, leaving the full record
+// to RateScanner's streaming reader. Transcripts are in timestamp order.
+func backfillOffset(ctx context.Context, path, engine string, size int64, cutoff time.Time) (offset, read int64, err error) {
+	if err := ctx.Err(); err != nil || size <= backfillWindow {
+		return 0, 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, 0, err
+	offset, read, err = recentOffset(ctx, f, size, cutoff)
+	if err != nil || offset == 0 || engine != "codex" {
+		return offset, read, err
 	}
-	var lo, hi int64 = 0, info.Size()
-	for hi-lo > backfillWindow {
-		mid := lo + (hi-lo)/2
-		start, at, n, err := probe(f, mid, hi)
-		read += n
-		if err != nil {
-			return 0, read, err
-		}
-		if start < 0 || !at.Before(cutoff) {
-			// No dated record in [mid, hi), or the first one is recent:
-			// the boundary is before mid.
-			hi = mid
-			continue
-		}
-		offset, lo = start, start+1
-	}
-	if offset == 0 || engine != "codex" {
-		return offset, read, nil
-	}
-	ctx, n, err := lastLineBefore(f, offset, contextSearch, []byte(`"type":"turn_context"`))
+	model, n, err := lastCodexModelBefore(ctx, f, offset)
 	read += n
 	if err != nil {
 		return 0, read, err
 	}
-	if ctx >= 0 {
-		offset = ctx
+	if model >= 0 {
+		offset = model
 	}
 	return offset, read, nil
 }
 
-// probe returns the offset and time of the first dated record starting at or
-// after pos and before hi (-1 when there is none). A record that begins
-// before pos is skipped.
-func probe(f *os.File, pos, hi int64) (start int64, at time.Time, read int64, err error) {
-	c := &countReader{r: io.NewSectionReader(f, pos, hi-pos)}
-	r := bufio.NewReaderSize(c, 64<<10)
-	off := pos
-	if pos > 0 {
-		skipped, err := skipLine(r)
-		off += skipped
+func recentOffset(ctx context.Context, f io.ReaderAt, size int64, cutoff time.Time) (offset, read int64, err error) {
+	buf := make([]byte, probeSize)
+	for lo, hi := int64(0), size; hi-lo > backfillWindow; {
+		if err := ctx.Err(); err != nil {
+			return 0, read, err
+		}
+		// Start near the tail so an old image in the middle cannot force
+		// a long forward scan. Double the distance, then bisect the gap.
+		distance := max(backfillWindow, size-hi)
+		mid := hi - min(distance, (hi-lo)/2)
+		n, err := f.ReadAt(buf, mid)
+		read += int64(n)
 		if err != nil {
-			return -1, time.Time{}, c.n, ignoreEOF(err)
+			return 0, read, err
 		}
+		if err := ctx.Err(); err != nil {
+			return 0, read, err
+		}
+		start, at := probe(buf[:n])
+		if start < 0 || !at.Before(cutoff) {
+			hi = mid
+			continue
+		}
+		offset = mid + int64(start)
+		lo = offset + 1
 	}
-	var scratch []byte
-	for off < hi {
-		frag, err := r.ReadSlice('\n')
-		var line []byte
-		if err == bufio.ErrBufferFull {
-			scratch = append(scratch[:0], frag...)
-			for err == bufio.ErrBufferFull {
-				frag, err = r.ReadSlice('\n')
-				scratch = append(scratch, frag...)
-			}
-			line = scratch
-		} else {
-			line = frag
-		}
-		if err != nil {
-			// A record cut at hi is the next probe's (or the reader's).
-			return -1, time.Time{}, c.n, ignoreEOF(err)
-		}
-		if t, ok := lineTime(line); ok {
-			return off, t, c.n, nil
-		}
-		off += int64(len(line))
-	}
-	return -1, time.Time{}, c.n, nil
+	return offset, read, nil
 }
 
-func skipLine(r *bufio.Reader) (int64, error) {
-	var n int64
-	for {
-		b, err := r.ReadSlice('\n')
-		n += int64(len(b))
-		if err != bufio.ErrBufferFull {
-			return n, err
+// probe skips both fragments at the edges of a sample. Never assemble a
+// large line just to look up its timestamp.
+func probe(b []byte) (int, time.Time) {
+	start := bytes.IndexByte(b, '\n') + 1
+	for start > 0 {
+		n := bytes.IndexByte(b[start:], '\n')
+		if n < 0 {
+			break
 		}
+		if at, ok := lineTime(b[start : start+n]); ok {
+			return start, at
+		}
+		start += n + 1
 	}
+	return -1, time.Time{}
 }
 
 func ignoreEOF(err error) error {
@@ -124,76 +102,43 @@ func ignoreEOF(err error) error {
 	return err
 }
 
-type countReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
-
-// lastLineBefore returns the offset of the last complete line ending before
-// end that contains marker, searching at most limit bytes back; -1 when
-// there is none. Scans backwards in 64 KiB chunks so recent matches never
-// allocate or read the full 4 MiB contextSearch window.
-func lastLineBefore(f *os.File, end, limit int64, marker []byte) (int64, int64, error) {
-	stop := max(end-limit, 0)
-	if end <= stop || len(marker) == 0 {
-		return -1, 0, nil
+// lastCodexModelBefore walks complete lines backwards from a record
+// boundary. Carry a split line to the next block, growing the read for
+// long lines so the same fragment isn't copied once per 64 KiB.
+func lastCodexModelBefore(ctx context.Context, f io.ReaderAt, end int64) (int64, int64, error) {
+	stop := max(end-contextSearch, 0)
+	var buf []byte
+	var read int64
+	for end > stop {
+		if err := ctx.Err(); err != nil {
+			return -1, read, err
+		}
+		n := min(end-stop, max(64<<10, int64(len(buf))))
+		end -= n
+		buf = slices.Grow(buf, int(n))
+		buf = buf[:int(n)+len(buf)]
+		copy(buf[n:], buf)
+		got, err := f.ReadAt(buf[:n], end)
+		read += int64(got)
+		if err != nil {
+			return -1, read, ignoreEOF(err)
+		}
+		for len(buf) > 0 {
+			if err := ctx.Err(); err != nil {
+				return -1, read, err
+			}
+			// buf ends at a newline. The previous one starts our record.
+			i := bytes.LastIndexByte(buf[:len(buf)-1], '\n') + 1
+			if i == 0 && end > 0 {
+				break
+			}
+			if providers.HasCodexModelContext(buf[i:]) {
+				return end + int64(i), read, nil
+			}
+			buf = buf[:i]
+		}
 	}
-	const chunkSize = 64 << 10
-	buf := make([]byte, min(int64(chunkSize+len(marker)), end-stop))
-	var totalRead int64
-	cursor := end
-	for cursor > stop {
-		readStart := max(cursor-chunkSize, stop)
-		readEnd := min(cursor+int64(len(marker))-1, end)
-		want := int(readEnd - readStart)
-		if cap(buf) < want {
-			buf = make([]byte, want)
-		}
-		chunk := buf[:want]
-		n, err := f.ReadAt(chunk, readStart)
-		totalRead += int64(n)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return -1, totalRead, err
-		}
-		chunk = chunk[:n]
-		i := bytes.LastIndex(chunk, marker)
-		if i >= 0 {
-			matchOff := readStart + int64(i)
-			if nl := bytes.LastIndexByte(chunk[:i], '\n'); nl >= 0 {
-				return readStart + int64(nl) + 1, totalRead, nil
-			}
-			if readStart == 0 {
-				return 0, totalRead, nil
-			}
-			// Marker matched near the start of chunk; walk backwards to find the
-			// preceding newline within stop..matchOff.
-			backCursor := readStart
-			for backCursor > stop {
-				bStart := max(backCursor-chunkSize, stop)
-				bLen := int(backCursor - bStart)
-				bChunk := buf[:bLen]
-				bn, berr := f.ReadAt(bChunk, bStart)
-				totalRead += int64(bn)
-				if berr != nil && !errors.Is(berr, io.EOF) {
-					return -1, totalRead, berr
-				}
-				if nl := bytes.LastIndexByte(bChunk[:bn], '\n'); nl >= 0 {
-					return bStart + int64(nl) + 1, totalRead, nil
-				}
-				backCursor = bStart
-			}
-			_ = matchOff
-			return -1, totalRead, nil
-		}
-		cursor = readStart
-	}
-	return -1, totalRead, nil
+	return -1, read, nil
 }
 
 // lineTime reads a record's top-level timestamp without json.Unmarshal heap

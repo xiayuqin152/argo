@@ -112,6 +112,24 @@ func (n *nativeTitleSyncer) cancel(runID string) {
 	n.mu.Unlock()
 }
 
+// dropRuns removes cached synced-title entries for evicted runs that have no
+// in-flight sync, watcher, or pending delayed sync.
+func (n *nativeTitleSyncer) dropRuns(runs []string) {
+	if n == nil || len(runs) == 0 {
+		return
+	}
+	n.mu.Lock()
+	for _, id := range runs {
+		if id == "" {
+			continue
+		}
+		if n.active[id] == 0 && !n.watching[id] && n.pending[id] == nil {
+			delete(n.synced, id)
+		}
+	}
+	n.mu.Unlock()
+}
+
 func (n *nativeTitleSyncer) finishSync(runID string) {
 	n.mu.Lock()
 	if n.active[runID] <= 1 {
@@ -148,12 +166,6 @@ func (n *nativeTitleSyncer) noteSynced(runID, sessionID, title string) {
 		n.synced[runID] = syncedNativeTitle{sessionID: sessionID, title: clean}
 	}
 	n.mu.Unlock()
-}
-
-func (s *Server) cancelManagedNativeTitle(runID string) {
-	if s.nativeTitles != nil {
-		s.nativeTitles.cancel(runID)
-	}
 }
 
 func (s *Server) syncManagedNativeTitle(m model.Manifest, oldTitle, newTitle string, gen uint64) {
@@ -469,45 +481,32 @@ func resolveManagedNativeTitleTarget(m model.Manifest, oldTitle string) (provide
 	if engine != "claude" && engine != "codex" {
 		return providers.NativeTitleTarget{}, false
 	}
-	var b providers.Binding
-	err := store.Read(m.ID, "binding.json", &b)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return providers.NativeTitleTarget{}, false
-	}
-	sessionID := strings.TrimSpace(b.SessionID)
-	transcript := strings.TrimSpace(b.Transcript)
+	b, err := providers.ReadBinding(m.ID)
 	if errors.Is(err, os.ErrNotExist) {
-		sessionID = strings.TrimSpace(m.RootSessionID)
-		transcript = strings.TrimSpace(m.Transcript)
-	} else if sessionID != "" && transcript == "" && sessionID == strings.TrimSpace(m.RootSessionID) {
-		transcript = strings.TrimSpace(m.Transcript)
-	}
-	if engine == "codex" && sessionID != "" {
-		liveID := strings.TrimSpace(providers.LiveCodexThread(m))
-		if liveID == "" {
-			return providers.NativeTitleTarget{}, false
-		}
-		if liveID != sessionID {
-			sessionID = liveID
-			transcript = ""
-			var refreshed providers.Binding
-			if rerr := store.Read(m.ID, "binding.json", &refreshed); rerr == nil && strings.TrimSpace(refreshed.SessionID) == liveID {
-				transcript = strings.TrimSpace(refreshed.Transcript)
-			}
-		}
-	}
-	if sessionID == "" {
+		b = providers.Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
+	} else if err != nil {
 		return providers.NativeTitleTarget{}, false
 	}
-	home := providers.NativeHome(m)
+	b.SessionID = strings.TrimSpace(b.SessionID)
+	b.Transcript = strings.TrimSpace(b.Transcript)
+	if b.Transcript == "" && b.SessionID == strings.TrimSpace(m.RootSessionID) {
+		b.Transcript = strings.TrimSpace(m.Transcript)
+	}
+	if engine == "codex" {
+		b = providers.LiveCodexBindingFor(m, b)
+	}
+	if b.SessionID == "" {
+		return providers.NativeTitleTarget{}, false
+	}
+	home := providers.RunSessionHomeFor(m, b)
 	if home == "" {
 		return providers.NativeTitleTarget{}, false
 	}
-	if engine == "claude" && transcript != "" {
-		if _, err := os.Stat(transcript); errors.Is(err, os.ErrNotExist) {
-			if resolved := providers.ClaudeTranscriptPath(home, m.CWD, sessionID); resolved != "" && resolved != transcript {
+	if engine == "claude" && b.Transcript != "" {
+		if _, err := os.Stat(b.Transcript); errors.Is(err, os.ErrNotExist) {
+			if resolved := providers.ClaudeTranscriptPath(home, m.CWD, b.SessionID); resolved != "" && resolved != b.Transcript {
 				if _, rerr := os.Stat(resolved); rerr == nil {
-					transcript = resolved
+					b.Transcript = resolved
 				}
 			}
 		}
@@ -515,8 +514,8 @@ func resolveManagedNativeTitleTarget(m model.Manifest, oldTitle string) (provide
 	return providers.NativeTitleTarget{
 		Engine:        engine,
 		NativeHome:    home,
-		SessionID:     sessionID,
-		Transcript:    transcript,
+		SessionID:     b.SessionID,
+		Transcript:    b.Transcript,
 		CWD:           m.CWD,
 		PreviousTitle: oldTitle,
 	}, true

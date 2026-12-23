@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -55,7 +57,9 @@ func (h *harness) pageCookie() string {
 func newHarness(t testing.TB, options Options) *harness {
 	t.Helper()
 	options.Token = mainToken
-	options.Capabilities = func() []string { return []string{"serve.local", "projects"} }
+	if options.Capabilities == nil {
+		options.Capabilities = func() []string { return []string{"serve.local", "projects"} }
+	}
 	h := &harness{t: t, d: New(options)}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	h.ctx = ctx
@@ -114,12 +118,7 @@ func (h *harness) command(m message) reply {
 	if err := h.native.Write(h.ctx, websocket.MessageText, b); err != nil {
 		h.t.Fatal(err)
 	}
-	return h.receive()
-}
-
-func (h *harness) receive() reply {
-	h.t.Helper()
-	_, b, err := h.native.Read(h.ctx)
+	_, b, err = h.native.Read(h.ctx)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -152,10 +151,7 @@ func (h *harness) bind(id, target, token string) {
 
 func (h *harness) request(method, target string, header http.Header) (*http.Response, []byte) {
 	h.t.Helper()
-	if strings.HasPrefix(target, "/") {
-		target = h.srv.URL + target
-	}
-	r, err := http.NewRequestWithContext(h.ctx, method, target, nil)
+	r, err := http.NewRequestWithContext(h.ctx, method, h.srv.URL+target, nil)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -187,7 +183,7 @@ func (h *harness) checkFault(path string, status int, code, id string) {
 
 func upstream(t testing.TB, token string, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	s := httptest.NewServer(auth.New(token, auth.MemorySessions(token)).Embed("/vscode/").Wrap(handler))
+	s := httptest.NewServer(auth.New(token, auth.MemorySessions(token)).Wrap(handler))
 	t.Cleanup(s.Close)
 	return s
 }
@@ -281,6 +277,123 @@ func TestRegistrationRequiresExactOrigin(t *testing.T) {
 	h.bindLocal() // exact Origin plus Bearer succeeds
 }
 
+func TestDesktopHostSwitchAndRetiredRoutes(t *testing.T) {
+	d := New(Options{Token: mainToken})
+	defer d.Close()
+	const local = "127.0.0.1:3430"
+	owner := &session{origin: "http://" + local}
+	for _, m := range []message{
+		{Op: "register", HostID: localID, Name: "local", Kind: "local", Endpoint: local, Bearer: mainToken},
+		{Op: "register", HostID: hostA, Name: "A", Kind: "remote", Endpoint: "127.0.0.1:3431", Bearer: tokenA},
+		{Op: "register", HostID: hostB, Name: "B", Kind: "remote", Endpoint: "127.0.0.1:3432", Bearer: tokenB},
+	} {
+		if err := d.apply(owner, m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Kind == "remote" {
+			// Model a remote still serving the old endpoints, without opening sockets.
+			d.hosts[m.HostID].transport.RegisterProtocol("http", http.NewFileTransportFS(fstest.MapFS{
+				"api/projects":   {Data: []byte(m.HostID)},
+				"api/editor":     {Data: []byte("retired")},
+				"api/vscode/url": {Data: []byte("retired")},
+			}))
+		}
+	}
+	handler := d.Handler(auth.MemorySessions(mainToken), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, localID)
+	}))
+	for _, id := range []string{hostA, localID, hostB, hostA} {
+		for _, tc := range []struct {
+			method, rest string
+			status       int
+		}{
+			{"GET", "projects", 200},
+			{"POST", "editor?refresh=1", 404},
+			{"GET", "vscode/url", 404},
+			{"POST", "auth/editor-key", 404},
+			{"POST", "dependencies/vscode/retry", 404},
+		} {
+			r := httptest.NewRequest(tc.method, prefix+"/"+id+"/"+tc.rest, nil)
+			r.Host = local
+			r.Header.Set("Authorization", "Bearer "+mainToken)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.status || (w.Code == 200 && w.Body.String() != id) {
+				t.Fatalf("%s %s: %d %s", tc.method, r.URL.Path, w.Code, w.Body)
+			}
+		}
+	}
+}
+
+type inProcessHost http.HandlerFunc
+
+func (h inProcessHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h(w, r)
+	return w.Result(), nil
+}
+
+func TestRemoteFileCapabilitiesOnReregister(t *testing.T) {
+	const local, old, current = "127.0.0.1:3430", "127.0.0.1:3431", "127.0.0.1:3432"
+	d := New(Options{Token: mainToken})
+	defer d.Close()
+	owner := &session{origin: "http://" + local}
+	if err := d.apply(owner, message{Op: "register", HostID: localID, Kind: "local", Name: "local", Endpoint: local, Bearer: mainToken}); err != nil {
+		t.Fatal(err)
+	}
+	handler := d.Handler(auth.MemorySessions(mainToken), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("remote file request reached the local handler")
+	}))
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://"+local+path, nil)
+		r.Header.Set("Authorization", "Bearer "+mainToken)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	const source = `{"text":"package main"}`
+	remote := inProcessHost(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/api/files/text" || q.Get("ws") != "w1" || q.Get("path") != "/repo/main.go" {
+			t.Errorf("unexpected file request: %s", r.URL)
+		}
+		bearer := r.Header.Get("Authorization")
+		switch {
+		case r.URL.Host == old && bearer == "Bearer "+tokenA:
+			http.NotFound(w, r)
+		case r.URL.Host == current && bearer == "Bearer "+tokenB:
+			io.WriteString(w, source)
+		default:
+			t.Errorf("unexpected endpoint or credential for %s", r.URL.Host)
+		}
+	})
+
+	// Keep the host ID, workspace and file fixed across registrations.
+	check := func(endpoint, token string, caps []string, status int) {
+		t.Helper()
+		m := message{Op: "register", HostID: hostA, Kind: "remote", Name: "remote", Endpoint: endpoint, Bearer: token, Capabilities: caps}
+		if err := d.apply(owner, m); err != nil {
+			t.Fatal(err)
+		}
+		d.hosts[hostA].transport.RegisterProtocol("http", remote)
+		var hosts []Host
+		w := get(prefix)
+		if err := json.Unmarshal(w.Body.Bytes(), &hosts); err != nil || w.Code != 200 || len(hosts) != 2 ||
+			hosts[1].ID != hostA || hosts[1].State != "online" || hosts[1].Capabilities == nil || !slices.Equal(hosts[1].Capabilities, caps) {
+			t.Fatalf("directory after registering %s with %v: %d %s", endpoint, caps, w.Code, w.Body)
+		}
+		w = get(prefix + "/" + hostA + "/files/text?ws=w1&path=/repo/main.go")
+		if w.Code != status || (w.Code == 200 && w.Body.String() != source) {
+			t.Fatalf("file after registering %s with %v: %d %s", endpoint, caps, w.Code, w.Body)
+		}
+	}
+	check(old, tokenA, []string{"editor"}, 404)
+	check(current, tokenB, []string{"files.source"}, 200)
+	check(current, tokenB, nil, 200) // Same endpoint, capability omitted by the registrar.
+	check(old, tokenA, nil, 404)
+}
+
 func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 	h := newHarness(t, Options{})
 	h.bindLocal()
@@ -316,6 +429,9 @@ func TestRemoteRoutingHeadersAndBusinessErrors(t *testing.T) {
 	a, b := makeUpstream("A", tokenA), makeUpstream("B", tokenB)
 	h.bind(hostA, a.URL, tokenA)
 	h.bind(hostB, b.URL, tokenB)
+	if out := h.command(message{Op: "editor", HostID: hostA}); out.Type != "result" || out.OK || out.Message == "" {
+		t.Fatal("retired registration operation was not rejected")
+	}
 	for _, tc := range []struct{ id, owner, address, token string }{{hostA, "A", a.URL, tokenA}, {hostB, "B", b.URL, tokenB}} {
 		for _, leaf := range []string{"projects", "workspaces/w1", "terminals/t1/input"} {
 			header := http.Header{"Authorization": {"Bearer " + mainToken}, "Cookie": {"main=secret; other=secret"},
@@ -390,7 +506,7 @@ func TestProxyRedirectsStayWithinHost(t *testing.T) {
 		w.WriteHeader(302)
 	})
 	h.bind(hostA, a.URL, tokenA)
-	for _, value := range []string{"https://evil.example/", a.URL + "/api/projects", "//evil.example/api/projects", "/api/hosts/" + hostB + "/projects", "../../api/hosts/register", "/", "/vscode/"} {
+	for _, value := range []string{"https://evil.example/", a.URL + "/api/projects", "//evil.example/api/projects", "/api/hosts/" + hostB + "/projects", "../../api/hosts/register", "/", "/vscode/", "/api/vscode/url"} {
 		h.checkFault(prefix+"/"+hostA+"/redirect?target="+url.QueryEscape(value), 502, "host_redirect_rejected", hostA)
 	}
 	for _, tc := range []struct{ target, want string }{
@@ -810,15 +926,10 @@ func TestRequestIsNotReplayed(t *testing.T) {
 	}
 }
 
-// F4 (uxload1): a local serve wraps the leaf API with the desktop router, so
-// the embedded VS Code's requests pass two guards. The workbench's own
-// WebSocket upgrades carry the editor key in their path, and both guards must
-// mark /vscode/ as embedded; otherwise the outer guard asks for the page key
-// and every workbench socket is 401 while the same path's GETs are 200.
-func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
+func TestDesktopWebSocketRequiresPageKey(t *testing.T) {
 	const host = "127.0.0.1:3430"
 	sessions := auth.MemorySessions(mainToken)
-	leaf := auth.New(mainToken, sessions).Embed(Embedded).Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	handler := New(Options{Token: mainToken}).Handler(sessions, leaf)
@@ -826,33 +937,22 @@ func TestEditorWebSocketPassesTheDesktopGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	upgrade := func(path, query, key string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
+	upgrade := func(query string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/terminals/t1/io"+query, nil)
 		r.Host = host
 		r.Header.Set("Connection", "Upgrade")
 		r.Header.Set("Upgrade", "websocket")
 		r.Header.Set("Origin", "http://"+host)
 		r.AddCookie(&http.Cookie{Name: auth.CookieName(host), Value: cookie})
-		if key != "" {
-			r.Header.Set(auth.PageKeyHeader, key)
-		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		return w
 	}
-	editor := "/vscode/~" + sessions.EditorKey(cookie) + "/stable/socket"
-	if w := upgrade(editor, "", ""); w.Code != http.StatusOK {
-		t.Fatalf("editor WebSocket through the desktop guard: %d %s", w.Code, w.Body.String())
-	}
-	// The page key is not the editor key, and a socket outside the embedded
-	// application still needs the page key in pk: the prefix only changes
-	// which key is read, never whether one is.
-	page := "/vscode/~" + sessions.PageKey(cookie) + "/stable/socket"
-	if w := upgrade(page, "", ""); w.Code != http.StatusUnauthorized {
-		t.Fatalf("editor WebSocket with only the page key: %d %s", w.Code, w.Body.String())
-	}
-	if w := upgrade("/api/terminals/t1/io", "", ""); w.Code != http.StatusUnauthorized {
+	if w := upgrade(""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("plain socket without the page key: %d %s", w.Code, w.Body.String())
+	}
+	if w := upgrade("?" + auth.PageKeyQuery + "=" + sessions.PageKey(cookie)); w.Code != http.StatusOK {
+		t.Fatalf("socket with the page key: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -961,7 +1061,7 @@ func TestFaultContractErrorAndNotSent(t *testing.T) {
 	h.d.mu.Unlock()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/projects", nil)
-	closedRoute.proxy(rec, req, false)
+	closedRoute.proxy(rec, req)
 	var direct map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &direct); err != nil {
 		t.Fatalf("direct closed route decode: %v", err)
@@ -1197,4 +1297,877 @@ func TestDesktopAllowMediaSSECustomExtensionRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRuntimeArgoSlowResponseProxyTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{http.MethodGet, "/api/runtime/argo", true},
+		{http.MethodGet, "/api/runtime/argo?check=1", true},
+		{http.MethodPost, "/api/runtime/argo/update", true},
+		{http.MethodGet, "/api/sessions", true},
+		{http.MethodGet, "/api/sessions/abc/export", true},
+		{http.MethodGet, "/api/sessions/vault?body=1&q=x", true},
+		{http.MethodGet, "/api/sessions/sources", true},
+		{http.MethodGet, "/api/sessions/trash", true},
+		{http.MethodGet, "/api/sessions/abc/details", true},
+		{http.MethodGet, "/api/sessions/abc/transcript", true},
+		{http.MethodGet, "/api/sessions/search?q=x", true},
+		{http.MethodGet, "/api/sessions2", false},
+		{http.MethodGet, "/api/repositories/scan", true},
+		{http.MethodGet, "/api/usage/summary", true},
+		{http.MethodGet, "/api/usage/upstream", true},
+		{http.MethodGet, "/api/upstream/gate", true},
+		{http.MethodGet, "/api/files/search?q=x", true},
+		{http.MethodGet, "/api/files/text?path=/a", false},
+		{http.MethodGet, "/api/restore/ended", true},
+		{http.MethodGet, "/api/stats", true},
+		{http.MethodGet, "/api/storage", true},
+		{http.MethodGet, "/api/device-tools", true},
+		{http.MethodGet, "/api/device-tools?check=1", true},
+		{http.MethodGet, "/api/model-tiers", true},
+		{http.MethodGet, "/api/model-tiers?default=1", true},
+		{http.MethodGet, "/api/doctor/cli-env", false},
+		{http.MethodGet, "/api/health", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if got := slowResponse(req); got != tc.want {
+			t.Errorf("slowResponse(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+
+	h := newHarness(t, Options{Timeout: 60 * time.Millisecond})
+	h.bindLocal()
+	a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(140 * time.Millisecond):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"path":    r.URL.Path,
+				"check":   r.URL.Query().Get("check"),
+				"checked": true,
+			})
+		case <-r.Context().Done():
+		}
+	})
+	h.bind(hostA, a.URL, tokenA)
+
+	// Fast routes still hit the 60ms proxy header timeout.
+	h.checkFault(prefix+"/"+hostA+"/health", 504, "host_timeout", hostA)
+	h.checkFault(prefix+"/"+hostA+"/files/text?path=/a", 504, "host_timeout", hostA)
+	h.checkFault(prefix+"/"+hostA+"/doctor/cli-env", 504, "host_timeout", hostA)
+
+	// Slow proxied routes outlive Options.Timeout after GotConn.
+	for _, tc := range []struct {
+		target   string
+		wantPath string
+	}{
+		{"/runtime/argo?check=1", "/api/runtime/argo"},
+		{"/sessions/abc/export", "/api/sessions/abc/export"},
+		{"/sessions/vault?body=1&q=x", "/api/sessions/vault"},
+		{"/sessions/sources", "/api/sessions/sources"},
+		{"/repositories/scan", "/api/repositories/scan"},
+		{"/usage/summary", "/api/usage/summary"},
+		{"/usage/upstream", "/api/usage/upstream"},
+		{"/upstream/gate", "/api/upstream/gate"},
+		{"/files/search?q=x", "/api/files/search"},
+		{"/restore/ended", "/api/restore/ended"},
+		{"/stats", "/api/stats"},
+		{"/storage", "/api/storage"},
+		{"/device-tools?check=1", "/api/device-tools"},
+		{"/model-tiers", "/api/model-tiers"},
+	} {
+		resp, body := h.request(http.MethodGet, prefix+"/"+hostA+tc.target, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/hosts/%s%s = %d %s, want 200", hostA, tc.target, resp.StatusCode, body)
+		}
+		var got struct {
+			Path    string `json:"path"`
+			Checked bool   `json:"checked"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil || got.Path != tc.wantPath || !got.Checked {
+			t.Fatalf("GET %s unexpected proxied body: %s (err=%v)", tc.target, body, err)
+		}
+	}
+}
+
+func TestHostsDoesNotHoldRouterMutexAcrossCapabilitiesRPC(t *testing.T) {
+	// Verify nil/empty Capabilities still serializes as JSON [] (never null).
+	dEmpty := New(Options{Token: mainToken, Capabilities: func() []string { return nil }})
+	defer dEmpty.Close()
+	if raw, err := json.Marshal(dEmpty.Hosts()); err != nil || !bytes.Contains(raw, []byte(`"capabilities":[]`)) {
+		t.Fatalf("nil capabilities JSON = %s (err=%v), want empty array []", raw, err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		bindLocal bool
+	}{
+		{"unregistered self local host", false},
+		{"registered local host", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var released sync.Once
+			defer released.Do(func() { close(release) })
+
+			h := newHarness(t, Options{
+				Capabilities: func() []string {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+					return []string{"serve.local", "ext.slow"}
+				},
+			})
+
+			a := upstream(t, tokenA, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, map[string]string{"owner": "A", "path": r.URL.Path})
+			})
+			b := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, map[string]string{"owner": "B", "path": r.URL.Path})
+			})
+
+			if tc.bindLocal {
+				h.bindLocal()
+				h.bind(hostA, a.URL, tokenA)
+			} else {
+				h.connect()
+			}
+
+			type hostsResp struct {
+				status int
+				body   []byte
+				err    error
+			}
+			hostsDone := make(chan hostsResp, 1)
+			go func() {
+				req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix, nil)
+				if err != nil {
+					hostsDone <- hostsResp{err: err}
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+mainToken)
+				resp, err := h.client.Do(req)
+				if err != nil {
+					hostsDone <- hostsResp{err: err}
+					return
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				hostsDone <- hostsResp{status: resp.StatusCode, body: body, err: err}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("GET /api/hosts did not invoke Options.Capabilities")
+			}
+
+			// While GET /api/hosts is blocked inside Options.Capabilities, dispatch() and apply() must not stall.
+			sendCmd := func(m message) error {
+				raw, err := json.Marshal(m)
+				if err != nil {
+					return err
+				}
+				if err := h.native.Write(h.ctx, websocket.MessageText, raw); err != nil {
+					return err
+				}
+				_, rb, err := h.native.Read(h.ctx)
+				if err != nil {
+					return err
+				}
+				var out reply
+				if err := json.Unmarshal(rb, &out); err != nil {
+					return err
+				}
+				if !out.OK {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}
+			opDone := make(chan error, 1)
+			go func() {
+				if tc.bindLocal {
+					req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix+"/"+hostA+"/projects", nil)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+mainToken)
+					resp, err := h.client.Do(req)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					body, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"owner":"A"`)) {
+						opDone <- context.DeadlineExceeded
+						return
+					}
+					if err := sendCmd(message{
+						Op: "register", HostID: hostB, Kind: "remote", Name: "远程 B",
+						Endpoint: strings.TrimPrefix(b.URL, "http://"), Bearer: tokenB,
+					}); err != nil {
+						opDone <- err
+						return
+					}
+				} else {
+					// Unregistered self: local registration via apply() and dispatch() lookup must both proceed immediately.
+					if err := sendCmd(message{
+						Op: "register", HostID: localID, Kind: "local", Name: "本地",
+						Endpoint: strings.TrimPrefix(h.srv.URL, "http://"), Bearer: mainToken,
+					}); err != nil {
+						opDone <- err
+						return
+					}
+					req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, h.srv.URL+prefix+"/"+localID+"/projects", nil)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					req.Header.Set("Authorization", "Bearer "+mainToken)
+					resp, err := h.client.Do(req)
+					if err != nil {
+						opDone <- err
+						return
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						opDone <- context.DeadlineExceeded
+						return
+					}
+				}
+				opDone <- nil
+			}()
+
+			select {
+			case err := <-opDone:
+				if err != nil {
+					t.Fatalf("concurrent dispatch/apply failed while Capabilities blocked: %v", err)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatal("dispatch/apply stalled on Router.mu while Options.Capabilities was blocked")
+			}
+
+			released.Do(func() { close(release) })
+			got := <-hostsDone
+			if got.err != nil || got.status != http.StatusOK {
+				t.Fatalf("GET /api/hosts failed: status=%d err=%v body=%s", got.status, got.err, got.body)
+			}
+			var hosts []Host
+			if err := json.Unmarshal(got.body, &hosts); err != nil {
+				t.Fatalf("decode hosts: %v (%s)", err, got.body)
+			}
+			foundLocal := false
+			for _, host := range hosts {
+				if host.Kind == "local" {
+					foundLocal = true
+					if !slices.Equal(host.Capabilities, []string{"serve.local", "ext.slow"}) {
+						t.Fatalf("local host capabilities = %v, want [serve.local ext.slow]", host.Capabilities)
+					}
+				}
+			}
+			if !foundLocal {
+				t.Fatalf("missing local host in response: %+v", hosts)
+			}
+		})
+	}
+}
+
+func TestLocalHostWebSocketRevokeDoesNotDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"direct local websocket", "/api/terminals/t1/io"},
+		{"desktop routed local host websocket", prefix + "/" + localID + "/terminals/t1/io"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := New(Options{Token: mainToken})
+			sessions := auth.MemorySessions(mainToken)
+			leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(echoSocket))
+			srv := httptest.NewServer(d.Handler(sessions, leaf))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
+			t.Cleanup(func() {
+				d.Close()
+				srv.Close()
+				client.CloseIdleConnections()
+				cancel()
+			})
+
+			// Register local host through the native registration socket (exact argo serve --local topology).
+			native, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+prefix+"/register", &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {srv.URL}},
+				HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatalf("dial register: %v", err)
+			}
+			t.Cleanup(func() { native.CloseNow() })
+			regMsg, err := json.Marshal(message{
+				Op:       "register",
+				HostID:   localID,
+				Name:     "本地",
+				Kind:     "local",
+				Endpoint: strings.TrimPrefix(srv.URL, "http://"),
+				Bearer:   mainToken,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := native.Write(ctx, websocket.MessageText, regMsg); err != nil {
+				t.Fatal(err)
+			}
+			_, replyBytes, err := native.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out reply
+			if err := json.Unmarshal(replyBytes, &out); err != nil || !out.OK {
+				t.Fatalf("register local failed: %+v err=%v", out, err)
+			}
+
+			// Open a browser-session WebSocket through outer desktop Guard -> streamWriter -> inner leaf Guard.
+			id, err := sessions.Issue()
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := strings.TrimPrefix(srv.URL, "http://")
+			wsURL := "ws://" + host + tc.path + "?" + auth.PageKeyQuery + "=" + sessions.PageKey(id)
+			c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{
+					"Origin": {srv.URL},
+					"Cookie": {auth.CookieName(host) + "=" + id},
+				},
+				HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatalf("dial %s: %v", tc.path, err)
+			}
+			defer c.CloseNow()
+
+			if err := c.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, got, err := c.Read(ctx); err != nil || string(got) != "hello" {
+				t.Fatalf("echo: %q err=%v", got, err)
+			}
+
+			// RevokeAll must complete promptly without self-deadlocking on Sessions.mu and close the socket.
+			done := make(chan error, 1)
+			go func() {
+				done <- sessions.RevokeAll()
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("RevokeAll: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("RevokeAll deadlocked with open local-host browser WebSocket")
+			}
+
+			readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+			defer readCancel()
+			if _, _, err := c.Read(readCtx); err == nil || readCtx.Err() != nil {
+				t.Fatalf("revoked local-host WebSocket stayed open: err=%v ctxErr=%v", err, readCtx.Err())
+			}
+		})
+	}
+}
+
+type nonFlushingWriter struct {
+	header http.Header
+	code   int
+}
+
+func (w *nonFlushingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *nonFlushingWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *nonFlushingWriter) WriteHeader(status int)      { w.code = status }
+
+func TestLocalHostStreamWriterImplementsFlusherForSSE(t *testing.T) {
+	// Compile-time interface check + direct unit verification for flushing and non-flushing bases.
+	var _ http.Flusher = (*streamWriter)(nil)
+	rec := httptest.NewRecorder()
+	sw := &streamWriter{ResponseWriter: rec}
+	sw.Flush()
+	if !rec.Flushed {
+		t.Fatal("streamWriter.Flush() did not flush underlying ResponseWriter")
+	}
+	(&streamWriter{ResponseWriter: &nonFlushingWriter{}}).Flush() // must not panic when underlying writer lacks Flusher
+
+	// End-to-end local-host SSE endpoint asserting w.(http.Flusher) directly across auth modes.
+	d := New(Options{Token: mainToken})
+	sessions := auth.MemorySessions(mainToken)
+	release := make(chan struct{})
+	leaf := auth.New(mainToken, sessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+		flusher.Flush()
+	}))
+	srv := httptest.NewServer(d.Handler(sessions, leaf))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
+	t.Cleanup(func() {
+		d.Close()
+		srv.Close()
+		client.CloseIdleConnections()
+		cancel()
+	})
+
+	native, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+prefix+"/register", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + mainToken}, "Origin": {srv.URL}},
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("dial register: %v", err)
+	}
+	t.Cleanup(func() { native.CloseNow() })
+	regMsg, _ := json.Marshal(message{
+		Op: "register", HostID: localID, Name: "本地", Kind: "local",
+		Endpoint: strings.TrimPrefix(srv.URL, "http://"), Bearer: mainToken,
+	})
+	if err := native.Write(ctx, websocket.MessageText, regMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := native.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := auth.CookieName(strings.TrimPrefix(srv.URL, "http://")) + "=" + id
+	pageKey := sessions.PageKey(id)
+	mediaKey := sessions.MediaKey(id)
+
+	cases := []struct {
+		name   string
+		target string
+		header http.Header
+	}{
+		{
+			name:   "bearer",
+			target: prefix + "/" + localID + "/review/events",
+			header: http.Header{"Authorization": {"Bearer " + mainToken}},
+		},
+		{
+			name:   "session page key",
+			target: prefix + "/" + localID + "/review/events",
+			header: http.Header{
+				"Cookie":           {cookie},
+				"Sec-Fetch-Site":   {"same-origin"},
+				auth.PageKeyHeader: {pageKey},
+			},
+		},
+		{
+			name:   "session media key",
+			target: prefix + "/" + localID + "/review/events?" + auth.MediaKeyQuery + "=" + mediaKey,
+			header: http.Header{
+				"Cookie":         {cookie},
+				"Sec-Fetch-Site": {"same-origin"},
+				"Accept":         {"text/event-stream"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header = tc.header.Clone()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", tc.target, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+			}
+			first := make([]byte, len("data: one\n\n"))
+			if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "data: one\n\n" {
+				t.Fatalf("first SSE event not flushed before handler completion: %q err=%v", first, err)
+			}
+			release <- struct{}{}
+			second := make([]byte, len("data: two\n\n"))
+			if _, err := io.ReadFull(resp.Body, second); err != nil || string(second) != "data: two\n\n" {
+				t.Fatalf("second SSE event: %q err=%v", second, err)
+			}
+		})
+	}
+}
+
+func TestNeedsRemoteBrowserSessionAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		method, target string
+		want           bool
+	}{
+		{http.MethodPost, "/api/browser/grant", true},
+		{http.MethodDelete, "/api/browser/grant", true},
+		{http.MethodPost, "/api/browser/evidence", true},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch", true},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/e1/link", true},
+
+		{http.MethodGet, "/api/browser/grant", false},
+		{http.MethodPut, "/api/browser/grant", false},
+		{http.MethodGet, "/api/browser/evidence", false},
+		{http.MethodDelete, "/api/browser/evidence", false},
+		{http.MethodPost, "/api/browser/grant/extra", false},
+		{http.MethodGet, "/api/workspaces/w1/agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/e1/other", false},
+		{http.MethodPost, "/api/workspaces/./agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/../agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces//agents/r1/dispatch", false},
+		{http.MethodPost, "/api/workspaces/w1/agents/r1/dispatch/../link", false},
+		{http.MethodPost, "/api/agent-approvals/req1/approve", false},
+		{http.MethodPost, "/api/agent-approvals/req1/reject", false},
+		{http.MethodPost, "/api/projects", false},
+		{http.MethodGet, "/api/projects", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		if got := needsRemoteBrowserSession(req); got != tc.want {
+			t.Errorf("needsRemoteBrowserSession(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestRemoteBrowserSessionGatedRoutes(t *testing.T) {
+	h := newHarness(t, Options{})
+	h.bindLocal()
+
+	type seenReq struct {
+		method         string
+		path           string
+		browserSession bool
+		auth           string
+		cookie         string
+		pageKey        string
+		secFetchSite   string
+		origin         string
+		body           string
+	}
+	seen := make(chan seenReq, 32)
+	remoteSessions := auth.MemorySessions(tokenA)
+	remote := httptest.NewServer(auth.New(tokenA, remoteSessions).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bs := auth.BrowserSession(r)
+		reqBody, _ := io.ReadAll(r.Body)
+		seen <- seenReq{
+			method:         r.Method,
+			path:           r.URL.Path,
+			browserSession: bs,
+			auth:           r.Header.Get("Authorization"),
+			cookie:         r.Header.Get("Cookie"),
+			pageKey:        r.Header.Get(auth.PageKeyHeader),
+			secFetchSite:   r.Header.Get("Sec-Fetch-Site"),
+			origin:         r.Header.Get("Origin"),
+			body:           string(reqBody),
+		}
+		switch r.URL.Path {
+		case "/api/browser/grant",
+			"/api/browser/evidence",
+			"/api/workspaces/w1/agents/r1/dispatch",
+			"/api/workspaces/w1/agents/r1/dispatch/e1/link",
+			"/api/agent-approvals/req1/approve",
+			"/api/agent-approvals/req1/reject":
+			if !bs {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "browser session required"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": r.URL.Path})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"browserSession": bs, "path": r.URL.Path})
+		}
+	})))
+	t.Cleanup(remote.Close)
+	h.bind(hostA, remote.URL, tokenA)
+
+	localIDVal, err := h.sessions.Issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localCookie := auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + localIDVal
+	localPageKey := h.sessions.PageKey(localIDVal)
+	browserHdr := func() http.Header {
+		return http.Header{
+			"Cookie":           {localCookie},
+			auth.PageKeyHeader: {localPageKey},
+			"Origin":           {h.srv.URL},
+			"Sec-Fetch-Site":   {"same-origin"},
+		}
+	}
+
+	// 1. All 5 non-approval BrowserSession-gated remote endpoints succeed for
+	// a local browser session, preserve POST bodies, reuse one remote session,
+	// and never leak local credentials or remote Set-Cookie headers.
+	allowlisted := []struct {
+		method, leaf, wantPath, payload string
+	}{
+		{http.MethodPost, "browser/grant", "/api/browser/grant", `{"tab":"t1","run":"r1"}`},
+		{http.MethodDelete, "browser/grant?tab=t1&run=r1", "/api/browser/grant", ""},
+		{http.MethodPost, "browser/evidence", "/api/browser/evidence", `{"tab":"t1"}`},
+		{http.MethodPost, "workspaces/w1/agents/r1/dispatch", "/api/workspaces/w1/agents/r1/dispatch", `{"items":["1"],"confirmed":true}`},
+		{http.MethodPost, "workspaces/w1/agents/r1/dispatch/e1/link", "/api/workspaces/w1/agents/r1/dispatch/e1/link", `{"items":["1"]}`},
+	}
+	var cachedRemoteCookie string
+	for _, tc := range allowlisted {
+		req, err := http.NewRequestWithContext(h.ctx, tc.method, h.srv.URL+prefix+"/"+hostA+"/"+tc.leaf, strings.NewReader(tc.payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = browserHdr()
+		resp, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("browser session %s %s: status=%d body=%s", tc.method, tc.leaf, resp.StatusCode, body)
+		}
+		if len(resp.Header.Values("Set-Cookie")) != 0 {
+			t.Fatalf("remote Set-Cookie leaked on %s %s", tc.method, tc.leaf)
+		}
+		got := <-seen
+		if !got.browserSession || got.path != tc.wantPath || got.body != tc.payload || got.auth != "" || got.secFetchSite != "same-origin" || got.origin != remote.URL {
+			t.Fatalf("remote did not receive valid browser session on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+		if strings.Contains(got.cookie, localIDVal) || got.pageKey == localPageKey || got.pageKey == "" {
+			t.Fatalf("local credential leaked or remote pageKey missing on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+		if cachedRemoteCookie == "" {
+			cachedRemoteCookie = got.cookie
+		} else if got.cookie != cachedRemoteCookie {
+			t.Fatalf("remote session not reused across %s %s: got %q, want %q", tc.method, tc.leaf, got.cookie, cachedRemoteCookie)
+		}
+	}
+	if n := remoteSessions.Len(); n != 1 {
+		t.Fatalf("remoteSessions.Len() = %d after 5 allowlisted calls, want 1", n)
+	}
+
+	// 2. Revoking the remote session recovers automatically on the next request
+	// and caches the newly issued remote session.
+	if err := remoteSessions.RevokeAll(); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", browserHdr())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-revoke browser/grant: status=%d body=%s", resp.StatusCode, body)
+	}
+	gotAfterRevoke := <-seen
+	if !gotAfterRevoke.browserSession || gotAfterRevoke.cookie == "" || gotAfterRevoke.cookie == cachedRemoteCookie {
+		t.Fatalf("expected fresh remote session after revocation, got %+v (old=%q)", gotAfterRevoke, cachedRemoteCookie)
+	}
+	if resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/evidence", browserHdr()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("reuse after revoke: status=%d body=%s", resp.StatusCode, body)
+	}
+	if gotReuse := <-seen; gotReuse.cookie != gotAfterRevoke.cookie {
+		t.Fatalf("new remote session not reused: got %q, want %q", gotReuse.cookie, gotAfterRevoke.cookie)
+	}
+	if n := remoteSessions.Len(); n != 1 {
+		t.Fatalf("remoteSessions.Len() = %d after recovery, want 1", n)
+	}
+
+	// 3. Local Bearer callers must never gain remote BrowserSession authority.
+	for _, tc := range allowlisted {
+		resp, body := h.request(tc.method, prefix+"/"+hostA+"/"+tc.leaf, http.Header{
+			"Authorization": {"Bearer " + mainToken},
+			"Origin":        {h.srv.URL},
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("bearer %s %s: status=%d body=%s, want 403", tc.method, tc.leaf, resp.StatusCode, body)
+		}
+		got := <-seen
+		if got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" || got.pageKey != "" {
+			t.Fatalf("bearer caller unexpectedly got browser session on %s %s: %+v", tc.method, tc.leaf, got)
+		}
+	}
+
+	// 4. /api/agent-approvals/* and ordinary routes continue using Bearer auth
+	// even for local browser sessions (approvals keep the native bridge guard).
+	for _, leaf := range []string{"agent-approvals/req1/approve", "agent-approvals/req1/reject"} {
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/"+leaf, browserHdr())
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("approval %s via desktop proxy: status=%d body=%s, want 403", leaf, resp.StatusCode, body)
+		}
+		got := <-seen
+		if got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" || got.pageKey != "" {
+			t.Fatalf("approval %s unexpectedly used browser session: %+v", leaf, got)
+		}
+	}
+	resp, body = h.request(http.MethodPost, prefix+"/"+hostA+"/projects", browserHdr())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ordinary route projects: status=%d body=%s", resp.StatusCode, body)
+	}
+	if got := <-seen; got.browserSession || got.auth != "Bearer "+tokenA || got.cookie != "" {
+		t.Fatalf("ordinary route used browser session: %+v", got)
+	}
+
+	// 5. Closing the route clears the cached remote session cookie.
+	h.d.mu.Lock()
+	rt := h.d.hosts[hostA]
+	h.d.mu.Unlock()
+	rt.mu.Lock()
+	beforeClose := rt.browserCookie
+	rt.mu.Unlock()
+	if beforeClose == "" {
+		t.Fatal("expected cached browserCookie before close")
+	}
+	if out := h.command(message{Op: "offline", HostID: hostA}); !out.OK {
+		t.Fatal(out.Message)
+	}
+	rt.mu.Lock()
+	afterClose := rt.browserCookie
+	rt.mu.Unlock()
+	if afterClose != "" {
+		t.Fatalf("browserCookie survived route close: %q", afterClose)
+	}
+}
+
+func TestRemoteBrowserSessionHandshakeErrors(t *testing.T) {
+	issueLocalBrowserHdr := func(t *testing.T, h *harness) http.Header {
+		t.Helper()
+		id, err := h.sessions.Issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return http.Header{
+			"Cookie":           {auth.CookieName(strings.TrimPrefix(h.srv.URL, "http://")) + "=" + id},
+			auth.PageKeyHeader: {h.sessions.PageKey(id)},
+			"Origin":           {h.srv.URL},
+			"Sec-Fetch-Site":   {"same-origin"},
+		}
+	}
+
+	t.Run("remote 401 surfaces host header and notSent", func(t *testing.T) {
+		h := newHarness(t, Options{})
+		h.bindLocal()
+		var leafHits atomic.Int64
+		// Remote daemon expects tokenB while router registered tokenA.
+		remote := upstream(t, tokenB, func(w http.ResponseWriter, r *http.Request) {
+			leafHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		h.bind(hostA, remote.URL, tokenA)
+
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Loom-Remote-Host") != hostA {
+			t.Fatalf("handshake 401: status=%d header=%q body=%s", resp.StatusCode, resp.Header.Get("X-Loom-Remote-Host"), body)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("decode 401 body: %v (%s)", err, body)
+		}
+		if raw["notSent"] != true || raw["hostID"] != hostA {
+			t.Fatalf("handshake 401 fault missing notSent/hostID: %s", body)
+		}
+		if leafHits.Load() != 0 {
+			t.Fatalf("leaf handler executed despite handshake 401: hits=%d", leafHits.Load())
+		}
+	})
+
+	t.Run("handshake timeout returns 504 notSent", func(t *testing.T) {
+		h := newHarness(t, Options{Timeout: 40 * time.Millisecond})
+		h.bindLocal()
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(slow.Close)
+		h.bind(hostA, slow.URL, tokenA)
+
+		resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+		var out fault
+		if err := json.Unmarshal(body, &out); err != nil || resp.StatusCode != http.StatusGatewayTimeout || out.Code != "host_timeout" || !out.NotSent {
+			t.Fatalf("handshake timeout: status=%d fault=%+v err=%v", resp.StatusCode, out, err)
+		}
+	})
+
+	t.Run("invalid handshake redirect or cookie rejected pre-send", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			respond func(w http.ResponseWriter, r *http.Request)
+		}{
+			{
+				name: "foreign location",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					http.SetCookie(w, &http.Cookie{Name: auth.CookieName(r.Host), Value: tokenA, Path: "/", HttpOnly: true})
+					w.Header().Set("Location", "https://evil.example/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+			{
+				name: "non-httponly cookie",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					http.SetCookie(w, &http.Cookie{Name: auth.CookieName(r.Host), Value: tokenA, Path: "/", HttpOnly: false})
+					w.Header().Set("Location", "/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+			{
+				name: "missing cookie on fresh handshake",
+				respond: func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", "/#loom-key="+tokenB)
+					w.WriteHeader(http.StatusSeeOther)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t, Options{})
+				h.bindLocal()
+				var apiHits atomic.Int64
+				bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/" {
+						tc.respond(w, r)
+						return
+					}
+					apiHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(bad.Close)
+				h.bind(hostA, bad.URL, tokenA)
+
+				resp, body := h.request(http.MethodPost, prefix+"/"+hostA+"/browser/grant", issueLocalBrowserHdr(t, h))
+				var out fault
+				if err := json.Unmarshal(body, &out); err != nil || resp.StatusCode != http.StatusBadGateway || out.Code != "host_unreachable" || !out.NotSent {
+					t.Fatalf("bad handshake %s: status=%d fault=%+v err=%v", tc.name, resp.StatusCode, out, err)
+				}
+				if apiHits.Load() != 0 {
+					t.Fatalf("leaf endpoint called after invalid handshake %s", tc.name)
+				}
+			})
+		}
+	})
 }

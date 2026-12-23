@@ -27,6 +27,10 @@ const OLD_NAME = /(?<![\w.-])(?:loomd|Loom)(?![\w-])/g;
 // match is allowed, and nothing else in the literal is); why: required.
 export const ALLOWED = [
   {
+    files: /^cmd\/loomd\/gateway\.go$/, re: /Description=Loom daemon \(loomd serve\)/g,
+    why: 'Only an exact match to the old generated systemd unit may be migrated. Custom units must be preserved.',
+  },
+  {
     files: /./, re: /\bloomd\.(?:log|pid|exec|launch\.lock)\b/g,
     why: 'state files: the 1.0.9 serve, supervisor and the Mac app read and write them under these names (~/.local/state/loom is kept by decision); renaming would orphan the logs and break takeover of a running old serve',
   },
@@ -39,8 +43,8 @@ export const ALLOWED = [
     why: 'the Swift module directories mac/Sources/Loom* and the LoomKit module are source-tree names, not renamed',
   },
   {
-    files: /./, re: /\bLoom\/(?:audit|domain-cleanup|Layouts|PageState|PageHangs)\b/g,
-    why: 'Mac data directories under Application Support/Loom: users have data there (layouts, page state, audit); the bundle id and these paths are kept by decision',
+    files: /./, re: /\bLoom\/(?:\.loom-credentials|audit|domain-cleanup|Layouts|PageState|PageHangs)\b/g,
+    why: 'Mac data directories under Application Support/Loom: users have data there (.loom-credentials, layouts, page state, audit); the bundle id and these paths are kept by decision',
   },
   {
     files: /./, re: /\bLoom Local Signing\b/g,
@@ -55,8 +59,8 @@ export const ALLOWED = [
     why: 'the section that documents the rename and its migration has to name the old program, link, unit and pairing prefix',
   },
   {
-    files: /^README\.md$/, re: /^## 后台程序改名为 argo[\s\S]*?(?=\n## |$(?![\s\S]))/gm,
-    why: 'the upgrade note for users of Argo 1.0.9 names what they had (loomd, ~/.local/bin/loomd, loomd.service) and what the commands were',
+    files: /^README\.md$/, re: /旧的 `loomd` 安装沿用原状态目录/g,
+    why: 'the Linux migration note identifies the former binary name for existing installations',
   },
   {
     files: /^internal\/binname\/binname\.go$/, re: /^loomd$/g,
@@ -256,11 +260,10 @@ export function sources() {
   return [
     ...spans([...filesUnder('internal', ['.go']), ...filesUnder('cmd', ['.go']), ...filesUnder('.', ['.go']).filter((f) => !f.includes('/'))], goSpans),
     ...spans(filesUnder('mac/Sources', ['.swift']), swiftSpans),
-    ...spans([...filesUnder('web/js', ['.js']), ...filesUnder('vscode-ext', ['.js']).filter((f) => !f.includes('/test/'))], jsSpans),
+    ...spans(filesUnder('web/js', ['.js']), jsSpans),
     ...text(['web/index.html'].filter((f) => fs.existsSync(path.join(REPO, f))), 'html'),
     ...text(filesUnder('web/css', ['.css']), 'css'),
     ...text(['mac/Resources/Info.plist'].filter((f) => fs.existsSync(path.join(REPO, f))), 'plain'),
-    ...text(['vscode-ext/loom-bridge/package.json', 'vscode-ext/loom-bridge/package.nls.json'].filter((f) => fs.existsSync(path.join(REPO, f))), 'plain'),
     // the Agent prompts and the argo-cli reference
     ...text(filesUnder('internal/argocli/skills', ['.md', '.txt']), 'plain'),
     ...text(filesUnder('skills', ['.md']), 'plain'),

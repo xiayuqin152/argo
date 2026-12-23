@@ -3,18 +3,13 @@ package browser
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-
-	"loom/internal/testisolate"
 )
 
 type hostDispatchCall struct {
@@ -46,9 +41,11 @@ func newHostDispatchPeer(t *testing.T) *hostDispatchPeer {
 		pending: map[int64]*pendingCall{}, done: make(chan struct{})}
 	f.h = &Hub{host: f.hs, now: time.Now}
 	f.h.state.Revision = 1
-	listener, _ := testisolate.Listener(t, nil)
+	f.h.state.Tabs = []Tab{{ID: "t1", WS: "w1"}}
+	f.hs.outMu.Lock() // Initialize the gate before queued observes its owner.
+	f.hs.outMu.Unlock()
 	peerDone := make(chan struct{})
-	srv := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := serveBrowserPipe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(peerDone)
 		peer, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -71,28 +68,16 @@ func newHostDispatchPeer(t *testing.T) *hostDispatchPeer {
 				f.h.handleReply(f.hs, hostMessage{Type: "reply", Epoch: "fixture-epoch", ID: m.ID, OK: true, Result: json.RawMessage(`{}`)})
 			}
 		}
-	})}}
-	srv.Start()
-	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		f.wire = &heldBrowserWrite{Conn: conn, entered: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
-		return f.wire, nil
-	}}
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{HTTPClient: &http.Client{Transport: transport}})
+	}))
+	f.wire = &heldBrowserWrite{Conn: client, entered: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+	conn, _, err := websocket.Dial(ctx, "ws://grant.test/", &websocket.DialOptions{HTTPClient: pipeHTTPClient(f.wire)})
 	if err != nil {
-		transport.CloseIdleConnections()
-		srv.Close()
 		t.Fatal(err)
 	}
 	f.hs.conn = conn
 	t.Cleanup(func() {
 		stop()
 		conn.CloseNow()
-		transport.CloseIdleConnections()
-		srv.Close()
 		deadline := time.NewTimer(3 * time.Second)
 		defer deadline.Stop()
 		for _, done := range append([]<-chan struct{}{peerDone}, dispatchDone(f.calls)...) {
@@ -117,11 +102,15 @@ func dispatchDone(calls []*hostDispatchCall) []<-chan struct{} {
 }
 
 func (f *hostDispatchPeer) start(ctx context.Context, run string) *hostDispatchCall {
+	f.h.mu.Lock()
+	tab := &f.h.state.Tabs[0]
+	tab.GrantedRuns = append(tab.GrantedRuns, run)
+	f.h.mu.Unlock()
 	call := &hostDispatchCall{done: make(chan struct{})}
 	f.calls = append(f.calls, call)
 	go func() {
 		defer close(call.done)
-		_, call.id, call.err = f.h.callHost(ctx, Caller{WS: "w1", Run: run}, f.hs, "fixture-grant", "t1", "w1", "click", map[string]any{"selector": "#synthetic"}, time.Second, 1, nil)
+		_, call.id, call.err = f.h.callHost(ctx, Caller{WS: "w1", Run: run}, f.hs, "fixture-grant", "t1", "click", map[string]any{"selector": "#synthetic"}, time.Second, 1, nil)
 	}()
 	return call
 }
@@ -162,6 +151,15 @@ func (f *hostDispatchPeer) clean() {
 	if n := len(f.hs.pending); n != 0 {
 		f.t.Fatalf("pending=%d, want zero", n)
 	}
+}
+
+func (f *hostDispatchPeer) queued(n int) {
+	f.t.Helper()
+	waitCond(f.t, "queued calls", func() bool {
+		f.h.mu.Lock()
+		defer f.h.mu.Unlock()
+		return len(f.hs.pending) == n && len(f.hs.outMu.gate) == 1
+	})
 }
 
 // A successful neighbour is also a wire barrier: a skipped command/cancel
@@ -212,9 +210,9 @@ func TestHostDispatchPreCancelled(t *testing.T) {
 
 func TestHostDispatchQueuedCancellation(t *testing.T) {
 	for _, writer := range []bool{false, true} {
-		name, at := "outbound", int32(1)
+		name := "outbound"
 		if writer {
-			name, at = "writer", 2
+			name = "writer"
 		}
 		t.Run(name, func(t *testing.T) {
 			f := newHostDispatchPeer(t)
@@ -231,20 +229,10 @@ func TestHostDispatchQueuedCancellation(t *testing.T) {
 			}()
 			ctx, cancel := context.WithCancel(f.ctx)
 			defer cancel()
-			queued := &hostQueueContext{Context: ctx, at: at, entered: make(chan struct{})}
-			call := f.start(queued, "cancelled")
-			select {
-			case <-queued.entered:
-			case <-f.ctx.Done():
-				t.Fatal("caller did not enter queue")
-			}
-			liveContext := &hostQueueContext{Context: f.ctx, at: 1, entered: make(chan struct{})}
-			live := f.start(liveContext, "neighbour")
-			select {
-			case <-liveContext.entered:
-			case <-f.ctx.Done():
-				t.Fatal("neighbour did not enter queue")
-			}
+			call := f.start(ctx, "cancelled")
+			f.queued(1)
+			live := f.start(f.ctx, "neighbour")
+			f.queued(2)
 			cancel()
 			f.wait(call, "cancelled") // Must return while the lock is still held.
 			f.h.mu.Lock()
@@ -267,6 +255,7 @@ func TestHostDispatchQueuedCancellation(t *testing.T) {
 
 func TestHostDispatchCancelReleaseInterleaving(t *testing.T) {
 	f := newHostDispatchPeer(t)
+	p := &pendingCall{token: "fixture-grant", caller: Caller{WS: "w1"}}
 	for _, writer := range []bool{false, true} {
 		lock, at := &f.hs.outMu, int32(1)
 		if writer {
@@ -277,7 +266,10 @@ func TestHostDispatchCancelReleaseInterleaving(t *testing.T) {
 			ctx, cancel := context.WithCancel(f.ctx)
 			resume := make(chan struct{})
 			queued := &hostQueueContext{Context: ctx, at: at, entered: make(chan struct{}), resume: resume}
-			call := f.start(queued, "cancelled")
+			written := make(chan error, 1)
+			go func() {
+				written <- f.h.sendCommand(queued, f.hs, p, 0, 1, map[string]any{"type": "command"})
+			}()
 			select {
 			case <-queued.entered:
 			case <-f.ctx.Done():
@@ -289,8 +281,14 @@ func TestHostDispatchCancelReleaseInterleaving(t *testing.T) {
 			cancel()
 			lock.Unlock()
 			close(resume) // Both select cases are now ready.
-			f.wait(call, "cancelled")
-			f.clean()
+			select {
+			case err := <-written:
+				if err != context.Canceled {
+					t.Fatalf("cancelled write: %v", err)
+				}
+			case <-f.ctx.Done():
+				t.Fatal("writer did not exit")
+			}
 		}
 	}
 	f.neighbour()
@@ -317,8 +315,8 @@ func TestHostDispatchCancellationDuringWrite(t *testing.T) {
 				t.Fatal("socket write did not start")
 			}
 			cancel()
+			f.wait(call, "cancelled") // A blocked socket must not hold the caller.
 			close(f.wire.release)
-			f.wait(call, "cancelled")
 			m := f.read(name)
 			if !catalog {
 				cancelFrame := f.read("cancel")
@@ -347,14 +345,8 @@ func TestHostDispatchCatalogAndGrant(t *testing.T) {
 		t.Fatalf("command/catalog mismatch: %+v", m)
 	}
 	f.hs.outMu.Lock()
-	queued := &hostQueueContext{Context: f.ctx, at: 1, entered: make(chan struct{})}
-	call = f.start(queued, "revoked")
-	select {
-	case <-queued.entered:
-	case <-f.ctx.Done():
-		f.hs.outMu.Unlock()
-		t.Fatal("caller did not enter queue")
-	}
+	call = f.start(f.ctx, "revoked")
+	f.queued(1)
 	f.h.mu.Lock()
 	f.hs.grant.token = "replacement-grant"
 	f.h.mu.Unlock()
@@ -378,4 +370,85 @@ func TestHostDispatchReplyEpoch(t *testing.T) {
 	f.wait(call, "control_revoked")
 	f.clean()
 	f.neighbour()
+}
+
+func expectCallFailure(t *testing.T, result <-chan doResult, code string) {
+	t.Helper()
+	select {
+	case r := <-result:
+		if faultCode(r.err) != code {
+			t.Fatalf("got %v, want %s", r.err, code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("still waiting for %s", code)
+	}
+}
+
+func TestHostDispatchOpenDeadline(t *testing.T) {
+	e, f := grantPipeEnv(t)
+	f.grant("w1")
+	e.h.mu.Lock()
+	hs := e.h.host
+	e.h.mu.Unlock()
+	open := func() <-chan doResult {
+		return e.doAsync(mustCaller("w1", "r1"), Params{Op: "open", Args: openArgs, TimeoutMS: 100})
+	}
+	// A queued open must release its session lock without sending anything.
+	func() {
+		hs.outMu.Lock()
+		defer hs.outMu.Unlock()
+		expectCallFailure(t, open(), "timeout")
+	}()
+	// net.Pipe keeps this write in flight until the peer reads the command.
+	expectCallFailure(t, open(), "timeout")
+	cmd := f.read()
+	if cmd.Type != "command" || cmd.Op != "open" || cmd.Tab != "t2" {
+		t.Fatalf("unexpected command after queued timeout: %+v", cmd)
+	}
+	for _, kind := range []string{"cancel", "rollback"} {
+		if m := f.read(); m.Type != kind || f.commandID(m) != f.commandID(cmd) {
+			t.Fatalf("want %s for %s, got %+v", kind, cmd.ID, m)
+		}
+	}
+	e.h.mu.Lock()
+	defer e.h.mu.Unlock()
+	if len(hs.pending) != 0 || len(e.h.openLocks) != 0 || len(e.h.state.Tabs) != 0 {
+		t.Fatal("timed-out opens left a pending command, session lock or page")
+	}
+}
+
+func TestHostDispatchPageChanges(t *testing.T) {
+	e, f := grantPipeEnv(t)
+	f.grant("w1")
+	preview := func(c Caller) (hostMessage, <-chan doResult) {
+		opened := e.doAsync(c, Params{Op: "open", Args: openArgs})
+		replySessionPage(f, f.nextCommand())
+		f.readType("catalog")
+		if r := <-opened; r.err != nil {
+			t.Fatal(r.err)
+		}
+		result := e.doAsync(c, Params{Op: "screenshot"})
+		return f.nextCommand(), result
+	}
+	c := mustCaller("w1", "r1")
+	first, old := preview(c)
+	second, live := preview(mustCaller("w1", "r2"))
+	// Takeover cancels the scrolling capture, leaving both viewport reads.
+	write := e.doAsync(c, Params{Op: "screenshot", Args: json.RawMessage(`{"full":true}`)})
+	cmd := f.nextCommand()
+	f.send(map[string]any{"type": "state", "tab": first.Tab, "seq": 100, "fields": map[string]any{"takeover": true}})
+	expectCallFailure(t, write, "takeover")
+	if m := f.read(); m.Type != "cancel" || f.commandID(m) != f.commandID(cmd) {
+		t.Fatalf("wrong capture cancelled: %+v", m)
+	}
+	f.send(map[string]any{"type": "closed", "tab": first.Tab, "reason": "web_close"})
+	expectCallFailure(t, old, "tab_not_found")
+	f.readType("catalog")
+	// A late reply for the closed page must not complete the other preview.
+	const png = "iVBORw0KGgo="
+	f.reply(f.commandID(first), map[string]any{"png": png, "width": 1})
+	f.reply(f.commandID(second), map[string]any{"png": png, "width": 2})
+	if r := <-live; r.err != nil || r.v.(map[string]any)["width"] != float64(2) {
+		t.Fatalf("other preview: %v, %v", r.v, r.err)
+	}
 }

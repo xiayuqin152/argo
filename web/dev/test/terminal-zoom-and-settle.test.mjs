@@ -55,7 +55,7 @@ test('visiblePanes excludes split siblings hidden behind an active zoom and stay
   assert.deepEqual([...shownPanes()], [floatPane]);
 });
 
-test('setZoom unzoom calls bgPump and runs ensureOpen({ refit: false }) + refit(true) on revealed siblings only', () => {
+test('setZoom unzoom calls bgPump and runs ensureOpen({ refit: false }) + coalesced refit on revealed siblings only', () => {
   const zoomCode = section('const zoomed = new Map();', 'export function togglePaneZoom(');
   const makeEl = () => ({
     hidden: false,
@@ -131,8 +131,8 @@ test('setZoom unzoom calls bgPump and runs ensureOpen({ refit: false }) + refit(
   frames.shift()();
 
   assert.deepEqual(paneA.calls, [], 'already-open formerly zoomed pane gets no duplicate ensureOpen/refit');
-  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', true]], 'sibling B restored cleanly');
-  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]], 'sibling C restored cleanly');
+  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', null]], 'sibling B restored cleanly');
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', null]], 'sibling C restored cleanly');
 
   // Re-zooming before the unzoom RAF runs cancels the stale sibling restore.
   paneB.calls.length = 0;
@@ -383,8 +383,8 @@ test('floating the zoomed pane exits zoom cleanly, skips focusing floating pane,
   assert.ok(order.indexOf('emit:pane-zoom:null') < order.indexOf('syncPaneCloseButtons'), 'zoom exits before syncPaneCloseButtons');
   assert.equal(frames.length, 1);
   frames.shift()();
-  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
-  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', null]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', null]]);
 
   // 2. Return paneA, zoom paneA again, then float NON-zoomed sibling paneB: zoom stays active!
   floating.pane = null;
@@ -402,7 +402,7 @@ test('floating the zoomed pane exits zoom cleanly, skips focusing floating pane,
   assert.equal(frames.length, 1);
   frames.shift()();
   assert.deepEqual(paneB.calls, [], 'floating sibling is skipped by unzoom sibling restore');
-  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', null]]);
 
   // 3. Stale .zoomed DOM recovery: if zoomed map entry was dropped while .zoomed stayed on DOM, exitPaneZoom recovers.
   floating.pane = null;
@@ -419,6 +419,6 @@ test('floating the zoomed pane exits zoom cleanly, skips focusing floating pane,
   assert.equal(tabEl.dataset.zoom, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), { name: 'pane-zoom', payload: { tab: 'tab-1', key: null } });
   frames.shift()();
-  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
-  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneB.calls)), [['ensureOpen', { refit: false }], ['refit', null]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(paneC.calls)), [['ensureOpen', { refit: false }], ['refit', null]]);
 });

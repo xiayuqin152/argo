@@ -6,20 +6,95 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"loom/internal/paths"
 	"loom/internal/ports"
+	"loom/internal/statefile/statefiletest"
 	"loom/internal/testisolate"
 	"loom/internal/worktreesetup"
 )
+
+func TestWorktreeSetupSaveAtomic(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	repo := t.TempDir()
+	git := filepath.Join(repo, ".git")
+	if err := os.Mkdir(git, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(git, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	(&Server{}).registerWorkspaceRoutes(mux)
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return w
+	}
+	put := func(path, fields string) *httptest.ResponseRecorder {
+		return request(http.MethodPut, "/api/worktree-setup", fmt.Sprintf(`{"repo":%q,%s}`, path, fields))
+	}
+	checkView := func(w *httptest.ResponseRecorder, base, timeout int, copy string) {
+		t.Helper()
+		var view worktreesetup.View
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &view) != nil ||
+			!view.Supported || view.PortBase != base || view.Config.TimeoutSeconds != timeout ||
+			!slices.Equal(view.Config.Copy, []string{copy}) {
+			t.Fatalf("want portBase %d, timeout %d, copy %q: %d %s", base, timeout, copy, w.Code, w.Body)
+		}
+	}
+	get := func() *httptest.ResponseRecorder {
+		return request(http.MethodGet, "/api/worktree-setup?repo="+url.QueryEscape(repo), "")
+	}
+	path, err := worktreesetup.StatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkView(put(repo, `"portBase":21000,"timeoutSeconds":60,"copy":["fixture"]`), 21000, 60, "fixture")
+	before := statefiletest.Read(t, path)
+	for _, tc := range []struct{ name, repo, fields, detail string }{
+		{"copy mode", repo, `"portBase":22000,"copyModes":{"absent":"clone"}`, "路径不在复制列表里"},
+		{"sparse preset", repo, `"portBase":22000,"sparsePresets":[{"name":"bad","paths":["../outside"]}]`, "不能指向仓库外"},
+		{"non-repository", t.TempDir(), `"portBase":22000,"copy":["other"]`, "不是 Git 仓库"},
+		{"zero port", repo, `"portBase":0,"copy":["other"]`, "端口起点不合法"},
+		{"segment too high", repo, `"portBase":65527,"copy":["other"]`, "端口起点不合法"},
+		{"overflow port", repo, fmt.Sprintf(`"portBase":%d,"copy":["other"]`, math.MaxInt), "端口起点不合法"},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			w := put(tc.repo, tc.fields)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.detail) {
+				t.Fatalf("invalid settings: %d %s", w.Code, w.Body)
+			}
+			if after := statefiletest.Read(t, path); !bytes.Equal(before, after) {
+				t.Fatalf("rejected save changed state: %s", after)
+			}
+		}) {
+			return
+		}
+	}
+	checkView(get(), 21000, 60, "fixture")
+	checkView(put(repo, `"portBase":65526,"timeoutSeconds":90,"copy":["updated"]`), 65526, 90, "updated")
+	checkView(put(repo, `"timeoutSeconds":30,"copy":["updated-again"]`), 65526, 30, "updated-again")
+	checkView(get(), 65526, 30, "updated-again")
+
+	future := statefiletest.WithVersion(t, statefiletest.Read(t, path), 2)
+	statefiletest.Write(t, path, future)
+	w := put(repo, `"portBase":22000,"copy":["other"]`)
+	if w.Code != http.StatusConflict || !bytes.Equal(future, statefiletest.Read(t, path)) {
+		t.Fatalf("save over a newer state file: %d %s", w.Code, w.Body)
+	}
+}
 
 func TestWorktreeSetupForOrdinaryFolder(t *testing.T) {
 	e := newEnv(t)

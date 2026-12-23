@@ -74,7 +74,7 @@ func cleanupOrphanTaskContext(ctx context.Context, t TaskMeta) (TaskMeta, bool, 
 	var sigErr error
 	pending := false
 	cur, err := updateTaskContext(ctx, t.ID, func(cur *TaskMeta) bool {
-		if cur.Ended() {
+		if cur.Ended() || !sameTaskOwner(cur, &t) {
 			return false
 		}
 		if taskRunnerAlive(*cur) || !cur.StopRequested && taskOwnerAlive(*cur) {
@@ -86,6 +86,11 @@ func cleanupOrphanTaskContext(ctx context.Context, t TaskMeta) (TaskMeta, bool, 
 		complete, err := cleanup.advance(cur, time.Now, taskStopGrace)
 		if err == nil && complete && !taskOwnerAlive(*cur) {
 			err = cleanup.checkScopeEmpty(ctx, *cur)
+			// An interrupted observer has no cleanup result to publish.
+			// The lock helper returns ctx.Err() and the next refresh retries.
+			if ctx.Err() != nil {
+				return false
+			}
 		}
 		pending, sigErr = !complete, err
 		if err != nil {
@@ -175,13 +180,25 @@ func checkTaskOwnership(tasks []TaskMeta, next TaskMeta) error {
 			}
 		}
 	}
-	if next.SessionID != "" {
-		if err := checkInteractiveSession(next.Engine, next.NativeHome, next.SessionID); err != nil {
-			return err
-		}
-		if next.Resume {
-			return CheckExternalSession(next.Engine, next.NativeHome, next.SessionID)
-		}
+	return checkTaskSessionOwnership(next)
+}
+
+// checkTaskSessionOwnership verifies that no live interactive Argo Agent or
+// (for resumed tasks) external CLI currently holds t's native session. Fresh
+// (!t.Resume) tasks never query CheckExternalSession (BG20-01).
+func checkTaskSessionOwnership(t TaskMeta) error {
+	return checkTaskSessionOwnershipExcept(t, nil)
+}
+
+func checkTaskSessionOwnershipExcept(t TaskMeta, skip func(pid int) bool) error {
+	if t.SessionID == "" {
+		return nil
+	}
+	if err := checkInteractiveSession(t.Engine, t.NativeHome, t.SessionID); err != nil {
+		return err
+	}
+	if t.Resume {
+		return CheckExternalSessionExcept(t.Engine, t.NativeHome, t.SessionID, skip)
 	}
 	return nil
 }
@@ -360,21 +377,76 @@ func checkInteractiveWriters(next TaskMeta) error {
 	if err != nil {
 		return err
 	}
-	var agents []string
+	type interactiveConflict struct {
+		target string
+		desc   string
+	}
+	type addDirScope struct {
+		dir  string
+		root string
+	}
+	evalCache := make(map[string]ownershipResolvedPath, len(runs)+len(next.AddDirs))
+	var addScopes []addDirScope
+	for _, raw := range next.AddDirs {
+		if raw == "" {
+			continue
+		}
+		dir, ok := ownershipEvalSymlinks(evalCache, raw)
+		if !ok {
+			dir = paths.Canonical(raw)
+		}
+		if dir == "" {
+			continue
+		}
+		addScopes = append(addScopes, addDirScope{dir: dir, root: checkCheckoutRoot(dir, "")})
+	}
+	matchTarget := func(dir string) (string, bool) {
+		if within(next.WriteRoot, dir) {
+			return next.WriteRoot, true
+		}
+		dirRootLoaded := false
+		dirRoot := ""
+		for _, scope := range addScopes {
+			if within(scope.dir, dir) {
+				return scope.dir, true
+			}
+			// Match an Agent elsewhere in the same Git checkout as a subdir
+			// --add-dir (e.g. Agent at /repoA, --add-dir /repoA/pkg), without
+			// falsely matching a non-git parent (/ws) or a nested worktree
+			// (/repoA/.worktrees/wt1).
+			if scope.root != "" && scope.root != scope.dir && within(scope.root, dir) {
+				if !dirRootLoaded {
+					dirRoot = checkCheckoutRoot(dir, "")
+					dirRootLoaded = true
+				}
+				if dirRoot == scope.root {
+					return scope.root, true
+				}
+			}
+		}
+		return "", false
+	}
+	var conflicts []interactiveConflict
 	teamWriters, exempt := 0, -1
 	for _, c := range broken {
 		if c.Run != next.Run && RunProcessAlive(c.Run) {
-			agents = append(agents, fmt.Sprintf("记录读不出的 Agent %s（%s，无法确认它的工作目录）", c.Run, c.Path))
+			conflicts = append(conflicts, interactiveConflict{
+				target: next.WriteRoot,
+				desc:   fmt.Sprintf("记录读不出的 Agent %s（%s，无法确认它的工作目录）", c.Run, c.Path),
+			})
 		}
 	}
-	evalCache := make(map[string]ownershipResolvedPath, len(runs))
 	for _, m := range runs {
 		if m.Demo || m.CWD == "" {
 			continue
 		}
 		dir, ok := ownershipEvalSymlinks(evalCache, m.CWD)
-		if !ok || !within(next.WriteRoot, dir) {
-			continue // outside the checkout, or its directory is gone
+		if !ok {
+			continue // its directory is gone
+		}
+		target, matched := matchTarget(dir)
+		if !matched {
+			continue // outside the write root and add-dirs (including parent directories)
 		}
 		name := firstNonEmpty(m.Title, m.Profile.Name, m.Profile.Command)
 		rt, err := readWrapperProcessCached(m.ID)
@@ -382,7 +454,7 @@ func checkInteractiveWriters(next TaskMeta) error {
 		if alive && team[m.ID] {
 			teamWriters++
 			if m.ID != next.Run && (continuing || callerAncestors()[rt.PID] == rt.ProcessStart) {
-				exempt = len(agents)
+				exempt = len(conflicts)
 			}
 		}
 		if m.ID == next.Run {
@@ -391,26 +463,48 @@ func checkInteractiveWriters(next TaskMeta) error {
 		var corrupt *store.CorruptError
 		switch {
 		case errors.As(err, &corrupt):
-			agents = append(agents, fmt.Sprintf("%s（%s，进程记录 %s 读不出，无法确认是否还在运行）", name, m.ID, corrupt.Path))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s，进程记录 %s 读不出，无法确认是否还在运行）", name, m.ID, corrupt.Path),
+			})
 		case alive:
-			agents = append(agents, fmt.Sprintf("%s（%s）", name, m.ID))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s）", name, m.ID),
+			})
 		case errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout:
 			// Created in this checkout and about to write there: its wrapper
 			// has not recorded its process yet (BG20-02). SessionBusy counts
 			// only recorded writers; a writer check must not let a new Agent
 			// and a task start in one checkout at the same moment.
-			agents = append(agents, fmt.Sprintf("%s（%s，刚启动）", name, m.ID))
+			conflicts = append(conflicts, interactiveConflict{
+				target: target,
+				desc:   fmt.Sprintf("%s（%s，刚启动）", name, m.ID),
+			})
 		}
 	}
 	// Two live runs of this team still compete for the checkout, even if
 	// one of them is the caller or the original exact-run owner.
 	if teamWriters == 1 && exempt >= 0 {
-		agents = append(agents[:exempt], agents[exempt+1:]...)
+		conflicts = append(conflicts[:exempt], conflicts[exempt+1:]...)
 	}
-	if len(agents) == 0 {
+	if len(conflicts) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: checkout %s 里有正在运行的交互 Agent：%s。同一个检出同时只能有一个写入者；换一个工作树（--worktree 或 --adopt-worktree），或确认它不会同时改文件后加 --force-shared", ErrInteractiveWriter, next.WriteRoot, strings.Join(agents, "、"))
+	var targets []string
+	seenTarget := make(map[string]bool, len(conflicts))
+	descs := make([]string, 0, len(conflicts))
+	for _, c := range conflicts {
+		if c.target != "" && !seenTarget[c.target] {
+			seenTarget[c.target] = true
+			targets = append(targets, c.target)
+		}
+		descs = append(descs, c.desc)
+	}
+	if len(targets) == 0 {
+		targets = []string{next.WriteRoot}
+	}
+	return fmt.Errorf("%w: checkout %s 里有正在运行的交互 Agent：%s。同一个检出同时只能有一个写入者；换一个工作树（--worktree 或 --adopt-worktree），或确认它不会同时改文件后加 --force-shared", ErrInteractiveWriter, strings.Join(targets, "、"), strings.Join(descs, "、"))
 }
 
 // sessionBusy gives an ErrTaskSessionBusy refusal its Chinese next step for
@@ -492,7 +586,8 @@ func observeSessionBusy(ctx context.Context, engine, home, session string, readO
 		return err
 	}
 	for _, m := range runs {
-		if m.Profile.Engine != engine || (m.RootSessionID != session && BindExplicit(m).SessionID != session) {
+		b, owned := sessionBinding(m, engine, session)
+		if !owned {
 			continue
 		}
 		rt, err := readWrapperProcessCached(m.ID)
@@ -504,7 +599,7 @@ func observeSessionBusy(ctx context.Context, engine, home, session string, readO
 		}
 		// Another home with the same session id is another conversation;
 		// a home that cannot be resolved is not proof of that.
-		if !mayShareHome(NativeHome(m), home) {
+		if !mayShareHome(RunSessionHomeFor(m, b), home) {
 			continue
 		}
 		return RunSessionError{Run: m.ID}
@@ -517,7 +612,8 @@ func observeSessionBusy(ctx context.Context, engine, home, session string, readO
 // compared as strings, so one directory reached through a symlinked $HOME or
 // CLAUDE_CONFIG_DIR is still one home.
 func mayShareHome(a, b string) bool {
-	return a == "" || b == "" || paths.SameDir(a, b)
+	a, b = SessionDir(a), SessionDir(b)
+	return a == "" || b == "" || a == b
 }
 
 // NativeHome is the CLI home the run's native sessions live in.
@@ -628,9 +724,37 @@ func checkInteractiveSession(engine, home, session string) error {
 // Active means its owner is running or still starting, by the same rules the
 // resume checks use (checkInteractiveSession, TaskWorking).
 type ArgoSession struct {
-	Engine string
-	ID     string
-	Active bool
+	Engine      string
+	ID          string
+	Active      bool
+	Home        string // recorded native home, empty when unknown
+	CWD         string // launch directory before a transcript is bound
+	Transcript  string
+	UnknownHome bool // undeclared wrapper whose actual home is unverified
+}
+
+// MatchesHome reports whether o can own a session stored in home. Legacy
+// Claude records have only an ID; Codex and undeclared wrappers need
+// positive home evidence.
+func (o ArgoSession) MatchesHome(home string) bool {
+	if o.Home == "" {
+		return o.Engine == "claude" && !o.UnknownHome
+	}
+	return SameSessionDir(o.Home, home)
+}
+
+// MatchesRecord disambiguates Claude copies with the same ID and home.
+// A wrapper in one project may have resumed a file in another. A registry
+// row only provides a launch directory until its record has been verified.
+func (o ArgoSession) MatchesRecord(transcript, cwd string) bool {
+	if o.Engine != "claude" {
+		return true
+	}
+	if o.Transcript != "" && transcript != "" {
+		return o.Transcript == transcript || SameSessionDir(o.Transcript, transcript)
+	}
+	project := SessionLaunchCWD(o.Engine, Binding{SessionID: o.ID, Transcript: o.Transcript})
+	return mayShareHome(firstNonEmpty(project, o.CWD), cwd)
 }
 
 // ArgoSessions lists the native sessions Argo owns. It is read-only: no task
@@ -648,12 +772,10 @@ func ArgoSessions() ([]ArgoSession, error) {
 		}
 		starting := errors.Is(err, os.ErrNotExist) && time.Since(m.Created) < StartTimeout
 		active := starting || (err == nil && rt.alive())
-		root, bound := m.RootSessionID, BindExplicit(m).SessionID
-		if root != "" {
-			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: root, Active: active})
-		}
-		if bound != "" && bound != root {
-			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: bound, Active: active})
+		for _, b := range RunSessionBindings(m) {
+			home := firstNonEmpty(TranscriptHome(m.Profile.Engine, b.Transcript), m.NativeHome, m.Profile.NativeHome)
+			unknownHome := home == "" && m.Profile.Command != "" && !IsNativeCommand(m.Profile)
+			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: b.SessionID, Active: active, Home: home, CWD: m.CWD, Transcript: b.Transcript, UnknownHome: unknownHome})
 		}
 	}
 	tasks, err := ListTasks()
@@ -662,7 +784,10 @@ func ArgoSessions() ([]ArgoSession, error) {
 	}
 	for _, t := range tasks {
 		if t.SessionID != "" {
-			out = append(out, ArgoSession{Engine: t.Engine, ID: t.SessionID, Active: TaskWorking(t)})
+			home := taskInjectedHome(t)
+			p := model.Profile{Command: t.CLI, Engine: t.Engine, Alias: t.ProfileAlias != nil && *t.ProfileAlias}
+			unknownHome := home == "" && (t.NativeHome != "" || (t.CLI != "" && !IsNativeCommand(p)))
+			out = append(out, ArgoSession{Engine: t.Engine, ID: t.SessionID, Active: TaskWorking(t), Home: home, CWD: t.Workdir, UnknownHome: unknownHome})
 		}
 	}
 	return out, nil
@@ -720,15 +845,65 @@ func LiveWritersIn(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	resolvePath := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		if dir, ok := ownershipEvalSymlinks(evalCache, p); ok {
+			return dir
+		}
+		return paths.Canonical(p)
+	}
+	rootCheckoutLoaded := false
+	rootCheckout := ""
 	for _, t := range tasks {
-		if t.Ended() || !TaskWorking(t) || t.Workdir == "" {
+		if t.Ended() {
+			if !CheckInProgress(t) || (t.Worktree != nil && t.Worktree.RemovedAt != nil) {
+				continue
+			}
+			// An ended task's --check executes in t.Workdir (never t.AddDirs).
+			// Avoid promoting to bidirectional checkCheckoutRoot overlap so a
+			// check in /repo/sub never falsely blocks nested worktree /repo/.worktrees/wt.
+			matched := false
+			if t.Workdir != "" {
+				if dir := resolvePath(t.Workdir); dir != "" && pathsOverlap(root, dir) {
+					matched = true
+				}
+			}
+			if !matched {
+				if !rootCheckoutLoaded {
+					rootCheckout = checkCheckoutRoot(root, "")
+					rootCheckoutLoaded = true
+				}
+				if tCheckRoot := taskCheckRoot(t); tCheckRoot != "" && rootCheckout != "" && tCheckRoot == rootCheckout {
+					matched = true
+				}
+			}
+			if matched {
+				add(firstNonEmpty(t.Name, t.ID))
+			}
 			continue
 		}
-		dir, ok := ownershipEvalSymlinks(evalCache, t.Workdir)
-		if !ok || !within(root, dir) {
+		if !TaskWorking(t) {
 			continue
 		}
-		add(firstNonEmpty(t.Name, t.ID))
+		matched := false
+		if t.Workdir != "" {
+			if dir, ok := ownershipEvalSymlinks(evalCache, t.Workdir); ok && within(root, dir) {
+				matched = true
+			}
+		}
+		if !matched && t.Autonomy != AutonomyReadonly {
+			for _, addDir := range t.AddDirs {
+				if dir := resolvePath(addDir); dir != "" && pathsOverlap(root, dir) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			add(firstNonEmpty(t.Name, t.ID))
+		}
 	}
 	if TerminalsIn != nil {
 		names, err := TerminalsIn(root)
@@ -742,26 +917,52 @@ func LiveWritersIn(path string) ([]string, error) {
 	return out, nil
 }
 
+// RunSessionBindings keeps the launch session after a /clear or /resume.
+// When the ID hasn't changed, the observed transcript identifies its home.
+func RunSessionBindings(m model.Manifest) []Binding {
+	b := BindExplicit(m)
+	if b.SessionID == "" {
+		return nil
+	}
+	if m.RootSessionID != "" && m.RootSessionID != b.SessionID {
+		return []Binding{{SessionID: m.RootSessionID, Transcript: m.Transcript}, b}
+	}
+	return []Binding{b}
+}
+
+func sessionBinding(m model.Manifest, engine, session string) (Binding, bool) {
+	if m.Profile.Engine == engine {
+		for _, b := range RunSessionBindings(m) {
+			if b.SessionID == session {
+				return b, true
+			}
+		}
+	}
+	return Binding{}, false
+}
+
 // MatchesNativeSession compares a live interactive owner with a concrete
 // engine/home/session tuple. An engine without a default home cannot declare isolation.
 func MatchesNativeSession(m model.Manifest, engine, home, session string) (bool, error) {
-	if m.Profile.Engine != engine || (m.RootSessionID != session && BindExplicit(m).SessionID != session) {
+	b, owned := sessionBinding(m, engine, session)
+	if !owned {
 		return false, nil
 	}
-	owner := m.NativeHome
+	return b.MatchesHome(m, home)
+}
+
+// MatchesHome compares an already identified session with a requested home.
+func (b Binding) MatchesHome(m model.Manifest, home string) (bool, error) {
+	owner := RunSessionHomeFor(m, b)
 	if owner == "" {
-		var source HomeSource
-		owner, source = EffectiveHome(m.Profile)
-		if source == HomeSourceUnknown {
-			err := EffectiveHomeError(m.Profile)
-			return false, apierr.Wrap(err, "native_home_unresolved", err.Error())
-		}
+		err := EffectiveHomeError(m.Profile)
+		return false, apierr.Wrap(err, "native_home_unresolved", err.Error())
 	}
 	if home == "" {
-		return false, apierr.Wrap(fmt.Errorf("native_home unresolved for session %s owner %s", session, m.ID),
+		return false, apierr.Wrap(fmt.Errorf("native_home unresolved for session %s owner %s", b.SessionID, m.ID),
 			"native_home_unresolved", "确定不了这个会话属于哪个 CLI 配置目录，不能恢复；在设置的 CLI 配置里声明 native_home")
 	}
-	return paths.SameDir(owner, home), nil
+	return SameSessionDir(owner, home), nil
 }
 
 // runnerBusy reports that a runner still holds id's runner.lock. A runner
@@ -826,10 +1027,10 @@ const (
 // EffectiveHome is the single profile-to-session-directory rule used by CLI
 // switches, native resume/fork, session ownership and skill visibility. An
 // explicit native_home wins; otherwise claude/codex/gemini use their existing
-// environment/default resolution, including for wrappers. Only an engine with
-// no default (for example engine=other) returns HomeSourceUnknown.
-func EffectiveHome(p model.Profile) (home string, source HomeSource) {
-	home, _, err := taskHome(p)
+// environment/default resolution, including for wrappers. The launch overlay,
+// when supplied, takes precedence over the process environment.
+func EffectiveHome(p model.Profile, environ ...[]string) (home string, source HomeSource) {
+	home, _, err := taskHome(p, environ...)
 	if err != nil || home == "" {
 		return "", HomeSourceUnknown
 	}
@@ -842,8 +1043,8 @@ func EffectiveHome(p model.Profile) (home string, source HomeSource) {
 // EffectiveHomeError explains an unknown EffectiveHome. Configuration and I/O
 // errors keep their original detail; only an engine without a default home
 // gets the declaration guidance below.
-func EffectiveHomeError(p model.Profile) error {
-	if _, _, err := taskHome(p); err != nil {
+func EffectiveHomeError(p model.Profile, environ ...[]string) error {
+	if _, _, err := taskHome(p, environ...); err != nil {
 		return err
 	}
 	name := p.Name
@@ -853,56 +1054,177 @@ func EffectiveHomeError(p model.Profile) error {
 	return fmt.Errorf("该 CLI 配置的引擎「%s」无法确定默认会话目录；请在「设置 → CLI 配置」中为「%s」声明 native_home", p.Engine, name)
 }
 
-// taskHome records a declared home or the engine default, never a wrapper
-// implementation guessed from its script. Wrappers that change the native
-// environment must declare that directory explicitly in native_home.
-func taskHome(p model.Profile) (string, string, error) {
-	path, source := p.NativeHome, "profile.native_home"
-	if path == "" {
-		key := "CLAUDE_CONFIG_DIR"
-		dir := ".claude"
-		switch p.Engine {
-		case "claude":
-		case "codex":
-			key, dir = "CODEX_HOME", ".codex"
-		case "gemini":
-			key, dir = "", ".gemini"
-		default:
-			return "", "unresolved-engine", nil
-		}
-		if key != "" {
-			path, source = os.Getenv(key), "environment."+key
-		}
-		if path == "" {
-			h, err := os.UserHomeDir()
-			if err != nil {
-				return "", "", err
+// NativeHomePath keeps the declared or inherited spelling for the history
+// index to resolve on each scan. Use EffectiveHome for physical identity.
+func NativeHomePath(p model.Profile, environ ...[]string) (string, string) {
+	if p.NativeHome != "" {
+		return p.NativeHome, "profile.native_home"
+	}
+	getenv := os.Getenv
+	if len(environ) > 0 {
+		getenv = func(key string) string {
+			for i := len(environ[0]) - 1; i >= 0; i-- {
+				if value, ok := strings.CutPrefix(environ[0][i], key+"="); ok {
+					return value
+				}
 			}
-			path, source = filepath.Join(h, dir), "native-default"
+			return os.Getenv(key)
 		}
+	}
+	return defaultNativeHome(SkillCLI(p), getenv)
+}
+
+// Wrappers that change the native environment must declare native_home.
+func taskHome(p model.Profile, environ ...[]string) (string, string, error) {
+	path, source := NativeHomePath(p, environ...)
+	if source == "unresolved-engine" {
+		return "", source, nil
+	}
+	if path == "" {
+		return "", "", errors.New("$HOME is not defined")
 	}
 	if !filepath.IsAbs(path) {
 		return "", "", errors.New("native_home must be an absolute path")
 	}
-	path = filepath.Clean(path)
-	if _, err := filepath.EvalSymlinks(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", "", err
-	}
-	return paths.Canonical(path), source, nil
+	dir, err := nativeDirectory(path)
+	return dir, source, err
 }
 
-func taskHomeEnvironment(env []string, engine, home string) []string {
-	key := "CLAUDE_CONFIG_DIR"
-	if engine == "codex" {
+// Keep the CLI's spelling until the caller resolves the physical directory.
+// Join would erase a symlink followed by "..".
+func defaultNativeHome(engine string, getenv func(string) string) (string, string) {
+	var key string
+	switch engine {
+	case "claude":
+		key = "CLAUDE_CONFIG_DIR"
+	case "codex":
 		key = "CODEX_HOME"
+	case "gemini":
+	default:
+		return "", "unresolved-engine"
 	}
-	var out []string
+	if key != "" {
+		if home := getenv(key); home != "" {
+			return home, "environment." + key
+		}
+	}
+	home := getenv("HOME")
+	if home != "" {
+		home += "/." + engine
+	}
+	return home, "native-default"
+}
+
+func cleanCLIPath(path string) string {
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	clean, _ := paths.CleanParentPath(context.Background(), path)
+	return clean
+}
+
+// SessionDir resolves a recorded cwd, home or transcript. A record can
+// outlive its worktree. A relative or unresolvable path grants no scope.
+func SessionDir(path string) string {
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	dir, err := nativeDirectory(path)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// SameSessionDir compares physical directories before attributing a native
+// record to a process. A link followed by .. must be traversed in that order.
+func SameSessionDir(a, b string) bool {
+	dir := SessionDir(a)
+	return dir != "" && dir == SessionDir(b)
+}
+
+func nativeDirectory(path string) (string, error) {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		// Keep the original spelling for the structured resume diagnostic.
+		return path, err
+	}
+	clean, err := paths.CleanParentPath(context.Background(), path)
+	if err != nil {
+		return path, err
+	}
+	return paths.Canonical(clean), nil
+}
+
+// taskLaunchHome checks a continuation against the environment that will run
+// it. An undeclared alias can only supply that environment after login. Keep
+// the original directory for queue ownership until the shell reports it.
+func taskLaunchHome(p model.Profile, resume bool, recorded, source string, env ...[]string) (string, string, error) {
+	if resume && recorded == "" {
+		return "", "", errors.New("native_home was not recorded for this wrapper; declare profile.native_home before starting a new task; original files are retained")
+	}
+	var home, currentSource string
+	var err error
+	if resume && p.Alias && p.NativeHome == "" && len(env) == 0 {
+		home, currentSource = recorded, source
+		if currentSource == "profile.native_home" {
+			// A declaration removed before send no longer pins this launch.
+			currentSource = ""
+		}
+	} else {
+		home, currentSource, err = taskHome(p, env...)
+	}
+	if resume && home != "" {
+		if refusal := checkTaskResumeHome(recorded, source, home, currentSource); refusal != nil {
+			return "", "", refusal
+		}
+	}
+	return home, currentSource, err
+}
+
+func checkTaskResumeHome(recordedHome, recordedSource, currentHome, currentSource string) error {
+	// SameDir deliberately also matches missing paths. Only a new session
+	// can initialise its home. A continuation needs the existing directory.
+	info, err := os.Stat(recordedHome)
+	if err == nil {
+		if !info.IsDir() {
+			err = errors.New("recorded path is not a directory")
+		} else if recordedHome == currentHome {
+			return nil
+		} else if current, statErr := os.Stat(currentHome); statErr == nil && os.SameFile(info, current) {
+			return nil
+		}
+	}
+	if recordedSource == "" {
+		recordedSource = "not recorded"
+	}
+	values := fmt.Sprintf("recorded=%q (home_source=%s), current=%q (home_source=%s)", recordedHome, recordedSource, currentHome, currentSource)
+	if err != nil {
+		return apierr.Wrap(fmt.Errorf("native_home unavailable: %s; recorded home check: %w; restore the recorded home and its original profile or environment before resuming, or start a new task", values, err),
+			"native_home_unavailable", "任务记录的会话目录不可用，不能续跑；请按详情恢复该目录和原 home 配置，或新开任务")
+	}
+	return apierr.Wrap(fmt.Errorf("native_home changed: %s; recorded directory exists; restore the recorded home through the original profile or environment before resuming, or start a new task", values),
+		"native_home_changed", "当前有效 home 与任务记录不同，不能续跑；请按详情恢复记录的 home，或新开任务")
+}
+
+func nativeHomeEnvironment(env []string, engine, home string) []string {
+	if home == "" {
+		return env
+	}
+	prefix := usageHomeEnv(engine) + "="
+	out := make([]string, 0, len(env)+1)
 	for _, value := range env {
-		if !strings.HasPrefix(value, key+"=") {
+		if !strings.HasPrefix(value, prefix) {
 			out = append(out, value)
 		}
 	}
-	return append(out, key+"="+home)
+	return append(out, prefix+home)
+}
+
+func taskPinsNativeHome(t TaskMeta) bool {
+	p := model.Profile{Command: t.CLI, Engine: t.Engine, Alias: t.ProfileAlias != nil && *t.ProfileAlias}
+	return t.NativeHome != "" && (t.HomeSource == "profile.native_home" || IsNativeCommand(p))
 }
 
 // taskRecordedHomeEnvironment injects a recorded home only for an explicit
@@ -911,37 +1233,92 @@ func taskHomeEnvironment(env []string, engine, home string) []string {
 // the EffectiveHome used for ownership/resume comparisons; it is not proof of
 // the directory such a wrapper actually chooses.
 func taskRecordedHomeEnvironment(env []string, t TaskMeta) []string {
-	if t.NativeHome == "" || t.HomeSource != "profile.native_home" && filepath.Base(t.CLI) != t.Engine {
-		return env
-	}
-	return taskHomeEnvironment(env, t.Engine, t.NativeHome)
+	return nativeHomeEnvironment(env, t.Engine, taskInjectedHome(t))
 }
 
-func recordedTaskProfile(t TaskMeta) (model.Profile, error) {
+func taskInjectedHome(t TaskMeta) string {
+	if taskPinsNativeHome(t) {
+		return t.NativeHome
+	}
+	return ""
+}
+
+// Only a confirmed shell entry can gain or lose the detector's collision
+// suffix. Keep custom names and records without a launch kind exact.
+func (t TaskMeta) sameProfile(name, command, engine string, alias *bool, namedAlias bool) bool {
+	if t.CLI != command || t.Engine != engine || t.NamedAlias && !namedAlias {
+		return false
+	}
+	if t.ProfileAlias == nil || alias == nil {
+		return t.Profile == name
+	}
+	if *t.ProfileAlias != *alias {
+		return false
+	}
+	return t.Profile == name || *alias && !namedAlias &&
+		(t.Profile == command && name == command+aliasProfileSuffix ||
+			t.Profile == command+aliasProfileSuffix && name == command)
+}
+
+func (t TaskMeta) MatchesProfile(p model.Profile) bool {
+	return t.sameProfile(p.Name, p.Command, p.Engine, &p.Alias, p.NamedAlias)
+}
+
+// ResolveProfile finds this task's launch entry under its current display
+// name. A newly installed file can now own the old name.
+func (t TaskMeta) ResolveProfile() (model.Profile, error) {
 	if t.Profile == "" {
 		return model.Profile{}, apierr.Wrap(errors.New("historical task has no recorded profile; start a new task"), "profile_missing", "这个历史任务没有记录用的是哪个 CLI 配置，请新开一个任务")
 	}
-	profiles, err := Profiles()
+	profiles, _, err := taskProfiles(context.Background(), t.ProfileAlias == nil || *t.ProfileAlias)
 	if err != nil {
 		return model.Profile{}, err
 	}
-	for _, p := range profiles {
-		if p.Name != t.Profile {
-			continue
+	var match *model.Profile
+	var nameTaken, legacyCollision bool
+	for i, p := range profiles {
+		nameTaken = nameTaken || p.Name == t.Profile
+		if t.MatchesProfile(p) {
+			// Two configured aliases can have the same command and engine.
+			// A matching recorded name takes priority over a suffix change.
+			if p.Name == t.Profile && t.ProfileAlias != nil {
+				return p, nil
+			}
+			match = &profiles[i]
 		}
-		if p.Engine != t.Engine || p.Command != t.CLI {
-			return p, apierr.Wrap(fmt.Errorf("profile %s changed engine or command; cannot resume this execution", p.Name), "profile_changed", "CLI 配置「"+p.Name+"」换了引擎或命令，不能续跑这次执行")
+		if t.ProfileAlias == nil && t.Profile == t.CLI && p.Alias &&
+			p.Command == t.CLI && p.Engine == t.Engine && p.Name == t.CLI+aliasProfileSuffix {
+			legacyCollision = true
 		}
-		p, err = taskModelProfile(p, t.Model)
-		if err != nil {
-			return p, err
+	}
+	if match != nil {
+		// Without a recorded launch kind the old bare name could have
+		// referred to the shell entry before this file appeared.
+		if legacyCollision && !match.Alias {
+			return model.Profile{}, apierr.Wrap(fmt.Errorf("ambiguous recorded profile %q", t.Profile), "profile_changed", "任务记录的 CLI 配置「"+t.Profile+"」对应多个启动项，不能续跑")
 		}
-		if err := checkTaskProfile(p, t.Workdir, t.Autonomy); err != nil {
-			return p, err
-		}
-		return p, nil
+		return *match, nil
+	}
+	if nameTaken {
+		return model.Profile{}, apierr.Wrap(fmt.Errorf("profile %s changed engine, command or alias mode; cannot resume this execution", t.Profile), "profile_changed", "CLI 配置「"+t.Profile+"」换了引擎、命令或别名启动方式，不能续跑这次执行")
 	}
 	return model.Profile{}, apierr.Wrap(fmt.Errorf("recorded profile %q is unavailable", t.Profile), "profile_unavailable", "任务记录的 CLI 配置「"+t.Profile+"」已不可用")
+}
+
+func recordedTaskProfile(t TaskMeta) (model.Profile, error) {
+	p, err := t.ResolveProfile()
+	if err != nil {
+		return p, err
+	}
+	p, err = taskModelProfile(p, t.Model)
+	if err != nil {
+		return p, err
+	}
+	// Validate the recorded home used by the queued runner, even if the
+	// profile has since been configured to use another one.
+	launch := p
+	launch.NativeHome = taskInjectedHome(t)
+	return p, checkTaskProfile(launch, t.Workdir, t.Autonomy)
 }
 
 // Reject permission overrides rather than relying on native flag order. Model

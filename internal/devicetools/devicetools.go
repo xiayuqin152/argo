@@ -10,6 +10,8 @@ package devicetools
 
 import (
 	"archive/zip"
+	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -158,6 +160,18 @@ func (s Spec) InstallArtifact(archive string, art Artifact) (string, error) {
 	if err := art.Verify(archive); err != nil {
 		return "", err
 	}
+	if _, err := s.InstallDir(); err != nil {
+		return "", err
+	}
+	lock, err := AcquireLock(context.Background(), s.PublicIDString())
+	if err != nil {
+		return "", err
+	}
+	defer lock.Release()
+	return s.installVerifiedArtifact(archive)
+}
+
+func (s Spec) installVerifiedArtifact(archive string) (string, error) {
 	dest, err := s.InstallDir()
 	if err != nil {
 		return "", err
@@ -180,13 +194,45 @@ func (s Spec) InstallArtifact(archive string, art Artifact) (string, error) {
 			return "", fmt.Errorf("压缩包里缺少可执行文件 %s", rel)
 		}
 	}
-	if err := os.RemoveAll(dest); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
+	if err := replaceDir(tmp, dest, "."+s.ID+"-old-"); err != nil {
 		return "", err
 	}
 	return dest, nil
+}
+
+// renameDir is swapped only in unit tests to verify rollback on rename failure.
+var renameDir = os.Rename
+
+// replaceDir swaps src into dest via backup-rename + rollback so an existing
+// live install is never removed before the replacement is in place, and is
+// restored if the final rename fails.
+func replaceDir(src, dest, backupPrefix string) error {
+	parent := filepath.Dir(dest)
+	var backup string
+	if _, err := os.Lstat(dest); err == nil {
+		var rnd [6]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		backup = filepath.Join(parent, backupPrefix+hex.EncodeToString(rnd[:]))
+		if err := renameDir(dest, backup); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := renameDir(src, dest); err != nil {
+		if backup != "" {
+			if rbErr := renameDir(backup, dest); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("回滚旧目录失败：%w", rbErr))
+			}
+		}
+		return err
+	}
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	return nil
 }
 
 // InstalledBinary returns the absolute path of rel in the spec's installed

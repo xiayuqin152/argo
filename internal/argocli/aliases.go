@@ -12,7 +12,7 @@ import "sort"
 // documented as user-facing spelling.
 var NativeSubcommands = map[string][]string{
 	"worktree":  {"list", "check", "remove", "prune", "external", "scan-root", "show", "hide", "adopt", "release", "setup"},
-	"task":      {"start", "send", "events", "inbox", "ack", "answer", "check", "wait", "result", "status", "compare-reports", "diff", "read", "list", "board", "preflight", "review", "merge", "worktree", "race", "stop"},
+	"task":      {"start", "send", "events", "inbox", "ack", "answer", "check", "wait", "result", "status", "compare-reports", "diff", "read", "list", "du", "board", "preflight", "review", "merge", "worktree", "race", "stop"},
 	"task race": {"start", "status", "pick"},
 	"ledger":    {"list", "set", "split"},
 	"slot":      {"run", "list"},
@@ -44,8 +44,8 @@ var NativeCapabilities = map[string]map[string]Capability{
 	},
 	"task": {
 		"events": Read, "wait": Read, "result": Read, "status": Read, "diff": Read,
-		"compare-reports": Read,
-		"read":            Read, "list": Read, "inbox": Read, "board": Read, "preflight": Read, "review": Read,
+		"compare-reports": Read, "du": Read,
+		"read": Read, "list": Read, "inbox": Read, "board": Read, "preflight": Read, "review": Read,
 		"send": WriteOwnWS, "ack": WriteOwnWS, "answer": WriteOwnWS, "check": WriteOwnWS, "stop": WriteOwnWS,
 		"start": WriteGlobal, "merge": WriteGlobal,
 		"worktree": Destructive, "race": WriteGlobal,

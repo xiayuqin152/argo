@@ -28,7 +28,8 @@ final class MacCapWiringTests: XCTestCase {
     func testNarrowedGrantsRevoke() throws {
         let update = try LoomSource.slice(try LoomSource.read("MacCap/MacCapCenter.swift"), from: "func update(", to: "func setEnabled(")
         XCTAssertTrue(update.contains("MacCapPolicyEngine.narrowed(cap, from: before, to: next)"))
-        for call in ["narrowed(.tools)", "before.allowAllTools && !next.allowAllTools", "bridges[host]?.abortTools()", "if narrowed(.channels) {", "if narrowed(.phone) { bridges[host]?.revokePhoneChannels() }",
+        for call in ["narrowed(.tools)", "before.allowAllTools && !next.allowAllTools", "bridges[host]?.abortTools()", "if narrowed(.channels) {", "if narrowed(.phone) {",
+                     "bridges[host]?.revokePhoneChannels()", "MacCapChannelService.revokeSavedPhone(host: host)",
                      "if narrowed(.control) { bridges[host]?.abortControl() }"] {
             XCTAssertTrue(update.contains(call), call)
         }
@@ -140,17 +141,35 @@ final class MacCapWiringTests: XCTestCase {
 
     func testPhoneChannelRevocationAbortsInFlightOpensAndPairRecords() throws {
         let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        XCTAssertTrue(channels.contains("private var active: [String: MacCapChannelSpec] = [:]"))
+        let runBody = try LoomSource.slice(channels, from: "func run(", to: "private func open(")
+        XCTAssertTrue(runBody.contains("active[name] = nil"), runBody)
         let openBody = try LoomSource.slice(channels, from: "private func open(", to: "func synchronize(")
         XCTAssertTrue(openBody.contains("current.grant(.channels) != .off"), openBody)
         XCTAssertTrue(openBody.contains("(!spec.needsPhone || current.grant(.phone) != .off)"), openBody)
         let serviceOpen = try XCTUnwrap(openBody.range(of: "let resolved = try await service.open(spec)"))
         let closeOnFail = try XCTUnwrap(openBody.range(of: "try? service.close(spec.name)"))
+        let markActive = try XCTUnwrap(openBody.range(of: "active[resolved.name] = resolved"))
         XCTAssertLessThan(serviceOpen.lowerBound, closeOnFail.lowerBound, "must re-check and close after service.open")
+        XCTAssertLessThan(closeOnFail.lowerBound, markActive.lowerBound, "must only mark active after post-open check succeeds")
+
+        let syncBody = try LoomSource.slice(channels, from: "func synchronize(", to: "private func restore(")
+        XCTAssertTrue(syncBody.contains("active[spec.name] = nil"), syncBody)
+        let restoreBody = try LoomSource.slice(channels, from: "private func restore(", to: "func suspend(")
+        XCTAssertTrue(restoreBody.contains("if active[spec.name] == spec { continue }"), restoreBody)
+        let suspendBody = try LoomSource.slice(channels, from: "func suspend(", to: "func revoke()")
+        XCTAssertTrue(suspendBody.contains("active.removeAll()"), suspendBody)
 
         let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
         XCTAssertTrue(revokePhone.contains("let pendingPhone = pending.compactMap"), revokePhone)
+        let savedCatch = try LoomSource.slice(revokePhone, from: "savedPhone = try service.saved()", to: "for name in Set(pendingPhone)")
+        XCTAssertTrue(savedCatch.contains("active.removeAll()"), savedCatch)
+        XCTAssertTrue(savedCatch.contains("service.revoke()"), savedCatch)
         XCTAssertTrue(revokePhone.contains("Set(pendingPhone).union(savedPhone)"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("active[name] = nil"), revokePhone)
         XCTAssertTrue(revokePhone.contains("try service.close(name)"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("let pendingRestore = try service.saved().filter { active[$0.name] != $0 }"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("if !pendingRestore.isEmpty { restore(pendingRestore) }"), revokePhone)
 
         let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
         let revokeBridgePhone = try LoomSource.slice(bridge, from: "func revokePhoneChannels()", to: "private func abortSimulators()")
@@ -201,5 +220,254 @@ final class MacCapWiringTests: XCTestCase {
         let genGuard = try XCTUnwrap(perform.range(of: "guard gen == generation, !Task.isCancelled else"))
         let relayWrite = try XCTUnwrap(perform.range(of: "runRelays[r.id] = relay"))
         XCTAssertLessThan(genGuard.lowerBound, relayWrite.lowerBound, "stale-generation task must not overwrite new generation's runRelays")
+    }
+
+    func testHostDeletionSuppressesLateBridgeAuditAndPolicyRepopulation() throws {
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let existing = try LoomSource.slice(center, from: "func existingPolicy(", to: "private func persist(")
+        XCTAssertTrue(existing.contains("guard HostStore.shared.host(host) != nil else { return nil }"), existing)
+
+        let endSession = try LoomSource.slice(center, from: "func endSession(", to: "// MARK: Bridges")
+        XCTAssertTrue(endSession.contains("guard let current = existingPolicy(host) else { return }"), endSession)
+
+        let forget = try LoomSource.slice(center, from: "func forget(", to: "func stateJSON(")
+        XCTAssertTrue(forget.contains("unreadablePolicies.remove(host)"), forget)
+        XCTAssertTrue(forget.contains("policyStore.remove(host)"), forget)
+
+        let clipboardAudit = try LoomSource.slice(center, from: "func auditBrowserClipboard(", to: "// MARK: Activity")
+        XCTAssertTrue(clipboardAudit.contains("guard let savedHost = HostStore.shared.host(host) else { return }"), clipboardAudit)
+        XCTAssertTrue(clipboardAudit.contains("let expectedGeneration = log.generation(for: entry.host)"), clipboardAudit)
+        XCTAssertTrue(clipboardAudit.contains("log.append(entry, expectedGeneration: expectedGeneration)"), clipboardAudit)
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
+        XCTAssertFalse(channelsInit.contains("[unowned self]"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID)"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let op = MacCapOp.named(action)"), channelsInit)
+
+        let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
+        XCTAssertTrue(ask.contains("guard !stopped, !Task.isCancelled, let current = center.existingPolicy(hostID)"), ask)
+        XCTAssertFalse(ask.contains("center.policy(hostID)"), "ask must not repopulate policies after stop/forget")
+
+        let execute = try LoomSource.slice(bridge, from: "private func execute(", to: "private func copyBrowserScreenshot(")
+        let firstCatch = try LoomSource.slice(execute, from: "} catch let error as MacCapError {", to: "center.begin()")
+        XCTAssertTrue(firstCatch.contains("guard !stopped else"), firstCatch)
+        XCTAssertTrue(firstCatch.contains("center.existingPolicy(hostID)"), firstCatch)
+        XCTAssertFalse(firstCatch.contains("center.policy(hostID)"), firstCatch)
+
+        let secondCatch = try LoomSource.slice(execute, from: "let (result, effect) = try await perform(", to: "\n    }\n")
+        XCTAssertTrue(secondCatch.contains("guard !stopped else"), secondCatch)
+        XCTAssertTrue(secondCatch.contains("center.existingPolicy(hostID)"), secondCatch)
+        XCTAssertFalse(secondCatch.contains("center.policy(hostID)"), secondCatch)
+
+        let record = try LoomSource.slice(bridge, from: "private func record(", to: "static func auditTarget(")
+        XCTAssertTrue(record.contains("guard !stopped, let savedHost = HostStore.shared.host(hostID) else { return }"), record)
+        XCTAssertTrue(record.contains("let expectedGeneration = log.generation(for: entry.host)"), record)
+        XCTAssertTrue(record.contains("log.append(entry, expectedGeneration: expectedGeneration)"), record)
+
+        let pair = try LoomSource.slice(bridge, from: "private func authorizePairRecord(", to: "private func filePolicy()")
+        XCTAssertFalse(pair.contains("center.policy(hostID)"), "authorizePairRecord must use existingPolicy")
+
+        let auto = try LoomSource.read("BrowserAutomation.swift")
+        let clip = try LoomSource.slice(auto, from: "private func clipboardAllowed(", to: "private func visibleBoxes(")
+        XCTAssertTrue(clip.contains("center.existingPolicy(tabs.hostID)"), clip)
+    }
+
+    func testDeviceToolsChangedRevokesOfflineSavedPhoneChannels() throws {
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let close = try LoomSource.slice(center, from: "@objc private func closePhoneChannel(", to: "func deviceToolsChanged()")
+        XCTAssertTrue(close.contains("bridges[id]?.revokePhoneChannels()"), close)
+        XCTAssertTrue(close.contains("MacCapChannelService.revokeSavedPhone(host: id)"), close)
+
+        let changed = try LoomSource.slice(center, from: "func deviceToolsChanged()", to: "@objc func showPermissions(")
+        let liveIdx = try XCTUnwrap(changed.range(of: "for bridge in bridges.values { bridge.revokePhoneChannels() }")).lowerBound
+        let storedIdx = try XCTUnwrap(changed.range(of: "MacCapChannelService.storedHosts()")).lowerBound
+        let revokeSavedIdx = try XCTUnwrap(changed.range(of: "MacCapChannelService.revokeSavedPhone(host: host)")).lowerBound
+        XCTAssertLessThan(liveIdx, revokeSavedIdx)
+        XCTAssertLessThan(storedIdx, revokeSavedIdx)
+        XCTAssertTrue(changed.contains("HostStore.shared.hosts.map(\\.id)"), changed)
+        XCTAssertTrue(changed.contains("policies.keys"), changed)
+    }
+
+    func testChannelSynchronizeEmitsRevokeScopeOnBridge() throws {
+        let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        XCTAssertTrue(channels.contains("private var phoneRestoreErrors: Set<String> = []"), channels)
+        let failSync = try LoomSource.slice(channels, from: "func failSynchronize(", to: "func run(")
+        let suspendIdx = try XCTUnwrap(failSync.range(of: "suspend()")).lowerBound
+        let errAssignIdx = try XCTUnwrap(failSync.range(of: "restoreErrors[spec.name] = message")).lowerBound
+        let notifyIdx = try XCTUnwrap(failSync.range(of: "onRestoreErrorsChange()")).lowerBound
+        XCTAssertLessThan(suspendIdx, errAssignIdx, "failSynchronize must suspend before populating restoreErrors")
+        XCTAssertLessThan(errAssignIdx, notifyIdx, "failSynchronize must notify after populating restoreErrors")
+        XCTAssertTrue(failSync.contains("MacCapChannelRestorePolicy.synchronizeErrorMessage(for: error)"), failSync)
+        XCTAssertTrue(failSync.contains("if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }"), failSync)
+
+        let syncBody = try LoomSource.slice(channels, from: "func synchronize(", to: "private func restore(")
+        XCTAssertTrue(syncBody.contains("-> MacCapChannelRevokeScope?"), syncBody)
+        XCTAssertTrue(syncBody.contains("service.synchronize(current, policy: policy())"), syncBody)
+        XCTAssertTrue(syncBody.contains("let previousErrors = restoreErrors"), syncBody)
+        XCTAssertTrue(syncBody.contains("for spec in plan.unrestorable"), syncBody)
+        XCTAssertTrue(syncBody.contains("MacCapChannelRestorePolicy.unrestorableErrorMessage"), syncBody)
+        XCTAssertTrue(syncBody.contains("if spec.needsPhone { phoneRestoreErrors.insert(spec.name) }"), syncBody)
+        XCTAssertTrue(syncBody.contains("if restoreErrors != previousErrors { onRestoreErrorsChange() }"), syncBody)
+        XCTAssertTrue(syncBody.contains("restore(plan.restore)"), syncBody)
+        XCTAssertTrue(syncBody.contains("return plan.revokeScope"), syncBody)
+
+        let revokePhone = try LoomSource.slice(channels, from: "func revokePhone()", to: "\n}\n")
+        XCTAssertTrue(revokePhone.contains("for name in phoneRestoreErrors"), revokePhone)
+        XCTAssertTrue(revokePhone.contains("phoneRestoreErrors.removeAll()"), revokePhone)
+
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let handle = try LoomSource.slice(bridge, from: "private func handle(", to: "let request: MacCapRequest")
+        let channelsBranch = try LoomSource.slice(handle, from: "== \"channels\"", to: "== \"replaced\"")
+        let parseIdx = try XCTUnwrap(channelsBranch.range(of: "let snapshot = try MacCapChannelSpec.snapshot(object[\"channels\"])")).lowerBound
+        let syncIdx = try XCTUnwrap(channelsBranch.range(of: "if let revokeScope = try channels.synchronize(snapshot)")).lowerBound
+        let clearStatsIdx = try XCTUnwrap(channelsBranch.range(of: "lastTransportStats = []")).lowerBound
+        let failSyncIdx = try XCTUnwrap(channelsBranch.range(of: "channels.failSynchronize(snapshot, error: error)")).lowerBound
+        XCTAssertLessThan(parseIdx, syncIdx)
+        XCTAssertLessThan(syncIdx, clearStatsIdx)
+        XCTAssertLessThan(clearStatsIdx, failSyncIdx, "must clear stale lastTransportStats before failSynchronize publishes error stats")
+        XCTAssertTrue(channelsBranch.contains("send([\"type\": \"channels-revoked\", \"scope\": revokeScope.rawValue])"), channelsBranch)
+        XCTAssertTrue(channelsBranch.contains("channels.suspend()"), channelsBranch)
+    }
+
+    /// Bug #4: MacCapHostBridge must attach a weak-owner URLSessionWebSocketDelegate
+    /// relay, track socket ownership via BrowserSocketOwner, and treat close code 4000
+    /// (replaced) as permanently terminal across delegate, receive, ping, send, and dropped.
+    func testMacCapHostBridgeHandlesClose4000WithoutReplacementLoop() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        XCTAssertTrue(bridge.contains("private final class MacCapCloseRelay: NSObject, URLSessionWebSocketDelegate"))
+        XCTAssertTrue(bridge.contains("weak var owner: MacCapHostBridge?"))
+        XCTAssertTrue(bridge.contains("URLSession(configuration: config, delegate: relay, delegateQueue: nil)"))
+        XCTAssertTrue(bridge.contains("private var sockets = BrowserSocketOwner()"))
+
+        let stop = try LoomSource.slice(bridge, from: "func stop(", to: "func abortAll(")
+        let guardStoppedIdx = try XCTUnwrap(stop.range(of: "guard !stopped else { return }")).lowerBound
+        let clearSocketsIdx = try XCTUnwrap(stop.range(of: "sockets.clear()")).lowerBound
+        let endSessionIdx = try XCTUnwrap(stop.range(of: "center.endSession(hostID)")).lowerBound
+        XCTAssertLessThan(guardStoppedIdx, clearSocketsIdx, "stop must be idempotent for duplicate replaced/4000 callbacks")
+        XCTAssertLessThan(clearSocketsIdx, endSessionIdx)
+
+        let link = try LoomSource.slice(bridge, from: "func link(", to: "private func restartAfterExternalEvent()")
+        XCTAssertTrue(link.contains("sockets.clear()"), link)
+
+        let connect = try LoomSource.slice(bridge, from: "private func connect()", to: "private func ping(_ gen: Int)")
+        XCTAssertTrue(connect.contains("sockets.begin(generation: gen, taskIdentifier: task.taskIdentifier)"), connect)
+
+        let ping = try LoomSource.slice(bridge, from: "private func ping(_ gen: Int)", to: "private func receive(")
+        XCTAssertTrue(ping.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), ping)
+        XCTAssertTrue(ping.contains("self.dropped(gen, code: code)"), ping)
+
+        let receive = try LoomSource.slice(bridge, from: "private func receive(", to: "fileprivate func socketClosed(")
+        XCTAssertTrue(receive.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), receive)
+        XCTAssertTrue(receive.contains("self.dropped(gen, code: code)"), receive)
+
+        let closed = try LoomSource.slice(bridge, from: "fileprivate func socketClosed(", to: "private func dropped(")
+        XCTAssertTrue(closed.contains("guard !stopped else { return }"), closed)
+        XCTAssertTrue(closed.contains("BrowserReconnectPolicy.isPermanentClose(code)"), closed)
+        XCTAssertTrue(closed.contains("sockets.ownsPermanentClose(taskIdentifier: taskIdentifier)"), closed)
+        XCTAssertTrue(closed.contains("guard let owned = sockets.current, owned.taskIdentifier == taskIdentifier"), closed)
+
+        let dropped = try LoomSource.slice(bridge, from: "private func dropped(", to: "private func send(")
+        let permanentIdx = try XCTUnwrap(dropped.range(of: "if BrowserReconnectPolicy.isPermanentClose(code) || BrowserReconnectPolicy.isPermanentClose(taskCode)")).lowerBound
+        let genBumpIdx = try XCTUnwrap(dropped.range(of: "generation += 1")).lowerBound
+        let dropCurrentIdx = try XCTUnwrap(dropped.range(of: "sockets.dropCurrent()")).lowerBound
+        let cancelIdx = try XCTUnwrap(dropped.range(of: "task?.cancel(with: .abnormalClosure, reason: nil)")).lowerBound
+        let failedIdx = try XCTUnwrap(dropped.range(of: "let failure = recovery.failed()")).lowerBound
+        XCTAssertLessThan(permanentIdx, genBumpIdx, "4000 must stop before bumping generation or spending recovery budget")
+        XCTAssertLessThan(genBumpIdx, dropCurrentIdx)
+        XCTAssertLessThan(dropCurrentIdx, cancelIdx)
+        XCTAssertLessThan(cancelIdx, failedIdx)
+
+        let send = try LoomSource.slice(bridge, from: "private func send(", to: "// MARK: Requests")
+        XCTAssertTrue(send.contains("task.closeCode == .invalid ? nil : task.closeCode.rawValue"), send)
+        XCTAssertTrue(send.contains("self?.dropped(gen, code: code)"), send)
+    }
+
+    /// Exercises BrowserSocketOwner + BrowserReconnectPolicy.isPermanentClose + HostStreamRecovery
+    /// across all close-4000 races without double-counting ordinary disconnects.
+    func testMacCapSocketOwnershipAndClose4000Races() {
+        var sockets = BrowserSocketOwner()
+        let recovery = HostStreamRecovery(queue: DispatchQueue(label: "maccap-close-4000"))
+
+        // Race 1: send/ping fails before closeCode is populated, schedules retry,
+        // then late didCloseWith(4000) arrives for the immediately dropped task.
+        sockets.begin(generation: 1, taskIdentifier: 101)
+        sockets.dropCurrent()
+        let f1 = recovery.failed()
+        XCTAssertEqual(f1.count, 1)
+        XCTAssertNotNil(f1.delay)
+        XCTAssertTrue(BrowserReconnectPolicy.isPermanentClose(4000))
+        XCTAssertTrue(sockets.ownsPermanentClose(taskIdentifier: 101),
+                      "late 4000 on immediately dropped task must still cancel retry and stop")
+        recovery.pause()
+        sockets.clear()
+        XCTAssertFalse(sockets.ownsPermanentClose(taskIdentifier: 101))
+
+        // Race 2: ordinary close 1006 after receive already called dropCurrent() must
+        // not double-count against the 3-failure budget.
+        let r2 = HostStreamRecovery(queue: DispatchQueue(label: "maccap-close-1006"))
+        sockets.begin(generation: 2, taskIdentifier: 202)
+        sockets.dropCurrent()
+        XCTAssertEqual(r2.failed().count, 1)
+        XCTAssertNil(sockets.current, "ordinary close callback sees no live owner and skips second failed()")
+        XCTAssertFalse(r2.isExhausted)
+        // Next genuine failure is still count 2 (not 3).
+        XCTAssertEqual(r2.failed().count, 2)
+
+        // Race 3: once a newer socket calls begin(), a stale 4000 from an older task
+        // must be ignored so it cannot kill the healthy connection.
+        sockets.begin(generation: 3, taskIdentifier: 303)
+        XCTAssertFalse(sockets.ownsPermanentClose(taskIdentifier: 202))
+        XCTAssertTrue(sockets.ownsPermanentClose(taskIdentifier: 303))
+    }
+
+    /// Regression for mac-maccap-restore-unowned-bridge-sigtrap:
+    /// MacCapChannels' unstructured restore Task can outlive MacCapHostBridge
+    /// across disconnect/reconnect/forget. All closures passed from
+    /// MacCapHostBridge to MacCapChannels must capture self weakly, and
+    /// restore(_:) catch blocks must exit immediately on cancellation/revision
+    /// mismatch before auditing, querying policy(), or logging.
+    func testChannelsClosuresCaptureBridgeWeaklyAndRestoreGuardsCancellation() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let channelsInit = try LoomSource.slice(bridge, from: "private lazy var channels =", to: "private let session:")
+        XCTAssertFalse(channelsInit.contains("[unowned self]"), "MacCapChannels closures must never use [unowned self]")
+        XCTAssertTrue(channelsInit.contains("hostName: { [weak self, connectName = self.connectName] in self?.hostName ?? connectName }"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("policy: { [weak self] in"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("guard let self, !self.stopped, let policy = self.center.existingPolicy(self.hostID) else {"), channelsInit)
+        XCTAssertTrue(channelsInit.contains("return MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)"), channelsInit)
+        XCTAssertFalse(channelsInit.contains("center.policy("), "policy closure must not repopulate deleted host policies")
+
+        let channels = try LoomSource.read("MacCap/MacCapChannels.swift")
+        let restoreBody = try LoomSource.slice(channels, from: "private func restore(", to: "func suspend(")
+        let innerCatch = try LoomSource.slice(restoreBody, from: "} catch is CancellationError {", to: "guard !retry.isEmpty else { return }")
+        let innerGuard = try XCTUnwrap(innerCatch.range(of: "guard !Task.isCancelled, rev == self.revision else { return }")).lowerBound
+        let innerAudit = try XCTUnwrap(innerCatch.range(of: "audit(\"channel.open\", spec, failure)")).lowerBound
+        let innerPolicy = try XCTUnwrap(innerCatch.range(of: "MacCapChannelRestorePolicy.shouldRecordTerminalError(")).lowerBound
+        XCTAssertLessThan(innerGuard, innerAudit, "cancelled/superseded restore must not emit error audit or evaluate policy()")
+        XCTAssertLessThan(innerGuard, innerPolicy, "cancelled/superseded restore must exit before evaluating shouldRecordTerminalError arguments")
+        XCTAssertTrue(innerCatch.contains("channelCancelled: cancelled.contains(spec.name)"),
+                      "single-channel close must still allow sibling channels in pendingRestore to continue")
+
+        let outerCatch = try LoomSource.slice(restoreBody, from: "pendingRestore = retry", to: "\n        }\n    }")
+        let outerGuard = try XCTUnwrap(outerCatch.range(of: "guard !Task.isCancelled, rev == self.revision else { return }")).lowerBound
+        let outerLog = try XCTUnwrap(outerCatch.range(of: "NSLog(\"Argo 通道恢复失败")).lowerBound
+        XCTAssertLessThan(outerGuard, outerLog, "cancelled/superseded restore must not log or read hostName()")
+    }
+
+    func testMacCapAskWithdrawsDeterministicNotificationAndOnboardingRespectsCloseAndPermissions() throws {
+        let bridge = try LoomSource.read("MacCap/MacCapHostBridge.swift")
+        let ask = try LoomSource.slice(bridge, from: "private func ask(", to: "private struct Box")
+        XCTAssertTrue(ask.contains(#"let noticeID = "loom.maccap.ask.\(hostID.uuidString).\(r.id)""#), ask)
+        XCTAssertTrue(ask.contains("Notifier.post(title: title, body: detail, hostName: hostName, hostID: hostID, identifier: noticeID)"), ask)
+        XCTAssertTrue(ask.contains("defer { Notifier.withdraw([noticeID]) }"), ask)
+
+        let onboarding = try LoomSource.read("MacCap/MacCapOnboarding.swift")
+        let teardown = try LoomSource.slice(onboarding, from: "private static func teardown(closing: NSWindow)", to: "\n}\n")
+        XCTAssertTrue(teardown.contains("UserDefaults.standard.set(true, forKey: doneKey)"), teardown)
+
+        let center = try LoomSource.read("MacCap/MacCapCenter.swift")
+        let connect = try LoomSource.slice(center, from: "func connect(host: LoomHost, port: Int, token: String, transport:", to: "func connect(host: LoomHost, port: Int, token: String, tunnel:")
+        XCTAssertTrue(connect.contains("!(MacCapPermissions.accessibility && MacCapPermissions.screenRecording)"), connect)
+        XCTAssertTrue(connect.contains("MacCapOnboarding.showIfNeeded()"), connect)
     }
 }

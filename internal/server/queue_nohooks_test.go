@@ -37,9 +37,7 @@ type geminiScreens struct {
 
 func newGeminiScreens(t *testing.T, base string) *geminiScreens {
 	g := &geminiScreens{t: t, base: base}
-	old := resumeScreen
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) { return g.read(), nil }
-	t.Cleanup(func() { resumeScreen = old })
+	t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) { return g.read(), nil }))
 	return g
 }
 
@@ -480,14 +478,12 @@ func TestGeminiPasteOnlyAppendsIntoActiveDraft(t *testing.T) {
 
 		var mu sync.Mutex
 		screenFn := func() ptyd.Screen { return draftScreen }
-		old := resumeScreen
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			mu.Lock()
 			fn := screenFn
 			mu.Unlock()
 			return fn(), nil
-		}
-		t.Cleanup(func() { resumeScreen = old })
+		}))
 		setScreen := func(s ptyd.Screen) {
 			mu.Lock()
 			screenFn = func() ptyd.Screen { return s }

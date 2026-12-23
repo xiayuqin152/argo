@@ -26,7 +26,7 @@
 //   window.loom.command(id) returns false for ids the page did not handle so
 //   the Mac shell keeps the native menu's default.
 import { isMac } from './util.js';
-import { dialogOpen, consumeDialogShortcut } from './ui.js';
+import { dialogOpen, menuOpen, consumeDialogShortcut } from './ui.js';
 import { keyName, withTerminalAlias, displaySpec } from './keylabel.js';
 import { isImeOwned } from './ime.js';
 import { codeKeyName as codeKey, parseSpec as parseKey } from './shortcuts-model.js';
@@ -163,6 +163,15 @@ function onKeyDown(e) {
   const captureOwned = capturingShortcut && (!captureRepeatCode || (e.repeat && e.code === captureRepeatCode));
   if (isImeOwned(e) || captureOwned) return;
   if (!(e.metaKey || e.ctrlKey || e.altKey)) return;
+  // CodeMirror handles editing and navigation in its own keymap. Keep app
+  // shortcuts (open, close, switch tabs, sidebars) outside that set.
+  const overlayOpen = dialogOpen() || menuOpen();
+  if (e.target.closest?.('.cm-editor') && !overlayOpen) {
+    const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    if (mod && !e.altKey && (e.shiftKey ? ['KeyO', 'KeyF'] : ['KeyT', 'KeyS', 'KeyL', 'KeyF', 'KeyH', 'KeyD']).includes(e.code)) return;
+    if (e.ctrlKey && !e.metaKey && (e.code === 'KeyG' || isMac && e.code === 'Minus')) return;
+    if (!isMac && e.altKey && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) return;
+  }
   const eventKey = codeKey(e.code || '');
   if (!eventKey) return;
   const inTerminal = !!e.target.closest?.('.xterm');
@@ -172,7 +181,7 @@ function onKeyDown(e) {
       if (!matches(k, e, eventKey)) continue;
       if (!isMac && inTerminal && !(e.shiftKey || e.altKey)) return; // leave plain Ctrl+X to the shell
       if (c.textKey && inText) continue;
-      if (!dialogOpen() && c.enabled && !c.enabled()) continue;
+      if (!overlayOpen && c.enabled && !c.enabled()) continue;
       e.preventDefault();
       e.stopPropagation();
       runShortcut(c.id, 'key', e);
@@ -182,7 +191,7 @@ function onKeyDown(e) {
 }
 
 // `entries`: more native entry points on window.loom (e.g. browser(event) for the Mac shell, v1.8)
-export function installKeys(entries = {}) {
+export function installKeys(entries = {}, paneCommand) {
   window.addEventListener('keydown', onKeyDown, true);
   // The Mac shell injects `window.loom.shell` before page scripts (D49); keep
   // it when this replaces window.loom, or every capability check would turn
@@ -191,7 +200,8 @@ export function installKeys(entries = {}) {
   window.loom = Object.freeze({
     ...(shell ? { shell } : {}),
     ...entries,
-    command: (id, source) => (typeof id === 'string' ? runShortcut(id, source) : false),
+    command: (id, source) => typeof id === 'string' &&
+      (consumeDialogShortcut(id) || paneCommand?.(id, source) || runFrom(id, source || 'command')),
     commands: () => [...cmds.keys()],
   });
 }

@@ -4,15 +4,17 @@ import { h, bus, asset, icon, isMac } from './util.js';
 import { apiFor } from './api.js';
 import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js';
 import { app } from './state.js';
-import { activeHostID } from './host-client.js';
+import { activeHostID, hostDirectory } from './host-client.js';
+import { registerDialog, menuOpen } from './ui.js';
 import { visiblePane } from './terminals.js';
-import { renderMarkdown } from './session-markdown.js';
+import { renderMarkdown, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
 import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { askChoices, askLabels } from './ask-model.js';
+import { CAP, hasCap } from './caps.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { newAttemptID, LINK_WAIT_MS } from './link.js';
-import { cleanText, loadDrafts, setDraft, draftKey, pasteImageHint, isImageType, interjectActions, WAITING_REFUSAL, sendNowBlocked, queuedActions, queueCounts, preview, sourceLabel, laterText, withdrawFailure, nativeLabel, isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, slashQuery, applySlash, replyText } from './delivery-model.js';
+import { cleanText, loadDrafts, setDraft, draftKey, pasteImageHint, isImageType, interjectActions, WAITING_REFUSAL, sendNowBlocked, queuedActions, queueCounts, preview, sourceLabel, laterText, withdrawFailure, nativeLabel, isDeliveryUnknown, UNKNOWN_DELIVERY_MESSAGE, normalizeDeliveryError, slashQuery, applySlash, replyText } from './delivery-model.js';
 import { resolveTermPath } from './linkage.js';
 import { checkFiles, safeForTerminal, mention, hasFiles, isVscodeDrag, vscodePaths } from './drop-format.js';
 import { pastedImages, unsupportedImagesText } from './clip-model.js';
@@ -24,6 +26,7 @@ import { chatModelNameOK, chatModelBlock } from './chat-model-model.js';
 import { ChatWindow } from './agent-chat-window.js';
 import { ChatNavigation } from './agent-chat-navigation.js';
 import { ChatRail } from './agent-chat-rail.js';
+import { ChatDelegations } from './agent-chat-delegation.js';
 import { projectChat, chatElapsed, resolveToolFile } from './agent-chat-tools-model.js';
 import { chatToolNode } from './agent-chat-tools.js';
 import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
@@ -32,8 +35,12 @@ import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { copyText } from './clipboard.js';
 import { openLocalPath } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
-import { toast } from './ui.js';
-import { messageQuote, messageComment, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
+import { toast, contextMenu } from './ui.js';
+import { permissionMark } from './panehead-model.js';
+import { messageQuote, messageComment, commentPreviewParts, formatChatPayload, MAX_INLINE_COMMENTS } from './quote-model.js';
+import { resolveEffortBadge } from './chat-composer-status-model.js';
+import { createContextRingControl } from './chat-composer-status.js';
+import { createChatStatusFloat } from './chat-status-float.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
@@ -73,13 +80,6 @@ function resolveLocalImagePath(src, cwd = '', home = '') {
     else out.push(seg);
   }
   return '/' + out.join('/');
-}
-function queueItemActions(it) {
-  if (typeof queuedActions === 'function') return queuedActions(it);
-  if (it?.native || it?.deliveryUnknown) return { readonly: true, withdrawn: '已移除 Argo 记录' };
-  return it?.pasted
-    ? { readonly: false, mark: '待确认：已在输入框，未回车', send: '发送（回车）', sendTitle: '在终端按一次回车发出', withdrawn: '已撤回' }
-    : { readonly: false, send: '立即发送', sendTitle: '不等 Agent 做完，现在就写进终端', withdrawn: '已撤回' };
 }
 function isQueueItemUnknown(it) {
   return !!(it?.deliveryUnknown || (it?.native && it.native.state !== 'accepted'));
@@ -149,31 +149,19 @@ function dispatchDisclosureToggle(det) {
     for (const l of [...(det.listeners.get('toggle') || [])]) (typeof l === 'function' ? l : l.fn)(ev);
   }
 }
-function activityStats(items) {
-  let toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
-  for (let i = 0; i < items.length; i++) {
-    const child = items[i];
-    if (child.kind === 'reads') {
-      const sub = child.children;
-      for (let j = 0; j < sub.length; j++) {
-        const c = sub[j];
-        if (c.type === 'tool') {
-          toolCount++;
-          if (c.failed) failedCount++;
-          if (!c.done) running = true;
-        } else if (c.type === 'thinking') {
-          thinkingCount++;
-        }
-      }
-    } else if (child.type === 'tool') {
-      toolCount++;
-      if (child.failed) failedCount++;
-      if (!child.done) running = true;
-    } else if (child.type === 'thinking') {
-      thinkingCount++;
-    }
-  }
-  return { toolCount, thinkingCount, failedCount, running };
+function chatImageSummary(it) {
+  const count = it.images?.length || 0;
+  return count > 1 ? `[${count} 张图片]` : count ? '[图片]' : '';
+}
+function outgoingPreview(it) {
+  return preview(it.text, 120) || chatImageSummary(it);
+}
+function isUserNotice(row) {
+  return row?.type === 'tool' && row.kind === 'user-notice';
+}
+function chatMessageModel(row) {
+  if (!isUserNotice(row)) return row;
+  return { ...row, type: 'message', role: 'assistant', text: typeof row.message === 'string' ? row.message : '', images: undefined };
 }
 function isVisibleTurnMessage(row) {
   return row?.type === 'message' && (
@@ -181,61 +169,112 @@ function isVisibleTurnMessage(row) {
     || (Array.isArray(row.images) && row.images.length > 0)
   );
 }
-function processStats(items) {
-  let stepCount = 0, toolCount = 0, thinkingCount = 0, failedCount = 0, running = false;
-  for (let i = 0; i < items.length; i++) {
-    const child = items[i];
-    if (isVisibleTurnMessage(child)) {
-      stepCount++;
-    } else if (child.kind === 'activity') {
-      const s = activityStats(child.children);
-      toolCount += s.toolCount;
-      thinkingCount += s.thinkingCount;
-      failedCount += s.failedCount;
-      if (s.running) running = true;
+function isPinnedTurnItem(row) {
+  return row?.type === 'tool' && (row.kind === 'plan' || row.kind === 'question' || row.kind === 'user-notice');
+}
+function isTurnActivity(row) {
+  return row?.type === 'thinking' || row?.kind === 'reads' || row?.type === 'tool' && !isPinnedTurnItem(row);
+}
+function validProcessTime(at) {
+  return typeof at === 'string' && !!at.trim() && Number.isFinite(Date.parse(at));
+}
+function processState(items) {
+  let failed = 0, pending = 0;
+  let reads = 0, searches = 0, edits = 0, commands = 0, other = 0;
+  for (const child of items) {
+    const rows = child.kind === 'reads' ? child.children : [child];
+    for (const row of rows) {
+      if (row.type !== 'tool') continue;
+      if (row.failed) failed++;
+      else if (!row.done) pending++;
+      switch (row.kind) {
+        case 'read': case 'list': reads++; break;
+        case 'web': case 'search': searches++; break;
+        case 'edit': edits++; break;
+        case 'command': commands++; break;
+        default: other++; break;
+      }
     }
   }
-  return { stepCount, toolCount, thinkingCount, failedCount, running };
+  const summary = [reads && `${reads} 次读取`, searches && `${searches} 次检索`,
+    commands && `${commands} 条命令`, edits && `${edits} 次编辑`, other && `${other} 次工具调用`]
+    .filter(Boolean).join('  ·  ');
+  const steps = reads + searches + edits + commands + other;
+  return { failed, running: pending > 0, steps, summary };
 }
-function isPinnedTurnItem(row) {
-  return row?.type === 'tool' && (row.kind === 'plan' || row.kind === 'question');
+function stepSummary(state, active, elapsed) {
+  const { steps } = state;
+  if (!steps) return '';
+  if (active) return state.summary;
+  const status = state.running || state.failed ? `共 ${steps} 步` : `已完成 ${steps} 步`;
+  return elapsed ? `${status} · ${elapsed}` : status;
 }
-function foldTurnProcessRows(rows, turnId = '') {
-  let lastMsgIdx = -1;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    if (isVisibleTurnMessage(rows[i])) { lastMsgIdx = i; break; }
-  }
-  let hasEarlierMsg = false;
-  for (let i = 0; i < lastMsgIdx; i++) {
-    if (isVisibleTurnMessage(rows[i])) { hasEarlierMsg = true; break; }
-  }
-  if (!hasEarlierMsg) return rows;
+// Null retains pending native tools as the fallback for waiting/unknown states.
+// Only explicit done/error settles the turn; working/compacting is active.
+function processTurnRunning(card) {
+  if (card?.state === 'working' || card?.compacting) return true;
+  if (card?.state === 'done' || card?.state === 'error') return false;
+  return null;
+}
+function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = null) {
   const out = [];
   let seg = [];
-  let segStart = 0;
-  const flushSeg = () => {
+  const flush = (endAt = '') => {
     if (!seg.length) return;
-    if (seg.some(isVisibleTurnMessage)) {
-      const id = segStart === 0 && turnId ? `process:${turnId}` : `process:${seg[0].id}`;
-      out.push({ id, kind: 'process', children: seg });
-    } else {
-      out.push(...seg);
-    }
+    const firstRow = seg[0];
+    const firstNative = firstRow?.kind === 'reads' ? firstRow.children?.[0] : firstRow;
+    const firstNativeId = firstNative?.id || firstRow?.id || turnId || 'turn';
+    const startedAt = validProcessTime(firstNative?.at) ? firstNative.at : '';
+    const endedAt = validProcessTime(endAt) ? endAt : '';
+    out.push({
+      id: `process:${firstNativeId}`,
+      kind: 'process',
+      children: seg,
+      startedAt,
+      endedAt,
+      live: turnLive,
+      running: null,
+      isLast: false,
+    });
     seg = [];
   };
-  for (let i = 0; i < lastMsgIdx; i++) {
+  // Only the CLI's explicit progress updates may be folded into a step.
+  // Keep the latest message, attachments and unclassified replies readable.
+  const lastMessage = rows.findLastIndex(isVisibleTurnMessage);
+  for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    if (isPinnedTurnItem(row)) {
-      flushSeg();
-      out.push(row);
-      segStart = i + 1;
-    } else {
-      if (!seg.length) segStart = i;
+    if (isTurnActivity(row) || (i < lastMessage && row.type === 'message' && row.phase === 'commentary'
+      && !row.images?.length && (seg.length || isTurnActivity(rows[i + 1])))) {
       seg.push(row);
+      continue;
+    }
+    if (row?.type === 'message' && !isVisibleTurnMessage(row)) continue;
+    if (isVisibleTurnMessage(row) || isPinnedTurnItem(row)) {
+      flush(row.at);
+      out.push(row);
+      continue;
+    }
+    flush(row?.at);
+    out.push(row);
+  }
+  flush('');
+  if (out.length === 0) return rows;
+  let lastProcIdx = -1;
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i].kind === 'process') { lastProcIdx = i; break; }
+  }
+  if (lastProcIdx >= 0) {
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].kind !== 'process') continue;
+      if (i === lastProcIdx) {
+        out[i].isLast = true;
+        out[i].running = turnRunning;
+      } else {
+        out[i].isLast = false;
+        out[i].running = turnRunning === false ? false : null;
+      }
     }
   }
-  flushSeg();
-  for (let i = lastMsgIdx; i < rows.length; i++) out.push(rows[i]);
   return out;
 }
 function moveNodeTo(target, el) {
@@ -250,7 +289,7 @@ function moveNodeTo(target, el) {
 function revealEnclosingDisclosures(node, stopAt = null, onOpen = null) {
   const chain = [];
   for (let cur = node?.parentElement || node?.parentNode || node?.parent; cur && cur !== stopAt; cur = cur.parentElement || cur.parentNode || cur.parent) {
-    if (cur.tagName === 'DETAILS' || cur.classList?.contains?.('chat-process') || cur.classList?.contains?.('chat-activity') || cur.classList?.contains?.('chat-tool')) {
+    if (cur.tagName === 'DETAILS' || cur.classList?.contains?.('chat-process') || cur.classList?.contains?.('chat-tool')) {
       chain.push(cur);
     }
   }
@@ -266,6 +305,7 @@ function revealEnclosingDisclosures(node, stopAt = null, onOpen = null) {
   }
   return opened;
 }
+const EFFORT_LABELS = { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高', auto: '自动' };
 const EFFORT_OPTIONS = [
   { id: 'low', label: 'low', desc: '低 · 快速响应' },
   { id: 'medium', label: 'medium', desc: '中 · 平衡' },
@@ -344,8 +384,9 @@ const store = (() => { try { return window.localStorage; } catch { return null; 
 if (!document.querySelector('link[data-loom="agent-chat"]')) document.head.append(h('link', { rel: 'stylesheet', href: asset('/css/agent-chat.css'), dataset: { loom: 'agent-chat' } }));
 
 export class AgentChat {
-  constructor(pane) {
+  constructor(pane, syncChatFeed) {
     this.p = pane;
+    this.syncChatFeed = syncChatFeed;
     this.api = apiFor(pane.hostID);
     this.scope = chatScope(pane);
     this.active = false;
@@ -374,24 +415,26 @@ export class AgentChat {
     this.slashIndex = 0;
     this.slashMenuOpen = false;
     this.slashLookupSeq = 0;
+    this.slashLookupPending = false;
     this.effortOpen = false;
     this.seq = 0;
     this.stuck = true;
     this.start = this.end = 0;
+    this.hydratingTranscript = false;
     this.mode = 'latest';
-    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onclick: () => this.setActive(false, true) }, icon('terminal'));
-    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onclick: () => this.setActive(true, true) }, icon('chat'));
+    this.terminalBtn = h('button', { type: 'button', 'aria-pressed': 'true', 'aria-label': '终端', title: '终端视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(false, true) }, icon('terminal'));
+    this.chatBtn = h('button', { type: 'button', 'aria-pressed': 'false', 'aria-label': '聊天', title: '聊天视图', onmousedown: (e) => e.preventDefault?.(), onclick: () => this.setActive(true, true) }, icon('chat'));
     this.toggle = h('div.agent-chat-toggle', { role: 'group', 'aria-label': 'Agent 视图', hidden: true }, this.terminalBtn, this.chatBtn);
     const acts = pane.head.querySelector('.acts');
     if (acts?.before) acts.before(this.toggle);
     else if (acts && pane.head?.insertBefore) pane.head.insertBefore(this.toggle, acts);
     else (acts || pane.head)?.prepend?.(this.toggle);
-    this.earlier = h('button.btn.sm.chat-earlier', { type: 'button', hidden: true, onclick: () => this.load('before') }, '加载更早的一页');
+    this.earlier = h('button.chat-page.chat-earlier', { type: 'button', hidden: true, onclick: () => this.readEdge('before') }, '更早的消息');
     this.list = h('div.chat-list', { role: 'log', 'aria-label': '消息', 'aria-live': 'off' });
     this.list.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229) return;
       const parentEl = (el) => el?.parentElement || el?.parentNode || null;
-      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-activity') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details'));
+      const isDisclosure = (el) => el?.tagName === 'DETAILS' && (el.classList?.contains?.('chat-tool') || el.classList?.contains?.('chat-process') || el.classList?.contains?.('chat-raw') || el.classList?.contains?.('chat-event-details') || el.classList?.contains?.('delegate-row') || el.classList?.contains?.('delegate-group'));
       const directSummary = (det) => {
         for (const c of det?.children || []) if (c.tagName === 'SUMMARY') return c;
         return null;
@@ -459,7 +502,7 @@ export class AgentChat {
         return;
       }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
-      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-process') || det.closest?.('.chat-activity') || this.list;
+      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-process') || this.list;
       const summaries = [...(scope.querySelectorAll?.('summary') || [])].filter(isVisibleSummary);
       const idx = summaries.indexOf(e.target);
       if (idx < 0 || !summaries.length) return;
@@ -477,28 +520,30 @@ export class AgentChat {
     });
     this.clearedBar = h('div.chat-cleared-banner', { role: 'status', hidden: true });
     this.emptyTitle = h('h3', '正在读取会话');
-    this.emptyText = h('p', '连接后即可发送消息。');
-    this.empty = h('div.chat-empty', icon('agents'), this.emptyTitle, this.emptyText);
-    this.next = h('button.btn.sm.chat-next', { type: 'button', hidden: true, onclick: () => this.load('after') }, '加载下一页');
+    this.empty = h('div.chat-empty', this.emptyTitle);
+    this.next = h('button.chat-page.chat-next', { type: 'button', hidden: true, onclick: () => this.readEdge('after') }, '后续消息');
     this.scroller = h('div.chat-scroll', { role: 'region', 'aria-label': '聊天记录', tabindex: '0' }, this.earlier, this.clearedBar, this.empty, this.list, this.next);
     this.queuePanel = h('div.chat-queue', { hidden: true, role: 'region', 'aria-label': '排队消息' });
+    this.receiptPreview = h('span.chat-receipt-preview');
     this.receiptStatus = h('span.chat-receipt-status', { role: 'status' });
     this.receiptCount = h('span.chat-receipt-count');
     this.receiptList = h('div.chat-pending-list');
     this.receipts = h('details.chat-pending', { 'aria-label': '发送记录', hidden: true },
-      h('summary.chat-pending-summary', icon('send'), this.receiptStatus, this.receiptCount, icon('chevronDown')),
+      h('summary.chat-pending-summary', icon('send'), this.receiptPreview, this.receiptStatus, this.receiptCount, icon('chevronDown')),
       this.receiptList);
-    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), '新消息 · 回到底部');
+    this.jumpLabel = h('span', '回到最新');
+    this.jump = h('button.btn.sm.chat-jump', { type: 'button', hidden: true, onclick: () => this.latest() }, icon('chevronDown'), this.jumpLabel);
     this.inlineCardHost = h('div.chat-inline-card-host', { hidden: true });
     this.notice = h('div.chat-notice', { role: 'status' });
     this.cards = h('div.chat-cards', { role: 'region', 'aria-label': 'Agent 提问', 'aria-live': 'polite' });
     this.approvals = h('div.chat-approvals', { role: 'region', 'aria-label': '审批请求', 'aria-live': 'polite' });
-    this.runText = h('span');
-    this.stopBtn = h('button.btn.sm.chat-stop', { type: 'button', onclick: () => {
+    this.runText = h('span.chat-run-text');
+    this.runTime = h('time.chat-run-time', { 'aria-hidden': 'true' });
+    this.stopBtn = h('button.btn.sm.chat-stop', { type: 'button', title: '打断当前回复', 'aria-label': '打断当前回复', onclick: () => {
       this.stopFocus?.(); this.stopFocus = this.holdControlFocus(this.stopBtn); this.interrupt();
-    } }, icon('stop'), '打断');
+    } }, icon('stop'), h('span', '中断'), h('kbd', 'Esc'));
     this.lifecycleBar = h('div.chat-lifecycle-banner', { role: 'status', hidden: true });
-    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.stopBtn);
+    this.runStatus = h('div.chat-run', { hidden: true, role: 'status' }, h('span.chat-run-dot', { 'aria-hidden': 'true' }), this.runText, this.runTime, this.stopBtn);
     this.bgText = h('span.chat-bg-text');
     this.bgActionBtn = h('button.btn.sm.chat-bg-action', {
       type: 'button',
@@ -513,28 +558,65 @@ export class AgentChat {
     this.effortPopover = h('div.chat-effort-popover', { role: 'dialog', 'aria-label': '选择推理强度', hidden: true });
     this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
     this.draftWarning = h('div.chat-draft-warning', { role: 'status', hidden: true });
-    this.input = h('textarea.text.chat-input', { rows: '2', 'aria-label': '聊天消息', disabled: true, placeholder: '描述目标，或输入 / 使用命令…' });
+    this.basePlaceholder = '描述目标，或输入 / 使用命令…';
+    this.ghostSuggestion = '';
+    this.ghostStintKey = '';
+    this.ghostProbeDoneKey = '';
+    this.ghostConsumedKey = '';
+    this.ghostProbe = null;
+    this.ghostRetryTimer = null;
+    this.ghostUnsupported = false;
+    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
+    this.ghostTextEl = h('span.chat-ghost-text');
+    this.ghostBadgeEl = h('kbd.chat-ghost-badge', {
+      onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
+      onclick: (e) => { e.preventDefault?.(); e.stopPropagation?.(); this.acceptGhostSuggestion(); },
+    }, 'Tab');
+    this.ghostOverlay = h('div.chat-ghost-overlay', { hidden: true, 'aria-hidden': 'true' }, this.ghostTextEl, this.ghostBadgeEl);
+    this.inputWrap = h('div.chat-input-wrap', this.input, this.ghostOverlay);
     this.fileInput = h('input.chat-file-input', { type: 'file', multiple: true, hidden: true, tabindex: '-1', 'aria-label': '选择附件', onchange: () => {
       if (this.disposed) return;
       const files = [...this.fileInput.files]; this.fileInput.value = '';
       if (files.length) this.addFiles(files);
       this.focus();
     } });
-    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('plus'), '添加附件');
-    this.modelLabel = h('span.chat-model-label', '模型：读取中…');
-    this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLabel, icon('chevronDown'));
+    this.extraBtn = h('button.chat-extra', { type: 'button', 'aria-label': '会话工具', title: '会话工具', 'aria-haspopup': 'menu',
+      onclick: () => this.openComposerMenu() }, icon('plus'));
+    this.attachBtn = h('button.btn.sm.chat-attach', { type: 'button', disabled: true, title: '添加附件，也可粘贴图片或拖入文件', onclick: () => this.fileInput.click() }, icon('paperclip'), h('span', '添加附件'));
+    this.modelLabel = h('span.chat-model-label', '选择模型');
+    this.modelLogo = h('span.chat-model-logo', { 'aria-hidden': 'true' });
+    this.modelBtn = h('button.btn.sm.chat-model', { type: 'button', 'aria-label': '切换聊天模型', 'aria-haspopup': 'dialog', title: '查看当前模型并切换后续请求使用的模型', onclick: () => this.changeModel() }, this.modelLogo, this.modelLabel, icon('chevronDown'));
+    this.effortLabel = h('span');
+    this.effortBtn = h('button.chat-effort', {
+      type: 'button', 'aria-label': '推理强度', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', hidden: true,
+      onclick: () => (this.effortOpen ? this.closeEffortPopover(true) : this.openEffortPopover()),
+    }, icon('tune'), this.effortLabel, icon('chevronDown'));
+    this.accessLabel = h('span');
+    this.access = h('button.chat-access', { type: 'button', 'aria-label': '启动权限', hidden: true, onclick: () => this.showStatusCard() }, icon('shield'), this.accessLabel);
+    this.contextRingCtl = typeof createContextRingControl === 'function' ? createContextRingControl({ onActivate: () => this.showUsageCard() }) : null;
+    this.contextRing = this.contextRingCtl?.el || null;
+    this.stopAction = h('button.chat-stop-action', { type: 'button', hidden: true, 'aria-label': '停止生成', title: '中断当前回复 · Esc', onclick: () => this.stopBtn.click() }, icon('stop'));
     this.keyboardHint = h('small.chat-keyboard-hint', 'Enter 发送 · Shift+Enter 换行');
     this.interruptSendBtn = h('button.btn.sm.chat-interrupt-send', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send('interrupt') }, '打断并发送');
     this.interjectBtn = h('button.btn.sm.chat-interject', { type: 'button', hidden: true, disabled: true, onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => {
       if (this.interjectBtn.dataset?.when === 'queue') this.send('queue');
       else this.sendImmediate();
     } }, '插话');
-    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, '发送', icon('send'));
-    this.composer = h('div.chat-composer', this.attachmentList, this.draftWarning, this.input,
-      h('div.chat-compose-actions', this.attachBtn, this.modelBtn, this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.sendBtn), this.fileInput);
+    this.sendBtn = h('button.btn.primary.chat-send', { type: 'button', disabled: true, title: '发送消息 · Enter', onmousedown: (e) => { if (this.editingComment) e.preventDefault(); }, onclick: () => this.send() }, h('span', '发送'), icon('arrowUp'));
+    this.composer = h('div.chat-composer', { tabindex: '-1' }, this.attachmentList, this.draftWarning, this.inputWrap,
+      h('div.chat-compose-actions', this.extraBtn, this.attachBtn, this.access, ...(this.contextRing ? [this.contextRing] : []), this.modelBtn, this.effortBtn,
+        this.keyboardHint, this.interruptSendBtn, this.interjectBtn, this.stopAction, this.sendBtn), this.fileInput);
     this.attention = h('div.chat-attention', this.cards, this.approvals);
-    this.dockStatus = h('div.chat-dock-status', this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
-    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer);
+    this.delegations = typeof ChatDelegations === 'function' ? new ChatDelegations(this) : null;
+    this.dockStatus = h('div.chat-dock-status', ...(this.delegations?.dock ? [this.delegations.dock] : []), this.lifecycleBar, this.runStatus, this.bgStatus, this.queuePanel, this.receipts, this.inlineCardHost, this.notice);
+    this.metaPath = h('span.chat-meta-path', icon('folder'));
+    this.speedLabel = h('span');
+    this.firstTokenLabel = h('span');
+    this.speed = h('span.chat-speed', { hidden: true, title: '本会话最近一次有计时记录的输出速度' }, icon('meter'), this.speedLabel);
+    this.firstToken = h('span.chat-first-token', { hidden: true, title: '本会话最近一次记录的首个 Token 延迟' }, icon('stopwatch'), this.firstTokenLabel);
+    this.metaStats = h('div.chat-meta-stats', this.speed, this.firstToken);
+    this.meta = h('div.chat-meta', this.metaPath, this.metaStats);
+    this.dock = h('div.chat-dock', this.dockStatus, this.slashMenu, this.effortPopover, this.composer, this.meta);
     this.navigation = new ChatNavigation(this);
     if (this.navigation.actions) {
       if (this.toggle?.before) this.toggle.before(this.navigation.actions);
@@ -543,22 +625,43 @@ export class AgentChat {
     }
     this.rail = typeof ChatRail === 'function' ? new ChatRail(this) : null;
     this.selectionBar = typeof ChatSelectionBar === 'function' ? new ChatSelectionBar(this) : null;
-    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
+    this.statusFloat = typeof createChatStatusFloat === 'function' ? createChatStatusFloat(this) : null;
+    this.stage = h('div.chat-stage', this.scroller, ...(this.rail ? [this.rail.el] : []), ...(this.statusFloat ? [this.statusFloat.el] : []), this.jump, ...(this.selectionBar ? [this.selectionBar.el] : []));
     this.el = h('section.agent-chat', { hidden: true, 'aria-label': 'Agent 聊天' }, this.navigation.el, this.stage,
       this.attention, this.dock);
     if (this.navigation?.wide) this.el.classList?.toggle?.('chat-wide', true);
     pane.host.after(this.el);
     this.ime = createImeGuard();
     this.unbindIme = bindImeGuard(this.input, this.ime);
+    this.input.addEventListener('compositionstart', () => this.syncGhostOverlay());
+    this.input.addEventListener('compositionend', () => this.syncGhostOverlay());
     this.input.addEventListener('keydown', (e) => {
       e.stopPropagation();
       this.restoreDraftCaret();
       this.p.markSeen();
       if (this.ime.ownsKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
-      if (e.key === 'Escape' && this.effortOpen) {
+      if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.defaultPrevented
+        && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && this.acceptGhostSuggestion()) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === 'Escape' && this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())) {
         e.preventDefault();
         this.closeEffortPopover(true);
+        return;
+      }
+      if (this.sessionMode && e.key === 'Escape' && !e.repeat && !e.defaultPrevented
+        && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !this.runStatus.hidden
+        && !this.editingComment && this.navigation.panel.hidden) {
+        e.preventDefault();
+        this.stopBtn.click();
+        return;
+      }
+      if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented
+        && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
+        && !this.editingComment && this.navigation.panel.hidden && this.dismissGhostSuggestion()) {
+        e.preventDefault();
         return;
       }
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -576,6 +679,7 @@ export class AgentChat {
     this.input.addEventListener('pointerdown', () => { this.draftCaret = null; });
     this.input.addEventListener('focus', () => {
       this.p.markSeen();
+      if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
     });
@@ -587,7 +691,10 @@ export class AgentChat {
     this.minInputHeight = 0;
     this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); this.syncSlashMenu(); });
     this.input.addEventListener('select', () => { this.draftCaretDirty = true; if (document.activeElement === this.input) this.draftCaret = null; });
-    this.input.addEventListener('blur', () => { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); });
+    this.input.addEventListener('blur', (e) => {
+      if (!this.slashMenu?.contains?.(e?.relatedTarget)) this.closeSlashMenu();
+      if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft();
+    });
     const onFindKeyDown = (e) => {
       if (!this.active || this.disposed || e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
       const mac = typeof isMac !== 'undefined' && isMac;
@@ -597,7 +704,7 @@ export class AgentChat {
     };
     this.el.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229 || this.ime.composing || this.navigation.ime.composing) return;
-      if (e.key === 'Escape' && this.effortOpen) {
+      if (e.key === 'Escape' && this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())) {
         e.preventDefault(); e.stopPropagation(); this.closeEffortPopover(true); return;
       }
       onFindKeyDown(e);
@@ -610,11 +717,17 @@ export class AgentChat {
     this.scrollPinSeq = 0;
     this.scrollPinFrame = 0;
     this.scrollPinFrame2 = 0;
+    this.scrollPinFrame3 = 0;
+    this.pendingScrollRestore = null;
+    this.pendingIdentityCheck = false;
+    this.identityProbeController = null;
     this.userScrollUntil = 0;
     this.userScrollAwayUntil = 0;
     this._inBottom = false;
     this.programmaticToggle = new WeakMap();
     this._revealingDisclosures = false;
+    this._suppressedProgrammaticToggle = null;
+    this.timer = 0;
     this.pollDelay = null;
     this.pendingJumpLatest = false;
     this.runTickTimer = null;
@@ -622,8 +735,9 @@ export class AgentChat {
       if (this._inBottom) return;
       if (!this.visible && !this.hasRecentUserScrollIntent()) return;
       const wasStuck = this.stuck;
+      const prevTop = this.lastScrollGeom?.top;
       const geomChanged = this.hasScrollGeomChanged();
-      if (wasStuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent() && (this.pinningLayout || geomChanged)) {
+      if (wasStuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent() && (this.pinningLayout || geomChanged)) {
         if (!nearChatBottom(this.scroller)) this.bottom();
         else {
           this.recordScrollGeom();
@@ -636,22 +750,21 @@ export class AgentChat {
       this.recordScrollGeom();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      if (!geomChanged && this.hasRecentUserScrollIntent() && this.scroller.scrollTop !== prevTop) {
+        this.approachEdge(this.scroller.scrollTop < prevTop);
+      }
       if (!wasStuck && this.stuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
         this.schedulePoll(0);
       }
     }, { passive: true });
     this.imageBottomPending = false;
     const onImageSettle = (e) => {
-      if (e?.target?.tagName !== 'IMG' || this.imageBottomPending) return;
-      if (this.disposed || !this.active || !this.stuck || this.mode !== 'latest') return;
-      this.imageBottomPending = true;
-      Promise.resolve().then(() => {
-        this.imageBottomPending = false;
-        if (!this.disposed && this.active && this.stuck && this.mode === 'latest') this.bottom();
-      });
+      if (e?.target?.tagName !== 'IMG') return;
+      this.scheduleImageSettle();
     };
     this.list.addEventListener('load', onImageSettle, true);
     this.list.addEventListener('error', onImageSettle, true);
+    this.list.addEventListener('chat-image-settle', () => this.scheduleImageSettle(), true);
     this.list.addEventListener('click', (e) => {
       if (e?.defaultPrevented) return;
       const target = e?.target?.nodeType === 1 ? e.target : e?.target?.parentElement;
@@ -669,12 +782,16 @@ export class AgentChat {
       this.markUserScrollIntent();
     });
     this.list.addEventListener('toggle', (e) => {
+      this._suppressedProgrammaticToggle = null;
       const det = e?.target;
       if (!det || det.tagName !== 'DETAILS' || this._revealingDisclosures) return;
       if (this.programmaticToggle?.has(det)) {
         const expected = this.programmaticToggle.get(det);
         this.programmaticToggle.delete(det);
-        if (!!det.open === expected) return;
+        if (!!det.open === expected) {
+          this._suppressedProgrammaticToggle = e;
+          return;
+        }
       }
       this.cancelLayoutPin();
       if (det.open && det.classList?.contains?.('chat-tool') && !det.chatFilled) {
@@ -684,35 +801,91 @@ export class AgentChat {
       }
     }, true);
     const onScrollInteract = (e) => {
-      const away = !(e?.type === 'wheel' && Number.isFinite(e.deltaY) && e.deltaY > 0);
-      this.markUserScrollIntent({ away });
       if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
         this.p.markSeen?.();
+      }
+      if (e?.type === 'wheel' && (!Number.isFinite(e.deltaY) || e.deltaY === 0 || e.ctrlKey)) return;
+      const away = !(e?.type === 'wheel' && e.deltaY > 0);
+      this.markUserScrollIntent({ away });
+      // A short page or the very edge won't dispatch another scroll event.
+      if (e.type === 'wheel' && !e.target?.closest?.('pre, textarea, .chat-code')) {
+        const s = this.scroller;
+        const maxScroll = Math.max(0, (s?.scrollHeight || 0) - (s?.clientHeight || 0));
+        if (maxScroll <= 0 || (away ? (s?.scrollTop || 0) <= 1 : maxScroll - (s?.scrollTop || 0) <= 1)) {
+          this.approachEdge(away);
+        }
       }
     };
     this.scroller.addEventListener('wheel', onScrollInteract, { passive: true });
     this.scroller.addEventListener('touchmove', onScrollInteract, { passive: true });
     this.scroller.addEventListener('pointerdown', (e) => {
-      if (!e?.target || e.target === this.scroller) this.markUserScrollIntent();
+      const scroller = this.scroller;
+      if (!e || e.target !== scroller) return;
+      if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
+      if (typeof scroller.getBoundingClientRect !== 'function') return;
+      const rect = scroller.getBoundingClientRect();
+      if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.right)
+        || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)
+        || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return;
+      const cw = scroller.clientWidth || 0;
+      const ch = scroller.clientHeight || 0;
+      const sw = scroller.scrollWidth || 0;
+      const sh = scroller.scrollHeight || 0;
+      const cs = typeof getComputedStyle === 'function' ? getComputedStyle(scroller) : null;
+      const isRtl = cs?.direction === 'rtl';
+      const parseBorder = (v, fb = 0) => {
+        const n = parseFloat(v);
+        return Number.isFinite(n) && n >= 0 ? n : fb;
+      };
+      const borderL = parseBorder(cs?.borderLeftWidth, !isRtl && Number.isFinite(scroller.clientLeft) ? scroller.clientLeft : 0);
+      const borderR = parseBorder(cs?.borderRightWidth, 0);
+      const borderT = parseBorder(cs?.borderTopWidth, Number.isFinite(scroller.clientTop) ? scroller.clientTop : 0);
+      const borderB = parseBorder(cs?.borderBottomWidth, 0);
+      const vGutter = rect.width - cw - borderL - borderR;
+      const hGutter = rect.height - ch - borderT - borderB;
+      const hitVertical = sh > ch && (isRtl
+        ? (vGutter >= 4 ? e.clientX < rect.right - borderR - cw : e.clientX <= rect.left + borderL + 16)
+        : (vGutter >= 4 ? e.clientX >= rect.left + borderL + cw : e.clientX >= rect.right - borderR - 16));
+      const hitHorizontal = sw > cw && (hGutter >= 4
+        ? e.clientY >= rect.top + borderT + ch
+        : e.clientY >= rect.bottom - borderB - 16);
+      if (hitVertical || hitHorizontal) this.markUserScrollIntent({ away: true });
     }, { passive: true });
     this.scroller.addEventListener('keydown', (e) => {
+      if (e.defaultPrevented || e.target?.closest?.('input, textarea, select, [contenteditable=true]')) return;
+      if (e.key === ' ' && e.target?.closest?.('summary, button')) return;
       if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || (e.key === ' ' && e.shiftKey)) {
         this.markUserScrollIntent({ away: true });
-      } else if (e.key === 'PageDown' || e.key === 'End' || e.key === ' ') {
+        this.approachEdge(true);
+      } else if (e.key === 'PageDown' || e.key === 'End' || e.key === 'ArrowDown' || e.key === ' ') {
         this.markUserScrollIntent({ away: false });
+        this.approachEdge(false);
       }
     });
+    const canPinVisible = () => !this.disposed && this.active && this.visible
+      && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()
+      && (this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0;
     this.observer = new IntersectionObserver((entries) => {
       const wasVisible = this.visible;
       this.visible = entries.at(-1).isIntersecting;
       this.lastScrollerHeight = undefined;
       if (this.visible) {
-        if (!wasVisible && this.active && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
-          this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+        if (!wasVisible && this.active) {
+          if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+            this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+          } else if (!this.stuck && this.pendingScrollRestore && !this.pendingScrollRestore.stuck
+            && !this.hasRecentUserScrollIntent()
+            && this.scroller?.isConnected && (this.scroller?.clientHeight || 0) > 0) {
+            const saved = this.pendingScrollRestore;
+            this.pendingScrollRestore = null;
+            this.restoreScrollState(saved);
+          }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       } else {
-        this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.cancelGhostProbe({ clearState: false });
+        this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
+        this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     });
     this.observer.observe(pane.el);
@@ -724,26 +897,44 @@ export class AgentChat {
           const sh = this.scroller.clientHeight;
           if (sh !== this.lastScrollerHeight) {
             this.lastScrollerHeight = sh;
-            if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
+            if (canPinVisible()) this.bottom();
           }
           return;
         }
       }
       this.ignoreNextDockResize = false;
-      if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
+      if (canPinVisible()) this.bottom();
+      else if (!this.stuck && this.pendingScrollRestore && !this.pendingScrollRestore.stuck
+        && !this.hasRecentUserScrollIntent()
+        && this.visible && this.scroller?.isConnected
+        && (this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0) {
+        const saved = this.pendingScrollRestore;
+        this.pendingScrollRestore = null;
+        this.restoreScrollState(saved);
+      }
       this.scheduleResizeInput();
     });
     this.resizeObserver.observe(this.el);
     this.resizeObserver.observe(this.dock);
     this.resizeObserver.observe(this.attention);
     this.resizeObserver.observe(this.navigation.el);
+    if (typeof document !== 'undefined' && document.fonts?.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(() => {
+        if (!canPinVisible()) return;
+        const gap = (this.scroller.scrollHeight || 0) - (this.scroller.clientHeight || 0) - (this.scroller.scrollTop || 0);
+        if (gap > 1) this.pinToBottomAfterLayout({ immediate: true });
+      }, () => {});
+    }
     this.onVisibility = () => {
-      if (document.hidden) { if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
+      if (document.hidden) { if (this.localQueueTimer && typeof clearTimeout === 'function') { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; } this.cancelGhostProbe({ clearState: false }); this.closeSlashMenu?.(); this.closeEffortPopover?.(false); if (this.draftSaveTimer || this.draftCaretDirty) this.saveDraft(); this.stopRunTick?.(); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); }
       else {
-        if (this.active && this.visible && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
-          this.pinToBottomAfterLayout({ immediate: true });
+        if (this.active && this.visible) {
+          this.p.restoreTerminalFocusReport?.();
+          if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+            this.pinToBottomAfterLayout({ immediate: true });
+          }
         }
-        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+        this.renderQuestion(); this.renderApprovals(); this.syncQueue(); if (this.active && this.visible) this.updateComposer(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -751,7 +942,10 @@ export class AgentChat {
       if (d?.hostID && d.hostID !== this.p.hostID) return;
       if (d?.wsID && d.wsID !== this.p.ws) return;
       if (this.active) {
-        this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.syncQueue();
+        if (this.canRender()) {
+          this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard());
+        }
+        this.syncQueue();
         if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
           const card = this.currentCard();
           if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
@@ -765,6 +959,7 @@ export class AgentChat {
       const run = this.p.agent?.run || '';
       if ((run && m.run === run) || (m.terminal && m.terminal === this.p.id)) {
         this.renderBackgroundStatus?.(this.currentCard());
+        if (this.mode === 'history') this.pendingIdentityCheck = true;
         this.schedulePoll(150);
         if (run && m.run === run) this.syncQueue();
         this.rail?.onAgentActivity?.(m);
@@ -776,6 +971,7 @@ export class AgentChat {
       if (m.ws && m.ws !== this.p.ws) return;
       if (m.terminal !== this.p.id) return;
       this.renderBackgroundStatus?.(this.currentCard());
+      if (this.mode === 'history') this.pendingIdentityCheck = true;
       this.schedulePoll(150);
       this.rail?.onAgentActivity?.(m);
     });
@@ -784,19 +980,44 @@ export class AgentChat {
       if (items) {
         if (snapshot <= (this.approvalSnapshotBase || 0) || snapshot <= (this.approvalGlobalSnapshot || 0)) return;
         this.approvalGlobalSnapshot = snapshot;
-        this.approvalItems = new Map(items.map((it) => [it.id, it]));
+        const own = this.p.ws ? items.filter((it) => !it?.workspace || it.workspace === this.p.ws) : items;
+        this.approvalItems = new Map(own.map((it) => [it.id, it]));
+        if (!this.approvalsLoading && !this.approvalsInFlight) this.approvalVersions?.clear?.();
         this.approvalsLoaded = true;
         this.renderApprovals();
         return;
       }
+      if (!item || (this.p.ws && item.workspace && item.workspace !== this.p.ws)) return;
       this.approvalItems ||= new Map();
       if (live) {
         this.approvalVersions ||= new Map();
         this.approvalVersions.set(item.id, this.approvalSeq = (this.approvalSeq || 0) + 1);
       }
       this.approvalItems.set(item.id, item);
+      if (this.approvalItems.size > 32) {
+        for (const [id, it] of this.approvalItems) {
+          if (this.approvalItems.size <= 32) break;
+          if (it?.status !== 'pending' && it?.status !== 'approved' && !this.approvalCards?.has(id)) {
+            this.approvalItems.delete(id);
+            if (!this.approvalsLoading && !this.approvalsInFlight) this.approvalVersions?.delete?.(id);
+          }
+        }
+      }
       this.renderApprovals();
     });
+    this.unsubReplySuggestionSettings = typeof bus?.on === 'function' ? bus.on('reply-suggestion-settings-changed', (d) => {
+      if (this.disposed) return;
+      if (d?.hostID && this.p?.hostID && d.hostID !== this.p.hostID) return;
+      this.cancelGhostProbe({ clearState: true });
+      this.syncGhostOverlay?.();
+      if (this.active && this.visible !== false) this.syncGhostSuggestionProbe?.();
+    }) : null;
+    this.unsubSettingsVisibility = typeof bus?.on === 'function' ? bus.on('settings-visibility', (open) => {
+      if (open || this.disposed || this.ghostSuggestion) return;
+      this.ghostProbeDoneKey = '';
+      this.ghostStintKey = '';
+      if (this.active && this.visible !== false) this.syncGhostSuggestionProbe?.();
+    }) : null;
     this.onPageHide = () => {
       this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
       this.saveDraft();
@@ -820,6 +1041,7 @@ export class AgentChat {
     return engine === 'claude' || engine === 'codex' ? `chat:unmanaged:${engine}` : '';
   }
   clearPreference() {
+    this.terminalToken = null;
     this.preferred = false;
     this.storedPref = null;
     if (!this.scope) return;
@@ -845,16 +1067,17 @@ export class AgentChat {
   syncRun() {
     const curRun = this.p.agent?.run || '';
     const identityChanged = !!this.identity && (this.identity.run || '') !== curRun;
+    const unboundChanged = !!this.unboundWritable && (this.unboundWritable.run || '') !== curRun;
     const releasedChanged = !!this.lifecycle?.released && !!curRun && this.p.info?.alive !== false
       && curRun !== (this.identity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
     if (releasedChanged) {
       this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: !!this.p.info?.awaitingViewer, exitCode: null };
       this.renderLifecycleBanner();
     }
-    if (this.lastIdentity && (identityChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
+    if (this.lastIdentity && (identityChanged || unboundChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
       this.lastIdentity = null;
     }
-    if (identityChanged || releasedChanged) {
+    if (identityChanged || unboundChanged || releasedChanged) {
       this.invalidateSession('session');
     }
   }
@@ -876,13 +1099,15 @@ export class AgentChat {
     this.selectionBar?.close?.();
     if (document.activeElement && (document.activeElement === this.stopBtn || document.activeElement === this.jump || document.activeElement === this.modelBtn || document.activeElement === this.bgActionBtn)) document.activeElement.blur?.();
     this.renderBackgroundStatus?.(null);
-    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; this.answeredQuestion = this.unknownQuestion = this.askKey = null;
+    this.interruptSeq = (this.interruptSeq || 0) + 1;
+    this.cancelUploads(); this.cancelQueueRead(); this.stopBtn.disabled = false; if (this.stopAction) this.stopAction.disabled = false; this.answeredQuestion = this.answeredReviewID = this.answeredDialogFp = this.unknownQuestion = this.askKey = null;
     this.composerReplying = false;
     this.resumingError = false;
     this.queueView = null; this.queueExpanded = false; this.queueRenderKey = '';
     if (this.queuePanel) { this.queuePanel.hidden = true; this.queuePanel.replaceChildren(); }
     this.approvalCards = null; this.approvalKey = null;
     this.approvals.replaceChildren();
+    this.cancelGhostProbe?.({ clearState: true });
   }
   cancelUploads() {
     for (const ctl of this.uploadControllers || []) ctl.abort();
@@ -917,6 +1142,11 @@ export class AgentChat {
     if (!this.lifecycle) return this.p?.info?.alive === false;
     return !this.lifecycle.alive || !!this.lifecycle.exited || !!this.lifecycle.released;
   }
+  updateEmptyTitle() {
+    if (!this.emptyTitle) return;
+    const title = this.isDead() ? '暂无会话记录' : `与 ${this.agentLabel} 开始对话`;
+    if (this.emptyTitle.textContent !== title) this.emptyTitle.textContent = title;
+  }
   applyLifecycle(page = null) {
     const prev = this.lifecycle;
     const prevDead = this.isDead();
@@ -946,6 +1176,11 @@ export class AgentChat {
       : null;
     this.lifecycle = { alive, exited, released, ...(releasedRun ? { releasedRun } : {}), awaitingViewer, exitCode };
     this.renderLifecycleBanner();
+    this.updateEmptyTitle();
+    if (this.isDead() && (this.uploading || this.uploadControllers?.size || this.uploadFailures?.length || this.uploadReady)) {
+      this.cancelUploads();
+      this.clearUploadState();
+    }
     if (prevDead !== this.isDead()) {
       this.renderBackgroundStatus?.(this.currentCard());
       if (this.active && this.cards) this.renderQuestion();
@@ -1023,6 +1258,7 @@ export class AgentChat {
   }
   updateComposer() {
     const ready = this.isComposerReady();
+    if (ready && this.composer && document.activeElement === this.composer) this.focus();
     const sendDisabled = !ready || !!this.uploading || !!this.composerReplying || (!this.input.value.trim() && !this.attachments.length);
     const attachDisabled = !ready || !!this.uploading;
     const attachBusy = String(!!this.uploading);
@@ -1033,7 +1269,7 @@ export class AgentChat {
       this.attachBtn.setAttribute('aria-busy', attachBusy);
     }
     this.updateDeliveryControls(this.currentCard());
-    this.navigation?.updateReady(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
+    this.navigation?.updateReady?.(!!this.identity && !this.waiting && (this.isDead() || !this.input.disabled) && !this.modelSwitching);
     this.selectionBar?.syncBadgeNumber?.();
   }
   currentCard() {
@@ -1063,7 +1299,7 @@ export class AgentChat {
         text,
         hasAttachments,
         isSlash,
-        workingEnterMode: 'cli',
+        workingEnterMode: typeof app !== 'undefined' ? app.settings?.workingEnterMode : undefined,
         answeredQuestion: settledQuestion,
         isMac: mac,
       });
@@ -1076,12 +1312,78 @@ export class AgentChat {
       keyboardHint: 'Enter 发送 · Shift+Enter 换行',
     };
   }
+  openComposerMenu() {
+    const anchor = this.extraBtn;
+    const r = anchor.getBoundingClientRect();
+    const canInsert = () => this.isComposerReady() && !this.input.value && !this.attachments.length && !this.uploading;
+    contextMenu(r.left, r.top, [
+      { label: '插入斜杠命令', icon: 'terminal', disabled: !canInsert(),
+        onClick: () => {
+          if (!canInsert()) return;
+          this.focus();
+          this.input.setRangeText('/', 0, 0, 'end');
+          this.input.dispatchEvent(new Event('input', { bubbles: true }));
+        } },
+      { label: '会话状态', icon: 'signal', onClick: () => this.showStatusCard() },
+      { label: '用量详情', icon: 'chart', onClick: () => this.showUsageCard() },
+      typeof this.navigation?.toggleFocusReading === 'function' && {
+        label: this.navigation.focusReading ? '退出专注阅读' : '专注阅读',
+        icon: 'eye',
+        onClick: () => this.navigation.toggleFocusReading(),
+      },
+      !this.interruptSendBtn.hidden && { label: '打断并发送', disabled: this.interruptSendBtn.disabled,
+        onClick: () => this.interruptSendBtn.click() },
+      !this.interjectBtn.hidden && { label: this.interjectBtn.textContent, disabled: this.interjectBtn.disabled,
+        onClick: () => this.interjectBtn.click() },
+    ].filter(Boolean), { anchor, label: '会话工具' });
+  }
+  syncStopControl() {
+    if (!this.stopAction) return;
+    const stop = this.sessionMode && !this.runStatus.hidden && !this.input.value.trim() && !this.attachments.length;
+    if (this.sendBtn.hidden !== stop) {
+      this.sendBtn.hidden = stop;
+      this.stopAction.hidden = !stop;
+    }
+  }
+  renderPerformance(performance) {
+    const speed = performance?.outputPerSecond, delay = performance?.ttftMs;
+    const rate = Number.isFinite(speed) && speed > 0 ? `${speed >= 10 ? Math.round(speed) : +speed.toFixed(1)} tok/s` : '';
+    const ttft = Number.isFinite(delay) && delay > 0 ? `TTFT ${delay < 100 ? delay + ' ms' : +(delay / 1000).toFixed(1) + 's'}` : '';
+    if (this.speedLabel.textContent !== rate) {
+      this.speedLabel.textContent = rate;
+      this.speed.hidden = !rate;
+    }
+    if (this.firstTokenLabel.textContent !== ttft) {
+      this.firstTokenLabel.textContent = ttft;
+      this.firstToken.hidden = !ttft;
+    }
+  }
   updateDeliveryControls(card) {
     if (!this.interjectBtn && !this.interruptSendBtn && !this.keyboardHint) return;
     const ready = this.isComposerReady();
     const hasPayload = !!(this.input?.value?.trim() || this.attachments?.length);
     const canSend = ready && !this.uploading && hasPayload;
     const decision = this.currentSendDecision(card);
+    this.syncStopControl();
+    this.contextRingCtl?.update(card?.usage || null);
+    if (this.sessionMode) {
+      const hint = card?.state === 'working'
+        ? decision.enter === 'steer' ? '补充说明，直接加入当前回合…'
+          : decision.enter === 'queue' ? '补充说明，当前回合结束后发送…' : '补充说明…'
+        : '描述目标，或输入 / 使用命令…';
+      this.basePlaceholder = hint;
+      const locked = !ready || hasPayload || !!this.uploading || card?.state === 'working' || card?.compacting === true || card?.engine !== 'claude';
+      if (this.effortBtn.disabled !== locked) this.effortBtn.disabled = locked;
+      if (locked && this.effortOpen) this.closeEffortPopover(false);
+    } else {
+      this.basePlaceholder = '描述目标，或输入 / 使用命令…';
+      if (this.effortOpen && (!ready || !!this.uploading || card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true || this.currentEngine() !== 'claude')) {
+        this.closeEffortPopover(false);
+      }
+    }
+    this.syncGhostSuggestionProbe(card);
+    if (this.pending?.some?.((it) => it?.kind === 'local-queued')) void this.flushLocalQueuedUnmanaged(card);
+    this.syncGhostOverlay(card);
     if (this.interjectBtn) {
       const sec = decision.secondary;
       if (this.interjectBtn.hidden !== !sec.show) this.interjectBtn.hidden = !sec.show;
@@ -1100,6 +1402,7 @@ export class AgentChat {
     }
     if (this.keyboardHint && this.keyboardHint.textContent !== decision.keyboardHint) {
       this.keyboardHint.textContent = decision.keyboardHint;
+      this.input.title = decision.keyboardHint;
     }
     if (this.sendBtn && card?.state !== 'working' && !card?.compacting) {
       const sendTitle = decision.enter === 'reply' ? '回复此问题 · Enter' : '发送消息 · Enter';
@@ -1190,7 +1493,7 @@ export class AgentChat {
       }
     }
     const inputBoxDelta = Math.max(0, prevInputOffset - prevInputClient);
-    const fixed = composerScrollHeight - prevInputOffset + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding;
+    const fixed = composerScrollHeight - prevInputOffset + (this.meta?.offsetHeight || 0) + attentionOffset + navOffset + (compact && navigating ? 44 : 60) + padding;
     const status = Math.min(dockStatusScroll, compact ? 32 : 100);
     const max = Math.max(52, Math.min(216, Math.floor(height * .32), height - fixed - status));
     const maxStr = `${max}px`;
@@ -1256,8 +1559,8 @@ export class AgentChat {
     if (this.dockStatus.style.maxHeight !== statusMax) this.dockStatus.style.maxHeight = statusMax;
     const scrollerChanged = this.lastScrollerHeight !== scrollerHeight;
     this.lastScrollerHeight = scrollerHeight;
-    if (!skipBottom && (scrollerChanged || widthChanged || this.hasScrollGeomChanged()) && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) this.bottom();
-    else this.recordScrollGeom();
+    if (!skipBottom && (scrollerChanged || widthChanged || this.hasScrollGeomChanged()) && this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) this.bottom();
+    else if (!(this.stuck && this.mode === 'latest' && typeof nearChatBottom === 'function' && !nearChatBottom(this.scroller))) this.recordScrollGeom();
     if (widthChanged || heightChanged || scrollerChanged || (this.rail?.preview && !this.rail.preview.hidden)) this.rail?.onResize?.();
     if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
   }
@@ -1284,6 +1587,7 @@ export class AgentChat {
     if (this.draftSaveTimer && typeof clearTimeout === 'function') clearTimeout(this.draftSaveTimer);
     this.draftSaveTimer = 0;
     this.draftCaretDirty = false;
+    if (this.dropDraft) return false;
     if (!this.identity && !this.unboundWritable) return;
     const draft = { text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs: this.attachments, ws: this.p.ws }, now = Date.now();
     if (!quoteDraftFits(draft, now)) {
@@ -1350,7 +1654,7 @@ export class AgentChat {
     if (!available) {
       this.clearPreference();
       if (this.active) this.setActive(false);
-      if (this.identity) this.invalidateSession('session');
+      if (this.identity || this.unboundWritable) this.invalidateSession('session');
       this.lastIdentity = null;
       const paneDead = this.p?.info?.alive === false;
       this.lifecycle = {
@@ -1364,7 +1668,7 @@ export class AgentChat {
       this.renderBackgroundStatus?.(null);
       return;
     }
-    if (this.identity && this.identity.engine !== engine) {
+    if ((this.identity && this.identity.engine !== engine) || (this.unboundWritable && this.unboundWritable.engine !== engine)) {
       this.lastIdentity = null;
       this.invalidateSession('session');
     }
@@ -1385,10 +1689,15 @@ export class AgentChat {
     } else if (stored && stored === token) {
       this.preferred = true;
     }
-    if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
-    if (this.preferred && !this.active) this.setActive(true);
+    this.updateEmptyTitle();
+    // A pane can temporarily stay on the raw CLI while the other splits
+    // follow session mode. A new run in that pane gets the workspace default.
+    if (this.terminalToken && this.terminalToken !== token) {
+      this.terminalToken = this.terminalToken === `chat:unmanaged:${engine}` && this.p.agent?.run ? token : null;
+    }
+    if (!this.active && (this.preferred || (this.sessionMode && token && this.terminalToken !== token))) this.setActive(true);
     if (this.active) {
-      this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals();
+      this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard()); this.renderApprovals(); this.syncQueue();
       if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
         const card = this.currentCard();
         if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
@@ -1402,11 +1711,16 @@ export class AgentChat {
       }
     }
   }
+  get sessionMode() {
+    return typeof app !== 'undefined' && app.settings?.workspaceMode === 'session';
+  }
   setActive(active, user = false) {
+    const wasActive = !!this.active;
     this.active = active;
     this.lastScrollerHeight = undefined;
     if (user) {
       const token = this.preferenceToken();
+      this.terminalToken = active ? null : token;
       this.preferred = active && !!token;
       this.storedPref = active && token ? token : null;
       try {
@@ -1416,20 +1730,37 @@ export class AgentChat {
       } catch { /* selection still lives in this pane */ }
     }
     this.el.hidden = !active;
+    if (active) this.p.closeHints?.();
     if (this.navigation?.actions) this.navigation.actions.hidden = !active;
     this.p.el.classList.toggle('chat-active', active);
+    this.p.placeChatDetails?.(active && this.sessionMode ? this : null);
     this.p.rail?.applyVisible();
     this.terminalBtn.setAttribute('aria-pressed', String(!active));
     this.chatBtn.setAttribute('aria-pressed', String(active));
     if (active) {
-      if (user || this.p.released) this.p.ensureOpen?.({ refit: false });
+      this.p.dropWebgl?.();
+      this.delegations?.sync();
+      if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
+      if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       this.applyLifecycle(null);
-      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       if (user) this.p.markSeen?.();
-      const willPin = this.stuck && this.mode === 'latest';
-      this.p.takeoverToast?.remove(); this.resizeInput({ skipBottom: willPin }); this.renderQuestion(); this.renderApprovals(); this.syncQueue(); this.poll(); this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
-      if (willPin) this.pinToBottomAfterLayout({ immediate: true });
+      const userEnterChat = !!(user && !wasActive);
+      const willRevealLatest = userEnterChat && (this.mode === 'history' || this.tailEnd !== undefined || !this.identity || !this.stuck);
+      const willPin = (this.stuck && this.mode === 'latest') || willRevealLatest;
+      this.p.takeoverToast?.remove(); this.resizeInput({ skipBottom: willPin }); this.renderQuestion(); this.renderApprovals(); this.syncQueue();
+      if (willRevealLatest) this.revealLatest();
+      else this.poll();
+      this.navigation.resume(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.(); if (user) this.focus();
+      if (willPin && !willRevealLatest) this.pinToBottomAfterLayout({ immediate: true });
+      else if (!willPin && !this.stuck && this.pendingScrollRestore && !this.pendingScrollRestore.stuck
+        && !this.hasRecentUserScrollIntent()
+        && this.scroller?.isConnected && (this.scroller?.clientHeight || 0) > 0) {
+        const saved = this.pendingScrollRestore;
+        this.pendingScrollRestore = null;
+        this.restoreScrollState(saved);
+      }
     } else {
+      this.cancelGhostProbe({ clearState: false });
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
         const flushed = this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: false, render: true });
@@ -1441,11 +1772,23 @@ export class AgentChat {
           this.renderAttachments();
         }
       }
-      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.(); this.cancelRead(); this.cancelQueueRead(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
-      this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit(); if (user) this.p.focus();
+      this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.saveDraft(); this.stopRunTick?.(); this.cancelLayoutPin?.({ keepPendingRestore: true }); this.cancelRead(); this.cancelQueueRead(); this.delegations?.pause(); this.navigation.pause(); this.rail?.syncVisibility?.(); this.selectionBar?.syncVisibility?.();
+      if (user || this.visible) {
+        this.p.ensureOpen?.(); this.p.flushOutbox(); this.p.refit();
+        if (user) this.p.focus();
+      }
     }
   }
-  focus() { this.p.markSeen(); this.input.focus({ preventScroll: true }); this.restoreDraftCaret(); }
+  focus() {
+    this.p.markSeen();
+    // A new run can be visible before its identity is ready. Keep keyboard
+    // ownership on the composer only until the user focuses something else.
+    if (this.input.disabled) this.composer.focus({ preventScroll: true });
+    else {
+      this.input.focus({ preventScroll: true });
+      this.restoreDraftCaret();
+    }
+  }
   // A control can lose focus when it is disabled or hidden. Keep its keyboard
   // handoff only until another element or window takes focus, even if that
   // element later blurs back to the body while the request is pending.
@@ -1476,35 +1819,112 @@ export class AgentChat {
     restoreFocus.ownsFocus = () => owned;
     return restoreFocus;
   }
-  cancelRead() { clearTimeout(this.timer); this.pollDelay = null; this.controller?.abort(); this.controller = null; this.seq++; this.loading = false; this.loadingDir = null; }
-  canRender() { return this.canPoll() && activeHostID() === this.p.hostID && visiblePane(this.p.key); }
+  cancelEdgeRead() {
+    if (this.edgeReadFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.edgeReadFrame);
+    this.edgeReadFrame = 0;
+    this.edgeReadDir = null;
+  }
+  cancelRead() {
+    this.cancelEdgeRead();
+    clearTimeout(this.timer); this.timer = 0; this.pollDelay = null;
+    this.controller?.abort(); this.controller = null;
+    this.identityProbeController?.abort(); this.identityProbeController = null;
+    this.seq++; this.loading = false; this.loadingDir = null; this.dirtyTranscript = false;
+    if (!this.canPoll()) this.syncChatFeed?.(this);
+  }
+  transcriptChanged() {
+    if (!this.canPoll() || this.mode !== 'latest') return;
+    // A write during a read can belong to the next page. Remember it once,
+    // without interrupting the request or starting concurrent reads.
+    if (this.loading) this.dirtyTranscript = true;
+    else this.schedulePoll(Math.max(0, this.nextTranscriptRead - Date.now()));
+  }
+  canRender() {
+    return this.canPoll() && (this.p.floating
+      ? visiblePane(this.p.key, this.p.hostID)
+      : activeHostID() === this.p.hostID && visiblePane(this.p.key));
+  }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
   schedulePoll() {
+    this.syncChatFeed?.(this);
     const overrideMs = arguments.length ? arguments[0] : null;
-    clearTimeout(this.timer);
-    if (!this.canPoll()) { this.pollDelay = null; return; }
+    if (!this.canPoll()) {
+      clearTimeout(this.timer);
+      this.timer = 0;
+      this.pollDelay = null;
+      return;
+    }
     let ms = overrideMs;
     if (ms === null) {
       const card = this.currentCard();
       const busy = !this.identity || !!this.unboundWritable || this.waiting || (this.sending?.size > 0) || card?.state === 'working' || !!card?.compacting;
       ms = busy ? 1200 : 5000;
     }
+    if (this.timer && this.pollDelay !== null && ms >= this.pollDelay) return;
+    clearTimeout(this.timer);
     this.pollDelay = ms;
-    this.timer = setTimeout(() => this.poll(), ms);
+    this.timer = setTimeout(() => {
+      this.timer = 0;
+      this.pollDelay = null;
+      return this.poll();
+    }, ms);
+  }
+  hasObservedSessionChange() {
+    if (!this.identity?.session) return false;
+    if (this.identity.run) {
+      const card = this.currentCard?.();
+      const observed = card?.id || card?.session?.id || '';
+      return !!(observed && observed !== this.identity.session);
+    }
+    const observed = this.p?.info?.unmanaged?.session?.id || '';
+    return !!(observed && observed !== this.identity.session);
   }
   async poll() {
     if (!this.canPoll()) return;
     clearTimeout(this.timer);
+    this.timer = 0;
     this.pollDelay = null;
     if (!this.loading && this.mode === 'latest') {
       const jumpLatest = this.pendingJumpLatest && this.stuck;
       this.pendingJumpLatest = false;
       await this.load(!this.identity || jumpLatest ? 'latest' : 'tail');
+    } else if (!this.loading && this.mode === 'history' && this.hasObservedSessionChange()) {
+      this.pendingIdentityCheck = false;
+      await this.load('latest');
+    } else if (!this.loading && this.mode === 'history' && this.pendingIdentityCheck && this.identity && typeof this.api?.terminalChat === 'function') {
+      if (this.identityProbeController) return;
+      this.pendingIdentityCheck = false;
+      const seq = this.seq;
+      const expectedKey = this.identityKey;
+      const expectedSource = this.source || '';
+      const ctl = new AbortController();
+      this.identityProbeController = ctl;
+      let switched = false;
+      try {
+        const probe = await this.api.terminalChat(this.p.id, { identity: 1 }, ctl.signal);
+        if (ctl.signal.aborted || this.disposed || seq !== this.seq || this.mode !== 'history') return;
+        const nextKey = probe?.identity ? JSON.stringify(probe.identity) : null;
+        const nextSource = probe?.source || '';
+        switched = !!probe?.cleared || !!probe?.waiting
+          || (nextKey !== null && nextKey !== expectedKey)
+          || (nextSource && nextSource !== expectedSource);
+      } catch { /* keep history page undisturbed on transient probe error */ }
+      finally {
+        if (this.identityProbeController === ctl) this.identityProbeController = null;
+      }
+      if (ctl.signal.aborted || this.disposed || seq !== this.seq || this.mode !== 'history') return;
+      if (switched) {
+        await this.load('latest');
+        return;
+      }
+      if (this.pendingIdentityCheck) this.schedulePoll(150);
+      else this.schedulePoll();
     } else this.schedulePoll();
   }
   applyWaitingPage(page) {
     this.applyLifecycle(page);
     if (this.isDead()) {
+      const wasUnboundWritable = !!this.unboundWritable;
       this.unboundWritable = null;
       if (this.identity) {
         const prevIdentity = this.identity;
@@ -1525,8 +1945,10 @@ export class AgentChat {
         this.renderPending();
         this.renderModel();
         this.resetSessionActions(); this.clearUploadState();
-      } else { this.source = ''; this.renderModel(); }
-      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+      } else {
+        if (wasUnboundWritable) { this.resetSessionActions(); this.clearUploadState(); }
+        this.source = ''; this.renderModel();
+      }
       this.notice.textContent = this.readNote = '';
       this.waiting = true;
       if (this.input) this.input.disabled = true;
@@ -1537,17 +1959,19 @@ export class AgentChat {
     }
     if (page.writable && page.engine === 'codex') {
       const prevIdentity = this.identity;
+      const prevUnboundRun = this.unboundWritable?.run || '';
       const wasUnboundWritable = !!this.unboundWritable;
+      const nextRun = page.run || this.p?.agent?.run || '';
       if (prevIdentity) {
         this.clearDeliveredSlashReceipts(prevIdentity);
         this.invalidateSession('session');
+      } else if (wasUnboundWritable && prevUnboundRun !== nextRun) {
+        this.invalidateSession('session');
       }
-      this.unboundWritable = { engine: 'codex', run: page.run || this.p?.agent?.run || '' };
+      this.unboundWritable = { engine: 'codex', run: nextRun };
       this.waiting = false;
       if (this.input.disabled !== false) this.input.disabled = false;
       if (!wasUnboundWritable && !this.input?.value && !this.attachments?.length) this.restoreDraft();
-      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
-      if (!this.items?.size && this.emptyText) this.emptyText.textContent = '发送第一条消息后自动绑定原生会话记录。';
       if (this.clearedBar) {
         if (this.clearedBanner) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
         else { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
@@ -1560,10 +1984,10 @@ export class AgentChat {
       this.rail?.syncVisibility?.();
       return;
     }
-    this.unboundWritable = null;
-    if (this.identity) this.invalidateSession('session');
+    const wasUnboundWritable = !!this.unboundWritable;
+    if (this.identity || wasUnboundWritable) this.invalidateSession('session');
     else { this.source = ''; this.renderModel(); }
-    if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
+    this.unboundWritable = null;
     this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer();
     if (this.receipts && this.pending?.length) this.renderPending();
     this.rail?.syncVisibility?.();
@@ -1582,15 +2006,65 @@ export class AgentChat {
     });
     if (this.pending.length !== before) this.renderPending();
   }
-  async load(dir, location = null) {
+  get continuousHistory() {
+    return this.sessionMode && app.settings.chatContinuous !== false;
+  }
+  approachEdge(up) {
+    if (!this.continuousHistory || !this.canPoll() || (up ? this.earlier : this.next).hidden) {
+      if (this.edgeReadDir === (up ? 'before' : 'after')) this.cancelEdgeRead();
+      return;
+    }
+    const s = this.scroller;
+    const maxScroll = Math.max(0, (s.scrollHeight || 0) - (s.clientHeight || 0));
+    const gap = up ? s.scrollTop : maxScroll - s.scrollTop;
+    const rawLimit = Math.min(220, (s.clientHeight || 0) / 3);
+    const bothEdges = !this.earlier.hidden && !this.next.hidden && maxScroll > 0;
+    const limit = bothEdges ? Math.min(rawLimit, Math.max(32, Math.floor(maxScroll * 0.22))) : rawLimit;
+    const dir = up ? 'before' : 'after';
+    if (gap <= limit) {
+      if (typeof requestAnimationFrame !== 'function') {
+        void this.readEdge(dir);
+        return;
+      }
+      if (this.edgeReadFrame && this.edgeReadDir === dir) return;
+      this.cancelEdgeRead();
+      this.edgeReadDir = dir;
+      this.edgeReadFrame = requestAnimationFrame(() => {
+        this.edgeReadFrame = 0;
+        const nextDir = this.edgeReadDir;
+        this.edgeReadDir = null;
+        if (!this.disposed && this.continuousHistory && this.canPoll() && !(nextDir === 'before' ? this.earlier : this.next).hidden) {
+          void this.readEdge(nextDir);
+        }
+      });
+    } else if (this.edgeReadDir && this.edgeReadDir !== dir) {
+      this.cancelEdgeRead();
+    }
+  }
+  async readEdge(dir) {
+    if (this.loading && this.loadingDir !== 'tail') return;
+    const button = dir === 'before' ? this.earlier : this.next;
+    if (button.hasAttribute('aria-busy')) return;
+    button.setAttribute('aria-busy', 'true');
+    try { await this.load(dir); }
+    finally { button.removeAttribute('aria-busy'); }
+  }
+  async load(dir, location = null, fill = false) {
     if (location?.signal?.aborted || (location?.valid && !location.valid())) return;
     if (dir === 'around' || dir === 'latest' || ((dir === 'before' || dir === 'after') && this.loading && this.loadingDir === 'tail')) this.cancelRead();
     if (this.loading || this.disposed) return;
     if (dir !== 'tail') this.pendingJumpLatest = false;
-    if (this.windowPage.move(dir)) { this.showWindow(dir, true); this.schedulePoll(); return; }
+    this.pendingIdentityCheck = false;
+    if (this.windowPage.move(dir, this.continuousHistory)) { this.showWindow(dir, true, true, fill); this.schedulePoll(); return; }
+    clearTimeout(this.timer);
+    this.timer = 0;
+    this.pollDelay = null;
+    this.identityProbeController?.abort();
+    this.identityProbeController = null;
     const seq = ++this.seq;
     this.loading = true;
     this.loadingDir = dir;
+    this.nextTranscriptRead = Date.now() + 100;
     let nextPollMs = null;
     const ctl = new AbortController(); this.controller = ctl;
     const locationSignal = location?.signal || null;
@@ -1600,6 +2074,7 @@ export class AgentChat {
     let q = dir === 'around' ? { around: location.offset } : dir === 'before' ? { before: this.start } : dir === 'after' || dir === 'tail' ? { after } : {};
     if (this.identity && dir !== 'latest') q.session = this.identity.session;
     let identityChanged = false;
+    let hydratingHere = false;
     try {
       let page = await this.api.terminalChat(this.p.id, q, ctl.signal);
       if (this.disposed || seq !== this.seq) return;
@@ -1629,6 +2104,15 @@ export class AgentChat {
       this.unboundWritable = null;
       if (identityChanged) {
         const prevIdentity = this.identity;
+        // A manual CLI can briefly lose its identity while rewriting an empty
+        // file. Compare complete read cursors once the same session returns.
+        // A different session or an earlier page says nothing about delivery.
+        const prior = this.interruptedRead;
+        this.interruptedRead = null;
+        if (prior && !page.cleared && !page.newer && page.end < prior.end && JSON.stringify(prior.identity) === identityKey) {
+          this.invalidateReceipts(prior.identity, 'cursor');
+          this.renderPending();
+        }
         const carryUnboundDraft = !prevIdentity && wasUnboundWritable && (!!this.input?.value || !!this.attachments?.length);
         const prevDraftID = carryUnboundDraft ? this.draftID : '';
         const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
@@ -1674,6 +2158,8 @@ export class AgentChat {
         this.clearedSession = null;
         this.clearedBoundary = 0;
         if (this.clearedBar) { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
+        hydratingHere = true;
+        this.hydratingTranscript = true;
         this.identity = page.identity; this.lastIdentity = page.identity; this.identityKey = identityKey; this.source = source; this.resetSessionActions();
         this.resetWindow();
         if (carryUnboundDraft) {
@@ -1692,7 +2178,12 @@ export class AgentChat {
         this.clearedBanner = '已开启新对话，发送下一条消息后自动绑定新会话记录';
         this.clearedSession = page.identity?.session || null;
         this.clearedBoundary = 0;
-        if (this.items.size || this.end > 0 || (this.tailEnd ?? 0) > 0) { this.resetWindow(); this.renderItems(true); }
+        if (this.items.size || this.end > 0 || (this.tailEnd ?? 0) > 0) {
+          hydratingHere = true;
+          this.hydratingTranscript = true;
+          this.cancelGhostProbe?.({ clearState: true });
+          this.resetWindow(); this.renderItems(true);
+        }
         if (this.clearedBar) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
       } else if (this.clearedSession && page.identity?.session === this.clearedSession) {
         const freshItems = (page.items || []).filter((it) => !Number.isFinite(it.offset) || it.offset >= (this.clearedBoundary || 0));
@@ -1711,11 +2202,19 @@ export class AgentChat {
         this.clearedBoundary = 0;
         if (this.clearedBar) { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
       }
-      if (!this.items?.size && this.emptyTitle) this.emptyTitle.textContent = `与 ${this.agentLabel} 开始对话`;
       this.applyLifecycle(page);
+      this.transcriptSize = page.size;
+      this.freshTranscript = !!page.fresh;
+      if (dir === 'latest' || dir === 'tail') this.latestPerformance = page.cleared ? null : page.performance;
       this.waiting = false;
       const disabled = this.isDead();
       if (this.input.disabled !== disabled) this.input.disabled = disabled;
+      const settledEnd = Math.max(this.end || 0, this.tailEnd || 0);
+      if (!hydratingHere && !page.cleared && (dir === 'tail' || (dir === 'latest' && this.stuck))
+        && Number.isFinite(page.end) && page.end !== settledEnd) {
+        hydratingHere = true;
+        this.hydratingTranscript = true;
+      }
       this.updateComposer();
       const readNote = page.skipped ? `有 ${page.skipped} 条超大记录已略过，请到终端查看` : '';
       if ((!this.notice.textContent || this.notice.textContent === this.readNote) && this.notice.textContent !== readNote) this.notice.textContent = readNote;
@@ -1723,13 +2222,29 @@ export class AgentChat {
       if (dir === 'latest' && !this.stuck) {
         // Latest is not a sequential page from the displayed cursor. Keep that
         // window and the detached scan cursor without skipping pending records.
-        this.tailEnd ??= this.end; this.jump.hidden = false; return;
+        if (identityChanged && !page.cleared && Number.isFinite(page.end)) this.tailEnd = page.end;
+        else this.tailEnd ??= this.end;
+        if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
+        this.jump.hidden = false;
+        this.syncGhostSuggestionProbe?.();
+        this.syncGhostOverlay?.();
+        return;
       }
       if (dir === 'tail' && !this.stuck && (page.items.length || this.tailEnd !== undefined)) {
         // Keep checking the native session without downloading the same pending
         // records. The displayed cursor stays put until following resumes.
         this.tailEnd = page.end; this.jump.hidden = false;
+        if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
+        if (this.jumpLabel && page.items.length) {
+          const message = page.items.some(it => it.type === 'message' || isUserNotice(it));
+          if (message || !this.jump.dataset.unseen) {
+            this.jumpLabel.textContent = message ? '有新消息' : '有新进展';
+            this.jump.dataset.unseen = 'true';
+          }
+        }
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
+        this.syncGhostSuggestionProbe?.();
+        this.syncGhostOverlay?.();
         return;
       }
       if (dir === 'tail' && page.newer && !page.cleared && this.stuck && this.mode === 'latest') {
@@ -1752,8 +2267,9 @@ export class AgentChat {
         const located = new ChatWindow(); located.read(page, dir);
         if (!located.seek(location.id, location.offset)) throw Error('原消息位置已变化，请重新查找');
         this.windowPage = located; this.mode = located.later ? 'history' : 'latest';
-      } else changed = this.windowPage.read(page, dir);
-      this.showWindow(dir, replace, changed);
+      } else changed = this.windowPage.read(page, fill && dir === 'before' ? 'fill' : dir, this.continuousHistory);
+      this.showWindow(dir, replace, changed, fill);
+      if (identityChanged) void this.syncQueue();
       if (location) {
         const node = [...this.list.querySelectorAll('.chat-message')].find(
           (el) => el.dataset.id === location.id || el._chatIds?.includes?.(location.id),
@@ -1765,8 +2281,16 @@ export class AgentChat {
           } finally {
             this._revealingDisclosures = false;
           }
+          node.expandPrompt?.();
           this.navigation.highlight(node, location.query);
-          this.scroller.scrollTop += node.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top - 16;
+          const hit = location.query && node.querySelector('mark[data-chat-find], .chat-math-hit');
+          const viewport = this.scroller.getBoundingClientRect();
+          const top = node.getBoundingClientRect().top;
+          const offset = hit && hit.getBoundingClientRect().top - top;
+          // Keep a short reply intact. For a long message, bring the match
+          // into view with a few preceding lines for context.
+          const target = offset > viewport.height - 56 ? top + offset - viewport.height / 3 : top - 16;
+          this.scroller.scrollTop += target - viewport.top;
         }
       }
       if (dir === 'around' && this.mode === 'latest' && typeof nearChatBottom === 'function' && nearChatBottom(this.scroller)) {
@@ -1785,17 +2309,37 @@ export class AgentChat {
       }
       this.notice.textContent = e.status === 409 ? '会话或记录已变化，正在重新读取…' : `读取失败：${e.message}`;
       this.readNote = this.notice.textContent;
+      return;
     } finally {
+      if (hydratingHere) this.hydratingTranscript = false;
       if (onLocationAbort) locationSignal.removeEventListener?.('abort', onLocationAbort);
       if (seq === this.seq) {
         this.loading = false;
         this.loadingDir = null;
+        if (this.dirtyTranscript && this.mode === 'latest' && nextPollMs === null) {
+          nextPollMs = Math.max(0, this.nextTranscriptRead - Date.now());
+        }
+        this.dirtyTranscript = false;
         if (nextPollMs === null) this.schedulePoll();
         else this.schedulePoll(nextPollMs);
       }
     }
+    // Render the newest page immediately. A single tool-heavy turn can be
+    // taller than the viewport, so measure actual prompts as well as height.
+    if (dir !== 'latest' || fill) return;
+    for (let extra = 0; extra < 2 && this.continuousHistory && this.windowPage.canFill; extra++) {
+      if (!this.stuck || this.hasRecentUserScrollAwayIntent() || !this.canRender() || !this.scroller.clientHeight) break;
+      if (this.scroller.scrollHeight > this.scroller.clientHeight
+          && this.projection().groups.filter(group => group.kind === 'user').length >= 12) break;
+      const start = this.start;
+      await this.load('before', null, true);
+      if (this.start >= start || this.seq !== seq + extra + 1) break;
+    }
   }
   resetWindow() {
+    this.clearUnread();
+    this.promptObserver?.disconnect();
+    this.delegations?.reset();
     this.navigation?.reset();
     this.rail?.onSessionReset?.();
     const wasEditingComment = !!this.editingComment;
@@ -1808,37 +2352,57 @@ export class AgentChat {
     if (wasEditingComment) this.renderAttachments?.();
     this.claimedEchoRows?.clear?.();
     this.windowPage.clear(); this.items.clear();
-    this.tailEnd = undefined;
     this.pendingJumpLatest = false;
+    this.pendingIdentityCheck = false;
+    this.pendingScrollRestore = null;
     this.lastScrollGeom = null;
+    this.userScrollUntil = 0;
     this.userScrollAwayUntil = 0;
+    this.cancelEdgeRead?.();
     this.cancelLayoutPin?.();
     this.projectedRows = this.projected = this.renderedProjection = null;
+    for (const proc of this.latestProcessNodes || []) proc._procSetLive?.(false);
+    this.latestProcessNodes = [];
+    this.latestProcessTurnID = '';
     this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
+    this.latestPerformance = null;
+    this.renderPerformance(null);
     this.earlier.hidden = this.next.hidden = true;
   }
-  invalidateSession() {
-    const reason = arguments[0] ?? 'cursor';
+  clearUnread() {
+    if (this.jump?.dataset?.unseen) {
+      delete this.jump.dataset.unseen;
+      this.jumpLabel.textContent = '回到最新';
+    }
+    this.tailEnd = undefined;
+  }
+  invalidateSession(reason = 'cursor') {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
     this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
     const prevIdentity = this.identity;
     if (prevIdentity) {
       if (reason === 'session') this.clearDeliveredSlashReceipts?.(prevIdentity);
-      for (const it of this.pending) {
-        if (it.context?.identity !== prevIdentity) continue;
-        const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
-        const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
-        if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
-      }
+      this.interruptedRead = reason === 'session' && this.pending.length
+        ? { identity: prevIdentity, end: this.tailEnd ?? this.end } : null;
+      this.invalidateReceipts(prevIdentity, reason);
     }
     this.claimedEchoRows?.clear?.();
     this.pruneAttachmentPreviews(true);
     this.identityKey = null; this.identity = null; this.source = ''; this.unboundWritable = null;
+    this.hydratingTranscript = false;
     this.renderPending();
     this.renderModel();
     this.resetSessionActions(); this.clearUploadState();
     this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
     this.schedulePoll();
+  }
+  invalidateReceipts(prevIdentity, reason) {
+    for (const it of this.pending) {
+      if (it.context?.identity !== prevIdentity) continue;
+      const inFlight = !!this.sending?.has(it) && !it.failed && !it.status;
+      const unconfirmed = reason !== 'session' && !it.failed && !it.confirmed && !it.unknown && !it.notSent;
+      if (inFlight || unconfirmed) it.failed = '会话或记录已变化，请检查终端中的送达情况';
+    }
   }
   async locateMessage(item, query = '', opts = null) {
     await this.load('around', {
@@ -1849,10 +2413,14 @@ export class AgentChat {
       signal: opts?.signal || null,
     });
   }
-  showWindow(dir, replace, changed = true) {
-    this.tailEnd = undefined;
+  showWindow(dir, replace, changed = true, fill = false) {
+    this.clearUnread();
     if (dir === 'tail' && !changed) {
+      this.renderPerformance(this.latestPerformance);
+      const prevEnd = this.end;
+      const wasHydrating = !!this.hydratingTranscript;
       this.end = this.windowPage.end;
+      this.hydratingTranscript = false;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
       this.syncRun();
@@ -1872,22 +2440,37 @@ export class AgentChat {
       if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+      if (this.active && this.visible && this.stuck && this.mode === 'latest'
+        && !this.hasRecentUserScrollAwayIntent()
+        && (this.scroller?.clientHeight || 0) > 0
+        && typeof nearChatBottom === 'function' && !nearChatBottom(this.scroller)) {
+        this.pinToBottomAfterLayout({ immediate: true });
+      }
+      if (wasHydrating || this.end !== prevEnd) { this.syncGhostSuggestionProbe?.(); this.syncGhostOverlay?.(); }
       return;
     }
+    const keepLatest = fill && this.stuck && !this.windowPage.later && !this.hasRecentUserScrollAwayIntent();
+    const scroll = !keepLatest && (dir === 'before' || dir === 'after') && this.continuousHistory
+      ? this.captureScrollState({ reading: true }) : null;
     const nextItems = new Map();
     const visible = this.windowPage.visible;
     for (let i = 0; i < visible.length; i++) nextItems.set(visible[i].id, visible[i]);
     this.items = nextItems;
+    const prevEnd = this.end;
+    const wasHydrating = !!this.hydratingTranscript;
     this.start = this.windowPage.start; this.end = this.windowPage.end;
+    this.hydratingTranscript = false;
     this.earlier.hidden = !this.windowPage.older;
     this.next.hidden = !this.windowPage.later;
     if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
     else if (dir === 'latest') this.mode = 'latest';
+    this.renderPerformance(this.mode === 'history' ? null : this.latestPerformance);
     this.reconcilePending(this.windowPage.items);
     this.renderItems(replace);
     this.renderPending(); this.renderQuestion(); this.renderApprovals();
+    if (wasHydrating || this.end !== prevEnd) { this.syncGhostSuggestionProbe?.(); this.syncGhostOverlay?.(); }
     if (!(this.approvalsLoaded ?? !!this.approvalItems) && !this.approvalsLoading) this.loadApprovals();
-    if ((dir === 'latest' || dir === 'tail') && this.stuck && !this.hasRecentUserScrollAwayIntent()) {
+    if ((dir === 'latest' || dir === 'tail' || keepLatest) && this.stuck && !this.hasRecentUserScrollAwayIntent()) {
       if (this.active && this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: true });
       else this.bottom();
     } else if ((dir === 'latest' || dir === 'tail') && this.stuck) {
@@ -1897,7 +2480,8 @@ export class AgentChat {
         if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
       }
       this.recordScrollGeom();
-    } else if (replace && dir !== 'latest') { this.cancelLayoutPin(); this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
+    } else if (scroll) this.restoreScrollState(scroll);
+    else if (replace && dir !== 'latest') { this.cancelLayoutPin(); this.pendingScrollRestore = null; this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
     else if (!this.stuck) { this.jump.hidden = false; this.recordScrollGeom(); }
     else this.recordScrollGeom();
     this.rail?.onItemsChanged?.(dir);
@@ -1908,35 +2492,65 @@ export class AgentChat {
     // reset discards all nodes; otherwise reconcile native IDs and content.
     if (replace && !this.renderedProjection) this.list.replaceChildren();
     const projection = this.projection();
-    if (this.renderedProjection === projection) return;
+    if (this.renderedProjection === projection && this.renderedMode === this.mode) return;
     this.renderedProjection = projection;
-    const { groups, orphans } = projection;
+    this.renderedMode = this.mode;
+    const { groups } = projection;
+    const latestTurnID = this.mode === 'latest' && groups.at(-1)?.kind === 'assistant' ? groups.at(-1).id : '';
+    const card = this.currentCard?.();
+    const turnRunning = processTurnRunning(card);
+    if (this.latestProcessTurnID !== latestTurnID) {
+      if (this.latestProcessTurnID) {
+        const prevTurn = Array.from(this.list.children || []).find((child) => child.dataset?.id === this.latestProcessTurnID);
+        for (const msg of prevTurn?.querySelectorAll?.('.chat-message') || []) {
+          msg._mdCache = undefined;
+          msg._mdCacheKey = undefined;
+          msg._mdPrevText = undefined;
+        }
+      }
+      for (const proc of this.latestProcessNodes || []) proc._procSetLive?.(false);
+      this.latestProcessNodes = [];
+    }
+    this.latestProcessTurnID = latestTurnID;
     const emptyHidden = groups.length > 0;
     if (this.empty.hidden !== emptyHidden) this.empty.hidden = emptyHidden;
-    const emptyTitle = `与 ${this.agentLabel} 开始对话`;
-    if (this.emptyTitle.textContent !== emptyTitle) this.emptyTitle.textContent = emptyTitle;
-    const emptyText = '描述目标，或添加文件开始对话。';
-    if (this.emptyText.textContent !== emptyText) this.emptyText.textContent = emptyText;
-    const earlierText = orphans ? `加载更早的一页（${orphans} 项工具结果的调用在前页）` : '加载更早的一页';
-    if (this.earlier.textContent !== earlierText) this.earlier.textContent = earlierText;
     this.syncNodes(this.list, groups, (it, previous) => {
       if (it.kind === 'user') return this.itemNode(it, previous);
       if (it.kind === 'event') return this.eventNode(it, previous);
       const turnBody = h('div.chat-turn-body');
-      const turn = h('section.chat-turn', h('div.chat-turn-head', icon('agents'), this.agentLabel), turnBody);
+      const turn = h('section.chat-turn', h('div.chat-turn-head', this.agentLabel), turnBody);
       turn._turnBody = turnBody;
       return turn;
     }, (node, it) => {
       if (it.kind !== 'assistant') return false;
-      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id);
+      this.renderTurn(node._turnBody || node.querySelector('.chat-turn-body'), it.children, it.id, it.id === latestTurnID, it.id === latestTurnID ? turnRunning : false, it.changes);
     }, true);
+    this.delegations?.sync(card);
+    const prevLatest = this.latestProcessNodes || [];
+    const nextLatest = [];
+    if (latestTurnID) {
+      const turn = Array.from(this.list.children || []).find((child) => child.dataset?.id === latestTurnID);
+      const body = turn?._turnBody || turn?.querySelector?.('.chat-turn-body');
+      for (const child of body?.children || []) {
+        if (child._procBody || child.classList?.contains?.('chat-process')) nextLatest.push(child);
+      }
+      for (const proc of nextLatest) {
+        proc._procSetLive?.(true);
+        proc._procSetTurnRunning?.(proc._procIsLast ? turnRunning : (turnRunning === false ? false : null));
+      }
+    }
+    for (const proc of prevLatest) {
+      if (!nextLatest.includes(proc)) proc._procSetLive?.(false);
+    }
+    this.latestProcessNodes = nextLatest;
     this.recordScrollGeom?.();
   }
   projection() {
     const prev = this.projectedRows;
     // ChatWindow retains raw row objects on an empty tail poll. Reuse their
     // projection for rendering and status updates without serializing history.
-    if (prev && prev.length === this.items.size) {
+    const older = !!this.windowPage?.older, later = !!this.windowPage?.later;
+    if (prev && prev.length === this.items.size && this.projected?.older === older && this.projected?.later === later) {
       let i = 0, same = true;
       for (const row of this.items.values()) {
         if (row !== prev[i++]) { same = false; break; }
@@ -1945,30 +2559,60 @@ export class AgentChat {
     }
     const rows = [...this.items.values()];
     this.projectedRows = rows;
-    const projected = { ...projectChat(rows, this.projected), lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
-    const leading = projected.groups[0];
-    if (leading?.kind === 'assistant') {
-      // Clipping the window can remove the turn's original first block. Keep
-      // its container while a native child still belongs to that same turn.
-      const head = leading.children[0], id = head.kind === 'reads' ? head.children[0].id : head.id;
-      const previous = this.projected?.groups.find(group => group.kind === 'assistant' && group.children.some(child => child.id === id || child.kind === 'reads' && child.children.some(item => item.id === id)));
-      if (previous) leading.id = previous.id;
+    const projected = { ...projectChat(rows, this.projected, { older, later }), older, later, lastUser: rows.findLast(it => it.type === 'message' && it.role === 'user') };
+    // Prepending or clipping across a turn boundary changes the turn's first
+    // block. Preserve each assistant turn's container ID whenever any child
+    // still belongs to a previously projected turn, avoiding full DOM rebuilds.
+    if (this.projected?.groups?.length) {
+      const prevTurnByChild = new Map();
+      for (const prevGroup of this.projected.groups) {
+        if (prevGroup.kind !== 'assistant') continue;
+        for (const child of prevGroup.children) {
+          if (child.kind === 'reads') {
+            for (const sub of child.children) prevTurnByChild.set(sub.id, prevGroup.id);
+          } else {
+            prevTurnByChild.set(child.id, prevGroup.id);
+          }
+        }
+      }
+      if (prevTurnByChild.size) {
+        const claimed = new Set();
+        for (const group of projected.groups) {
+          if (group.kind !== 'assistant') continue;
+          let matchedId = '';
+          outer: for (const child of group.children) {
+            if (child.kind === 'reads') {
+              for (const sub of child.children) {
+                const pid = prevTurnByChild.get(sub.id);
+                if (pid && !claimed.has(pid)) { matchedId = pid; break outer; }
+              }
+            } else {
+              const pid = prevTurnByChild.get(child.id);
+              if (pid && !claimed.has(pid)) { matchedId = pid; break outer; }
+            }
+          }
+          if (matchedId) {
+            group.id = matchedId;
+            claimed.add(matchedId);
+          }
+        }
+      }
     }
     return this.projected = projected;
   }
-  renderTurn(parent, children, turnId = '') {
-    const rows = [];
+  renderTurn(parent, children, turnId = '', turnLive = false, turnRunning = false, changes = null) {
     const nonMsg = [];
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
-      if (child.type !== 'message') nonMsg.push(child);
-      const activity = child.type === 'thinking' || child.kind === 'reads' || child.type === 'tool' && !['plan', 'question'].includes(child.kind);
-      const last = rows.at(-1);
-      if (activity && last?.kind === 'activity') last.children.push(child);
-      else rows.push(activity ? { id: `activity:${child.id}`, kind: 'activity', children: [child] } : child);
+      if (child.type !== 'message' && !isUserNotice(child)) nonMsg.push(child);
     }
-    const displayRows = foldTurnProcessRows(rows, turnId);
+    // A dispatch can outlive the answer. Keep one live progress section at
+    // the end of its own turn, even when more steps arrive between calls.
+    const calls = nonMsg.filter(row => row.delegate);
+    const timeline = calls.length ? children.filter(row => !row.delegate) : children;
+    const foldedRows = foldTurnProcessRows(timeline, turnId, turnLive, turnRunning);
     let turnImages = [];
+    let turnImgTools = null;
     if (typeof chatImageURL === 'function' && nonMsg.length) {
       const imgCtxKey = `${this.identity?.session || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.id}`;
       const prevDeps = parent._turnImgDeps;
@@ -1982,19 +2626,45 @@ export class AgentChat {
       }
       if (cached) {
         turnImages = cached;
+        turnImgTools = parent._turnImgTools || null;
       } else {
-        turnImages = this.collectTurnImages(nonMsg);
+        turnImgTools = new Set();
+        turnImages = this.collectTurnImages(nonMsg, turnImgTools);
         parent._turnImgDeps = nonMsg;
         parent._turnImgCtx = imgCtxKey;
         parent._turnImgResult = turnImages;
+        parent._turnImgTools = turnImgTools;
       }
     } else if (parent._turnImgDeps) {
       parent._turnImgDeps = null;
       parent._turnImgResult = null;
+      parent._turnImgTools = null;
     }
+    const displayRows = turnImages.length ? [...foldedRows] : foldedRows;
     if (turnImages.length) {
-      let at = displayRows.findIndex(isVisibleTurnMessage);
-      if (at < 0) at = displayRows.length;
+      const rowHasTurnImage = (row) => {
+        if (!row || !turnImgTools?.size) return false;
+        if (row.kind === 'process') {
+          for (const child of row.children || []) {
+            if (child?.kind === 'reads') {
+              if ((child.children || []).some((sub) => turnImgTools.has(sub))) return true;
+            } else if (turnImgTools.has(child)) {
+              return true;
+            }
+          }
+          return false;
+        }
+        if (row.kind === 'reads') return (row.children || []).some((sub) => turnImgTools.has(sub));
+        return turnImgTools.has(row);
+      };
+      let lastImageRowIdx = -1;
+      let lastMsgIdx = -1;
+      for (let i = displayRows.length - 1; i >= 0; i--) {
+        if (lastMsgIdx < 0 && isVisibleTurnMessage(displayRows[i])) lastMsgIdx = i;
+        if (lastImageRowIdx < 0 && rowHasTurnImage(displayRows[i])) lastImageRowIdx = i;
+        if (lastMsgIdx >= 0 && lastImageRowIdx >= 0) break;
+      }
+      const at = lastMsgIdx > lastImageRowIdx ? lastMsgIdx : displayRows.length;
       displayRows.splice(at, 0, {
         id: `turn-images:${children[0]?.id || 'turn'}`,
         kind: 'turn-images',
@@ -2002,10 +2672,30 @@ export class AgentChat {
         key: turnImages.map((e) => e.key).join('\0'),
       });
     }
+    if (calls.length) displayRows.push({ id: `delegations:${turnId}`, kind: 'delegations', children: calls });
+    if (changes) displayRows.push({ id: `turn-changes:${turnId}`, kind: 'turn-changes', changes });
     this.reparentTurnNodes(parent, displayRows);
     this.syncNodes(parent, displayRows, (it, previous) => {
+      if (it.kind === 'turn-changes') {
+        const button = h('button.chat-changes', {
+          type: 'button', 'aria-haspopup': 'dialog',
+          onclick: async () => {
+            const context = this.sessionContext();
+            try {
+              const { openTurnChanges } = await import('./change-view.js');
+              if (!button.isConnected || !this.sameSession(context)) return;
+              const hostID = this.p.hostID, ws = this.p.ws, ctx = this.p.ctx, terminal = this.p.id;
+              openTurnChanges(button._changes, {
+                hostID, ws, ctx, terminal,
+                valid: () => !this.disposed && !this.p.released && (this.p.floating || (hostID === activeHostID() && ws === app.wsId && ctx === app.ui.ctx)),
+              });
+            } catch (error) { toast(error.message, 'err'); }
+          },
+        }, icon('file'), h('span.chat-changes-label'), h('span.change-counts'), icon('chevron'));
+        return h('div.chat-turn-footer', button);
+      }
+      if (it.kind === 'delegations') return this.delegations.makeSlot();
       if (it.kind === 'process') return this.makeProcessNode();
-      if (it.kind === 'activity') return this.makeActivityNode();
       if (it.kind === 'turn-images') {
         const { gallery, indexOf } = this.buildImageGallery(it.images);
         const strip = bindChatImageStrip(h('div.chat-turn-images', { role: 'group', 'aria-label': '本轮查看的图片' },
@@ -2013,10 +2703,25 @@ export class AgentChat {
         strip._turnImagesKey = it.key;
         return strip;
       }
-      const node = this.itemNode(it, previous);
-      if (it.type === 'message') node.classList?.remove?.('chat-message-step');
-      return node;
+      return this.itemNode(it, previous, turnLive);
     }, (node, it) => {
+      if (it.kind === 'turn-changes') {
+        node = node.querySelector('.chat-changes');
+        const { counts, files, partial } = it.changes;
+        const previous = node._changes;
+        node._changes = it.changes;
+        if (!previous || previous.files.length !== files.length || previous.partial !== partial) {
+          node.querySelector('.chat-changes-label').textContent = `${partial ? '这段记录中修改' : '共修改'} ${files.length} 个文件`;
+          node.title = partial ? '查看已加载记录中的文件改动' : '查看本轮编辑记录';
+        }
+        if (previous?.counts?.added !== counts?.added || previous?.counts?.removed !== counts?.removed) {
+          node.querySelector('.change-counts').replaceChildren(...(counts ? [
+            h('span.added', `+${counts.added}`), h('span.removed', `−${counts.removed}`),
+          ] : []));
+        }
+        return true;
+      }
+      if (it.kind === 'delegations') return this.delegations.updateGroup(node.group || node, it.children);
       if (it.kind === 'process') return this.updateProcessNode(node, it);
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
@@ -2025,11 +2730,9 @@ export class AgentChat {
         node.replaceChildren(...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 })));
         return true;
       }
-      if (it.type === 'message') {
-        node.classList?.remove?.('chat-message-step');
-        return this.updateMessageNode(node, it);
+      if (it.type === 'message' || isUserNotice(it)) {
+        return this.updateMessageNode(node, it, turnLive);
       }
-      if (it.kind === 'activity') return this.updateActivityNode(node, it);
       return false;
     }, true);
   }
@@ -2051,33 +2754,65 @@ export class AgentChat {
     const wantedTopIds = new Set();
     const wantedProcByChild = new Map();
     const wantedProcs = [];
+    const wantedProcIds = new Set();
     for (let i = 0; i < displayRows.length; i++) {
       const r = displayRows[i];
       if (r.kind === 'process') {
         wantedProcs.push(r);
-        for (let j = 0; j < r.children.length; j++) wantedProcByChild.set(r.children[j].id, r.id);
+        wantedProcIds.add(r.id);
+        for (let j = 0; j < r.children.length; j++) {
+          const child = r.children[j];
+          wantedProcByChild.set(child.id, r.id);
+          if (child.kind === 'reads' && Array.isArray(child.children)) {
+            for (let k = 0; k < child.children.length; k++) {
+              if (child.children[k]?.id) wantedProcByChild.set(child.children[k].id, r.id);
+            }
+          }
+        }
       } else {
         wantedTopIds.add(r.id);
       }
     }
+    const survivingProcTargets = (oldProc) => {
+      const targets = new Set();
+      const bodyKids = oldProc._procBody?.children || [];
+      for (let j = 0; j < bodyKids.length; j++) {
+        const el = bodyKids[j];
+        const cid = el.dataset?.id;
+        if (cid && wantedProcByChild.has(cid)) targets.add(wantedProcByChild.get(cid));
+        if (el.chatItem?.kind === 'reads' && Array.isArray(el.chatItem.children)) {
+          for (const sub of el.chatItem.children) {
+            if (sub?.id && wantedProcByChild.has(sub.id)) targets.add(wantedProcByChild.get(sub.id));
+          }
+        } else if (el.dataset?.tool === 'reads') {
+          for (const sub of el.querySelector?.('.chat-read-run')?.children || []) {
+            const sid = sub?.dataset?.id;
+            if (sid && wantedProcByChild.has(sid)) targets.add(wantedProcByChild.get(sid));
+          }
+        }
+      }
+      return targets;
+    };
     for (let i = 0; i < existingProcs.length; i++) {
       const oldProc = existingProcs[i];
       const oldId = oldProc.dataset?.id;
       if (!oldId) continue;
-      const bodyKids = oldProc._procBody?.children || [];
-      let retainsSameProc = false;
-      for (let j = 0; j < bodyKids.length; j++) {
-        const childId = bodyKids[j].dataset?.id;
-        if (childId && wantedProcByChild.get(childId) === oldId) {
-          retainsSameProc = true;
-          break;
+      if (wantedProcIds.has(oldId)) continue;
+      const targets = survivingProcTargets(oldProc);
+      if (targets.size === 1) {
+        const [targetProcId] = targets;
+        if (!procNodes.has(targetProcId)) {
+          if (procNodes.get(oldId) === oldProc) procNodes.delete(oldId);
+          if (topById.get(oldId) === oldProc) topById.delete(oldId);
+          oldProc.dataset.id = targetProcId;
+          procNodes.set(targetProcId, oldProc);
+          topById.set(targetProcId, oldProc);
+          continue;
         }
       }
-      if (!retainsSameProc) {
-        if (procNodes.get(oldId) === oldProc) procNodes.delete(oldId);
-        if (topById.get(oldId) === oldProc) topById.delete(oldId);
-        oldProc.remove?.();
-      }
+      if (procNodes.get(oldId) === oldProc) procNodes.delete(oldId);
+      if (topById.get(oldId) === oldProc) topById.delete(oldId);
+      oldProc.remove?.();
     }
     const ensureProcNode = (procId, inheritOpenFrom = null) => {
       let proc = procNodes.get(procId);
@@ -2106,14 +2841,12 @@ export class AgentChat {
         const id = el.dataset?.id;
         if (!id) continue;
         if (wantedTopIds.has(id) && !topById.has(id)) {
-          el.classList?.remove?.('chat-message-step');
           moveNodeTo(parent, el);
           topById.set(id, el);
         } else {
           const targetProcId = wantedProcByChild.get(id);
           if (targetProcId && targetProcId !== oldId) {
             const targetProc = ensureProcNode(targetProcId, oldProc);
-            if (el.dataset?.role === 'assistant') el.classList?.add?.('chat-message-step');
             moveNodeTo(targetProc._procBody, el);
           }
         }
@@ -2126,101 +2859,145 @@ export class AgentChat {
         const el = topById.get(id);
         if (!el || el._procBody) continue;
         const targetProc = ensureProcNode(r.id);
-        if (r.children[j].type === 'message') el.classList?.add?.('chat-message-step');
         moveNodeTo(targetProc._procBody, el);
         topById.delete(id);
       }
     }
   }
-  makeActivityNode() {
-    const label = h('span.chat-activity-label');
-    const failure = h('span.chat-activity-failure');
-    const actBody = h('div.chat-activity-body');
-    const act = h('details.chat-activity',
-      h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-activity-dot', { 'aria-hidden': 'true' }), label, failure),
-      actBody);
-    act._actLabel = label;
-    act._actFailure = failure;
-    act._actBody = actBody;
-    return act;
-  }
-  updateActivityNode(node, it) {
-    const actBody = node._actBody || node.querySelector?.('.chat-activity-body');
-    if (!actBody) return false;
-    const { toolCount, thinkingCount, failedCount, running } = activityStats(it.children);
-    let text = '';
-    if (toolCount) text = `${toolCount} 项工具活动`;
-    if (thinkingCount) text = text ? `${text} · ${thinkingCount} 次思考` : `${thinkingCount} 次思考`;
-    if (running) text = text ? `${text} · 等待结果` : '等待结果';
-    const failureText = failedCount ? `${failedCount} 项失败` : '';
-    const label = node._actLabel || node.querySelector('.chat-activity-label');
-    const failure = node._actFailure || node.querySelector('.chat-activity-failure');
-    if (label.textContent !== text) label.textContent = text;
-    if (failure.textContent !== failureText) failure.textContent = failureText;
-    const failedStr = String(!!failedCount);
-    if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
-    const runningStr = String(running);
-    if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
-    this.syncNodes(actBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
-      if (child.kind !== 'reads' || typeof childNode.chatUpdateSummary !== 'function') return false;
-      childNode.chatUpdateSummary(child);
-      if (childNode.chatFilled) {
-        const run = childNode.querySelector('.chat-read-run');
-        if (run) this.syncNodes(run, child.children, (c, prev) => this.itemNode(c, prev), null, true);
-      }
-    }, true);
-    return true;
-  }
   makeProcessNode() {
+    const dot = h('span.chat-process-dot', { 'aria-hidden': 'true' });
     const label = h('span.chat-process-label');
+    const activity = h('span.chat-process-summary');
+    const elapsed = h('span.chat-process-elapsed');
     const failure = h('span.chat-process-failure');
     const procBody = h('div.chat-process-body');
     const proc = h('details.chat-process',
-      h('summary', { tabindex: '0' }, icon('chevron'), h('span.chat-process-dot', { 'aria-hidden': 'true' }), label, failure),
+      h('summary', { tabindex: '0' }, dot, h('span.chat-process-icon', icon('layers')), activity, label, elapsed, failure, icon('chevron')),
       procBody);
+    proc._procSummary = activity;
     proc._procLabel = label;
+    proc._procElapsed = elapsed;
     proc._procFailure = failure;
     proc._procBody = procBody;
+    proc.addEventListener?.('toggle', (e) => {
+      const programmatic = !!(this._revealingDisclosures || (e && this._suppressedProgrammaticToggle === e));
+      if (e && this._suppressedProgrammaticToggle === e) this._suppressedProgrammaticToggle = null;
+      this.revealProcessReads(proc, { programmatic });
+    });
     return proc;
+  }
+  revealProcessReads(proc, { programmatic = false } = {}) {
+    if (!proc.open) return;
+    for (const child of proc._procBody?.children || []) {
+      if (child.dataset?.tool !== 'reads' || child.chatProcessOpened) continue;
+      child.chatProcessOpened = true;
+      const wasOpen = !!child.open;
+      if (programmatic) {
+        if (!wasOpen) this.programmaticToggle?.set(child, true);
+        child.open = true;
+        const prev = this._revealingDisclosures;
+        this._revealingDisclosures = true;
+        try { dispatchDisclosureToggle(child); }
+        finally { this._revealingDisclosures = prev; }
+      } else {
+        child.open = true;
+        try { dispatchDisclosureToggle(child); }
+        finally { if (!wasOpen) this.programmaticToggle?.set(child, true); }
+      }
+    }
   }
   updateProcessNode(node, it) {
     const procBody = node._procBody || node.querySelector?.('.chat-process-body');
     if (!procBody) return false;
-    const { stepCount, toolCount, thinkingCount, failedCount, running } = processStats(it.children);
-    const parts = ['执行过程'];
-    if (stepCount) parts.push(`${stepCount} 步进展`);
-    if (toolCount) parts.push(`${toolCount} 项工具`);
-    if (thinkingCount) parts.push(`${thinkingCount} 次思考`);
-    if (running) parts.push('等待结果');
-    const text = parts.join(' · ');
-    const failureText = failedCount ? `${failedCount} 项失败` : '';
+    const state = processState(it.children);
+    if (node._procSummary.title !== state.summary) node._procSummary.title = state.summary;
+    node._procToolRunning = state.running;
+    node._procLive = !!it.live;
+    node._procIsLast = !!it.isLast;
+    node._procTurnRunning = it.running;
+    node._procRunning = node._procLive && (node._procTurnRunning ?? node._procToolRunning);
     const label = node._procLabel || node.querySelector('.chat-process-label');
+    const elapsedNode = node._procElapsed || node.querySelector('.chat-process-elapsed');
     const failure = node._procFailure || node.querySelector('.chat-process-failure');
-    if (label.textContent !== text) label.textContent = text;
+    const updateLabel = () => {
+      let elapsed = '';
+      if (validProcessTime(it.startedAt)) {
+        if (node._procRunning) {
+          const value = chatElapsed(it.startedAt);
+          if (value !== '计时中') elapsed = value;
+        } else if (validProcessTime(it.endedAt)) {
+          const start = Date.parse(it.startedAt), end = Date.parse(it.endedAt);
+          if (end - start >= 1000) elapsed = chatElapsed(it.startedAt, end);
+        }
+      }
+      const text = node._procRunning ? '进行中' : elapsed ? `已工作 ${elapsed}` : '工作过程';
+      const elapsedText = node._procRunning ? elapsed : '';
+      const summary = stepSummary(state, node._procRunning, elapsed);
+      if (node._procSummary.textContent !== summary) node._procSummary.textContent = summary;
+      if (label.textContent !== text) label.textContent = text;
+      if (elapsedNode.textContent !== elapsedText) elapsedNode.textContent = elapsedText;
+    };
+    node._procTick = updateLabel;
+    const syncRunning = () => {
+      const next = !!node._procLive && (node._procTurnRunning ?? !!node._procToolRunning);
+      const changed = node._procRunning !== next;
+      node._procRunning = next;
+      const runningStr = String(next);
+      if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
+      if (changed) updateLabel();
+    };
+    node._procSetLive = (live) => {
+      node._procLive = !!live;
+      if (!live) node._procTurnRunning = false;
+      syncRunning();
+    };
+    node._procSetTurnRunning = (turnRunning) => {
+      node._procTurnRunning = turnRunning;
+      syncRunning();
+    };
+    node._procSetLive(!!it.live);
+    node._procSetTurnRunning(it.running);
+    updateLabel();
+    const failureText = state.failed > 1 ? `${state.failed} 项失败` : state.failed ? '失败' : '';
     if (failure.textContent !== failureText) failure.textContent = failureText;
-    const failedStr = String(!!failedCount);
+    const failedStr = String(state.failed > 0);
     if (node.dataset.failed !== failedStr) node.dataset.failed = failedStr;
-    const runningStr = String(running);
-    if (node.dataset.running !== runningStr) node.dataset.running = runningStr;
-    this.syncNodes(procBody, it.children, (child, previous) => {
-      if (child.kind === 'activity') return this.makeActivityNode();
-      const el = this.itemNode(child, previous);
-      if (child.type === 'message') el.classList?.add?.('chat-message-step');
-      return el;
-    }, (childNode, child) => {
-      if (child.kind === 'activity') return this.updateActivityNode(childNode, child);
+    this.syncNodes(procBody, it.children, (child, previous) => this.itemNode(child, previous), (childNode, child) => {
       if (child.type === 'message') {
-        childNode.classList?.add?.('chat-message-step');
         return this.updateMessageNode(childNode, child);
+      }
+      if (child.kind === 'reads' && typeof childNode.chatUpdateSummary === 'function') {
+        childNode.chatUpdateSummary(child);
+        if (childNode.chatFilled) {
+          const run = childNode.querySelector('.chat-read-run');
+          if (run) this.syncNodes(run, child.children, (c, prev) => this.itemNode(c, prev), null, true);
+        }
+        return true;
       }
       return false;
     }, true);
+    this.revealProcessReads(node, { programmatic: true });
     return true;
   }
-  updateMessageNode(node, it) {
+  updateMessageNode(node, it, keepMdCache = false) {
+    const userNotice = isUserNotice(it);
+    if (!!node?._userNotice !== userNotice) return false;
+    it = chatMessageModel(it);
+    if (it.phase !== node.dataset.phase) {
+      if (it.phase) node.dataset.phase = it.phase;
+      else delete node.dataset.phase;
+    }
     if (!(node?.dataset?.role === it.role && node._msgIdentity === this.identity && node._msgSource === this.source)) return false;
+    if (userNotice) {
+      const failed = String(!!it.failed);
+      if (node.dataset.failed !== failed) node.dataset.failed = failed;
+      if (node._noticeFailure) node._noticeFailure.hidden = !it.failed;
+    }
     const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
-    if (node._msgText === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+    if ((node._msgRawPrompt ?? node._msgText) === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images)) return true;
+    // A corrected prompt needs its attachment strip and fold state rebuilt.
+    // Only assistant Markdown is incrementally patched below.
+    if (it.role === 'user') return false;
     const body = node._msgBody || node.querySelector('.sv-text');
     if (!body) return false;
     node._msgText = it.text;
@@ -2241,17 +3018,23 @@ export class AgentChat {
         if (prevCache[i]?.node !== curKids[i]) { canReuse = false; break; }
       }
     }
-    const nextCache = [];
+    const nextCache = keepMdCache ? [] : null;
     const rawText = it.text || '';
     const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
     const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
       reuse: canReuse ? prevCache : null,
       prevText: canReuse ? (node._mdPrevText || '') : '',
-      cacheOut: nextCache,
+      ...(nextCache ? { cacheOut: nextCache } : {}),
     }));
-    node._mdCache = nextCache;
-    node._mdCacheKey = cacheKey;
-    node._mdPrevText = normText;
+    if (nextCache) {
+      node._mdCache = nextCache;
+      node._mdCacheKey = cacheKey;
+      node._mdPrevText = normText;
+    } else {
+      node._mdCache = undefined;
+      node._mdCacheKey = undefined;
+      node._mdPrevText = undefined;
+    }
     // Reuse unchanged leading block DOM nodes during streaming so text
     // selection on completed paragraphs and <pre> scroll positions survive.
     let prefix = 0;
@@ -2263,7 +3046,7 @@ export class AgentChat {
         if (cur === fresh) { prefix++; continue; }
         if (cur.tagName !== fresh.tagName) break;
         if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
-          if (nextCache[prefix]) nextCache[prefix].node = cur;
+          if (nextCache && nextCache[prefix]) nextCache[prefix].node = cur;
           prefix++;
         } else break;
       }
@@ -2308,9 +3091,11 @@ export class AgentChat {
       const it = items[idx];
       let node = existing.get(it.id);
       const container = transcript && !!update && Array.isArray(it.children);
+      const containerSame = container && node?.chatItem?.changes === it.changes && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i])
+        && (it.kind !== 'process' || node.chatItem.startedAt === it.startedAt && node.chatItem.endedAt === it.endedAt && node.chatItem.live === it.live && node.chatItem.running === it.running && node.chatItem.isLast === it.isLast);
       // Native rows are replaced, never mutated. Receipts remain mutable and
       // continue using the content comparison below.
-      if (transcript && (node?.chatItem === it || container && node?.chatItem?.kind === it.kind && node?.chatItem?.children?.length === it.children.length && it.children.every((child, i) => child === node.chatItem.children[i]))) {
+      if (transcript && (node?.chatItem === it || containerSame)) {
         ordered.push(node);
         if (sameOrder && curChildren[idx] !== node) sameOrder = false;
         existing.delete(it.id);
@@ -2345,21 +3130,36 @@ export class AgentChat {
             if (el?.tagName === 'DETAILS' && el.open) this.programmaticToggle?.set(el, true);
           }
         }
+        if (node.expandPrompt) this.promptObserver.unobserve(node._msgBody);
         node.replaceWith(fresh);
         fresh.chatRestoreFocus?.();
-      } else parent.append(fresh);
-      sameOrder = false;
+        sameOrder = false;
+      } else if (sameOrder && curChildren.length === idx) {
+        parent.append(fresh);
+      } else {
+        if (typeof parent.insertBefore !== 'function') parent.append(fresh);
+        sameOrder = false;
+      }
       ordered.push(fresh);
       existing.delete(it.id);
     }
     if (existing.size) {
       sameOrder = false;
-      for (const el of existing.values()) el.remove();
+      for (const el of existing.values()) {
+        if (el.expandPrompt) this.promptObserver.unobserve(el._msgBody);
+        el.remove();
+      }
     }
     if (!sameOrder) {
-      for (let i = 0; i < ordered.length; i++) {
-        const node = ordered[i];
-        if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+      if (typeof parent.insertBefore === 'function') {
+        for (let i = 0; i < ordered.length; i++) {
+          const node = ordered[i];
+          if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+        }
+      } else if (typeof parent.replaceChildren === 'function') {
+        parent.replaceChildren(...ordered);
+      } else if (Array.isArray(parent.children)) {
+        parent.children.splice(0, parent.children.length, ...ordered);
       }
     }
   }
@@ -2384,7 +3184,44 @@ export class AgentChat {
     }
     return countA === countB;
   }
-  itemNode(it, previous) {
+  // Observe the natural text height, not the clipped box. Reflow, font
+  // changes and narrow splits can all change whether there is more to read.
+  foldPrompt(article, content, body) {
+    this.promptObserver ??= new ResizeObserver(entries => {
+      const updates = [];
+      for (const { target, contentRect } of entries) {
+        if (!contentRect.width) continue;
+        const btn = target.parentElement?.nextElementSibling;
+        if (!btn) continue;
+        const limit = 12 * parseFloat(getComputedStyle(target).lineHeight);
+        updates.push([btn, contentRect.height <= limit + 1]);
+      }
+      for (const [btn, hide] of updates) {
+        if (btn.hidden !== hide) btn.hidden = hide;
+      }
+    });
+    const clip = h('div.chat-prompt-clip', body);
+    const toggle = h('button.chat-prompt-more', { type: 'button' });
+    const expand = (open) => {
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = open ? '收起全文' : '展开全文';
+    };
+    article.expandPrompt = () => expand(true);
+    toggle.addEventListener('click', () => {
+      this.markUserScrollIntent({ away: true });
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      expand(open);
+      if (!open) content.scrollIntoView({ block: 'nearest' });
+      this.reconcileDisclosureToggle();
+    });
+    clip.addEventListener('focusin', article.expandPrompt);
+    expand(false);
+    content.append(clip, toggle);
+    this.promptObserver.observe(body);
+  }
+  itemNode(it, previous, keepMdCache = false) {
+    const userNotice = isUserNotice(it);
+    it = chatMessageModel(it);
     if (it.type === 'message') {
       const identity = this.identity, hostID = this.p.hostID, ws = this.p.ws;
       const speaker = it.role === 'user' ? '你' : this.agentLabel;
@@ -2392,7 +3229,7 @@ export class AgentChat {
       const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
       let displayText = it.text || '';
       let copyRawText = it.text;
-      let imageEntries = [];
+      let imageEntries = [], files = [];
       let mdOpts = {
         source: { hostID: this.p.hostID, ws: this.p.ws, ctx: this.p.ctx, terminal: this.p.id, cwd: effectiveCwd, home: this.hostHome() },
         openFile: openLocalPath,
@@ -2406,19 +3243,29 @@ export class AgentChat {
       if (isUser) {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
+        files = media.files;
         displayText = media.displayText;
         copyRawText = media.copyText;
       } else {
-        mdCache = [];
+        mdCache = keepMdCache ? [] : null;
         mdPrevText = displayText.includes('\r') ? displayText.replace(/\r\n?/g, '\n') : displayText;
-        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery, { cacheOut: mdCache });
+        mdOpts = this.assistantMarkdownOpts(it, inlinePaths, msgGallery, mdCache ? { cacheOut: mdCache } : {});
       }
       const body = h('div.sv-text', ...renderMarkdown(isUser ? displayText : mdPrevText, mdOpts));
+      const noticeFailure = userNotice ? h('span.chat-user-notice-failure', { role: 'status', hidden: !it.failed }, '通知发送失败') : null;
       const inlineCount = msgGallery.length;
       if (!isUser) imageEntries = this.assistantExtraImages(it, inlinePaths);
       const { gallery, indexOf } = this.buildImageGallery(imageEntries, msgGallery);
-      const content = h('div.chat-message-content', body);
-      if (isUser && imageEntries.length > 0 && !displayText.trim()) content.hidden = true;
+      const content = h('div.chat-message-content', body, ...(noticeFailure ? [noticeFailure] : []));
+      if (isUser && (imageEntries.length || files.length) && !displayText.trim()) content.hidden = true;
+      const fileBar = files.length ? h('div.chat-message-files', { role: 'group', 'aria-label': '发送的文件' },
+        ...files.map((path) => {
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          return h('button.chat-message-file', {
+            type: 'button', title: `${path}\n点击复制完整路径`, 'aria-label': `复制 ${name} 的完整路径`,
+            onclick: () => copyText(path, '已复制文件路径'),
+          }, icon('file'), h('span', name));
+        })) : null;
       const imagesBar = imageEntries.length
         ? bindChatImageStrip(h('div.chat-message-images', { role: 'group', 'aria-label': isUser ? '发送的图片' : '消息中的图片' },
           ...imageEntries.map((e) => this.makeImageTile(e, { gallery, index: indexOf.get(e) ?? 0 }))))
@@ -2427,15 +3274,21 @@ export class AgentChat {
         type: 'button', title: '复制消息', 'aria-label': '复制消息',
         onclick: () => Promise.resolve(copyText(article._msgText ?? it.text, '已复制消息')).then((ok) => { if (ok !== false) flashCopyButton(copyBtn); }),
       }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, '引用');
+      const quote = h('button.btn.sm.chat-quote', { type: 'button', title: '引用选中片段；未选中时引用整条消息', 'aria-label': '引用消息' }, icon('quote'));
       const actions = h('div.chat-message-actions', copyBtn, quote);
       const parts = isUser
-        ? [...(imagesBar ? [imagesBar] : []), content, actions]
+        ? [imagesBar, fileBar, content, actions].filter(Boolean)
         : [content, ...(imagesBar ? [imagesBar] : []), actions];
       const article = h('article.sv-msg.chat-message', {
-        dataset: { role: it.role, ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
-        'aria-label': isUser ? '你的消息' : `${speaker} 的消息`,
+        dataset: { role: it.role, ...(it.phase ? { phase: it.phase } : {}), ...(userNotice ? { notice: 'user', failed: String(!!it.failed) } : {}), ...(it.offset !== undefined && it.offset !== null ? { offset: String(it.offset) } : {}) },
+        'aria-label': isUser ? '你的消息' : userNotice ? `${speaker} 的通知` : `${speaker} 的消息`,
       }, ...parts);
+      if (userNotice) {
+        article.classList.add('chat-user-notice');
+        article._userNotice = true;
+        article._noticeFailure = noticeFailure;
+      }
+      if (isUser) article._msgRawPrompt = it.text;
       article._msgText = copyRawText;
       article._msgCwd = effectiveCwd;
       article._msgRawImages = it.images;
@@ -2443,9 +3296,10 @@ export class AgentChat {
       article._msgSource = this.source;
       article._msgGallery = gallery;
       article._msgBody = body;
+      if (isUser && (displayText.length > 160 || countNewlines(displayText) >= 10)) this.foldPrompt(article, content, body);
       article._msgActions = actions;
       article._msgImagesBar = imagesBar;
-      if (!isUser) {
+      if (!isUser && mdCache) {
         article._mdCache = mdCache;
         article._mdCacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
         article._mdPrevText = mdPrevText;
@@ -2465,6 +3319,11 @@ export class AgentChat {
     const failed = !!it.failed;
     const dataset = { event: name, failed: String(failed) };
     const chatIds = Array.isArray(it.mergedIds) && it.mergedIds.length ? it.mergedIds : [it.id];
+    if (name === 'persona_relay') {
+      const node = renderPersonaRelay(it.text, dataset);
+      node._chatIds = chatIds;
+      return node;
+    }
     if (name === 'compact') {
       const label = it.text || '已压缩上下文';
       const summaryText = typeof it.summary === 'string' ? it.summary.trim() : '';
@@ -2596,13 +3455,15 @@ export class AgentChat {
         else this.openChatImage(file);
       },
     }, img);
+    const settle = () => this.scheduleImageSettle();
     const onFail = () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
       btn.setAttribute('aria-label', '图片无法读取或已过期');
       btn.replaceChildren(h('span.chat-image-failed-icon', icon('image')));
+      settle();
     };
-    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail);
+    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail, settle);
     else img.addEventListener('error', onFail, { once: true });
     return btn;
   }
@@ -2665,7 +3526,8 @@ export class AgentChat {
         push({ key: `path:${p}`, offset: it.offset, path: p, name: p.split('/').pop() });
       }
     }
-    return { entries, displayText: entries.length ? extracted.displayText : cleaned, copyText: cleaned };
+    const files = extracted.files || [];
+    return { entries, files, displayText: entries.length || files.length ? extracted.displayText : cleaned, copyText: cleaned };
   }
   openHttpLink(url, ev) {
     const origin = typeof document !== 'undefined' ? document.activeElement : null;
@@ -2746,6 +3608,7 @@ export class AgentChat {
         return { url: entry.url, leafUrl: entry.leafUrl, name: entry.name, path: entry.path, hostID: this.p.hostID, ctx: this.p.ctx, terminal: this.p.id };
       };
       opts.openImage = (file, viewOpts) => this.openChatImage(file, viewOpts);
+      opts.onImageSettle = () => this.scheduleImageSettle();
     }
     return opts;
   }
@@ -2778,22 +3641,33 @@ export class AgentChat {
     return entries;
   }
   toolImageOpts() {
-    return {
-      session: this.identity?.session || '',
-      home: this.hostHome(),
+    const session = this.identity?.session || '';
+    const home = this.hostHome();
+    const key = `${session}\0${home}`;
+    if (this._toolImageOptsKey === key && this._toolImageOpts) return this._toolImageOpts;
+    this._toolImageOptsKey = key;
+    return this._toolImageOpts = {
+      session,
+      home,
       imageURL: (spec) => this.buildChatImageEntry(spec),
       openImage: (file, viewOpts) => this.openChatImage(file, viewOpts),
     };
   }
-  collectTurnImages(children) {
+  collectTurnImages(children, sourceTools = null) {
     if (typeof chatImageURL !== 'function' || !Array.isArray(children)) return [];
     const entries = [];
     const seen = new Set();
+    let currentTool = null;
     const push = (spec) => {
-      if (!spec || seen.has(spec.key)) return;
+      if (!spec) return;
+      if (seen.has(spec.key)) {
+        if (sourceTools && currentTool) sourceTools.add(currentTool);
+        return;
+      }
       const entry = this.buildChatImageEntry(spec);
       if (!entry) return;
       seen.add(spec.key);
+      if (sourceTools && currentTool) sourceTools.add(currentTool);
       entries.push(entry);
     };
     const tools = [];
@@ -2802,6 +3676,7 @@ export class AgentChat {
       else if (child?.type === 'tool') tools.push(child);
     }
     for (const t of tools) {
+      currentTool = t;
       if (Array.isArray(t.images) && t.images.length) {
         for (const img of t.images) {
           const offset = Number.isInteger(img.offset) ? img.offset : t.offset;
@@ -2886,6 +3761,7 @@ export class AgentChat {
     }
     if (!node) return null;
     this.cancelLayoutPin();
+    this.pendingScrollRestore = null;
     try {
       this._revealingDisclosures = true;
       revealEnclosingDisclosures(node, this.list, (det) => this.programmaticToggle?.set(det, true));
@@ -2985,6 +3861,7 @@ export class AgentChat {
     if (!changed) return false;
     this.pending = remaining;
     this.pruneAttachmentPreviews();
+    if (this.pending.some((it) => it?.kind === 'local-queued')) void this.flushLocalQueuedUnmanaged();
     return true;
   }
   renderPending() {
@@ -2996,6 +3873,7 @@ export class AgentChat {
       if (this.receipts.open) this.receipts.open = false;
       if (this.receipts.dataset && this.receipts.dataset.failed !== 'false') this.receipts.dataset.failed = 'false';
       if (this.receipts.dataset && this.receipts.dataset.warn !== 'false') this.receipts.dataset.warn = 'false';
+      this.receiptPreview.textContent = '';
       this.receiptStatus.textContent = '正在发送…';
       this.receiptCount.textContent = '0 条发送记录';
       this.failedReceipts = new Set();
@@ -3018,7 +3896,9 @@ export class AgentChat {
       ? this.pending.filter((it) => !((it.kind === 'queued' || it.kind === 'pasted') && !it.failed && !it.unknown && it.queueItemId && liveQueueIds.has(it.queueItemId)))
       : this.pending;
     const canRetryRow = (it) => !this.isDead() && !this.input?.disabled && this.canRetry(it);
-    const key = JSON.stringify(visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)]));
+    const last = visible.at(-1);
+    const own = visible.length === 1 && this.canRetry(last) && (last.context.source || '') === (this.source || '');
+    const key = JSON.stringify([own, visible.map((it) => [it, canRetryRow(it), this.canCopyDraft(it)])]);
     if (key === this.pendingKey) return;
     this.pendingKey = key;
     this.receipts.hidden = !visible.length;
@@ -3026,7 +3906,10 @@ export class AgentChat {
     const failed = visible.filter((it) => it.failed);
     const warnOnly = visible.filter((it) => !it.failed && (it.unknown || it.kind === 'pasted'));
     const attention = [...failed, ...warnOnly];
-    const last = visible.at(-1);
+    // Reuse the receipt while the CLI is still writing this message.
+    // It stays outside the transcript so search, reply links and scroll anchors
+    // only address native records.
+    this.receiptPreview.textContent = own && !attention.length ? outgoingPreview(last) : '';
     if (this.receipts.dataset) {
       this.receipts.dataset.failed = String(!!failed.length);
       this.receipts.dataset.warn = String(!failed.length && !!warnOnly.length);
@@ -3043,21 +3926,33 @@ export class AgentChat {
     this.failedReceipts = new Set(failed.map((it) => it.id));
     this.attentionReceipts = new Set(attention.map((it) => it.id));
     this.syncNodes(this.receiptList, visible, (it) => {
+      const localQueued = it.kind === 'local-queued' && !it.failed;
       const recoverable = !!(it.failed && it.notSent && !it.unknown);
       const canRetry = recoverable && canRetryRow(it);
       const canCopy = recoverable && !canRetry && this.canCopyDraft(it);
+      const canOpenTerm = !!(it.failed && (it.code === 'guard' || /请先在终端|终端输入框里/.test(it.failed)));
       const warn = !it.failed && (!!it.unknown || it.kind === 'pasted');
       const statusText = it.failed
         || (it.note && it.status && !it.status.includes(it.note) ? `${it.status}（${it.note}）` : it.status)
         || '正在发送…';
       const imgCount = Array.isArray(it.images) ? it.images.length : 0;
-      const imgFallback = imgCount > 1 ? `[${imgCount} 张图片]` : imgCount === 1 ? '[图片]' : '';
-      const summaryText = (it.text || '').replace(/\s+/g, ' ').trim().slice(0, 100) || imgFallback;
+      const summaryText = outgoingPreview(it);
       const preText = it.text || (imgCount ? it.images.join('\n') : '');
       return h('div.chat-pending-item', { dataset: { attempt: it.id, failed: String(!!it.failed), warn: String(warn) } },
         h('details.chat-receipt-message', h('summary', summaryText), h('pre', preText)),
         h('small', statusText, ...(imgCount ? [' · ', h('span.chat-queue-badge', `附图 ${imgCount} 张`)] : [])),
         h('div.chat-receipt-actions',
+          localQueued && canRetryRow(it) ? h('button.btn.sm', { type: 'button', onclick: () => {
+            if (it.kind !== 'local-queued' || this.localQueueDispatching === it) return;
+            const text = it.draft ?? it.text, refs = it.attachments || [];
+            if ((this.input.value || this.attachments.length) && (this.input.value !== text || JSON.stringify(this.attachments) !== JSON.stringify(refs))) {
+              this.notice.textContent = '输入框已有新草稿；请先发送或清空，再取回这条排队消息'; this.focus(); return;
+            }
+            this.pending = this.pending.filter((p) => p !== it);
+            this.editDraft(); this.retryIntent = null;
+            this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.renderPending(); this.focus();
+            this.notice.textContent = '已取消排队并放回输入框';
+          } }, '放回输入框') : null,
           canRetry ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
             if (!canRetryRow(it) || activeHostID() !== this.p.hostID) {
@@ -3071,6 +3966,7 @@ export class AgentChat {
             this.draftCaret = null; this.input.value = text; this.attachments = [...refs]; this.renderAttachments(); this.resizeInput(); this.saveDraft(); this.focus();
             this.notice.textContent = '已恢复原消息；直接发送重试，编辑后作为新消息发送';
           } }, '放回输入框') : null,
+          canOpenTerm ? h('button.btn.sm', { type: 'button', onclick: () => this.setActive(false, true) }, '切到终端查看') : null,
           canCopy ? h('button.btn.sm', { type: 'button', onclick: () => {
             if (!it.failed || !it.notSent || it.unknown) return;
             if (!this.canCopyDraft(it)) {
@@ -3088,8 +3984,134 @@ export class AgentChat {
             if (!it.failed || !it.notSent || it.unknown) return;
             copyText(it.text || (imgCount ? it.images.join('\n') : ''), '已复制待发内容');
           } }, '复制待发内容') : null,
-          h('button.btn.sm', { type: 'button', onclick: () => { this.pending = this.pending.filter((p) => p !== it); this.renderPending(); } }, '移除提示')));
+          h('button.btn.sm', { type: 'button', onclick: () => {
+            if (this.localQueueDispatching === it) return;
+            this.pending = this.pending.filter((p) => p !== it);
+            this.renderPending();
+          } }, localQueued ? '取消排队' : '移除提示')));
     }, null, false, (it) => [it, canRetryRow(it), this.canCopyDraft(it)]);
+  }
+  optionTone(label, idx) {
+    const s = String(label || '').trim().toLowerCase();
+    if (/^(?:no\b|discard\b|否|拒绝|取消)/.test(s) || /^no[,.\s]/.test(s)) return 'deny';
+    if (idx === 0 && (/^(?:yes\b|是|允许|确认|继续|同意|提交)/.test(s) || /\(recommended\)|（推荐）/.test(s))) return 'affirm';
+    return '';
+  }
+  syncScreenDialogProbe(card, ask) {
+    const waiting = card?.state === 'waiting' && !this.isDead();
+    const wantScreen = waiting && (!ask || (ask.kind === 'permission' && !ask.plan) || (!this.p?.agent?.run && !ask.multi))
+      && typeof this.api?.terminalDialog === 'function'
+      && (!this.p?.hostID || this.p.hostID !== activeHostID() || hasCap(CAP.terminalDialog));
+    if (!wantScreen) {
+      this.dialogProbe?.abort();
+      this.dialogProbe = null;
+      this.dialogProbeKey = '';
+      this.answeredDialogFp = null;
+      if (this.screenDialog) { this.screenDialog = null; }
+      return;
+    }
+    const probeKey = JSON.stringify([this.p?.id || '', ask?.questionID || '', card?.stateStartedAt || card?.stateAt || '', card?.activity || card?.stateText || '']);
+    if (probeKey === this.dialogProbeKey) return;
+    this.dialogProbe?.abort();
+    this.dialogProbeKey = probeKey;
+    const ctl = this.dialogProbe = new AbortController();
+    const context = this.sessionContext();
+    Promise.resolve(this.api.terminalDialog(this.p.id, ctl.signal)).then((res) => {
+      if (this.dialogProbe !== ctl || !this.sameSession(context)) return;
+      this.dialogProbe = null;
+      const next = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
+      if (!next || (this.answeredDialogFp && next.fingerprint !== this.answeredDialogFp)) {
+        this.answeredDialogFp = null;
+      }
+      if (JSON.stringify(this.screenDialog) !== JSON.stringify(next)) {
+        this.screenDialog = next;
+        this.askKey = null;
+        this.renderQuestion();
+      }
+    }, () => {
+      if (this.dialogProbe === ctl) this.dialogProbe = null;
+    });
+  }
+  refreshTerminalCardAfterDialog(context) {
+    bus.emit('agents-changed');
+    const syncUnmanaged = () => {
+      if (this.disposed || !this.sameSession(context) || this.p?.agent || typeof this.api?.terminal !== 'function') return;
+      Promise.resolve(this.api.terminal(this.p.id)).then((res) => {
+        const info = res?.data || res;
+        if (this.disposed || !this.sameSession(context) || !info || typeof info !== 'object') return;
+        if (this.p?.info) this.p.info = { ...this.p.info, ...info };
+        this.dialogProbeKey = '';
+        this.askKey = null;
+        this.renderQuestion();
+        bus.emit('agents');
+      }, () => {});
+    };
+    syncUnmanaged();
+    if (this.dialogRefreshTimer) clearTimeout(this.dialogRefreshTimer);
+    this.dialogRefreshTimer = setTimeout(() => {
+      this.dialogRefreshTimer = null;
+      syncUnmanaged();
+    }, 260);
+  }
+  appendScreenDialogButtons(block, menu, canEsc, goLabel) {
+    const fp = menu.fingerprint;
+    const answered = fp && this.answeredDialogFp === fp;
+    if (answered) {
+      block.append(h('p', { dataset: { askRole: 'status' } }, '已确认 · 等待 Claude 继续…'));
+      block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, goLabel));
+      return;
+    }
+    const context = this.sessionContext();
+    const buttons = [];
+    let busy = false;
+    const setBusy = (v) => { busy = v; for (const b of buttons) b.disabled = v; };
+    const choose = async (index, label) => {
+      if (busy || !this.sameSession(context)) return;
+      setBusy(true);
+      try {
+        const res = await this.api.answerTerminalDialog(this.p.id, {
+          ...(this.identity ? { target: this.identity } : {}),
+          fingerprint: fp,
+          index,
+          label,
+        }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
+        if (!this.sameSession(context)) return;
+        if (!res?.sent) throw new Error('终端未确认该选项，请检查终端');
+        this.answeredDialogFp = fp;
+        this.askKey = null;
+        this.renderQuestion();
+        this.refreshTerminalCardAfterDialog(context);
+        this.poll();
+      } catch (e) {
+        if (!this.sameSession(context)) return;
+        this.notice.textContent = `确认未发送：${e?.message || e}`;
+        this.dialogProbeKey = '';
+        this.syncScreenDialogProbe(this.currentCard(), this.currentCard()?.ask || null);
+        setBusy(false);
+      }
+    };
+    menu.options.forEach((label, idx) => {
+      const tone = this.optionTone(label, idx);
+      const btn = h('button.btn.sm' + (tone === 'affirm' ? '.primary' : ''), {
+        type: 'button',
+        dataset: { askRole: 'opt', ...(tone ? { tone } : {}) },
+        onclick: () => choose(idx, label),
+      }, label);
+      buttons.push(btn);
+      block.append(btn);
+    });
+    if (canEsc) {
+      const escBtn = h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消');
+      buttons.push(escBtn);
+      block.append(escBtn);
+    }
+    block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, goLabel));
+  }
+  isPlainTextAsk(card = this.currentCard()) {
+    if (this.p?.agent?.run || !card?.ask || card.ask.kind !== 'question') return false;
+    if (card.ask.plainText === true) return true;
+    if (card.ask.plainText === false) return false;
+    return !card.ask.questionID && !(Array.isArray(card.ask.options) && card.ask.options.length);
   }
   renderQuestion() {
     this.syncRun();
@@ -3098,22 +4120,35 @@ export class AgentChat {
     this.renderModel(card);
     this.renderRun(card);
     this.updateDeliveryControls(card);
-    const waiting = card?.state === 'waiting';
-    const ask = waiting ? card.ask : null;
+    const waiting = card?.state === 'waiting' && (!this.isDead() || card.ask?.kind !== 'permission');
+    const rawAsk = waiting ? card.ask : null;
+    this.syncScreenDialogProbe(card, rawAsk);
+    const screenMenu = waiting && !this.isDead() ? this.screenDialog : null;
+    const plainTextAsk = waiting && !screenMenu && this.isPlainTextAsk(card);
+    const ask = plainTextAsk ? null : rawAsk;
     if (!ask) {
-      if (waiting && !this.isDead()) {
-        const activity = card.activity || '终端中存在待确认的弹窗或提示，回答或关闭后将继续运行。';
+      if (waiting && !plainTextAsk && !this.isDead()) {
+        const activity = screenMenu?.prompt || card.activity || '终端中存在待确认的弹窗或提示，回答或关闭后将继续运行。';
         const canEsc = typeof this.api?.cancelTerminalDialog === 'function';
-        const key = JSON.stringify(['waiting-fallback', this.identityKey, this.p.agent?.run || '', activity, canEsc]);
+        const key = JSON.stringify(['waiting-fallback', this.identityKey, this.p.agent?.run || '', activity, canEsc, screenMenu, this.answeredDialogFp || '']);
         if (key === this.askKey) return;
         this.askKey = key;
         this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
+        if (screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
+          const block = h('div.chat-question', { dataset: { kind: 'screen-dialog' } },
+            h('b', '等你确认'),
+            screenMenu.detail ? h('pre.chat-ask-detail', screenMenu.detail) : null,
+            h('p', { dataset: { askRole: 'prompt' } }, activity));
+          this.appendScreenDialogButtons(block, screenMenu, canEsc, '去终端查看');
+          this.cards.replaceChildren(block);
+          return;
+        }
         this.cards.replaceChildren(
           h('div.chat-question', { dataset: { kind: 'waiting-fallback' } },
             h('b', 'Agent 正在终端等待确认'),
-            h('p', activity),
-            canEsc ? h('button.btn.sm', { type: 'button', onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消') : null,
-            h('button.btn.sm.primary', { type: 'button', onclick: () => this.setActive(false, true) }, '去终端查看'),
+            h('p', { dataset: { askRole: 'prompt' } }, activity),
+            canEsc ? h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消') : null,
+            h('button.btn.sm.primary', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, '去终端查看'),
           ),
         );
         return;
@@ -3129,42 +4164,60 @@ export class AgentChat {
         this.cards.replaceChildren(
           h('div.chat-question.chat-error-card', { dataset: { kind: 'error' } },
             h('b', '上一轮出错已停止'),
-            h('p', errText),
+            h('p', { dataset: { askRole: 'prompt' } }, errText),
             canResume ? h('button.btn.sm.primary', {
               type: 'button',
               disabled: !!this.resumingError,
               onclick: () => this.resumeErroredRun(card),
             }, '续跑') : null,
-            h('button.btn.sm', { type: 'button', onclick: () => this.setActive(false, true) }, '去终端查看'),
+            h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, '去终端查看'),
           ),
         );
         return;
       }
-      if (this.askKey === 'empty') return;
+      if (this.askKey === 'empty') {
+        if (plainTextAsk) this.syncGhostSuggestionProbe?.(card);
+        return;
+      }
       this.askKey = 'empty';
       this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
       if (this.cards.children?.length) this.cards.replaceChildren();
+      if (plainTextAsk) this.syncGhostSuggestionProbe?.(card);
       return;
     }
-    const answered = ask?.questionID && ask.questionID === this.answeredQuestion;
+    const answered = ask?.questionID && (ask.questionID === this.answeredQuestion || ask.questionID === this.answeredReviewID);
     const unknown = ask?.questionID && ask.questionID === this.unknownQuestion;
-    const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered, unknown]);
+    const key = JSON.stringify([this.identityKey, this.p.agent?.run, ask, answered, unknown, screenMenu, this.answeredDialogFp || '']);
     if (key === this.askKey) return;
     this.askKey = key;
     this.unbindQuestionIme?.(); this.unbindQuestionIme = null;
     this.cards.replaceChildren();
     const unknownMsg = typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话';
     const labels = askLabels(ask), choices = askChoices(ask);
-    const block = h('div.chat-question', h('b', labels.title), h('p', ask.text || '问题内容见终端'));
+    if (((ask.kind === 'permission' && !ask.plan) || !this.p?.agent?.run) && screenMenu && typeof this.api?.answerTerminalDialog === 'function') {
+      const canEsc = typeof this.api?.cancelTerminalDialog === 'function';
+      const promptText = screenMenu.prompt || ask.text || '需要确认后继续执行';
+      const detailText = screenMenu.detail || (ask.text && screenMenu.prompt && ask.text !== screenMenu.prompt ? ask.text : '');
+      const block = h('div.chat-question', { dataset: { kind: ask.kind === 'permission' ? 'permission-dialog' : 'screen-dialog' } },
+        h('b', labels.title),
+        detailText ? h('pre.chat-ask-detail', detailText) : null,
+        h('p', { dataset: { askRole: 'prompt' } }, promptText));
+      this.appendScreenDialogButtons(block, screenMenu, canEsc, labels.go);
+      this.cards.append(block);
+      return;
+    }
+    const block = h('div.chat-question',
+      h('b', labels.title, choices.step ? h('span.chat-ask-step', choices.step) : null),
+      h('p', { dataset: { askRole: 'prompt' } }, ask.text || '问题内容见终端'));
     const run = this.p.agent?.run;
-    if (answered) block.append(h('p', '已回答 · 等待 Agent 更新'));
-    else if (unknown) block.append(h('p', unknownMsg));
+    if (answered) block.append(h('p', { dataset: { askRole: 'status' } }, '已回答 · 等待 Agent 更新'));
+    else if (unknown) block.append(h('p', { dataset: { askRole: 'status' } }, unknownMsg));
     if (run && ask.questionID && !choices.note && !answered && !unknown) {
       const context = this.sessionContext();
       const current = () => this.sameSession(context) && this.askKey === key && this.p.agent?.run === run;
       const buttons = [];
       let answering = false;
-      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…' });
+      const free = h('input.text', { 'aria-label': '回复这个问题', placeholder: '其他回答…', dataset: { askRole: 'input' } });
       const setBusy = (busy) => {
         answering = busy;
         for (const b of buttons) b.disabled = busy;
@@ -3187,10 +4240,14 @@ export class AgentChat {
           if (!current()) return;
           if (receipt?.status !== 'sent' || receipt.id !== ask.questionID) throw new Error('回复状态未知，请到终端查看');
           this.answeredQuestion = ask.questionID;
+          this.answeredReviewID = receipt.submittedID || null;
           questionAnswered(run, ask.questionID, context.hostID);
+          if (receipt.submittedID) questionAnswered(run, receipt.submittedID, context.hostID);
           this.askKey = null; this.renderQuestion();
+          this.refreshTerminalCardAfterDialog(context);
         } catch (e) {
           if (!current()) return;
+          if (e?.status === 409) bus.emit('agents-changed');
           if (e?.notSent || (!dispatched && !e?.mayHaveBeenDelivered)) {
             this.notice.textContent = `回答未发送：${e.message}`;
             setBusy(false);
@@ -3201,25 +4258,34 @@ export class AgentChat {
           }
         }
       };
-      for (const o of choices.options) {
-        const optBtn = h('button.btn.sm', { type: 'button', title: o.note || '', onclick: () => answer(o.label) }, o.label);
+      choices.options.forEach((o, idx) => {
+        const tone = this.optionTone(o.label, idx);
+        const optBtn = h('button.btn.sm' + (tone === 'affirm' && choices.options.length === 1 ? '.primary' : ''), {
+          type: 'button',
+          title: o.note || '',
+          dataset: { askRole: 'opt', ...(tone ? { tone } : {}), ...(o.note ? { note: o.note } : {}) },
+          onclick: () => answer(o.label),
+        }, o.label);
         buttons.push(optBtn);
         block.append(optBtn);
-      }
-      const reply = h('button.btn.sm', { type: 'button', onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
-      buttons.push(reply);
-      const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
-      free.addEventListener('keydown', (e) => {
-        if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
       });
-      block.append(free, reply);
+      const reviewConfirmOnly = choices.options.length === 1 && choices.options[0].label === '提交答案';
+      if (!reviewConfirmOnly) {
+        const reply = h('button.btn.sm', { type: 'button', dataset: { askRole: 'reply' }, onclick: () => { if (free.value.trim()) answer(free.value); } }, '回复');
+        buttons.push(reply);
+        const ime = createImeGuard(); this.unbindQuestionIme = bindImeGuard(free, ime);
+        free.addEventListener('keydown', (e) => {
+          if (ime.ownsKeyDown(e)) { e.stopPropagation(); return; }
+          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); reply.click(); }
+        });
+        block.append(free, reply);
+      }
     }
-    if (choices.note) block.append(h('p', choices.note));
+    if (choices.note) block.append(h('p', { dataset: { askRole: 'note' } }, choices.note));
     if (ask.terminalOnly && typeof this.api?.cancelTerminalDialog === 'function') {
-      block.append(h('button.btn.sm', { type: 'button', onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消'));
+      block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'esc' }, onclick: () => this.cancelTerminalDialog() }, '发 Esc 取消'));
     }
-    block.append(h('button.btn.sm', { type: 'button', onclick: () => this.setActive(false, true) }, labels.go));
+    block.append(h('button.btn.sm', { type: 'button', dataset: { askRole: 'term' }, onclick: () => this.setActive(false, true) }, labels.go));
     this.cards.append(block);
   }
   async resumeErroredRun(card) {
@@ -3266,17 +4332,37 @@ export class AgentChat {
       && owner && !owner.run && card.engine === identity.engine && card.session.engine === identity.engine
       && card.session.id === identity.session && this.source && card.session.source === this.source
       && ['engine', 'session', 'pid', 'start', 'started'].every(key => owner[key] === identity[key]);
-    const observed = (launch && card.id === identity.session || manual) ? card?.usage?.model : '';
+    const bound = launch && card.id === identity.session || manual;
+    const observed = bound ? card?.usage?.model : '';
+    const effort = bound ? card.effort || '' : '';
     const selected = (launch || launchUnbound) ? card?.modelSelection : '';
     const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
-    const modelKey = `${observed || ''}\0${selected || ''}`;
+    const permission = (bound || launchUnbound) && card.permission || '';
+    const modelKey = `${observed || ''}\0${selected || ''}\0${effort}\0${permission}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
-    const label = `模型：${observed || 'CLI 尚未报告'}${selected && selected !== observed ? ` · 启动选择 ${selected}` : ''}`;
-    if (this.modelLabel) this.modelLabel.textContent = label;
-    else this.modelBtn.textContent = label;
-    this.modelBtn.title = `CLI 最近报告的模型${observed ? '：' + observed : '尚未读取到'}${selected ? `；启动选择：${selected}` : ''}；点击选择后续请求的模型`;
+    const model = observed || (selected ? `预选 ${selected}` : '选择模型');
+    (this.modelLabel || this.modelBtn).textContent = model;
+    if (this.effortBtn) {
+      const badge = typeof resolveEffortBadge === 'function' ? resolveEffortBadge(effort, this.currentEngine()) : (effort ? { label: EFFORT_LABELS[effort] || effort, tone: effort === 'xhigh' || effort === 'max' ? 'ultra' : 'standard', title: `当前推理强度 · ${effort}`, ariaLabel: `推理强度 · ${EFFORT_LABELS[effort] || effort}` } : null);
+      this.effortBtn.hidden = !badge;
+      this.effortLabel.textContent = badge ? badge.label : '';
+      this.effortBtn.title = badge ? badge.title : '';
+      this.effortBtn.setAttribute('aria-label', badge ? badge.ariaLabel : '推理强度');
+      if (this.effortBtn.dataset) {
+        if (badge?.tone) this.effortBtn.dataset.tone = badge.tone;
+        else delete this.effortBtn.dataset.tone;
+      }
+      const access = permission && permissionMark(card, true);
+      this.access.hidden = !access;
+      this.accessLabel.textContent = access?.text || '';
+      this.access.title = access?.title || '';
+      this.access.setAttribute('aria-label', access ? `启动权限 · ${access.text}` : '启动权限');
+      this.access.dataset.level = permission;
+    }
+    const report = observed ? `最近使用 ${observed}` : 'CLI 尚未报告当前模型';
+    this.modelBtn.title = [report, effort && `推理强度 ${effort}`, selected && `启动选择 ${selected}`, '切换后续请求的模型'].filter(Boolean).join(' · ');
     this.modelBtn.setAttribute('aria-label', this.modelBtn.title);
   }
   async changeModel(retry = null, opts = null) {
@@ -3344,7 +4430,7 @@ export class AgentChat {
       return this.send(when);
     }
     const hasLiveQueueOrHeld = (card?.queued || 0) > 0
-      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queueItemActions(it).readonly) || this.queueView.hold));
+      || !!(this.queueView && ((this.queueView.items || []).some((it) => !queuedActions(it).readonly) || this.queueView.hold));
     if (state === 'error' || hasLiveQueueOrHeld) return this.send('now');
     return this.send('auto');
   }
@@ -3474,20 +4560,40 @@ export class AgentChat {
     if (!this.pending.includes(pending)) this.pending.push(pending);
     this.renderPending();
     const wasHistory = this.mode === 'history';
-    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.saveDraft();
-    if (!wasHistory) { this.userScrollAwayUntil = 0; this.stuck = true; this.bottom(); }
+    // Receipts can be dismissed or capped while the native boundary read is
+    // pending. Model switching and ghost-suggestion suppression must see the
+    // actual in-flight delivery BEFORE renderAttachments() -> updateComposer() runs.
+    const sending = this.sending ||= new Set();
+    sending.add(pending);
+    const curGhostStint = this.ghostStintKey || this.computeGhostStintKey(card);
+    if (curGhostStint) this.ghostConsumedKey = curGhostStint;
+    this.ghostSuggestion = '';
+    this.cancelGhostProbe({ clearState: false });
+    this.draftCaret = null; this.input.value = ''; this.attachments = []; this.renderAttachments(); this.resizeInput(); this.syncGhostOverlay(); this.saveDraft();
+    if (!wasHistory) { this.userScrollUntil = 0; this.userScrollAwayUntil = 0; this.pendingScrollRestore = null; this.stuck = true; this.bottom(); }
     this.focus();
     // Input remains editable during delivery. A failing older request restores
     // its text only if no newer draft/send has taken its place.
+    const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+    let heldBehindLocalQueue = false;
     let result, dispatched = false;
     let boundarySessionChanged = false;
     let boundaryDead = false;
-    // Receipts can be dismissed or capped while the native boundary read is
-    // pending. Model switching must still see the actual in-flight delivery.
-    const sending = this.sending ||= new Set();
-    sending.add(pending);
     try {
-      const runForSend = identity?.run || unbound?.run || this.p?.agent?.run || '';
+      // A clean quote names a location on disk. Reject a stale range
+      // before submitting it, including after a draft or file was reopened.
+      const sources = attachments.filter(a => a.kind === 'code' && a.source);
+      if (sources.length) {
+        const revisions = new Map();
+        for (const { source: { path, revision } } of sources) {
+          if (!revisions.has(path)) {
+            const result = await this.api.sourceContent(ws, path);
+            revisions.set(path, (result.data || result).revision);
+          }
+          if (revisions.get(path) !== revision) throw new Error('引用的文件已变化，请重新选择');
+        }
+        if (!this.canRetry(pending)) throw new Error('当前会话已切换，消息未发送');
+      }
       const sendEngine = identity?.engine || unbound?.engine || this.currentEngine();
       const sendCmdWord = isSlash ? draft.split(/\s+/)[0].toLowerCase() : '';
       const isCodexClear = sendEngine === 'codex' && (sendCmdWord === '/new' || sendCmdWord === '/clear');
@@ -3506,7 +4612,9 @@ export class AgentChat {
             { notSent: true },
           );
         }
-        if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(identity)) {
+        const expectedSource = pending.context?.source || '';
+        if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(identity)
+          || (expectedSource && boundary.source && boundary.source !== expectedSource)) {
           boundarySessionChanged = true;
           throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, sessionChanged: true });
         }
@@ -3520,23 +4628,29 @@ export class AgentChat {
       } else {
         pending.boundaryOffset = 0;
       }
-      result = await deliverMessage({
-        terminal: this.p.id,
-        run: runForSend || undefined,
-        hostID,
-        ...(identity ? { target: identity } : {}),
-        text,
-        ...(images.length ? { images } : {}),
-        submit: true,
-        source: 'chat',
-        when: mode,
-        focus: false,
-        notify: false,
-        attempt: pending.id,
-        waitLink: LINK_WAIT_MS,
-        valid: () => this.canRetry(pending),
-        onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
-      });
+      heldBehindLocalQueue = !runForSend
+        && sendEngine === 'claude'
+        && !this.supportsTerminalSuggestion()
+        && (!!this.localQueueDispatching || this.pending.slice(0, this.pending.indexOf(pending)).some((it) => it?.kind === 'local-queued' && this.canRetry(it)));
+      result = heldBehindLocalQueue
+        ? { ok: false, notSent: true, code: 'guard', error: '终端输入框里有你还没发出的内容，消息没有发送' }
+        : await deliverMessage({
+          terminal: this.p.id,
+          run: runForSend || undefined,
+          hostID,
+          ...(identity ? { target: identity } : {}),
+          text,
+          ...(images.length ? { images } : {}),
+          submit: true,
+          source: 'chat',
+          when: mode,
+          focus: false,
+          notify: false,
+          attempt: pending.id,
+          waitLink: LINK_WAIT_MS,
+          valid: () => this.canRetry(pending),
+          onDispatch: () => { dispatched = true; pending.dispatched = true; if (runForSend) this.cancelQueueRead(); },
+        });
     } catch (e) {
       result = dispatched && !e.notSent
         ? { ok: true, unknown: true }
@@ -3578,8 +4692,8 @@ export class AgentChat {
           this.cancelQueueRead();
           this.applyQueueView(result.queue, { syncBadge: true });
         }
-        const statusNote = result.note
-          || (result.queued && result.queue?.hold ? `已排队：${result.queue.hold}` : '')
+        const note = result.note;
+        const statusNote = (note && note !== result.queue?.hold && note !== result.queue?.notice ? note : '')
           || (pending.unknown ? (typeof UNKNOWN_DELIVERY_MESSAGE === 'string' ? UNKNOWN_DELIVERY_MESSAGE : '接收结果未知 · 请查看原会话') : '')
           || (result.pasted ? '已粘贴进终端输入框但未按回车，请到终端查看' : '');
         if (statusNote) this.notice.textContent = statusNote;
@@ -3624,31 +4738,64 @@ export class AgentChat {
         if (!boundaryDead && this.canPoll()) this.schedulePoll(0);
         return;
       }
-      pending.kind = 'failed';
-      pending.failed = result.error || '发送未完成，请检查终端';
-      if (result.code === 'dialog' || result.code === 'dialog_enter') {
-        this.showTerminalDialogCard?.({ message: result.error || '终端当前存在待确认的对话框，本次消息未发送。' });
-      }
-      // Only the latest send may restore this slot, even if its receipt was
-      // removed. A complete user draft saved during delivery still wins.
-      if (!draftSend.supersededBy && !draftSend.edited) {
-        const drafts = loadDrafts(store, draftStoreKey), hasNewDraft = drafts.has(draftID);
-        if (savedDraft && !hasNewDraft) setDraft(drafts, store, draftStoreKey, draftID, savedDraft, savedDraft.at);
-        if (!hasNewDraft && this.canRetry(pending) && this.draftID === draftID && !this.input.value && !this.attachments.length) {
-          this.retryIntent = pending;
-          this.draftCaret = null; this.input.value = draft; this.attachments = attachments; this.renderAttachments(); this.resizeInput();
-          this.saveDraft();
-          this.notice.textContent = result.error
-            ? `${result.error}；原消息已放回输入框，直接发送重试，编辑后作为新消息发送`
-            : '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
+      const sendEngineNow = identity?.engine || unbound?.engine || this.currentEngine();
+      const errMsg = typeof normalizeDeliveryError === 'function'
+        ? normalizeDeliveryError(result.error || '', 'chat')
+        : String(result.error || '').replaceAll('常用命令没有发送', '消息没有发送');
+      const canHoldLegacyQueued = !runForSend
+        && sendEngineNow === 'claude'
+        && !this.supportsTerminalSuggestion()
+        && result.notSent
+        && result.code === 'guard'
+        && (heldBehindLocalQueue || (
+          this.currentCard()?.state === 'working'
+          && /终端输入框里有你还没发出的内容/.test(errMsg)
+          && this.hasEarlierInFlightUnmanaged(pending)
+        ));
+      if (canHoldLegacyQueued) {
+        pending.notSent = false;
+        pending.unknown = false;
+        delete pending.failed;
+        pending.kind = 'local-queued';
+        pending.localQueuePayload = { text, images: [...images], identity, hostID };
+        pending.status = '已排队 · 等待上一条消息处理后自动发送';
+        if (this.canRetry(pending)) {
+          const owned = new Set(ownedFailures);
+          this.uploadFailures = (this.uploadFailures || []).filter((failure) => !owned.has(failure));
+          if (this.uploadReadyVersion === ownedReadyVersion) this.uploadReady = '';
+          this.notice.textContent = '上一条消息仍在终端排队中，本条已暂存，将在上一条处理后自动发送';
+        }
+      } else {
+        pending.kind = 'failed';
+        pending.code = result.code || '';
+        pending.failed = errMsg || '发送未完成，请检查终端';
+        if (result.code === 'dialog' || result.code === 'dialog_enter') {
+          this.showTerminalDialogCard?.({ message: errMsg || '终端当前存在待确认的对话框，本次消息未发送。' });
+        }
+        // Only the latest send may restore this slot, even if its receipt was
+        // removed. A complete user draft saved during delivery still wins.
+        if (!draftSend.supersededBy && !draftSend.edited) {
+          const drafts = loadDrafts(store, draftStoreKey), hasNewDraft = drafts.has(draftID);
+          if (savedDraft && !hasNewDraft) setDraft(drafts, store, draftStoreKey, draftID, savedDraft, savedDraft.at);
+          if (!hasNewDraft && this.canRetry(pending) && this.draftID === draftID && !this.input.value && !this.attachments.length) {
+            this.retryIntent = pending;
+            this.draftCaret = null; this.input.value = draft; this.attachments = attachments; this.renderAttachments(); this.resizeInput();
+            this.saveDraft();
+            this.notice.textContent = errMsg
+              ? `${errMsg}；原消息已放回输入框，直接发送重试，编辑后作为新消息发送`
+              : '原消息已放回输入框；直接发送重试，编辑后作为新消息发送';
+          }
         }
       }
     }
     this.reconcilePending(this.windowPage?.items);
     this.renderPending();
+    if (pending.kind === 'local-queued') void this.flushLocalQueuedUnmanaged();
     if (wasHistory) {
-      if (result.ok && this.canRetry(pending)) {
+      if ((result.ok || pending.kind === 'local-queued') && this.canRetry(pending)) {
+        this.userScrollUntil = 0;
         this.userScrollAwayUntil = 0;
+        this.pendingScrollRestore = null;
         if (this.windowPage?.later) {
           this.stuck = true;
           void this.load('latest');
@@ -3665,7 +4812,8 @@ export class AgentChat {
   renderBackgroundStatus(card = this.currentCard()) {
     if (!this.bgStatus || typeof backgroundActivitySummary !== 'function') return;
     const dead = this.isDead() || !!this.p?.exited;
-    const summary = dead ? null : backgroundActivitySummary(card);
+    this.delegations?.sync(card);
+    const summary = dead ? null : backgroundActivitySummary(card, !!this.delegations && !!this.p.agent?.run);
     const run = this.p?.agent?.run || '';
     let actionKind = '';
     let actionLabel = '';
@@ -3761,23 +4909,42 @@ export class AgentChat {
   }
   renderRun(card) {
     this.renderBackgroundStatus?.(card);
+    this.delegations?.tick();
     const working = card?.state === 'working';
     const compacting = !!card?.compacting;
     const busy = working || compacting;
+    const turnRunning = processTurnRunning(card);
+    if (this.mode === 'latest') {
+      for (const proc of this.latestProcessNodes || []) {
+        proc._procSetLive?.(true);
+        proc._procSetTurnRunning?.(proc._procIsLast ? turnRunning : (turnRunning === false ? false : null));
+        proc._procTick?.();
+      }
+    } else {
+      for (const proc of this.latestProcessNodes || []) {
+        proc._procSetLive?.(false);
+      }
+    }
     const restore = !busy && (this.stopFocus || (typeof this.holdControlFocus === 'function' ? this.holdControlFocus(this.stopBtn) : null));
     if (!busy) {
-      this.stopRunTick?.();
+      this.syncRunTick?.(!!this.delegations?.timing);
       if (!this.runStatus.hidden) this.runStatus.hidden = true;
+      this.syncStopControl();
       if (this.sendBtn.title !== '发送消息 · Enter') this.sendBtn.title = '发送消息 · Enter';
       this.stopFocus = null; restore?.(this.input); return;
     }
-    this.runStatus.hidden = false;
+    if (this.runStatus.hidden) {
+      this.runStatus.hidden = false;
+      this.syncStopControl();
+    }
     const unmanaged = !this.p?.agent?.run && !this.identity?.run;
-    this.sendBtn.title = unmanaged
+    const title = unmanaged
       ? '手动启动的 CLI 不支持排队；仅在终端停在空输入框时直接写入，否则发送会被拒绝'
       : '发送消息 · 运行时由现有投递规则处理';
+    if (this.sendBtn.title !== title) this.sendBtn.title = title;
     const proj = this.projection();
     if (compacting) {
+      if (this.runTime) this.runTime.textContent = '';
       const since = card.compactingAt || '';
       const elapsed = since ? chatElapsed(since) : '';
       this.runText.textContent = elapsed && elapsed !== '计时中'
@@ -3796,9 +4963,9 @@ export class AgentChat {
           if (it.kind === 'reads') {
             for (let j = it.children.length - 1; j >= 0; j--) {
               const sub = it.children[j];
-              if (sub.type === 'tool' && !sub.done) { label = sub.label || ''; break outer; }
+              if (sub.type === 'tool' && sub.kind !== 'user-notice' && !sub.done) { label = sub.label || ''; break outer; }
             }
-          } else if (it.type === 'tool' && !it.done) {
+          } else if (it.type === 'tool' && it.kind !== 'user-notice' && !it.done) {
             label = it.label || '';
             break;
           }
@@ -3806,7 +4973,12 @@ export class AgentChat {
       }
       proj.activeToolLabel = label;
     }
-    this.runText.textContent = `正在运行 · 已用时 ${chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt)} · ${proj.activeToolLabel || '正在回复'}`;
+    const action = (this.mode !== 'history' && proj.activeToolLabel) || card.activity || (this.sessionMode ? '正在工作…' : '正在回复');
+    if (this.runText.textContent !== action) this.runText.textContent = action;
+    if (this.runTime) {
+      const time = chatElapsed(card.stateStartedAt || proj.lastUser?.at || card.stateAt);
+      if (this.runTime.textContent !== time) this.runTime.textContent = time;
+    }
     this.syncRunTick?.(true);
   }
   stopRunTick() {
@@ -3834,15 +5006,22 @@ export class AgentChat {
     const targetRun = this.identity?.run || this.unboundWritable?.run || '';
     if ((!this.identity && !targetRun) || this.stopBtn.disabled) return;
     const context = this.sessionContext();
+    const seq = this.interruptSeq = (this.interruptSeq || 0) + 1;
     this.stopBtn.disabled = true;
+    if (this.stopAction) this.stopAction.disabled = true;
     try {
       const res = targetRun ? await this.api.interruptAgent(targetRun) : await this.api.interruptTerminal(this.p.id, context.identity);
-      if (!this.sameSession(context)) return;
+      if (this.interruptSeq !== seq || !this.sameSession(context)) return;
       this.notice.textContent = res.sent ? res.stopped ? '已打断' : '已发送打断，请等待 CLI 停下' : '这一轮已停止';
       bus.emit('agents-changed');
     } catch (e) {
-      if (this.sameSession(context)) { this.stopFocus?.(); this.stopFocus = null; this.notice.textContent = `打断失败：${e.message}`; }
-    } finally { if (this.sameSession(context)) this.stopBtn.disabled = false; }
+      if (this.interruptSeq === seq && this.sameSession(context)) { this.stopFocus?.(); this.stopFocus = null; this.notice.textContent = `打断失败：${e.message}`; }
+    } finally {
+      if (!this.disposed && this.interruptSeq === seq && this.sameSession(context)) {
+        this.stopBtn.disabled = false;
+        if (this.stopAction) this.stopAction.disabled = false;
+      }
+    }
   }
   cancelQueueRead() {
     this.queueController?.abort();
@@ -3855,9 +5034,10 @@ export class AgentChat {
     return (this.pending || []).some((it) => (it.kind === 'queued' || it.kind === 'pasted') && !!it.queueItemId && this.canRetry(it));
   }
   async syncQueue({ force = false } = {}) {
-    if (this.disposed || !this.canRender()) return;
+    if (this.disposed) return;
     const run = this.p?.agent?.run || '';
     if (!run || typeof this.api?.queue !== 'function') return;
+    if (!this.canRender()) return;
     const card = this.currentCard();
     const need = force
       || (card?.queued || 0) > 0
@@ -3982,8 +5162,9 @@ export class AgentChat {
     const run = this.p?.agent?.run || '';
     const items = Array.isArray(v?.items) ? v.items : [];
     const later = Array.isArray(v?.later) ? v.later : [];
-    const pendingItems = items.filter((it) => !queueItemActions(it).readonly);
-    const unknownItems = items.filter((it) => isQueueItemUnknown(it));
+    const pendingItems = items.filter((it) => !queuedActions(it).readonly);
+    const sendable = pendingItems.filter((it) => !queuedActions(it).detached).length;
+    const unknownItems = items.filter(isQueueItemUnknown);
     if (!run || !v || (!pendingItems.length && !later.length && !unknownItems.length)) {
       if (!this.queuePanel.hidden) this.queuePanel.hidden = true;
       if (this.queueRenderKey !== '') {
@@ -3997,48 +5178,54 @@ export class AgentChat {
       : (v.state === 'waiting' ? 'Agent 正在等你回答，请先回答或改为排队' : '');
     const unknownBlocked = unknownItems.length ? '有接收结果未知的记录，请查看原会话；不会再次发送' : '';
     const blocked = waitingBlocked || unknownBlocked;
-    const totalPending = pendingItems.length + later.length;
-    const reason = v.hold || v.notice || (pendingItems.length ? '待本轮完成后按顺序送达' : '');
+    const totalPending = sendable + later.length;
+    const saved = pendingItems.length - sendable;
+    // Routine waits fit on the message itself. Preserve any specific hold
+    // (permission, draft, disconnection, handoff…) and its recovery actions.
+    const waiting = v.hold === 'Agent 在等你回答，回答后它继续工作，完成后再送达';
+    const busy = v.hold === 'Agent 正在工作，完成后按顺序送达';
+    const reason = (!busy && !waiting && v.hold) || v.notice || '';
+    const ordinary = !reason && !v.ended && !saved && !unknownItems.length && !later.length
+      && pendingItems.every(it => !it.parked && !it.pasted);
+    const single = ordinary && pendingItems.length === 1;
+    const waitLabel = waiting || waitingBlocked ? '待你回答' : busy || v.state === 'working' ? '本轮结束后发送' : '等待发送';
     const key = JSON.stringify({
       run, state: v.state || '', ended: !!v.ended, hold: v.hold || '', notice: v.notice || '',
       blocked, acting: !!this.queueActing, expanded: !!this.queueExpanded,
       hasDetail: typeof chatQueueActions?.openQueue === 'function',
       canResume: typeof chatQueueActions?.resumeRun === 'function',
-      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted]),
+      pending: pendingItems.map((it) => [it.id, it.text, it.images?.length || 0, it.source, !!it.parked, !!it.pasted, !!it.target]),
       later: later.map((it) => [it.id, it.text, it.images?.length || 0, it.not_before, it.source]),
       unknown: unknownItems.map((it) => [it.id, it.text, it.images?.length || 0, !!it.native, it.native?.state || '', it.deliveryUnknown || '']),
     });
     if (key === this.queueRenderKey && !this.queuePanel.hidden) return;
     this.queueRenderKey = key;
-    const summaryText = totalPending > 0 ? `排队 ${totalPending} 条` : `接收状态未知 ${unknownItems.length} 条`;
-    const headActs = h('div.chat-queue-head-acts',
-      v.ended && (pendingItems.length > 0 || later.length > 0) ? h('button.btn.sm.primary.chat-queue-resume', {
+    const summaryText = [totalPending && `排队 ${totalPending} 条`, saved && `原会话 ${saved} 条`,
+      unknownItems.length && `接收状态未知 ${unknownItems.length} 条`].filter(Boolean).join(' · ');
+    const openDetails = typeof chatQueueActions?.openQueue === 'function'
+      ? () => chatQueueActions.openQueue(run, { hostID: this.p.hostID }) : null;
+    const headActs = !single && h('div.chat-queue-head-acts',
+      v.ended && totalPending > 0 ? h('button.btn.sm.primary.chat-queue-resume', {
         type: 'button',
         onclick: () => this.resumeOrRestart(),
       }, '续接并送达') : null,
-      (v.hold || v.notice || v.ended || unknownItems.length > 0) ? h('button.btn.sm.chat-queue-terminal', {
+      (reason || v.ended || unknownItems.length > 0) ? h('button.btn.sm.chat-queue-terminal', {
         type: 'button',
         onclick: () => this.setActive(false, true),
       }, '去终端查看') : null,
-      pendingItems.length > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
+      sendable > 1 && !v.ended ? h('button.btn.sm.chat-queue-flush', {
         type: 'button',
         disabled: !!blocked || !!this.queueActing,
         title: blocked || '按顺序立即发送全部排队消息',
         onclick: () => this.runQueueAction(() => this.api.flushQueue(run), '已发送'),
       }, '全部立即发送') : null,
-      typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
-        type: 'button',
-        onclick: () => chatQueueActions.openQueue(run, { hostID: this.p.hostID }),
+      openDetails ? h('button.btn.sm.chat-queue-detail', {
+        type: 'button', onclick: openDetails,
       }, '队列详情') : null);
-    const head = h('div.chat-queue-head',
+    const head = !single && h('div.chat-queue-head',
       h('span.chat-queue-title', summaryText),
       headActs);
     const holdBar = reason ? h('div.chat-queue-hold', { role: 'status' }, reason) : null;
-    const imageFallback = (it) => (it?.images?.length > 1 ? `[${it.images.length} 张图片]` : it?.images?.length === 1 ? '[图片]' : '');
-    const previewOf = (it) => {
-      const p = typeof preview === 'function' ? preview(it?.text, 120) : String(it?.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      return p || imageFallback(it);
-    };
     const srcOf = (source) => (typeof sourceLabel === 'function' ? sourceLabel(source) : source || '');
     const rowModels = [
       ...pendingItems.map((it) => ({ kind: 'pending', it })),
@@ -4049,35 +5236,38 @@ export class AgentChat {
     const shownModels = folded ? rowModels.slice(0, 3) : rowModels;
     const rows = shownModels.map(({ kind, it }) => {
       if (kind === 'pending') {
-        const act = queueItemActions(it);
+        const act = queuedActions(it);
         const badges = [];
-        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', '会话已清空'));
-        if (it.pasted) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
+        if (it.parked) badges.push(h('span.chat-queue-badge.is-warn', act.detached ? act.mark : '会话已清空'));
+        if (it.pasted && !act.detached) badges.push(h('span.chat-queue-badge.is-warn', '待确认：已在输入框'));
         if (it.images?.length) badges.push(h('span.chat-queue-badge', `附图 ${it.images.length} 张`));
-        const src = it.source ? srcOf(it.source) : '';
+        const src = it.source && it.source !== 'chat' ? srcOf(it.source) : '';
         if (src) badges.push(h('span.chat-queue-src', src));
         return h('div.chat-queue-row', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             badges.length ? h('div.chat-queue-meta', ...badges) : null),
           h('div.chat-queue-row-acts',
-            h('button.btn.sm.chat-queue-send-now', {
+            act.detached || (ordinary && blocked) || v.ended ? null : h('button.btn.sm.chat-queue-send-now', {
               type: 'button',
-              disabled: !!blocked || !!v.ended || !!this.queueActing,
-              title: blocked || (v.ended ? 'Agent 已退出' : act.sendTitle),
+              disabled: !!blocked || !!this.queueActing,
+              title: blocked || act.sendTitle,
               onclick: () => this.runQueueAction(() => this.api.sendQueued(run, it.id), '已发送'),
-            }, act.send || '立即发送'),
+            }, single ? icon('bolt') : null, act.send || '立即发送'),
+            single ? h(openDetails ? 'button.chat-queue-state.chat-queue-detail' : 'span.chat-queue-state',
+              openDetails ? { type: 'button', title: '查看队列详情', onclick: openDetails } : {},
+              icon('clock'), h('span', h('span.chat-queue-prefix', '已排队 · '), waitLabel)) : null,
             h('button.btn.sm.chat-queue-withdraw', {
-              type: 'button',
+              type: 'button', title: '撤回排队消息', 'aria-label': '撤回排队消息',
               disabled: !!this.queueActing,
               onclick: () => this.runQueueAction(() => this.api.withdrawQueued(run, it.id), act.withdrawn || '已撤回', { isWithdraw: true }),
-            }, '撤回')));
+            }, single ? icon('x') : '撤回')));
       }
       if (kind === 'later') {
         const whenLabel = typeof laterText === 'function' ? laterText(it.not_before) : '定时发送';
         return h('div.chat-queue-row.is-later', { dataset: { id: it.id } },
           h('div.chat-queue-main',
-            h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+            h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
             h('div.chat-queue-meta', h('span.chat-queue-badge', whenLabel), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []), it.source ? h('span.chat-queue-src', srcOf(it.source)) : null)),
           h('div.chat-queue-row-acts',
             h('button.btn.sm.chat-queue-withdraw', {
@@ -4088,7 +5278,7 @@ export class AgentChat {
       }
       return h('div.chat-queue-row.is-unknown', { dataset: { id: it.id } },
         h('div.chat-queue-main',
-          h('span.chat-queue-text', { title: it.text || imageFallback(it) }, previewOf(it)),
+          h('span.chat-queue-text', { title: it.text || chatImageSummary(it) }, outgoingPreview(it)),
           h('div.chat-queue-meta', h('span.chat-queue-badge.is-warn', it.native ? '接收结果未知' : '终端接收结果未知'), ...(it.images?.length ? [h('span.chat-queue-badge', `附图 ${it.images.length} 张`)] : []))),
         h('div.chat-queue-row-acts',
           typeof chatQueueActions?.openQueue === 'function' ? h('button.btn.sm.chat-queue-detail', {
@@ -4104,7 +5294,8 @@ export class AgentChat {
       }, folded ? `还有 ${rowModels.length - 3} 条` : '收起')
       : null;
     this.queuePanel.hidden = false;
-    this.queuePanel.replaceChildren(head, ...(holdBar ? [holdBar] : []), h('div.chat-queue-rows', ...rows), ...(footer ? [footer] : []));
+    this.queuePanel.classList.toggle('is-single', single);
+    this.queuePanel.replaceChildren(...(head ? [head] : []), ...(holdBar ? [holdBar] : []), h('div.chat-queue-rows', ...rows), ...(footer ? [footer] : []));
   }
   async runQueueAction(fn, okNotice = '', { isWithdraw = false } = {}) {
     if (this.queueActing || this.disposed) return;
@@ -4354,10 +5545,7 @@ export class AgentChat {
           focusEditInput = editInput;
           return chipEl;
         }
-        const excerptOneLine = String(a.excerpt || '').replace(/\s+/g, ' ').trim();
-        const excerptSnippet = excerptOneLine.length > 80 ? excerptOneLine.slice(0, 79) + '…' : excerptOneLine;
-        const noteOneLine = String(a.comment || '').replace(/\s+/g, ' ').trim();
-        const noteSnippet = noteOneLine.length > 60 ? noteOneLine.slice(0, 59) + '…' : noteOneLine;
+        const { excerptSnippet, noteSnippet } = commentPreviewParts(a.excerpt, a.comment);
         const summary = noteSnippet || excerptSnippet || a.label || '';
         const copyKids = noteSnippet
           ? [h('span.chat-comment-note', noteSnippet), ...(excerptSnippet ? [h('span.chat-comment-excerpt', `「${excerptSnippet}」`)] : [])]
@@ -4388,7 +5576,7 @@ export class AgentChat {
         }, icon('x')));
       }
       return h('span.chat-attachment', { title: a.title || a.text },
-        icon('file'), h('span', a.label), h('button', {
+        icon(a.kind === 'code' ? 'code' : 'file'), h('span', a.label), h('button', {
           type: 'button',
           'aria-label': `移除${a.kind === 'message' ? '引用' : '附件'} ${a.label}`,
           onmousedown: (e) => { if (this.editingComment) e.preventDefault(); },
@@ -4405,6 +5593,7 @@ export class AgentChat {
   }
   bindAttachments() {
     this.input.addEventListener('paste', (e) => {
+      if (this.disposed || this.isDead() || this.waiting || this.input?.disabled) return;
       const files = [...(e.clipboardData?.files || [])], text = e.clipboardData?.getData('text/plain') || '';
       const hint = pasteImageHint(files.map((f) => f.type), !!text);
       if (hint) { e.preventDefault(); this.notice.textContent = '图片支持 PNG、JPEG、GIF、WebP；请先转换格式'; return; }
@@ -4416,18 +5605,31 @@ export class AgentChat {
       this.addFiles(pick.images, unsupportedImagesText(pick.unsupported));
     });
     const wanted = (dt) => dt && (hasFiles(dt.types) || isVscodeDrag(dt.types) || isRemoteDrag(dt.types) || [...dt.types].includes('text/uri-list'));
-    this.composer.addEventListener('dragover', (e) => { if (wanted(e.dataTransfer)) { e.preventDefault(); e.stopPropagation(); this.composer.classList.add('drop-target'); } });
+    this.composer.addEventListener('dragover', (e) => {
+      if (this.disposed || !wanted(e.dataTransfer)) return;
+      e.preventDefault(); e.stopPropagation();
+      const canDrop = !this.isDead() && !this.waiting && !this.input?.disabled;
+      this.composer.classList.toggle('drop-target', canDrop);
+    });
     this.composer.addEventListener('dragleave', (e) => { if (!this.composer.contains(e.relatedTarget)) this.composer.classList.remove('drop-target'); });
     this.composer.addEventListener('drop', (e) => {
       if (!wanted(e.dataTransfer)) return;
       e.preventDefault(); e.stopPropagation(); this.composer.classList.remove('drop-target');
       if (this.refuseModelAttachment()) return;
-      if (isRemoteDrag(e.dataTransfer.types) || readRemoteDrag((k) => e.dataTransfer.getData(k))) { this.notice.textContent = '聊天暂不支持跨主机路径拖拽；请上传本地文件，或先传到当前主机'; return; }
+      if (this.disposed || this.isDead()) {
+        if (!this.disposed) this.notice.textContent = '会话已结束，无法添加附件';
+        return;
+      }
+      // The Mac shell also attaches a transfer offer to a same-host drag.
+      // Keep a local path as a draft reference without copying the file.
+      const offer = readRemoteDrag(k => e.dataTransfer.getData(k));
+      if ((offer || isRemoteDrag(e.dataTransfer.types)) && offer?.host !== this.p.hostID) { this.notice.textContent = '聊天暂不支持跨主机路径拖拽；请上传本地文件，或先传到当前主机'; return; }
       if (e.dataTransfer.files.length) this.addFiles([...e.dataTransfer.files]);
       else {
         const paths = vscodePaths((k) => e.dataTransfer.getData(k), e.dataTransfer.types).filter(safeForTerminal);
         if (!paths.length) { this.notice.textContent = '拖入的内容没有可用文件路径'; return; }
         if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
+        if (this.waiting || this.input?.disabled) return;
         if (this.attachments.length + paths.length > 20) { this.notice.textContent = '一条消息最多添加 20 个附件'; return; }
         for (const path of paths) {
           const img = RASTER_IMAGE_RE.test(path);
@@ -4470,7 +5672,9 @@ export class AgentChat {
     if (this.disposed) return;
     this.syncRun();
     if (this.refuseModelAttachment()) return;
+    if (this.isDead() || this.p?.info?.alive === false) { this.notice.textContent = '会话已结束，无法添加附件'; return; }
     if (!this.identity && !this.unboundWritable) { this.notice.textContent = '正在等待会话身份，请稍后添加附件'; return; }
+    if (this.waiting || this.input?.disabled) return;
     const bad = checkFiles(files);
     if (bad) { this.notice.textContent = bad; return; }
     if (this.attachments.length + files.length > 20) { this.notice.textContent = '一条消息最多添加 20 个附件'; return; }
@@ -4494,14 +5698,14 @@ export class AgentChat {
         const form = new FormData(); form.append('file', file, file.name);
         const result = image ? await hostApi.pasteImage(file, { signal: ctl.signal }) : (await hostApi.upload(form, { signal: ctl.signal }))?.[0];
         // Navigation parks this Chat; its original session still owns the upload.
-        if (ctl.signal.aborted || !this.sameSession(context)) { revokeBatchBlobs(); return; }
+        if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
         if (!result?.path) throw Error('上传没有返回文件路径');
         this.attachPath(result.path, file.name, image, batch);
         if (image && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           try { batchBlobs.push({ path: result.path, url: URL.createObjectURL(file), name: file.name || '图片' }); } catch { /* noop */ }
         }
       }
-      if (ctl.signal.aborted || !this.sameSession(context)) { revokeBatchBlobs(); return; }
+      if (ctl.signal.aborted || !this.sameSession(context) || this.isDead() || this.p?.info?.alive === false || this.waiting || this.input?.disabled) { revokeBatchBlobs(); return; }
       if (this.attachments.length + batch.length > 20) throw Error('一条消息最多添加 20 个附件');
       this.editDraft(); this.attachments.push(...batch);
       if (batchBlobs.length) {
@@ -4521,22 +5725,30 @@ export class AgentChat {
       this.updateUploadNotice();
     } catch (e) {
       revokeBatchBlobs();
-      if (!ctl.signal.aborted && this.sameSession(context)) {
+      if (!ctl.signal.aborted && this.sameSession(context) && !this.isDead()) {
         (this.uploadFailures ||= []).push({ files: names, message: e.message, pasteWarning });
         this.updateUploadNotice();
       }
     } finally {
       controllers.delete(ctl);
       if (!ctl.signal.aborted && this.sameSession(context)) {
-        this.uploading--;
-        this.updateUploadNotice();
+        this.uploading = Math.max(0, (this.uploading || 0) - 1);
+        if (!this.isDead()) this.updateUploadNotice();
         this.updateComposer(); this.syncDraftPresence();
       }
     }
   }
+  normalizeApprovalItem(item) {
+    if (!item || item.status !== 'pending') return item;
+    const now = Date.now();
+    const expMs = item.expiresAt ? Date.parse(item.expiresAt)
+      : item.createdAt ? Date.parse(item.createdAt) + 30 * 60 * 1000 : NaN;
+    return Number.isFinite(expMs) && expMs <= now ? { ...item, status: 'expired' } : item;
+  }
   async loadApprovals() {
     this.approvalItems ||= new Map();
     this.approvalsLoading = true;
+    this.approvalsInFlight = (this.approvalsInFlight || 0) + 1;
     const context = this.sessionContext();
     const snapshot = approvalSnapshotVersion(this.p.hostID);
     const seq = this.approvalSeq || 0, request = this.approvalRequestSeq = (this.approvalRequestSeq || 0) + 1;
@@ -4544,7 +5756,7 @@ export class AgentChat {
       const response = await this.api.agentApprovals();
       if (!this.sameSession(context) || request < (this.approvalAppliedSeq || 0) || (this.approvalGlobalSnapshot || 0) > snapshot) return;
       this.approvalAppliedSeq = request;
-      const pending = new Map((response.items || []).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
+      const pending = new Map((response.items || []).map((it) => this.normalizeApprovalItem(it)).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
       const versions = this.approvalVersions || new Map();
       for (const [id, item] of this.approvalItems) if (item.status === 'pending' && (versions.get(id) || 0) <= seq && !pending.has(id)) this.approvalItems.delete(id);
       for (const [id, item] of pending) if ((versions.get(id) || 0) <= seq) this.approvalItems.set(id, item);
@@ -4556,6 +5768,7 @@ export class AgentChat {
       this.approvalsLoaded = false;
       if (seq === (this.approvalSeq || 0)) this.notice.textContent = `读取审批卡失败：${e.message}`;
     } finally {
+      this.approvalsInFlight = Math.max(0, (this.approvalsInFlight || 1) - 1);
       if (this.approvalRequestSeq === request) this.approvalsLoading = false;
     }
   }
@@ -4566,6 +5779,7 @@ export class AgentChat {
       this.approvalKey = '[]';
       this.approvalCards = null;
       if (this.approvals.children?.length) this.approvals.replaceChildren();
+      this.syncGhostOverlay();
       return;
     }
     const context = this.sessionContext(), previous = this.approvalContext;
@@ -4574,8 +5788,9 @@ export class AgentChat {
     }
     this.approvalContext = context;
     this.approvalCards ||= new Map();
-    const items = [...(this.approvalItems?.values() || [])].filter((it) => it.workspace === context.ws
-      && (it.run ? it.run === context.run : !context.run && it.terminal === this.p.id));
+    const items = [...(this.approvalItems?.values() || [])].map((it) => this.normalizeApprovalItem(it)).filter((it) => it.workspace === context.ws
+      && (it.run ? it.run === context.run : !context.run && it.terminal === this.p.id)
+      && (it.status !== 'expired' || this.approvalCards.has(it.id)));
     const ids = new Set(items.map((it) => it.id));
     for (const id of this.approvalCards.keys()) if (!ids.has(id)) this.approvalCards.delete(id);
     const nodes = items.map((it) => {
@@ -4590,10 +5805,12 @@ export class AgentChat {
     });
     const key = JSON.stringify([...ids]);
     if (key !== this.approvalKey) { this.approvalKey = key; this.approvals.replaceChildren(...nodes); }
+    this.syncGhostOverlay();
   }
   recordScrollGeom() {
     if (!this.scroller) return;
     this.lastScrollGeom = {
+      top: this.scroller.scrollTop,
       w: this.scroller.clientWidth || 0,
       h: this.scroller.clientHeight || 0,
       sh: this.scroller.scrollHeight || 0,
@@ -4609,6 +5826,7 @@ export class AgentChat {
   reconcileDisclosureToggle() {
     if (this.disposed || !this.active || !this.scroller) return;
     this.cancelLayoutPin();
+    this.pendingScrollRestore = null;
     const hasGeom = Number.isFinite(this.scroller.scrollHeight)
       && Number.isFinite(this.scroller.clientHeight)
       && Number.isFinite(this.scroller.scrollTop)
@@ -4625,7 +5843,23 @@ export class AgentChat {
     }
     if (this.selectionBar?.open) this.selectionBar.onResize?.();
   }
-  cancelLayoutPin() {
+  scheduleImageSettle() {
+    if (this.imageBottomPending) return;
+    if (this.disposed || !this.active || !this.visible || !this.stuck || this.mode !== 'latest'
+      || this.hasRecentUserScrollAwayIntent()
+      || !((this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0)) return;
+    this.imageBottomPending = true;
+    Promise.resolve().then(() => {
+      this.imageBottomPending = false;
+      if (!this.disposed && this.active && this.visible && this.stuck && this.mode === 'latest'
+        && !this.hasRecentUserScrollAwayIntent()
+        && (this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0) {
+        this.bottom();
+      }
+    });
+  }
+  cancelLayoutPin({ keepPendingRestore = false } = {}) {
+    if (!keepPendingRestore) this.pendingScrollRestore = null;
     this.pinningLayout = false;
     this.scrollPinSeq = (this.scrollPinSeq || 0) + 1;
     if (this.scrollPinFrame && typeof cancelAnimationFrame === 'function') {
@@ -4636,10 +5870,15 @@ export class AgentChat {
       cancelAnimationFrame(this.scrollPinFrame2);
     }
     this.scrollPinFrame2 = 0;
+    if (this.scrollPinFrame3 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scrollPinFrame3);
+    }
+    this.scrollPinFrame3 = 0;
   }
   markUserScrollIntent({ away = true } = {}) {
-    this.cancelLayoutPin();
-    const until = Date.now() + 250;
+    if (away || !this.pinningLayout) this.cancelLayoutPin();
+    this.pendingScrollRestore = null;
+    const until = Date.now() + 600;
     this.userScrollUntil = until;
     this.userScrollAwayUntil = away ? until : 0;
   }
@@ -4651,13 +5890,40 @@ export class AgentChat {
   }
   onReveal() {
     if (this.disposed || !this.active) return;
-    if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollIntent()) {
-      this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+    if (this.mode === 'history' && this.hasObservedSessionChange()) {
+      if (this.canPoll() && !this.loading) void this.poll();
+      return;
     }
+    if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+      this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+      return;
+    }
+    if (!this.stuck && this.pendingScrollRestore && !this.pendingScrollRestore.stuck
+      && !this.hasRecentUserScrollIntent()
+      && this.scroller?.isConnected && (this.scroller?.clientHeight || 0) > 0) {
+      const saved = this.pendingScrollRestore;
+      this.pendingScrollRestore = null;
+      this.restoreScrollState(saved);
+    }
+  }
+  revealLatest() {
+    if (this.disposed || !this.active) return;
+    this.userScrollAwayUntil = 0;
+    this.userScrollUntil = 0;
+    this.pendingScrollRestore = null;
+    this.stuck = true;
+    if (this.loading && this.loadingDir !== 'latest' && this.loadingDir !== 'tail') this.cancelRead();
+    if (this.mode === 'history' || this.tailEnd !== undefined || !this.identity) {
+      void this.latest();
+      return;
+    }
+    this.pinToBottomAfterLayout({ immediate: (this.scroller?.clientHeight || 0) > 0 });
+    if (this.canPoll() && !this.loading) void this.poll();
   }
   pinToBottomAfterLayout({ immediate = true } = {}) {
     if (!this.active || !this.scroller || this.disposed) return;
     this.cancelLayoutPin();
+    this.pendingScrollRestore = null;
     const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
     this.pinningLayout = true;
     this.stuck = true;
@@ -4675,27 +5941,54 @@ export class AgentChat {
         this.scrollPinFrame2 = requestAnimationFrame(() => {
           this.scrollPinFrame2 = 0;
           if (seq !== this.scrollPinSeq || this.disposed) return;
+          const before = this.scroller?.scrollTop;
           if (canPin()) this.bottom();
-          Promise.resolve().then(() => {
-            if (seq === this.scrollPinSeq) this.pinningLayout = false;
-          });
+          const after = this.scroller?.scrollTop;
+          if (Number.isFinite(before) && Number.isFinite(after) && after !== before) {
+            this.scrollPinFrame3 = requestAnimationFrame(() => {
+              this.scrollPinFrame3 = 0;
+              if (seq === this.scrollPinSeq) this.pinningLayout = false;
+            });
+          } else {
+            Promise.resolve().then(() => {
+              if (seq === this.scrollPinSeq) this.pinningLayout = false;
+            });
+          }
         });
       });
     } else {
       this.pinningLayout = false;
     }
   }
-  captureScrollState() {
+  parkScrollState() {
+    if (this.disposed || !this.active || !this.scroller) return null;
+    if (!this.scroller.isConnected || !((this.scroller.clientHeight || 0) > 0)) return this.pendingScrollRestore || null;
+    const saved = this.captureScrollState();
+    if (saved) {
+      this.pendingScrollRestore = saved;
+      this.userScrollUntil = 0;
+      this.userScrollAwayUntil = 0;
+    }
+    return saved;
+  }
+  captureScrollState({ reading = false } = {}) {
     if (!this.active || !this.scroller || this.disposed) return null;
-    const stuck = !!(this.stuck && this.mode === 'latest');
+    const stuck = !reading && this.stuck && this.mode === 'latest';
     const scrollTop = this.scroller.scrollTop || 0;
     if (stuck) return { stuck: true, scrollTop };
+    if (!this.scroller.isConnected || !((this.scroller.clientHeight || 0) > 0)) {
+      return this.pendingScrollRestore || null;
+    }
     let anchorId = null;
     let anchorOffset = 0;
     let anchorInnerId = null;
     let anchorInnerOffset = 0;
+    let anchorInnerEl = null;
     let anchorStepId = null;
     let anchorStepOffset = 0;
+    let anchorStepMemberId = null;
+    let anchorReadId = null;
+    let anchorReadOffset = 0;
     const list = this.list;
     if (list && typeof this.scroller.getBoundingClientRect === 'function') {
       const scrollerRect = this.scroller.getBoundingClientRect();
@@ -4724,6 +6017,7 @@ export class AgentChat {
               if (ib > scrollerTop) {
                 anchorInnerId = innerId;
                 anchorInnerOffset = ir.top - scrollerTop;
+                anchorInnerEl = inner;
                 const procBody = inner.open
                   ? (inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null))
                   : null;
@@ -4738,6 +6032,25 @@ export class AgentChat {
                   if (sb > scrollerTop) {
                     anchorStepId = stepId;
                     anchorStepOffset = sr.top - scrollerTop;
+                    if (step.chatItem?.kind === 'reads' || step.dataset?.tool === 'reads') {
+                      const readKids = step.querySelector?.('.chat-read-run')?.children || [];
+                      anchorStepMemberId = step.chatItem?.children?.[0]?.id || readKids[0]?.dataset?.id || null;
+                      if (step.open) {
+                        for (let m = 0; m < readKids.length; m++) {
+                          const readEl = readKids[m];
+                          const readId = readEl?.dataset?.id;
+                          if (!readId || typeof readEl.getBoundingClientRect !== 'function') continue;
+                          const rr = readEl.getBoundingClientRect();
+                          if (!rr || !Number.isFinite(rr.top)) continue;
+                          const rb = Number.isFinite(rr.bottom) ? rr.bottom : rr.top;
+                          if (rb > scrollerTop) {
+                            anchorReadId = readId;
+                            anchorReadOffset = rr.top - scrollerTop;
+                            break;
+                          }
+                        }
+                      }
+                    }
                     break;
                   }
                 }
@@ -4749,18 +6062,30 @@ export class AgentChat {
         }
       }
     }
-    return { stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorStepId, anchorStepOffset };
+    return {
+      stuck: false, scrollTop, anchorId, anchorOffset, anchorInnerId, anchorInnerOffset, anchorInnerEl,
+      anchorStepId, anchorStepOffset, anchorStepMemberId, anchorReadId, anchorReadOffset,
+    };
   }
   restoreScrollState(saved) {
     if (!saved || !this.active || !this.scroller || this.disposed) return;
     if (saved.stuck) {
-      if (this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: true });
+      this.pendingScrollRestore = null;
+      if (this.mode === 'latest') this.pinToBottomAfterLayout({ immediate: (this.scroller.clientHeight || 0) > 0 });
       return;
     }
-    this.cancelLayoutPin();
+    this.cancelLayoutPin({ keepPendingRestore: true });
     this.stuck = false;
+    if (this.jump && this.jump.hidden !== false) this.jump.hidden = false;
     const applyAnchor = () => {
       if (this.disposed || !this.active || !this.scroller) return;
+      if (!this.scroller.isConnected || !((this.scroller.clientHeight || 0) > 0)) {
+        this.pendingScrollRestore = saved;
+        this.stuck = false;
+        if (this.jump && this.jump.hidden !== false) this.jump.hidden = false;
+        return;
+      }
+      this.pendingScrollRestore = null;
       let target = null;
       let offset = saved.anchorOffset;
       if (saved.anchorId && this.list) {
@@ -4768,6 +6093,17 @@ export class AgentChat {
         let direct = null;
         for (let i = 0; i < kids.length; i++) {
           if (kids[i]?.dataset?.id === saved.anchorId) { direct = kids[i]; break; }
+        }
+        // Prepending to a long assistant turn changes the turn's first
+        // record and therefore its group ID. Anchor to the same child.
+        if (!direct && saved.anchorInnerId) {
+          for (const child of kids) {
+            const rows = child._turnBody?.children;
+            if (rows && Array.from(rows).some(row => row.dataset.id === saved.anchorInnerId || row === saved.anchorInnerEl)) {
+              direct = child;
+              break;
+            }
+          }
         }
         if (direct) {
           target = direct;
@@ -4781,19 +6117,60 @@ export class AgentChat {
                 break;
               }
             }
+            if (!innerMatch && !saved.anchorStepId && saved.anchorInnerEl) {
+              for (let i = 0; i < innerKids.length; i++) {
+                if (innerKids[i] === saved.anchorInnerEl) {
+                  innerMatch = innerKids[i];
+                  break;
+                }
+              }
+            }
+            const findReadChild = (step, id) => {
+              const readKids = step?.querySelector?.('.chat-read-run')?.children || [];
+              for (let m = 0; m < readKids.length; m++) if (readKids[m]?.dataset?.id === id) return readKids[m];
+              return null;
+            };
+            const readsHasMember = (step, id) => (step?.chatItem?.kind === 'reads' && !!step.chatItem.children?.some((c) => c?.id === id))
+              || (step?.dataset?.tool === 'reads' && !!findReadChild(step, id));
+            const matchStepInProc = (procBody, wantId, wantOffset) => {
+              const stepKids = procBody?.children || [];
+              for (let j = 0; j < stepKids.length; j++) {
+                const step = stepKids[j];
+                const sid = step?.dataset?.id;
+                if (wantId && sid === wantId) {
+                  const readEl = saved.anchorReadId && step.open ? findReadChild(step, saved.anchorReadId) : null;
+                  return readEl ? { target: readEl, offset: saved.anchorReadOffset } : { target: step, offset: wantOffset };
+                }
+                if (saved.anchorReadId && sid === saved.anchorReadId) {
+                  return { target: step, offset: saved.anchorReadOffset };
+                }
+                if (saved.anchorStepMemberId && sid === saved.anchorStepMemberId) {
+                  return { target: step, offset: wantOffset };
+                }
+                if (step?.chatItem?.kind === 'reads' || step?.dataset?.tool === 'reads') {
+                  if (saved.anchorReadId && readsHasMember(step, saved.anchorReadId)) {
+                    const readEl = step.open ? findReadChild(step, saved.anchorReadId) : null;
+                    return { target: readEl || step, offset: readEl ? saved.anchorReadOffset : wantOffset };
+                  }
+                  if (wantId && readsHasMember(step, wantId)) {
+                    const readEl = step.open ? findReadChild(step, wantId) : null;
+                    return { target: readEl || step, offset: wantOffset };
+                  }
+                  if (saved.anchorStepMemberId && readsHasMember(step, saved.anchorStepMemberId)) {
+                    const readEl = step.open ? findReadChild(step, saved.anchorStepMemberId) : null;
+                    return { target: readEl || step, offset: wantOffset };
+                  }
+                }
+              }
+              return null;
+            };
             if (innerMatch) {
               target = innerMatch;
               offset = saved.anchorInnerOffset;
               if (saved.anchorStepId && innerMatch.open) {
                 const procBody = innerMatch._procBody || (innerMatch.classList?.contains?.('chat-process') ? innerMatch.querySelector?.('.chat-process-body') : null);
-                const stepKids = procBody?.children || [];
-                for (let j = 0; j < stepKids.length; j++) {
-                  if (stepKids[j]?.dataset?.id === saved.anchorStepId) {
-                    target = stepKids[j];
-                    offset = saved.anchorStepOffset;
-                    break;
-                  }
-                }
+                const hit = matchStepInProc(procBody, saved.anchorStepId, saved.anchorStepOffset);
+                if (hit) { target = hit.target; offset = hit.offset; }
               }
             } else {
               const wantId = saved.anchorStepId || saved.anchorInnerId;
@@ -4812,15 +6189,12 @@ export class AgentChat {
                   const inner = innerKids[i];
                   if (!inner?.open) continue;
                   const procBody = inner._procBody || (inner.classList?.contains?.('chat-process') ? inner.querySelector?.('.chat-process-body') : null);
-                  const stepKids = procBody?.children || [];
-                  for (let j = 0; j < stepKids.length; j++) {
-                    if (stepKids[j]?.dataset?.id === wantId) {
-                      target = stepKids[j];
-                      offset = wantOffset;
-                      break;
-                    }
+                  const hit = matchStepInProc(procBody, wantId, wantOffset);
+                  if (hit) {
+                    target = hit.target;
+                    offset = hit.offset;
+                    break;
                   }
-                  if (target !== direct) break;
                 }
               }
             }
@@ -4839,25 +6213,34 @@ export class AgentChat {
       } else {
         this.scroller.scrollTop = saved.scrollTop || 0;
       }
-      this.stuck = nearChatBottom(this.scroller);
-      const jumpHidden = this.stuck && this.mode === 'latest';
-      if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
-      this.recordScrollGeom();
+      if (this.scroller.clientHeight > 0) {
+        this.stuck = nearChatBottom(this.scroller);
+        const jumpHidden = this.stuck && this.mode === 'latest';
+        if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
+        this.recordScrollGeom();
+      }
     };
-    applyAnchor();
-    if (!(this.scroller.clientHeight > 0) && typeof requestAnimationFrame === 'function') {
-      const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
-      this.scrollPinFrame = requestAnimationFrame(() => {
-        if (seq !== this.scrollPinSeq || this.disposed || this.hasRecentUserScrollIntent()) return;
-        this.scrollPinFrame = 0;
-        applyAnchor();
-      });
+    if (this.scroller.isConnected && (this.scroller.clientHeight || 0) > 0) {
+      applyAnchor();
+    } else {
+      this.pendingScrollRestore = saved;
+      if (this.scroller.isConnected && typeof requestAnimationFrame === 'function') {
+        const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
+        this.scrollPinFrame = requestAnimationFrame(() => {
+          if (seq !== this.scrollPinSeq || this.disposed || this.hasRecentUserScrollIntent()) return;
+          this.scrollPinFrame = 0;
+          if (this.pendingScrollRestore === saved && this.scroller.isConnected && (this.scroller.clientHeight || 0) > 0) {
+            applyAnchor();
+          }
+        });
+      }
     }
   }
   bottom() {
     if (this._inBottom) return;
     this._inBottom = true;
     try {
+      this.pendingScrollRestore = null;
       const wasStuck = this.stuck;
       this.recordScrollGeom();
       this.scroller.scrollTop = this.scroller.scrollHeight;
@@ -4873,7 +6256,9 @@ export class AgentChat {
   async latest() {
     this.jumpFocus?.();
     const restore = this.jumpFocus = this.holdControlFocus(this.jump);
+    this.userScrollUntil = 0;
     this.userScrollAwayUntil = 0;
+    this.pendingScrollRestore = null;
     this.stuck = true;
     try { await this.load('latest'); }
     finally {
@@ -4896,7 +6281,8 @@ export class AgentChat {
       if (this.slashMenuOpen && this.slashMenu && !this.slashMenu.contains?.(target) && target !== this.input) {
         this.closeSlashMenu();
       }
-      if (this.effortOpen && this.effortPopover && !this.effortPopover.contains?.(target)) {
+      if (this.effortOpen && (!this.effortDialog || this.effortDialog.isTop()) && !(typeof menuOpen === 'function' && menuOpen())
+        && this.effortPopover && !this.effortPopover.contains?.(target) && !this.effortBtn?.contains?.(target)) {
         this.closeEffortPopover(false);
       }
     };
@@ -4908,29 +6294,53 @@ export class AgentChat {
     document.removeEventListener?.('pointerdown', this.onOutsidePointerDown, true);
     this.onOutsidePointerDown = null;
   }
-  async syncSlashMenu() {
-    if (this.disposed || !this.slashMenu || !this.isComposerReady()) { this.closeSlashMenu(); return; }
+  currentSlashQuery() {
     const val = this.input?.value || '';
     const caret = Number.isInteger(this.input?.selectionStart) ? this.input.selectionStart : val.length;
-    const sq = typeof slashQuery === 'function' ? slashQuery(val, caret) : (() => {
+    return typeof slashQuery === 'function' ? slashQuery(val, caret) : (() => {
       const m = val.slice(0, caret).match(/^\/([^\s/]*)$/);
       return m ? { start: 0, q: m[1] } : null;
     })();
+  }
+  async syncSlashMenu() {
+    if (this.disposed || !this.slashMenu || !this.isComposerReady()) { this.closeSlashMenu(); return; }
+    const sq = this.currentSlashQuery();
     if (!sq) {
       this.closeSlashMenu();
       return;
     }
-    await this.openSlashMenu(sq.q);
+    await this.openSlashMenu(sq.q, { fromInput: true });
   }
-  async openSlashMenu(q = '') {
+  async openSlashMenu(q = '', { fromInput = false } = {}) {
+    if (this.disposed || !this.slashMenu || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady()) {
+      this.closeSlashMenu();
+      return;
+    }
     const engine = this.currentEngine();
     if (!engine) { this.closeSlashMenu(); return; }
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === this.input;
     const mine = ++this.slashLookupSeq;
-    const table = await this.loadSlashTable(engine);
-    if (this.disposed || mine !== this.slashLookupSeq || !this.isComposerReady()) return;
+    this.slashLookupPending = true;
+    let table;
+    try {
+      table = await this.loadSlashTable(engine);
+    } finally {
+      if (mine === this.slashLookupSeq) this.slashLookupPending = false;
+    }
+    if (this.disposed || mine !== this.slashLookupSeq || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady()) return;
+    if (wasFocused && typeof document !== 'undefined'
+      && document.activeElement !== this.input && !this.slashMenu?.contains?.(document.activeElement)) return;
+    let query = q;
+    if (fromInput) {
+      const curSq = this.currentSlashQuery();
+      if (!curSq) { this.closeSlashMenu(); return; }
+      query = curSq.q;
+    }
     const matches = typeof chatSlashMatches === 'function'
-      ? chatSlashMatches(table, q, engine)
-      : (table || []).filter((c) => c?.name?.startsWith(q));
+      ? chatSlashMatches(table, query, engine)
+      : (table || []).filter((c) => c?.name?.startsWith(query));
     if (!matches.length) { this.closeSlashMenu(); return; }
     const prevName = this.slashItems[this.slashIndex]?.name || '';
     this.slashItems = matches;
@@ -4940,6 +6350,7 @@ export class AgentChat {
     this.slashMenu.hidden = false;
     this.renderSlashMenu();
     this.bindPopoverOutsideClose();
+    this.syncGhostOverlay();
   }
   renderSlashMenu() {
     if (!this.slashMenu) return;
@@ -4960,14 +6371,21 @@ export class AgentChat {
   }
   closeSlashMenu() {
     this.slashLookupSeq = (this.slashLookupSeq || 0) + 1;
+    this.slashLookupPending = false;
     if (!this.slashMenuOpen) return;
     this.slashMenuOpen = false;
     this.slashItems = [];
     this.slashIndex = 0;
     if (this.slashMenu) { this.slashMenu.hidden = true; this.slashMenu.replaceChildren(); }
     this.unbindPopoverOutsideClose();
+    this.syncGhostOverlay();
   }
   handleSlashKeyDown(e) {
+    if (e.key === 'Escape' && (this.slashMenuOpen || this.slashLookupPending)) {
+      e.preventDefault();
+      this.closeSlashMenu();
+      return true;
+    }
     if (!this.slashMenuOpen || !this.slashItems?.length) return false;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -5183,6 +6601,7 @@ export class AgentChat {
       if (!this.sameSession(context)) return;
       if (res?.switched === false) {
         this.notice.textContent = res.message ? `模型未切换：${res.message}` : `未能确认切换到 ${modelId}，请检查终端输出`;
+        this.showTerminalDialogCard({ message: res.message || `请在下方确认或取消切换到 ${modelId}` });
         restoreCommand();
         return;
       }
@@ -5214,9 +6633,18 @@ export class AgentChat {
     }
   }
   openEffortPopover() {
-    if (this.disposed || !this.effortPopover) return;
+    if (this.disposed || !this.effortPopover || !this.active || this.visible === false
+      || (typeof document !== 'undefined' && document.hidden) || !this.isComposerReady() || !!this.uploading || this.currentEngine() !== 'claude') return;
+    if (typeof activeHostID === 'function' && this.p?.hostID && activeHostID() !== this.p.hostID) {
+      this.notice.textContent = '请切到此会话所属主机后再切换推理强度';
+      return;
+    }
     this.closeSlashMenu();
     const card = this.currentCard();
+    if (card?.state === 'working' || card?.state === 'waiting' || card?.compacting === true) {
+      this.notice.textContent = card.compacting ? '正在压缩上下文，请稍候再切换推理强度' : '当前回合结束后再切换推理强度';
+      return;
+    }
     const currentEffort = String(card?.effort || '').toLowerCase();
     const options = EFFORT_OPTIONS.map((opt) => {
       const isCurrent = !!currentEffort && currentEffort === opt.id;
@@ -5226,6 +6654,25 @@ export class AgentChat {
         dataset: { effort: opt.id },
         onclick: () => {
           this.closeEffortPopover(false);
+          if (this.input.value || this.attachments.length) {
+            this.notice.textContent = '草稿已保留，发送后再切换推理强度。';
+            this.focus();
+            return;
+          }
+          if (typeof activeHostID === 'function' && this.p?.hostID && activeHostID() !== this.p.hostID) {
+            this.notice.textContent = '请切到消息所属主机再发送';
+            return;
+          }
+          if (this.uploading) {
+            this.notice.textContent = '附件正在上传，请稍候再切换推理强度';
+            return;
+          }
+          const latestCard = this.currentCard();
+          if (!this.isComposerReady() || !deliverMessage || this.composerReplying || this.currentEngine() !== 'claude'
+            || latestCard?.state === 'working' || latestCard?.state === 'waiting' || latestCard?.compacting === true) {
+            this.notice.textContent = '当前无法切换推理强度，请等待会话就绪后重试';
+            return;
+          }
           this.input.value = `/effort ${opt.id}`;
           this.updateComposer();
           void this.send('auto');
@@ -5244,22 +6691,83 @@ export class AgentChat {
       h('div.chat-effort-grid', ...options));
     this.effortPopover.hidden = false;
     this.effortOpen = true;
+    this.effortBtn?.setAttribute?.('aria-expanded', 'true');
+    this.effortDialog?.remove();
+    this.effortDialog = typeof registerDialog === 'function' ? registerDialog({
+      close: () => this.closeEffortPopover(false),
+      onShortcut: (id) => { if (id === 'closeTab') this.closeEffortPopover(true); },
+    }) : null;
+    this.unsubEffortHost?.();
+    this.unsubEffortWorkspace?.();
+    this.unsubEffortHost = typeof bus?.on === 'function' ? bus.on('host', () => this.closeEffortPopover(false)) : null;
+    this.unsubEffortWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeEffortPopover(false)) : null;
+    if (this.onEffortKeyDown && typeof document !== 'undefined') {
+      document.removeEventListener?.('keydown', this.onEffortKeyDown, true);
+      this.onEffortKeyDown = null;
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onEffortKeyDown = (e) => {
+        if (!this.effortOpen || this.disposed || (this.effortDialog && !this.effortDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+        const imeOwned = (typeof isImeOwned === 'function' ? isImeOwned(e) : (e?.isComposing === true || e?.keyCode === 229))
+          || !!this.ime?.composing || !!this.navigation?.ime?.composing;
+        if (imeOwned) return;
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeEffortPopover(true);
+          return;
+        }
+        if (e.key === 'Tab' && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          const items = [...(this.effortPopover?.querySelectorAll?.('button:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])]
+            .filter((el) => !el.hidden && !el.disabled && (el.offsetParent === undefined || el.offsetParent !== null));
+          e.preventDefault();
+          if (!items.length) return;
+          const active = typeof document !== 'undefined' ? document.activeElement : null;
+          const i = items.indexOf(active);
+          const next = e.shiftKey
+            ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+            : (i < 0 || i >= items.length - 1 ? items[0] : items[i + 1]);
+          next?.focus?.({ preventScroll: true });
+        }
+      };
+      document.addEventListener('keydown', this.onEffortKeyDown, true);
+    }
     this.bindPopoverOutsideClose();
+    this.syncGhostOverlay();
     this.effortPopover.querySelector?.('.chat-effort-option')?.focus?.({ preventScroll: true });
   }
   closeEffortPopover(restoreFocus = false) {
+    const kd = this.onEffortKeyDown;
+    this.onEffortKeyDown = null;
+    if (kd && typeof document !== 'undefined') document.removeEventListener?.('keydown', kd, true);
+    const d = this.effortDialog;
+    this.effortDialog = null;
+    d?.remove();
+    const uh = this.unsubEffortHost, uw = this.unsubEffortWorkspace;
+    this.unsubEffortHost = null;
+    this.unsubEffortWorkspace = null;
+    uh?.();
+    uw?.();
     if (!this.effortOpen) return;
     this.effortOpen = false;
+    this.effortBtn?.setAttribute?.('aria-expanded', 'false');
     if (this.effortPopover) { this.effortPopover.hidden = true; this.effortPopover.replaceChildren(); }
     this.unbindPopoverOutsideClose();
+    this.syncGhostOverlay();
     if (restoreFocus && !this.disposed) this.focus();
   }
   dismissInlineCard() {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     this.inlineCardHost.hidden = true;
     this.inlineCardHost.replaceChildren();
   }
   showInlineCard(kind, title, rows, actions = []) {
+    this.inlineDialogProbe?.abort?.();
+    this.inlineDialogProbe = null;
+    this.inlineDialogToken = (this.inlineDialogToken || 0) + 1;
     if (!this.inlineCardHost) return;
     const closeBtn = h('button.icon-btn.chat-inline-card-close', {
       type: 'button', 'aria-label': '关闭卡片', title: '关闭',
@@ -5327,6 +6835,7 @@ export class AgentChat {
       row('引擎 / 配置', `${this.agentLabel}${card?.profile ? ` · ${card.profile}` : ''}`),
       row('模型', modelText),
       row('推理强度', card?.effort || '未报告'),
+      ...(this.access && !this.access.hidden ? [row('启动权限', this.accessLabel.textContent)] : []),
       row('会话 ID', h('code.chat-inline-code', sessionId), copySessionBtn),
       row('工作目录', cwd),
       row('上下文占用', ctxText),
@@ -5336,7 +6845,7 @@ export class AgentChat {
   }
   showTerminalDialogCard({ command = '', message = '' } = {}) {
     const msg = message || '终端当前存在交互对话框，本次操作未自动切到终端。';
-    const goTermBtn = h('button.btn.sm.chat-inline-action', {
+    const makeGoTermBtn = () => h('button.btn.sm.chat-inline-action', {
       type: 'button',
       onclick: () => {
         this.dismissInlineCard();
@@ -5358,14 +6867,87 @@ export class AgentChat {
         this.setActive(false, true);
       },
     }, '切到终端操作');
-    const escBtn = h('button.btn.sm.chat-inline-action', {
+    const makeEscBtn = () => h('button.btn.sm.chat-inline-action', {
       type: 'button',
       onclick: () => { void this.cancelTerminalDialog(); },
     }, '发 Esc 取消');
     this.showInlineCard('terminal-dialog', '终端交互提示', [
       h('p.chat-inline-msg', msg),
-      h('div.chat-inline-acts', goTermBtn, escBtn),
+      h('div.chat-inline-acts', makeGoTermBtn(), makeEscBtn()),
     ]);
+    const canProbeDialog = !command
+      && typeof this.api?.terminalDialog === 'function'
+      && typeof this.api?.answerTerminalDialog === 'function'
+      && (!this.p?.hostID || this.p.hostID !== activeHostID() || typeof hasCap !== 'function' || hasCap(CAP.terminalDialog));
+    if (!canProbeDialog) return;
+    const context = this.sessionContext();
+    const ctl = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+    this.inlineDialogProbe = ctl;
+    const probeToken = this.inlineDialogToken;
+    Promise.resolve(this.api.terminalDialog(this.p.id, ctl.signal)).then((res) => {
+      if (this.inlineDialogProbe !== ctl) return;
+      this.inlineDialogProbe = null;
+      if (this.disposed || this.inlineDialogToken !== probeToken || this.inlineCardHost?.hidden || !this.sameSession(context)) return;
+      const menu = res?.open && Array.isArray(res.menu?.options) && res.menu.options.length ? res.menu : null;
+      if (!menu) return;
+      const acts = h('div.chat-inline-acts');
+      const btns = [];
+      let busy = false;
+      const setBusy = (v) => { busy = v; for (const b of btns) b.disabled = v; };
+      menu.options.forEach((label, idx) => {
+        const tone = this.optionTone(label, idx);
+        const btn = h('button.btn.sm.chat-inline-action' + (tone === 'affirm' ? '.primary' : ''), {
+          type: 'button',
+          dataset: { askRole: 'opt', ...(tone ? { tone } : {}) },
+          onclick: async () => {
+            if (busy || !this.sameSession(context)) return;
+            setBusy(true);
+            try {
+              const ans = await this.api.answerTerminalDialog(this.p.id, {
+                ...(this.identity ? { target: this.identity } : {}),
+                fingerprint: menu.fingerprint,
+                index: idx,
+                label,
+              }, { attempt: newAttemptID(), waitLink: LINK_WAIT_MS });
+              if (!this.sameSession(context)) return;
+              if (!ans?.sent) throw new Error('终端未确认该选项，请检查终端');
+              this.dismissInlineCard();
+              this.notice.textContent = `已选择「${label}」`;
+              this.refreshTerminalCardAfterDialog(context);
+              this.poll();
+              if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') clearTimeout(this.inlineDialogPollTimer);
+              if (typeof setTimeout === 'function') {
+                this.inlineDialogPollTimer = setTimeout(() => {
+                  this.inlineDialogPollTimer = 0;
+                  if (!this.disposed && this.sameSession(context)) {
+                    bus.emit('agents-changed');
+                    this.poll();
+                  }
+                }, 400);
+              }
+            } catch (err) {
+              if (!this.sameSession(context)) return;
+              this.notice.textContent = `确认未发送：${err?.message || err}`;
+              setBusy(false);
+            }
+          },
+        }, label);
+        btns.push(btn);
+        acts.append(btn);
+      });
+      const escBtn = makeEscBtn();
+      const goBtn = makeGoTermBtn();
+      btns.push(escBtn);
+      acts.append(escBtn, goBtn);
+      const bodyNodes = [
+        h('p.chat-inline-msg', menu.prompt || msg),
+        ...(menu.detail ? [h('p.chat-inline-msg', menu.detail)] : []),
+        acts,
+      ];
+      this.showInlineCard('terminal-dialog', '终端确认选项', bodyNodes);
+    }, () => {
+      if (this.inlineDialogProbe === ctl) this.inlineDialogProbe = null;
+    });
   }
   async cancelTerminalDialog() {
     if (this.disposed || typeof this.api?.cancelTerminalDialog !== 'function') {
@@ -5378,23 +6960,348 @@ export class AgentChat {
       if (!this.sameSession(context)) return;
       this.notice.textContent = res?.sent ? '已发送 Esc 取消终端对话框' : '终端当前没有打开的对话框';
       this.dismissInlineCard();
+      if (res?.sent) this.refreshTerminalCardAfterDialog(context);
     } catch (e) {
       if (!this.sameSession(context)) return;
       this.notice.textContent = `发送 Esc 失败：${e?.message || e}`;
     }
   }
-  dispose() {
+  hasPendingApproval() {
+    if (!this.approvalItems?.size) return false;
+    const ws = this.p?.ws, run = this.p?.agent?.run || '';
+    for (const raw of this.approvalItems.values()) {
+      const it = typeof this.normalizeApprovalItem === 'function' ? this.normalizeApprovalItem(raw) : raw;
+      if (it?.status === 'pending' && it.workspace === ws && (it.run ? it.run === run : !run && it.terminal === this.p?.id)) return true;
+    }
+    return false;
+  }
+  isGhostVisible(card = this.currentCard()) {
+    const plainTextWaiting = card?.state === 'waiting' && this.isPlainTextAsk?.(card) && !this.screenDialog;
+    return !!(
+      this.active && !this.disposed && this.ghostOverlay
+      && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
+      && this.isComposerReady()
+      && !this.uploading && !this.composerReplying && !this.editingComment && !(this.sending?.size > 0)
+      && !this.ime?.composing
+      && !this.slashMenuOpen && !this.effortOpen
+      && !(this.input?.value?.length > 0) && !(this.attachments?.length > 0)
+      && card?.state !== 'working' && (card?.state !== 'waiting' || plainTextWaiting) && card?.state !== 'error'
+      && !card?.compacting && (!card?.ask || plainTextWaiting) && !this.screenDialog
+      && !this.hasPendingApproval()
+      && (this.runStatus ? this.runStatus.hidden : true)
+    );
+  }
+  syncGhostOverlay(card = this.currentCard()) {
+    if (!this.ghostOverlay || !this.input) return;
+    const show = this.isGhostVisible(card);
+    const text = show ? this.ghostSuggestion : '';
+    if (this.ghostTextEl.textContent !== text) this.ghostTextEl.textContent = text;
+    if (this.ghostBadgeEl) this.ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
+    if (this.ghostOverlay.hidden !== !show) this.ghostOverlay.hidden = !show;
+    const baseHint = this.basePlaceholder || '描述目标，或输入 / 使用命令…';
+    const wantPlaceholder = show ? '' : baseHint;
+    if (this.input.placeholder !== wantPlaceholder) this.input.placeholder = wantPlaceholder;
+  }
+  cancelGhostProbe({ clearState = false } = {}) {
+    this.ghostProbe?.abort();
+    this.ghostProbe = null;
+    if (this.ghostRetryTimer && typeof clearTimeout === 'function') clearTimeout(this.ghostRetryTimer);
+    this.ghostRetryTimer = null;
+    if (clearState) {
+      this.ghostSuggestion = '';
+      this.ghostStintKey = '';
+      this.ghostProbeDoneKey = '';
+      this.ghostConsumedKey = '';
+    } else if (this.ghostStintKey && !this.ghostSuggestion && this.ghostConsumedKey !== this.ghostStintKey && this.ghostProbeDoneKey !== this.ghostStintKey) {
+      // Allow probing to resume if eligibility was transiently interrupted before exhausting retries.
+      this.ghostStintKey = '';
+    }
+  }
+  computeGhostStintKey(card = this.currentCard()) {
+    if (!this.p?.id) return '';
+    const end = this.identity ? Math.max(this.end || 0, this.tailEnd || 0) : 0;
+    const rev = this.identity && end > 0
+      ? `e:${end}`
+      : `s:${card?.stateStartedAt || card?.stateAt || ''}`;
+    const who = this.identity?.session || this.identity?.id || this.identity?.run || this.p?.agent?.run || this.unboundWritable?.run || '';
+    return `${this.p.id}|${who}|${rev}`;
+  }
+  supportsTerminalSuggestion() {
+    if (typeof hasCap !== 'function' || typeof CAP !== 'object' || !CAP?.terminalSuggestion) return true;
+    const hostID = this.p?.hostID;
+    return !hostID || hostID === activeHostID()
+      ? hasCap(CAP.terminalSuggestion)
+      : !!hostDirectory?.()?.get?.(hostID)?.capabilities?.includes(CAP.terminalSuggestion);
+  }
+  hasEarlierInFlightUnmanaged(target) {
+    if (!Array.isArray(this.pending)) return false;
+    const idx = this.pending.indexOf(target);
+    const list = idx >= 0 ? this.pending.slice(0, idx) : this.pending;
+    return list.some((it) => it && it !== target && !it.failed && !it.notSent && !it.confirmed
+      && (it.kind === 'delivered' || it.kind === 'steered' || it.kind === 'local-queued' || it.kind === 'sending')
+      && this.canRetry(it));
+  }
+  async flushLocalQueuedUnmanaged(card = this.currentCard(), { fromTimer = false } = {}) {
+    if (this.disposed || this.localQueueDispatching || (this.sending?.size > 0) || !Array.isArray(this.pending)) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const it = this.pending.find((p) => p?.kind === 'local-queued');
+    if (!it) return;
+    if (this.isDead() || !this.canRetry(it)) {
+      it.kind = 'failed';
+      it.notSent = true;
+      it.failed = this.isDead() ? '当前 CLI 已退出，排队消息未发送' : '当前会话已切换，排队消息未发送';
+      delete it.localQueuePayload;
+      this.renderPending();
+      return this.flushLocalQueuedUnmanaged(card, { fromTimer });
+    }
+    const payload = it.localQueuePayload;
+    if (!payload || typeof deliverMessage !== 'function') return;
+    const targetHost = payload.hostID || this.p?.hostID;
+    if (targetHost && activeHostID() !== targetHost) return;
+    const stillWorking = card?.state === 'working';
+    if (stillWorking && this.hasEarlierInFlightUnmanaged(it)) {
+      if (this.canPoll()) this.schedulePoll();
+      return;
+    }
+    if (stillWorking && this.localQueueTimer && !fromTimer) return;
+    if (this.localQueueTimer && typeof clearTimeout === 'function') {
+      clearTimeout(this.localQueueTimer);
+      this.localQueueTimer = 0;
+    }
+    this.localQueueDispatching = it;
+    this.sending?.add?.(it);
+    it.status = '正在发送排队消息…';
+    this.renderPending();
+    let dispatched = false;
+    let res;
+    try {
+      if (payload.identity && typeof this.api?.terminalChat === 'function') {
+        const boundary = await this.api.terminalChat(this.p.id, { identity: 1 });
+        if (!this.pending.includes(it) || !this.canRetry(it)) {
+          throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, code: 'session_changed' });
+        }
+        if (targetHost && activeHostID() !== targetHost) {
+          throw Object.assign(new Error('已切离目标主机'), { notSent: true, code: 'host_switched' });
+        }
+        this.applyLifecycle(boundary);
+        if (this.isDead()) {
+          throw Object.assign(new Error(boundary?.released ? '原 Agent 已退出并返回终端 shell，消息未发送' : '当前 CLI 已退出，消息未发送'), { notSent: true, code: 'terminal_exited' });
+        }
+        const expectedSource = it.context?.source || '';
+        if (!boundary?.identity || boundary.waiting || JSON.stringify(boundary.identity) !== JSON.stringify(payload.identity)
+          || (expectedSource && boundary.source && boundary.source !== expectedSource)) {
+          throw Object.assign(new Error('当前会话已切换，消息未发送'), { notSent: true, code: 'session_changed' });
+        }
+        it.boundaryOffset = Number.isFinite(boundary?.end) ? boundary.end : Math.max(this.tailEnd ?? 0, this.end || 0);
+      }
+      res = await deliverMessage({
+        terminal: this.p.id,
+        hostID: payload.hostID,
+        ...(payload.identity ? { target: payload.identity } : {}),
+        text: payload.text,
+        ...(payload.images?.length ? { images: payload.images } : {}),
+        submit: true,
+        source: 'chat',
+        when: 'auto',
+        focus: false,
+        notify: false,
+        attempt: it.id,
+        waitLink: LINK_WAIT_MS,
+        valid: () => !this.disposed && this.pending.includes(it) && this.canRetry(it) && (!targetHost || activeHostID() === targetHost),
+        onDispatch: () => { dispatched = true; },
+      });
+    } catch (e) {
+      res = dispatched && !e.notSent
+        ? { ok: true, unknown: true }
+        : { ok: false, notSent: true, error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.cancelled ? { cancelled: true } : {}) };
+    } finally {
+      this.sending?.delete?.(it);
+      if (this.localQueueDispatching === it) this.localQueueDispatching = null;
+    }
+    if (this.disposed || !this.pending.includes(it)) return;
+    // Defer rather than fail if the user switched hosts mid-flight before dispatch!
+    if (!dispatched && res.notSent && this.canRetry(it) && !this.isDead()
+      && (res.code === 'host_switched' || (targetHost && activeHostID() !== targetHost))) {
+      it.status = '已排队 · 等待切回该主机后自动发送';
+      this.renderPending();
+      return;
+    }
+    if (!res.ok && !res.notSent) res = { ...res, ok: true, unknown: true };
+    if (res.ok) {
+      delete it.localQueuePayload;
+      delete it.failed;
+      it.notSent = false;
+      it.unknown = !!res.unknown;
+      it.kind = it.unknown ? 'unknown' : 'delivered';
+      it.deliveredAt = Date.now();
+      it.status = chatReceiptStatus(res);
+      if (this.notice?.textContent?.includes('上一条消息仍在终端排队中')) this.notice.textContent = '';
+      this.reconcilePending(this.windowPage?.items);
+      this.renderPending();
+      this.poll();
+      void this.flushLocalQueuedUnmanaged();
+      return;
+    }
+    const errText = typeof normalizeDeliveryError === 'function'
+      ? normalizeDeliveryError(res.error || '', 'chat')
+      : String(res.error || '').replaceAll('常用命令没有发送', '消息没有发送');
+    if (res.notSent && res.code === 'guard' && /终端输入框里有你还没发出的内容/.test(errText)
+      && this.currentCard()?.state === 'working' && (it.localQueueRetries || 0) < 4) {
+      it.localQueueRetries = (it.localQueueRetries || 0) + 1;
+      it.status = '已排队 · 等待当前回合空闲后自动发送';
+      this.renderPending();
+      if (typeof setTimeout === 'function') {
+        this.localQueueTimer = setTimeout(() => {
+          this.localQueueTimer = 0;
+          void this.flushLocalQueuedUnmanaged(this.currentCard(), { fromTimer: true });
+        }, 1200 * it.localQueueRetries);
+      }
+      return;
+    }
+    delete it.localQueuePayload;
+    it.kind = 'failed';
+    it.notSent = true;
+    it.code = res.code || '';
+    it.failed = errText || '发送未完成，请检查终端';
+    if (this.canRetry(it) && !this.input?.value && !this.attachments?.length) {
+      this.retryIntent = it;
+      this.draftCaret = null;
+      this.input.value = it.draft ?? it.text;
+      this.attachments = [...(it.attachments || [])];
+      this.renderAttachments();
+      this.resizeInput();
+      this.saveDraft?.();
+      this.notice.textContent = `${it.failed}；原消息已放回输入框`;
+    } else if (this.notice) {
+      this.notice.textContent = it.failed;
+    }
+    this.renderPending();
+    void this.flushLocalQueuedUnmanaged();
+  }
+  syncGhostSuggestionProbe(card = this.currentCard()) {
+    const engine = this.currentEngine();
+    const plainTextWaiting = this.isPlainTextAsk?.(card) && !this.screenDialog;
+    const settledTranscript = !this.hydratingTranscript && (!this.identity || (this.end !== undefined && this.end !== null));
+    const hasHistory = !!(this.windowPage?.items?.length || card?.state === 'done' || card?.state === 'seen'
+      || card?.state === 'unread-done' || card?.lastReply || card?.reply || plainTextWaiting);
+    const eligible = this.active && this.visible !== false && !this.disposed && !this.ghostUnsupported
+      && settledTranscript
+      && this.supportsTerminalSuggestion()
+      && (typeof document === 'undefined' || !document.hidden)
+      && this.isComposerReady()
+      && !(this.sending?.size > 0)
+      && typeof this.api?.terminalSuggestion === 'function'
+      && !!this.p?.id
+      && (engine === 'claude' || engine === 'codex')
+      && hasHistory
+      && card?.state !== 'working' && (card?.state !== 'waiting' || plainTextWaiting) && card?.state !== 'error'
+      && !card?.compacting && (!card?.ask || plainTextWaiting) && !this.screenDialog
+      && (this.runStatus ? this.runStatus.hidden : true);
+    if (!eligible) {
+      this.cancelGhostProbe({ clearState: card?.state === 'working' || (card?.state === 'waiting' && !plainTextWaiting) || this.isDead() || (!this.identity && !this.unboundWritable) });
+      return;
+    }
+    const stintKey = this.computeGhostStintKey(card);
+    if (stintKey === this.ghostStintKey) return;
+    this.cancelGhostProbe({ clearState: false });
+    this.ghostStintKey = stintKey;
+    if (this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey) return;
+    this.ghostSuggestion = '';
+    const delays = [700, 1800, 3500];
+    let attempt = 0;
+    const context = this.sessionContext();
+    const runProbe = () => {
+      this.ghostRetryTimer = null;
+      if (this.disposed || !this.active || this.visible === false || this.ghostUnsupported || this.ghostStintKey !== stintKey
+        || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
+        || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
+        if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
+        return;
+      }
+      const ctl = this.ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
+      Promise.resolve(this.api.terminalSuggestion(this.p.id, ctl.signal, { surface: 'chat' })).then((res) => {
+        if (this.ghostProbe !== ctl) return;
+        this.ghostProbe = null;
+        if (this.disposed || this.ghostStintKey !== stintKey || !this.sameSession(context)) return;
+        const text = typeof res?.suggestion === 'string' ? res.suggestion.replace(/\s+/g, ' ').trim() : '';
+        if (text) {
+          this.ghostSuggestion = text;
+          this.ghostProbeDoneKey = stintKey;
+          this.syncGhostOverlay();
+          return;
+        }
+        if (attempt < delays.length && typeof setTimeout === 'function') {
+          this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
+        } else {
+          this.ghostProbeDoneKey = stintKey;
+        }
+      }, (err) => {
+        if (this.ghostProbe === ctl) this.ghostProbe = null;
+        if (err?.status === 404) { this.ghostUnsupported = true; return; }
+        if (!this.ghostSuggestion && this.ghostStintKey === stintKey) this.ghostStintKey = '';
+      });
+    };
+    if (typeof setTimeout === 'function') {
+      this.ghostRetryTimer = setTimeout(runProbe, 10);
+    } else {
+      runProbe();
+    }
+  }
+  dismissGhostSuggestion() {
+    if (!this.isGhostVisible()) return false;
+    this.ghostConsumedKey = this.ghostStintKey;
+    this.ghostSuggestion = '';
+    this.cancelGhostProbe({ clearState: false });
+    this.syncGhostOverlay();
+    return true;
+  }
+  acceptGhostSuggestion() {
+    if (!this.isGhostVisible()) return false;
+    const text = this.ghostSuggestion;
+    this.ghostConsumedKey = this.ghostStintKey;
+    this.cancelGhostProbe({ clearState: false });
+    this.input.value = text;
+    this.input.setSelectionRange?.(text.length, text.length);
+    this.draftCaret = null;
+    this.editDraft();
+    this.syncDraftPresence();
+    this.resizeInput();
+    this.updateComposer();
+    this.saveDraft();
+    this.focus();
+    return true;
+  }
+  dispose({ saveDraft = true } = {}) {
+    if (!saveDraft) this.dropDraft = true;
+    this.cancelGhostProbe({ clearState: true });
+    this.dialogProbe?.abort(); this.dialogProbe = null;
+    this.inlineDialogProbe?.abort?.(); this.inlineDialogProbe = null;
+    if (this.inlineDialogPollTimer && typeof clearTimeout === 'function') { clearTimeout(this.inlineDialogPollTimer); this.inlineDialogPollTimer = 0; }
+    if (this.dialogRefreshTimer) { clearTimeout(this.dialogRefreshTimer); this.dialogRefreshTimer = null; }
+    if (this.localQueueTimer) { clearTimeout(this.localQueueTimer); this.localQueueTimer = 0; }
     this.closeSlashMenu?.(); this.closeEffortPopover?.(false); this.unbindPopoverOutsideClose?.();
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
     this.editingComment = null; this.flushCommentEdit = null; this.unbindCommentEditIme?.(); this.unbindCommentEditIme = null;
     this.stopFocus?.(); this.jumpFocus?.(); this.modelSwitching?.restoreFocus?.(); this.unbindQuestionIme?.();
-    this.saveDraft(); this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.(); this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
+    if (saveDraft && !this.dropDraft) this.saveDraft();
+    else if (this.draftSaveTimer && typeof clearTimeout === 'function') { clearTimeout(this.draftSaveTimer); this.draftSaveTimer = 0; }
+    this.disposed = true; this.stopRunTick?.(); this.cancelLayoutPin?.(); this.pendingScrollRestore = null; this.cancelRead(); this.cancelUploads(); this.cancelQueueRead();
     this.pruneAttachmentPreviews(true);
     this.uploadFailures = []; this.uploadReady = ''; this.uploadReadyVersion = 0;
-    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval();
+    this.observer.disconnect(); this.resizeObserver.disconnect(); this.unbindIme(); this.unsub(); this.unsubAgentEvent?.(); this.unsubTerminalState?.(); this.unsubApproval(); this.unsubReplySuggestionSettings?.(); this.unsubSettingsVisibility?.();
+    this.promptObserver?.disconnect();
+    this.delegations?.dispose();
+    this.statusFloat?.dispose?.();
     this.navigation.dispose();
     this.rail?.dispose?.();
     this.selectionBar?.dispose?.();
+    this.items?.clear?.();
+    this.windowPage?.clear?.();
+    this.projected = this.projectedRows = this.renderedProjection = null;
+    this.latestProcessNodes = [];
+    this.approvalItems?.clear?.();
+    this.approvalVersions?.clear?.();
+    this.approvalCards = null;
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);

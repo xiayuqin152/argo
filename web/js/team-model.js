@@ -6,6 +6,29 @@ import { redactText } from './redact.js';
 
 import { AUTONOMY_FIELD, validAutonomy } from './autonomy.js';
 
+// Prioritize whole branches. Only roots compete with one another, so a
+// descendant never leaves its real parent when two entries share a race.
+export function teamOutlineComponents(rows, lifeById) {
+  const priority = { waiting: 0, running: 1, starting: 2, queued: 3 };
+  const components = [], races = new Map();
+  let branch;
+  for (const m of rows) {
+    if (m.treeDepth === 1 || !branch) {
+      const race = m.task?.race?.id;
+      branch = race && races.get(race);
+      if (!branch) {
+        branch = { race, members: [], roots: 0, prio: 4 };
+        if (race) races.set(race, branch);
+        components.push(branch);
+      }
+      branch.roots++;
+    }
+    branch.members.push(m);
+    branch.prio = Math.min(branch.prio, priority[lifeById.get(m.id)] ?? 4);
+  }
+  return components.sort((a, b) => a.prio - b.prio);
+}
+
 // UT-02: the automatic-continuation line of a task card, or ''.
 export function autoLine(c) {
   if (c?.autoPending) return '本轮未完成，即将在同一会话自动续跑';
@@ -43,9 +66,9 @@ export function taskAsk(t) {
 }
 
 // One lifecycle for a team member (a native child or a CLI task card), read
-// by the Lead's LD ×N count. A finished,
-// failed or self-continuing round never waits; only then do an ask, a
-// question or blockers make a member wait (loomd's TaskWaitsOnUser).
+// by the Lead's LD ×N count. For CLI tasks, failed/cancelled and continued
+// rounds never wait; only the latest round's ask, question or blockers can
+// make a done/blocked member wait (loomd's TaskWaitsOnUser).
 // running | starting | queued | waiting, or null for an ended member.
 const hasEnded = (ended) => ended != null && ended !== '' && ended !== '0001-01-01T00:00:00Z' && Date.parse(ended) > 0;
 export function memberLifecycle(member) {
@@ -54,7 +77,7 @@ export function memberLifecycle(member) {
   // only active members require a zero ended timestamp to count as running.
   if (task) {
     if (stateEnded(task.state)) {
-      return task.state === 'done' && task.outcome === 'blocked' && !task.autoPending && !task.autoNext && taskAsk(task) ? 'waiting' : null;
+      return task.state === 'done' && (!task.latest || task.latest === task.id) && task.outcome === 'blocked' && !task.autoPending && !task.autoNext && taskAsk(task) ? 'waiting' : null;
     }
     if (task.state === 'queued') return 'queued';
     if (task.state === 'starting') return 'starting';
@@ -206,7 +229,7 @@ export const canResumeAfterFailure = (c) => stateEnded(c?.state)
 export function bulkResumeReason(c) {
   if (!c || !['failed', 'crashed'].includes(c.state)) return '只支持失败或崩溃的原执行';
   if (!c.latest || c.latest !== c.id) return '不是可确认的最新执行';
-  if (c.question || taskAsk(c)) return '请先处理问题或受阻原因';
+  if (c.question || taskAsk(c)) return '等待主会话处理';
   if (!canResumeAfterFailure(c)) return '已有或正在等待后继执行';
   if (c.check?.state === 'checking' || c.mutation?.state === 'running') return '复核或变异验证仍在运行';
   if (c.race) return '竞速成员不参与批量续跑';
@@ -222,7 +245,7 @@ export function followupItem(c) {
   let off = '';
   if (!c.latest) off = '无法确认最新轮次';
   else if (c.latest !== c.id) off = '这是历史轮次，请查看最新执行';
-  else if (c.question || taskAsk(c)) off = '任务有待答问题，请先处理';
+  else if (c.question || taskAsk(c)) off = '等待主会话处理';
   else if (c.autoPending || c.autoNext || c.next?.length || c.retries?.length) off = '任务已有或正在等待后继执行';
   else if (c.check && !['none', 'passed'].includes(c.check.state)) off = ['checking', 'unconfirmed'].includes(c.check.state) ? '复核尚未结束' : '请先处理复核结果';
   return { label: '继续这项任务…', disabled: !!off, sub: off, title: off || '补充要求，在这个任务的原会话继续' };
@@ -401,7 +424,7 @@ function clipSummary(text) {
 // merge-preflight lines (board-model preflightLines). {text, tone}.
 export function compactLine(c, preflight = []) {
   if (!c) return { text: '', tone: '' };
-  if (c.question) return { text: '待答复：' + c.question.question.text, tone: 'warn' };
+  if (c.question) return { text: '等待主会话处理', tone: '' };
   if (c.blockers?.length) return { text: '阻塞：' + c.blockers.join('；'), tone: 'warn' };
   if (c.blockedReason) return { text: '依赖阻塞：' + c.blockedReason, tone: 'warn' };
   // The summary for people when loomd has one; the raw text is in the detail.
@@ -539,12 +562,17 @@ export function progressCheckCell(tasks, root) {
 // FT30-03: a worktree task's distance from its base's current local tip
 // (`worktree.distance` of GET /api/tasks and the team card). '' when the task
 // has none (it works on its base, or its worktree was removed).
-export function baseLine(w) {
+export function baseLine(w, { compact = false } = {}) {
   const d = w?.distance;
   if (!d) return '';
-  if (d.error) return `无法与 ${w.base} 比较：${d.error}`;
-  const behind = d.behind > 0 ? `落后 ${w.base} ${d.behind}` : `已包含 ${w.base} 最新`;
-  return d.ahead > 0 ? `${behind} · 领先 ${d.ahead}` : behind;
+  const pinned = (w.baseCommit && w.base === w.baseCommit) || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(w.base);
+  const base = pinned ? `提交 ${w.base.slice(0, 8)}` : w.base;
+  if (d.error) return compact ? '分支比较失败' : `无法与 ${base} 比较：${d.error}`;
+  const parts = [];
+  if (d.behind > 0) parts.push(`落后 ${pinned && compact ? '' : base + ' '}${d.behind}`);
+  else if (!compact) parts.push(pinned ? `基于${base}` : `已包含 ${base} 最新`);
+  if (d.ahead > 0) parts.push(`领先 ${d.ahead}`);
+  return parts.join(' · ');
 }
 
 // What 「让 Lead 同步到最新 base」 queues for the task's Lead: the Lead

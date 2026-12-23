@@ -48,6 +48,7 @@ function install(t) {
   };
   URL.revokeObjectURL = (url) => { active.delete(url); events.push(['revoke', url]); };
   globalThis.Image = class {
+    constructor() { this.style = {}; }
     set src(value) {
       this._src = value;
       loads.push(value);
@@ -59,21 +60,28 @@ function install(t) {
     }
     get src() { return this._src; }
   };
-  let protectedSource = true;
   const pixels = () => new Uint8ClampedArray(100 * 100 * 4);
-  const ctx = {
-    clearRect() {},
-    drawImage(source) { protectedSource = !String(source.src).startsWith('blob:'); },
-    getImageData() {
-      if (protectedSource) throw new Error('controlled protected-canvas read');
-      return { data: pixels() };
-    },
-    createImageData() { return { data: pixels() }; },
-    putImageData() {},
+  const makeCtx = () => {
+    // Match WHATWG HTML Canvas origin-clean: once tainted by a non-blob image,
+    // getImageData() throws permanently on this canvas until a fresh canvas is created.
+    let tainted = false;
+    return {
+      clearRect() {},
+      drawImage(source) { if (!String(source.src).startsWith('blob:')) tainted = true; },
+      getImageData() {
+        if (tainted) throw new Error('controlled protected-canvas read');
+        return { data: pixels() };
+      },
+      createImageData() { return { data: pixels() }; },
+      putImageData() {},
+    };
   };
   globalThis.document = {
     createElement(tag) {
-      if (tag === 'canvas') return { width: 0, height: 0, style: {}, getContext: () => ctx };
+      if (tag === 'canvas') {
+        const ctx = makeCtx();
+        return { width: 0, height: 0, style: {}, getContext: () => ctx };
+      }
       return new El(tag);
     },
     createTextNode(text) { return { nodeType: 3, textContent: text }; },
@@ -132,4 +140,28 @@ test('destroy during delayed fallback fetch leaves no live Blob URL', async (t) 
     { live: [], createsAfterDestroy: [], requests: 1 },
     'a destroyed viewer must not fetch further or allocate unrevoked object URLs',
   );
+});
+
+test('partial fallback failure then retry reuses existing pixelImg without leaking Blob URLs and allocates untainted canvas', async (t) => {
+  const probe = install(t);
+  let afterAttempts = 0;
+  const view = start(async (url) => {
+    if (url === 'controlled:after') {
+      afterAttempts++;
+      if (afterAttempts === 1) throw new Error('transient network error');
+    }
+    return new Blob([url]);
+  });
+  await until(() => afterAttempts === 1, 'first attempt failed on after');
+  await turn();
+  assert.equal(view.state.diff, null);
+  assert.equal(probe.active.size, 1, 'only before pixelURL stays cached after partial failure');
+
+  view.setMode('side');
+  view.setMode('diff');
+  await until(() => view.state.diff, 'retry succeeded on untainted canvas');
+  assert.ok(view.state.diff.canvas);
+  assert.equal(probe.active.size, 2, 'no duplicate/leaked blob URL on retry');
+  view.destroy();
+  assert.equal(probe.active.size, 0);
 });

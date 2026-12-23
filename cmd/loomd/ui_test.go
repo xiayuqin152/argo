@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,20 +24,48 @@ func runUI(args ...string) (int, string, string) {
 	return code, out.String(), errb.String()
 }
 
+func TestUIFileHelp(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"open": "1-based", "preview": "preview a file", "diff": "built-in review",
+		"changed": "uncommitted changes", "mcp": "ui_open",
+	} {
+		code, out, stderr := runUI(cmd, "--help")
+		if code != 0 || !strings.Contains(out, "argo ui "+cmd+" ") || !strings.Contains(out, want) {
+			t.Errorf("ui %s --help: exit %d, stdout %q, stderr %q", cmd, code, out, stderr)
+		}
+	}
+}
+
 func TestSplitLocation(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	literal := filepath.Join(dir, "中文 文件:7")
+	if err := os.WriteFile(literal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	for in, want := range map[string][3]any{
-		"a.go":        {"a.go", 0, 0},
-		"a.go:12":     {"a.go", 12, 0},
-		"a.go:12:4":   {"a.go", 12, 4},
-		"/x/a.go:0":   {"/x/a.go:0", 0, 0},
-		"dir:x/a.go":  {"dir:x/a.go", 0, 0},
-		"a.go:1:2:3":  {"a.go:1", 2, 3},
-		"C++:notline": {"C++:notline", 0, 0},
+		literal:          {literal, 0, 0},
+		literal + ":4":   {literal, 4, 0},
+		literal + ":4:3": {literal, 4, 3},
+		"a.go":           {"a.go", 0, 0},
+		"a.go:12":        {"a.go", 12, 0},
+		"a.go:12:4":      {"a.go", 12, 4},
+		"/x/a.go:0":      {"/x/a.go:0", 0, 0},
+		"dir:x/a.go":     {"dir:x/a.go", 0, 0},
+		"a.go:1:2:3":     {"a.go:1", 2, 3},
+		"C++:notline":    {"C++:notline", 0, 0},
 	} {
-		p, l, c, _ := splitLocation(in)
+		p, l, c := splitLocation(in)
 		if p != want[0] || l != want[1] || c != want[2] {
 			t.Errorf("%s → %s %d %d, want %v", in, p, l, c, want)
+		}
+	}
+}
+
+func TestUIEmptyFilePath(t *testing.T) {
+	for _, verb := range []string{"open", "diff", "preview"} {
+		if code, _, _ := runUI(verb, ""); code != control.CodeUsage {
+			t.Errorf("%s accepted an empty path, exit %d", verb, code)
 		}
 	}
 }
@@ -105,6 +134,17 @@ func TestUICommands(t *testing.T) {
 	}
 	if code, out, _ := runUI("notify", "again", "--id=k1"); code != 0 || !strings.Contains(out, "未重复发送") {
 		t.Fatalf("dedupe: %d %s", code, out)
+	}
+	if code, out, stderr := runUI("notify", "--id", "--", "双横线", "--json"); code != 0 {
+		t.Fatalf("notify --id -- --json: %d %s", code, stderr)
+	} else {
+		var nres uibus.Result
+		if err := json.Unmarshal([]byte(out), &nres); err != nil || nres.Op != "notify" {
+			t.Fatalf("notify --id -- --json output = %q (%v)", out, err)
+		}
+	}
+	if ev := recv(); ev.Title != "双横线" || ev.Body != "" || ev.Key != "--" {
+		t.Fatalf("notify --id -- event %+v", ev)
 	}
 	if code, _, stderr := runUI("terminal", "new", "--title", "构建"); code != 0 {
 		t.Fatalf("terminal new: %d %s", code, stderr)
@@ -208,5 +248,99 @@ func TestUIURL(t *testing.T) {
 	case ev := <-p.Events:
 		t.Fatalf("unexpected event %+v", ev)
 	default:
+	}
+}
+
+func TestParseInterleavedDoubleDashFlagValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		args       []string
+		wantID     string
+		wantJSON   bool
+		wantSubmit bool
+		wantPos    []string
+	}{
+		{
+			name:     "double-dash flag value keeps parsing trailing flags",
+			args:     []string{"--id", "--", "Build done", "--json"},
+			wantID:   "--",
+			wantJSON: true,
+			wantPos:  []string{"Build done"},
+		},
+		{
+			name:     "single-dash form with double-dash value",
+			args:     []string{"-id", "--", "Build done", "--json"},
+			wantID:   "--",
+			wantJSON: true,
+			wantPos:  []string{"Build done"},
+		},
+		{
+			name:     "equals-attached double-dash value",
+			args:     []string{"--id=--", "Build done", "--json"},
+			wantID:   "--",
+			wantJSON: true,
+			wantPos:  []string{"Build done"},
+		},
+		{
+			name:       "interleaved positional before and after double-dash value",
+			args:       []string{"term-1", "--id", "--", "body", "--submit", "--json"},
+			wantID:     "--",
+			wantJSON:   true,
+			wantSubmit: true,
+			wantPos:    []string{"term-1", "body"},
+		},
+		{
+			name:     "double-dash value followed by real double-dash terminator",
+			args:     []string{"--id", "--", "--", "Build done", "--json"},
+			wantID:   "--",
+			wantJSON: false,
+			wantPos:  []string{"Build done", "--json"},
+		},
+		{
+			name:     "bool flag followed by real double-dash terminator",
+			args:     []string{"--json", "--", "Build done", "--id", "x"},
+			wantID:   "",
+			wantJSON: true,
+			wantPos:  []string{"Build done", "--id", "x"},
+		},
+		{
+			name:     "equals bool flag followed by real double-dash terminator",
+			args:     []string{"--json=false", "--", "Build done", "--id", "x"},
+			wantID:   "",
+			wantJSON: false,
+			wantPos:  []string{"Build done", "--id", "x"},
+		},
+		{
+			name:     "flag value resembling bool flag before real terminator",
+			args:     []string{"--id", "--json", "--", "Build done", "--submit"},
+			wantID:   "--json",
+			wantJSON: false,
+			wantPos:  []string{"Build done", "--submit"},
+		},
+		{
+			name:     "leading real double-dash terminator",
+			args:     []string{"--", "--id", "x", "--json"},
+			wantID:   "",
+			wantJSON: false,
+			wantPos:  []string{"--id", "x", "--json"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := flag.NewFlagSet("test", flag.ContinueOnError)
+			id := f.String("id", "", "")
+			asJSON := f.Bool("json", false, "")
+			submit := f.Bool("submit", false, "")
+			pos, err := parseInterleaved(f, tc.args, uiUsage)
+			if err != nil {
+				t.Fatalf("parseInterleaved(%v) unexpected error: %v", tc.args, err)
+			}
+			if *id != tc.wantID || *asJSON != tc.wantJSON || *submit != tc.wantSubmit || !reflect.DeepEqual(pos, tc.wantPos) {
+				t.Fatalf("parseInterleaved(%v) = (id=%q json=%v submit=%v pos=%v), want (id=%q json=%v submit=%v pos=%v)",
+					tc.args, *id, *asJSON, *submit, pos, tc.wantID, tc.wantJSON, tc.wantSubmit, tc.wantPos)
+			}
+		})
 	}
 }
