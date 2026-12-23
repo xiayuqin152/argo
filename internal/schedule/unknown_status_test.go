@@ -96,6 +96,71 @@ func (f *fixture) seedRunningRound(item Item, taskID string, plan time.Time) Run
 	return old
 }
 
+func TestReconcileRetriesResultAndMissedTogether(t *testing.T) {
+	agent := newScriptedStatusAgent()
+	f := newFixture(t, func(o *Options) {
+		o.Agent = agent
+		o.PollInterval = time.Millisecond
+	})
+	item := f.createWith("状态恢复后补跑", func(it *Item) { it.CatchUp = true })
+	now := f.clk.Now()
+	old := f.seedRunningRound(item, "old-task", now.Add(-5*time.Minute))
+	agent.setProbes(old.TaskID, []agentProbe{
+		{err: errors.New("transient")},
+		{state: AgentState{Ended: true}},
+	})
+	repair := f.breakSave()
+	f.svc.resume()
+	f.svc.markMissed(now)
+	waitFor(t, "reconciled result queued for retry", func() bool {
+		f.svc.mu.Lock()
+		defer f.svc.mu.Unlock()
+		return len(f.svc.unsaved) == 1
+	})
+	if f.inflightRun(item.ID) != old.ID || agent.startCount() != 0 || len(f.svc.Notices()) != 0 {
+		t.Fatal("reconcile released the slot before saving the result")
+	}
+	repair()
+	f.svc.Tick(now)
+	f.svc.Tick(now)
+	runs := f.fileState().Runs
+	if len(runs) != 3 || runs[0].Status != RunDone || runs[1].Status != RunMissed ||
+		runs[2].Trigger != TriggerCatchUp || runs[2].Status != RunRunning || !runs[2].Plan.Equal(now) ||
+		agent.startCount() != 1 || f.inflightRun(item.ID) != runs[2].ID {
+		t.Fatalf("reconciled catch-up lost on retry: runs=%+v starts=%d", runs, agent.startCount())
+	}
+}
+
+func TestReenableWhileStatusUnknownStartsFreshSchedule(t *testing.T) {
+	agent := newScriptedStatusAgent()
+	f := newFixture(t, func(o *Options) {
+		o.Agent = agent
+		o.PollInterval = time.Millisecond
+	})
+	item := f.createWith("重新启用", func(*Item) {})
+	now := f.clk.Now()
+	old := f.seedRunningRound(item, "old-task", now.Add(-5*time.Minute))
+	agent.setDrainErr(old.TaskID, errors.New("transient"))
+	f.svc.resume()
+	f.svc.markMissed(now)
+	off := false
+	if _, err := f.svc.Update(item.ID, Patch{Enabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	f.enable(item.ID)
+	live := now.Add(time.Minute)
+	f.clk.Set(live)
+	agent.setProbes(old.TaskID, []agentProbe{{state: AgentState{Ended: true}}})
+	waitFor(t, "old round reconciled", func() bool {
+		run, _ := f.svc.Run(old.ID)
+		return run.Status == RunDone
+	})
+	f.svc.Tick(live)
+	if got := f.fileState().Runs; len(got) != 2 || got[1].Status != RunRunning || !got[1].Plan.Equal(live) || agent.startCount() != 1 {
+		t.Fatalf("old probe consumed a newly enabled slot: %+v", got)
+	}
+}
+
 // A transient Status failure after restart must not turn the surviving task
 // into a failure or free its concurrency slot. Once an authoritative ended
 // observation arrives, the round closes normally and the missed slot is
@@ -404,9 +469,8 @@ func TestUnknownRoundStaysVisibleInSnapshot(t *testing.T) {
 	}
 }
 
-// Delete clears only the reconcile retry marker; the kept inflight slot still
-// owns the round for undo. An authoritative ending after Restore must therefore
-// finish it rather than leaving the slot held forever.
+// Undo preserves the probe and its slot. A Tick cannot consume the missed
+// plans while the restored round's liveness is still unknown.
 func TestUnknownRoundFinishesAfterDeleteRestore(t *testing.T) {
 	agent := newScriptedStatusAgent()
 	f := newFixture(t, func(o *Options) {
@@ -418,13 +482,17 @@ func TestUnknownRoundFinishesAfterDeleteRestore(t *testing.T) {
 	agent.setDrainErr("old-task", errors.New("task store unavailable"))
 
 	f.svc.resume()
+	f.svc.markMissed(f.clk.Now())
 	if err := f.svc.Delete(item.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.svc.Restore(item.ID); err != nil {
 		t.Fatal(err)
 	}
-	agent.setDrainErr("old-task", nil)
+	f.svc.Tick(f.clk.Now())
+	if got := f.fileState().Cursors[item.ID]; !got.Equal(old.Plan) {
+		t.Fatalf("undo let a tick advance an unresolved cursor to %v", got)
+	}
 	agent.setProbes("old-task", []agentProbe{{state: AgentState{Ended: true, Outcome: "reported_done"}}})
 
 	waitFor(t, "restored unknown round finished", func() bool {
@@ -433,6 +501,9 @@ func TestUnknownRoundFinishesAfterDeleteRestore(t *testing.T) {
 	})
 	if held := f.inflightRun(item.ID); held != "" {
 		t.Fatalf("finished restored round still holds slot: %q", held)
+	}
+	if runs := f.fileState().Runs; len(runs) != 2 || runs[1].Status != RunMissed || agent.startCount() != 0 {
+		t.Fatalf("undo lost the missed slot: %+v", runs)
 	}
 }
 
@@ -606,8 +677,8 @@ func TestReconcileUnknownDoesNotMarkUnrelatedItemMissed(t *testing.T) {
 			f.clk.Set(dueAt)
 
 			if tc.drainErr == nil {
-				agent.setDrainErr("old-task", nil)
 				agent.setProbes("old-task", tc.probes[1:])
+				agent.setDrainErr("old-task", nil)
 			}
 
 			waitFor(t, "reconcileUnknown finished for itemA", func() bool {
@@ -649,6 +720,15 @@ func TestReconcileUnknownDoesNotMarkUnrelatedItemMissed(t *testing.T) {
 
 			// The next live Tick must dispatch itemB normally.
 			f.svc.Tick(dueAt)
+			wantLive := RunRunning
+			if tc.wantState == RunRunning {
+				wantLive = RunSkipped // only a surviving target still owns the slot
+			}
+			runsA, err := f.svc.Runs(itemA.ID, 10)
+			if err != nil || len(runsA) != 3 || runsA[1].Status != RunMissed || !runsA[1].Plan.Equal(start) ||
+				!runsA[0].Plan.Equal(dueAt) || runsA[0].Status != wantLive || runsA[0].Trigger != TriggerSchedule {
+				t.Fatalf("probe changed the startup cutoff: runs=%+v err=%v", runsA, err)
+			}
 			runsB, err = f.svc.Runs(itemB.ID, 10)
 			if err != nil {
 				t.Fatal(err)
@@ -660,7 +740,7 @@ func TestReconcileUnknownDoesNotMarkUnrelatedItemMissed(t *testing.T) {
 	}
 }
 
-func TestMarkMissedForSkipsDispatchAfterClose(t *testing.T) {
+func TestStartupSkipsDispatchAfterClose(t *testing.T) {
 	agent := newScriptedStatusAgent()
 	f := newFixture(t, func(o *Options) {
 		o.Agent = agent
@@ -678,16 +758,17 @@ func TestMarkMissedForSkipsDispatchAfterClose(t *testing.T) {
 		f.svc.mu.Unlock()
 		t.Fatal(err)
 	}
+	f.svc.queueMissedLocked(now)
 	f.svc.mu.Unlock()
 
 	f.svc.Close()
-	f.svc.markMissedFor(now, item.ID)
+	f.svc.resumeRounds()
 
 	if agent.startCount() != 0 {
-		t.Fatalf("markMissedFor dispatched %d starts after Close()", agent.startCount())
+		t.Fatalf("startup dispatched %d starts after Close()", agent.startCount())
 	}
 	runs, _ := f.svc.Runs(item.ID, 10)
 	if len(runs) != 0 {
-		t.Fatalf("markMissedFor mutated runs after Close(): %+v", runs)
+		t.Fatalf("startup mutated runs after Close(): %+v", runs)
 	}
 }

@@ -181,16 +181,16 @@ func workflowMeta(script string) (string, []string) {
 		if end >= 0 {
 			var phases []string
 			for _, m := range metaTitle.FindAllStringSubmatch(meta[loc[1]:loc[1]+end], -1) {
-				phases = append(phases, quotedText(m))
+				phases = append(phases, strings.Clone(quotedText(m)))
 			}
 			if m := metaName.FindStringSubmatch(meta[:phasesAt]); m != nil {
-				name = quotedText(m)
+				name = strings.Clone(quotedText(m))
 			}
 			return name, phases
 		}
 	}
 	if m := metaName.FindStringSubmatch(meta[:phasesAt]); m != nil {
-		name = quotedText(m)
+		name = strings.Clone(quotedText(m))
 	}
 	return name, nil
 }
@@ -230,12 +230,9 @@ func workflowActivity(in object) string {
 	return "工作流 " + name
 }
 
-func (f *claudeFile) workflowCall(id string, in object, at time.Time) {
-	if f.workflowCalls == nil {
-		f.workflowCalls = map[string]claudeWorkflowCall{}
-	}
+func workflowCall(in object, at time.Time) *claudeWorkflowCall {
 	name, phases := workflowMeta(workflowScript(in))
-	f.workflowCalls[id] = claudeWorkflowCall{Name: name, Phases: phases, At: at, ScriptPath: str(in["scriptPath"])}
+	return &claudeWorkflowCall{Name: name, Phases: phases, At: at, ScriptPath: str(in["scriptPath"])}
 }
 
 func claudeContentHasRunIDHint(v any) bool {
@@ -260,41 +257,15 @@ func claudeContentHasRunIDHint(v any) bool {
 
 // workflowStarted binds a Workflow call to the run and task ID its structured
 // toolUseResult or text output names.
-func (f *claudeFile) workflowStarted(callID string, failed bool, result object, content any, at time.Time) {
-	f.workflowStartedFields(
-		callID, failed,
-		firstNonEmpty(str(result["runId"]), str(result["run_id"])),
-		firstNonEmpty(str(result["taskId"]), str(result["task_id"])),
-		firstNonEmpty(str(result["scriptPath"]), str(result["script_path"])),
-		firstNonEmpty(str(result["workflowName"]), str(result["workflow_name"])),
-		str(result["summary"]),
-		content, at,
-	)
-}
-
-func (f *claudeFile) workflowStartedWire(callID string, failed bool, tur *claudeToolUseResultWire, content *claudeLazyContent, at time.Time) {
-	var runID, taskID, scriptPath, wfName, summary string
-	if tur != nil {
-		runID = firstNonEmpty(tur.RunID, tur.RunIDSnake)
-		taskID = firstNonEmpty(tur.TaskID, tur.TaskIDSnake)
-		scriptPath = firstNonEmpty(tur.ScriptPath, tur.ScriptPathSnake)
-		wfName = firstNonEmpty(tur.WorkflowName, tur.WorkflowNameSnake)
-		summary = tur.Summary
-	}
-	var contentArg any
-	if content != nil {
-		contentArg = content
-	}
-	f.workflowStartedFields(callID, failed, runID, taskID, scriptPath, wfName, summary, contentArg, at)
-}
-
-func (f *claudeFile) workflowStartedFields(callID string, failed bool, runID, taskID, scriptPath, wfName, summary string, content any, at time.Time) {
-	call, hadCall := f.workflowCalls[callID]
-	if hadCall {
-		delete(f.workflowCalls, callID)
-	}
-	if failed {
-		return
+func (f *claudeFile) workflowStarted(pending *claudeWorkflowCall, result object, content any, at time.Time) {
+	runID := firstNonEmpty(str(result["runId"]), str(result["run_id"]))
+	taskID := firstNonEmpty(str(result["taskId"]), str(result["task_id"]))
+	scriptPath := firstNonEmpty(str(result["scriptPath"]), str(result["script_path"]))
+	wfName := firstNonEmpty(str(result["workflowName"]), str(result["workflow_name"]))
+	summary := str(result["summary"])
+	var call claudeWorkflowCall
+	if pending != nil {
+		call = *pending
 	}
 	var text string
 	textLoaded := false
@@ -305,10 +276,10 @@ func (f *claudeFile) workflowStartedFields(callID string, failed bool, runID, ta
 		}
 		return text
 	}
-	if runID == "" && hadCall && claudeContentHasRunIDHint(content) {
+	if runID == "" && pending != nil && claudeContentHasRunIDHint(content) {
 		if t := loadText(); strings.Contains(t, "Run ID:") {
 			if m := runIDText.FindStringSubmatch(t); m != nil {
-				runID = m[1]
+				runID = strings.Clone(m[1])
 			}
 		}
 	}
@@ -319,7 +290,7 @@ func (f *claudeFile) workflowStartedFields(callID string, failed bool, runID, ta
 		if lazy, ok := content.(*claudeLazyContent); !ok || bytes.Contains(lazy.raw, claudeTaskIDNeedle) {
 			if t := loadText(); strings.Contains(t, "Task ID:") {
 				if m := taskIDText.FindStringSubmatch(t); m != nil {
-					taskID = m[1]
+					taskID = strings.Clone(m[1])
 				}
 			}
 		}

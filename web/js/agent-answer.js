@@ -5,7 +5,7 @@
 // nothing stays on screen. The copy is the native Markdown, not the TUI's
 // hard-wrapped rendering.
 import { h, icon, bus, isMac } from './util.js';
-import { api } from './api.js';
+import { api, apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { displayName } from './agent-name.js';
@@ -14,6 +14,7 @@ import { inNativeShell, openExternal } from './bridge.js';
 import { handleTerminalLink, isLoopbackUrl, remoteLinkHint, terminalLinkHint } from './link-actions.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
 import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
+import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
 import { autoLabel } from './agentrail-model.js';
 import { answerable, pathSegments, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
 import { tableView } from './table-view.js';
@@ -25,17 +26,29 @@ import { chooseQuoteTarget } from './quote-to.js';
 
 export { answerable };
 
+const answerApi = (src) => (src?.hostID && typeof apiFor === 'function' ? apiFor(src.hostID) : api);
+const pinSource = (src) => (src?.hostID ? src : { ...(src || {}), ws: src?.ws ?? app.wsId, hostID: activeHostID() });
+
 // External sources are tied to the host/workspace where they were opened.
 // A delayed read must never place one host's answer into another host's draft.
-export function checkAnswerSource(src) {
-  if (src.hostID && (src.hostID !== activeHostID() || src.ws !== app.wsId)) throw new Error('主机或工作区已切换，请重新打开回答');
+export function checkAnswerSource(src, { allowFloating = false } = {}) {
+  if (allowFloating && src?.floating) return;
+  if (src.hostID && (src.hostID !== activeHostID() || (!src.crossWorkspace && src.ws !== app.wsId))) {
+    throw new Error('主机或工作区已切换，请重新打开回答');
+  }
 }
 export async function readAnswer(src, pick = {}) {
-  checkAnswerSource(src);
+  checkAnswerSource(src, { allowFloating: true });
+  const client = answerApi(src);
   const v = src.session && !src.run?.startsWith('unmanaged:')
-   ? await api.sessionAnswer(src.session.id, { ws: src.ws, engine: src.session.engine, external: src.external ? '1' : undefined })
-   : await api.agentAnswer(src.run, { ...pick, session: src.session?.id });
-  checkAnswerSource(src);
+    ? await client.sessionAnswer(src.session.id, {
+        ws: src.ws,
+        engine: src.session.engine,
+        ...(src.session.source ? { source: src.session.source } : {}),
+        external: src.external ? '1' : undefined,
+      })
+    : await client.agentAnswer(src.run, { ...pick, session: src.session?.id });
+  checkAnswerSource(src, { allowFloating: true });
   return v;
 }
 
@@ -56,14 +69,15 @@ export function answerMenuItems(src) {
 // Agent of the context as a reference chip, from 「〈A 的标题〉· 最后回答」.
 // view: the answer the layer shows (its turn), else the latest is read.
 export async function forwardAnswer(src, { view = null, x, y, anchor = null } = {}) {
+  const pinned = pinSource(src);
   let v = view;
   if (!v) {
-    try { v = await readAnswer(src); } catch (e) { toastError('读取回答失败：', e); return; }
+    try { v = await readAnswer(pinned); } catch (e) { toastError('读取回答失败：', e); return; }
   }
-  try { checkAnswerSource(src); } catch (e) { toastError('转交失败：', e); return; }
-  const r = answerQuote({ source: src.title || (app.agents.get(src.run) ? displayName(src.run) : 'Agent'), text: v?.text, turn: v?.turn && v.turn < v.turns ? v.turn : 0 });
+  try { checkAnswerSource(pinned); } catch (e) { toastError('转交失败：', e); return; }
+  const r = answerQuote({ source: pinned.title || (app.agents.get(pinned.run) ? displayName(pinned.run) : 'Agent'), text: v?.text, turn: v?.turn && v.turn < v.turns ? v.turn : 0 });
   if (r.error) { toast(r.error, 'warn'); return; }
-  chooseQuoteTarget(r.quote, { ctx: src.ctx || app.ui.ctx, exclude: src.terminal, x, y, anchor, title: '转给哪个 Agent' });
+  chooseQuoteTarget(r.quote, { ctx: pinned.ctx || app.ui.ctx, exclude: pinned.terminal, x, y, anchor, title: '转给哪个 Agent' });
 }
 
 // tables: only the answer's tables (FT41-01, 「查看回答里的表格」).
@@ -71,17 +85,18 @@ export async function forwardAnswer(src, { view = null, x, y, anchor = null } = 
 // hit: a session full-text match in that turn (FT10-02); the layer opens
 // scrolled to it, the hit marked.
 export async function openAnswer(src, { tables = false, turn, prompt, hit = null, caseSensitive = false } = {}) {
+  const pinned = pinSource(src);
   let v;
-  try { v = await readAnswer(src, { turn, prompt }); } catch (e) { toastError('读取回答失败：', e); return; }
+  try { v = await readAnswer(pinned, { turn, prompt }); } catch (e) { toastError('读取回答失败：', e); return; }
   const found = tables ? answerTables(v.text) : null;
   if (found && !found.length) { toast(v.text ? '最近一条回答里没有表格' : '这一轮还没有回答', 'warn'); return; }
   let ctl;
   // Each turn is shown with its links probed, so nothing underlines late.
-  const prepare = async (view) => ({ view, link: await linkContext(src, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
+  const prepare = async (view) => ({ view, link: await linkContext(pinned, [view.text, ...view.process.map((it) => it.text || '')], () => ctl?.close(null)) });
   let cur = await prepare(v);
-  try { checkAnswerSource(src); } catch (e) { toastError('读取回答失败：', e); return; }
+  try { checkAnswerSource(pinned, { allowFloating: true }); } catch (e) { toastError('读取回答失败：', e); return; }
   const link = cur.link;
-  const title = src.title || (app.agents.get(src.run) ? displayName(src.run) : '');
+  const title = pinned.title || (app.agents.get(pinned.run) ? displayName(pinned.run) : '');
   if (found) {
     const body = h('div.answer', ...found.map((t) => tableView(t, (c) => inlineNodes(c, link))));
     await modal({ title: `回答里的表格（${found.length}）${title ? ' · ' + title : ''}`, body, init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
@@ -91,7 +106,7 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   const titleOf = (view) => `${view.turn && view.turn < view.turns ? `第 ${view.turn} 轮回答` : '本轮回答'}${title ? ' · ' + title : ''}`;
   // Stepping keeps the shown turn until the next one is ready (no loading
   // state); the turn before the shown one is fetched ahead.
-  const fetchTurn = turnCache((n) => readAnswer(src, { turn: n }).then(prepare), (p) => p.view.turn >= p.view.turns);
+  const fetchTurn = turnCache((n) => readAnswer(pinned, { turn: n }).then(prepare), (p) => p.view.turn >= p.view.turns);
   const prefetch = (view) => { if (view.turn > 1) fetchTurn(view.turn - 1).catch(() => {}); };
   let seq = 0;
   const go = async (n) => {
@@ -112,22 +127,23 @@ export async function openAnswer(src, { tables = false, turn, prompt, hit = null
   const keep = async (button) => {
     const view = cur.view, part = selectedPart(body);
     try {
-      const l = await api.addConclusion(src.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
+      checkAnswerSource(pinned, { allowFloating: true });
+      const l = await answerApi(pinned).addConclusion(pinned.run, { turn: view.turn, prompt: view.prompt.nativeId, at: view.at || undefined, question: view.prompt.by === 'argo' ? autoLabel(view.prompt) : view.prompt.text || '', text: part || view.text, part: !!part });
       toast(`${part ? '已把选中部分记为结论' : '已记为结论'}（共 ${l.items.length} 条）`);
-      bus.emit('agent-conclusions', { run: src.run, items: l.items });
+      if (pinned.hostID === activeHostID()) bus.emit('agent-conclusions', { run: pinned.run, items: l.items });
       if (button.isConnected) button.replaceChildren(icon('check'), '已记为结论');
     } catch (e) { toastError('记为结论失败：', e); }
   };
   const show = () => {
     const view = cur.view;
     const keepBtn = h('button.btn.answer-keep', {
-      type: 'button', hidden: !!src.session, disabled: !view.text || !view.prompt?.nativeId || !view.turn,
+      type: 'button', hidden: !!pinned.session, disabled: !view.text || !view.prompt?.nativeId || !view.turn,
       title: '把这一轮回答记为结论；先选中回答里的一段文字，就只记选中部分',
       onclick: (e) => keep(e.currentTarget),
     }, icon('pin'), selectedPart(body) ? '记选中部分' : '记为结论');
     const copy = h('button.btn.answer-copy', { type: 'button', disabled: !view.text, onclick: () => copyText(view.text, '已复制回答 Markdown') }, icon('copy'), '复制 Markdown');
     const forward = h('button.btn.answer-forward', { type: 'button', disabled: !view.text, title: '把这条回答作为引用放进另一个 Agent 的输入框；不会自动发送',
-      onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); ctl?.close(null); void forwardAnswer(src, { view, x: r.left, y: r.bottom }); } }, icon('send'), '转给其他 Agent…');
+      onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); ctl?.close(null); void forwardAnswer(pinned, { view, x: r.left, y: r.bottom }); } }, icon('send'), '转给其他 Agent…');
     const nav = view.turns > 1 ? h('div.answer-nav', { role: 'group', 'aria-label': '切换回合' },
       h('button.btn.sm', { type: 'button', 'data-nav': 'prev', disabled: view.turn <= 1, title: '上一轮 (←)', onclick: () => go(view.turn - 1) }, '上一轮'),
       h('span.answer-turn', { 'aria-live': 'polite' }, `${view.turn}/${view.turns}`),
@@ -192,10 +208,21 @@ function clearHit() { globalThis.CSS?.highlights?.delete('answer-hit'); }
 // elements (a hit half in **bold**), or null.
 function textRange(el, term, caseSensitive) {
   const fold = (s) => (caseSensitive ? s : s.toLowerCase());
+  const skip = (n) => {
+    for (let cur = n?.parentNode; cur && cur !== el; cur = cur.parentNode) {
+      const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+      if (tag === 'annotation' || tag === 'annotation-xml' || tag === 'button') return true;
+    }
+    return false;
+  };
   const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   const nodes = [];
   let all = '';
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) { nodes.push({ n, at: all.length }); all += n.data; }
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    if (skip(n)) continue;
+    nodes.push({ n, at: all.length });
+    all += n.data;
+  }
   const start = fold(all).indexOf(fold(term));
   if (start < 0) return null;
   const end = start + term.length;
@@ -231,33 +258,41 @@ function selectedPart(body) {
 // layer. Approval stays in the terminal (D69): the layer only leads there.
 // src: { run, ws, terminal, ctx, plan, toTerminal }.
 export async function openPlan(src) {
+  const pinned = pinSource(src);
   let v;
-  try { v = await api.agentPlan(src.run, src.plan); } catch (e) { toastError('读取计划失败：', e); return; }
+  try {
+    checkAnswerSource(pinned, { allowFloating: true });
+    v = await answerApi(pinned).agentPlan(pinned.run, pinned.plan);
+    checkAnswerSource(pinned, { allowFloating: true });
+  } catch (e) { toastError('读取计划失败：', e); return; }
   let ctl;
-  const link = await linkContext(src, [v.text], () => ctl?.close(null));
-  const title = app.agents.get(src.run) ? displayName(src.run) : '';
+  const link = await linkContext(pinned, [v.text], () => ctl?.close(null));
+  try { checkAnswerSource(pinned, { allowFloating: true }); } catch (e) { toastError('读取计划失败：', e); return; }
+  const title = app.agents.get(pinned.run) ? displayName(pinned.run) : '';
   const copy = h('button.btn.answer-copy', { type: 'button', onclick: () => copyText(v.text, '已复制计划 Markdown') }, icon('copy'), '复制 Markdown');
   const body = h('div.answer',
     h('div.answer-head', h('div.answer-prompt', '等你批准这份计划；批准、拒绝或修改都在终端里'), copy),
     h('div.answer-body.md', ...renderMarkdown(v.text, link)));
   await modal({ title: title ? `计划 · ${title}` : '计划', body,
-    buttons: src.terminal ? [{ label: '去终端批准', primary: true, onClick: () => { src.toTerminal?.(); } }] : [],
+    buttons: pinned.terminal ? [{ label: '去终端批准', primary: true, onClick: () => {
+      try { checkAnswerSource(pinned, { allowFloating: true }); pinned.toTerminal?.(); } catch (e) { toastError('无法切到终端：', e); }
+    } }] : [],
     init: (c) => { ctl = c; c.box.classList.add('answer-dialog'); } });
 }
 
 // Links in a layer's Markdown: local paths that exist and commit ids loomd
 // confirms (FT80-01), probed before the layer opens so nothing underlines late.
 async function linkContext(src, texts, close) {
-  const info = app.terms.get(src.terminal);
+  const hostID = src.hostID || activeHostID();
+  const sameWs = hostID === activeHostID() && src.ws === app.wsId;
+  const info = sameWs ? app.terms.get(src.terminal) : null;
   const cwd = info?.cwdNow || info?.cwd || '';
   const run = info?.agent?.run;
-  const commitSrc = { ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
-  const [routes, commits] = src.ws === app.wsId
-    ? await Promise.all([probePaths(texts, cwd, src), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
+  const commitSrc = { hostID, ws: src.ws, dir: cwd, ctx: src.ctx, leave: close, ...(run ? { run } : {}) };
+  const [routes, commits] = sameWs
+    ? await Promise.all([probePaths(texts, cwd, src, hostID), probeCommits(commitSrc, texts.flatMap((t) => findCommitTokens(t).map((c) => c.text)))])
     : [new Map(), new Map()];
-  const hostID = src.hostID || activeHostID();
   const remoteHost = info?.remote?.host || '';
-  const sameWs = src.ws === app.wsId;
   return {
     cwd,
     ctx: sameWs ? (src.ctx || undefined) : undefined,
@@ -268,14 +303,14 @@ async function linkContext(src, texts, close) {
     routes,
     commits,
     commitSrc,
-    open: (file) => { close(); openLocalPath({ ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); },
+    open: (file) => { close(); openLocalPath({ hostID, ws: src.ws, terminal: src.terminal, ctx: src.ctx, ...file }); },
   };
 }
 
 // The menu and palette copy runs inside the click: WebKit refuses a clipboard
 // write after an await, so the text goes to the clipboard as a promise.
 export async function copyAnswer(source) {
-  const src = typeof source === 'string' ? { run: source } : source;
+  const src = pinSource(typeof source === 'string' ? { run: source, ws: app.wsId } : source);
   const text = readAnswer(src).then((v) => { if (!v.text) throw new Error('这一轮还没有回答'); return v.text; });
   try { await copyLater(text); toast('已复制回答 Markdown'); }
   catch (e) { toastError('复制回答失败：', e); }
@@ -284,13 +319,13 @@ export async function copyAnswer(source) {
 
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
-async function probePaths(texts, cwd, src) {
+async function probePaths(texts, cwd, src, hostID = src.hostID || activeHostID()) {
   const routes = new Map();
   const files = new Set();
   for (const text of texts) for (const seg of pathSegments(text, cwd, app.home)) if (seg.abs) files.add(seg.abs);
   const list = [...files].slice(0, MAX_PROBES);
   if (!list.length) return routes;
-  const found = await pathRoutes(list.map((path) => ({ ws: src.ws, terminal: src.terminal, path })));
+  const found = await pathRoutes(list.map((path) => ({ hostID, ws: src.ws, terminal: src.terminal, path })));
   list.forEach((path, i) => { if (found[i]) routes.set(path, found[i]); });
   return routes;
 }
@@ -332,7 +367,7 @@ function withPaths(text, link) {
   return pathSegments(text, link.cwd, app.home).flatMap((seg) => {
     const route = seg.abs && link.routes.get(seg.abs);
     if (!route) return withCommits(seg.text, link);
-    return h('a.answer-path', { href: '#', title: `${route === 'preview' ? '预览' : '在 VS Code 中打开'} ${seg.abs}`,
+    return h('a.answer-path', { href: '#', title: `${route === 'preview' ? '预览' : '在代码区打开'} ${seg.abs}`,
       onclick: (e) => { e.preventDefault(); link.open({ path: seg.abs, line: seg.line, column: seg.col }); } }, seg.text);
   });
 }
@@ -416,6 +451,10 @@ function inlineNodes(nodes, link, inLink = false) {
         if (codeUrl) return [answerExternalLink(codeUrl, [h('code', n.text)], link, 'chat-code-link')];
         return [h('code', ...withPaths(n.text, link))];
       }
+      case 'math':
+        return [typeof renderMathInlineNode === 'function'
+          ? renderMathInlineNode(n.text, { display: !!n.display, inLink })
+          : h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code', n.text))];
       case 'strong': return [h('strong', ...inlineNodes(n.children, link, inLink))];
       case 'em': return [h('em', ...inlineNodes(n.children, link, inLink))];
       case 'link': return [answerExternalLink(n.href, inlineNodes(n.children, link, true), link)];
@@ -427,7 +466,17 @@ function inlineNodes(nodes, link, inLink = false) {
 function renderMarkdown(text, link) {
   return parseMarkdown(text).map(function block(b) {
     switch (b.type) {
-      case 'code': return h('pre.md-code', h('code', b.text));
+      case 'code': {
+        if (typeof tryRenderFencedMathBlock === 'function') {
+          const mathNode = tryRenderFencedMathBlock(b, { buildFallbackCodeBlock: () => h('pre.md-code', h('code', b.text)) });
+          if (mathNode) return mathNode;
+        }
+        return h('pre.md-code', h('code', b.text));
+      }
+      case 'math':
+        return typeof renderMathBlockNode === 'function'
+          ? renderMathBlockNode(b.text, { unclosed: !!b.unclosed })
+          : h('pre.md-code', h('code', b.text));
       case 'heading': return h(`div.md-h.md-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(Math.min(b.level + 2, 6)) }, ...inlineNodes(b.inline, link));
       case 'list': return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {}, ...b.items.map((it) => h('li', ...inlineNodes(it, link))));
       case 'quote': return h('blockquote', ...b.blocks.map(block));

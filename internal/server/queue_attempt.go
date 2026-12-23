@@ -158,18 +158,16 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 	if req == nil || req.Metadata == nil {
 		return false
 	}
-	run := r.PathValue("run")
-	q, t, _, err := s.queueOf(run)
-	if err != nil {
-		queueFail(w, markNotSent(err))
+	ctx, run := r.Context(), r.PathValue("run")
+	q, t, _ := s.lockRequestQueue(w, r)
+	if q == nil {
 		return true
 	}
-	defer s.queue.release(run, q)
-	q.mu.Lock()
+	defer s.queue.releaseContext(ctx, run, q)
 	row, found, err := q.lookupQueueAttempt(req.Metadata, req.LegacyID, time.Now())
 	var res DeliverResult
 	if found && err == nil {
-		res = row.attemptResultMeta(s.queue.view(run, q, t), req.Metadata)
+		res = row.attemptResultMeta(s.queue.viewContext(ctx, run, q, t), req.Metadata)
 	}
 	q.mu.Unlock()
 	if err != nil {
@@ -185,19 +183,22 @@ func (s *Server) replayQueueAttempt(w http.ResponseWriter, r *http.Request) bool
 
 func queueSessionItem(it queueItem) sessionQueueItem {
 	it.Images = slices.Clone(it.Images)
-	row := sessionQueueItem{Item: it, Attempt: it.attempt}
+	row := sessionQueueItem{Item: it, Attempt: it.attempt, NativeHome: it.targetHome}
 	if it.Native != nil {
 		row.NativeHome, row.Terminal = it.Native.home, it.Native.terminal
+		row.NativeInput = it.Native.input
 	}
 	return row
 }
 
 func (row sessionQueueItem) restoreItem() queueItem {
-	it := row.Item
-	it.Images = slices.Clone(it.Images)
+	it := cloneQueueItem(row.Item)
 	it.attempt = row.Attempt
 	if it.Native != nil {
 		it.Native.home, it.Native.terminal = row.NativeHome, row.Terminal
+		it.Native.input = row.NativeInput
+	} else {
+		it.targetHome = row.NativeHome
 	}
 	return it
 }
@@ -208,15 +209,16 @@ func (row sessionQueueItem) attemptResult(v queueView, requestText string) Deliv
 		it.Text = requestText
 	}
 	note := row.Note
+	pasted := it.Pasted != nil && !it.Parked && it.DeliveryUnknown == ""
 	if note == "" && !row.Delivered {
 		switch {
-		case it.Pasted != nil:
-			note = errPasted.msg
 		case it.DeliveryUnknown != "":
 			note = unknownDeliveryHold(it)
+		case pasted:
+			note = errPasted.msg
 		}
 	}
-	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: it.Pasted != nil, Note: note, Queue: v}
+	return DeliverResult{Item: &it, Delivered: row.Delivered, Steered: row.Steered, Pasted: pasted, Note: note, Queue: v}
 }
 
 func (row sessionQueueItem) attemptResultMeta(v queueView, meta *queueAttemptMetadata) DeliverResult {
@@ -234,12 +236,7 @@ func queueHiddenExpired(row sessionQueueItem, now time.Time) bool {
 	if row.Attempt != nil {
 		return !now.Before(row.Attempt.ExpiresAt)
 	}
-	return row.Item.Native == nil || row.HiddenAt.IsZero() || now.Sub(row.HiddenAt) > attemptTTL
-}
-
-// Expire only. Evicting a still-valid outcome would permit a second input.
-func pruneQueueHidden(rows []sessionQueueItem, now time.Time) []sessionQueueItem {
-	return slices.DeleteFunc(slices.Clone(rows), func(row sessionQueueItem) bool { return queueHiddenExpired(row, now) })
+	return row.HiddenAt.IsZero() || now.Sub(row.HiddenAt) > attemptTTL
 }
 
 // Active entries remain authoritative even after the short response TTL:
@@ -272,6 +269,38 @@ func (q *runQueue) lookupQueueAttempt(meta *queueAttemptMetadata, legacyID strin
 		}
 	}
 	return sessionQueueItem{}, false, nil
+}
+
+// Retries and post-drain responses must report the same item's outcome,
+// even when the drain sent another message.
+func (q *runQueue) lookupDelivery(opt DeliverOptions) (DeliverResult, bool, error) {
+	if opt.attempt != nil {
+		row, found, err := q.lookupQueueAttempt(opt.attempt, opt.legacyAttemptID, time.Now())
+		if err != nil || !found {
+			return DeliverResult{}, false, err
+		}
+		return row.attemptResultMeta(queueView{}, opt.attempt), true, nil
+	}
+	if opt.ID == "" {
+		return DeliverResult{}, false, nil
+	}
+	for _, items := range [][]queueItem{q.doc.Items, q.later} {
+		if i := indexOf(items, opt.ID); i >= 0 {
+			return queueSessionItem(items[i]).attemptResult(queueView{}, ""), true, nil
+		}
+	}
+	if slices.Contains(q.doc.Sent, opt.ID) {
+		return DeliverResult{Delivered: true}, true, nil
+	}
+	for _, row := range q.hidden {
+		if row.Item.ID == opt.ID && !queueHiddenExpired(row, time.Now()) {
+			if row.Item.Native == nil && row.Attempt == nil {
+				return DeliverResult{Note: row.Note}, true, nil
+			}
+			return row.attemptResult(queueView{}, ""), true, nil
+		}
+	}
+	return DeliverResult{}, false, nil
 }
 
 func (q *runQueue) queueAttemptRoom(meta *queueAttemptMetadata) error {
@@ -316,9 +345,10 @@ func (q *runQueue) retainQueueAttempt(it queueItem, delivered bool, note string)
 	row := queueSessionItem(it)
 	row.Item.Text = ""
 	row.Item.Images = nil
+	row.Item.Pasted = nil
 	row.Delivered, row.Note, row.HiddenAt = delivered, note, time.Now().UTC()
 	row.Steered = slices.ContainsFunc(q.doc.Steers, func(mark steerMark) bool { return mark.ID == it.ID })
-	q.hidden = slices.DeleteFunc(pruneQueueHidden(q.hidden, time.Now()), func(old sessionQueueItem) bool { return old.Item.ID == it.ID })
+	q.hidden = slices.DeleteFunc(slices.Clone(q.hidden), func(old sessionQueueItem) bool { return old.Item.ID == it.ID })
 	q.hidden = append(q.hidden, row)
 }
 
@@ -326,18 +356,25 @@ func (q *runQueue) retainQueueAttempt(it queueItem, delivered bool, note string)
 // successful receipt fails. Neither memory nor a reload may promote a 500
 // into a second sendable item.
 func (q *runQueue) completePTY(run string, it queueItem, delivered bool, note string) error {
-	return q.completePTYWithOffset(run, it, delivered, note, 0, false)
+	return q.completePTYWithOffset(target{run: run}, it, delivered, note, 0, false)
 }
 
-func (q *runQueue) completePTYWithOffset(run string, it queueItem, delivered bool, note string, preOffset int64, hasOffset bool) error {
+func (q *runQueue) completePTYWithOffset(t target, it queueItem, delivered bool, note string, preOffset int64, hasOffset bool) error {
 	before, hidden := q.doc, q.hidden
 	it.DeliveryUnknown = ""
 	it.Pasted = nil
 	q.retainQueueAttempt(it, delivered, note)
 	q.doc.Items = slices.DeleteFunc(slices.Clone(q.doc.Items), func(x queueItem) bool { return x.ID == it.ID })
-	q.markSentWithOffset(it.ID, preOffset, delivered && hasOffset)
+	if delivered {
+		q.markSentWithOffset(it.ID, preOffset, hasOffset)
+		q.releaseHold(t, it.clearsSession(t.engine))
+	} else if it.attempt == nil {
+		// The paste was consumed without Enter. A retry must not paste it
+		// again, but the ID must not appear in Sent either.
+		q.hidden = append(q.hidden, sessionQueueItem{Item: queueItem{ID: it.ID}, HiddenAt: time.Now().UTC(), Note: note})
+	}
 	q.doc.Notice = note
-	if err := q.save(run); err != nil {
+	if err := q.save(t.run); err != nil {
 		q.doc, q.hidden = before, hidden
 		return err
 	}

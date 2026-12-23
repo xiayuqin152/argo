@@ -47,8 +47,8 @@ type NativeTurns struct {
 
 type nativeTurn struct {
 	mu        sync.Mutex
-	info      os.FileInfo
-	ready     bool // the last read completed successfully for info
+	stamp     TranscriptStamp
+	ready     bool // the last read completed successfully for stamp
 	offset    int64
 	skipLine  bool // currently discarding the rest of an oversized line (>NativeTurnBytes)
 	used      time.Time
@@ -66,7 +66,7 @@ func newNativeTurn(s ManualSession) *nativeTurn {
 }
 
 func (t *nativeTurn) reset(s ManualSession) {
-	t.info = nil
+	t.stamp = TranscriptStamp{}
 	t.ready = false
 	t.offset = 0
 	t.skipLine = false
@@ -99,7 +99,7 @@ func (n *NativeTurns) Cached(s ManualSession) (model.Agent, bool) {
 		return model.Agent{}, false
 	}
 	info, err := os.Stat(s.Transcript)
-	if err != nil || !os.SameFile(t.info, info) || info.Size() != t.info.Size() || !info.ModTime().Equal(t.info.ModTime()) {
+	if err != nil || StampTranscript(info) != t.stamp {
 		return model.Agent{}, false
 	}
 	return t.agent(), true
@@ -140,29 +140,43 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ready = false
 	t.used = time.Now()
 
 	info, err := os.Stat(s.Transcript)
 	if err != nil {
+		t.ready = false
 		return model.Agent{}, err
 	}
-	if t.info == nil || !os.SameFile(t.info, info) || info.Size() < t.offset || (info.Size() == t.info.Size() && !info.ModTime().Equal(t.info.ModTime())) || info.Size()-t.offset > NativeTurnBytes {
+	stamp := StampTranscript(info)
+	// A successful poll may have stopped before a partial final line.
+	// Preserve its start offset until new bytes actually arrive.
+	if t.ready && stamp == t.stamp {
+		return t.agent(), nil
+	}
+	t.ready = false
+	reset := stamp.Identity != t.stamp.Identity || stamp.Size < t.offset ||
+		(stamp.Size == t.stamp.Size && stamp != t.stamp) || stamp.Size-t.offset > NativeTurnBytes
+	if info.Size() > 0 && (reset || info.Size() != t.offset) {
+		if err := stamp.WaitStable(ctx); err != nil {
+			return model.Agent{}, err
+		}
+	}
+	if reset {
 		if s.Engine == "codex" {
-			meta, err := readCodexMeta(s.Transcript)
+			meta, err := readCodexMetaWire(s.Transcript)
 			if err != nil {
 				return model.Agent{}, err
 			}
-			if str(meta["id"]) != s.ID {
+			if meta.ID != s.ID {
 				return model.Agent{}, fmt.Errorf("记录所属线程与会话不符")
 			}
 		}
 		t.reset(s)
-		t.info = info
+		t.stamp = stamp
 		t.used = time.Now()
 	}
 	if info.Size() == t.offset {
-		t.info, t.ready = info, true
+		t.stamp, t.ready = stamp, true
 		return t.agent(), nil
 	}
 	f, err := os.Open(s.Transcript)
@@ -219,7 +233,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		} else {
 			t.offset = info.Size()
 			t.skipLine = true
-			t.info, t.ready = info, true
+			t.stamp, t.ready = stamp, true
 			return t.agent(), nil
 		}
 	}
@@ -231,7 +245,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 		if i < 0 {
 			break
 		}
-		line := data[:i]
+		line := data[:i+1]
 		data = data[i+1:]
 		start += int64(i + 1)
 		trimmed := bytes.TrimSpace(line)
@@ -240,7 +254,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			continue
 		}
 		if s.Engine == "claude" {
-			if !claudeParseRecord(trimmed) {
+			if !t.claude.keepRecord(line) {
 				if trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
 						return model.Agent{}, fmt.Errorf("原生记录格式无效：invalid json")
@@ -254,7 +268,7 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 			}
 		} else {
 			t0, t1, t2 := codexLeadingTypes(trimmed)
-			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.script.silent() || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
+			keep := codexRecordTypes(t0, t1, t2) || (string(t0) == "response_item" && string(t1) == "custom_tool_call_output" && (t.cfile.needsScriptOutput(t.codex.agents[s.ID]) || bytes.Contains(trimmed[:min(len(trimmed), 1024)], scriptRunning)))
 			if !keep {
 				if len(t0) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 					if !json.Valid(trimmed) || (trimmed[0] != '{' && !bytes.Equal(trimmed, []byte("null"))) {
@@ -264,13 +278,14 @@ func (n *NativeTurns) Snapshot(ctx context.Context, s ManualSession) (model.Agen
 				t.offset = start
 				continue
 			}
+			t.cfile.jsonl.recordStart, t.cfile.jsonl.offset = t.offset, start
 			if err := t.applyCodexLine(s.ID, trimmed); err != nil {
 				return model.Agent{}, fmt.Errorf("原生记录格式无效：%w", err)
 			}
 		}
 		t.offset = start
 	}
-	t.info, t.ready = info, true
+	t.stamp, t.ready = stamp, true
 	return t.agent(), nil
 }
 
@@ -280,9 +295,10 @@ func (t *nativeTurn) applyClaudeLine(sessionID string, line []byte) error {
 		if err := json.Unmarshal(line, &o); err != nil {
 			return err
 		}
-		// Sidechains belong to another conversation; the registry binds the
-		// root. Never treat their answers as this CLI's completion.
-		if o["isSidechain"] != true && (str(o["sessionId"]) == "" || str(o["sessionId"]) == sessionID) {
+		// Sidechains and subagent records belong to another conversation; the
+		// registry binds the root. Never treat their answers or usage as this
+		// CLI's completion.
+		if o["isSidechain"] != true && str(o["parent_tool_use_id"]) == "" && (str(o["sessionId"]) == "" || str(o["sessionId"]) == sessionID) {
 			t.claude.applyRecord(o, &t.lead, nil, nil, time.Time{})
 			t.claudeCache(o)
 		}
@@ -296,7 +312,7 @@ func (t *nativeTurn) applyClaudeLine(sessionID string, line []byte) error {
 		}
 		return err
 	}
-	if w.IsSidechain || (w.SessionID != "" && w.SessionID != sessionID) {
+	if w.IsSidechain || w.ParentToolUseID != "" || (w.SessionID != "" && w.SessionID != sessionID) {
 		return nil
 	}
 	needFallback, err := t.claude.applyWire(&w, &t.lead, nil, nil, time.Time{})
@@ -328,7 +344,7 @@ func (t *nativeTurn) applyCodexLine(sessionID string, line []byte) error {
 }
 
 func (t *nativeTurn) claudeCacheWire(w *claudeWireRecord) {
-	if w.Type != "assistant" || w.Message == nil || w.Message.Usage == nil {
+	if w.Type != "assistant" || w.Message == nil || w.Message.Usage == nil || w.IsAPIErrorMessage || w.Message.Model == "<synthetic>" {
 		return
 	}
 	u := &t.lead.Usage
@@ -359,8 +375,9 @@ func (t *nativeTurn) claudeCacheWire(w *claudeWireRecord) {
 // result. A positive 1h write selects 1h; read-only/unspecified writes select
 // 5m. Mixed TTL prefixes and server-side cache eviction remain unknown.
 func (t *nativeTurn) claudeCache(o object) {
-	usage := obj(nested(o["message"], "usage"))
-	if str(o["type"]) != "assistant" || usage == nil {
+	msg := obj(o["message"])
+	usage := obj(msg["usage"])
+	if str(o["type"]) != "assistant" || usage == nil || o["isApiErrorMessage"] == true || str(msg["model"]) == "<synthetic>" {
 		return
 	}
 	u := &t.lead.Usage
@@ -380,7 +397,7 @@ func (t *nativeTurn) claudeCache(o object) {
 
 func (t *nativeTurn) agent() model.Agent {
 	if t.codex != nil {
-		return t.codex.agents[t.lead.ID].Clone()
+		return t.codex.agentSnapshot(t.lead.ID, t.cfile)
 	}
 	return t.lead.Clone()
 }

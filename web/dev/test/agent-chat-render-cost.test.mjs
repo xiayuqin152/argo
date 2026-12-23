@@ -64,6 +64,7 @@ function fixture(t) {
   class Observer {
     constructor(fn) { this.fn = fn; observers.add(this); }
     observe() {}
+    unobserve() {}
     disconnect() { observers.delete(this); }
   }
   const api = {
@@ -153,14 +154,14 @@ test('overlapping reads retain expanded tool state, full output, scroll and keyb
   ]).flat(), rows(1, 10)[0]];
   f.setPage(items); await f.chat.load('latest');
   f.chat.setActive(true); await f.chat.poll();
-  const activity = f.chat.list.querySelector('.chat-activity'); activity.open = true;
-  const run = f.chat.list.querySelector('.chat-tool'); run.open = true; f.dispatch(run, 'toggle');
+  const process = f.chat.list.querySelector('.chat-process'); process.open = true;
+  const run = process.querySelector('.chat-tool'); run.open = true; f.dispatch(run, 'toggle');
   const tools = run.querySelectorAll('.chat-tool'), tool = tools[1]; tool.open = true; f.dispatch(tool, 'toggle');
   const box = tool.querySelector('[data-output="output"]'), all = box.querySelector('.chat-output-all'), pre = box.querySelector('pre');
   all.click(); pre.scrollTop = 123; pre.scrollLeft = 17; all.focus();
   assert.ok(f.document.activeElement === all, 'the visible output control is focused before reloading');
   f.resetCounts(); f.setPage(items); await f.chat.load('latest');
-  assert.equal(f.chat.list.querySelector('.chat-activity'), activity); assert.equal(activity.open, true);
+  assert.equal(f.chat.list.querySelector('.chat-process'), process); assert.equal(process.open, true);
   assert.equal(f.chat.list.querySelector('.chat-tool'), run); assert.equal(run.open, true);
   assert.equal(run.querySelectorAll('.chat-tool')[1], tool); assert.equal(tool.open, true);
   assert.equal(pre.textContent, output); assert.equal(pre.scrollTop, 123); assert.equal(pre.scrollLeft, 17);
@@ -191,13 +192,13 @@ for (const change of ['session', 'source']) test(`${change} replacement rebuilds
 test('view toggles and empty polls keep Markdown nodes, subscriptions and timers bounded; dispose removes global listeners', async t => {
   const f = fixture(t); f.setPage(rows(300)); await f.chat.load('latest');
   const before = f.messages(), subscriptions = () => [...f.bus.m.values()].reduce((n, set) => n + set.size, 0);
-  assert.equal(subscriptions(), 4);
+  assert.equal(subscriptions(), 6);
   f.resetCounts();
   for (let i = 0; i < 12; i++) {
     f.chat.setActive(false); assert.equal(f.timers.size, 0);
     f.chat.setActive(true); await f.chat.poll();
     for (let turn = 0; turn < 8; turn++) await Promise.resolve();
-    assert.equal(subscriptions(), 4); assert.ok(f.timers.size <= 1);
+    assert.equal(subscriptions(), 6); assert.ok(f.timers.size <= 1);
   }
   t.diagnostic(JSON.stringify({ viewToggles: 12, ...f.counts, subscriptions: subscriptions(), timers: f.timers.size }));
   assert.equal(f.counts.markdown, 0); assert.deepEqual(f.messages(), before);
@@ -215,8 +216,8 @@ test('reads group updates in place without tearing down the container or unchang
   ];
   const initial = [rows(1)[0], ...makeRead(0), ...makeRead(1)];
   f.setPage(initial); await f.chat.load('latest');
-  const activity = f.chat.list.querySelector('.chat-activity');
-  const readsDetails = activity.querySelector('.chat-tool');
+  const process = f.chat.list.querySelector('.chat-process');
+  const readsDetails = process.querySelector('.chat-tool');
   assert.equal(readsDetails.dataset.tool, 'reads');
   assert.equal(readsDetails.chatFilled, undefined);
   assert.equal(readsDetails.querySelector('.chat-tool-failure'), null);
@@ -224,7 +225,7 @@ test('reads group updates in place without tearing down the container or unchang
   // Growing a collapsed reads group updates summary and failure badge in place without mounting children.
   const grown = [...initial, ...makeRead(2, true)];
   f.setPage(grown); await f.chat.load('latest');
-  assert.equal(activity.querySelector('.chat-tool'), readsDetails, 'collapsed reads group container is reused in place');
+  assert.equal(process.querySelector('.chat-tool'), readsDetails, 'collapsed reads group container is reused in place');
   assert.equal(readsDetails.chatFilled, undefined);
   assert.ok(readsDetails.querySelector('.chat-tool-failure'), 'failure badge added on failed read');
 
@@ -237,7 +238,7 @@ test('reads group updates in place without tearing down the container or unchang
   // Appending a 4th read and clearing the failure updates summary/badge and keeps children 0 and 1 untouched.
   const fixed = [...initial, ...makeRead(2, false), ...makeRead(3, false)];
   f.setPage(fixed); await f.chat.load('latest');
-  assert.equal(activity.querySelector('.chat-tool'), readsDetails, 'expanded reads group container stays mounted');
+  assert.equal(process.querySelector('.chat-tool'), readsDetails, 'expanded reads group container stays mounted');
   assert.equal(readsDetails.querySelector('.chat-tool-failure'), null, 'failure badge removed when no children fail');
   assert.equal(run.children.length, 4);
   assert.equal(run.children[0], child0, 'unchanged sibling 0 is preserved');
@@ -670,9 +671,9 @@ test('s5 polish (Items 2, 4, 5, 6): plan marks, zero-timer copy feedback, SVG ch
   assert.doesNotMatch(planDetails.textContent, /[✓◉○]/);
 
   // Item 5: activity running indicator, tool chevrons, status pills, empty pending dataset, and delegated keyboard nav.
-  const act = f.chat.list.querySelector('.chat-activity');
+  const act = f.chat.list.querySelector('.chat-process');
   assert.equal(act.dataset.running, 'true');
-  assert.ok(act.querySelector('.chat-activity-dot'));
+  assert.ok(act.querySelector('.chat-process-dot'));
   const actSummary = act.children[0];
   actSummary.focus();
   // ArrowRight expands collapsed activity and triggers toggle.

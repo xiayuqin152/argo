@@ -49,8 +49,34 @@ func TestEffectiveHome(t *testing.T) {
 	if home, source := EffectiveHome(model.Profile{Engine: "gemini", Command: "gemini"}); source != HomeSourceDefault || !paths.SameDir(home, filepath.Join(base, ".gemini")) {
 		t.Fatalf("standard Gemini home = %q, source=%q", home, source)
 	}
-	if home, source := EffectiveHome(model.Profile{Engine: "other", Command: "other-cli"}); source != HomeSourceUnknown || home != "" {
-		t.Fatalf("other engine home = %q, source=%q; want unknown", home, source)
+	for _, p := range []model.Profile{
+		{Name: "Gemini CLI", Engine: "other", Command: "gemini", Path: filepath.Join(base, "bin", "gemini")},
+		{Name: "Gemini Abs", Engine: "other", Command: "/opt/bin/gemini"},
+		{Name: "Gemini npm", Engine: "other", Command: "gem", Path: "/usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js"},
+		{Name: "Gemini link", Engine: "other", Command: "gm", Links: []string{"gemini"}},
+		{Name: "Gemini pkg link", Engine: "other", Command: "gm", Links: []string{"/usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js"}},
+	} {
+		if got := SkillCLI(p); got != "gemini" {
+			t.Fatalf("SkillCLI(%+v) = %q, want gemini", p, got)
+		}
+		if home, source := EffectiveHome(p); source != HomeSourceDefault || !paths.SameDir(home, filepath.Join(base, ".gemini")) {
+			t.Fatalf("real Gemini profile %s home = %q, source=%q; want %q/default", p.Name, home, source, filepath.Join(base, ".gemini"))
+		}
+	}
+	if home, source := EffectiveHome(model.Profile{Name: "Gemini custom", Engine: "other", Command: "gemini", NativeHome: declared}); source != HomeSourceDeclared || home != paths.Canonical(declared) {
+		t.Fatalf("declared Gemini home = %q, source=%q; want %q/declared", home, source, paths.Canonical(declared))
+	}
+	for _, p := range []model.Profile{
+		{Engine: "other", Command: "other-cli"},
+		{Engine: "other", Command: "opencode"},
+		{Engine: "other", Command: "utility", Path: "/usr/lib/node_modules/@google/gemini-cli/node_modules/helper/utility.js"},
+	} {
+		if got := SkillCLI(p); got != "" {
+			t.Fatalf("SkillCLI(%+v) = %q, want empty", p, got)
+		}
+		if home, source := EffectiveHome(p); source != HomeSourceUnknown || home != "" {
+			t.Fatalf("other engine %+v home = %q, source=%q; want unknown", p, home, source)
+		}
 	}
 	if home, source := EffectiveHome(model.Profile{Engine: "other", Command: "other-cli", NativeHome: declared}); source != HomeSourceDeclared || home != paths.Canonical(declared) {
 		t.Fatalf("declared other engine home = %q, source=%q", home, source)
@@ -129,5 +155,34 @@ func TestUnknownEngineFailsClosedAcrossProviders(t *testing.T) {
 				t.Fatalf("unknown engine error = %v", err)
 			}
 		})
+	}
+}
+
+func TestRealGeminiCatalogProfileChecksDefaultHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	home := filepath.Join(base, ".gemini")
+	target := model.Profile{Name: "Gemini CLI", Engine: "other", Command: "gemini", Path: filepath.Join(base, "bin", "gemini")}
+	source := model.Manifest{ID: "source", CWD: "/w", NativeHome: home, RootSessionID: "sid", Profile: target}
+	owner := source
+	owner.NativeHome = ""
+	if err := checkProfileHome(source.Profile, home, target); err != nil {
+		t.Fatalf("checkProfileHome(gemini) = %v", err)
+	}
+	if err := CheckNativeHome(home, target); err != nil {
+		t.Fatalf("CheckNativeHome(gemini) = %v", err)
+	}
+	if err := CheckForkHome(source, target); err != nil {
+		t.Fatalf("CheckForkHome(gemini) = %v", err)
+	}
+	matches, err := MatchesNativeSession(owner, "other", home, "sid")
+	if err != nil || !matches {
+		t.Fatalf("MatchesNativeSession(gemini) = %v, %v; want true, nil", matches, err)
+	}
+	if err := CheckSwitchProfile(source, target); err != nil && strings.Contains(err.Error(), "无法确定默认会话目录") {
+		t.Fatalf("CheckSwitchProfile(gemini) still failed on default home: %v", err)
 	}
 }

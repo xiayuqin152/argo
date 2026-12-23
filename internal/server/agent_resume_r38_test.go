@@ -21,12 +21,10 @@ func TestComposerIdleDimParkedRepaintAndRunningGuards(t *testing.T) {
 	claudeProfile := model.Profile{Engine: "claude", Command: "claude"}
 	codexProfile := model.Profile{Engine: "codex", Command: "codex"}
 
-	origScreen := resumeScreen
 	origRepaint := repaintTerminal
 	origSettle := repaintSettleMax
 	origCooldown := repaintCooldown
 	t.Cleanup(func() {
-		resumeScreen = origScreen
 		repaintTerminal = origRepaint
 		repaintSettleMax = origSettle
 		repaintCooldown = origCooldown
@@ -138,7 +136,7 @@ func TestComposerIdleDimParkedRepaintAndRunningGuards(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }))
 			if got := s.composerIdle("t1", tc.profile); got != tc.want {
 				t.Fatalf("composerIdle(%s) = %v, want %v", tc.name, got, tc.want)
 			}
@@ -152,12 +150,10 @@ func TestComposerIdleRepaintsStaleBlankScreen(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	origScreen := resumeScreen
 	origRepaint := repaintTerminal
 	origSettle := repaintSettleMax
 	origCooldown := repaintCooldown
 	t.Cleanup(func() {
-		resumeScreen = origScreen
 		repaintTerminal = origRepaint
 		repaintSettleMax = origSettle
 		repaintCooldown = origCooldown
@@ -177,7 +173,7 @@ func TestComposerIdleRepaintsStaleBlankScreen(t *testing.T) {
 		repainted.Store(true)
 		return nil
 	}
-	resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 		if !repainted.Load() {
 			return ptyd.Screen{Lines: []string{"", "", ""}}, nil
 		}
@@ -188,7 +184,7 @@ func TestComposerIdleRepaintsStaleBlankScreen(t *testing.T) {
 			CursorY:      0,
 			CursorHidden: true,
 		}, nil
-	}
+	}))
 
 	if !e.s.composerIdle(term.ID, model.Profile{Engine: "claude", Command: "claude"}) {
 		t.Fatal("composerIdle did not recover blank stale screen via repaintAndRescreen")
@@ -205,9 +201,6 @@ func TestWriteTerminalInputAutomaticSubmitAllowsParkedEmptyBox(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	origScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = origScreen })
-
 	e := newEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond, KnownEnterDelay: time.Millisecond})
 	a, _ := e.repos()
 	ws := e.workspace(a)
@@ -217,14 +210,14 @@ func TestWriteTerminalInputAutomaticSubmitAllowsParkedEmptyBox(t *testing.T) {
 
 	rule := strings.Repeat("─", 40)
 	// 1. Real user draft with parked cursor must be rejected.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{
 			Lines:        []string{rule, "❯ unsent draft", rule, "status"},
 			CursorX:      0,
 			CursorY:      0,
 			CursorHidden: true,
 		}, nil
-	}
+	}))
 	origin := wakeOrigin(t, e, term.ID)
 	data, user := string(bracketedPaste("wake-should-reject")), false
 	if err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, User: &user, Submit: true, Guard: true, automatic: true, origin: origin}); err == nil {
@@ -233,7 +226,7 @@ func TestWriteTerminalInputAutomaticSubmitAllowsParkedEmptyBox(t *testing.T) {
 	fake.quiet(0, 80*time.Millisecond)
 
 	// 2. Empty / dim-placeholder box with parked hidden cursor must succeed.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{
 			Lines:        []string{rule, `❯ Try "run tests"`, rule, "status"},
 			DimRows:      []int{1},
@@ -241,7 +234,7 @@ func TestWriteTerminalInputAutomaticSubmitAllowsParkedEmptyBox(t *testing.T) {
 			CursorY:      0,
 			CursorHidden: true,
 		}, nil
-	}
+	})
 	data = string(bracketedPaste("wake-parked-empty"))
 	if err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, User: &user, Submit: true, Guard: true, automatic: true, origin: origin}); err != nil {
 		t.Fatalf("automatic submit rejected parked empty/dim box: %v", err)
@@ -265,9 +258,6 @@ func TestComposerIdleRejectsActiveTurnsPastNarrowBannerBand(t *testing.T) {
 	rule := strings.Repeat("─", 40)
 	claudeProfile := model.Profile{Engine: "claude", Command: "claude"}
 	codexProfile := model.Profile{Engine: "codex", Command: "codex"}
-
-	origScreen := resumeScreen
-	t.Cleanup(func() { resumeScreen = origScreen })
 
 	s := new(Server)
 
@@ -533,7 +523,7 @@ func TestComposerIdleRejectsActiveTurnsPastNarrowBannerBand(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return tc.screen, nil }))
 			if got := s.composerIdle("t1", tc.profile); got != tc.want {
 				t.Fatalf("composerIdle(%s) = %v, want %v", tc.name, got, tc.want)
 			}

@@ -28,7 +28,19 @@ func TestAgentCwdChangedDrivesSummaryAndDetails(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put(filepath.Join(e.base, "bin", "fakecc"), "#!/bin/sh\necho \"fake run=$LOOM_RUN_ID\"\nexec sleep 60\n", 0755)
+	hookIn := filepath.Join(e.base, "hook.in")
+	hookOut := filepath.Join(e.base, "hook.out")
+	hookDone := filepath.Join(e.base, "hook.done")
+	put(filepath.Join(e.base, "bin", "fakecc"), e.fakeCLI(`#!/bin/sh
+echo "fake run=$LOOM_RUN_ID"
+while [ ! -f `+shellQuote(hookIn)+` ]; do
+  sleep 0.05
+done
+"$LOOMD" hook < `+shellQuote(hookIn)+` > `+shellQuote(hookOut)+` 2>&1
+rc=$?
+printf '%d\n' "$rc" > `+shellQuote(hookDone+".tmp")+` && mv `+shellQuote(hookDone+".tmp")+` `+shellQuote(hookDone)+`
+exec sleep 60
+`), 0755)
 	put(filepath.Join(e.base, "config", "loom", "config.json"), `{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"Fake","engine":"claude","command":"fakecc"}]}`, 0600)
 	t.Parallel()
 	e.startDaemon()
@@ -57,15 +69,17 @@ func TestAgentCwdChangedDrivesSummaryAndDetails(t *testing.T) {
 	}
 	run := tm.Agent.Run
 	manifestFile := filepath.Join(e.base, "state", "loom", "sessions", run, "manifest.json")
+	runtimeFile := filepath.Join(e.base, "state", "loom", "sessions", run, "runtime.json")
 	var m model.Manifest
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		bts, err := os.ReadFile(manifestFile)
-		if err == nil && json.Unmarshal(bts, &m) == nil && m.RootSessionID != "" && m.LaunchID != "" {
+		_, rtErr := os.Stat(runtimeFile)
+		if err == nil && json.Unmarshal(bts, &m) == nil && m.RootSessionID != "" && m.LaunchID != "" && rtErr == nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("manifest: %s %v", bts, err)
+			t.Fatalf("manifest/runtime: %s %v (rtErr=%v)", bts, err, rtErr)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -73,18 +87,37 @@ func TestAgentCwdChangedDrivesSummaryAndDetails(t *testing.T) {
 		t.Fatalf("manifest cwd = %q", m.CWD)
 	}
 
-	hook := func(payload string) {
-		t.Helper()
-		cmd := exec.Command(e.bin, "hook")
-		cmd.Env = append(append([]string(nil), e.env...), "LOOM_RUN_ID="+run, "LOOM_LAUNCH_ID="+m.LaunchID)
-		cmd.Stdin = strings.NewReader(payload)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("hook: %v %s", err, out)
-		}
-	}
 	moved := filepath.Join(b, "sub")
 	payload, _ := json.Marshal(map[string]any{"hook_event_name": "CwdChanged", "session_id": m.RootSessionID, "old_cwd": a, "new_cwd": moved})
-	hook(string(payload))
+	// Calling `argo hook` from outside the live `_agent` wrapper tree must be rejected.
+	spoofCmd := exec.Command(e.bin, "hook")
+	spoofCmd.Env = append(append([]string(nil), e.env...), "LOOM_RUN_ID="+run, "LOOM_LAUNCH_ID="+m.LaunchID)
+	spoofCmd.Stdin = strings.NewReader(string(payload))
+	if out, err := spoofCmd.CombinedOutput(); err == nil {
+		t.Fatalf("external non-_agent hook caller succeeded unexpectedly: %s", out)
+	}
+	// Trigger fakecc (inside `_agent`) to emit the real CwdChanged hook.
+	if err := os.WriteFile(hookIn+".tmp", payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(hookIn+".tmp", hookIn); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if rcBytes, err := os.ReadFile(hookDone); err == nil {
+			if strings.TrimSpace(string(rcBytes)) != "0" {
+				outBytes, _ := os.ReadFile(hookOut)
+				t.Fatalf("in-tree hook failed rc=%s: %s", strings.TrimSpace(string(rcBytes)), outBytes)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			outBytes, _ := os.ReadFile(hookOut)
+			t.Fatalf("timed out waiting for fakecc hook execution: %s", outBytes)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 
 	type card struct {
 		Run   string `json:"run"`

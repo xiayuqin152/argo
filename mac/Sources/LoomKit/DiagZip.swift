@@ -17,12 +17,19 @@ public struct DiagZip {
     private let time: UInt16
     private let date: UInt16
 
-    public init(now: Date, calendar: Calendar = .current) {
-        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
-        let hour: Int = c.hour ?? 0, minute: Int = c.minute ?? 0, second: Int = c.second ?? 0
-        let year: Int = max(0, (c.year ?? 1980) - 1980), month: Int = c.month ?? 1, day: Int = c.day ?? 1
-        time = UInt16(hour << 11 | minute << 5 | second / 2)
-        date = UInt16(year << 9 | month << 5 | day)
+    public init(now: Date, calendar: Calendar = Calendar(identifier: .gregorian)) {
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let c = gregorian.dateComponents([.era, .year, .month, .day, .hour, .minute, .second], from: now)
+        let rawYear = (c.era ?? 1) <= 0 ? 1980 : (c.year ?? 1980)
+        let year = min(max(rawYear, 1980), 2107) - 1980
+        let month = min(max(c.month ?? 1, 1), 12)
+        let day = min(max(c.day ?? 1, 1), 31)
+        let hour = min(max(c.hour ?? 0, 0), 23)
+        let minute = min(max(c.minute ?? 0, 0), 59)
+        let second = min(max(c.second ?? 0, 0), 59)
+        time = UInt16((hour << 11) | (minute << 5) | (second / 2))
+        date = UInt16((year << 9) | (month << 5) | day)
     }
 
     /// Adds one stored entry.

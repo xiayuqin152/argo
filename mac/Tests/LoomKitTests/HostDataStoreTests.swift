@@ -70,4 +70,22 @@ final class HostDataStoreTests: XCTestCase {
         XCTAssertTrue(purgeSource.contains("guard existing.contains(id) else { queue.done(id); continue }"), "a store that never existed is not created to be removed")
         XCTAssertTrue(purgeSource.contains("NSLog(") && purgeSource.contains("Notifier.post("), "a failure is shown, not swallowed")
     }
+
+    func testHostStoreDeleteDelegatesWebKitPurgeWithoutPoisoningStorageError() throws {
+        let store = try LoomSource.read("HostStore.swift")
+        let deleteBody = try LoomSource.slice(store, from: "func delete(_ id: UUID, completion:", to: "/// Local ports")
+        XCTAssertTrue(deleteBody.contains("persist()"))
+        XCTAssertFalse(deleteBody.contains("storageError"),
+                       "transient cleanup failures must not clobber or permanently poison HostStore.storageError")
+        XCTAssertTrue(deleteBody.contains("completion?(reported)"))
+
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertFalse(tabs.contains("WKWebsiteDataStore.remove(forIdentifier:"),
+                       "BrowserTabs must not race WebKit teardown with an immediate remove alongside HostDataPurge")
+        let purge = try LoomSource.slice(tabs, from: "static func purgeStore(hostID: UUID, completion:", to: "private let cookieSettings:")
+        XCTAssertTrue(purge.contains("stores.removeValue(forKey: hostID)"))
+        XCTAssertTrue(purge.contains("DataStorePurgeQueue().pending"))
+        XCTAssertTrue(purge.contains("HostDataPurge.shared.remove(host: hostID"))
+        XCTAssertTrue(purge.contains("completion(error)"))
+    }
 }

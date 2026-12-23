@@ -1,10 +1,19 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"loom/internal/browser"
+	"loom/internal/control"
 )
 
 func TestParseBrowserNavigationTimeout(t *testing.T) {
@@ -243,5 +252,185 @@ func TestParseBrowserScreenshotWidescreenEdges(t *testing.T) {
 	words = append(words, "--hide", ".extra", "a.png")
 	if _, err := parseBrowserStep(words); err == nil {
 		t.Fatal("21 --hide accepted")
+	}
+}
+
+// Regression for cli-browser-and-channel-help-dispatches-rpcs-and-pluck-corrupts-json-values:
+// --json and -h/--help must be parsed in context, respecting "--" end-of-flags
+// and values of value-taking flags rather than stripping tokens pre-parse.
+func TestParseBrowserStepJSONAndDoubleDashValues(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		words    []string
+		wantArgs string
+		wantJSON bool
+		wantTab  string
+	}{
+		{"fill after double dash", []string{"fill", "@e1", "--", "--json"}, `{"ref":"@e1","text":"--json"}`, false, ""},
+		{"type after double dash", []string{"type", "--", "--json"}, `{"text":"--json"}`, false, ""},
+		{"type json flag plus literal json", []string{"type", "--json", "--", "--json"}, `{"text":"--json"}`, true, ""},
+		{"find text value is --json", []string{"find", "--text", "--json"}, `{"text":"--json"}`, false, ""},
+		{"find text value --json plus trailing --json", []string{"find", "--text", "--json", "--json"}, `{"text":"--json"}`, true, ""},
+		{"find text value is --help", []string{"find", "--text", "--help"}, `{"text":"--help"}`, false, ""},
+		{"type after double dash is --help", []string{"type", "--", "--help"}, `{"text":"--help"}`, false, ""},
+		{"type literal word help", []string{"type", "help"}, `{"text":"help"}`, false, ""},
+		{"tabs trailing --json", []string{"tabs", "--json"}, ``, true, ""},
+		{"replay trailing --json", []string{"replay", "demo:sample", "--json"}, `{"demo":{"version":0,"url":"","steps":null},"ref":"demo:sample"}`, true, ""},
+		{"replay --tab value is --json", []string{"replay", "demo:sample", "--tab", "--json"}, `{"demo":{"version":0,"url":"","steps":null},"ref":"demo:sample"}`, false, "--json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := parseBrowserStep(tc.words)
+			if err != nil {
+				t.Fatalf("parseBrowserStep(%v): %v", tc.words, err)
+			}
+			if string(st.params.Args) != tc.wantArgs {
+				t.Errorf("args = %s, want %s", st.params.Args, tc.wantArgs)
+			}
+			if st.asJSON != tc.wantJSON {
+				t.Errorf("asJSON = %v, want %v", st.asJSON, tc.wantJSON)
+			}
+			if tc.wantTab != "" && st.params.Tab != tc.wantTab {
+				t.Errorf("tab = %q, want %q", st.params.Tab, tc.wantTab)
+			}
+		})
+	}
+	for _, words := range [][]string{
+		{"type", "--help"},
+		{"type", "-h"},
+		{"screenshot", "--help"},
+		{"pdf", "-h"},
+		{"eval", "--help"},
+		{"ask-user", "--help"},
+		{"open", "--help"},
+		{"find", "--help"},
+		{"replay", "--help"},
+		{"replay", "demo:sample", "-h"},
+	} {
+		if _, err := parseBrowserStep(words); !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("parseBrowserStep(%v) = %v, want flag.ErrHelp", words, err)
+		}
+	}
+	if _, err := parseBrowserStep([]string{"nope", "--help"}); err == nil || errors.Is(err, flag.ErrHelp) || control.ExitCode(err) != control.CodeUsage {
+		t.Errorf("parseBrowserStep(nope --help) = %v, want exit 2 usage error", err)
+	}
+}
+
+// Regression for cli-browser-and-channel-help-dispatches-rpcs-and-pluck-corrupts-json-values:
+// subcommand -h/--help must print help and exit 0 without dispatching live
+// control RPCs or creating ./--help files, while literal "--json" payloads and
+// trailing "--json" flags dispatch the exact expected RPC payload.
+func TestBrowserSubcommandHelpNoRPCAndLiteralJSONPayload(t *testing.T) {
+	cliHome(t)
+	var rpcCount atomic.Int32
+	calls := make(chan browser.Params, 8)
+	srv := control.NewServer()
+	srv.Handle(browser.Method, func(ctx context.Context, request control.Request) (any, error) {
+		rpcCount.Add(1)
+		var p browser.Params
+		if err := json.Unmarshal(request.Params, &p); err != nil {
+			return nil, err
+		}
+		calls <- p
+		return map[string]any{"ok": true}, nil
+	})
+	socket, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	helpCases := [][]string{
+		{"type", "--help"},
+		{"type", "-h"},
+		{"screenshot", "--help"},
+		{"pdf", "--help"},
+		{"eval", "--help"},
+		{"ask-user", "--help"},
+		{"open", "--help"},
+		{"goto", "-h"},
+		{"press", "--help"},
+		{"find", "--help"},
+		{"click", "--help"},
+		{"close", "--help"},
+		{"tabs", "--help"},
+		{"replay", "--help"},
+		{"replay", "demo:x", "-h"},
+		{"batch", "--help"},
+		{"batch", "--bail", "-h"},
+		{"mcp", "--help"},
+		{"mcp", "-h"},
+		{"--json", "type", "--help"},
+	}
+	for _, args := range helpCases {
+		out, err := capture(t, func() error { return browserCommand(args) })
+		if err != nil {
+			t.Errorf("browserCommand(%v): err = %v, want nil", args, err)
+		}
+		if !strings.Contains(out, "argo browser") {
+			t.Errorf("browserCommand(%v): stdout lacked browserHelp: %q", args, out)
+		}
+	}
+	if rpcCount.Load() != 0 {
+		t.Fatalf("subcommand help dispatched %d live RPCs, want 0", rpcCount.Load())
+	}
+	if entries, err := os.ReadDir(workDir); err != nil || len(entries) != 0 {
+		t.Fatalf("subcommand help wrote files in cwd: entries=%v err=%v", entries, err)
+	}
+
+	// Unknown subcommand with --help still returns exit 2 and dispatches 0 RPCs.
+	if err := browserCommand([]string{"nope", "--help"}); commandExitCode(err) != control.CodeUsage {
+		t.Fatalf("browserCommand(nope --help): exit %d (err %v), want %d", commandExitCode(err), err, control.CodeUsage)
+	}
+	if rpcCount.Load() != 0 {
+		t.Fatalf("unknown subcommand --help dispatched %d RPCs, want 0", rpcCount.Load())
+	}
+
+	// End-to-end through browserCommand: literal "--json" after "--" and after "--text" is preserved.
+	for _, tc := range []struct {
+		args     []string
+		wantOp   string
+		wantArgs string
+		wantJSON bool
+	}{
+		{[]string{"fill", "@e1", "--", "--json"}, "fill", `{"ref":"@e1","text":"--json"}`, false},
+		{[]string{"type", "--", "--json"}, "type", `{"text":"--json"}`, false},
+		{[]string{"find", "--text", "--json"}, "find", `{"text":"--json"}`, false},
+		{[]string{"tabs", "--json"}, "tabs", ``, true},
+		{[]string{"batch", "--bail", "--json", `type -- --json`}, "batch", ``, true},
+	} {
+		out, err := capture(t, func() error { return browserCommand(tc.args) })
+		if err != nil {
+			t.Fatalf("browserCommand(%v): %v", tc.args, err)
+		}
+		p := <-calls
+		if p.Op != tc.wantOp {
+			t.Errorf("browserCommand(%v): op = %q, want %q", tc.args, p.Op, tc.wantOp)
+		}
+		if tc.wantArgs != "" && string(p.Args) != tc.wantArgs {
+			t.Errorf("browserCommand(%v): args = %s, want %s", tc.args, p.Args, tc.wantArgs)
+		}
+		if tc.wantOp == "batch" {
+			if !p.Bail || len(p.Commands) != 1 || string(p.Commands[0].Args) != `{"text":"--json"}` {
+				t.Errorf("batch payload = %+v", p)
+			}
+		}
+		if tc.wantJSON && !strings.HasPrefix(strings.TrimSpace(out), "{") {
+			t.Errorf("browserCommand(%v): expected JSON stdout, got %q", tc.args, out)
+		}
 	}
 }

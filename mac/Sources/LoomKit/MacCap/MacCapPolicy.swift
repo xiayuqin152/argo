@@ -269,6 +269,19 @@ public struct MacCapPolicyStore {
         guard read(host) == .unreadable else { return true }
         return resetUnreadable(host) && write(MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false), host: host)
     }
+
+    /// Removes the stored policy for `host` along with any `.corrupt` and
+    /// `.corrupt-*` backups created by `resetUnreadable`.
+    public func remove(_ host: UUID) {
+        let key = Self.key(host)
+        let corrupt = key + ".corrupt"
+        let corruptPrefix = corrupt + "-"
+        defaults.removeObject(forKey: key)
+        defaults.removeObject(forKey: corrupt)
+        for existing in defaults.dictionaryRepresentation().keys where existing.hasPrefix(corruptPrefix) {
+            defaults.removeObject(forKey: existing)
+        }
+    }
 }
 
 /// What an 「每次询问」 card says (PM-06): what the Agent can do with the

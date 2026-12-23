@@ -133,10 +133,8 @@ func TestManualScreen(t *testing.T) {
 		{"another terminal", func(i *ptyd.Info) { i.ID = "another" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			old := resumeScreen
-			defer func() { resumeScreen = old }()
 			var calls atomic.Int32
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { calls.Add(1); return ptyd.Screen{}, nil }
+			defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { calls.Add(1); return ptyd.Screen{}, nil })()
 			s := new(Server)
 			s.manualScreen(base)
 			s.manualScreen(base)
@@ -152,13 +150,11 @@ func TestManualScreen(t *testing.T) {
 		})
 	}
 	t.Run("concurrent display readers share a screen", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		var calls atomic.Int32
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			calls.Add(1)
 			return ptyd.Screen{Lines: []string{"screen"}}, nil
-		}
+		})()
 		s := new(Server)
 		var wg sync.WaitGroup
 		for i := 0; i < 20; i++ {
@@ -177,17 +173,15 @@ func TestManualScreen(t *testing.T) {
 		}
 	})
 	t.Run("unknown output or errors do not freeze a screen", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		calls := 0
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { calls++; return ptyd.Screen{}, errors.New("unavailable") }
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { calls++; return ptyd.Screen{}, errors.New("unavailable") })()
 		s := new(Server)
 		s.manualScreen(base)
 		s.manualScreen(base)
 		if calls != 2 {
 			t.Fatal("read error was cached")
 		}
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { calls++; return ptyd.Screen{}, nil }
+		swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { calls++; return ptyd.Screen{}, nil })
 		info := base
 		info.OutputAt = time.Time{}
 		s.manualScreen(info)
@@ -197,11 +191,9 @@ func TestManualScreen(t *testing.T) {
 		}
 	})
 	t.Run("delivery permission guard always reads live screen", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		screen := ptyd.Screen{Lines: []string{"• Working (esc to interrupt)", "› "}, CursorY: 1}
 		calls := 0
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { calls++; return screen, nil }
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { calls++; return screen, nil })()
 		s := new(Server)
 		s.manualScreen(base)
 		screen.Lines = []string{"Do you want to proceed?", "› 1. Yes", "  2. No", "Esc to cancel"}
@@ -210,12 +202,10 @@ func TestManualScreen(t *testing.T) {
 		}
 	})
 	t.Run("manualScreen releases o.mu across resumeScreen IPC and coalesces concurrent reads", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		started := make(chan struct{})
 		release := make(chan struct{})
 		calls := 0
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			calls++
 			select {
 			case <-started:
@@ -224,7 +214,7 @@ func TestManualScreen(t *testing.T) {
 			}
 			<-release
 			return ptyd.Screen{Lines: []string{"coalesced"}}, nil
-		}
+		})()
 		s := new(Server)
 		done1 := make(chan ptyd.Screen, 1)
 		done2 := make(chan ptyd.Screen, 1)
@@ -265,7 +255,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	session := providers.ManualSession{Engine: "claude", ID: "sess-1", PID: 100}
 
 	t.Run("streaming OutputAt ticks reuse cached binding while process identity is unchanged", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		calls := 0
 		load := func() (providers.ManualSession, bool) {
 			calls++
@@ -314,7 +304,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var c terminalObservations
+				var c Server
 				calls := 0
 				load := func() (providers.ManualSession, bool) {
 					calls++
@@ -323,7 +313,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 				info := base
 				engine, ownerPID, ownerStart := "claude", 100, "start-1"
 				c.manualSession(info, engine, ownerPID, ownerStart, load)
-				tc.mutate(&c, &info, &engine, &ownerPID, &ownerStart)
+				tc.mutate(&c.terminalObservations, &info, &engine, &ownerPID, &ownerStart)
 				c.manualSession(info, engine, ownerPID, ownerStart, load)
 				if calls != 2 {
 					t.Fatalf("%s did not invalidate manualSession cache: %d calls", tc.name, calls)
@@ -347,7 +337,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		if start == "" {
 			t.Fatal("could not read owned process start")
 		}
-		var c terminalObservations
+		var c Server
 		calls := 0
 		load := func() (providers.ManualSession, bool) {
 			calls++
@@ -363,7 +353,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	})
 
 	t.Run("o.mu is not held across manualSession load", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan struct{})
@@ -378,7 +368,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		<-entered
 		acquired := make(chan struct{})
 		go func() {
-			c.waiting(base.ID, []string{"ask-1"}, nil)
+			c.terminalObservations.waiting(base.ID, []string{"ask-1"}, nil)
 			close(acquired)
 		}()
 		select {
@@ -392,14 +382,14 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 	})
 
 	t.Run("noteManualSessionAt and clearManualSession guard stale probes", func(t *testing.T) {
-		var c terminalObservations
+		var c Server
 		t0 := time.Now()
-		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "newer", PID: 100}, t0)
+		c.terminalObservations.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "newer", PID: 100}, t0)
 
 		// A stale probe started BEFORE the newer observation must neither overwrite nor clear it.
 		staleStart := t0.Add(-time.Second)
-		c.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "stale", PID: 100}, staleStart)
-		c.clearManualSession(base.ID, staleStart)
+		c.terminalObservations.noteManualSessionAt(base, "claude", 100, "s1", providers.ManualSession{Engine: "claude", ID: "stale", PID: 100}, staleStart)
+		c.terminalObservations.clearManualSession(base.ID, staleStart)
 		got, ok := c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
 			t.Fatal("stale clear forced a reload")
 			return providers.ManualSession{}, false
@@ -410,7 +400,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 
 		// A fresh probe started AFTER sessionChecked clears the cached session.
 		freshStart := time.Now().Add(time.Millisecond)
-		c.clearManualSession(base.ID, freshStart)
+		c.terminalObservations.clearManualSession(base.ID, freshStart)
 		reloaded := false
 		_, _ = c.manualSession(base, "claude", 100, "s1", func() (providers.ManualSession, bool) {
 			reloaded = true
@@ -477,7 +467,7 @@ func TestTerminalObservationsManualSession(t *testing.T) {
 		writeSess(sidA, "busy", t1)
 		procs := []providers.ForegroundProcess{{PID: pid, Start: start, Name: "claude", Argv: []string{"claude"}, CWD: cwd}}
 
-		var c terminalObservations
+		var c Server
 		loads := 0
 		load := func() (providers.ManualSession, bool) {
 			loads++
@@ -515,9 +505,6 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 			name = "overlapping K1+K1+K2 error"
 		}
 		t.Run(name, func(t *testing.T) {
-			old := resumeScreen
-			defer func() { resumeScreen = old }()
-
 			k1 := base
 			k2 := base
 			k2.OutputAt = now.Add(time.Second)
@@ -529,7 +516,7 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 			var call atomic.Int32
 			errK1 := errors.New("k1 failed")
 
-			resumeScreen = func(_ *Server, _ string) (ptyd.Screen, error) {
+			defer swapResumeScreen(func(_ *Server, _ string) (ptyd.Screen, error) {
 				n := call.Add(1)
 				if n == 1 {
 					close(k1Started)
@@ -542,7 +529,7 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 				close(k2Started)
 				<-k2Release
 				return ptyd.Screen{Lines: []string{"screen-k2"}}, nil
-			}
+			})()
 
 			s := new(Server)
 			type res struct {
@@ -590,8 +577,6 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 	}
 
 	t.Run("slower older InputAt flight finishing after newer InputAt does not overwrite cache", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		older := base
 		newer := base
 		newer.InputAt = now.Add(time.Second)
@@ -599,14 +584,14 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 		olderStarted := make(chan struct{})
 		olderRelease := make(chan struct{})
 		var n atomic.Int32
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			if n.Add(1) == 1 {
 				close(olderStarted)
 				<-olderRelease
 				return ptyd.Screen{Lines: []string{"older-input"}}, nil
 			}
 			return ptyd.Screen{Lines: []string{"newer-input"}}, nil
-		}
+		})()
 		s := new(Server)
 		olderDone := make(chan struct{})
 		go func() {
@@ -626,12 +611,10 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 	})
 
 	t.Run("same-timestamp Cols/Rows/PID updates cache and noteLiveScreen repopulates", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		label := "v1"
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			return ptyd.Screen{Lines: []string{label}}, nil
-		}
+		})()
 		s := new(Server)
 		if _, err := s.manualScreen(base); err != nil {
 			t.Fatal(err)
@@ -668,15 +651,13 @@ func TestManualScreenFlightIsolationAndMonotonicity(t *testing.T) {
 	})
 
 	t.Run("zero OutputAt does not evict or overwrite cached non-zero OutputAt screen", func(t *testing.T) {
-		old := resumeScreen
-		defer func() { resumeScreen = old }()
 		var n atomic.Int32
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 			if n.Add(1) == 1 {
 				return ptyd.Screen{Lines: []string{"cached-valid"}}, nil
 			}
 			return ptyd.Screen{Lines: []string{"zero-output"}}, nil
-		}
+		})()
 		s := new(Server)
 		if _, err := s.manualScreen(base); err != nil {
 			t.Fatal(err)

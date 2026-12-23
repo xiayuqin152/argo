@@ -2,20 +2,22 @@ package index
 
 import (
 	"context"
-	"crypto/sha1"
-	"crypto/sha256"
 	"errors"
 	"hash"
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"loom/internal/gitx"
 )
 
 // State is the lifecycle state of one root's index.
@@ -57,16 +59,47 @@ type entry struct {
 	kind      Kind
 }
 
-// fileData is the immutable per-file record. A snapshot shares fileData
-// values with the next snapshot; updates replace whole records.
+const (
+	readComplete = iota // includes binary files and files without symbols
+	readTooLarge
+	readFailed // keep the previous symbols, retry when this path is next examined
+	readRecent // read in the same clock tick as the write, recheck even on a stat hit
+)
+
+// An editor can preserve size and mtime across either a rename or an
+// in-place save. Check the file identity and the inode change time too.
+type fileVersion struct {
+	dev, ino    uint64
+	mtime, size int64
+	ctime       int64
+}
+
+func versionOf(info os.FileInfo) fileVersion {
+	st := info.Sys().(*syscall.Stat_t)
+	return fileVersion{
+		dev: uint64(st.Dev), ino: uint64(st.Ino),
+		mtime: info.ModTime().UnixNano(), size: info.Size(), ctime: fileCtime(st),
+	}
+}
+
+// Snapshots share immutable file versions and symbols. Only readRecent
+// can become readComplete in place, while a save may be encoding it.
 type fileData struct {
+	fileVersion
 	path     string // root-relative, forward slashes
 	lang     Lang
-	mtime    int64 // UnixNano
-	size     int64
+	read     atomic.Uint32
+	staged   string // last observed index oid, even when the worktree differs
 	blob     string // verified Git blob oid of the extracted content; empty for dirty/untracked files
 	syms     []entry
 	symBytes uint64 // precomputed symbol estimate for O(Roots) Manager.Stats
+}
+
+func (f *fileData) reusable(limit int64, staged string) bool {
+	if f.size > limit {
+		return f.read.Load() == readTooLarge
+	}
+	return f.read.Load() == readComplete && f.staged == staged
 }
 
 // nameRef is a pointer-free index entry (16 bytes, zero GC pointer scanning)
@@ -83,6 +116,8 @@ type blobKey struct {
 }
 
 type snapshot struct {
+	dir      directoryID // physical directory this listing belongs to
+	realRoot string      // physical path at publication, for matching overlapping roots
 	files    []*fileData // sorted by path
 	goMods   []*fileData // LangGoMod files, sorted by path
 	symbols  int
@@ -267,8 +302,11 @@ type rootIndex struct {
 
 	saveMu   sync.Mutex
 	opMu     sync.Mutex
+	dir      directoryID          // physical root of the current snapshot, guarded by opMu
 	files    map[string]*fileData // guarded by opMu
+	genFiles map[string]bool      // subset admitted by Include, guarded by opMu
 	dirty    bool                 // guarded by opMu: changes not yet saved
+	promoted bool                 // readRecent promoted in place, save by release
 	dirtyGen uint64               // guarded by opMu: bumped on every dirty mutation
 
 	snap atomic.Pointer[snapshot]
@@ -280,21 +318,29 @@ type rootIndex struct {
 	err       error
 	updated   time.Time
 	ms        int64
-	truncated bool
-	generated int  // files listed from cfg.include at the last full sync
-	genTrunc  bool // more generated files existed
+	generated int
+	listingLimits
+}
+
+// Remember the first omitted path from each listing to recognize its removal.
+type listingLimits struct {
+	overflow    string
+	genOverflow string
 }
 
 func newRootIndex(root string, cfg *config) *rootIndex {
 	x := &rootIndex{root: root, cfg: cfg, files: map[string]*fileData{}, state: StateIdle}
+	if len(cfg.include) > 0 {
+		x.genFiles = make(map[string]bool)
+	}
 	x.snap.Store(&snapshot{})
 	return x
 }
 
 func (x *rootIndex) status() Status {
-	s := x.snap.Load()
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	s := x.snap.Load()
 	st := Status{
 		Root:               x.root,
 		State:              x.state,
@@ -304,9 +350,9 @@ func (x *rootIndex) status() Status {
 		Total:              x.total.Load(),
 		Updated:            x.updated,
 		Ms:                 x.ms,
-		Truncated:          x.truncated,
+		Truncated:          x.overflow != "",
 		Generated:          x.generated,
-		GeneratedTruncated: x.genTrunc,
+		GeneratedTruncated: x.genOverflow != "",
 	}
 	if x.err != nil {
 		st.Error = x.err.Error()
@@ -318,6 +364,31 @@ func (x *rootIndex) setState(s State, err error) {
 	x.mu.Lock()
 	x.state, x.err = s, err
 	x.mu.Unlock()
+}
+
+func (s *snapshot) matchesRoot(root string) bool {
+	dir, err := directoryOf(root)
+	return err == nil && dir == s.dir
+}
+
+// A saved root can be replaced or its symlink retargeted without a watch
+// event or a HEAD change. Hide the old directory immediately and request
+// a full refresh only on the first query that notices the replacement.
+func (x *rootIndex) currentSnapshot() (snap *snapshot, refresh bool) {
+	snap = x.snap.Load()
+	if snap.realRoot == "" { // no listing published yet
+		return snap, false
+	}
+	if snap.matchesRoot(x.root) {
+		return snap, false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	refresh = x.snap.Load() == snap && !x.updated.IsZero()
+	if refresh {
+		x.state, x.err, x.updated = StateIndexing, nil, time.Time{}
+	}
+	return &snapshot{}, refresh
 }
 
 func fileEstBytes(f *fileData) uint64 {
@@ -342,7 +413,7 @@ func (x *rootIndex) publish() {
 	if len(goMods) > 1 {
 		sort.Slice(goMods, func(i, j int) bool { return goMods[i].path < goMods[j].path })
 	}
-	x.snap.Store(&snapshot{files: files, goMods: goMods, symbols: n, estBytes: est})
+	x.snap.Store(&snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: n, estBytes: est})
 }
 
 const maxIncrementalDelta = 64
@@ -437,7 +508,7 @@ func (x *rootIndex) publishDelta(changed []string) {
 	if len(goMods) == 0 {
 		goMods = nil
 	}
-	nextSnap := &snapshot{files: files, goMods: goMods, symbols: symbols, estBytes: est}
+	nextSnap := &snapshot{dir: x.dir, realRoot: gitx.RealPath(x.root), files: files, goMods: goMods, symbols: symbols, estBytes: est}
 	if base != nil && len(excluded)+len(added) <= maxIncrementalDelta {
 		nextSnap.nameBase = base
 		nextSnap.nameExcluded = excluded
@@ -450,20 +521,20 @@ type syncJob struct {
 	path string
 	old  *fileData
 	blob string
-	base *fileData
 }
 
 type syncResult struct {
-	path    string
-	fd      *fileData // nil: file is gone or no longer indexable
-	changed bool
+	path     string
+	fd       *fileData // nil: file is gone or no longer indexable
+	changed  bool
+	promoted bool // only the cached read state changed
 }
 
 // sync brings the index up to date. With paths == nil it re-lists the whole
 // root (first build, branch switch); otherwise only the given absolute or
-// root-relative paths (files or directories) are re-examined. Unchanged
-// files (same mtime and size) are not read again. Cancellation keeps every
-// file processed so far and returns ctx.Err().
+// root-relative paths (files or directories) are re-examined. Stable file
+// versions need no reread. Cancellation keeps every file processed so far
+// and returns ctx.Err().
 func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	x.opMu.Lock()
 	defer x.opMu.Unlock()
@@ -472,45 +543,48 @@ func (x *rootIndex) sync(ctx context.Context, paths []string) error {
 	x.done.Store(0)
 	x.total.Store(0)
 
-	jobs, removed, truncated, gen, err := x.plan(ctx, paths)
+	jobs, removed, limits, err := x.plan(ctx, paths)
 	if err != nil {
-		x.finish(start, err)
+		x.finish(ctx, start, limits, err)
 		return err
 	}
 	x.total.Store(int64(len(jobs)))
-	if x.cfg.reuse != nil && paths == nil && needsSymbolReuse(jobs) {
-		shareSymbols(jobs, x.cfg.reuse(x.root))
+	// Wait for the first verified blob that needs symbols before
+	// loading a potentially large main cache. File saves skip it.
+	var mainBlobs func() map[blobKey]*fileData
+	if paths == nil && len(jobs) > 0 && x.cfg.reuse != nil {
+		mainBlobs = sync.OnceValue(func() map[blobKey]*fileData {
+			if main := x.cfg.reuse(x.root); main != nil {
+				return main.ensureBlobIndex()
+			}
+			return nil
+		})
 	}
-	changed, err := x.run(ctx, jobs)
-	if gen.full {
-		x.mu.Lock()
-		x.truncated = truncated
-		x.generated, x.genTrunc = gen.files, gen.truncated
-		x.mu.Unlock()
-	}
+	changed, err := x.run(ctx, jobs, mainBlobs)
 	if len(removed) > 0 {
 		changed = append(changed, removed...)
 	}
-	if len(changed) > 0 || x.snap.Load() == nil {
+	if prev := x.snap.Load(); len(changed) > 0 || prev.realRoot == "" || prev.dir != x.dir {
 		if len(changed) > 0 && len(changed) <= maxIncrementalDelta {
 			x.publishDelta(changed)
 		} else {
 			x.publish()
 		}
 	}
-	x.finish(start, err)
+	x.finish(ctx, start, limits, err)
 	return err
 }
 
-func (x *rootIndex) finish(start time.Time, err error) {
+func (x *rootIndex) finish(ctx context.Context, start time.Time, limits listingLimits, err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	switch {
 	case err == nil:
+		x.listingLimits, x.generated = limits, len(x.genFiles)
 		x.state, x.err = StateReady, nil
 		x.updated = time.Now()
 		x.ms = time.Since(start).Milliseconds()
-	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+	case ctx.Err() != nil:
 		// Interrupted (Close or Release): keep whatever state reads best.
 		if x.updated.IsZero() {
 			x.state = StateIdle
@@ -523,134 +597,230 @@ func (x *rootIndex) finish(start time.Time, err error) {
 	}
 }
 
-// generatedCount is what a full listing found under cfg.include.
-type generatedCount struct {
-	full      bool // the plan re-listed the whole root
-	files     int
-	truncated bool
-}
-
 // plan computes the files to examine. Caller holds opMu.
-func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, bool, generatedCount, error) {
-	var gen generatedCount
-	if paths == nil {
-		gen.full = true
-		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, nil)
+func (x *rootIndex) plan(ctx context.Context, paths []string) ([]syncJob, []string, listingLimits, error) {
+	limits := x.listingLimits
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
+	}
+	dir, err := directoryOf(x.root)
+	if err != nil {
+		return nil, nil, limits, err
+	}
+	var maxGenerated int
+	if len(x.cfg.include) > 0 {
+		maxGenerated = x.cfg.maxGen
+	}
+	// Replacing a directory (or retargeting its alias) can preserve every
+	// relative path, size and mtime. Only reuse files from the same root.
+	if paths == nil || dir != x.dir {
+		l, err := listFiles(ctx, x.root, x.cfg.maxFiles, maxGenerated, nil)
 		if err != nil {
-			return nil, nil, false, gen, err
+			return nil, nil, limits, err
 		}
-		if len(x.cfg.include) > 0 && isGitRoot(x.root) {
-			g, err := listGenerated(ctx, x.root, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)))
+		var g listing
+		if len(x.cfg.include) > 0 && l.gitDir != "" && l.overflow == "" {
+			g, err = listGenerated(ctx, x.root, l.gitDir, x.cfg.include, min(x.cfg.maxGen, x.cfg.maxFiles-len(l.paths)), nil)
 			if err != nil {
-				return nil, nil, false, gen, err
+				return nil, nil, limits, err
 			}
 			l.paths = append(l.paths, g.paths...)
-			gen.files, gen.truncated = len(g.paths), g.truncated
+		}
+		clear(x.genFiles)
+		for _, p := range g.paths {
+			x.genFiles[p] = true
 		}
 		listed := make(map[string]bool, len(l.paths))
-		jobs := make([]syncJob, 0, len(l.paths))
 		for _, p := range l.paths {
 			listed[p] = true
-			jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
 		}
 		var removed []string
 		for p := range x.files {
-			if !listed[p] {
+			if dir != x.dir || !listed[p] {
 				delete(x.files, p)
 				x.dirty = true
 				x.dirtyGen++
 				removed = append(removed, p)
 			}
 		}
-		return jobs, removed, l.truncated, gen, nil
+		x.dir = dir
+		jobs := make([]syncJob, 0, len(l.paths))
+		for _, p := range l.paths {
+			jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: l.blobs[p]})
+		}
+		return jobs, removed, listingLimits{overflow: l.overflow, genOverflow: g.overflow}, nil
 	}
-	rels := make([]string, 0, len(paths))
+	rels := make(map[string]bool, len(paths))
+	validDir := gitx.NewWorktreeDirCheck(x.root)
+	checkouts := checkoutDirs{}
 	for _, p := range paths {
-		if r, ok := x.rel(p); ok {
-			rels = append(rels, r)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
 		}
-	}
-	if len(rels) == 0 {
-		return nil, nil, false, gen, nil
-	}
-	want := map[string]bool{}
-	blobs := map[string]string{}
-	whole := false
-	for _, r := range rels {
-		if r == "" {
-			whole = true
-		}
-	}
-	if whole {
-		return x.plan(ctx, nil)
-	}
-	// Known files at or below each path: catches deletions, renames, and
-	// dir-replaced-by-file. Exact hits resolve in O(1); directory prefixes use
-	// binary search on the already-sorted snapshot.files in O(log N + K).
-	var prefixes []string
-	for _, r := range rels {
-		if _, ok := x.files[r]; ok {
-			want[r] = true
+		r, ok := x.rel(p)
+		if !ok {
 			continue
 		}
-		prefixes = append(prefixes, r+"/")
+		// A file event can precede the checkout's directory event. Drop
+		// the whole subtree, including siblings with no notification.
+		dir := path.Dir(r)
+		for dir != "." && !validDir(dir) {
+			dir = path.Dir(dir) // a delayed delete may outlive its directory
+		}
+		if sub := checkouts.nested(x.root, dir); sub != "" {
+			r = sub
+		}
+		// An ignore rule can change eligibility even for files with no event.
+		if r == "" || path.Base(r) == ".gitignore" && isGitRoot(x.root) {
+			return x.plan(ctx, nil)
+		}
+		rels[r] = true
 	}
-	if len(prefixes) > 0 {
-		prevSnap := x.snap.Load()
-		if prevSnap != nil && len(prevSnap.files) == len(x.files) {
-			snapFiles := prevSnap.files
-			cmpPath := func(f *fileData, target string) int { return strings.Compare(f.path, target) }
-			for _, pref := range prefixes {
-				start, _ := slices.BinarySearchFunc(snapFiles, pref, cmpPath)
-				for i := start; i < len(snapFiles) && strings.HasPrefix(snapFiles[i].path, pref); i++ {
-					want[snapFiles[i].path] = true
-				}
+	// Reconcile just the affected subtrees. Drop missing files only after
+	// listing succeeds, and reuse their slots for additions in this batch.
+	want, stale := map[string]bool{}, map[string]bool{}
+	var toList, dirs []string
+	files := x.snap.Load().files
+nextPath:
+	for r := range rels {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, limits, err
+		}
+		if underPath(rels, path.Dir(r)) {
+			continue // the parent event covers this subtree
+		}
+		var info os.FileInfo
+		if validDir(path.Dir(r)) {
+			info, _ = os.Lstat(filepath.Join(x.root, filepath.FromSlash(r)))
+			if info != nil && info.IsDir() && checkouts.nested(x.root, r) != "" {
+				info = nil // treat the checkout as a removed directory
 			}
+		}
+		// An edit to an omitted file doesn't free a slot. Losing that
+		// file (or its parent) can clear the corresponding truncation.
+		for _, omitted := range [...]string{x.overflow, x.genOverflow} {
+			if r == omitted && info != nil && info.Mode().IsRegular() {
+				continue nextPath
+			}
+			if omitted != "" && (r == omitted || strings.HasPrefix(omitted, r+"/")) {
+				return x.plan(ctx, nil)
+			}
+		}
+		if x.files[r] != nil {
+			if info != nil && info.Mode().IsRegular() {
+				want[r] = true // known edits need no listing
+				continue
+			}
+			stale[r] = true
 		} else {
-			for p := range x.files {
-				for _, pref := range prefixes {
-					if strings.HasPrefix(p, pref) {
-						want[p] = true
-						break
-					}
-				}
+			// A deleted or replaced directory may have no child events.
+			prefix := r + "/"
+			i := sort.Search(len(files), func(i int) bool { return files[i].path >= prefix })
+			for ; i < len(files) && strings.HasPrefix(files[i].path, prefix); i++ {
+				stale[files[i].path] = true
 			}
 		}
-	}
-	// New files the listing accepts (git ignore rules, skip rules). When every
-	// updated path is already a known regular file in x.files (e.g. saving an
-	// open file in VS Code), skip spawning `git ls-files`.
-	needListing := len(prefixes) > 0
-	if !needListing {
-		for _, r := range rels {
-			base := filepath.Base(r)
-			if base == ".gitignore" || base == ".ignore" {
-				needListing = true
-				break
+		if info != nil && (info.IsDir() || info.Mode().IsRegular() && LangOf(r) != "") {
+			if info.IsDir() && len(x.cfg.include) > 0 {
+				dirs = append(dirs, r)
 			}
-			if info, statErr := os.Lstat(filepath.Join(x.root, filepath.FromSlash(r))); statErr == nil && info.IsDir() {
-				needListing = true
-				break
-			}
+			toList = append(toList, r)
 		}
 	}
-	room := x.cfg.maxFiles - len(x.files)
-	if needListing && room > 0 {
-		l, err := listFiles(ctx, x.root, len(rels)+room, rels)
+	var l listing
+	room := x.cfg.maxFiles - len(x.files) + len(stale)
+	if len(toList) > 0 && (room > 0 || x.overflow == "") {
+		var err error
+		l, err = listFiles(ctx, x.root, room, maxGenerated, toList)
+		if errors.Is(err, syscall.E2BIG) {
+			// Long pathspecs or a large environment can still exceed ARG_MAX.
+			return x.plan(ctx, nil)
+		}
 		if err != nil {
-			return nil, nil, false, gen, err
+			return nil, nil, limits, err
+		}
+		if l.overflow != "" {
+			if len(x.genFiles) > 0 {
+				return x.plan(ctx, nil) // ordinary files take priority over generated files
+			}
+			limits = listingLimits{overflow: l.overflow}
 		}
 		for _, p := range l.paths {
 			want[p] = true
-			blobs[p] = l.blobs[p]
+			delete(stale, p)
 		}
+	}
+	if len(stale) > 0 && x.overflow != "" {
+		return x.plan(ctx, nil) // fill vacated slots from the truncated listing
+	}
+	// A generated slot can be reused within this batch. Reconcile against
+	// all candidates only when a limit affects which files should win.
+	generatedRoom := x.cfg.maxGen - len(x.genFiles)
+	if len(x.genFiles) > 0 {
+		for p := range stale {
+			if x.genFiles[p] {
+				generatedRoom++
+			}
+		}
+	}
+	generatedRoom = min(generatedRoom, room-len(l.paths))
+	if x.genOverflow != "" && generatedRoom > 0 {
+		return x.plan(ctx, nil)
+	}
+	// A deletion can bypass both listing and workers. Check before committing it.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, limits, err
+	}
+	if len(x.cfg.include) > 0 && l.gitDir != "" && limits.overflow == "" {
+		scope, err := generatedScope(ctx, x.root, x.cfg.include, toList, dirs, want)
+		if err != nil {
+			return nil, nil, limits, err
+		}
+		if generatedRoom == 0 && x.genOverflow != "" {
+			// No slot opened. Only earlier candidates could displace a
+			// generated file, and ordinary files have already been listed.
+			for p := range scope {
+				if len(x.genFiles) == 0 || afterGeneratedLimit(p, x.genOverflow) {
+					delete(scope, p)
+				}
+			}
+		}
+		g, err := listGenerated(ctx, x.root, l.gitDir, x.cfg.include, generatedRoom, scope)
+		if errors.Is(err, syscall.E2BIG) || g.overflow != "" {
+			return x.plan(ctx, nil)
+		}
+		if err != nil {
+			return nil, nil, limits, err
+		}
+		for _, p := range l.paths {
+			delete(x.genFiles, p)
+		}
+		for _, p := range g.paths {
+			x.genFiles[p] = true
+			want[p] = true
+			delete(stale, p)
+		}
+	}
+	var removed []string
+	for p := range stale {
+		delete(x.genFiles, p)
+		delete(x.files, p)
+		x.dirty = true
+		x.dirtyGen++
+		removed = append(removed, p)
 	}
 	jobs := make([]syncJob, 0, len(want))
 	for p := range want {
-		jobs = append(jobs, syncJob{path: p, old: x.files[p], blob: blobs[p]})
+		old, blob := x.files[p], l.blobs[p]
+		if old != nil && rels[p] && blob == "" {
+			// Known edits skip Git listing. Recheck the last candidate
+			// against the worktree bytes before sharing any symbols.
+			blob = old.staged
+		}
+		jobs = append(jobs, syncJob{path: p, old: old, blob: blob})
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].path < jobs[j].path })
-	return jobs, nil, false, gen, nil
+	return jobs, removed, limits, nil
 }
 
 // rel converts an absolute or root-relative path to the root-relative slash
@@ -672,7 +842,7 @@ func (x *rootIndex) rel(p string) (string, bool) {
 // run executes jobs on the shared worker budget and applies the results,
 // returning the paths whose x.files entries changed or were deleted.
 // Caller holds opMu; only this goroutine writes x.files.
-func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
+func (x *rootIndex) run(ctx context.Context, jobs []syncJob, mainBlobs func() map[blobKey]*fileData) ([]string, error) {
 	if len(jobs) == 0 {
 		return nil, ctx.Err()
 	}
@@ -684,7 +854,7 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var sc indexWorkerScratch
+			sc := indexWorkerScratch{mainBlobs: mainBlobs}
 			for j := range jobCh {
 				select {
 				case x.cfg.tokens <- struct{}{}:
@@ -714,6 +884,14 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 	var changed []string
 	for r := range resCh {
 		x.done.Add(1)
+		if r.fd == nil {
+			// A newly listed file can disappear before its first read.
+			delete(x.genFiles, r.path)
+		}
+		if r.promoted {
+			x.promoted = true
+			x.dirtyGen++
+		}
 		if !r.changed {
 			continue
 		}
@@ -730,14 +908,40 @@ func (x *rootIndex) run(ctx context.Context, jobs []syncJob) ([]string, error) {
 }
 
 type indexWorkerScratch struct {
-	readBuf []byte
-	h1      hash.Hash
-	h256    hash.Hash
+	readBuf   []byte
+	h1        hash.Hash
+	h256      hash.Hash
+	mainBlobs func() map[blobKey]*fileData
 }
 
-// examine stats one file and re-extracts it when mtime or size changed.
+// A delayed save usually runs after the write's clock tick. Recheck
+// recent entries then so a later open needn't rewrite a large cache.
+// Only an exact match promotes the old entry in place. Other changes
+// belong to the next sync, as do rechecks when all workers are busy.
+func (x *rootIndex) recheckRecent(s *snapshot) {
+	if !s.matchesRoot(x.root) {
+		return
+	}
+	now := fileClock()
+	validDir := gitx.NewWorktreeDirCheck(x.root)
+	var sc indexWorkerScratch
+	for _, f := range s.files {
+		if f.read.Load() != readRecent || f.ctime >= now || !validDir(path.Dir(f.path)) {
+			continue
+		}
+		select {
+		case x.cfg.tokens <- struct{}{}:
+			x.examineWithScratch(syncJob{path: f.path, old: f, blob: f.staged}, &sc)
+			<-x.cfg.tokens
+		default:
+			return
+		}
+	}
+}
+
+// examine stats one file and re-extracts it when its version changed.
 func (x *rootIndex) examine(j syncJob) syncResult {
-	return x.examineWithScratch(j, nil)
+	return x.examineWithScratch(j, &indexWorkerScratch{})
 }
 
 func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncResult {
@@ -747,53 +951,67 @@ func (x *rootIndex) examineWithScratch(j syncJob, sc *indexWorkerScratch) syncRe
 	if err != nil || lang == "" || !info.Mode().IsRegular() {
 		return syncResult{path: j.path, changed: j.old != nil}
 	}
-	mtime, size := info.ModTime().UnixNano(), info.Size()
-	if j.old != nil && j.old.mtime == mtime && j.old.size == size && (j.blob == "" || j.old.blob == j.blob) {
-		return syncResult{path: j.path}
+	version := versionOf(info)
+	if j.old != nil && j.old.fileVersion == version && j.old.reusable(x.cfg.maxFileSize, j.blob) {
+		return syncResult{path: j.path, fd: j.old}
 	}
-	fd := &fileData{path: j.path, lang: lang, mtime: mtime, size: size}
-	if size > x.cfg.maxFileSize {
+	fd := &fileData{path: j.path, lang: lang, fileVersion: version, staged: j.blob}
+	if fd.size > x.cfg.maxFileSize {
+		fd.read.Store(readTooLarge)
 		return syncResult{path: j.path, fd: fd, changed: true}
 	}
-	var bufPtr *[]byte
-	if sc != nil {
-		bufPtr = &sc.readBuf
-	}
-	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, bufPtr)
-	if err != nil && errors.Is(err, fs.ErrNotExist) {
-		return syncResult{path: j.path, changed: j.old != nil}
+	beforeRead := fileClock()
+	content, info2, ok, err := readSourceInto(abs, x.cfg.maxFileSize, &sc.readBuf)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return syncResult{path: j.path, changed: j.old != nil}
+		}
+		if j.old == nil || j.old.read.Load() == readFailed {
+			return syncResult{path: j.path, fd: j.old}
+		}
+		// Preserve the last successful read and retry even on a stat hit.
+		fd.fileVersion, fd.blob = j.old.fileVersion, j.old.blob
+		fd.syms, fd.symBytes = j.old.syms, j.old.symBytes
+		fd.read.Store(readFailed)
+		return syncResult{path: j.path, fd: fd, changed: true}
 	}
 	if info2 != nil {
-		fd.mtime, fd.size = info2.ModTime().UnixNano(), info2.Size()
+		// A rename between Lstat and Open can change which file we read.
+		fd.fileVersion = versionOf(info2)
+		if fd.size > x.cfg.maxFileSize {
+			fd.read.Store(readTooLarge)
+		} else if fd.ctime >= beforeRead {
+			fd.read.Store(readRecent)
+		}
 	}
 	if ok {
-		var h1, h256 hash.Hash
-		if sc != nil {
-			if len(j.blob) == 40 {
-				if sc.h1 == nil {
-					sc.h1 = sha1.New()
-				}
-				h1 = sc.h1
-			} else if len(j.blob) == 64 {
-				if sc.h256 == nil {
-					sc.h256 = sha256.New()
-				}
-				h256 = sc.h256
+		var base *fileData
+		if sc.matchesBlob(content, j.blob) {
+			fd.blob = j.blob
+			if j.old != nil && j.old.blob == fd.blob {
+				base = j.old
+			} else if sc.mainBlobs != nil {
+				base = sc.mainBlobs()[blobKey{blob: fd.blob, lang: lang}]
 			}
 		}
-		if matchesBlobWith(content, j.blob, h1, h256) {
-			fd.blob = j.blob
-		}
-		if fd.blob != "" && j.base != nil {
-			fd.syms = j.base.syms
-			fd.symBytes = j.base.symBytes
+		if base != nil {
+			fd.syms = base.syms
+			fd.symBytes = base.symBytes
 		} else {
 			fd.syms = toEntries(extractLang(lang, content))
 			fd.symBytes = sumSymbolBytes(fd.syms)
 		}
 	}
-	// Skipped files (too large, binary, unreadable) are kept with no symbols
-	// so they are not read again until they change.
+	// Duplicate notifications must not discard the snapshot's name index.
+	if old := j.old; old != nil && old.read.Load() == readRecent && old.fileVersion == fd.fileVersion &&
+		old.staged == fd.staged && old.blob == fd.blob && slices.Equal(old.syms, fd.syms) {
+		complete := fd.read.Load() == readComplete
+		if complete {
+			old.read.Store(readComplete)
+		}
+		return syncResult{path: j.path, fd: old, promoted: complete}
+	}
+	// Deliberate skips (too large or binary) are cacheable.
 	return syncResult{path: j.path, fd: fd, changed: true}
 }
 

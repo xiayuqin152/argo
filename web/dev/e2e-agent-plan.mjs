@@ -172,7 +172,7 @@ try {
   const chipText = (sel) => ev(`document.querySelector(${JSON.stringify(sel)} + ' .plan-chip')?.dataset.progress ?? null`);
   const ROW = '.t-row.agent-row';
   const TAB = '.tab';
-  const popItems = () => ev(`[...document.querySelectorAll('.plan-pop .pp-item')].map((i) => ({ cls: i.className.replace('pp-item ', ''), mark: i.querySelector('.pp-mark').textContent, text: i.querySelector('.pp-text').textContent, op: +getComputedStyle(i).opacity, bg: getComputedStyle(i).backgroundColor, weight: getComputedStyle(i).fontWeight }))`);
+  const popItems = () => ev(`[...document.querySelectorAll('.plan-pop .pp-item')].map((i) => ({ cls: i.className.replace('pp-item ', ''), mark: i.querySelector('.pp-mark').textContent, text: i.querySelector('.pp-text').textContent, textColor: getComputedStyle(i.querySelector('.pp-text')).color, op: +getComputedStyle(i).opacity, bg: getComputedStyle(i).backgroundColor, weight: getComputedStyle(i).fontWeight }))`);
   const closePop = async () => { await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }); await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }); await sleep(100); };
 
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
@@ -192,14 +192,16 @@ try {
 
   console.log('2. 计划 0/3 → 1/3 → 3/3');
   drop('main', todoWrite([['梳理现有流程', 'pending'], ['实现三步表单', 'pending'], ['补测试', 'pending']]));
-  await until(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')})?.dataset.progress === '0/3'`, '侧栏 chip 0/3');
+  await until(`document.querySelector(${JSON.stringify(TAB + ' .plan-chip')})?.dataset.progress === '0/3'`, '标签页 chip 0/3');
+  await until(`document.querySelector(${JSON.stringify(ROW)})?.getAttribute('aria-label')?.includes('计划 0/3')`, '侧栏行无障碍标签 0/3');
   ok(await chipText(TAB) === '0/3', '标签页 chip 0/3');
   const card0 = (await api('GET', `/api/agents?ws=${ws.id}`))[0];
   ok(card0.plan.done === 0 && card0.plan.total === 3 && card0.plan.items.length === 3 && card0.plan.items.every((i) => i.status === 'pending') && !!card0.plan.updated, `API 卡片 plan：${JSON.stringify(card0.plan).slice(0, 120)}…`);
   drop('main', todoWrite([['梳理现有流程', 'completed'], ['实现三步表单', 'in_progress'], ['补测试', 'pending']]));
-  await until(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')})?.dataset.progress === '1/3'`, '侧栏 chip 1/3');
+  await until(`document.querySelector(${JSON.stringify(TAB + ' .plan-chip')})?.dataset.progress === '1/3'`, '标签页 chip 1/3');
+  await until(`document.querySelector(${JSON.stringify(ROW)})?.getAttribute('aria-label')?.includes('计划 1/3，当前：实现三步表单')`, '侧栏行无障碍标签 1/3');
   ok(await chipText(TAB) === '1/3', '标签页 chip 1/3');
-  ok(await ev(`!document.querySelector(${JSON.stringify(ROW + ' .plan-chip')}).classList.contains('done')`), '1/3 不是完成态');
+  ok(await ev(`!document.querySelector(${JSON.stringify(TAB + ' .plan-chip')}).classList.contains('done')`), '1/3 不是完成态');
   // UN-L, against loomd's real card: the row names the plan, and the keyboard entry opens it with the focus inside.
   ok(await ev(`document.querySelector(${JSON.stringify(ROW)}).getAttribute('aria-label').includes('计划 1/3，当前：实现三步表单')`), '侧栏行的名字带真实计划进度');
   ok(await ev(`window.loom.command('showAgentPlan')`) === true && await ev(`document.activeElement === document.querySelector('.plan-pop')`), 'showAgentPlan 打开计划弹层，焦点在弹层');
@@ -208,11 +210,11 @@ try {
   await shot('1280-sidebar-and-tab-1of3');
 
   console.log('3. 悬停打开 popover：已完成淡化 ✓，当前步骤高亮，未开始正常');
-  let c = await center(ROW + ' .plan-chip');
+  let c = await center(TAB + ' .plan-chip');
   await move(c.x, c.y);
   await until(`!!document.querySelector('.plan-pop')`, '悬停后 popover 出现', 3000);
   let items = await popItems();
-  ok(items.length === 3 && items[0].cls === 'done' && items[0].mark === '✓' && items[0].op < 0.8, `已完成：淡化并带 ✓ （${JSON.stringify(items[0])}）`);
+  ok(items.length === 3 && items[0].cls === 'done' && items[0].mark === '✓' && items[0].textColor !== items[2].textColor, `已完成：淡化并带 ✓ （${JSON.stringify(items[0])}）`);
   ok(items[1].cls === 'in-progress' && items[1].mark === '▸' && items[1].weight >= 600 && items[1].bg !== 'rgba(0, 0, 0, 0)', `当前步骤：高亮（${JSON.stringify(items[1])}）`);
   ok(items[2].cls === 'pending' && items[2].op === 1 && items[2].mark === '', '未开始：正常显示');
   ok(items.map((i) => i.text).join('|') === '梳理现有流程|实现三步表单|补测试', '步骤文本与顺序正确');
@@ -238,15 +240,17 @@ try {
   ok(await ev(`!document.querySelector('.plan-pop')`), '点击外部关闭 popover');
 
   console.log('5. 打开 popover 后计划更新，popover 跟着刷新；压缩后计划保留');
-  c = await center(ROW + ' .plan-chip');
-  await click(c.x, c.y);
+  await ev(`(() => { const r = document.querySelector(${JSON.stringify(ROW)}); r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 80, clientY: 120 })); })()`);
+  await until(`!![...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('查看计划'))`, '侧栏右键菜单有查看计划');
+  await ev(`[...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('查看计划')).click()`);
   await until(`document.querySelectorAll('.plan-pop .pp-item').length === 3`, 'popover 打开');
   drop('main', compact(), prompt('继续'));
   await sleep(1500);
-  ok(await chipText(ROW) === '1/3', '压缩后计划仍是 1/3（直到新计划覆盖）');
+  ok(await chipText(TAB) === '1/3', '压缩后计划仍是 1/3（直到新计划覆盖）');
   drop('main', todoWrite([['梳理现有流程', 'completed'], ['实现三步表单', 'completed'], ['补测试', 'completed']]));
-  await until(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')})?.dataset.progress === '3/3'`, '侧栏 chip 3/3');
-  ok(await ev(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')}).classList.contains('done')`), '3/3：chip 变成完成态');
+  await until(`document.querySelector(${JSON.stringify(TAB + ' .plan-chip')})?.dataset.progress === '3/3'`, '标签页 chip 3/3');
+  await until(`document.querySelector(${JSON.stringify(ROW)})?.getAttribute('aria-label')?.includes('计划 3/3')`, '侧栏行无障碍标签 3/3');
+  ok(await ev(`document.querySelector(${JSON.stringify(TAB + ' .plan-chip')}).classList.contains('done')`), '3/3：chip 变成完成态');
   ok(await chipText(TAB) === '3/3', '标签页 chip 3/3');
   await until(`document.querySelectorAll('.plan-pop .pp-item.done').length === 3`, '打开着的 popover 跟随计划刷新');
   ok(await ev(`document.querySelector('.plan-pop .pp-count').textContent.includes('全部完成')`), 'popover 头部显示全部完成');
@@ -257,61 +261,40 @@ try {
   console.log('6. 团队成员：主 Agent 与子 Agent 各有自己的计划');
   drop('sub', prompt('子任务'), todoWrite([['读代码', 'completed'], ['写报告', 'in_progress']]));
   drop('main', todoWrite([['梳理现有流程', 'completed'], ['实现三步表单', 'in_progress'], ['补测试', 'pending'], ['收尾', 'pending']]));
-  await until(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')})?.dataset.progress === '1/4'`, '主 Agent 计划更新为 1/4');
+  await until(`document.querySelector(${JSON.stringify(TAB + ' .plan-chip')})?.dataset.progress === '1/4'`, '主 Agent 计划更新为 1/4');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(runId)})`);
-  await until(`document.querySelectorAll('.agent-session-pane .agent-list .list-row .plan-chip').length === 2`, '成员列表里主 Agent 与子 Agent 都有 chip', 20000);
-  const rows = await ev(`[...document.querySelectorAll('.agent-session-pane .agent-list .list-row')].map((r) => r.querySelector('.plan-chip')?.dataset.progress)`);
+  await until(`document.querySelectorAll('.session-info .agent-list .list-row .plan-chip').length === 2`, '成员列表里主 Agent 与子 Agent 都有 chip', 20000);
+  const rows = await ev(`[...document.querySelectorAll('.session-info .agent-list .list-row')].map((r) => r.querySelector('.plan-chip')?.dataset.progress)`);
   ok(rows.join(',') === '1/4,1/2', `主 Agent 1/4，子 Agent 1/2，互不相加（${rows.join(',')}）`);
   const lead = (await api('GET', `/api/agents?ws=${ws.id}`))[0];
   ok(lead.plan.total === 4 && lead.members.length === 1 && lead.members[0].plan.total === 2, '卡片：主计划 4 步；子 Agent 的计划在 members[0].plan，不并入主计划');
-  ok(await ev(`document.querySelector('.agent-session-pane .dr-step')?.textContent.includes('实现三步表单')`), '会话页补充显示当前步骤，活动行保留');
+  ok(await ev(`document.querySelector('.session-info .dr-step')?.textContent.includes('实现三步表单')`), '会话页补充显示当前步骤，活动行保留');
   await move(700, 600);
   await until(`!document.querySelector('.plan-pop')`, '鼠标移开后没有悬停 popover');
   await shot('1280-team-members');
-  c = await center('.agent-session-pane .agent-list .list-row:nth-of-type(2) .plan-chip');
+  c = await center('.session-info .agent-list .list-row:nth-of-type(2) .plan-chip');
   await click(c.x, c.y);
   await until(`document.querySelectorAll('.plan-pop .pp-item').length === 2`, '成员 chip 的 popover 只列出子 Agent 的 2 步');
   ok((await popItems()).map((i) => i.text).join('|') === '读代码|写报告', '成员 popover 内容是子 Agent 自己的计划');
   await shot('1280-team-member-popover');
   await closePop();
   // Activity line: supplement (what ships) vs replace (simulated by rewriting the line).
-  const activity = await ev(`document.querySelector('.agent-session-pane .dr-now')?.textContent || ''`);
-  await ev(`(() => { const n = document.querySelector('.agent-session-pane .dr-now'); n.dataset.was = n.textContent; n.textContent = document.querySelector('.agent-session-pane .dr-step').textContent.replace('▸', ''); document.querySelector('.agent-session-pane .dr-step').remove(); })()`);
+  const activity = await ev(`document.querySelector('.session-info .dr-now')?.textContent || ''`);
+  await ev(`(() => { const n = document.querySelector('.session-info .dr-now'); const s = document.querySelector('.session-info .dr-step'); if (n && s) { n.dataset.was = n.textContent; n.textContent = s.textContent.replace('▸', ''); s.remove(); } })()`);
   await shot('1280-compare-replace-activity-line');
   console.log('  活动行原文：' + JSON.stringify(activity));
-
-  console.log('6b. PPE 环境：窗格头倒数、压测中临近到期变警告色、抽屉列出并可复制查询命令（FT35-01）');
-  const ENV = '271999';
-  const queried = Date.now();
-  drop('main', bash('dep', 'env-test-cli env deploy-env --platform omega --psm a.b --timeout 600 > /tmp/deploy.json'), bashResult('dep', ''),
-    bash('life', `env-test-cli env remaining-lifetime --platform omega --env-id ${ENV}`),
-    bashResult('life', JSON.stringify({ status: 'success', data: { env_id: ENV, expiration_time: envtoolTime(queried + 12 * 60_000 + 30_000), now: envtoolTime(queried), remaining_seconds: 750, is_expired: false } }, null, 2)),
-    bash('press', `env-test-cli omega press --env-id ${ENV} --psm a.b --qps 200 --ttl 30 --report-polls 0`), bashResult('press', '{\n  "status": "success"\n}'));
-  await ev(`__loom.term.focusTerminal(${JSON.stringify(term.id)})`);
-  const HEAD = `.pane-term[data-term="${term.id}"] .pane-ppe`;
-  await until(`(() => { const e = document.querySelector(${JSON.stringify(HEAD)}); return !!e && !e.hidden && e.checkVisibility(); })()`, '窗格头出现 PPE 倒数', 20000);
-  const head = await ev(`(() => { const e = document.querySelector(${JSON.stringify(HEAD)}); return { text: e.textContent, title: e.title, warn: e.classList.contains('warn'), color: getComputedStyle(e).color, calm: (() => { e.classList.remove('warn'); const c = getComputedStyle(e).color; e.classList.add('warn'); return c; })() }; })()`);
-  ok(/^PPE 271999 · 约剩 1[12] 分$/.test(head.text), `窗格头：${head.text}`);
-  ok(head.title.includes('按 Agent 上次查询推算'), `悬停说明是本地推算：${head.title}`);
-  ok(head.warn && head.color !== head.calm, `压测中且不到 15 分钟：警告色（${head.color}）`);
-  await shot('1280-ppe-pane-head');
-  await ev(`__loom.agents.openDrawer(${JSON.stringify(runId)})`);
-  await until(`[...document.querySelectorAll('.agent-session-pane .ppe-row')].some((r) => r.textContent.includes('PPE ${ENV}'))`, '抽屉列出 PPE 环境', 20000);
-  const row = await ev(`(() => { const s = [...document.querySelectorAll('.agent-session-pane .ppe-sec .sec')].map((x) => x.textContent); const r = document.querySelector('.agent-session-pane .ppe-row'); return { sec: s[0], text: r.querySelector('.sub').textContent }; })()`);
-  ok(row.sec.startsWith('PPE 环境') && /约剩 1[12] 分（按 \d\d:\d\d 的查询推算） · 压测中/.test(row.text), `运行中：${row.sec} / ${row.text}`);
-  await ev(`(() => { window.__copied = null; navigator.clipboard.writeText = async (t) => { window.__copied = t; }; document.querySelector('.agent-session-pane .ppe-copy').click(); })()`);
-  await until(`window.__copied === 'env-test-cli env remaining-lifetime --platform omega --env-id ${ENV}'`, '复制的是只读查询命令');
-  ok(true, '复制查询命令：env-test-cli env remaining-lifetime --platform omega --env-id ' + ENV);
-  await shot('1280-ppe-drawer');
+  await closePop();
+  await until(`!document.querySelector('.session-info')`, '关闭会话信息模态框');
 
   console.log('7. 窄宽度 900');
   await page.send('Page.navigate', { url: `${BASE}/?t=${token}` });
   await until(`document.documentElement.dataset.ready === '1'`, '页面重载就绪', 30000);
   await size(900);
-  await until(`document.querySelector(${JSON.stringify(ROW + ' .plan-chip')})?.dataset.progress === '1/4'`, '900 宽度侧栏 chip', 20000);
+  await until(`document.querySelector(${JSON.stringify(ROW)})?.getAttribute('aria-label')?.includes('计划 1/4')`, '900 宽度侧栏行 1/4', 20000);
   await shot('900-sidebar-and-tab');
-  c = await center(ROW + ' .plan-chip');
-  await click(c.x, c.y);
+  await ev(`(() => { const r = document.querySelector(${JSON.stringify(ROW)}); r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 80, clientY: 120 })); })()`);
+  await until(`!![...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('查看计划'))`, '900 宽度侧栏菜单查看计划');
+  await ev(`[...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('查看计划')).click()`);
   await until(`!!document.querySelector('.plan-pop')`, '900 宽度 popover');
   const inView = await ev(`(() => { const b = document.querySelector('.plan-pop').getBoundingClientRect(); return b.left >= 0 && b.right <= innerWidth && b.top >= 0 && b.bottom <= innerHeight; })()`);
   ok(inView, '900 宽度 popover 完整落在窗口内');
@@ -325,21 +308,25 @@ try {
   await shot('900-popover-from-tab');
   await closePop();
   await ev(`__loom.agents.openDrawer(${JSON.stringify(runId)})`);
-  await until(`document.querySelectorAll('.agent-session-pane .agent-list .list-row .plan-chip').length === 2`, '900 宽度成员 chip', 20000);
+  await until(`document.querySelectorAll('.session-info .agent-list .list-row .plan-chip').length === 2`, '900 宽度成员 chip', 20000);
   await shot('900-team-members');
+  await closePop();
+  await until(`!document.querySelector('.session-info')`, '900 宽度关闭会话信息');
 
   console.log('7b. WebSearch 没有真正搜索（FT101-01）');
   await size(1280);
   drop('main', ...webSearch('orca 最新版本'));
   await ev(`__loom.agents.openDrawer(${JSON.stringify(runId)})`);
-  await until(`document.querySelector('.agent-session-pane .dr-now')?.textContent === '搜索 orca 最新版本（没有真正搜索）'`, '会话信息的活动行标出没有真正搜索');
-  await until(`document.querySelector('.agent-session-pane .dr-now.warn-text')?.textContent.includes('这一趟有 1 次搜索没执行（共 1 次 WebSearch）')`, '会话信息记一条没执行的搜索');
+  await until(`document.querySelector('.session-info .dr-now')?.textContent === '搜索 orca 最新版本（没有真正搜索）'`, '会话信息的活动行标出没有真正搜索');
+  await until(`document.querySelector('.session-info .dr-now.warn-text')?.textContent.includes('这一趟有 1 次搜索没执行（共 1 次 WebSearch）')`, '会话信息记一条没执行的搜索');
   const one = (await api('GET', '/api/agents/profiles')).find((p) => p.name === 'Fake')?.webSearch;
   ok(one?.recent === 1 && one.empty === 1 && !one.unavailable, `1 次为 0 还不算不可用（${JSON.stringify(one)}）`);
   drop('main', ...webSearch('orca changelog'), ...webSearch('orca release notes'));
-  await until(`document.querySelector('.agent-session-pane .dr-now.warn-text')?.textContent.includes('这一趟有 3 次搜索没执行')`, '会话信息累计 3 次');
+  await until(`document.querySelector('.session-info .dr-now.warn-text')?.textContent.includes('这一趟有 3 次搜索没执行')`, '会话信息累计 3 次');
   const three = (await api('GET', '/api/agents/profiles')).find((p) => p.name === 'Fake')?.webSearch;
   ok(three?.unavailable && three.empty === 3, `连续 3 次为 0：profile 标为联网搜索不可用（${JSON.stringify(three)}）`);
+  await closePop();
+  await until(`!document.querySelector('.session-info')`, '关闭会话信息后测 ＋ 菜单');
   const fakeRow = `[...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Fake'))`;
   await ev(`__loom.term.openAddMenu()`);
   await until(`${fakeRow}?.textContent.includes('联网搜索不可用')`, '＋ 菜单的 Fake 行提示联网搜索不可用');
@@ -364,14 +351,14 @@ try {
   await until(`(async () => (await (await fetch('/api/agents?ws=${ws.id}', { headers: ${JSON.stringify(AUTH)} })).json()).some((a) => a.run === ${JSON.stringify(runId)} && a.state === 'done'))()`, '卡片标为已结束', 20000);
   const after = (await api('GET', `/api/agents?ws=${ws.id}`)).find((a) => a.run === runId);
   ok(after && after.plan?.done === 1 && after.plan?.total === 4, `退出后卡片仍带最后一次计划（${after ? JSON.stringify({ done: after.plan?.done, total: after.plan?.total, state: after.state }) : '卡片消失'}）`);
-  ok(after.ppe?.deployed === true && after.ppe.envs[0]?.id === '271999', 'Agent 退出后卡片仍带 PPE 记录');
   await ev(`__loom.agents.openDrawer(${JSON.stringify(runId)})`);
-  await until(`[...document.querySelectorAll('.agent-session-pane .ppe-sec .sec')].some((s) => s.textContent.startsWith('可能还开着的 PPE 环境'))`, 'Agent 结束后：可能还开着的 PPE 环境', 20000);
-  await shot('1280-ppe-possibly-open');
 
   console.log('9. 键盘/程序化切换工作区会关闭计划 popover');
-  await ev(`document.querySelector('.t-row.agent-row .plan-chip')?.click()`);
+  await until(`!!document.querySelector('.session-info .plan-chip')`, '会话模态框里有计划 chip');
+  c = await center('.session-info .plan-chip');
+  await click(c.x, c.y);
   await until(`!!document.querySelector('.plan-pop')`, '计划 popover 打开');
+  ok(await ev(`+getComputedStyle(document.querySelector('.plan-pop')).zIndex === 1000`), '模态框上方打开的 .plan-pop 层级为 1000');
   await ev(`__loom.switchWorkspace(${JSON.stringify(ws2.id)})`);
   await until(`__loom.app.wsId === ${JSON.stringify(ws2.id)}`, '切到 other 工作区');
   await shot('13-plan-popover-after-workspace-switch');

@@ -172,7 +172,7 @@ while IFS= read -r line; do :; done
     const closeMenus = async () => { await page.keyboard.press('Escape'); await until(`!document.querySelector('[role="menu"]')`, 'menu closed'); };
     const openTabMenu = async (id) => { await tabEl(id).click({ button: 'right' }); await until(`!!document.querySelector('[role="menu"]')`, 'tab menu'); };
     const disabled = async (name) => menuItem(name).evaluate((e) => e.hasAttribute('aria-disabled'));
-    const layoutMenu = async () => { await page.locator('button[aria-label="窗格布局"]').click(); await until(`!!document.querySelector('[role="menu"]')`, 'layout menu'); };
+    const layoutMenu = async () => { await page.locator('button[aria-label="工作区工具与窗格布局"]').click(); await until(`!!document.querySelector('[role="menu"]')`, 'layout menu'); };
     const same = (xs, ys) => JSON.stringify(xs) === JSON.stringify(ys);
     const pid = (id) => path.join(privateHome, 'pid-' + id);
     const readPid = async (file) => {
@@ -233,7 +233,7 @@ while IFS= read -r line; do :; done
         const head = document.querySelector(`.pane[data-pane="${k}"] ${sel}`);
         if (!head || head.offsetParent === null) continue;
         const r = head.getBoundingClientRect(), y = r.y + r.height / 2;
-        for (let x = r.x + 3; x < r.right - 3; x += 2) {
+        for (let x = Math.ceil(r.x) + 10; x < r.right - 10; x += 2) {
           const el = document.elementFromPoint(x, y);
           if (el && head.contains(el) && !el.closest(skip)) return { x, y };
         }
@@ -321,7 +321,7 @@ while IFS= read -r line; do :; done
     await settle();
     check((await zoomedKey()) === null && (await page.evaluate(() => [...__loom.browser._debug.panes.values()][0].frame().visible)), 'restored: the browser frame is back');
     // Put the browser away so the next part has the terminals only.
-    await page.evaluate((k) => __loom.term.closePane(k, { ask: false }), bKey);
+    await page.evaluate((k) => __loom.term.closePane(k, { keepBrowser: true }), bKey);
     await until(`__loom.browser._debug.panes.size === 0`, 'browser closed');
 
     // ================= 2. two shells and a file pane =================
@@ -332,11 +332,11 @@ while IFS= read -r line; do :; done
     await menuItem(/^拆分到当前标签右侧/).click();
     await until(`__loom.term.leafKeysOf(__loom.app.ui.contexts[${JSON.stringify(ctx)}].tabs.find((t) => t.id === ${JSON.stringify(t1)})).length === 2`, 'two shells in one tab');
     await page.evaluate(async (a) => (await import('/js/file-view.js')).openFileView(a), { ws: ws.id, path: path.join(project, 'notes.md') });
-    const fKey = await page.evaluate((p) => `file:${__loom.app.wsId}@${p}`, path.join(project, 'notes.md'));
+    const fKey = await page.evaluate(() => __loom.term.focusedPane().key);
     await until(`!!__loom.term.tabOfPane(${JSON.stringify(fKey)})`, 'file pane has a tab');
-    const tFile = await page.evaluate((k) => __loom.term.tabOfPane(k).id, fKey);
     await tabEl(t1).click();
-    await openTabMenu(tFile);
+    await page.locator('.reader-open').click({ button: 'right' });
+    await until(`!!document.querySelector('[role="menu"]')`, 'reader menu');
     await menuItem(/^拆分到当前标签下方/).click();
     await until(`__loom.term.leafKeysOf(__loom.app.ui.contexts[${JSON.stringify(ctx)}].tabs.find((t) => t.id === ${JSON.stringify(t1)})).length === 3`, 'three panes in one tab');
     await settle();
@@ -556,6 +556,10 @@ while IFS= read -r line; do :; done
     await until(`__loom.term.zoomedPane() !== null`, 'zoom before ⌘⌥→');
     await page.keyboard.press('Meta+Alt+ArrowRight');
     await until(`__loom.term.zoomedPane() === null`, '⌘⌥→ leaves the zoom');
+    await until(`(() => {
+      const p = __loom.term.focusedPane();
+      return p?.id !== ${JSON.stringify(s1.id)} && p?.el.contains(document.activeElement);
+    })()`, 'neighbour has keyboard focus');
     check(true, 'moving the focus to a neighbour pane leaves the zoom');
     // Closing the zoomed pane shows the rest.
     const gone = await page.evaluate(() => __loom.term.focusedPane().key);

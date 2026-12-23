@@ -16,8 +16,9 @@ enum DomainPurge {
         var errors: [String] = []
     }
 
-    static func perform(_ scope: DomainCleanupRequest, hostID: UUID) async -> Result {
+    static func perform(_ scope: DomainCleanupRequest, hostID: UUID, isClosed: @MainActor () -> Bool = { false }) async -> Result {
         guard scope.isValid else { return Result(errors: ["清理范围不合法，未执行"]) }
+        guard !isClosed() else { return Result() }
         var result = Result()
         let domains = scope.domains
         if scope.browserTabs {
@@ -46,12 +47,18 @@ enum DomainPurge {
             let identifiers: [UUID] = await withCheckedContinuation { continuation in
                 WKWebsiteDataStore.fetchAllDataStoreIdentifiers { continuation.resume(returning: $0) }
             }
+            // Host deletion or permanent shutdown while enumerating stores must
+            // never instantiate `WKWebsiteDataStore(forIdentifier: hostID)`,
+            // which would recreate a removed store or race `HostDataPurge`.
+            guard !isClosed() else { return result }
             if identifiers.contains(hostID) {
-                await purge(WKWebsiteDataStore(forIdentifier: hostID), domains, into: &result)
+                await purge(WKWebsiteDataStore(forIdentifier: hostID), domains, isClosed: isClosed, into: &result)
             }
-            await purge(WKWebsiteDataStore.default(), domains, into: &result)
+            guard !isClosed() else { return result }
+            await purge(WKWebsiteDataStore.default(), domains, isClosed: isClosed, into: &result)
         }
         if scope.keychain {
+            guard !isClosed() else { return result }
             let (removed, keychainErrors) = await Task.detached(priority: .userInitiated) {
                 purgeKeychainSync(domains)
             }.value
@@ -76,22 +83,29 @@ enum DomainPurge {
 
     // MARK: Existing native website data
 
-    private static func purge(_ store: WKWebsiteDataStore, _ domains: [String], into result: inout Result) async {
+    private static func purge(_ store: WKWebsiteDataStore, _ domains: [String], isClosed: @MainActor () -> Bool, into result: inout Result) async {
+        guard !isClosed() else { return }
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         let records = await store.dataRecords(ofTypes: types)
+        guard !isClosed() else { return }
         let hit = records.filter { matches($0.displayName, domains) }
         // Cookies removed as part of a website record still count as Mac
         // cookies. Capture them before removeData, not after it clears them.
         let storedCookies = await store.httpCookieStore.allCookies()
+        guard !isClosed() else { return }
         let cookies = storedCookies.filter {
             matches($0.domain.hasPrefix(".") ? String($0.domain.dropFirst()) : $0.domain, domains)
         }
         if !hit.isEmpty {
             await store.removeData(ofTypes: types, for: hit)
             result.records += hit.count
+            guard !isClosed() else { return }
         }
-        for cookie in cookies { await store.httpCookieStore.deleteCookie(cookie) }
-        result.cookies += cookies.count
+        for cookie in cookies {
+            guard !isClosed() else { return }
+            await store.httpCookieStore.deleteCookie(cookie)
+            result.cookies += 1
+        }
     }
 
     // MARK: Keychain

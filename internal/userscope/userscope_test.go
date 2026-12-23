@@ -3,7 +3,9 @@ package userscope
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -105,4 +107,92 @@ func TestTerminalUnitNames(t *testing.T) {
 			t.Errorf("IsTerminalUnit(%q, t1) = %v, want %v", unit, got, want)
 		}
 	}
+	for unit, want := range map[string]bool{
+		"argo-term-t1.scope":          true,
+		"loom-term-t99.scope":         true,
+		"argo-term-.scope":            false,
+		"loom-term-.scope":            false,
+		"argo-daemon-supervise.scope": false,
+		"argo-task-t1-r0.scope":       false,
+		"argo-runner-waker.scope":     false,
+	} {
+		if got := IsTerminalScopeUnit(unit); got != want {
+			t.Errorf("IsTerminalScopeUnit(%q) = %v, want %v", unit, got, want)
+		}
+	}
+}
+
+func TestLeaveTerminalScope(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux systemd cgroup only")
+	}
+	setSelfCgroup := func(t *testing.T, content string) {
+		t.Helper()
+		proc := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proc, "self"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proc, "self", "cgroup"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origProc := procDir
+		procDir = proc
+		t.Cleanup(func() { procDir = origProc })
+	}
+
+	origProbe, origWrap := daemonScopeProbe, daemonScopeWrap
+	t.Cleanup(func() {
+		daemonScopeProbe, daemonScopeWrap = origProbe, origWrap
+	})
+
+	t.Run("inside terminal scope wraps into dedicated non-terminal daemon unit", func(t *testing.T) {
+		setSelfCgroup(t, "0::"+user+"argo-term-t1.scope\n")
+		daemonScopeProbe = func() string { return "" }
+		var wrappedUnit string
+		daemonScopeWrap = func(cmd *exec.Cmd, unit string) string {
+			wrappedUnit = unit
+			cmd.Args = append([]string{"systemd-run", "--user", "--scope", "--unit=" + unit, "--"}, cmd.Args...)
+			return ""
+		}
+		cmd := exec.Command("/bin/true", "ptyd")
+		unit, why := LeaveTerminalScope(cmd, "ptyd")
+		if why != "" || unit == "" || unit != wrappedUnit {
+			t.Fatalf("LeaveTerminalScope = (%q, %q), wrapped=%q", unit, why, wrappedUnit)
+		}
+		if !strings.HasPrefix(unit, "argo-daemon-ptyd-") || !strings.HasSuffix(unit, ".scope") || IsTerminalScopeUnit(unit) {
+			t.Fatalf("unexpected daemon unit %q", unit)
+		}
+		if len(cmd.Args) == 0 || cmd.Args[0] != "systemd-run" {
+			t.Fatalf("cmd.Args not wrapped: %v", cmd.Args)
+		}
+	})
+
+	t.Run("outside terminal scope leaves cmd unchanged without probing", func(t *testing.T) {
+		setSelfCgroup(t, "0::"+user+"argo-daemon-supervise-1.scope\n")
+		probed := false
+		daemonScopeProbe = func() string { probed = true; return "" }
+		daemonScopeWrap = func(*exec.Cmd, string) string { t.Fatal("should not wrap outside terminal scope"); return "" }
+		cmd := exec.Command("/bin/true", "ptyd")
+		unit, why := LeaveTerminalScope(cmd, "ptyd")
+		if unit != "" || why != "" || probed {
+			t.Fatalf("outside term scope: unit=%q why=%q probed=%v", unit, why, probed)
+		}
+		if cmd.Args[0] != "/bin/true" {
+			t.Fatalf("cmd mutated outside term scope: %v", cmd.Args)
+		}
+	})
+
+	t.Run("unavailable systemd user scope falls back gracefully", func(t *testing.T) {
+		setSelfCgroup(t, "0::"+user+"loom-term-legacy.scope\n")
+		daemonScopeProbe = func() string { return "没有 systemd-run" }
+		daemonScopeWrap = func(*exec.Cmd, string) string { t.Fatal("should not wrap when unavailable"); return "" }
+		cmd := exec.Command("/bin/true", "ptyd")
+		unit, why := LeaveTerminalScope(cmd, "ptyd")
+		if unit != "" || why == "" {
+			t.Fatalf("unavailable fallback = (%q, %q), want empty unit and reason", unit, why)
+		}
+		if cmd.Args[0] != "/bin/true" {
+			t.Fatalf("cmd mutated on fallback: %v", cmd.Args)
+		}
+	})
 }

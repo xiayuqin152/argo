@@ -27,7 +27,7 @@ paneChips.push((pane) => {
   if (!pane.agent) return null;
   const btn = h('button.pane-budget', {
     type: 'button', hidden: true, 'aria-haspopup': 'dialog', 'aria-label': IDLE_LABEL,
-    onclick: () => { const run = pane.agent?.run; if (run) openBudgetPanel({ run, view: budgetOf(pane.card?.()), card: pane.card?.(), anchor: btn }); },
+    onclick: () => { const run = pane.agent?.run; if (run) openBudgetPanel({ run, hostID: pane.hostID, ws: pane.ws, view: budgetOf(pane.card?.()), card: pane.card?.(), anchor: btn }); },
   });
   owned.set(pane, btn);
   pane.onHeadUpdate?.(() => paint(pane));

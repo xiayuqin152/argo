@@ -132,11 +132,13 @@ type Allocation struct {
 	// records the terminal state.
 	OwnerPID   int    `json:"ownerPid,omitempty"`
 	OwnerStart string `json:"ownerStart,omitempty"`
+	// statefile:discard-safe worktree-setup: 旧版丢弃后回退按 Repo 核对归属并在下次写入时补回检出身份，不丢失端口段与初始化状态。
+	CheckoutID string `json:"checkoutId,omitempty"`
 }
 
 // sameRun reports whether two allocation copies describe the same attempt.
 func sameRun(a, b Allocation) bool {
-	return a.OwnerPID == b.OwnerPID && a.OwnerStart == b.OwnerStart && a.Started.Equal(b.Started)
+	return a.Repo == b.Repo && a.CheckoutID == b.CheckoutID && a.OwnerPID == b.OwnerPID && a.OwnerStart == b.OwnerStart && a.Started.Equal(b.Started)
 }
 
 // PortEnd is the last port of the segment.
@@ -153,6 +155,7 @@ func (a Allocation) PortRange() string {
 // Status is the API/CLI view of one worktree's initialisation.
 type Status struct {
 	Worktree  string     `json:"worktree"`
+	GitDir    string     `json:"-"` // linked checkout observed by StatusForDir
 	Repo      string     `json:"repo,omitempty"`
 	State     string     `json:"state"`
 	Port      int        `json:"port,omitempty"`
@@ -162,8 +165,9 @@ type Status struct {
 	Error     string     `json:"error,omitempty"`
 	LogPath   string     `json:"logPath,omitempty"`
 	LogTail   string     `json:"logTail,omitempty"`
-	Started   time.Time  `json:"started,omitzero"`
-	Finished  *time.Time `json:"finished,omitempty"`
+	Started    time.Time  `json:"started,omitzero"`
+	Finished   *time.Time `json:"finished,omitempty"`
+	checkoutID string
 }
 
 // View is the configuration endpoint's response.
@@ -307,8 +311,10 @@ func writeState(path string, f file) error {
 // Checkout describes the selected directory's repository identity.
 type Checkout struct {
 	Path     string // the directory itself (real path)
+	GitDir   string // real Git administration directory of this checkout
 	Repo     string // real primary checkout
 	Worktree bool   // a linked worktree
+	ID       string `json:"-"`
 }
 
 // Resolve inspects path (a primary checkout, a linked worktree, or a
@@ -339,7 +345,30 @@ func Resolve(path string) (Checkout, error) {
 		}
 		return Checkout{}, fmt.Errorf("%w：%s 不是 git 仓库：%v", ErrInvalid, path, err)
 	}
-	return Checkout{Path: c.Path, Repo: c.Primary, Worktree: c.Linked}, nil
+	out := Checkout{Path: c.Path, GitDir: c.GitDir, Repo: c.Primary, Worktree: c.Linked}
+	if c.Linked {
+		out.ID, err = gitx.WorktreeIDFromDirs(c.Path, c.GitDir, c.Common)
+	}
+	return out, err
+}
+
+// checkAllocation verifies that an allocation row belongs to this checkout.
+// A legacy v1 row without CheckoutID is checked against Repo and bound on the
+// next write.
+func (c Checkout) checkAllocation(a Allocation) error {
+	if _, err := os.Lstat(c.Path); errors.Is(err, os.ErrNotExist) {
+		if c.ID == "" {
+			// A removed checkout can still have a row to enumerate and release.
+			return nil
+		}
+	} else if a.Repo != "" && c.Repo == "" {
+		return fmt.Errorf("%w：工作树已被替换：%s", ErrConflict, c.Path)
+	}
+	if a.Repo != "" && c.Repo != "" && a.Repo != c.Repo || a.CheckoutID != "" && a.CheckoutID != c.ID ||
+		c.ID != "" && gitx.CheckWorktreeID(c.Path, c.ID) != nil {
+		return fmt.Errorf("%w：工作树已被替换：%s", ErrConflict, c.Path)
+	}
+	return nil
 }
 
 // checkoutRoot walks up from dir to the nearest directory with a .git entry.
@@ -369,17 +398,28 @@ func PortBase() (int, error) {
 }
 
 func portBaseOf(f file) int {
-	if f.PortBase >= 1 && f.PortBase+SegmentSize-1 <= 65535 {
+	if validPortBase(f.PortBase) {
 		return f.PortBase
 	}
 	return DefaultPortBase
 }
 
+func validPortBase(base int) bool {
+	return base >= 1 && base <= 65535-SegmentSize+1
+}
+
+func validatePortBase(base int) error {
+	if !validPortBase(base) {
+		return fmt.Errorf("%w：端口起点不合法 %d", ErrInvalid, base)
+	}
+	return nil
+}
+
 // SetPortBase changes the first candidate port. Existing allocations keep
 // their segments.
 func SetPortBase(base int) error {
-	if base < 1 || base+SegmentSize-1 > 65535 {
-		return fmt.Errorf("端口起点不合法 %d", base)
+	if err := validatePortBase(base); err != nil {
+		return err
 	}
 	return withLock(func(f *file) error {
 		f.PortBase = base
@@ -389,16 +429,28 @@ func SetPortBase(base int) error {
 
 // LoadConfig returns the configuration for the repository path belongs to.
 func LoadConfig(path string) (Config, Checkout, error) {
+	view, c, err := loadConfigView(path)
+	return view.Config, c, err
+}
+
+// LoadConfigView reads the repository configuration and global port base from
+// one snapshot of the settings file.
+func LoadConfigView(path string) (View, error) {
+	view, _, err := loadConfigView(path)
+	return view, err
+}
+
+func loadConfigView(path string) (View, Checkout, error) {
 	c, err := Resolve(path)
 	if err != nil {
-		return Config{}, Checkout{}, err
+		return View{}, Checkout{}, err
 	}
-	var cfg Config
+	var view View
 	err = withRead(func(f *file) error {
-		cfg = f.Repos[c.Repo]
+		view = configView(c, portBaseOf(*f), f.Repos[c.Repo])
 		return nil
 	})
-	return cfg, c, err
+	return view, c, err
 }
 
 // Configs is every repository's settings and the port base when one was
@@ -421,36 +473,51 @@ func Configs() (portBase int, repos map[string]Config, err error) {
 func StatePath() (string, error) { return stateFile() }
 
 // SaveConfig stores cfg for the repository path belongs to. An empty
-// configuration removes the entry. Sparse presets are validated against the
-// repository here, so every writer (the page, the config import, the CLI)
-// stores the same kind of directory set.
+// configuration removes the entry.
 func SaveConfig(path string, cfg Config) (View, error) {
+	return UpdateConfig(path, nil, func(current *Config) { *current = cfg })
+}
+
+// UpdateConfig edits the latest repository settings under the state lock and
+// saves them together with the optional global port base. The edit must only
+// change the supplied configuration.
+func UpdateConfig(path string, portBase *int, edit func(*Config)) (View, error) {
+	if portBase != nil {
+		if err := validatePortBase(*portBase); err != nil {
+			return View{}, err
+		}
+	}
 	c, err := Resolve(path)
 	if err != nil {
 		return View{}, err
 	}
-	cfg, err = normalizeConfig(c.Repo, cfg)
-	if err != nil {
-		return View{}, err
-	}
-	if err := validateConfig(cfg); err != nil {
-		return View{}, err
-	}
-	cfg.SharedConfirmed = sharedConfirmations(cfg)
-	var base int
+	var view View
 	err = withLock(func(f *file) error {
+		cfg := f.Repos[c.Repo]
+		edit(&cfg)
+		cfg, err := normalizeConfig(c.Repo, cfg)
+		if err != nil {
+			return err
+		}
+		if err := validateConfig(cfg); err != nil {
+			return err
+		}
+		cfg.SharedConfirmed = sharedConfirmations(cfg)
+		if portBase != nil {
+			f.PortBase = *portBase
+		}
 		if cfg.Empty() {
 			delete(f.Repos, c.Repo)
 		} else {
 			f.Repos[c.Repo] = cfg
 		}
-		base = portBaseOf(*f)
+		view = configView(c, portBaseOf(*f), cfg)
 		return nil
 	})
 	if err != nil {
 		return View{}, err
 	}
-	return View{Repo: c.Repo, Worktree: worktreeOf(c), PortBase: base, Config: cfg, Supported: true}, nil
+	return view, nil
 }
 
 const (
@@ -655,11 +722,12 @@ func (c Config) copyMode(pattern string) CopyMode {
 	return CopyModeCopy
 }
 
-func worktreeOf(c Checkout) string {
+func configView(c Checkout, base int, cfg Config) View {
+	view := View{Repo: c.Repo, PortBase: base, Config: cfg, Supported: true}
 	if c.Worktree {
-		return c.Path
+		view.Worktree = c.Path
 	}
-	return ""
+	return view
 }
 
 // StatusForPath is StatusForDir plus an exact-path fallback for a worktree
@@ -695,15 +763,13 @@ func StatusForPath(path string) (Status, bool) {
 			}
 		}
 	}
-	// Fast path: check all unique candidate keys in a single shared-lock read.
-	// Only escalate to an exclusive lock when a matched entry needs orphan
-	// reconciliation written back.
+	// A restored file can omit a setup still running in this process.
 	var matchedKey string
 	var matchedAlloc Allocation
 	var found bool
 	readErr := withRead(func(f *file) error {
 		for _, key := range keys {
-			if a, ok := f.Allocations[key]; ok {
+			if a, ok := f.Allocations[key]; ok || currentRun(key) != nil {
 				matchedKey, matchedAlloc, found = key, a, true
 				return nil
 			}
@@ -719,17 +785,53 @@ func StatusForPath(path string) (Status, bool) {
 		return nil
 	})
 	if readErr != nil {
-		return Status{Worktree: keys[0], State: StateUnknown, Error: "工作树初始化状态未知：" + readErr.Error()}, true
+		return unknownStatus(keys[0], readErr), true
 	}
 	if !found {
 		return Status{Worktree: keys[0], State: StateNone}, false
 	}
-	if matchedAlloc.State == StatePending || matchedAlloc.State == StateRunning {
-		if _, changed := reconcile(matchedAlloc, time.Now(), activeRun(matchedKey)); changed {
-			return statusOf(matchedKey), true
+	return checkoutAt(matchedKey).snapshotSummary(matchedAlloc).withLog(), true
+}
+
+// SummaryReader serves one terminal listing from a single shared-lock read.
+// Its zero value is ready to use. Only linked worktrees need the state file.
+type SummaryReader struct {
+	allocations map[string]Allocation
+	err         error
+}
+
+// ForCheckout returns a linked checkout's status without opening its run log.
+func (r *SummaryReader) ForCheckout(c Checkout) Status {
+	if r.allocations == nil && r.err == nil {
+		r.err = withRead(func(f *file) error {
+			r.allocations = f.Allocations
+			return nil
+		})
+	}
+	if r.err != nil {
+		return unknownStatus(c.Path, r.err)
+	}
+	return c.snapshotSummary(r.allocations[c.Path])
+}
+
+// Recheck a suspected orphan under the write lock before repairing it.
+func (c Checkout) snapshotSummary(a Allocation) Status {
+	if run := currentRun(c.Path); run != nil && !sameRun(run.attempt, a) {
+		a = run.attempt
+	}
+	if err := c.checkAllocation(a); err != nil {
+		return unknownStatus(c.Path, err)
+	}
+	if a.State == StatePending || a.State == StateRunning {
+		if _, changed := reconcile(a, time.Now(), activeRun(c.Path, a)); changed {
+			return c.summary()
 		}
 	}
-	return statusFrom(matchedKey, matchedAlloc), true
+	return summaryFrom(c.Path, a)
+}
+
+func unknownStatus(worktree string, err error) Status {
+	return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
 }
 
 // Busy reports whether the worktree's initialisation is pending or running.
@@ -752,10 +854,38 @@ func StatusForDir(dir string) (Status, bool) {
 	if err != nil || !c.Worktree {
 		return Status{State: StateNone}, false
 	}
-	return statusOf(c.Path), true
+	return c.Status(), true
+}
+
+// Status reads setup for an already resolved checkout.
+func (c Checkout) Status() Status {
+	if !c.Worktree {
+		return Status{State: StateNone}
+	}
+	st := c.status()
+	st.GitDir = c.GitDir
+	return st
+}
+
+func checkoutAt(path string) Checkout {
+	if c, err := Resolve(path); err == nil && c.Path == path {
+		return c
+	}
+	return Checkout{Path: path}
 }
 
 func statusOf(worktree string) Status {
+	return checkoutAt(worktree).status()
+}
+
+func (c Checkout) status() Status {
+	st := c.summary()
+	st.checkoutID = c.ID
+	return st.withLog()
+}
+
+func (c Checkout) summary() Status {
+	worktree := c.Path
 	var a Allocation
 	var ok bool
 	// Read, decide and write under the same exclusive lock. The runner's
@@ -763,13 +893,20 @@ func statusOf(worktree string) Status {
 	// never overwrite a run that already succeeded.
 	err := withLock(func(f *file) error {
 		a, ok = f.Allocations[worktree]
+		if run := currentRun(worktree); run != nil && !sameRun(run.attempt, a) {
+			// An older state file may have been restored while setup ran.
+			a, ok = run.attempt, true
+		}
+		if err := c.checkAllocation(a); err != nil {
+			return err
+		}
 		if !ok {
 			return errUnchanged
 		}
-		// The active table is read under the same state lock. claimRun
+		// The active table is read under the same state lock. startSetup
 		// registers before writing "pending", so this pair is atomic with
 		// respect to a starting or finishing run.
-		next, changed := reconcile(a, time.Now(), activeRun(worktree))
+		next, changed := reconcile(a, time.Now(), activeRun(worktree, a))
 		if !changed {
 			// Status reads are frequent (terminal lists, polling); only a
 			// reconciled orphan rewrites the state file.
@@ -782,22 +919,27 @@ func statusOf(worktree string) Status {
 	if err != nil {
 		// Unreadable is not "no record" (BG88-01): the worktree may be
 		// initialising right now, so callers must not treat it as ready.
-		return Status{Worktree: worktree, State: StateUnknown, Error: "工作树初始化状态未知：" + err.Error()}
+		return unknownStatus(worktree, err)
 	}
 	if !ok {
 		return Status{Worktree: worktree, State: StateNone}
 	}
-	return statusFrom(worktree, a)
+	return summaryFrom(worktree, a)
 }
 
 // activeRun reports whether this process currently executes a run for the
-// worktree. statusOf and claimRun serialise it with the state: the claim
+// worktree. statusOf and startSetup serialise it with the state: the claim
 // registers itself before writing "pending", so reconcile never sees a
 // pending row whose owner is this process and has no active run.
-func activeRun(worktree string) bool {
+func activeRun(worktree string, a Allocation) bool {
+	r := currentRun(worktree)
+	return r != nil && sameRun(r.attempt, a)
+}
+
+func currentRun(worktree string) *localRun {
 	runMu.Lock()
 	defer runMu.Unlock()
-	return activeRuns[worktree] != nil
+	return activeRuns[worktree]
 }
 
 // reconcile repairs a run whose owner (the loomd process responsible for
@@ -843,19 +985,28 @@ func ownerIdentity() (int, string) {
 }
 
 func statusFrom(worktree string, a Allocation) Status {
+	return summaryFrom(worktree, a).withLog()
+}
+
+func summaryFrom(worktree string, a Allocation) Status {
 	s := Status{
-		Worktree: worktree, Repo: a.Repo, State: a.State, Port: a.Port,
+		checkoutID: a.CheckoutID,
+		Worktree:   worktree, Repo: a.Repo, State: a.State, Port: a.Port,
 		Command: a.Command, ExitCode: a.ExitCode, Error: a.Error, LogPath: a.Log,
 		Started: a.Started, Finished: a.Finished,
 	}
 	if a.Port > 0 {
 		s.PortRange = a.PortRange()
 	}
-	if a.Log != "" {
-		s.LogTail = tail(a.Log, 40, 8<<10)
-	}
 	if s.State == "" {
 		s.State = StateNone
+	}
+	return s
+}
+
+func (s Status) withLog() Status {
+	if s.LogPath != "" {
+		s.LogTail = tail(s.LogPath, 40, 8<<10)
 	}
 	return s
 }

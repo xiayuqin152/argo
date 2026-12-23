@@ -20,6 +20,7 @@ func buildScanFixture(b testing.TB, n, sizeKB int) (*Index, string, string) {
 	b.Helper()
 	base := b.TempDir()
 	home, cache := filepath.Join(base, "home"), filepath.Join(base, "cache")
+	b.Setenv("HOME", home)
 	dir := filepath.Join(home, ".claude", "projects", "-perf")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		b.Fatal(err)
@@ -52,8 +53,8 @@ func BenchmarkIndexColdScan(b *testing.B) {
 		// A fresh index over the same (but now cache-less) directory forces a
 		// full re-read each iteration.
 		fresh := New(Options{CacheDir: filepath.Join(ix.opts.CacheDir, fmt.Sprintf("cold-%d", n))})
-		if _, err := fresh.List(ctx, ""); err != nil {
-			b.Fatal(err)
+		if rows, err := fresh.List(ctx, ""); err != nil || len(rows) != 200 {
+			b.Fatalf("cold scan: rows=%d err=%v", len(rows), err)
 		}
 	}
 }
@@ -63,8 +64,8 @@ func BenchmarkIndexColdScan(b *testing.B) {
 func BenchmarkIndexWarmScan(b *testing.B) {
 	ix, _, _ := buildScanFixture(b, 200, 64)
 	ctx := context.Background()
-	if _, err := ix.List(ctx, ""); err != nil {
-		b.Fatal(err)
+	if rows, err := ix.List(ctx, ""); err != nil || len(rows) != 200 {
+		b.Fatalf("warmup: rows=%d err=%v", len(rows), err)
 	}
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
@@ -81,8 +82,8 @@ func BenchmarkIndexWarmScan(b *testing.B) {
 func TestWarmScanReadsNoFileContents(t *testing.T) {
 	ix, _, _ := buildScanFixture(t, 40, 16)
 	ctx := context.Background()
-	if _, err := ix.List(ctx, ""); err != nil {
-		t.Fatal(err)
+	if rows, err := ix.List(ctx, ""); err != nil || len(rows) != 40 {
+		t.Fatalf("warmup: rows=%d err=%v", len(rows), err)
 	}
 	var opens int
 	orig := recordReader

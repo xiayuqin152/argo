@@ -3,6 +3,7 @@ package ptyd
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -177,11 +178,11 @@ func TestFlowClientWindowBudget(t *testing.T) {
 
 func TestSubscriberQueueBudget(t *testing.T) {
 	const subscribers = 4
-	s := &Server{subs: make(map[chan Event]struct{})}
+	s := &Server{subs: make(map[chan Event]net.Conn)}
 	var channels []chan Event
 	for i := 0; i < subscribers; i++ {
 		ch := make(chan Event, 256)
-		s.subs[ch] = struct{}{}
+		s.subs[ch] = nil
 		channels = append(channels, ch)
 	}
 	for i := 0; i < 1000; i++ {
@@ -207,4 +208,48 @@ func TestSubscriberQueueBudget(t *testing.T) {
 		}
 	}
 	t.Logf("subscribers=%d published=1000 queued/subscriber=256 overflow=closed-on-command-failure", subscribers)
+}
+
+func TestSubscriberFailureOverflowDisconnectsBlockedWriter(t *testing.T) {
+	server, peer := net.Pipe()
+	s := &Server{subs: make(map[chan Event]net.Conn)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.subscribe(server)
+	}()
+	t.Cleanup(func() {
+		peer.Close()
+		server.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("subscription did not stop after its connection closed")
+		}
+	})
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var response Response
+	if err := readJSON(peer, &response); err != nil || !response.OK {
+		t.Fatalf("subscribe: %+v, %v", response, err)
+	}
+	s.publish(Event{Type: "title"})
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil || first[0] != FrameJSON {
+		t.Fatalf("event frame: %q, %v", first, err)
+	}
+	// Leave the writer in this frame and fill its queue with ordinary events.
+	for range 1000 {
+		s.publish(Event{Type: "title"})
+	}
+	s.publish(Event{Type: "command_failed"})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("overflow left the subscription blocked on a write")
+	}
+	if _, err := peer.Read(first[:]); err != io.EOF {
+		t.Fatalf("subscription peer read = %v, want EOF", err)
+	}
 }

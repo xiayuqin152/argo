@@ -147,8 +147,13 @@ func ReadTaskInbox(explicitRun string, limit int, after string) (TaskInboxView, 
 			if m.Seq <= c.AckedThrough || m.Kind == "progress" {
 				continue
 			}
-			if m.ID == "" || m.At.IsZero() || m.Version != TaskProtocolVersion || (m.Kind != "result" && m.Kind != "question" && m.Kind != "blocked") {
+			if m.ID == "" || m.At.IsZero() || m.Version != TaskProtocolVersion || (m.Kind != "result" && m.Kind != "question" && m.Kind != "blocked" && m.Kind != "error") {
 				problem("invalid_message", "Team messages lack delivery metadata or use an unsupported frame; omitted.", 1)
+				continue
+			}
+			// Runner-synthesized native stream errors (taskStreamWriter.record)
+			// are valid v1 coordination records, not actionable inbox items.
+			if m.Kind == "error" {
 				continue
 			}
 			e := taskInboxEntry{task: t, message: m}

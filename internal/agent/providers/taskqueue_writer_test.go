@@ -73,10 +73,10 @@ func queuedWriterArrival(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	prefix := `#!/bin/sh
-if [ "$ARRIVAL_PROBE_AUTONOMY" != readonly ]; then
-  printf 'task-before\n' >> "$ARRIVAL_PROBE_CHECKOUT/shared.log"
+if [ ` + shellSingleQuote(orig.Autonomy) + ` != readonly ]; then
+  printf 'task-before\n' >> ` + shellSingleQuote(filepath.Join(repo, "shared.log")) + `
 fi
-: > "$ARRIVAL_PROBE_TASK_MARKER"
+: > ` + shellSingleQuote(taskMarker) + `
 ` + releaseTask.Command() + ` || exit $?
 test -f shared.log || exit 25
 `

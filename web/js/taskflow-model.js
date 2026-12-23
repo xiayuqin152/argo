@@ -64,8 +64,8 @@ export function taskAgentPrompt({ task, repos, self, text, requirement }) {
   const others = (repos || []).filter((r) => r.path !== self);
   if (!others.length) return request;
   const lines = [
-    `本需求是任务「${task}」，涉及 ${repos.length} 个仓库，每个仓库一个 Agent。你负责 ${self}。`,
-    '其他仓库的 worktree（只读参考，不要修改，由各自的 Agent 负责）：',
+    `本需求是任务「${task}」，涉及 ${repos.length} 个仓库。你负责 ${self}。`,
+    '其他仓库的 worktree（只读参考，请勿修改）：',
     ...others.map((r) => `- ${r.name}: ${r.path}`),
   ];
   if (request) lines.push('', '需求：', request);

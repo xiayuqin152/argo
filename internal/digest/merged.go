@@ -151,6 +151,39 @@ func (m *Merger) commonDir(ctx context.Context, dir string) (string, error) {
 	return c, nil
 }
 
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveBranchRef disambiguates a bare branch name against same-named Git
+// tags by checking refs/heads/<branch> then refs/remotes/<branch> before
+// falling back to the raw ref. Explicit full refs, HEAD, @, full OIDs,
+// leading-dash inputs, and rev expressions pass through unchanged.
+func ResolveBranchRef(ctx context.Context, dir, branch string) string {
+	if branch == "" || branch == "HEAD" || branch == "@" ||
+		strings.HasPrefix(branch, "refs/") || strings.HasPrefix(branch, "-") ||
+		isHexOID(branch) ||
+		strings.ContainsAny(branch, "^~:") || strings.Contains(branch, "@{") || strings.Contains(branch, "..") {
+		return branch
+	}
+	if _, err := gitx.Run(ctx, dir, nil, "show-ref", "--verify", "--quiet", "--", "refs/heads/"+branch); err == nil {
+		return "refs/heads/" + branch
+	}
+	if _, err := gitx.Run(ctx, dir, nil, "show-ref", "--verify", "--quiet", "--", "refs/remotes/"+branch); err == nil {
+		return "refs/remotes/" + branch
+	}
+	return branch
+}
+
 func (m *Merger) one(ctx context.Context, dir, common, name, chosen string, w Window) Merged {
 	res := Merged{Repo: common, Name: name, Groups: []MergedGroup{}}
 	branch := chosen
@@ -168,13 +201,18 @@ func (m *Merger) one(ctx context.Context, dir, common, name, chosen string, w Wi
 		branch = b
 	}
 	res.Branch = branch
-	tipOut, err := gitx.Run(ctx, dir, nil, "log", "-1", "--format=%H %ct", branch, "--")
+	resolved := ResolveBranchRef(ctx, dir, branch)
+	tipOut, err := gitx.Run(ctx, dir, nil, "log", "-1", "--format=%H %ct", "--end-of-options", resolved, "--")
 	if err != nil {
 		res.Error = "读取分支 " + branch + " 失败：" + gitMessage(err)
 		return res
 	}
-	tip, tipAtText, _ := strings.Cut(strings.TrimSpace(string(tipOut)), " ")
-	tipSec, _ := strconv.ParseInt(tipAtText, 10, 64)
+	tip, tipAtText, ok := strings.Cut(strings.TrimSpace(string(tipOut)), " ")
+	tipSec, parseErr := strconv.ParseInt(tipAtText, 10, 64)
+	if !ok || tip == "" || parseErr != nil {
+		res.Error = "读取分支 " + branch + " 失败：不是有效的提交引用"
+		return res
+	}
 	// Commits after the tip cannot exist, so every window ending after it
 	// has the same answer.
 	toKey := strconv.FormatInt(w.To.Unix(), 10)
@@ -189,7 +227,7 @@ func (m *Merger) one(ctx context.Context, dir, common, name, chosen string, w Wi
 		cached.Custom = res.Custom
 		return cached
 	}
-	commits, truncated, err := mergedCommits(ctx, dir, branch, tip, tipSec, w)
+	commits, truncated, err := mergedCommits(ctx, dir, tip, tipSec, w)
 	if err != nil {
 		res.Error = "读取提交失败：" + gitMessage(err)
 		return res
@@ -223,11 +261,11 @@ type commit struct {
 // window: the non-merge commits reachable from the last first-parent commit
 // before To and not from the last one before From. A merge brings its whole
 // branch in on the day it was merged, whatever the commits' own dates.
-func mergedCommits(ctx context.Context, dir, branch, tip string, tipSec int64, w Window) ([]commit, bool, error) {
+func mergedCommits(ctx context.Context, dir, tip string, tipSec int64, w Window) ([]commit, bool, error) {
 	last := func(before time.Time) (string, error) {
 		// --until is inclusive to the second; one second earlier is "< before".
 		out, err := gitx.Run(ctx, dir, nil, "rev-list", "--first-parent", "-1",
-			"--until=@"+strconv.FormatInt(before.Unix()-1, 10), branch, "--")
+			"--until=@"+strconv.FormatInt(before.Unix()-1, 10), "--end-of-options", tip, "--")
 		return strings.TrimSpace(string(out)), err
 	}
 	end := tip
@@ -244,7 +282,7 @@ func mergedCommits(ctx context.Context, dir, branch, tip string, tipSec int64, w
 	if err != nil {
 		return nil, false, err
 	}
-	args := []string{"log", "--no-merges", "--max-count=" + strconv.Itoa(MergedLimit+1), "--format=%H%x1f%ct%x1f%s%x1e", end}
+	args := []string{"log", "--no-merges", "--max-count=" + strconv.Itoa(MergedLimit+1), "--format=%H%x1f%ct%x1f%s%x1e", "--end-of-options", end}
 	if start != "" {
 		if start == end {
 			return nil, false, nil

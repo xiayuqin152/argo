@@ -147,9 +147,10 @@ func taskUntrackedBatchDiff(dir string, paths []string) (string, error) {
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + alternates,
 		"GIT_LITERAL_PATHSPECS=1",
 	}
-	// A private index still inherits repository hooks. Disable hooks for
-	// private-index commands without changing attribute or driver settings.
-	options := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.splitIndex=false", "-c", "core.filemode=true", "-c", "core.symlinks=true", "-c", "core.ignorecase=false", "-c", "core.fsmonitor=false"}
+	// A private index still inherits repository hooks and sparse-checkout rules.
+	// Disable both for private-index commands without changing attribute or
+	// driver settings.
+	options := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "core.filemode=true", "-c", "core.symlinks=true", "-c", "core.ignorecase=false", "-c", "core.fsmonitor=false"}
 	addArgs := append(append([]string{}, options...), "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul")
 	if _, err := gitx.RunEnv(ctx, dir, env, []byte(input.String()), addArgs...); err != nil {
 		return "", err

@@ -109,25 +109,26 @@ try{
  ok(await ev(`(()=>{const b=__loom.term.paneOf(${JSON.stringify(shell.id)}).term.buffer.active,l=Array.from({length:b.length},(_,i)=>b.getLine(i).translateToString(true));return l.filter(s=>s==='SHELL 中文').length===2 && l.some((s,i)=>s==='SHELL 中文'&&l[i+1]===''&&l[i+2]==='SHELL END')})()`),'ordinary private shell retains Chinese, repeated lines and blank lines');
 
  await api('POST','/api/terminals/'+term.id+'/input',{data:'\r\nHIDDEN 中文 output\r\n'});await sleep(200);
- await ev(`(async()=>{(await import('/js/settings.js')).openSettings()})()`);
+ await ev(`(async()=>{(await import('/js/settings.js')).openSettings('terminal')})()`);
  ok(await ev(`__loom.app.settings.termLineHeight===1`),'old settings with no lineHeight use default 1');
- ok(await ev(`(()=>{const i=document.querySelector('[data-key=termLineHeight]');i.focus();return document.activeElement===i && i.min==='1' && i.max==='3' && i.step==='0.1' && i.getAttribute('aria-label').includes('终端行距')})()`),'line-height control is keyboard-focusable, labelled, and bounded');
+ ok(await ev(`(()=>{const i=document.querySelector('[data-key=termLineHeight]');i.focus();return document.activeElement===i && i.min==='0.8' && i.max==='3' && i.step==='0.05' && i.getAttribute('aria-label').includes('终端行距')})()`),'line-height control is keyboard-focusable, labelled, and bounded');
  await page.send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowUp',code:'ArrowUp',windowsVirtualKeyCode:38});await page.send('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowUp',code:'ArrowUp',windowsVirtualKeyCode:38});
  await page.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});await page.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});await sleep(100);
- ok(await ev(`__loom.app.settings.termLineHeight===1.1`),'keyboard ArrowUp commits 1.1');
+ ok(await ev(`__loom.app.settings.termLineHeight===1.05`),'keyboard ArrowUp commits 1.05');
  await ev(`(()=>{const i=document.querySelector('[data-key=termLineHeight]');i.value='1.3';i.dispatchEvent(new Event('change',{bubbles:true}))})()`);
- ok(await ev(`${P}.term.options.lineHeight===1.3 && __loom.term.paneOf(${JSON.stringify(shell.id)}).term.options.lineHeight===1.3`),'settings update visible and hidden xterm options immediately');
+ ok(await ev(`__loom.app.settings.termLineHeight===1.3`),'settings store the requested line height');
  await snapshot('settings');
  await ev(`(async()=>{(await import('/js/settings.js')).closeSettings();__loom.term.focusTerminal(${JSON.stringify(term.id)})})()`);await sleep(300);
- ok(await samePTY(),'changed lineHeight fits private PTY after settings page closes');
+ ok(await ev(`${P}.term.options.lineHeight===1.3 && __loom.term.paneOf(${JSON.stringify(shell.id)}).term.options.lineHeight===1.3`),'both panes use the new line height after revealing the parked terminal');
+ ok(await until(samePTY),'changed lineHeight fits private PTY after settings page closes');
  ok((await get()).lines.some(l=>l.includes('HIDDEN 中文 output')),'hidden-to-shown retained output');
  await ev(`${P}.term.select(0,0,20)`);await sleep(100);
  const selected=await snapshot('line-height-1.3-selection');
  ok(await ev(`${P}.term.hasSelection() && ${P}.term.getSelection().includes('需要我跑一下')`),'Chinese/English selection remains aligned with text');
  ok(selected.cell.height>=14*1.3,'measured xterm cell applies lineHeight 1.3');
  // Clamp both ends in the real settings control.
- await ev(`(async()=>{(await import('/js/settings.js')).openSettings()})()`);
- for(const [input,want] of [[0.5,1],[4,3],[1.1,1.1]]){
+ await ev(`(async()=>{(await import('/js/settings.js')).openSettings('terminal')})()`);
+ for(const [input,want] of [[0.5,0.8],[4,3],[1.1,1.1]]){
    await ev(`(()=>{const i=document.querySelector('[data-key=termLineHeight]');i.value=${input};i.dispatchEvent(new Event('change',{bubbles:true}))})()`);
    ok(await ev(`__loom.app.settings.termLineHeight===${want}`),'lineHeight '+input+' normalizes to '+want);
  }

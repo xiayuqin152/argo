@@ -49,7 +49,7 @@ func (s *Service) httpTestTick(w http.ResponseWriter, r *http.Request) {
 		writeResponse(w, http.StatusBadRequest, map[string]string{"error": "需要 at 时间"})
 		return
 	}
-	s.Tick(body.At)
+	s.Tick(body.At.In(s.opts.Now().Location()))
 	writeResponse(w, http.StatusOK, map[string]any{"ok": true, "now": body.At})
 }
 

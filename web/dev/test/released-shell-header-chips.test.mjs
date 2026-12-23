@@ -94,15 +94,16 @@ async function loadChipModules() {
   const stubMap = {
     './util.js': { h, icon: (name) => h('svg', { 'data-icon': name }), bus, store, cliLogo: () => h('svg'), cliLabel: (s) => s || 'CLI', isMac: true, modKey: '⌘', asset: (x) => x, ensureStylesheet: noop, debounce: (fn) => fn, stamp: (n) => n },
     './terminals.js': {
-      paneChips, paneActions,
+      paneChips, paneActions, addPaneMenuItem: () => {},
       allPanes: () => panesList,
       paneOf: (id) => panesList.find((p) => p.id === id) || null,
       contextTerminals: () => [],
-      focusTerminal: noop,
+      focusedPane: () => null, focusTerminal: noop,
       statusText: () => '',
       adoptTerminal: noop,
       endTerminal: async () => true,
     },
+    './profiles-cache.js': { refreshProfiles: async () => [], editProfile: async () => [] },
     './state.js': { app, loadProfiles: async () => [], focusRef: () => ({ hostID: 'h1', wsID: 'ws-1' }), stillFocused: () => true, hostIdentity: () => 'h1' },
     './host-client.js': { activeHostID: () => 'h1', HostScopedSet: class { bound() { return new Set(); } } },
     './host-storage.js': { storageSlot: (k) => k, activeSlot: (k) => k },
@@ -114,7 +115,12 @@ async function loadChipModules() {
         agent: async (run) => { calls.push(['agent', run]); return { userTurns: [] }; },
         ledger: async () => null,
       },
-      apiFor: () => ({}),
+      apiFor: () => ({
+        trustNotice: async (run) => { calls.push(['trustNotice', run]); return { path: '/repo', cwd: '/repo', items: [] }; },
+        trustNoticeSeen: async () => {},
+        agent: async (run) => { calls.push(['agent', run]); return { userTurns: [] }; },
+        ledger: async () => null,
+      }),
     },
     './ui.js': { modal: async () => null, toast: (m) => calls.push(['toast', m]), toastError: (m) => calls.push(['toastError', m]), confirmDialog: async () => false },
     './error-detail.js': { showError: noop },
@@ -161,14 +167,14 @@ async function loadChipModules() {
     './fork-model.js': { groupProfiles: () => [], defaultTarget: () => '', otherTarget: () => '', contextChoices: () => [], slimWorthy: () => false, previewQuery: () => ({}), previewSummary: () => '', handOffOffered: () => false, modeLabel: () => '', forkBody: () => ({}), pushRecent: () => [], forkLabel: () => '', forksOf: () => [], pushAsked: () => [], retryBody: () => ({}), PLACEMENTS: [], CONTEXT_NOTE: '', HANDOFF_CONTEXTS: [] },
     './websearch-model.js': { webSearchHint: () => '' },
     './repo-hint.js': { noRepoToast: noop },
-    './vsbridge.js': { sendToCode: noop, onBridge: noop, sendBridge: noop },
-    './vscode.js': { editorTab: () => null, prepareReview: async () => ({ context: 'root:/repo' }) },
     './caps.js': { hasCap: () => true, CAP: { editor: 'editor' } },
     './sidebar.js': { extendSidebar: noop },
     './manual-agents.js': { deliverableAgents: () => [], targetKey: () => '' },
     './agentstate.js': { sinceOf: () => '' },
     './contexts.js': { contextRoots: () => [], contextLabel: () => ({ name: '' }), contextOf: () => '', contextExists: () => true, parseKey: () => null, editorRoots: () => [] },
-    './review-format.js': { reviewMessage: () => ({}), agentRepoLabel: () => '', pickedTarget: () => ({}), requestIdOk: () => true, followAnswer: () => null, cleanNote: (s) => s },
+    './review-format.js': { agentRepoLabel: () => '', followAnswer: () => null, cleanNote: s => s },
+    './link.js': { newAttemptID: () => 'request' },
+    './review-send.js': { dispatchNotes: noop },
   };
 
   const modules = new Map();
@@ -302,7 +308,7 @@ test('UX-14: TerminalPane.onHeadUpdate fires only on !!this.agent transition and
   assert.ok(start >= 0 && end > start);
   const noopFn = () => {};
   const sandbox = {
-    permissionMark: () => null, usageHead: () => ({ known: false }), usageMetrics: () => ({ model: '' }),
+    hasRunTasks: () => false, permissionMark: () => null, usageHead: () => ({ known: false }), usageMetrics: () => ({ model: '' }),
     cacheChip: () => null, hasCap: () => false, CAP: { editor: 'editor' },
     interruptChip: noopFn, setText: noopFn, usagePop: null, usagePane: null,
     switchTimings: { forget: noopFn }, bus: { emit: noopFn }, cancelAnimationFrame: noopFn,

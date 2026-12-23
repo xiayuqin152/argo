@@ -338,10 +338,14 @@ export function installExtra(m) {
       { id: 'adb', platform: 'android', version: '37.0.1', path: '/mock/platform-tools/adb', source: 'managed', updateAvailable: false },
       { id: 'usbmux', platform: 'ios', version: 'builtin', path: '', source: 'builtin', updateAvailable: false },
     ] }), true;
-    if (p === '/api/files/tree' && m === 'GET') {
+    // File drags use real names from the seeded directory. Recursive and
+    // content search run against the real daemon in e2e-files.
+    if (m === 'GET' && (p === '/api/files/tree' || p === '/api/files/search' && q('mode') === 'name')) {
       const w = getWs(q('ws')), dir = resolveIn(w, q('path')).real;
+      const query = p === '/api/files/search' ? q('q').toLowerCase() : '';
       if (!isDir(dir)) fail(400, '不是目录');
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .filter(entry => !query || entry.isFile() && entry.name.toLowerCase().includes(query));
       const items = entries.slice(0, 2000).flatMap((entry) => {
         const file = path.join(q('path'), entry.name);
         try {
@@ -351,8 +355,6 @@ export function installExtra(m) {
       }).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
       return sendJSON(res, 200, { items, truncated: entries.length > 2000 }), true;
     }
-    // Full file search is exercised against the real daemon by e2e-files;
-    // unrelated mock scenarios keep an explicit empty search fixture.
     if (p === '/api/files/search' && m === 'GET') return sendJSON(res, 200, { items: [], truncated: false }), true;
     // New-task checkout choices read the repository's setup even when it has
     // no presets. The real server returns an empty config, not a route 404.
@@ -366,23 +368,24 @@ export function installExtra(m) {
       return sendJSON(res, 200, supported ? { repo: real, supported: true, config: {} }
         : { repo: real, supported: false, reason: 'not_git_repository', message: '这个目录不是 Git 仓库，无需工作树初始化设置。' }), true;
     }
-    // Markdown editor snapshots use their own bounded workspace endpoint;
-    // returning a route 404 here made real-file mock scenarios fail at load.
-    if (p === '/api/files/content' && (m === 'GET' || m === 'PUT')) {
-      if (!/\.(md|markdown)$/i.test(q('path'))) fail(400, '只支持工作区内的 Markdown 文件');
+    const source = p === '/api/files/text';
+    if ((source || p === '/api/files/content') && (m === 'GET' || m === 'PUT')) {
+      if (!source && !/\.(md|markdown)$/i.test(q('path'))) fail(400, '只支持工作区内的 Markdown 文件');
       const { real } = resolveIn(getWs(q('ws')), q('path'));
       let st;
       try { st = fs.statSync(real); } catch { fail(404, '文件不存在'); }
-      if (!st.isFile() || st.size > 1 << 20) fail(400, '只支持不超过 1 MiB 的 UTF-8 Markdown 文本');
+      if (!st.isFile() || st.size > 1 << 20) fail(400, '只支持不超过 1 MiB 的 UTF-8 文本');
       const bytes = fs.readFileSync(real);
-      if (!isUtf8(bytes) || bytes.includes(0)) fail(400, '只支持不超过 1 MiB 的 UTF-8 Markdown 文本');
+      if (!isUtf8(bytes) || bytes.includes(0)) fail(400, '只支持不超过 1 MiB 的 UTF-8 文本');
       const snapshot = value => ({ text: value.toString('utf8'), revision: createHash('sha256').update(value).digest('hex') });
       const current = snapshot(bytes);
       res.setHeader('Cache-Control', 'no-store');
       if (m === 'GET') return sendJSON(res, 200, current), true;
       const body = await readBody(req);
-      if (typeof body.text !== 'string' || typeof body.revision !== 'string' || body.text.includes('\0') || Buffer.byteLength(body.text) > 1 << 20) fail(400, '需要 Markdown 正文和版本');
-      if (body.revision !== current.revision) return sendJSON(res, 409, { error: '文件已变更', ...current }), true;
+      if (typeof body.text !== 'string' || body.text.includes('\0') || Buffer.byteLength(body.text) > 1 << 20) fail(400, '需要文本正文');
+      const expected = req.headers['if-match'];
+      if (!expected || expected === '*') fail(428, '需要 If-Match 指定已查看的版本');
+      if (expected !== current.revision) return sendJSON(res, 409, { error: '文件已变更', code: 'file_changed', current }), true;
       fs.writeFileSync(real, body.text);
       return sendJSON(res, 200, snapshot(Buffer.from(body.text))), true;
     }

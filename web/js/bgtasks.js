@@ -1,18 +1,12 @@
-// Background tasks of the current workspace for the sidebar's 「后台任务」
-// group (UT-01): GET /api/tasks?ws= (read-only) while the page is visible,
-// every 10 s and on a workspace switch. Opening a task shows its transcript
-// in the read-only pane team.js registers; nothing here starts or stops a
-// task.
+// Cache the workspace task list for the sidebar, task history and status bar.
+// Refresh while visible, or when the workspace changes. Open tasks read-only.
 import { apiFor } from './api.js';
 import { app } from './state.js';
-import { bus, store } from './util.js';
+import { bus } from './util.js';
 import { addPane, revealPane, allPanes } from './terminals.js';
 import { toast, toastError } from './ui.js';
 
 const REFRESH_MS = 10000;
-// Workspaces whose group the user opened; the default is collapsed (U157).
-const EXPANDED_KEY = 'loom.sidebar.tasks.expanded';
-const expanded = new Set(store.get(EXPANDED_KEY, []));
 
 // One in-memory representation, scoped to the bound host and the complete
 // tasks query (currently only ws). Switching scope discards its validator too.
@@ -21,15 +15,10 @@ let seq = 0;
 const matches = (wsId) => current?.host === app.hostId && current?.ws === wsId;
 
 export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : []);
+export const hasRunTasks = (host, ws, run) => !!run && app.hostId === host && matches(ws) && current.runs.has(run);
 // FT89-01: the machine-wide task limits that came with the list.
 export const bgCapacity = () => matches(app.wsId) ? current.data.capacity || null : null;
 export const bgTasksMore = (wsId) => (matches(wsId) ? Number(current.data.more) || 0 : 0);
-export const bgTasksOpen = (wsId) => expanded.has(wsId);
-export function toggleBgTasks(wsId) {
-  if (expanded.has(wsId)) expanded.delete(wsId); else expanded.add(wsId);
-  store.set(EXPANDED_KEY, [...expanded]);
-  bus.emit('bgtasks');
-}
 
 async function refresh() {
   const ws = app.wsId;
@@ -51,7 +40,7 @@ async function refresh() {
       if (short) bus.emit('bgtasks');
       return;
     }
-    current = { host, ws, data, etag: r.etag };
+    current = { host, ws, data, etag: r.etag, runs: new Set(data.tasks.map(t => t.run)) };
     if (!short && cached && Number(cached.data.more || 0) === Number(data.more || 0) && JSON.stringify(cached.data.tasks) === JSON.stringify(data.tasks) && JSON.stringify(cached.data.capacity || null) === JSON.stringify(cap)) return;
     bus.emit('bgtasks');
   } catch (e) {

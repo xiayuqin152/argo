@@ -88,6 +88,12 @@ func (m *remoteMemo) keep(alive map[string]bool) {
 	}
 }
 
+func (m *remoteMemo) remove(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.m, id)
+}
+
 // remoteWrappers may own the foreground job and run the session as a child:
 // a shell script, a password feeder, a reconnect loop or a plain prefix. Any
 // other process (git, scp, rsync, gcloud…) runs ssh as its own transport, and

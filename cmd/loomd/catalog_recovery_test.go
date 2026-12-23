@@ -21,7 +21,6 @@ func TestServeStartsWithInvalidOptionalState(t *testing.T) {
 		"broken JSON":         {`{"version":1,`, "browser-tabs", "state/loom/browser/tabs.json"},
 		"next regressed":      {`{"version":1,"next":2,"tabs":[{"id":"t2","ws":"w1"}]}`, "browser-tabs", "state/loom/browser/tabs.json"},
 		"checkpoint settings": {`{"auto":`, "checkpoints-settings", "state/loom/checkpoints/settings.json"},
-		"extension registry":  {`[{"identifier":`, "vscode", "home/.local/share/loom/vscode-data/extensions/extensions.json"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -321,7 +321,8 @@ func assertScreenEqual(t *testing.T, what string, got, want Screen) {
 	t.Helper()
 	if got.Cols != want.Cols || got.Rows != want.Rows ||
 		got.CursorX != want.CursorX || got.CursorY != want.CursorY ||
-		got.CursorHidden != want.CursorHidden || !slices.Equal(got.Lines, want.Lines) {
+		got.CursorHidden != want.CursorHidden || !slices.Equal(got.Lines, want.Lines) ||
+		!slices.Equal(got.DimRows, want.DimRows) {
 		t.Fatalf("%s diverged:\ngot:  %+v\nwant: %+v", what, got, want)
 	}
 }
@@ -340,6 +341,7 @@ func TestScreenFastForwardParityAndEdgeCases(t *testing.T) {
 		cols, rows  int
 		payload     string
 		wantSkipped bool
+		wantDimRows []int
 	}{
 		{
 			name:        "plain_scrolling_sgr",
@@ -453,6 +455,80 @@ func TestScreenFastForwardParityAndEdgeCases(t *testing.T) {
 			payload:     "keep\r\n" + string([]byte{0xe4, 0x1b, 'c'}) + "after",
 			wantSkipped: false,
 		},
+		{
+			name:        "persistent_faint_across_scrolling_lines_not_skipped",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2m" + strings.Repeat("dim-line\r\n", 20) + "dim-tail",
+			wantSkipped: false,
+			wantDimRows: []int{0, 1, 2, 3, 4, 5},
+		},
+		{
+			name:        "persistent_faint_after_normal_lines_cuts_before_faint",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(20, "norm") + "\x1b[2m" + strings.Repeat("dim-line\r\n", 20) + "dim-tail",
+			wantSkipped: true,
+			wantDimRows: []int{0, 1, 2, 3, 4, 5},
+		},
+		{
+			name:        "multi_param_faint_preserved_across_underline_none_and_rgb_zero",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[1;2;36m\x1b[4:0m\x1b[38;2;0;0;0m\x1b[38:2::0:0:0m" + strings.Repeat("still-dim\r\n", 20) + "dim-tail",
+			wantSkipped: false,
+			wantDimRows: []int{0, 1, 2, 3, 4, 5},
+		},
+		{
+			name:        "faint_cleared_by_sgr_22_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2m" + strings.Repeat("dim\r\n", 10) + "\x1b[22m" + makeLines(20, "norm") + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "faint_cleared_by_sgr_0_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2m" + strings.Repeat("dim\r\n", 10) + "\x1b[0m" + makeLines(20, "norm") + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "faint_cleared_by_empty_sgr_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2m" + strings.Repeat("dim\r\n", 10) + "\x1b[m" + makeLines(20, "norm") + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "faint_cleared_by_ris_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2m" + strings.Repeat("dim\r\n", 10) + "\x1bc" + makeLines(20, "after-ris") + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "faint_cleared_by_trailing_semicolon_allows_skip",
+			cols:        40,
+			rows:        6,
+			payload:     "\x1b[2;m" + strings.Repeat("norm\r\n", 20) + "tail",
+			wantSkipped: true,
+		},
+		{
+			name:        "faint_cleared_with_dim_rows_still_visible_preserves_partial_dim_rows",
+			cols:        40,
+			rows:        6,
+			payload:     makeLines(10, "pre") + "\x1b[2m" + strings.Repeat("dim\r\n", 10) + "\x1b[0m" + makeLines(3, "post") + "tail",
+			wantSkipped: true,
+			wantDimRows: []int{0, 1},
+		},
+		{
+			name:        "non_faint_multi_param_sgr_still_skips",
+			cols:        40,
+			rows:        6,
+			payload:     strings.Repeat("\x1b[38;5;2m\x1b[38;2;0;2;22m\x1b[38:2::0:2:22m\x1b[4:2m\x1b[1;31;44mtext\r\n", 20) + "tail",
+			wantSkipped: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -466,6 +542,9 @@ func TestScreenFastForwardParityAndEdgeCases(t *testing.T) {
 				t.Fatalf("expected fastForwardScrollingTail NOT to skip, got cut=%d", cut)
 			}
 			want := renderFullReference(data, tc.cols, tc.rows)
+			if !slices.Equal(want.DimRows, tc.wantDimRows) {
+				t.Fatalf("reference DimRows = %v, want %v", want.DimRows, tc.wantDimRows)
+			}
 			got := RenderScreen(data, tc.cols, tc.rows)
 			assertScreenEqual(t, "RenderScreen/"+tc.name, got, want)
 
@@ -636,6 +715,197 @@ func TestScreenPoolResetMidUTF8MidOSCAndDiscardAltOrPanickedOrOversized(t *testi
 		_ = term.screen()
 		if got := screenEmuPool.Get(); got != nil {
 			t.Fatalf("panicked slot was pooled: %p", got)
+		}
+	})
+}
+
+func TestSGRUpdateFaintMatchesEmulator(t *testing.T) {
+	params := []string{
+		"",
+		"0",
+		"00",
+		"1",
+		"2",
+		"02",
+		"22",
+		"022",
+		"32",
+		"39",
+		"90",
+		";",
+		"2;",
+		"2:",
+		";2",
+		"2;;",
+		"1;2",
+		"2;1",
+		"2;0",
+		"0;2",
+		"2;22",
+		"22;2",
+		"2;22;2",
+		"2;0;22",
+		"38;5;0",
+		"38;5;2",
+		"38;5;22",
+		"48;5;2",
+		"58;5;2",
+		"38;2;0;0;0",
+		"38;2;2;2;2",
+		"38;2;0;2;22",
+		"38;2;1;2;3;2",
+		"38;2;1;2;3;0",
+		"38:2::0:0:0",
+		"38:2::2:2:2",
+		"38:2:0:1:2:3",
+		"38:2::1:2:3;2",
+		"38:2::1:2:3;0",
+		"38;2;2",
+		"4:0",
+		"4:1",
+		"4:2",
+		"4:3",
+		"4:4",
+		"4:5",
+		"4:6",
+		"4:",
+		"4;0",
+		"4;2",
+		strings.Repeat("1;", 30) + "2",
+		"2;" + strings.Repeat("1;", 29) + "0",
+		strings.Repeat("1;", 31) + "2",
+		"2;" + strings.Repeat("1;", 30) + "0",
+		strings.Repeat("1;", 31) + "2;",
+		"2;" + strings.Repeat("1;", 30) + "0;",
+		strings.Repeat("1;", 32) + "2",
+		"2;" + strings.Repeat("1;", 32) + "0",
+		strings.Repeat("1;", 40) + "2",
+		"2147483647",
+		"2147483648",
+		"2147483650",
+		"21474836472",
+	}
+
+	for _, initFaint := range []bool{false, true} {
+		for _, raw := range params {
+			emu := newScreenEmulator(10, 2)
+			var seq strings.Builder
+			if initFaint {
+				seq.WriteString("\x1b[2m")
+			}
+			seq.WriteString("\x1b[")
+			seq.WriteString(raw)
+			seq.WriteString("mX")
+			if err := safeEmulatorWrite(emu, []byte(seq.String())); err != nil {
+				t.Fatalf("raw=%q initFaint=%v write err: %v", raw, initFaint, err)
+			}
+			want := len(snapshotEmulator(emu, 10, 2).DimRows) == 1
+			got := sgrUpdateFaint([]byte(raw), initFaint)
+			if got != want {
+				t.Fatalf("sgrUpdateFaint(%q, %v) = %v, want %v", raw, initFaint, got, want)
+			}
+		}
+	}
+
+	// Verify empty and single-parameter fast paths allocate nothing.
+	for _, sample := range [][]byte{nil, []byte("0"), []byte("2"), []byte("7"), []byte("22"), []byte("27"), []byte("32")} {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = sgrUpdateFaint(sample, false)
+			_ = sgrUpdateFaint(sample, true)
+			_ = sgrUpdateDimAttrs(sample, 0)
+			_ = sgrUpdateDimAttrs(sample, dimTrackedAttrs)
+		})
+		if allocs != 0 {
+			t.Fatalf("sgrUpdateFaint/sgrUpdateDimAttrs(%q) allocated %.2f times/op, want 0", sample, allocs)
+		}
+	}
+}
+
+func TestDimRowsFocusedSoftwareCursorGhostSuggestion(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		row         string
+		wantDimRows []int
+	}{
+		{
+			name:        "unfocused_cjk_ghost_text",
+			row:         "❯ \x1b[2m推送并合并 PR\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_cjk_software_cursor_ghost_text",
+			row:         "❯ \x1b[7m推\x1b[27m\x1b[2m送并合并 PR\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_ascii_software_cursor_ghost_text",
+			row:         "❯ \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_codex_software_cursor_ghost_text",
+			row:         "› \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "focused_bordered_claude_ghost_text",
+			row:         "│ ❯ \x1b[7m推\x1b[27m\x1b[2m送 PR\x1b[22m │",
+			wantDimRows: []int{0},
+		},
+		{
+			name:        "real_user_text_with_block_cursor_not_dim",
+			row:         "❯ \x1b[7mR\x1b[27mun tests",
+			wantDimRows: nil,
+		},
+		{
+			name:        "single_reverse_ascii_cell_not_dim",
+			row:         "❯ \x1b[7ma\x1b[27m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "single_reverse_cjk_cell_not_dim",
+			row:         "❯ \x1b[7m推\x1b[27m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "focused_reverse_plus_mixed_non_faint_tail_not_dim",
+			row:         "❯ \x1b[7mR\x1b[27m\x1b[2mun \x1b[22mtests",
+			wantDimRows: nil,
+		},
+		{
+			name:        "non_prompt_row_with_reverse_plus_faint_not_dim",
+			row:         "  \x1b[7mR\x1b[27m\x1b[2mun tests\x1b[22m",
+			wantDimRows: nil,
+		},
+		{
+			name:        "empty_prompt_with_reverse_space_cursor_not_dim",
+			row:         "❯ \x1b[7m \x1b[27m",
+			wantDimRows: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := RenderScreen([]byte(tc.row), 80, 4)
+			if !slices.Equal(sc.DimRows, tc.wantDimRows) {
+				t.Fatalf("DimRows = %v, want %v (lines=%q)", sc.DimRows, tc.wantDimRows, sc.Lines)
+			}
+		})
+	}
+
+	// Persistent SGR 7 across scrolling lines must preserve full-replay parity.
+	t.Run("persistent_reverse_fast_forward_parity", func(t *testing.T) {
+		payload := []byte("\x1b[7m" + strings.Repeat("scroll\r\n", 20) + "❯ R\x1b[27m\x1b[2mun tests\x1b[22m")
+		cut, _ := fastForwardScrollingTail(payload, defaultModes, 6, 0)
+		if cut != 0 {
+			t.Fatalf("expected persistent SGR 7 not to fast-forward, got cut=%d", cut)
+		}
+		want := renderFullReference(payload, 40, 6)
+		got := RenderScreen(payload, 40, 6)
+		assertScreenEqual(t, "persistent_reverse_fast_forward_parity", got, want)
+		if !slices.Equal(got.DimRows, []int{5}) {
+			t.Fatalf("DimRows = %v, want [5]", got.DimRows)
 		}
 	})
 }

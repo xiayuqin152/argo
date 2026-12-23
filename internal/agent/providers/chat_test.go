@@ -2,9 +2,34 @@ package providers
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
+
+	"loom/internal/agent/model"
 )
+
+func TestChatReadingPhase(t *testing.T) {
+	for _, tc := range []struct{ role, phase, want string }{
+		{"assistant", "commentary", "commentary"},
+		{"assistant", "final_answer", "final_answer"},
+		{"assistant", "unknown", ""},
+		{"user", "commentary", ""},
+	} {
+		block := map[string]any{"type": "message", "role": tc.role, "phase": tc.phase,
+			"content": []any{map[string]any{"type": "output_text", "text": "test"}}}
+		if tc.role == "user" {
+			block["content"] = []any{map[string]any{"type": "input_text", "text": "test"}}
+		}
+		items := ChatRecord("codex", map[string]any{"type": "response_item", "payload": block})
+		if len(items) != 1 || items[0].Phase != tc.want {
+			t.Fatalf("%s/%s: got %+v, want phase %q", tc.role, tc.phase, items, tc.want)
+		}
+	}
+}
 
 func TestChatNativeBlocks(t *testing.T) {
 	for _, tt := range []struct {
@@ -50,6 +75,87 @@ func TestChatNativeBlocks(t *testing.T) {
 	}
 }
 
+func TestChatClaudeEditRequestAndReceipt(t *testing.T) {
+	// The call is a preview. Keep its original arguments, even when a result
+	// later reports different changes or the old client supplies no patch.
+	in := object{"file_path": "x.go", "edits": []any{
+		object{"old_string": "one", "new_string": "requested", "replace_all": true},
+		object{"old_string": "two", "new_string": "\n"},
+	}}
+	wantText, _ := json.MarshalIndent(in, "", "  ")
+	call := claudeTool("edit", "MultiEdit", in, 1)
+	for range 2 {
+		items := ChatRecord("claude", call)
+		if len(items) != 1 || items[0].Text != string(wantText) || items[0].Completed ||
+			!strings.Contains(items[0].Diff, "-one\n+requested\n") || !strings.Contains(items[0].Diff, "-two\n+\n") {
+			t.Fatalf("changed tool input or preview: %+v", items)
+		}
+	}
+	result := object{"filePath": "/x.go", "originalFile": "private", "content": "private", "structuredPatch": []any{
+		object{"oldStart": 2, "oldLines": 4, "newStart": 2, "newLines": 5, "lines": []any{" ctx", "", "-", "+actual", "+", " "}},
+		object{"oldStart": 20, "oldLines": 1, "newStart": 21, "newLines": 1, "lines": []any{"-old", "+new", `\ No newline at end of file`}},
+	}}
+	receipt := claudeResult("edit", false, result, 2)
+	const want = "--- a/x.go\n+++ b/x.go\n@@ -2,4 +2,5 @@\n ctx\n \n-\n+actual\n+\n \n@@ -20,1 +21,1 @@\n-old\n+new\n\\ No newline at end of file\n"
+	got := ChatRecord("claude", receipt)
+	if len(got) != 1 || got[0].Type != "result" || got[0].Call != "edit" || got[0].Text != "Tool result" ||
+		got[0].Failed || got[0].Diff != want || strings.Contains(js(got), "private") {
+		t.Fatalf("unexpected edit receipt: %+v", got)
+	}
+	for _, blockError := range []bool{true, false} {
+		result["success"] = blockError // conflicting flags: either failure wins
+		items := ChatRecord("claude", claudeResult("edit", blockError, result, 2))
+		if len(items) != 1 || !items[0].Failed || items[0].Diff != "" || items[0].Text != "Tool result" {
+			t.Fatalf("failed edit: %+v", items)
+		}
+	}
+}
+
+func TestChatClaudePatchOwnership(t *testing.T) {
+	record := transcriptRecordFixture(t)
+	if got := ChatRecord("claude", record); len(got) != 1 || got[0].Diff != "--- a/repo/docs/api.md\n+++ b/repo/docs/api.md\n@@ -1,1 +1,1 @@\n-old\n+new\n" {
+		t.Fatalf("stream result: %+v", got)
+	}
+	hunk := object{"oldStart": 0, "oldLines": 0, "newStart": 1, "newLines": 1, "lines": []any{"+created"}}
+	result := object{"filePath": "x.go", "type": "create", "structuredPatch": []any{hunk}}
+	got := ChatRecord("claude", claudeResult("c", false, result, 1))
+	if len(got) != 1 || got[0].Diff != "--- /dev/null\n+++ b/x.go\n@@ -0,0 +1,1 @@\n+created\n" {
+		t.Fatalf("create: %+v", got)
+	}
+	ambiguous := claudeResult("c", false, result, 1)
+	msg := obj(ambiguous["message"])
+	msg["content"] = append(arr(msg["content"]), object{"type": "tool_result", "tool_use_id": "d"})
+	child := claudeResult("c", false, result, 1)
+	child["parent_tool_use_id"] = "other"
+	for _, rec := range []object{
+		ambiguous, child, claudeResult(" ", false, result, 1), claudeResult("c", false, nil, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "tool_use_id": "other", "structuredPatch": []any{hunk}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "structuredPatch": []any{hunk, nil}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go\n+++ bad", "structuredPatch": []any{hunk}}, 1),
+		claudeResult("c", false, object{"filePath": "x.go", "structuredPatch": []any{
+			object{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": []any{"-missing replacement"}},
+		}}, 1),
+	} {
+		items := ChatRecord("claude", rec)
+		if len(items) == 0 || strings.Contains(js(items), `"diff":`) {
+			t.Fatalf("unexpected patch: %+v", items)
+		}
+	}
+}
+
+func TestChatClaudePatchLimit(t *testing.T) {
+	rec := transcriptRecordFixture(t)
+	hunk := obj(arr(obj(rec["tool_use_result"])["structuredPatch"])[0])
+	const prefix = "--- a/repo/docs/api.md\n+++ b/repo/docs/api.md\n@@ -1,1 +1,1 @@\n-old\n+"
+	line := "+\x1b[31m" + strings.Repeat("界", 65536-len(prefix)-10) + " sk-abcdefghijkLMNOPQRST0123456789 " + strings.Repeat("z", 100)
+	hunk["lines"] = []any{"-old", line}
+	items := ChatRecordWithSource("claude", rec, nil)
+	if len(items) != 1 || !strings.HasPrefix(items[0].Diff, prefix+"界") || strings.Contains(items[0].Diff, "sk-") ||
+		utf8.RuneCountInString(items[0].Diff) != 65536 || !strings.HasSuffix(items[0].Diff, "…") {
+		t.Fatal("applied patch was not cleaned, masked and clipped at the legacy limit")
+	}
+}
+
 func TestChatToolOutcomeShapes(t *testing.T) {
 	for _, raw := range []string{
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":""}]}}`,
@@ -92,6 +198,8 @@ func TestChatToolNativeObjectOutcomes(t *testing.T) {
 		{raw: `{"isError":false,"content":[{"type":"text","text":"opened"},{"type":"image","data":"private-image-bytes"},{"type":"text","text":"Exit code: 2"}]}`, output: "opened\nExit code: 2"},
 		{raw: `{"isError":false,"content":[]}`},
 		{raw: `{"isError":true,"content":[]}`, failed: true},
+		{raw: `{"success":false,"output":"refused"}`, output: "refused", failed: true},
+		{raw: `{"status":"unknown","output":"legacy"}`, output: "legacy"},
 		{raw: `{"error":"cell not found"}`, output: "cell not found", failed: true},
 		{raw: `{"error":{"code":-32602,"message":"cell not found"}}`, output: "cell not found", failed: true},
 		{raw: `{"output":"FAIL","metadata":{"exit_code":2}}`, output: "FAIL", failed: true, exit: 2, hasExit: true},
@@ -161,6 +269,156 @@ func TestChatCommandExecutionPreservesFailedStatusWithZeroExit(t *testing.T) {
 	items := ChatRecord("codex", record)
 	if len(items) != 1 || !items[0].Failed || items[0].Exit == nil || *items[0].Exit != 0 {
 		t.Fatalf("native failed status overwritten: %+v", items)
+	}
+}
+
+func TestChatCommandExecutionCompletedWire(t *testing.T) {
+	wire := func(t *testing.T, item ChatItem) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, tt := range []struct {
+		name   string
+		status string
+		failed bool
+	}{
+		{name: "successful empty output", status: "completed"},
+		{name: "failed empty output", status: "failed", failed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var record map[string]any
+			raw := `{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"same","type":"CommandExecution","command":["true"],"status":"` + tt.status + `","exit_code":null,"aggregated_output":null}}}`
+			if err := json.Unmarshal([]byte(raw), &record); err != nil {
+				t.Fatal(err)
+			}
+			items := ChatRecord("codex", record)
+			if len(items) != 1 || !items[0].Completed || items[0].Failed != tt.failed {
+				t.Fatalf("completed command = %+v", items)
+			}
+			out := wire(t, items[0])
+			if out["completed"] != true {
+				t.Fatalf("completed missing from wire: %v", out)
+			}
+			if _, ok := out["output"]; ok {
+				t.Fatalf("empty output was fabricated: %v", out)
+			}
+			if _, ok := out["exit"]; ok {
+				t.Fatalf("nil exit was fabricated: %v", out)
+			}
+			if failed, ok := out["failed"]; ok != tt.failed || ok && failed != true {
+				t.Fatalf("failed wire value = %v, present=%v", failed, ok)
+			}
+		})
+	}
+
+	var record map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"response_item","payload":{"type":"function_call","id":"same","call_id":"same","name":"exec_command","arguments":"{\"cmd\":\"true\"}"}}`), &record); err != nil {
+		t.Fatal(err)
+	}
+	items := ChatRecord("codex", record)
+	if len(items) != 1 || items[0].Completed {
+		t.Fatalf("ordinary function call marked complete: %+v", items)
+	}
+	if _, ok := wire(t, items[0])["completed"]; ok {
+		t.Fatal("ordinary function call serialized completed")
+	}
+}
+
+func TestChatFileChangeCompletedWire(t *testing.T) {
+	for _, status := range []string{"", "completed", "declined", "failed", "rejected", "in_progress"} {
+		name := status
+		if name == "" {
+			name = "missing status"
+		}
+		t.Run(name, func(t *testing.T) {
+			item := map[string]any{
+				"type": "FileChange", "id": "fc",
+				"changes": map[string]any{"x.go": map[string]any{"type": "update", "unified_diff": "@@ -1 +1 @@\n-old\n+new"}},
+			}
+			if status != "" {
+				item["status"] = status
+			}
+			items := ChatRecord("codex", map[string]any{"type": "event_msg", "payload": map[string]any{
+				"type": "item_completed", "item": item,
+			}})
+			wantFailed := status == "failed" || status == "declined" || status == "rejected"
+			wantCompleted := status != "in_progress"
+			if len(items) != 1 || items[0].Completed != wantCompleted || items[0].Failed != wantFailed {
+				t.Fatalf("completed FileChange = %+v", items)
+			}
+			if !strings.Contains(items[0].Text, "unified_diff") || !strings.Contains(items[0].Diff, "+new") {
+				t.Fatalf("original FileChange record lost: %+v", items[0])
+			}
+			raw, err := json.Marshal(items[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out map[string]any
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			if done, ok := out["completed"]; ok != wantCompleted || ok && done != true {
+				t.Fatalf("incorrect FileChange completion: %v", out)
+			}
+			if failed, ok := out["failed"]; ok != wantFailed || ok && failed != true {
+				t.Fatalf("failed wire value = %v, present=%v", failed, ok)
+			}
+			if _, ok := out["output"]; ok {
+				t.Fatalf("FileChange output was fabricated: %v", out)
+			}
+		})
+	}
+}
+
+func TestChatCodexPatchRecords(t *testing.T) {
+	const patch = "*** Begin Patch\n*** Add File: a\n+line\n*** End Patch"
+	args := js(object{"patch": patch, "extra": "kept"})
+	for _, tc := range []struct {
+		name, status, want string
+		failed             bool
+	}{
+		{"apply_patch", "completed", patch, false}, {"functions.apply_patch", "declined", patch, true},
+		{"other.apply_patch", "", "", false}, {"not_apply_patch", "", "", false},
+	} {
+		items := ChatRecord("codex", native("response_item", object{
+			"type": "function_call", "name": tc.name, "arguments": args, "status": tc.status, "call_id": "p",
+		}, 1))
+		if len(items) != 1 || items[0].Text != args || items[0].Diff != tc.want || items[0].Failed != tc.failed || items[0].Completed != tc.failed {
+			t.Errorf("%s: %+v", tc.name, items)
+		}
+	}
+	for _, tc := range []struct {
+		output any
+		failed bool
+	}{
+		{"Script completed\nOutput:\npatch rejected by user", false},
+		{"Script failed\nOutput:\n", true},
+		{"patch rejected by user", true}, {"apply_patch verification failed: no match", true},
+		{object{"status": "declined", "output": ""}, true}, {object{"success": false, "output": ""}, true},
+	} {
+		var items []ChatItem
+		for _, rec := range []object{
+			native("response_item", object{"type": "custom_tool_call", "call_id": "p", "name": "apply_patch", "input": patch}, 1),
+			native("event_msg", object{"type": "patch_apply_end", "call_id": "p", "success": !tc.failed}, 2),
+			native("response_item", object{"type": "custom_tool_call_output", "call_id": "p", "output": tc.output}, 3),
+		} {
+			items = append(items, ChatRecord("codex", rec)...)
+		}
+		if len(items) != 2 || items[0].Diff != patch || items[0].Completed || items[0].Call != items[1].Call ||
+			items[1].Type != "result" || items[1].Failed != tc.failed || items[1].Diff != "" {
+			t.Errorf("%v: %+v", tc.output, items)
+		}
+	}
+	if items := ChatRecord("codex", decodeObj(t, rawScriptOutput(1, "p", "Script running with cell ID 7"))); len(items) != 0 {
+		t.Fatalf("running script closed the patch call: %+v", items)
 	}
 }
 
@@ -269,12 +527,13 @@ func TestChatRecordWanted(t *testing.T) {
 		{"codex event_msg FileChange", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f"}}}`, true},
 		{"codex event_msg ContextCompaction", "codex", `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"cmp"}}}`, true},
 		{"codex event_msg context_compacted", "codex", `{"type":"event_msg","payload":{"type":"context_compacted","id":"cc"}}`, true},
-		{"codex compacted", "codex", `{"type":"compacted","payload":{"message":"","replacement_history":[]}}`, true},
 		// Codex rejected
+		{"codex compacted", "codex", `{"type":"compacted","payload":{"message":"","replacement_history":[]}}`, false},
 		{"codex session_meta", "codex", `{"type":"session_meta","payload":{"id":"s"}}`, false},
 		{"codex turn_context", "codex", `{"type":"turn_context","payload":{"model":"gpt-5"}}`, false},
 		{"codex response_item agent_message", "codex", `{"type":"response_item","payload":{"type":"agent_message","role":"assistant"}}`, false},
 		{"codex event_msg token_count", "codex", `{"type":"event_msg","payload":{"type":"token_count","info":{}}}`, false},
+		{"codex patch mirror", "codex", `{"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"p"}}`, false},
 		{"codex event_msg task_started", "codex", `{"type":"event_msg","payload":{"type":"task_started"}}`, false},
 		{"codex event_msg task_complete", "codex", `{"type":"event_msg","payload":{"type":"task_complete"}}`, false},
 		{"codex event_msg turn_aborted", "codex", `{"type":"event_msg","payload":{"type":"turn_aborted"}}`, false},
@@ -426,21 +685,22 @@ func TestChatEventProjection(t *testing.T) {
 
 	// ChatClaudeLocalCommandWanted exact parity
 	for text, want := range map[string]bool{
-		"<command-name>/compact</command-name>":                     true,
-		"<local-command-stdout>Compacted</local-command-stdout>":    true,
-		"<local-command-stderr>Failed</local-command-stderr>":       true,
-		"<local-command-stdout>   </local-command-stdout>":          false,
-		"<local-command-caveat>caveat</local-command-caveat>":       false,
-		"<system-reminder>sys</system-reminder>":                    false,
-		"ordinary prompt":                                           false,
-		"# AGENTS.md\nrules":                                        false,
+		"<command-name>/compact</command-name>":                  true,
+		"<local-command-stdout>Compacted</local-command-stdout>": true,
+		"<local-command-stderr>Failed</local-command-stderr>":    true,
+		"<local-command-stdout>   </local-command-stdout>":       false,
+		"<local-command-caveat>caveat</local-command-caveat>":    false,
+		"<system-reminder>sys</system-reminder>":                 false,
+		"ordinary prompt":                                        false,
+		"# AGENTS.md\nrules":                                     false,
 	} {
 		if got := ChatClaudeLocalCommandWanted(text); got != want {
 			t.Fatalf("ChatClaudeLocalCommandWanted(%q) = %v, want %v", text, got, want)
 		}
 	}
 
-	// Codex compact records (all 3 native shapes; never dumps replacement_history)
+	// Codex compact records: ContextCompaction and context_compacted emit 1 event;
+	// type=="compacted" emits 0 items and never leaks replacement_history.
 	for _, tc := range []struct {
 		name, raw, wantID string
 	}{
@@ -454,11 +714,6 @@ func TestChatEventProjection(t *testing.T) {
 			`{"type":"event_msg","timestamp":"2026-12-08T02:01:00Z","payload":{"type":"context_compacted","id":"cx-2"}}`,
 			"cx-2",
 		},
-		{
-			"compacted with replacement_history",
-			`{"type":"compacted","timestamp":"2026-12-08T02:02:00Z","payload":{"id":"cx-3","message":"summary","replacement_history":[{"text":"PRIVATE_HISTORY_MUST_NOT_DUMP"}]}}`,
-			"cx-3",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items := ChatRecord("codex", parse(tc.raw))
@@ -469,9 +724,273 @@ func TestChatEventProjection(t *testing.T) {
 			if it.ID != tc.wantID || it.Type != "event" || it.Role != "system" || it.Name != "compact" || it.Text != "已压缩上下文" || it.Failed || it.Cwd != "" {
 				t.Fatalf("unexpected codex compact event: %+v", it)
 			}
-			if strings.Contains(it.Text, "PRIVATE_HISTORY") {
-				t.Fatalf("replacement_history leaked: %+v", it)
+		})
+	}
+	t.Run("compacted with replacement_history emits zero items", func(t *testing.T) {
+		raw := `{"type":"compacted","timestamp":"2026-12-08T02:02:00Z","payload":{"id":"cx-3","message":"summary","replacement_history":[{"text":"PRIVATE_HISTORY_MUST_NOT_DUMP"}]}}`
+		if items := ChatRecord("codex", parse(raw)); len(items) != 0 {
+			t.Fatalf("compacted must emit 0 items and never leak replacement_history: %+v", items)
+		}
+	})
+}
+
+func TestUserNoticeHelpersAndLongArgsPreserveValidJSON(t *testing.T) {
+	// 1. IsUserNoticeToolName and UserNoticeMessage strict allowlist & validation.
+	for name, want := range map[string]bool{
+		"send_message_to_user_async":                      true,
+		"functions.send_message_to_user_async":            true,
+		"mcp__team__send_message_to_user_async":           false,
+		"functions.mcp__team__send_message_to_user_async": false,
+		"team.send_message_to_user_async":                 false,
+		"send_message":                                    false,
+		"":                                                false,
+	} {
+		if got := IsUserNoticeToolName(name); got != want {
+			t.Fatalf("IsUserNoticeToolName(%q) = %v, want %v", name, got, want)
+		}
+	}
+	if msg, ok := UserNoticeMessage("send_message_to_user_async", `{"message":"  hello\nworld  ","delivery":"async"}`); !ok || msg != "  hello\nworld  " {
+		t.Fatalf("UserNoticeMessage valid = (%q, %v)", msg, ok)
+	}
+	for _, bad := range []string{
+		"",
+		"{",
+		"[]",
+		`["hello"]`,
+		"null",
+		`{"message":""}`,
+		`{"message":" \n\t "}`,
+		`{"message":7}`,
+		`{"message":null}`,
+		`{"message":true}`,
+		`{"message":["hi"]}`,
+		`{"Message":"wrong-case"}`,
+		`{"message":"hi"} trailing`,
+	} {
+		if msg, ok := UserNoticeMessage("send_message_to_user_async", bad); ok || msg != "" {
+			t.Fatalf("UserNoticeMessage(%q) = (%q, %v), want false", bad, msg, ok)
+		}
+	}
+
+	// 2. >65,536-rune user-notice arguments preserve valid JSON <= 65,536 runes.
+	for _, toolName := range []string{"send_message_to_user_async", "functions.send_message_to_user_async"} {
+		t.Run(toolName, func(t *testing.T) {
+			longMsg := strings.Repeat("通知内容<>&\"\n", 8000) // > 72,000 runes and heavy JSON escaping
+			rawArgs, err := json.Marshal(map[string]any{"message": longMsg, "delivery": "async"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			items := ChatRecord("codex", map[string]any{
+				"type": "response_item", "timestamp": "2026-12-08T03:00:00Z",
+				"payload": map[string]any{
+					"type": "function_call", "id": "fc-long", "call_id": "call-long",
+					"name": toolName, "arguments": string(rawArgs),
+				},
+			})
+			if len(items) != 1 {
+				t.Fatalf("items = %+v", items)
+			}
+			it := items[0]
+			if !json.Valid([]byte(it.Text)) || utf8.RuneCountInString(it.Text) > 65536 {
+				t.Fatalf("clipped notice JSON invalid or >65536 runes: valid=%v runes=%d", json.Valid([]byte(it.Text)), utf8.RuneCountInString(it.Text))
+			}
+			gotMsg, ok := UserNoticeMessage(it.Name, it.Text)
+			if !ok || !strings.HasSuffix(gotMsg, "…") || !strings.HasPrefix(longMsg, strings.TrimSuffix(gotMsg, "…")) {
+				t.Fatalf("clipped notice message mismatch: ok=%v len=%d", ok, len(gotMsg))
 			}
 		})
+	}
+
+	// 3. Credential straddling the 65,536-rune cut boundary is masked before slicing.
+	secret := "sk-abcdefghijkLMNOPQRST0123456789"
+	secretMsg := strings.Repeat("a", 65510) + " " + secret + " " + strings.Repeat("b", 500)
+	secretArgs, _ := json.Marshal(map[string]any{"message": secretMsg})
+	items := ChatRecord("codex", map[string]any{
+		"type": "response_item",
+		"payload": map[string]any{
+			"type": "function_call", "id": "fc-sec", "call_id": "call-sec",
+			"name": "send_message_to_user_async", "arguments": string(secretArgs),
+		},
+	})
+	if len(items) != 1 || !json.Valid([]byte(items[0].Text)) || utf8.RuneCountInString(items[0].Text) > 65536 || strings.Contains(items[0].Text, "sk-") {
+		t.Fatalf("credential straddling 65536-rune cut leaked or invalid JSON: valid=%v runes=%d containsSecret=%v", json.Valid([]byte(items[0].Text)), utf8.RuneCountInString(items[0].Text), strings.Contains(items[0].Text, "sk-"))
+	}
+}
+
+func TestCodexCompactionOutputFilteredAcrossReadersAndNegativeControl(t *testing.T) {
+	handoffHeader := "## Handoff Summary\n### Completed\n- Verified tests\n### Next Steps\n- Complete review\n"
+	compactionBody := handoffHeader + "COMPACTION_SUMMARY_INTERNAL " + strings.Repeat("c", 7956-len(handoffHeader)-len("COMPACTION_SUMMARY_INTERNAL "))
+	visibleHandoff := handoffHeader + "USER_REQUESTED_HANDOFF_VISIBLE"
+	tinyPNG := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+	compactionReasoning := map[string]any{
+		"type": "response_item", "timestamp": "2026-12-08T05:00:04.000Z",
+		"metadata": map[string]any{"compaction_output": true},
+		"payload": map[string]any{
+			"type": "reasoning", "id": "cmp-r",
+			"summary": []any{map[string]any{"type": "summary_text", "text": "COMPACTION_REASONING_INTERNAL"}},
+		},
+	}
+	compactionSummary := map[string]any{
+		"type": "response_item", "timestamp": "2026-12-08T05:00:04.005Z",
+		"metadata": map[string]any{"compaction_output": true},
+		"payload": map[string]any{
+			"type": "message", "id": "cmp-m", "role": "assistant", "phase": "final_answer",
+			"content": []any{
+				map[string]any{"type": "output_text", "text": compactionBody},
+				map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + tinyPNG},
+			},
+		},
+	}
+	compactionStringContent := map[string]any{
+		"type": "response_item", "timestamp": "2026-12-08T05:00:04.006Z",
+		"metadata": map[string]any{"compaction_output": true},
+		"payload": map[string]any{
+			"type": "message", "id": "cmp-s", "role": "assistant", "content": compactionBody,
+		},
+	}
+	negativeControl := map[string]any{
+		"type": "response_item", "timestamp": "2026-12-08T05:00:11.000Z",
+		"payload": map[string]any{
+			"type": "message", "id": "neg-m", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": visibleHandoff}},
+		},
+	}
+	negativeFalseFlag := map[string]any{
+		"type": "response_item", "timestamp": "2026-12-08T05:00:12.000Z",
+		"metadata": map[string]any{"compaction_output": false},
+		"payload": map[string]any{
+			"type": "message", "id": "neg-f", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": visibleHandoff}},
+		},
+	}
+
+	// 1. ChatRecord & ExtractChatImage filter compaction_output, keep negative control.
+	if got := ChatRecord("codex", compactionReasoning); len(got) != 0 {
+		t.Fatalf("compaction_output reasoning leaked to ChatRecord: %+v", got)
+	}
+	if got := ChatRecord("codex", compactionSummary); len(got) != 0 {
+		t.Fatalf("compaction_output summary leaked to ChatRecord: %+v", got)
+	}
+	if _, _, ok := ExtractChatImage("codex", compactionSummary, 0, "cmp-m", 0); ok {
+		t.Fatal("ExtractChatImage exposed image inside compaction_output record")
+	}
+	if got := ChatRecord("codex", negativeControl); len(got) != 1 || !strings.Contains(got[0].Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+		t.Fatalf("negative control missing from ChatRecord: %+v", got)
+	}
+	if got := ChatRecord("codex", negativeFalseFlag); len(got) != 1 || !strings.Contains(got[0].Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+		t.Fatalf("compaction_output:false missing from ChatRecord: %+v", got)
+	}
+
+	// 2. SearchMessageOf & SearchMessageFromJSON filter compaction_output (both block and string forms), keep negative control.
+	for _, rec := range []map[string]any{compactionReasoning, compactionSummary, compactionStringContent} {
+		if msg, ok := SearchMessageOf("codex", rec); ok {
+			t.Fatalf("SearchMessageOf leaked compaction_output: %+v", msg)
+		}
+		raw, _ := json.Marshal(rec)
+		if msg, ok := SearchMessageFromJSON("codex", raw); ok {
+			t.Fatalf("SearchMessageFromJSON leaked compaction_output: %+v", msg)
+		}
+	}
+	for _, rec := range []map[string]any{negativeControl, negativeFalseFlag} {
+		if msg, ok := SearchMessageOf("codex", rec); !ok || !strings.Contains(msg.Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+			t.Fatalf("SearchMessageOf dropped negative control: %+v %v", msg, ok)
+		}
+		raw, _ := json.Marshal(rec)
+		if msg, ok := SearchMessageFromJSON("codex", raw); !ok || !strings.Contains(msg.Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+			t.Fatalf("SearchMessageFromJSON dropped negative control: %+v %v", msg, ok)
+		}
+	}
+
+	// 3. SessionRecord filters compaction_output, keeps negative control.
+	if entries, steps := SessionRecord("codex", compactionSummary); len(entries) != 0 || len(steps) != 0 {
+		t.Fatalf("SessionRecord leaked compaction_output: entries=%+v steps=%+v", entries, steps)
+	}
+	if entries, _ := SessionRecord("codex", negativeControl); len(entries) != 1 || !strings.Contains(entries[0].Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+		t.Fatalf("SessionRecord dropped negative control: %+v", entries)
+	}
+
+	// 4. codexCollector.parse (typed wire fast path) and direct apply both keep a.Note(at) liveness
+	// while skipping compaction_output entries and preserving active status.
+	dir := t.TempDir()
+	sid := "019a0000-0000-4000-8000-000000000808"
+	path := filepath.Join(dir, "rollout-"+sid+".jsonl")
+	records := []map[string]any{
+		{"type": "session_meta", "timestamp": "2026-12-08T05:00:00.000Z", "payload": map[string]any{"id": sid, "cwd": "/work/demo"}},
+		{"type": "response_item", "timestamp": "2026-12-08T05:00:01.000Z", "payload": map[string]any{"type": "message", "id": "u1", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Refactor module"}}}},
+		{"type": "response_item", "timestamp": "2026-12-08T05:00:02.000Z", "payload": map[string]any{"type": "message", "id": "a1", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Running checks."}}}},
+		compactionReasoning,
+		compactionSummary,
+		{"type": "compacted", "timestamp": "2026-12-08T05:00:04.016Z", "payload": map[string]any{"id": "cmp-c", "replacement_history": []any{map[string]any{"text": "COMPACTION_HISTORY"}}}},
+		{"type": "event_msg", "timestamp": "2026-12-08T05:00:04.022Z", "payload": map[string]any{"type": "item_completed", "item": map[string]any{"type": "ContextCompaction", "id": "cmp-ev"}}},
+	}
+	var sb strings.Builder
+	for _, r := range records {
+		b, _ := json.Marshal(r)
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4a. Typed fast path via parse().
+	cWire := newCodexCollector(model.Agent{ID: sid, Source: path})
+	if err := cWire.parse(path, sid); err != nil {
+		t.Fatal(err)
+	}
+	aWire := cWire.agents[sid]
+	if aWire.Status != model.Active {
+		t.Fatalf("wire collector status = %v, want Active (compaction_output final_answer must not mark Done)", aWire.Status)
+	}
+	if aWire.Usage.Compactions != 1 {
+		t.Fatalf("wire collector compactions = %d, want 1", aWire.Usage.Compactions)
+	}
+	for _, e := range aWire.Entries {
+		if strings.Contains(e.Text, "COMPACTION_SUMMARY_INTERNAL") {
+			t.Fatalf("wire collector leaked compaction summary: %+v", e)
+		}
+	}
+	// Verify liveness timestamp updated by compaction_output even without subsequent events.
+	cLiveness := newCodexCollector(model.Agent{ID: sid})
+	fLiveness := &codexFile{seen: map[string]bool{}}
+	rawSummary, _ := json.Marshal(compactionSummary)
+	if err := cLiveness.codexApplyWire(fLiveness, sid, rawSummary); err != nil {
+		t.Fatal(err)
+	}
+	wantAt, _ := time.Parse(time.RFC3339Nano, "2026-12-08T05:00:04.005Z")
+	if !cLiveness.agents[sid].Seen.Equal(wantAt) || len(cLiveness.agents[sid].Entries) != 0 {
+		t.Fatalf("codexApplyWire liveness/entries = (%v, %+v), want (%v, empty)", cLiveness.agents[sid].Seen, cLiveness.agents[sid].Entries, wantAt)
+	}
+
+	// 4b. Direct map-based apply() fallback path.
+	cMap := newCodexCollector(model.Agent{ID: sid})
+	fMap := &codexFile{seen: map[string]bool{}}
+	cMap.apply(fMap, sid, compactionSummary)
+	if !cMap.agents[sid].Seen.Equal(wantAt) || len(cMap.agents[sid].Entries) != 0 {
+		t.Fatalf("apply liveness/entries = (%v, %+v), want (%v, empty)", cMap.agents[sid].Seen, cMap.agents[sid].Entries, wantAt)
+	}
+	cMap.apply(fMap, sid, negativeControl)
+	if len(cMap.agents[sid].Entries) != 1 || !strings.Contains(cMap.agents[sid].Entries[0].Text, "USER_REQUESTED_HANDOFF_VISIBLE") {
+		t.Fatalf("apply dropped negative control: %+v", cMap.agents[sid].Entries)
+	}
+}
+
+func TestLiveChatPatchTruncation(t *testing.T) {
+	prefix := "*** Begin Patch\n*** Add File: a\n+"
+	suffix := "\n*** End Patch"
+	for _, over := range []int{0, 1} {
+		patch := prefix + strings.Repeat("文", chatFieldRunes-len(prefix)-len(suffix)+over) + suffix
+		record := map[string]any{
+			"type":    "response_item",
+			"payload": map[string]any{"type": "custom_tool_call", "name": "apply_patch", "call_id": "p", "input": patch},
+		}
+		got := ChatRecord("codex", record)
+		if len(got) != 1 || got[0].Diff == "" || got[0].Diff != got[0].Text || utf8.RuneCountInString(got[0].Diff) != chatFieldRunes {
+			t.Fatalf("wrong patch or projection at limit + %d", over)
+		}
+		if got[0].Truncated != (over > 0) || over > 0 && strings.Join(got[0].TruncatedFields, ",") != "text,diff" {
+			t.Fatalf("clipping at limit + %d = %v %v", over, got[0].Truncated, got[0].TruncatedFields)
+		}
 	}
 }

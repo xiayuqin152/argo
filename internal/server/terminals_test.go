@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,7 +16,10 @@ import (
 
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/apierr"
+	"loom/internal/discover"
 	"loom/internal/procid"
+	"loom/internal/workspace"
 )
 
 // readScreen reads terminal output from the socket until it contains want,
@@ -303,6 +307,111 @@ func TestAgentsLaunchAndTeamViews(t *testing.T) {
 	}
 }
 
+func TestResolveAgentUsesContextWhenCwdIsOmitted(t *testing.T) {
+	s, action, _, _, profile := savedLaunchFixture(t, "codex")
+	ws, err := s.workspaceOf(action.WS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRoot := t.TempDir()
+	fixture := (&env{t: t, home: t.TempDir()}).container()
+	firstTaskRoot := filepath.Join(fixture, "repos/a/worktrees/feat")
+	secondTaskRoot := filepath.Join(fixture, "repos/b/worktrees/feat")
+	secondTaskDir := filepath.Join(secondTaskRoot, "src")
+	write(t, filepath.Join(secondTaskDir, "file.txt"), "fixture\n")
+	if _, _, err := s.WS.AddProjectRoots(ws.ProjectID, []string{otherRoot, firstTaskRoot, secondTaskRoot}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, context, cwd, want string
+	}{
+		{name: "RootContext", context: "root:" + otherRoot, want: otherRoot},
+		{name: "ExplicitCwd", context: "root:" + otherRoot, cwd: ws.Path, want: ws.Path},
+		{name: "TaskContext", context: "task:feat", want: firstTaskRoot},
+		{name: "TaskSecondRoot", context: "task:feat", cwd: secondTaskDir, want: secondTaskDir},
+		{name: "DefaultCwd", want: ws.Path},
+		{name: "OpaqueContext", context: "custom:group", want: ws.Path},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := agentRequest{WS: ws.ID, CWD: tc.cwd, Context: tc.context, Profile: profile.Name}
+			if _, err := s.resolveAgent(t.Context(), &req); err != nil {
+				t.Fatal(err)
+			}
+			if req.CWD != tc.want {
+				t.Errorf("agent launch cwd = %q, want %q", req.CWD, tc.want)
+			}
+		})
+	}
+}
+
+func TestLaunchInMultiRepoTaskUsesAnAvailableRoot(t *testing.T) {
+	s := &Server{WS: workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))}
+	_, ws, err := s.WS.CreateProject("launch", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, available := filepath.Join(t.TempDir(), "missing"), t.TempDir()
+	s.WS.SetLinked(func(p workspace.Project) []workspace.Root {
+		return append(p.Roots,
+			workspace.Root{Path: missing, Name: "api", Kind: discover.KindWorktree, Worktree: "fix"},
+			workspace.Root{Path: available, Name: "app", Kind: discover.KindWorktree, Worktree: "fix"})
+	})
+	if got, err := s.terminalLaunchCWD(ws.ID, "", "task:fix"); err != nil || got != available {
+		t.Fatalf("task cwd = %q, %v", got, err)
+	}
+	if _, err := s.terminalLaunchCWD(ws.ID, missing, "task:fix"); err == nil {
+		t.Fatal("explicit missing cwd should fail")
+	}
+	if err := os.Remove(available); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.terminalLaunchCWD(ws.ID, "", "task:fix"); err == nil {
+		t.Fatal("must not launch an offline task in an unrelated repository")
+	}
+}
+
+func TestTerminalLaunchCwdFromContext(t *testing.T) {
+	s := &Server{WS: workspace.OpenAt(filepath.Join(t.TempDir(), "workspaces.json"))}
+	defaultRoot, otherRoot := t.TempDir(), t.TempDir()
+	project, ws, err := s.WS.CreateProject("launch context", defaultRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.WS.AddProjectRoot(project.ID, otherRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(defaultRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, context string
+		status        int
+		code, message string
+	}{
+		{"default", "", http.StatusNotFound, "not_found", "文件不存在"},
+		{"missing context root", "root:" + defaultRoot, http.StatusNotFound, "not_found", "文件不存在"},
+		{"available context root", "root:" + otherRoot, http.StatusBadRequest, "", "command 不能为空"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An empty command stops creation after cwd resolution and before the PTY.
+			body, err := json.Marshal(terminalRequest{WS: ws.ID, Context: tc.context, Command: []string{""}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			s.createTerminal(w, httptest.NewRequest(http.MethodPost, "/api/terminals", strings.NewReader(string(body))))
+			var response apierr.Body
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != tc.status || response.Code != tc.code || !strings.Contains(response.Error, tc.message) {
+				t.Fatalf("POST /api/terminals: got %d %s, want %d %q %q", w.Code, w.Body, tc.status, tc.code, tc.message)
+			}
+		})
+	}
+}
+
 func TestTerminalContextAndCwdNow(t *testing.T) {
 	if isolate(t) {
 		return
@@ -312,6 +421,16 @@ func TestTerminalContextAndCwdNow(t *testing.T) {
 	id := e.workspace(a, b)
 	var t1, t2 terminalView
 	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": a, "command": []string{"/bin/sh"}, "context": "root:" + a}, &t1)
+	var selected terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "command": []string{"/bin/sh", "-c", "pwd"}, "context": "root:" + b}, &selected)
+	if selected.CWD != b {
+		t.Fatalf("context launch did not start in %q: %+v", b, selected)
+	}
+	eventually(t, "pwd in selected root", func() bool {
+		r, _, err := e.s.readReplay(context.Background(), selected.ID, nil, false)
+		return err == nil && strings.Contains(string(r.raw), b)
+	})
+	e.api(http.MethodDelete, "/api/terminals/"+selected.ID, nil, nil)
 	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": b, "command": []string{"/bin/sh"}, "context": "task:feat"}, &t2)
 	if t1.Context != "root:"+a || t1.CwdNow != a || t2.Context != "task:feat" {
 		t.Fatalf("created: %+v %+v", t1, t2)
@@ -347,7 +466,7 @@ func TestTerminalContextAndCwdNow(t *testing.T) {
 	// Split resolves the current directory in the creation request, even if
 	// the caller's last observed directory is still the starting directory.
 	var split terminalView
-	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": a, "sourceTerminal": t1.ID}, &split)
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": a, "sourceTerminal": t1.ID, "context": "root:" + b}, &split)
 	if split.CWD != filepath.Join(a, "src") {
 		t.Fatalf("split cwd: got %q", split.CWD)
 	}
@@ -365,7 +484,7 @@ func TestTerminalContextAndCwdNow(t *testing.T) {
 	if w := e.do(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": got.CwdNow}, bearer); w.Code != http.StatusForbidden {
 		t.Fatalf("terminal at an outside cwdNow: %d", w.Code)
 	}
-	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "cwd": a, "sourceTerminal": t1.ID}, &split)
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": id, "sourceTerminal": t1.ID, "context": "root:" + b}, &split)
 	if split.CWD != a {
 		t.Fatalf("outside source should use starting cwd: %q", split.CWD)
 	}
@@ -567,6 +686,9 @@ func TestAgentEventsDoNotRepeatAnUnchangedRevision(t *testing.T) {
 	if term.Agent == nil {
 		t.Fatalf("agent: %+v", term)
 	}
+	waitExec(t, e, term.ID)
+	cardOf(t, e, id, term.Agent.Run)
+	passes := e.s.agents.pollPasses.Load()
 	events, _, err := e.dial("/api/agents/events?ws="+id, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -577,14 +699,37 @@ func TestAgentEventsDoNotRepeatAnUnchangedRevision(t *testing.T) {
 	if first.Run != term.Agent.Run || first.Revision == "" {
 		t.Fatalf("initial event: %+v", first)
 	}
-	// The snapshot already carried this exact state; publishing it again is
-	// the duplicate the poll produced under load.
+	// Let the initial poll cycle seed its last map (and deduplicate against the
+	// initial snapshot) before injecting synthetic revisions; otherwise under
+	// CPU load the initial poll pass can publish the real on-disk revision
+	// after the subscriber already advanced to "next-revision".
+	eventually(t, "agent poll initial pass", func() bool {
+		return e.s.agents.pollPasses.Load() > passes
+	})
+	// The wire does not carry the launch. A poll for the same launch
+	// must not repeat the snapshot, even if it races with subscription.
+	m, err := e.s.agents.manifest(first.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.launch = launchOf(m)
 	e.s.agents.publish(first)
 	changed := agentEvent{Run: first.Run, WS: first.WS, Revision: "next-revision", State: "working"}
+	changed.launch = first.launch
 	e.s.agents.publish(changed)
+	changed.launch = agentLaunch{} // expected wire value
 	var got agentEvent
 	readJSON(t, events, &got)
 	if got != changed {
 		t.Fatalf("next event repeated the unchanged revision: %+v (first %+v)", got, first)
+	}
+	// The new process may start with the same visible revision.
+	relaunched := changed
+	relaunched.launch = agentLaunch{id: "another-launch", engine: first.launch.engine}
+	e.s.agents.publish(relaunched)
+	var next agentEvent
+	readJSON(t, events, &next)
+	if next != changed {
+		t.Fatalf("relaunch lost its first event: %+v", next)
 	}
 }

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -176,9 +179,10 @@ func TestProbeAgentLoginDoesNotInventWrapperProtocol(t *testing.T) {
 
 func TestProbeAgentLoginUsesDeclaredNativeHome(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
 	log := filepath.Join(dir, "home")
 	exe := filepath.Join(dir, "claude")
-	script := "#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > " + log + "\n"
+	script := "#!/bin/sh\n[ . -ef \"$HOME\" ] || exit 1\nprintf '%s' \"$CLAUDE_CONFIG_DIR\" > " + shellQuote(log) + "\n"
 	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -604,5 +608,60 @@ func TestMatchExtensionCredentialCheckOnlyAtCommandPosition(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("matchExtensionCredentialCheck(%q) = %t, want %t", tc.command, got, tc.want)
 		}
+	}
+}
+
+func TestStatusProbeOutputCapsViaIOCopyAndProbe(t *testing.T) {
+	// 1. statusProbeOutput must not promote (*bytes.Buffer).ReadFrom.
+	var out statusProbeOutput
+	if _, ok := any(&out).(io.ReaderFrom); ok {
+		t.Fatal("statusProbeOutput must not implement io.ReaderFrom")
+	}
+
+	// 2. Direct io.Copy must route through Write and cap at 8 KiB.
+	payload := bytes.Repeat([]byte("a"), 64<<10)
+	n, err := io.Copy(&out, bytes.NewReader(payload))
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("io.Copy = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if out.Len() != maxStatusProbeOutput {
+		t.Fatalf("io.Copy bypassed 8 KiB cap: got %d bytes", out.Len())
+	}
+	if out.String() != string(payload[:maxStatusProbeOutput]) {
+		t.Fatalf("capped prefix mismatch")
+	}
+
+	// 3. os/exec combined stdout/stderr pipe copy must also cap at 8 KiB without SIGPIPE.
+	var execOut statusProbeOutput
+	cmd := exec.Command("sh", "-c", "dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'a'; dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\\0' 'b' >&2")
+	cmd.Stdout, cmd.Stderr = &execOut, &execOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("exec.Command failed: %v", err)
+	}
+	if execOut.Len() != maxStatusProbeOutput {
+		t.Fatalf("exec.Command bypassed 8 KiB cap: got %d bytes", execOut.Len())
+	}
+
+	// 4. End-to-end probeAgentLogin discards bytes beyond 8 KiB while draining cleanly.
+	dir := t.TempDir()
+	trailing := filepath.Join(dir, "claude")
+	script := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\\0' 'a'\nprintf '\\nNot logged in\\n'\nexit 0\n"
+	if err := os.WriteFile(trailing, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	got := probeAgentLogin(context.Background(), model.Profile{Name: "claude", Engine: "claude", Command: "claude", Path: trailing})
+	if got.Status != schedule.PrecheckPassed {
+		t.Fatalf("probeAgentLogin buffered past 8 KiB cap: %+v", got)
+	}
+
+	leadingDir := t.TempDir()
+	leading := filepath.Join(leadingDir, "claude")
+	leadScript := "#!/bin/sh\nprintf 'Not logged in\\n'\ndd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\\0' 'a'\nexit 1\n"
+	if err := os.WriteFile(leading, []byte(leadScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gotLead := probeAgentLogin(context.Background(), model.Profile{Name: "claude", Engine: "claude", Command: "claude", Path: leading})
+	if gotLead.Status != schedule.PrecheckWarning {
+		t.Fatalf("probeAgentLogin missed leading status before excess output: %+v", gotLead)
 	}
 }

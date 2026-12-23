@@ -173,9 +173,10 @@ try {
   const firstAt = await ev(`__pc.socks.find((s) => s.id === ${JSON.stringify(shownId)}).firstAt`);
   ok(firstAt < end, `列表返回前首屏已到（首条消息 ${Math.round(firstAt)} ms），由页面按序交给窗格`);
   ok(await ev(`__loom.term.allPanes().find((x) => x.id === ${JSON.stringify(shownId)}).sock.ws === __pc.socks.find((s) => s.id === ${JSON.stringify(shownId)}).ws`), '窗格用的就是预连的那条连接');
-  // FT63-05's editor gate opens on the visible terminal's first screen; a
-  // screen handed over before the pane was on the page still counts.
-  ok(await ev(`(async () => (await import('/js/editor-boot-gate.js')).editorBootGate.opened)()`), '首屏先于窗格上屏到达时，编辑器闸门照样打开');
+  const editorRequests = await ev(`performance.getEntriesByType('resource')
+    .map((r) => new URL(r.name).pathname)
+    .filter((p) => p.startsWith('/api/vscode/') || p.endsWith('/js/code-view.js') || p.includes('/vendor/code-editor/'))`);
+  ok(!editorRequests.length, `终端首屏无需启动 IDE 或加载代码编辑器（${editorRequests.join(', ')}）`);
   let st = await stats();
   ok(st.pending === 0 && st.adopted >= 1, `没有留下未认领的预连（${JSON.stringify(st)}）`);
 

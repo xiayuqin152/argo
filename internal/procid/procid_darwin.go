@@ -480,34 +480,62 @@ func lsofPath() string {
 	return lsofPathVal
 }
 
-// readLsof parses lsof's -Ffn output: f<cwd or fd> followed by n<name>.
-func readLsof(pid int) (fds []string, cwd string, err error) {
+// HoldsLock checks this user and incarnation against the exclusively locked
+// inode. Our lifetime locks are opened read-write (lsof access field "au").
+// A process merely reading another installation's PID file must not match.
+func HoldsLock(pid int, start string, f *os.File) bool {
+	if start == "" || Start(pid) != start {
+		return false
+	}
+	out, err := lsofOutput(pid, "-Ffa", "--", f.Name())
+	if err != nil || !bytes.Contains(out, []byte("\nau\n")) {
+		return false
+	}
+	want, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	got, err := os.Stat(f.Name())
+	return err == nil && os.SameFile(want, got) && Start(pid) == start
+}
+
+func lsofOutput(pid int, selectFiles ...string) ([]byte, error) {
 	lsof := lsofPath()
 	if lsof == "" {
-		return nil, "", fmt.Errorf("lsof not found")
+		return nil, fmt.Errorf("lsof not found")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lsofTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, lsof, "-nP", "-a", "-p", strconv.Itoa(pid), "-d", "cwd,0-65535", "-Ffn")
+	args := append([]string{"-nP", "-a", "-p", strconv.Itoa(pid)}, selectFiles...)
+	cmd := exec.CommandContext(ctx, lsof, args...)
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	b, readErr := io.ReadAll(io.LimitReader(stdout, maxLsofBytes+1))
 	if len(b) > maxLsofBytes {
 		cancel()
 		_ = cmd.Wait()
-		return nil, "", fmt.Errorf("lsof output too large")
+		return nil, fmt.Errorf("lsof output too large")
 	}
 	if waitErr := cmd.Wait(); waitErr != nil {
-		return nil, "", waitErr
+		return nil, waitErr
 	}
 	if readErr != nil {
-		return nil, "", readErr
+		return nil, readErr
+	}
+	return b, nil
+}
+
+// readLsof parses lsof's -Ffn output: f<cwd or fd> followed by n<name>.
+func readLsof(pid int) (fds []string, cwd string, err error) {
+	b, err := lsofOutput(pid, "-d", "cwd,0-65535", "-Ffn")
+	if err != nil {
+		return nil, "", err
 	}
 	seen := map[string]bool{}
 	fd := ""

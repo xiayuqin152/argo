@@ -50,6 +50,7 @@ public final class MacCapAuditLog: @unchecked Sendable {
     public let maxBytes: Int
     public let keep: Int
     private let lock = NSLock()
+    private var generations: [String: UInt64] = [:]
 
     public init(directory: URL, maxBytes: Int = 4 << 20, keep: Int = 3) {
         self.directory = directory
@@ -57,21 +58,40 @@ public final class MacCapAuditLog: @unchecked Sendable {
         self.keep = max(1, keep)
     }
 
+    private static func hostKey(_ host: String) -> String {
+        let safe = String(host.map { $0.isLetter && $0.isASCII || $0.isNumber && $0.isASCII || "._-".contains($0) ? $0 : "_" })
+        return safe.isEmpty || safe.hasPrefix(".") ? "_" + safe : safe
+    }
+
     /// The host id becomes the file name; anything but [A-Za-z0-9._-] is replaced.
     public func fileURL(host: String, generation: Int = 0) -> URL {
-        let safe = String(host.map { $0.isLetter && $0.isASCII || $0.isNumber && $0.isASCII || "._-".contains($0) ? $0 : "_" })
-        let base = safe.isEmpty || safe.hasPrefix(".") ? "_" + safe : safe
+        let base = Self.hostKey(host)
         return directory.appendingPathComponent(generation == 0 ? "\(base).jsonl" : "\(base).jsonl.\(generation)")
     }
 
-    public func append(_ entry: MacCapAuditEntry) throws {
+    /// Monotonic per-host generation bumped by `remove(host:)`. Callers that
+    /// schedule asynchronous appends capture this before hopping off the main
+    /// actor and pass it as `expectedGeneration`, so a write queued before
+    /// host deletion cannot recreate the removed log file.
+    public func generation(for host: String) -> UInt64 {
+        let key = Self.hostKey(host)
+        lock.lock()
+        defer { lock.unlock() }
+        return generations[key] ?? 0
+    }
+
+    public func append(_ entry: MacCapAuditEntry, expectedGeneration: UInt64? = nil) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         var line = try encoder.encode(entry)
         line.append(0x0A)
+        let key = Self.hostKey(entry.host)
         lock.lock()
         defer { lock.unlock() }
+        if let expectedGeneration, (generations[key] ?? 0) != expectedGeneration {
+            return
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let url = fileURL(host: entry.host)
@@ -103,8 +123,10 @@ public final class MacCapAuditLog: @unchecked Sendable {
     /// Deletes every file of this host, the newest and its rotated copies. The
     /// saved host is gone, so nothing on this Mac can show the log any more.
     public func remove(host: String) throws {
+        let key = Self.hostKey(host)
         lock.lock()
         defer { lock.unlock() }
+        generations[key] = (generations[key] ?? 0) &+ 1
         var first: Error?
         for generation in 0...keep {
             do {

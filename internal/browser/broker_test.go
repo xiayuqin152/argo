@@ -1614,3 +1614,184 @@ func TestBrokerScreenshotTakeoverPolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestBrokerReconnectReadyPrecedesCatalogAppliedAndStateResync(t *testing.T) {
+	t.Parallel()
+	const hostID = "11111111-1111-4111-8111-111111111111"
+	e := newBrokerEnv(t)
+
+	// 1. First connection adopts tab t1 at https://a.example/, then drops.
+	f1 := e.dial(t)
+	e.waitReady(t, f1)
+	tab := f1.adoptTab("w1", "https://a.example/")
+	_ = f1.conn.Close(websocket.StatusNormalClosure, "drop")
+	waitHostDetached(t, e)
+
+	// 2. Reconnect: state frames sent BEFORE ready are dropped by loomd;
+	// sending ready -> catalogApplied -> state resync persists offline navigation.
+	f2 := e.dial(t)
+	defer f2.conn.CloseNow()
+	f2.send(map[string]any{
+		"type": "state", "tab": tab.ID, "seq": 1,
+		"fields": map[string]any{"url": "https://dropped-before-ready.example/", "title": "Dropped"},
+	})
+	f2.send(map[string]any{"type": "ready", "protocol": 1, "revision": f2.rev, "claims": true, "hostID": hostID})
+	f2.send(map[string]any{"type": "catalogApplied", "hostID": hostID, "revision": f2.rev})
+	f2.send(map[string]any{
+		"type": "state", "tab": tab.ID, "seq": 2,
+		"fields": map[string]any{"url": "https://b.example/", "title": "Offline Nav"},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		got := e.tab(tab.ID)
+		if got.URL == "https://b.example/" && got.Title == "Offline Nav" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := e.tab(tab.ID); got.URL != "https://b.example/" || got.Title != "Offline Nav" {
+		t.Fatalf("offline resync after ready did not persist: %+v", got)
+	}
+
+	// 3. Stale-hello reconciliation: bump revision before ready(staleRev) so loomd
+	// sends a newer catalog; state after stale ready is dropped, while ready(newRev)
+	// -> catalogApplied(newRev) -> state resync updates the catalog.
+	_ = f2.conn.Close(websocket.StatusNormalClosure, "drop2")
+	waitHostDetached(t, e)
+
+	f3 := e.dial(t)
+	defer f3.conn.CloseNow()
+	staleRev := f3.rev
+	e.h.mu.Lock()
+	e.h.state.Revision++
+	newRev := e.h.state.Revision
+	e.h.mu.Unlock()
+
+	f3.send(map[string]any{"type": "ready", "protocol": 1, "revision": staleRev, "claims": true, "hostID": hostID})
+	f3.send(map[string]any{"type": "catalogApplied", "hostID": hostID, "revision": staleRev})
+	f3.send(map[string]any{
+		"type": "state", "tab": tab.ID, "seq": 1,
+		"fields": map[string]any{"url": "https://dropped-stale-ready.example/", "title": "Stale"},
+	})
+	cat := f3.readType("catalog")
+	if cat.Revision != newRev {
+		t.Fatalf("expected reconciliation catalog rev %d, got %d", newRev, cat.Revision)
+	}
+	if got := e.tab(tab.ID); got.URL != "https://b.example/" {
+		t.Fatalf("state after stale ready must be dropped, got %+v", got)
+	}
+
+	f3.send(map[string]any{"type": "ready", "protocol": 1, "revision": newRev, "claims": true, "hostID": hostID})
+	f3.send(map[string]any{"type": "catalogApplied", "hostID": hostID, "revision": newRev})
+	f3.send(map[string]any{
+		"type": "state", "tab": tab.ID, "seq": 2,
+		"fields": map[string]any{"url": "https://c.example/", "title": "Reconciled"},
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		got := e.tab(tab.ID)
+		if got.URL == "https://c.example/" && got.Title == "Reconciled" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("state resync after reconciliation ready did not persist: %+v", e.tab(tab.ID))
+}
+
+func TestBrokerClosedBeforeReadyRepliesClientUnavailableAndReplacedHostIsSilent(t *testing.T) {
+	t.Parallel()
+	e := newBrokerEnv(t)
+
+	// Adopt a tab on connection 1 and disconnect.
+	f1 := e.dial(t)
+	e.waitReady(t, f1)
+	tab := f1.adoptTab("w1", "https://keep-me.example/")
+	_ = f1.conn.Close(websocket.StatusNormalClosure, "drop")
+	waitHostDetached(t, e)
+
+	// Connection 2 receives hello at staleRev; a concurrent mutation bumps revision.
+	f2 := e.dial(t)
+	defer f2.conn.CloseNow()
+	staleRev := f2.rev
+	e.h.mu.Lock()
+	e.h.state.Revision++
+	newRev := e.h.state.Revision
+	e.h.mu.Unlock()
+
+	// Stale ready leaves hs.ready == false and triggers catalog(newRev).
+	f2.send(map[string]any{"type": "ready", "protocol": 1, "revision": staleRev, "claims": true})
+	cat := f2.readType("catalog")
+	if cat.Revision != newRev {
+		t.Fatalf("expected catalog rev %d, got %d", newRev, cat.Revision)
+	}
+
+	// Closing a tab before readiness must reply closedAck(client_unavailable) so Mac
+	// does not wedge pendingClose, and must keep the tab in loomd's catalog.
+	f2.send(map[string]any{"type": "closed", "tab": tab.ID, "reason": "user_close"})
+	ack := f2.readType("closedAck")
+	if ack.OK || ack.Code != "client_unavailable" || ack.Revision != 0 || messageTabID(ack.Tab) != tab.ID {
+		t.Fatalf("pre-ready closedAck = %+v, want ok:false code:client_unavailable rev:0 tab:%s", ack, tab.ID)
+	}
+	if got := e.tab(tab.ID); got.ID != tab.ID {
+		t.Fatalf("pre-ready closed mutated catalog: %+v", got)
+	}
+
+	// Completing the second ready brings the host online and allows subsequent close.
+	f2.send(map[string]any{"type": "ready", "protocol": 1, "revision": newRev, "claims": true})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		e.h.mu.Lock()
+		ready := e.h.host != nil && e.h.host.ready
+		e.h.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.h.mu.Lock()
+	hs := e.h.host
+	e.h.mu.Unlock()
+	if hs == nil || !hs.ready {
+		t.Fatal("second ready did not complete handshake after pre-ready closedAck")
+	}
+
+	// A replaced/detached host (h.host != hs) calling handleClosed must return
+	// silently with no closedAck and no catalog mutation.
+	f3 := e.dial(t)
+	defer f3.conn.CloseNow()
+	e.waitReady(t, f3)
+	stale := &host{epoch: "stale-epoch", ready: true, done: make(chan struct{})}
+	e.h.handleClosed(stale, hostMessage{Type: "closed", Epoch: "stale-epoch", Tab: json.RawMessage(`"` + tab.ID + `"`), Reason: "user_close"})
+	if got := e.tab(tab.ID); got.ID != tab.ID {
+		t.Fatalf("detached host closed mutated catalog: %+v", got)
+	}
+
+	// Ready current host (f3) closes the tab cleanly.
+	f3.send(map[string]any{"type": "closed", "tab": tab.ID, "reason": "user_close"})
+	ack = f3.readType("closedAck")
+	if !ack.OK || messageTabID(ack.Tab) != tab.ID {
+		t.Fatalf("ready host closedAck = %+v, want ok:true", ack)
+	}
+	e.h.mu.Lock()
+	remaining := e.h.findLocked(tab.ID)
+	e.h.mu.Unlock()
+	if remaining != nil {
+		t.Fatalf("tab still present after ready close: %+v", remaining)
+	}
+}
+
+func waitHostDetached(t *testing.T, e *brokerEnv) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		e.h.mu.Lock()
+		detached := e.h.host == nil
+		e.h.mu.Unlock()
+		if detached {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for previous host to detach")
+}

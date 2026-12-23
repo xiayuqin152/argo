@@ -1,25 +1,24 @@
-import { h, cliLogo, bus, patchChildren } from './util.js';
+import { h, cliLogo, icon, patchChildren } from './util.js';
 import { app } from './state.js';
 import { activeClient, activeHostID } from './host-client.js';
 import { externalRows, externalSessionFeed } from './external-sessions-feed.js';
 import { openSessionView } from './session-view.js';
-import { openAnswer, answerMenuItems } from './agent-answer.js';
+import { openAnswer, answerMenuItems, checkAnswerSource } from './agent-answer.js';
 import { contextMenu, toastError } from './ui.js';
 import { api } from './api.js';
 import { copyLater } from './clipboard.js';
-import { checkAnswerSource } from './agent-answer.js';
 import { stateOf, stateLabel, activityAt, idleText, externalCacheAgent, externalCacheChip, compareExternal } from './external-sessions-model.js';
 import { nextCacheChange } from './usage.js';
 import { fullText } from './time-text.js';
 import { openExternalDelivery } from './external-delivery.js';
-const answerSource = (row) => ({ session: { engine: row.engine, id: row.id }, ws: app.wsId, ctx: row.context || app.ui.ctx, hostID: row.hostID, external: true, title: `${row.title || '其他会话'} · ${row.engine} · ${row.id}` });
+const answerSource = (row) => ({ session: { engine: row.engine, id: row.id, ...(row.source ? { source: row.source } : {}) }, ws: app.wsId, ctx: row.context || app.ui.ctx, hostID: row.hostID, external: true, title: `${row.title || '其他会话'} · ${row.engine} · ${row.id}` });
 
 // This is a read and clipboard action. Starting a CLI remains the explicit
 // resume button in the read-only transcript, with its existing 409 guard.
 export async function externalResumeCommand(row) {
   const src = answerSource(row);
   checkAnswerSource(src);
-  const v = await api.sessionResumeCommand(row.id, { ws: src.ws, engine: row.engine, external: '1' });
+  const v = await api.sessionResumeCommand(row.id, { ws: src.ws, engine: row.engine, ...(row.source ? { source: row.source } : {}), external: '1' });
   checkAnswerSource(src);
   return v.command;
 }
@@ -27,20 +26,21 @@ function copyResume(row) {
   void copyLater(externalResumeCommand(row)).catch((e) => toastError('读取续接命令失败：', e));
 }
 
-// A single collapsed sidebar group, outside the managed Project card tree.
-// Keep its rows mounted across observations so pointer/keyboard targets stay
-// stable, just as the sidebar retains its workspace cards.
-export function externalSessionsGroup() {
-  let feed = null, snapshot = null, error = '', scope = '';
+// The command opens a temporary view in the history panel. Reuse its
+// visibility lifecycle and keep each row stable across observations.
+export function externalSessionsPanel(back) {
+  let feed = null, snapshot = null, error = '';
   let timer = null;
   const rows = new Map();
   const sections = new Map();
-  const title = h('span', '其他会话');
-  const summary = h('summary', title);
+  const title = h('span', '外部终端');
+  const head = h('header.external-head', h('button.icon-btn', {
+    type: 'button', title: '返回会话历史', 'aria-label': '返回会话历史', onclick: back,
+  }, icon('back')), title);
   const list = h('div.external-session-list');
   const message = h('div.hint', { role: 'status' });
   const elsewhere = h('details.external-elsewhere', h('summary', '不在此工作区'), h('div'));
-  const group = h('details.external-sessions', { ontoggle: () => sync() }, summary, message, list, elsewhere);
+  const group = h('section.external-sessions', { 'aria-label': '外部终端' }, head, message, list, elsewhere);
 
   const rowNode = (row) => {
     let entry = rows.get(row.key);
@@ -87,7 +87,7 @@ export function externalSessionsGroup() {
     const all = externalRows(snapshot, activeHostID()).sort((a, b) => compareExternal(a, b, now));
     const waiting = all.filter((r) => (r.live && stateOf(r) === 'waiting') || r.endedError).length;
     const busy = all.filter((r) => stateOf(r) === 'working').length;
-    title.textContent = `其他会话${snapshot ? ` · ${all.length}${busy ? ` · 运行中 ${busy}` : ''}${waiting ? ` · 等你 ${waiting}` : ''}` : ''}`;
+    title.textContent = `外部终端${snapshot ? ` · ${all.length}${busy ? ` · 运行中 ${busy}` : ''}${waiting ? ` · 等你 ${waiting}` : ''}` : ''}`;
     const warnings = [error, ...all.filter((r) => r.readError).map((r) => r.readError)];
     if (snapshot && !snapshot.supported) warnings.push('此平台不支持列出其他会话（需要 Linux /proc）');
     if (snapshot?.unrecognized) warnings.push(`${snapshot.unrecognized} 条 Claude 登记无法识别`);
@@ -123,7 +123,7 @@ export function externalSessionsGroup() {
     for (const key of sections.keys()) if (!used.has(key)) sections.delete(key);
     const keys = new Set(all.map((r) => r.key));
     for (const key of rows.keys()) if (!keys.has(key)) rows.delete(key);
-    if (group.open && !document.hidden) {
+    if (feed) {
       const changes = all.map((r) => activityAt(r)).filter((at) => at > 0).map((at) => now + 60_000 - Math.max(0, now - at) % 60_000);
       const cacheAt = nextCacheChange(all.map(externalCacheAgent).filter(Boolean), now);
       if (cacheAt !== null) changes.push(cacheAt);
@@ -131,35 +131,26 @@ export function externalSessionsGroup() {
     }
   };
 
+  const pause = () => {
+    clearTimeout(timer);
+    feed?.close();
+    feed = null;
+  };
   const sync = () => {
-    const next = `${activeHostID()}\0${app.wsId || ''}`;
-    if (next !== scope) {
-      clearTimeout(timer); timer = null;
-      feed?.close(); feed = null; snapshot = null; error = ''; scope = next; rows.clear(); sections.clear();
-      group.open = false;
-      list.replaceChildren(); elsewhere.lastElementChild.replaceChildren();
-      title.textContent = '其他会话';
-    }
-    group.hidden = !app.wsId;
-    if (!group.open || document.hidden || !app.wsId) {
-      clearTimeout(timer); timer = null;
-      feed?.close(); feed = null;
-      return;
-    }
+    if (document.hidden || !group.isConnected || group.closest('[hidden], #main.settings-active')) return pause();
     if (feed) return;
-    const current = scope;
-    feed = externalSessionFeed({ client: activeClient(), ws: app.wsId,
-      onData: (data) => { if (scope !== current) return; snapshot = data; error = data.error || ''; paint(); },
+    const current = externalSessionFeed({ client: activeClient(), ws: app.wsId,
+      onData: data => {
+        if (feed !== current) return;
+        snapshot = data; error = data.error || ''; paint();
+      },
       onState: (state, info) => {
-        if (scope !== current || state === 'open' || state === 'connecting') return;
-        error = info?.message || '其他会话连接中断，状态未知'; paint();
+        if (feed !== current || state === 'open' || state === 'connecting') return;
+        error = info?.message || '外部终端连接中断，状态未知'; paint();
       },
     });
+    feed = current;
     feed.open(); paint();
   };
-  bus.on('workspace', sync);
-  bus.on('host', sync);
-  document.addEventListener('visibilitychange', sync);
-  sync();
-  return group;
+  return { group, sync, close() { pause(); group.remove(); } };
 }

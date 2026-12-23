@@ -134,6 +134,7 @@ const q = sel => `document.querySelector(${JSON.stringify(sel)})`;
 const byText = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(sel)})].find(e => e.textContent.includes(${JSON.stringify(text)}))`;
 async function click(expr, clickCount = 1) {
   const r = await ev(`(() => { const el = ${expr}; if (!el) throw new Error('missing click target'); el.scrollIntoView({block:'nearest'}); const b = el.getBoundingClientRect(); return {x:b.x + Math.min(b.width/2,40), y:b.y+b.height/2}; })()`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...r });
   await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount, ...r });
   await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount, ...r });
   await sleep(80);
@@ -219,7 +220,7 @@ try {
   await click(projectRow(project.project.id));await key('Enter');await key(' ');
   ok(await ev('__loom.app.ui.ctx')===context,'Project click/Enter/Space only toggle; they never select a directory');
   await ev(`__loom.sidebar.revealWorkspace(${JSON.stringify(wsId)});__loom.sidebar.render()`);
-  await click(q(`.project-row[data-id="project:${project.project.id}"] .project-add`));
+  await pMenu(project.project.id,'新建工作区');
   await until(q('#nw-name'),'name composer');
   ok(await ev(`document.querySelectorAll('.dialog input').length===1&&!document.querySelector('#nw-path')&&!document.querySelector('#nw-project')&&document.querySelector('.dialog').textContent.includes('共用项目目录，会话与布局独立')`),'new Workspace composer contains only a name and shared-directory explanation');
   await fill('#nw-name','需求 D · 中文键盘创建');
@@ -280,7 +281,7 @@ try {
   ok(await ev('__loom.app.ui.ctx')===beforeCtx,'changing default leaves the current context untouched');
   const t=await api('POST','/api/terminals',{ws:wsId,command:['/bin/bash','--noprofile','--norc','-i']});allPids.add(t.pid);
   ok(t.cwd===picked,'bare new session cwd uses Project.path');
-  await click(q(`.project-row[data-id="project:${project.project.id}"] .project-add`));
+  await pMenu(project.project.id,'新建工作区');
   await until(q('#nw-name'),'new default Workspace composer');await fill('#nw-name','新默认目录需求');await key('Enter');
   // The workspace switch renders the default context and its empty state on
   // the same task, but the terminal-list response that follows can re-render

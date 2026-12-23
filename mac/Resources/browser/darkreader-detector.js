@@ -207,6 +207,12 @@ var DarkReaderDetector = (() => {
       $color = lowerCalcExpression($color);
     }
     const color = parse($color);
+    if (rgbaParseCache.size >= 4096 && !rgbaParseCache.has(key)) {
+      const oldest = rgbaParseCache.keys().next().value;
+      if (oldest !== undefined) {
+        rgbaParseCache.delete(oldest);
+      }
+    }
     rgbaParseCache.set(key, color);
     return color;
   }
@@ -738,6 +744,7 @@ var DarkReaderDetector = (() => {
   }
   var observer;
   var readyStateListener;
+  var fallbackTimer;
   function canCheckForStyle() {
     if (!(document.body && document.body.scrollHeight >= 32 && document.body.clientHeight >= 32 && document.body.childElementCount > 0 && hasSomeStyle())) {
       return false;
@@ -783,6 +790,12 @@ var DarkReaderDetector = (() => {
         }
       };
       document.addEventListener("readystatechange", readyStateListener);
+    } else {
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        stopDarkThemeDetector();
+        runCheck(callback);
+      }, 300);
     }
   }
   function stopDarkThemeDetector() {
@@ -793,6 +806,10 @@ var DarkReaderDetector = (() => {
     if (readyStateListener) {
       document.removeEventListener("readystatechange", readyStateListener);
       readyStateListener = null;
+    }
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
     }
     stopDetectingUsingHint();
   }

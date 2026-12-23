@@ -456,7 +456,8 @@ function ownerNavigation(app, toasts) {
     toast: (...args) => toasts.push(args),
   });
   evaluate(slice('main.js', 'async function openWorkspace(', 'async function focusHost('), sandbox);
-  const arrow = slice('main.js', 'pick: (wsId, ctx, hostID, opts) =>', '\n').trim().replace(/^pick:\s*/, '').replace(/,$/, '');
+  sandbox.dismissPanel = () => {};
+  const arrow = slice('main.js', 'pick: (wsId, ctx, hostID, opts) =>', '\n  prefetch:').trim().replace(/^pick:\s*/, '').replace(/,$/, '');
   evaluate(`this.pick = ${arrow};`, sandbox);
   return { sandbox, calls, activeHostID: () => host };
 }

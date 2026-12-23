@@ -84,7 +84,7 @@ try {
     await page.waitForFunction(() => document.documentElement.dataset.ready === '1');
     await page.evaluate((id) => __loom.switchWorkspace(id), ws.id);
     const pane = page.locator('.skills-pane:visible'), tab = () => page.getByRole('tab', { name: '技能中心', exact: true });
-    const open = async () => { await page.locator('button.sb-nav-item').filter({ hasText: '技能中心' }).click(); await pane.waitFor(); };
+    const open = async () => { await page.getByRole('button', { name: '更多工具', exact: true }).click(); await page.locator('.menu [data-item-key="技能中心"]').click(); await pane.waitFor(); };
     const shot = async (name) => { await page.screenshot({ path: `${shots}/${engine}-${name}.png`, fullPage: true }); };
     await open();
     await pane.locator('.skills-row[data-skill="argo-cli"]').waitFor();

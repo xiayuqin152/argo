@@ -1,31 +1,38 @@
-import { h, icon } from './util.js';
+import { h, icon, bus } from './util.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { ChatWindow } from './agent-chat-window.js';
+import { plainMarkdownExcerpt } from './agent-chat-rail.js';
+import { rightPanel, setRightPanel } from './file-explorer.js';
 
-const WIDE_STORAGE_KEY = 'argo.chat.wide';
+import { app, saveSettings } from './state.js';
+
 const liveNavs = new Set();
-function wideStorage() {
-  try {
-    if (typeof window !== 'undefined' && typeof window?.localStorage?.getItem === 'function') return window.localStorage;
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function') return localStorage;
-  } catch { /* storage blocked */ }
-  return null;
-}
-function readWide() {
-  try { return wideStorage()?.getItem(WIDE_STORAGE_KEY) === '1'; } catch { return false; }
-}
-function writeWide(wide) {
-  try {
-    const s = wideStorage();
-    if (!s) return;
-    if (wide) s.setItem?.(WIDE_STORAGE_KEY, '1');
-    else if (typeof s.removeItem === 'function') s.removeItem(WIDE_STORAGE_KEY);
-    else s.setItem?.(WIDE_STORAGE_KEY, '');
-  } catch { /* storage blocked */ }
+export function applyReadingSettings(settings) {
+  const root = document.documentElement.dataset;
+  const fold = String(settings.chatFoldPrompts);
+  if (root.chatWidth === settings.chatWidth && root.chatTextSize === settings.chatTextSize && root.chatFoldPrompts === fold) return;
+  // Read every pane's location before changing any widths. The user may be
+  // reading an expanded step in a long answer, well away from the tail.
+  const anchors = Array.from(liveNavs, nav => [nav, nav.chat.captureScrollState()]);
+  root.chatWidth = settings.chatWidth;
+  root.chatTextSize = settings.chatTextSize;
+  root.chatFoldPrompts = fold;
+  const full = settings.chatWidth === 'full';
+  for (const nav of liveNavs) {
+    if (nav.wide !== full) nav.applyWide(full);
+    nav.chat.scheduleResizeInput();
+  }
+  for (const [nav, anchor] of anchors) nav.chat.restoreScrollState(anchor);
 }
 
 const sameItem = (a, b) => a?.id === b?.id && a?.offset === b?.offset;
-function markedText(text, query) {
+function markedText(text, query, role) {
+  if (role === 'assistant' && query) {
+    // Keep the original when a link URL, formatting or literal code was
+    // the match. The text used for navigation is never changed.
+    const preview = plainMarkdownExcerpt(text);
+    if (preview.toLowerCase().includes(query.toLowerCase())) text = preview;
+  }
   if (!query) return [text];
   const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   const nodes = []; let at = 0;
@@ -44,20 +51,24 @@ export class ChatNavigation {
       title: `查找本会话消息 · ${mac ? '⌘F' : 'Ctrl+F'}`,
       onclick: () => (!this.panel.hidden && this.mode === 'search' ? this.close(true) : this.open('search')),
     }, icon('search'));
-    this.outlineBtn = h('button.btn.sm', {
+    this.outlineBtn = h('button.btn.sm.chat-outline-toggle', {
       type: 'button', disabled: true, 'aria-pressed': 'false', 'aria-label': '提问目录',
       title: '浏览本会话提问目录',
       onclick: () => (!this.panel.hidden && this.mode === 'questions' ? this.close(true) : this.open('questions')),
-    }, icon('recents'));
-    const wide = readWide();
+    }, icon('outline'));
+    const wide = document.documentElement?.dataset?.chatWidth === 'full';
     this.wide = wide;
     this.wideIcon = icon(wide ? 'restore' : 'maximize');
     const wideTitle = wide ? '恢复自适应适中页宽' : '铺满当前窗格宽度';
     this.wideBtn = h('button.btn.sm.chat-wide-toggle', { type: 'button', 'aria-pressed': String(wide), 'aria-label': '铺满', title: wideTitle, onclick: () => this.toggleWide() }, this.wideIcon);
     this.wideBtn.title = wideTitle;
+    this.focusReading = false;
+    this.savedRightPanel = null;
+    this.applyingFocusPanel = false;
+    this.unsubRightPanel = null;
     this.query = h('input.text.chat-find-query', { type: 'search', 'aria-label': '查找本会话消息', placeholder: '查找本会话消息…', autocomplete: 'off' });
-    this.prev = h('button.btn.sm', { type: 'button', onclick: () => this.step(-1) }, '上一条');
-    this.next = h('button.btn.sm', { type: 'button', onclick: () => this.step(1) }, '下一条');
+    this.prev = h('button.icon-btn.chat-find-prev', { type: 'button', 'aria-label': '上一条', onclick: () => this.step(-1) }, icon('chevronDown'));
+    this.next = h('button.icon-btn', { type: 'button', 'aria-label': '下一条', onclick: () => this.step(1) }, icon('chevronDown'));
     this.status = h('span.chat-find-status', { role: 'status' });
     this.retry = h('div.chat-find-retry', { hidden: true });
     this.rows = h('div.chat-find-results', { role: 'group', 'aria-label': '会话导航结果' });
@@ -123,10 +134,51 @@ export class ChatNavigation {
     this.actions.addEventListener('keydown', onEscape);
   }
   updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
+  toggleFocusReading() {
+    if (this.focusReading) this.exitFocusReading({ restorePanel: true });
+    else this.enterFocusReading();
+  }
+  enterFocusReading() {
+    if (this.focusReading) return;
+    const prev = typeof rightPanel === 'function' ? rightPanel() : 'none';
+    this.savedRightPanel = prev && prev !== 'none' ? prev : null;
+    this.focusReading = true;
+    this.chat?.el?.classList?.toggle?.('chat-focus-reading', true);
+    if (!this.unsubRightPanel && typeof bus !== 'undefined' && typeof bus?.on === 'function') {
+      this.unsubRightPanel = bus.on('right-panel', (mode) => {
+        if (!this.applyingFocusPanel && this.focusReading && mode && mode !== 'none') {
+          this.exitFocusReading({ restorePanel: false });
+        }
+      });
+    }
+    if (this.savedRightPanel && typeof setRightPanel === 'function') {
+      this.applyingFocusPanel = true;
+      try { setRightPanel('none'); } finally { this.applyingFocusPanel = false; }
+    }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
+    this.chat?.scheduleResizeInput?.();
+  }
+  exitFocusReading({ restorePanel = true } = {}) {
+    if (!this.focusReading) return;
+    this.focusReading = false;
+    this.unsubRightPanel?.();
+    this.unsubRightPanel = null;
+    this.chat?.el?.classList?.toggle?.('chat-focus-reading', false);
+    const saved = this.savedRightPanel;
+    this.savedRightPanel = null;
+    if (restorePanel && saved && typeof setRightPanel === 'function') {
+      this.applyingFocusPanel = true;
+      try { setRightPanel(saved); } finally { this.applyingFocusPanel = false; }
+    }
+    this.chat?.statusFloat?.refresh?.();
+    this.chat?.delegations?.applyDockVisibility?.();
+    this.chat?.scheduleResizeInput?.();
+  }
   toggleWide() {
-    const next = !this.wide;
-    writeWide(next);
-    for (const nav of liveNavs) nav.applyWide(next);
+    if (this.focusReading) this.exitFocusReading({ restorePanel: false });
+    app.settings.chatWidth = this.wide ? 'comfortable' : 'full';
+    saveSettings();
   }
   applyWide(wide) {
     const next = !!wide;
@@ -146,11 +198,15 @@ export class ChatNavigation {
         this.wideBtn.replaceChildren(nextIcon);
       }
     }
-    this.chat?.scheduleResizeInput?.();
   }
   rememberFocus() {
     const el = document.activeElement;
     this.returnFocus = el ? { el, start: el.selectionStart, end: el.selectionEnd } : null;
+  }
+  // In the reading view an empty search opens the recent questions.
+  // The terminal's separate outline can retain an unrelated search draft.
+  get showingQuestions() {
+    return this.mode === 'questions' || (this.chat.sessionMode && !this.query.value.trim());
   }
   open(mode = 'search') {
     if (!this.chat.identity || this.chat.waiting) return;
@@ -158,6 +214,7 @@ export class ChatNavigation {
     this.cancel(); this.mode = mode; this.selected = null; this.hasPage = false; this.window.clear();
     if (this.el) this.el.hidden = false;
     this.panel.hidden = false; this.query.hidden = mode !== 'search';
+    this.query.placeholder = this.chat.sessionMode ? '查找会话消息，留空浏览提问' : '查找本会话消息…';
     this.searchBtn.setAttribute('aria-pressed', String(mode === 'search'));
     this.outlineBtn.setAttribute('aria-pressed', String(mode === 'questions'));
     this.paint();
@@ -169,6 +226,12 @@ export class ChatNavigation {
     if (this.el) this.el.hidden = true;
     this.searchBtn.setAttribute('aria-pressed', 'false'); this.outlineBtn.setAttribute('aria-pressed', 'false');
     this.clearHighlights();
+    this.window.clear();
+    this.selected = null;
+    this.hasPage = false;
+    this.rows.replaceChildren();
+    this.rowsKey = '';
+    this.retry.replaceChildren();
     if (restore) {
       const saved = this.returnFocus;
       if (saved?.el?.isConnected && (this.chat.el.contains(saved.el) || this.actions?.contains?.(saved.el))) {
@@ -187,7 +250,8 @@ export class ChatNavigation {
     // A completed failure has no active read to pause; keep its manual recovery.
     if (this.failedRead) return;
     const reading = this.paused || this.reading || (this.timer ? { dir: 'latest', pick: false } : null);
-    this.cancel(); this.paused = reading; this.paint();
+    this.cancel(); this.paused = reading;
+    if (!this.panel.hidden) this.paint();
   }
   resume() {
     const reading = this.paused;
@@ -213,21 +277,24 @@ export class ChatNavigation {
   async load(dir, pick = false, keepSelection = false) {
     if (this.loading || this.panel.hidden || !this.chat.identity) return;
     const query = this.mode === 'search' ? this.query.value.trim() : '';
-    if (this.mode === 'search' && !query) { this.paint(); return; }
+    if (!this.showingQuestions && !query) { this.paint(); return; }
     this.cancel();
     if (this.window.move(dir)) { this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]); return; }
     const seq = this.seq, identity = this.chat.identity;
     const ctl = new AbortController(); this.controller = ctl; this.loading = true;
     const reading = this.reading = { dir, pick, keepSelection, context: this.chat.sessionContext(), mode: this.mode, query };
     this.paint();
-    const q = { session: identity.session, ...(this.mode === 'questions' ? { role: 'user' } : { q: query }) };
+    const q = { session: identity.session, ...(this.showingQuestions ? { role: 'user' } : { q: query }) };
     if (dir === 'before') q.before = this.window.start;
     if (dir === 'after') q.after = this.window.end;
     try {
       const page = await this.chat.api.terminalChatNavigation(this.chat.p.id, q, ctl.signal);
       if (ctl.signal.aborted || seq !== this.seq || this.chat.identity !== identity) return;
       if (page.waiting) { this.error = page.waiting; return; }
-      if (JSON.stringify(page.identity) !== this.chat.identityKey) { this.chat.invalidateSession('session'); this.chat.poll(); return; }
+      if (JSON.stringify(page.identity) !== this.chat.identityKey
+        || page.source !== undefined && (page.source || '') !== (this.chat.source || '')) {
+        this.chat.invalidateSession('session'); this.chat.poll(); return;
+      }
       this.window.read(page, dir); this.hasPage = true; this.skipped = page.skipped || 0;
       if (!keepSelection) this.selected = null;
       this.loading = false; this.paint(); if (pick) this.select(dir === 'before' ? this.window.visible.at(-1) : this.window.visible[0]);
@@ -238,11 +305,11 @@ export class ChatNavigation {
     } finally { if (seq === this.seq) { this.loading = false; this.reading = null; this.paint(); } }
   }
   paint() {
-    const items = this.window.visible, questions = this.mode === 'questions';
+    const items = this.window.visible, questions = this.showingQuestions;
     const before = this.window.older, after = this.window.later;
     const idle = !questions && !this.query.value.trim();
     this.status.textContent = this.error || (idle ? '输入文字查找本会话的用户与助手消息' : this.paused ? '读取已暂停，返回后继续' : this.loading ? '正在读取本会话…' : !this.hasPage ? '' :
-      [`本段 ${items.length} 条${questions ? '提问' : '匹配消息'}`, before ? '更早还有结果或未读取内容' : '已到会话开头', after ? '后面还有内容' : '已到当前末尾', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
+      [`${questions ? '提问目录' : '匹配消息'} · ${items.length} 条`, before ? '更早还有内容' : '', after ? '后面还有内容' : '', this.skipped ? `略过 ${this.skipped} 条超大记录` : ''].filter(Boolean).join(' · '));
     this.status.title = this.status.textContent;
     this.status.dataset.error = String(!!this.error);
     const failed = this.failedRead;
@@ -260,7 +327,7 @@ export class ChatNavigation {
     if (key !== this.rowsKey) {
       this.rowsKey = key;
       this.rows.replaceChildren(...[...items].reverse().map(it => h('button.chat-find-result', { type: 'button', dataset: { id: it.id, offset: String(it.offset) }, onclick: () => this.select(it) },
-        h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, questions ? '' : qText)))));
+        questions ? null : h('span.chat-find-role', it.role === 'user' ? '你' : this.chat.agentLabel), h('span', ...markedText(it.text, qText, it.role)))));
     }
     for (const row of this.rows.children) row.setAttribute('aria-current', String(sameItem({ id: row.dataset.id, offset: Number(row.dataset.offset) }, this.selected)));
   }
@@ -293,6 +360,7 @@ export class ChatNavigation {
     const list = this.chat?.list;
     if (!list?.querySelectorAll) return;
     list.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
+    list.querySelectorAll('.chat-math-hit').forEach(el => el.classList.remove('chat-math-hit'));
     const parents = new Set();
     list.querySelectorAll('mark[data-chat-find]').forEach((el) => {
       if (el.parentNode) parents.add(el.parentNode);
@@ -306,13 +374,45 @@ export class ChatNavigation {
     if (!query) return;
     const root = node.querySelector('.sv-text');
     if (!root) return;
+    const qLower = query.toLowerCase();
+    const shouldSkipText = (t) => {
+      for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+        if (cur.hidden) return true;
+        const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+        if (tag === 'svg' || tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'style' || tag === 'script') return true;
+        if (cur.classList?.contains?.('sv-mermaid-diagram')
+          || cur.classList?.contains?.('sv-code-head')
+          || cur.classList?.contains?.('sv-math-block')
+          || cur.classList?.contains?.('sv-math-inline')
+          || cur.classList?.contains?.('sv-math-inline-display')) return true;
+      }
+      return false;
+    };
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
-    while (walker.nextNode()) texts.push(walker.currentNode);
-    for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
+    while (walker.nextNode()) {
+      if (!shouldSkipText(walker.currentNode)) texts.push(walker.currentNode);
+    }
+    for (const text of texts) if (text.nodeValue.toLowerCase().includes(qLower)) {
       const nodes = markedText(text.nodeValue, query);
       for (const el of nodes) if (typeof el !== 'string') el.dataset.chatFind = '';
       text.replaceWith(...nodes);
     }
+    root.querySelectorAll?.('[data-tex]').forEach((el) => {
+      if (String(el.dataset?.tex || '').toLowerCase().includes(qLower)) el.classList.add('chat-math-hit');
+    });
   }
-  dispose() { liveNavs.delete(this); this.cancel(); this.unbindIme(); this.actions?.remove?.(); }
+  dispose() {
+    liveNavs.delete(this);
+    this.unsubRightPanel?.();
+    this.unsubRightPanel = null;
+    this.cancel();
+    this.window.clear();
+    this.rows.replaceChildren();
+    this.retry.replaceChildren();
+    this.selected = null;
+    this.returnFocus = null;
+    this.unbindIme();
+    this.actions?.remove?.();
+    this.el?.remove?.();
+  }
 }

@@ -124,8 +124,9 @@ func (s *Service) handlePutDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t := Target{ID: "apns-" + d.RegistrationID, Name: "Argo iOS", Kind: KindAPNS, Events: append([]string{}, pushEvents...), Enabled: true, Push: &d}
-	err := s.replacePushLocked(id, &t)
+	dones, err := s.replacePushLocked(id, &t)
 	s.mu.Unlock()
+	waitWorkers(dones)
 	if err != nil {
 		writeError(w, 500, "保存手机通知注册失败")
 		return
@@ -144,8 +145,9 @@ func (s *Service) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	err := s.replacePushLocked(id, nil)
+	dones, err := s.replacePushLocked(id, nil)
 	s.mu.Unlock()
+	waitWorkers(dones)
 	if err != nil {
 		writeError(w, 500, "注销手机通知失败")
 		return
@@ -156,7 +158,9 @@ func (s *Service) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 // The caller holds s.mu. Wait for in-flight sends before acknowledging a
 // removal. A new registration gets a new target ID, so even a crash between
 // the config and outbox writes cannot replay the previous token's records.
-func (s *Service) replacePushLocked(device string, replacement *Target) error {
+// Returned done channels belong to stopped workers; callers outside a worker
+// goroutine should wait on them after releasing s.mu.
+func (s *Service) replacePushLocked(device string, replacement *Target) ([]<-chan struct{}, error) {
 	next := s.cfg
 	next.Targets = make([]Target, 0, len(s.cfg.Targets)+1)
 	for _, t := range s.cfg.Targets {
@@ -173,7 +177,7 @@ func (s *Service) replacePushLocked(device string, replacement *Target) error {
 		next.Targets = append(next.Targets, *replacement)
 	}
 	if err := writeConfig(s.opts.ConfigFile, next); err != nil {
-		return err
+		return nil, err
 	}
 	s.cfg = next
 	keep := map[string]bool{}
@@ -182,12 +186,12 @@ func (s *Service) replacePushLocked(device string, replacement *Target) error {
 	}
 	// The config commit already installed replacement. Start its worker even
 	// when history cleanup needs a retry; an idempotent PUT cannot repair it.
-	err := s.droppedTargetsLocked(keep)
+	dones, err := s.droppedTargetsLocked(keep)
 	if replacement != nil {
 		s.runtime[replacement.ID] = &targetRuntime{}
 		s.startWorkerLocked(replacement.ID)
 	}
-	return err
+	return dones, err
 }
 
 func (s *Service) forgetInvalidPush(t Target) error {
@@ -195,7 +199,11 @@ func (s *Service) forgetInvalidPush(t Target) error {
 	defer s.mu.Unlock()
 	for _, current := range s.cfg.Targets {
 		if current.ID == t.ID && samePush(current, t) {
-			return s.replacePushLocked(t.Push.DeviceID, nil)
+			// Called from deliverRecord on the worker's own goroutine: do not
+			// wait on the returned done channels here, or the worker would
+			// deadlock waiting for itself to exit.
+			_, err := s.replacePushLocked(t.Push.DeviceID, nil)
+			return err
 		}
 	}
 	return nil

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -176,29 +177,35 @@ func TestConditionalJSONMultiRangeEarlyWriterFailure(t *testing.T) {
 	wg.Wait()
 }
 
-func TestConditionalJSONOversizedPayloadNotPooled(t *testing.T) {
-	// Not parallel so we inspect conditionalJSONBufPool cleanly without
-	// interference from other subtests in this file.
-	oversized := map[string]string{"blob": strings.Repeat("a", conditionalJSONMaxCap+4096)}
+func TestConditionalJSONLargePayload(t *testing.T) {
+	const size = 1 << 20
+	oversized := map[string]string{"blob": strings.Repeat("a", size+4096)}
 	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
 	rec := httptest.NewRecorder()
 	writeConditionalJSON(rec, req, oversized)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if rec.Body.Len() <= conditionalJSONMaxCap {
-		t.Fatalf("body len = %d, want > %d", rec.Body.Len(), conditionalJSONMaxCap)
+	if rec.Body.Len() <= size {
+		t.Fatalf("body len = %d, want > %d", rec.Body.Len(), size)
 	}
 	wantETag := fmt.Sprintf(`"%x"`, sha256.Sum256(rec.Body.Bytes()))
 	if got := rec.Header().Get("ETag"); got != wantETag {
 		t.Fatalf("ETag = %q, want %q", got, wantETag)
 	}
-	for range 16 {
-		buf := conditionalJSONBufPool.Get().(*bytes.Buffer)
-		if buf.Cap() > conditionalJSONMaxCap {
-			t.Fatalf("oversized buffer leaked into pool: cap=%d > max=%d", buf.Cap(), conditionalJSONMaxCap)
+}
+
+func TestConditionalJSONChunks(t *testing.T) {
+	const body = "[{\"title\":\"a\\nb\"}]\n"
+	w := httptest.NewRecorder()
+	dst := conditionalJSONResponse{w: w, r: httptest.NewRequest(http.MethodGet, "/api/agents", nil)}
+	for chunk := range slices.Chunk([]byte(body), 3) {
+		if n, err := dst.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("wrote %d of %d bytes: %v", n, len(chunk), err)
 		}
-		buf.Reset()
-		conditionalJSONBufPool.Put(buf)
+		clear(chunk) // the encoder may reuse its buffer after each Write
+	}
+	if w.Body.String() != body || w.Header().Get("ETag") != fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(body))) {
+		t.Fatal("split writes must validate the complete JSON including the final newline")
 	}
 }

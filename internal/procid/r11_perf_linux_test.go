@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -36,7 +37,9 @@ func TestStatMetaMatchesStatAndFailsClosed(t *testing.T) {
 	if _, ok := StatMeta(-1); ok {
 		t.Fatal("StatMeta(-1) returned ok=true")
 	}
-	if os.Getuid() != 0 {
+	// In a user-owned PID namespace, PID 1 can have the test's UID.
+	var init syscall.Stat_t
+	if syscall.Stat("/proc/1", &init) == nil && init.Uid != uint32(os.Getuid()) {
 		if got, ok := StatMeta(1); ok || got.Start != "" || got.Name != "" {
 			t.Fatalf("StatMeta(1) leaked another user's process: %+v ok=%v", got, ok)
 		}

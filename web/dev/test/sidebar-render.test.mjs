@@ -1,3 +1,4 @@
+import * as taskModel from '../../js/bgtasks-model.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,6 +8,7 @@ import * as subagents from '../../js/sidebar-subagents-model.js';
 import * as states from '../../js/agentstate.js';
 import * as times from '../../js/time-text.js';
 import * as insight from '../../js/agent-insight-model.js';
+import { repoHintFolders, repoHintText } from '../../js/contexts.js';
 import { HostScopedMap } from '../../js/host-client.js';
 import { workspaceLineage, visibleLineage } from '../../js/workspace-lineage-model.js';
 import { orderedProjects, pinnedItems } from '../../js/project-layout-model.js';
@@ -34,7 +36,7 @@ const noop = () => null;
 
 // The existing DOM fixture and complete production util/sidebar scripts run in
 // one isolated page. Only platform APIs and unrelated views are substituted.
-function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = {}) {
+function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null, deps = {} } = {}) {
   const dom = createDOM(), counts = {}, timers = new Map(), calls = [], removed = [];
   let nextTimer = 0, created = 0, lineageCalls = 0;
   // patchChildren needs DOM equality, attributes and sibling insertion; the
@@ -81,12 +83,11 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
   app.ws = app.workspaces[0];
   const sandbox = { ...dom, ...model, ...subagents, ...states, ...times, ...insight, app, console,
     navigator: { platform: 'Linux' }, localStorage: dom.storage,
-    HostScopedMap: class extends HostScopedMap { constructor() { super(() => 'host'); } },
-    activeHostID: () => 'host', hostFocused: () => true, stampHost: rows => rows,
+    HostScopedMap: class extends HostScopedMap { constructor() { super(() => sandbox.activeHostID()); } },
+    activeHostID: () => 'host', hostFocused: id => sandbox.activeHostID() === id, stampHost: rows => rows,
     hostViews: () => hosts || [{ id: 'host', name: 'Local', kind: 'local', online: true }],
     catalogOf: id => catalogs?.get(id) || null,
     catalogIssue: () => null, authFailed: () => false, stateText: () => '', ageText: () => '',
-    ambiguousProjectNames: () => new Set(),
     workspaceLineage: (list) => { lineageCalls++; return workspaceLineage(list); },
     visibleLineage, orderedProjects, pinnedItems, leadBadge, workerCounts,
     cliIcon, CLI_BRAND_PATHS, statusShape, startClock, cacheSoonText, riskyTip, terminalContinueText, earlyEnd, endReason,
@@ -107,17 +108,16 @@ function page({ workspaces = 4, sessions = 6, hosts = null, catalogs = null } = 
     hasDetails, detailsText, workspaceStatusMark: ws => (ws.status ? dom.document.createElement('span') : null),
     workspaceStatusLabel: st => st,
     planOf: noop, continueChip: noop, scheduledText: noop,
-    initWorkspaceLineage: noop, initBgTasks: noop, awayTip: noop, shortcutOf: () => '',
-    externalSessionsGroup: () => dom.document.createElement('details'),
+    initWorkspaceLineage: noop, initBgTasks: noop, bgTasks: () => [], ...taskModel, awayTip: noop, shortcutOf: () => '',
     apiFor: () => ({ allTerminals: async () => [] }),
-    openFocusPicker: noop,
+    openFocusPicker: noop, repoHintFolders, repoHintText, ...deps,
   };
   const context = vm.createContext(sandbox);
   vm.runInContext(script(read('util.js')) + '\n' + script(statusSource) + '\n' + script(read('sidebar.js')) + `
     this.fixture = {
       init: () => { const node = h('aside'); document.body.append(node); initSidebar(node, { pick: (...args) => calls.push(args) }); },
       render, getTree: () => treeEl, getSearch: () => searchEl, bus,
-      addAgentRowExtra, refreshAgentExtras,
+      addAgentRowExtra, refreshAgentExtras, refreshRepoHints, chooseProjectRepos,
       collapse: id => toggleWorkspace(id), toggleProj: id => toggleProject(id), setQuery: value => { q = value; render(); },
       terminals: rows => agentTerminalCache.set('all', rows),
     };
@@ -138,7 +138,7 @@ test('one session update builds only its workspace, preserving unrelated rows an
   const costs = [];
   for (const workspaces of [4, 32]) {
     const p = page({ workspaces });
-    const unrelated = p.row('term-1-2'), logo = unrelated.querySelector('.logo');
+    const unrelated = p.row('term-1-2'), indicator = unrelated.querySelector('.st');
     unrelated.focus();
     const listeners = unrelated.listeners.get('click').length;
     p.reset();
@@ -147,9 +147,9 @@ test('one session update builds only its workspace, preserving unrelated rows an
     costs.push({ created: p.created, detached: p.removed.length, swapped: p.counts['patch.swapped'] || 0, moved: p.counts['patch.moved'] || 0 });
     assert.equal(p.row('term-1-2'), unrelated);
     assert.equal(p.document.activeElement, unrelated);
-    assert.equal(unrelated.querySelector('.logo'), logo);
+    assert.equal(unrelated.querySelector('.st'), indicator);
     assert.equal(unrelated.listeners.get('click').length, listeners);
-    assert.equal(logo.dataset.cli, 'codex');
+    assert.match(unrelated.getAttribute('aria-label'), /codex/i);
     assert.match(p.row('term-0-0').getAttribute('aria-label'), /等你回答/);
   }
   console.log('sidebar one-session element allocations:', JSON.stringify(costs));
@@ -200,7 +200,7 @@ test('same-titled session replacement retains exact run, terminal, workspace and
   const replaced = p.row('term-0-0');
   assert.notEqual(replaced, first);
   assert.equal(p.row('term-1-0'), unrelated);
-  assert.equal(replaced.querySelector('.logo').dataset.cli, 'claude');
+  assert.match(replaced.getAttribute('aria-label'), /claude/i);
   assert.equal(p.document.activeElement, replaced);
   assert.equal(replaced.dataset.ws, 'w0');
   assert.deepEqual(JSON.parse(replaced._sig), [['w0', 'term-0-0', '', 'replacement']]);
@@ -248,7 +248,7 @@ test('new sessions, workspace details and sparse metadata invalidate only their 
   assert.equal(p.row('term-1-0'), stable);
 });
 
-test('manual CLI observations preserve exact terminal identity and update their logo', async () => {
+test('manual CLI observations preserve exact terminal identity and update their accessible CLI name', async () => {
   const p = page({ workspaces: 2, sessions: 0 });
   await Promise.resolve(); // finish the initial terminal-list observation
   const rows = [0, 1].map(w => ({ id: `manual-${w}`, ws: `w${w}`, alive: true, title: 'Same title',
@@ -259,7 +259,7 @@ test('manual CLI observations preserve exact terminal identity and update their 
   p.terminals(rows); p.render();
   const changed = p.row('manual-0');
   assert.equal(p.row('manual-1'), sibling);
-  assert.equal(changed.querySelector('.logo').dataset.cli, 'claude');
+  assert.match(changed.getAttribute('aria-label'), /claude/i);
   assert.match(changed.getAttribute('aria-label'), /手动启动/);
   changed.click();
   await new Promise(resolve => setImmediate(resolve));
@@ -699,4 +699,54 @@ test('self-notes.js caches parsed notes by raw localStorage string and invalidat
   storageHandler({ key: 'loom.selfNotes' });
   assert.equal(navFns[0]({ run: 'r1', title: 'Agent' })?.label, '留言：from other tab');
   assert.equal(parseCount, 3);
+});
+
+test('delayed repository hints and dismissals belong to the originating host', async () => {
+  let host = 'local';
+  const local = Promise.withResolvers();
+  const p = page({ workspaces: 1, deps: {
+    activeHostID: () => host,
+    hostViews: () => [{ id: host, name: host, online: true }],
+    apiFor: id => ({ browse: () => id === 'local' ? local.promise : { repos: [{ path: '/repo/other' }] } }),
+  } });
+  p.app.projects[0].roots = [{ path: '/repo', kind: 'folder' }];
+  const pending = p.refreshRepoHints();
+  host = 'other';
+  await p.refreshRepoHints();
+  local.resolve({ repos: [{ path: '/repo/local' }] });
+  await pending;
+  const hint = () => p.getTree().querySelector('.project-repo-hint');
+  p.render();
+  assert.equal(hint().getAttribute('title'), '/repo/other');
+  hint().querySelectorAll('button').at(-1).click();
+  assert.equal(hint(), null);
+  host = 'local';
+  p.render();
+  assert.equal(hint().getAttribute('title'), '/repo/local');
+  host = 'other';
+  p.render();
+  assert.equal(hint(), null);
+});
+
+test('a host change during folder selection cannot mix either the write or the existing focus paths', async () => {
+  let host = 'original';
+  const picker = Promise.withResolvers(), calls = [];
+  const p = page({ workspaces: 1, deps: {
+    activeHostID: () => host,
+    hostViews: () => [{ id: host, name: host, online: true }],
+    pickFolder: ({ hostID }) => { calls.push(['pick', hostID]); return picker.promise; },
+    apiFor: id => ({
+      addProjectRoots: async (pid, paths) => { calls.push(['add', id, pid, ...paths]); return { selectedRoots: paths }; },
+      workspaces: async () => [{ id: 'w0', projectId: 'p', roots: [{ path: '/repo' }, { path: '/original' }] }],
+      updateWorkspace: async (ws, { focus }) => calls.push(['focus', id, ws, ...focus]),
+    }),
+    toast: noop, toastError: (_msg, err) => { throw err; },
+  } });
+  const pending = p.chooseProjectRepos({ id: 'p', name: 'same', roots: [{ path: '/repo', kind: 'folder' }] });
+  host = 'other';
+  p.app.workspaces[0].roots = [{ path: '/repo' }, { path: '/foreign' }];
+  picker.resolve(['/repo/new']);
+  await pending;
+  assert.deepEqual(calls, [['pick', 'original'], ['add', 'original', 'p', '/repo/new'],
+    ['focus', 'original', 'w0', '/repo', '/original', '/repo/new']]);
 });

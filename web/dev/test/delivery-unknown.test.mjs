@@ -92,12 +92,12 @@ function chatFixture(deliver, api) {
   const source = read('agent-chat.js').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
   const context = { window: { localStorage: storage }, document: { querySelector: () => true },
     activeHostID: () => 'private-host', cleanText: M.cleanText, loadDrafts: M.loadDrafts, setDraft: M.setDraft,
-    capChatReceipts, chatReceiptStatus, newAttemptID: () => 'private-attempt', LINK_WAIT_MS: 0, h: node };
+    preview: M.preview, capChatReceipts, chatReceiptStatus, newAttemptID: () => 'private-attempt', LINK_WAIT_MS: 0, h: node };
   const AgentChat = vm.runInNewContext(`${source}; setChatDelivery(deliver); AgentChat`, { ...context, deliver });
   const chat = Object.create(AgentChat.prototype);
   Object.assign(chat, { identity, p: { id: 'private-terminal', hostID: 'private-host', ws: 'private-workspace', agent: { run: identity.run } }, api,
     input: { value: body }, sendBtn: { disabled: false }, attachments: [], pending: [], notice: node(),
-    receipts: node(), receiptStatus: node(), receiptCount: node(), receiptList: node(),
+    receipts: node(), receiptStatus: node(), receiptPreview: node(), receiptCount: node(), receiptList: node(),
     saveDraft() {}, renderAttachments() {}, resizeInput() {}, bottom() {}, focus() {}, poll() {},
     syncNodes(parent, items, make) { parent.children = items.map(it => make(it)); } });
   Object.defineProperties(chat, { draftStoreKey: { value: 'private-drafts' }, draftID: { value: 'private-draft' } });

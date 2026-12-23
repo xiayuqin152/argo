@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, flush } from './support/file-browser-fixture.mjs';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 test('plain search state is retired when Markdown enters editable source and saves across mode switches', async t => {
   const f = await fixture({ realPanes: true });
@@ -11,7 +11,7 @@ test('plain search state is retired when Markdown enters editable source and sav
   pane.find.value = 'needle'; pane.render();
   const root = pane.body.querySelector('.file-code');
   assert.equal(pane.body.querySelectorAll('mark').length, 2);
-  pane.edit = new MarkdownEditModel({ text: pane.text, revision: 'r1' });
+  pane.edit = new TextEditModel({ text: pane.text, revision: 'r1' });
   pane.applySourceInput = applySourceInput;
   pane.rich = false; pane.render();
   assert.equal(pane.plainView, null);

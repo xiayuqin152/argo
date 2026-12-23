@@ -10,13 +10,11 @@ public enum Health {
         /// api.md v1.10: features the daemon has; switch on these, not on versions.
         public var capabilities: [String]?
         public var rg: Bool?
-        public var vscode: Bool?
 
-        public init(version: String? = nil, capabilities: [String]? = nil, rg: Bool? = nil, vscode: Bool? = nil) {
+        public init(version: String? = nil, capabilities: [String]? = nil, rg: Bool? = nil) {
             self.version = version
             self.capabilities = capabilities
             self.rg = rg
-            self.vscode = vscode
         }
 
         public func has(_ capability: String) -> Bool { capabilities?.contains(capability) ?? false }
@@ -97,12 +95,12 @@ public enum Health {
         let cancelBox = LoopbackCancelBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let timeoutWork = DispatchWorkItem {
+                let timeoutWork = DispatchWorkItem { [weak cancelBox] in
                     once.resume(continuation, .failure(timeoutFailure))
-                    cancelBox.cancelTask()
+                    cancelBox?.cancelTask()
                 }
                 let task = session.dataTask(with: request) { data, response, error in
-                    timeoutWork.cancel()
+                    cancelBox.finish()
                     if let data, let response {
                         once.resume(continuation, .success((data, response)))
                     } else if (error as? URLError)?.code == .timedOut || (error as NSError?)?.code == NSURLErrorTimedOut {
@@ -184,25 +182,40 @@ final class Once<T>: @unchecked Sendable {
 final class LoopbackCancelBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var finished = false
     private var task: URLSessionDataTask?
     private var timeout: DispatchWorkItem?
 
     func install(task: URLSessionDataTask, timeout: DispatchWorkItem) {
         lock.lock()
-        let alreadyCancelled = cancelled
-        if !alreadyCancelled {
+        let shouldCancel = cancelled
+        let alreadyDone = cancelled || finished
+        if !alreadyDone {
             self.task = task
             self.timeout = timeout
         }
         lock.unlock()
-        if alreadyCancelled {
+        if shouldCancel {
             timeout.cancel()
             task.cancel()
+        } else if alreadyDone {
+            timeout.cancel()
         }
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let w = timeout
+        task = nil
+        timeout = nil
+        lock.unlock()
+        w?.cancel()
     }
 
     func cancelTask() {
         lock.lock()
+        finished = true
         let t = task
         task = nil
         timeout = nil
@@ -213,6 +226,7 @@ final class LoopbackCancelBox: @unchecked Sendable {
     func cancelAll() {
         lock.lock()
         cancelled = true
+        finished = true
         let t = task
         let w = timeout
         task = nil
@@ -337,32 +351,10 @@ public enum NativeBridge {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Persistent status-bar warning that the dev machine's loomd is not the
-    /// one this app carries (S-3/K-10). `nil` clears it. `short` is the bar
-    /// text, `title` the full direction/action sentence, `downgrade` enables
-    /// the page's 「降级…」 entry (K-3). `text` keeps the old A2 page readable.
-    /// One window shows every host, so the warning names the host it is about
-    /// and the page keeps one per host (`links[hostID].mismatch`).
-    public static func loomdMismatch(_ notice: LoomdMismatchNotice?, hostID: UUID) -> String {
-        var fields: [String: Any] = [
-            "type": "loomdMismatch", "hostID": hostID.uuidString.lowercased(),
-            "text": NSNull(), "short": NSNull(), "title": NSNull(), "downgrade": false, "replace": false,
-        ]
-        if let notice {
-            fields["text"] = notice.short; fields["short"] = notice.short
-            fields["title"] = notice.title; fields["downgrade"] = notice.isDowngrade; fields["replace"] = notice.isReplace
-        }
-        return script(object(fields))
-    }
-
     /// FT45-03: the 「等 Agent 都空闲时提醒我」 reminder fired; the page shows
     /// `message` once as a toast.
     public static func appUpdateIdle(_ message: String) -> String {
-        let fields: [String: Any] = ["type": "appUpdateIdle", "message": message]
-        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else {
-            return script(#"{"type":"appUpdateIdle","message":""}"#)
-        }
-        return script(object(fields))
+        script(object(["type": "appUpdateIdle", "message": message]))
     }
 
     /// Whether this window is the key window. The page treats it like
@@ -479,8 +471,6 @@ public enum NativeBridge {
         if(m.type==="connection"){var l=n.links=n.links||{};var c=l[m.hostID]=l[m.hostID]||{};\
         c.connection=m.state;c.attempt=m.attempt;c.max=m.max;c.exhausted=m.exhausted;c.message=m.message;}\
         if(m.type==="rtt"){var k=n.links=n.links||{};var r=k[m.hostID]=k[m.hostID]||{};r.rtt=m.ms;}\
-        if(m.type==="loomdMismatch"){var q=n.links=n.links||{};var d=q[m.hostID]=q[m.hostID]||{};\
-        d.mismatch=m.short;d.mismatchTitle=m.title;d.mismatchDowngrade=!!m.downgrade;d.mismatchReplace=!!m.replace;}\
         if(m.type==="hosts")n.hosts=m.hosts;\
         if(m.type==="hostResources"){n.hostResources=m.hosts;n.localResources=m.local;}\
         if(m.type==="browserCookies"){var b=n.browserCookies=n.browserCookies||{};b[m.hostID]={allowThirdParty:m.allowThirdParty,status:m.status};}\

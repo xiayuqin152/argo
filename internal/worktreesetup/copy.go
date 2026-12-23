@@ -21,6 +21,17 @@ type copyResult struct {
 	Detail string
 }
 
+// hasGitComponent reports whether rel contains an exact ".git" path segment.
+// Unrelated dot-git-prefixed names such as ".gitignore" or ".github" return false.
+func hasGitComponent(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 // globPaths expands pattern relative to root. It supports the filepath.Match
 // syntax segment by segment and a "**" segment that matches any number of
 // directories. Absolute patterns and paths escaping root are refused.
@@ -35,6 +46,9 @@ func globPaths(root, pattern string) ([]string, error) {
 	clean := path.Clean(norm)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return nil, fmt.Errorf("复制路径不能离开仓库根：%s", pattern)
+	}
+	if hasGitComponent(clean) {
+		return nil, fmt.Errorf("复制路径不能包含 .git：%s", pattern)
 	}
 	parts := strings.Split(clean, "/")
 	var out []string
@@ -57,6 +71,9 @@ func globPaths(root, pattern string) ([]string, error) {
 				}
 			}
 			for _, e := range entries {
+				if e.Name() == ".git" {
+					continue
+				}
 				full := filepath.Join(dir, e.Name())
 				if last && !e.IsDir() {
 					out = append(out, full)
@@ -89,6 +106,9 @@ func globPaths(root, pattern string) ([]string, error) {
 			return nil
 		}
 		for _, e := range entries {
+			if e.Name() == ".git" {
+				continue
+			}
 			ok, err := path.Match(part, e.Name())
 			if err != nil || !ok {
 				continue
@@ -202,6 +222,11 @@ func copyWorktreeFilesContext(ctx context.Context, repoMain, worktree string, cf
 			}
 			if info.IsDir() {
 				relDir, relErr := filepath.Rel(realRoot, src)
+				if relErr == nil && hasGitComponent(relDir) {
+					r := copyResult{Path: relDir, Action: "outside", Detail: "不能复制 .git 元数据"}
+					results = append(results, r)
+					return results, fmt.Errorf("复制 %s 失败：不能复制 .git 元数据", relDir)
+				}
 				var trackedSet map[string]bool
 				if relErr == nil && relDir != ".." && !strings.HasPrefix(relDir, ".."+string(filepath.Separator)) {
 					trackedSet, err = trackedFilesUnder(ctx, realRoot, relDir)
@@ -218,6 +243,12 @@ func copyWorktreeFilesContext(ctx context.Context, repoMain, worktree string, cf
 						return cerr
 					}
 					if p == src {
+						return nil
+					}
+					if d.Name() == ".git" {
+						if d.IsDir() {
+							return filepath.SkipDir
+						}
 						return nil
 					}
 					if d.IsDir() && d.Type()&os.ModeSymlink == 0 {
@@ -248,6 +279,10 @@ func resolveCopySource(realRoot, src string) (rel, realSrc string, info os.FileI
 		result = copyResult{Path: src, Action: "outside", Detail: "不在主 checkout 内"}
 		return rel, "", nil, result, fmt.Errorf("复制 %s 失败：不在主 checkout 内", src)
 	}
+	if hasGitComponent(rel) {
+		result = copyResult{Path: rel, Action: "outside", Detail: "不能复制 .git 元数据"}
+		return rel, "", nil, result, fmt.Errorf("复制 %s 失败：不能复制 .git 元数据", rel)
+	}
 	// Resolve symlinks before the containment check: a link pointing outside
 	// must never be dereferenced out of the user's checkout.
 	realSrc, err = filepath.EvalSymlinks(src)
@@ -258,6 +293,10 @@ func resolveCopySource(realRoot, src string) (rel, realSrc string, info os.FileI
 	if realSrc != realRoot && !strings.HasPrefix(realSrc, realRoot+string(filepath.Separator)) {
 		result = copyResult{Path: rel, Action: "outside", Detail: "符号链接指向主 checkout 之外"}
 		return rel, "", nil, result, fmt.Errorf("复制 %s 失败：符号链接指向主 checkout 之外", rel)
+	}
+	if realRel, relErr := filepath.Rel(realRoot, realSrc); relErr == nil && hasGitComponent(realRel) {
+		result = copyResult{Path: rel, Action: "outside", Detail: "符号链接指向 .git 元数据"}
+		return rel, "", nil, result, fmt.Errorf("复制 %s 失败：符号链接指向 .git 元数据", rel)
 	}
 	info, err = os.Stat(realSrc)
 	if err != nil {

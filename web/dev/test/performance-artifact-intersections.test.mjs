@@ -24,12 +24,12 @@ for (const remote of [false, true]) test(`published ${remote ? 'remote list' : '
   f.state.member = async () => detail;
   f.memberSnapshots.prepareAgentMembers([f.card]);
   const members = f.card.members, counts = f.memberSnapshots.workerCounts(f.card);
-  const p = f.createPane({ teamLayout: remote ? 'list' : 'board', memberId: member.id });
+  const p = f.createPane({ memberId: member.id });
   t.after(() => p.dispose());
   await settle(); await settle();
   assert.equal(p.member.data, detail);
   const content = p.body.querySelector('[data-key="member-content"]');
-  const selection = p.body.querySelector('.team-selection');
+  const selection = p.body;
   assert.ok(content);
   assert.match(content.querySelector('.tc-attention').textContent, /未确认 2/);
   p.renderSummary();
@@ -37,7 +37,7 @@ for (const remote of [false, true]) test(`published ${remote ? 'remote list' : '
   f.dispatch(reportButton(f, p.body, member.task.id), 'click');
   assert.deepEqual(previews(f), [{ path: `${workdir}/research/旧报告.md`, hostID, ws }]);
 
-  p.el.offsetParent = null; p.refit();
+  f.context.document.hidden = true;
   let nodes = 0;
   for (const method of ['createElement', 'createElementNS']) {
     const original = f.context.document[method];
@@ -58,9 +58,9 @@ for (const remote of [false, true]) test(`published ${remote ? 'remote list' : '
 
   const relative = 'research/更新 结果.md';
   detail = { ...detail, task: { ...detail.task, reportFile: relative, artifacts: [{ path: relative, label: 'artifact-label' }] } };
-  p.el.offsetParent = {}; p.refit(); await settle(); await settle();
+  f.context.document.hidden = false; p.ensureOpen(); await settle(); await settle();
   assert.equal(p.selected, member.id); assert.equal(p.member.data, detail);
-  assert.ok(p.body.querySelector('.team-selection') === selection, 'the workspace selection container survives reveal');
+  assert.ok(p.body === selection, 'the workspace selection container survives reveal');
   const refreshedContent = p.body.querySelector('[data-key="member-content"]');
   assert.ok(refreshedContent !== content, 'a changed 200 detail replaces its body under the existing contract');
   assert.equal(refreshedContent._member.data, detail);
