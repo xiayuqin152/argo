@@ -243,7 +243,7 @@ function inlineNodes(nodes, options) {
     const labelPath = file ? (file.path || file.relPath || '') : '';
     return file ? h('a.chat-source-link', { href: '#', title: `${labelPath}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children) : null;
   };
-  return nodes.map((n) => {
+  return nodes.map((n, idx) => {
     switch (n.type) {
       case 'code': {
         const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
@@ -280,7 +280,12 @@ function inlineNodes(nodes, options) {
         if (n.relative) return local(n.href, children, true) || h('span', { title: n.href }, ...children);
         return makeExternalLink(n.href, children, options);
       }
-      default: return document.createTextNode(n.text);
+      default: {
+        let txt = n.text;
+        if (idx > 0 && nodes[idx - 1]?.type === 'math' && nodes[idx - 1].display && txt.startsWith('\n')) txt = txt.slice(1);
+        if (idx + 1 < nodes.length && nodes[idx + 1]?.type === 'math' && nodes[idx + 1].display && txt.endsWith('\n')) txt = txt.slice(0, -1);
+        return document.createTextNode(txt);
+      }
     }
   });
 }

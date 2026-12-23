@@ -1,19 +1,20 @@
 import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode } from '../vendor/rich-markdown/rich-markdown.mjs';
 import { katex } from '../vendor/rich-markdown/katex.mjs';
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
-import { bus, h } from './util.js';
+import { asset, bus, ensureStylesheet, h } from './util.js';
 import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
-import { buildMathMLDOM, parseAndSanitizeMathML, sanitizeMathSource } from './chat-math-model.js';
+import { buildKaTeXDOM, parseAndSanitizeKaTeXHTML, sanitizeMathSource } from './chat-math-model.js';
 
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
 function mathPreview(el, text, displayMode) {
   const clean = sanitizeMathSource(text);
   if (!clean.trim()) { el.replaceChildren(); return; }
+  ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
   try {
     const markup = katex.renderToString(clean, {
-      output: 'mathml',
+      output: 'html',
       displayMode: !!displayMode,
       throwOnError: true,
       trust: false,
@@ -21,8 +22,8 @@ function mathPreview(el, text, displayMode) {
       maxExpand: 200,
       maxSize: 20,
     });
-    const tree = parseAndSanitizeMathML(markup, { display: !!displayMode });
-    const node = tree && buildMathMLDOM(tree);
+    const tree = parseAndSanitizeKaTeXHTML(markup);
+    const node = tree && buildKaTeXDOM(tree);
     if (node) { el.replaceChildren(node); return; }
   } catch { /* fall through to safe text fallback */ }
   el.textContent = clean;

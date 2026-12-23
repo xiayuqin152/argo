@@ -334,7 +334,7 @@ update this table, keep the LICENSE files.
 `rich-markdown/rich-markdown.mjs` is a single ESM bundle, built under `/tmp`
 using esbuild 0.28.2. The frontend still uses native ESM and needs no build step.
 It is loaded when a Markdown file is opened. All runtime dependencies are local;
-KaTeX emits native MathML (no font/CDN requests). The Markdown editor reuses
+KaTeX renders Computer Modern math using local WOFF2 fonts and `katex.css` (no CDN requests). The Markdown editor reuses
 `vscode-ext/loom-bridge/mermaid.min.js` (11.12.1, MIT) through
 `/api/files/mermaid.js`, without embedding another copy.
 
@@ -359,6 +359,8 @@ KaTeX emits native MathML (no font/CDN requests). The Markdown editor reuses
 Bundles:
 - `rich-markdown/rich-markdown.mjs`: 410451 bytes (126128 bytes gzip), SHA-256 `125c3b9469fed667e48a85c38dc717e6ef3a426410e46c37b464dc2e64d2567c`
 - `rich-markdown/katex.mjs`: 268166 bytes (76805 bytes gzip), SHA-256 `74eee47e9df07fca227d17395c9923904b78d23d7e61945475e2b2864bff82a4`
+- `rich-markdown/katex.css`: 23099 bytes (3384 bytes gzip), SHA-256 `544349468a81653d3584c5864e23ccb704a93201e53f687a933c4a35ea7c72ea`
+- `rich-markdown/fonts/*.woff2`: 20 Computer Modern WOFF2 font files (259792 bytes total) from `katex@0.19.1`
 - `rich-markdown/diff3.mjs`: 2718 bytes (1153 bytes gzip), SHA-256 `30706ff861602a4337148b7bf9ab077b54827351ac97cfd5200c89b0179f7d23`
 
 `rich-markdown/LICENSES.txt` includes the licenses of all 70 bundled packages.

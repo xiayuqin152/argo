@@ -2306,7 +2306,7 @@ input.num { width: 64px; height: 28px; border-radius: var(--radius-md); border: 
   /* Orca motion-reduce:border-t-yellow-500: without the spin the ring is whole. */
   .st.active::before { border-top-color: var(--agent-working); }
   /* Keep the non-moving opacity hold so animationend resets data-copied without JS timers. */
-  .chat-copy[data-copied="true"], .sv-copy[data-copied="true"], .sv-table-copy[data-copied="true"], .sv-math-copy[data-copied="true"], .sv-math-inline[data-copied="true"], .sv-math-inline-display[data-copied="true"] { animation: chat-copy-hold 1.5s linear 1 !important; }
+  .chat-copy[data-copied="true"], .sv-copy[data-copied="true"], .sv-table-copy[data-copied="true"], .sv-math-block[data-copied="true"], .sv-math-inline[data-copied="true"], .sv-math-inline-display[data-copied="true"] { animation: chat-copy-hold 1.5s linear 1 !important; }
 }
 
 /* ---------- v1.10 (web misc): agent states, unread, link state, tasks ---------- */
@@ -3109,36 +3109,61 @@ body.tab-drag iframe { pointer-events: none; }
 .term-edits > button[aria-expanded="true"] { background: color-mix(in srgb, currentColor 12%, transparent); }
 .term-edits > button:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
 
-/* Shared LaTeX / MathML formula styles across AgentChat, SessionPane, FilePreview,
+/* Shared LaTeX / KaTeX formula styles across AgentChat, SessionPane, FilePreview,
    WorkspaceNotes, Consult, and AgentAnswer. */
 math annotation,
 math annotation-xml {
   display: none !important;
 }
-.sv-math-block {
+.sv-math-block,
+.sv-math-inline-display {
   position: relative;
-  margin: 10px 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--foreground) 2.5%, var(--card));
+  display: block;
+  margin: 8px 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--foreground);
   white-space: normal;
+  line-height: normal;
+}
+.sv-text :is(ul, ol):not(.sv-task-list) .sv-math-inline-display:not(:first-child),
+.file-markdown :is(ul, ol) .sv-math-inline-display:not(:first-child),
+.md :is(ul, ol) .sv-math-inline-display:not(:first-child),
+.ws-notes-md :is(ul, ol) .sv-math-inline-display:not(:first-child) {
+  margin-left: -20px;
+}
+.sv-math-block[data-copy-math],
+.sv-math-inline-display[data-copy-math] {
+  cursor: pointer;
+  transition: background-color .14s ease;
+}
+.sv-math-block[data-copy-math]:hover,
+.sv-math-inline-display[data-copy-math]:hover {
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
 }
 .sv-math-scroll {
   display: flex;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  padding: 12px 36px 12px 14px;
+  padding: 10px 32px;
   white-space: normal;
   line-height: normal;
 }
 .sv-math-scroll > * {
   margin-inline: auto;
 }
-.sv-math-scroll > math {
-  font-size: var(--fs-lg);
+.sv-math-scroll .katex-display {
+  margin-block: 0;
+  margin-inline: auto;
+}
+.sv-math-block .katex,
+.sv-math-inline .katex,
+.sv-math-inline-display .katex,
+.rmd-block-preview .katex,
+.rmd-inline-math .katex {
+  color: inherit;
 }
 .sv-math-block.sv-math-streaming > pre.sv-math-raw {
   margin: 0;
@@ -3164,33 +3189,6 @@ math annotation-xml {
 .sv-math-inline[data-copy-math]:hover {
   background: color-mix(in srgb, var(--foreground) 8%, transparent);
 }
-.sv-math-inline-display {
-  display: flex;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  margin: 8px 0;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--foreground) 2.5%, var(--card));
-  color: var(--foreground);
-  white-space: normal;
-  line-height: normal;
-}
-.sv-math-inline-display > * {
-  margin-inline: auto;
-}
-.sv-math-inline-display > math {
-  font-size: var(--fs-lg);
-}
-.sv-math-inline-display[data-copy-math] {
-  cursor: pointer;
-  transition: border-color .14s ease, background-color .14s ease;
-}
-.sv-math-inline-display[data-copy-math]:hover {
-  border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
-}
 :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display) :is(code.sv-math-pending, code.sv-math-fallback),
 .sv-text :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display) :is(code.sv-math-pending, code.sv-math-fallback),
 .file-markdown :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display) :is(code.sv-math-pending, code.sv-math-fallback),
@@ -3206,50 +3204,52 @@ math annotation-xml {
   text-decoration: underline wavy var(--muted-foreground);
   text-underline-offset: 3px;
 }
-.sv-math-copy {
+.sv-math-copy-hint {
   position: absolute;
   top: 5px;
   right: 5px;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   display: grid;
   place-items: center;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--card) 88%, transparent);
   color: var(--muted-foreground);
   opacity: 0;
-  transition: opacity .14s ease, background-color .14s ease, color .14s ease;
+  pointer-events: none;
+  transition: opacity .14s ease, color .14s ease, background-color .14s ease;
 }
-.sv-math-copy > svg.i {
-  width: 13px;
-  height: 13px;
+.sv-math-copy-hint > svg.i {
+  width: 12px;
+  height: 12px;
   grid-area: 1 / 1;
   transition: opacity .15s ease, transform .15s ease;
 }
-.sv-math-copy > .copied-glyph {
+.sv-math-copy-hint > .copied-glyph {
   opacity: 0;
   transform: scale(.72);
 }
-.sv-math-copy:hover {
-  color: var(--foreground);
-  background: var(--secondary);
-}
-.sv-math-block:hover .sv-math-copy,
-.sv-math-block:focus-within .sv-math-copy,
-.sv-math-copy[data-copied="true"] {
+:is(.sv-math-block, .sv-math-inline-display):hover > .sv-math-copy-hint,
+:is(.sv-math-block, .sv-math-inline-display)[data-copied="true"] > .sv-math-copy-hint {
   opacity: 1;
 }
-.sv-math-copy[data-copied="true"] > .copy-glyph {
+:is(.sv-math-block, .sv-math-inline-display)[data-copied="true"] > .sv-math-copy-hint > .copy-glyph {
   opacity: 0;
   transform: scale(.72);
 }
-.sv-math-copy[data-copied="true"] > .copied-glyph {
+:is(.sv-math-block, .sv-math-inline-display)[data-copied="true"] > .sv-math-copy-hint > .copied-glyph {
   opacity: 1;
   transform: scale(1);
 }
-.sv-math-copy[data-copied="true"],
-.sv-math-inline[data-copied="true"],
+:is(.sv-math-block, .sv-math-inline-display)[data-copied="true"] > .sv-math-copy-hint {
+  color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 12%, var(--card));
+}
+.sv-math-block[data-copied="true"],
 .sv-math-inline-display[data-copied="true"] {
+  animation: chat-copy-hold 1.5s linear 1;
+}
+.sv-math-inline[data-copied="true"] {
   color: var(--status-ok);
   background: color-mix(in srgb, var(--status-ok) 12%, var(--card));
   animation: chat-copy-hold 1.5s linear 1;

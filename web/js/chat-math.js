@@ -1,11 +1,12 @@
 // Acyclic UI leaf for LaTeX formula rendering across AgentChat, SessionPane,
 // FilePreview, WorkspaceNotes, Consult, and AgentAnswer. Lazily loads the
-// already-vendored KaTeX 0.19.1 bundle on first formula encounter, sanitizes
-// output into pure presentation MathML via createElementNS (zero innerHTML),
-// and renders synchronously from an LRU cache thereafter.
-import { h, icon } from './util.js';
+// vendored KaTeX 0.19.1 bundle + Computer Modern WOFF2 stylesheet on first
+// formula encounter, sanitizes output through a strict span/svg/path/line
+// allowlist via createElement / createElementNS (zero innerHTML), and renders
+// synchronously from an LRU cache thereafter.
+import { asset, ensureStylesheet, h, icon } from './util.js';
 import { copyText } from './clipboard.js';
-import { buildMathMLDOM, isDocumentLevelLaTeX, isMathLanguage, parseAndSanitizeMathML, sanitizeMathSource, stripOuterMathDelimiters } from './chat-math-model.js';
+import { buildKaTeXDOM, isDocumentLevelLaTeX, isMathLanguage, parseAndSanitizeKaTeXHTML, sanitizeMathSource, stripOuterMathDelimiters } from './chat-math-model.js';
 
 const MATH_CACHE_MAX = 512;
 const mathCache = new Map(); // "${display ? 1 : 0}\0${cleanTex}" -> { ok: true, tree } | { ok: false, error }
@@ -23,11 +24,48 @@ export function setKatexForTesting(katexInstance) {
   mathCache.clear();
 }
 
+function ensureKatexStylesheetLoaded() {
+  if (typeof document === 'undefined' || !document.head || typeof ensureStylesheet !== 'function' || typeof asset !== 'function') {
+    return Promise.resolve();
+  }
+  const existing = document.querySelector?.('link[data-loom="katex"]');
+  if (existing?.dataset?.failed === 'true') existing.remove?.();
+  const link = ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
+  if (!link || link.sheet || link.dataset?.loaded === 'true') return Promise.resolve();
+  const isRealLink = typeof HTMLLinkElement === 'function' && link instanceof HTMLLinkElement;
+  if (!isRealLink || typeof link.addEventListener !== 'function') return Promise.resolve();
+  if (!link._katexWait) {
+    link._katexWait = new Promise((resolve) => {
+      const onLoad = () => {
+        if (link.dataset) link.dataset.loaded = 'true';
+        cleanup();
+        resolve();
+      };
+      const onError = () => {
+        if (link.dataset) link.dataset.failed = 'true';
+        link.remove?.();
+        cleanup();
+        resolve();
+      };
+      const cleanup = () => {
+        link.removeEventListener('load', onLoad);
+        link.removeEventListener('error', onError);
+      };
+      link.addEventListener('load', onLoad, { once: true });
+      link.addEventListener('error', onError, { once: true });
+    });
+  }
+  return link._katexWait;
+}
+
 export function loadKatexLibrary() {
   if (katexSync) return Promise.resolve(katexSync);
   if (!katexLoadPromise) {
-    const p = import('../vendor/rich-markdown/katex.mjs')
-      .then((mod) => {
+    const p = Promise.all([
+      import('../vendor/rich-markdown/katex.mjs'),
+      ensureKatexStylesheetLoaded(),
+    ])
+      .then(([mod]) => {
         const lib = mod?.katex || mod?.default?.katex || null;
         if (!lib || typeof lib.renderToString !== 'function') {
           throw new Error('KaTeX 组件未就绪');
@@ -36,10 +74,8 @@ export function loadKatexLibrary() {
         flushPendingHydrations();
         return lib;
       })
-      .catch((err) => {
+      .catch(() => {
         if (katexLoadPromise === p) katexLoadPromise = null;
-        // Drop queued hydrations on load failure (e.g. VM sandboxes without dynamic import)
-        // so placeholders stay readable raw TeX without retaining detached nodes.
         pendingHydrations.clear();
         return null;
       });
@@ -75,7 +111,7 @@ export function compileMathTree(rawTex, display = false) {
   let result;
   try {
     const markup = katexSync.renderToString(clean, {
-      output: 'mathml',
+      output: 'html',
       displayMode: !!display,
       throwOnError: true,
       trust: false,
@@ -83,8 +119,8 @@ export function compileMathTree(rawTex, display = false) {
       maxExpand: 200,
       maxSize: 20,
     });
-    const tree = parseAndSanitizeMathML(markup, { display: !!display });
-    result = tree ? { ok: true, tree } : { ok: false, error: '公式 MathML 校验未通过' };
+    const tree = parseAndSanitizeKaTeXHTML(markup);
+    result = tree ? { ok: true, tree } : { ok: false, error: '公式排版校验未通过' };
   } catch (err) {
     const msg = String(err?.message || err || '公式语法错误').replace(/^KaTeX parse error:\s*/i, '');
     result = { ok: false, error: msg };
@@ -126,11 +162,26 @@ function hasActiveSelection() {
   return !!(sel && !sel.isCollapsed && String(sel.toString?.() || '').trim());
 }
 
+function handleMathClipboardCopy(e, wrapper, rawTex, display) {
+  if (!e?.clipboardData || typeof document === 'undefined' || typeof document.getSelection !== 'function') return;
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount !== 1) return;
+  const range = sel.getRangeAt(0);
+  // Only intercept when selection lies entirely inside this single formula wrapper.
+  if (wrapper?.contains?.(range.startContainer) && wrapper?.contains?.(range.endContainer)) {
+    e.preventDefault?.();
+    e.clipboardData.setData('text/plain', display ? `$$${rawTex}$$` : `$${rawTex}$`);
+  }
+}
+
 function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock = null } = {}) {
+  if (typeof document !== 'undefined' && document.head && typeof ensureStylesheet === 'function' && typeof asset === 'function') {
+    ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
+  }
   const compiled = compileMathTree(rawTex, display);
   if (!compiled) return false;
   if (compiled.ok) {
-    const mathEl = buildMathMLDOM(compiled.tree);
+    const mathEl = buildKaTeXDOM(compiled.tree);
     if (mathEl) {
       delete wrapper.dataset.mathError;
       if (wrapper._defaultTitle !== undefined) {
@@ -161,7 +212,6 @@ function flushPendingHydrations() {
   const batch = [...pendingHydrations];
   pendingHydrations.clear();
 
-  // Measure connected scrollers beforehand so reading-history scroll position stays anchored.
   const scrollerStates = new Map();
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
@@ -177,7 +227,6 @@ function flushPendingHydrations() {
       let anchorTop = 0;
       if (!stuck && typeof scroller.getBoundingClientRect === 'function') {
         const sTop = scroller.getBoundingClientRect().top;
-        // Pick leaf-level message/process blocks (never outer .chat-turn which shadows inner messages).
         const candidates = scroller.querySelectorAll?.('.sv-msg, .chat-process') || [];
         for (const c of candidates) {
           if (typeof c.getBoundingClientRect !== 'function') continue;
@@ -205,7 +254,6 @@ function flushPendingHydrations() {
       const delta = st.anchor.getBoundingClientRect().top - st.anchorTop;
       if (delta) scroller.scrollTop += delta;
     } else if (st.stuck && typeof CustomEvent === 'function') {
-      // AgentChat listens for bubbling 'chat-image-settle' on .chat-list (a child of .chat-scroll).
       const target = (st.settleTarget?.isConnected && st.settleTarget) || scroller.querySelector?.('.chat-list') || scroller;
       if (typeof target.dispatchEvent === 'function') {
         target.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
@@ -226,6 +274,12 @@ function enqueueHydration(entry) {
   void loadKatexLibrary();
 }
 
+function makeCopyHintGlyph() {
+  return h('span.sv-math-copy-hint', { 'aria-hidden': 'true' },
+    icon('copy', 'copy-glyph'),
+    icon('check', 'copied-glyph'));
+}
+
 export function renderMathBlockNode(tex, { unclosed = false, copyValue = defaultCopyValue, flashMdCopied = defaultFlashCopied, fallbackAsCodeBlock = null } = {}) {
   const raw = String(tex ?? '');
   if (unclosed) {
@@ -233,17 +287,21 @@ export function renderMathBlockNode(tex, { unclosed = false, copyValue = default
       h('pre.sv-math-raw', raw));
   }
   const slot = h('div.sv-math-scroll');
-  const copyBtn = h('button.icon-btn.sv-math-copy', {
-    type: 'button',
-    title: '复制 LaTeX 公式',
-    'aria-label': '复制公式',
+  const defaultTitle = '点击复制 LaTeX 公式';
+  const wrapper = h('div.sv-math-block', {
+    role: 'math',
+    'aria-label': raw,
+    title: defaultTitle,
+    dataset: { tex: raw, copyMath: '' },
+    oncopy: (e) => handleMathClipboardCopy(e, wrapper, raw, true),
     onclick: (e) => {
-      e?.stopPropagation?.();
-      Promise.resolve(copyValue(raw, '已复制公式')).then((ok) => { if (ok !== false) flashMdCopied(copyBtn); });
+      if (e && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return;
+      if (wrapper.closest?.('a, button')) return;
+      if (hasActiveSelection()) return;
+      Promise.resolve(copyValue(raw, '已复制公式')).then((ok) => { if (ok !== false) flashMdCopied(wrapper); });
     },
-  }, icon('copy', 'copy-glyph'), icon('check', 'copied-glyph'));
-  const wrapper = h('div.sv-math-block', { dataset: { tex: raw } }, slot, copyBtn);
-  wrapper._defaultTitle = '';
+  }, slot, makeCopyHintGlyph());
+  wrapper._defaultTitle = defaultTitle;
 
   if (katexSync) {
     populateMathSlot(slot, wrapper, raw, true, { fallbackAsCodeBlock });
@@ -259,8 +317,11 @@ export function renderMathInlineNode(tex, { display = false, inLink = false, cop
   const cls = display ? 'span.sv-math-inline-display' : 'span.sv-math-inline';
   const defaultTitle = inLink ? '' : '点击复制 LaTeX 公式';
   const attrs = {
+    role: 'math',
+    'aria-label': raw,
     dataset: inLink ? { tex: raw } : { tex: raw, copyMath: '' },
     ...(defaultTitle ? { title: defaultTitle } : {}),
+    oncopy: (e) => handleMathClipboardCopy(e, wrapper, raw, display),
   };
   if (!inLink) {
     attrs.onclick = (e) => {
@@ -270,22 +331,22 @@ export function renderMathInlineNode(tex, { display = false, inLink = false, cop
       Promise.resolve(copyValue(raw, '已复制公式')).then((ok) => { if (ok !== false) flashMdCopied(wrapper); });
     };
   }
-  const wrapper = h(cls, attrs);
+  const slot = display ? h('span.sv-math-scroll') : null;
+  const wrapper = display
+    ? h(cls, attrs, slot, inLink ? null : makeCopyHintGlyph())
+    : h(cls, attrs);
   wrapper._defaultTitle = defaultTitle;
+  const targetSlot = slot || wrapper;
 
   if (katexSync) {
-    populateMathSlot(wrapper, wrapper, raw, display);
+    populateMathSlot(targetSlot, wrapper, raw, display);
   } else {
-    wrapper.append(h('code.sv-math-pending', raw));
-    enqueueHydration({ slot: wrapper, wrapper, rawTex: raw, display });
+    targetSlot.append(h('code.sv-math-pending', raw));
+    enqueueHydration({ slot: targetSlot, wrapper, rawTex: raw, display });
   }
   return wrapper;
 }
 
-// Attempt to render a fenced ```math / ```latex / ```tex block as display math.
-// Returns null when the block is not a math fence, is still streaming unclosed,
-// is a full LaTeX document (\documentclass, \begin{document}, etc.), or fails
-// KaTeX compilation on a ```latex/```tex block (so caller renders codeBlock).
 export function tryRenderFencedMathBlock(block, { copyValue, flashMdCopied, buildFallbackCodeBlock } = {}) {
   const lang = String(block?.lang || '').trim().toLowerCase();
   if (!isMathLanguage(lang)) return null;

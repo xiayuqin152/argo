@@ -23,6 +23,8 @@ func TestWebEmbeddedFilesAreReleaseAssets(t *testing.T) {
 		"web/vendor/code-editor/LICENSES.txt",
 		"web/vendor/rich-markdown/rich-markdown.mjs",
 		"web/vendor/rich-markdown/katex.mjs",
+		"web/vendor/rich-markdown/katex.css",
+		"web/vendor/rich-markdown/fonts/KaTeX_Main-Regular.woff2",
 		"web/vendor/rich-markdown/diff3.mjs",
 		"web/vendor/rich-markdown/LICENSES.txt",
 	}

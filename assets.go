@@ -10,5 +10,5 @@ import "embed"
 //go:embed web/index.html web/favicon.svg web/css web/js web/docs
 //go:embed web/vendor/VERSIONS.md web/vendor/fonts web/vendor/icons web/vendor/terminal-themes web/vendor/xterm
 //go:embed web/vendor/code-editor/dist web/vendor/code-editor/LICENSES.txt
-//go:embed web/vendor/rich-markdown/diff3.mjs web/vendor/rich-markdown/katex.mjs web/vendor/rich-markdown/rich-markdown.mjs web/vendor/rich-markdown/LICENSES.txt
+//go:embed web/vendor/rich-markdown/diff3.mjs web/vendor/rich-markdown/katex.mjs web/vendor/rich-markdown/katex.css web/vendor/rich-markdown/fonts web/vendor/rich-markdown/rich-markdown.mjs web/vendor/rich-markdown/LICENSES.txt
 var Web embed.FS

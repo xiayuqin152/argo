@@ -465,8 +465,11 @@ function markTerms(root, terms) {
     if (at < node.data.length) frag.append(node.data.slice(at));
     node.replaceWith(frag);
   }
-  root.querySelectorAll?.('[data-tex]').forEach((el) => {
-    const tex = String(el.dataset?.tex || '').toLowerCase();
-    if (tex && terms.some((t) => tex.includes(String(t || '').toLowerCase()))) el.classList.add('chat-math-hit');
-  });
+  const cleanTerms = terms.map((t) => String(t || '').toLowerCase()).filter(Boolean);
+  if (cleanTerms.length) {
+    root.querySelectorAll?.('[data-tex]').forEach((el) => {
+      const tex = String(el.dataset?.tex || '').toLowerCase();
+      if (tex && cleanTerms.some((t) => tex.includes(t))) el.classList.add('chat-math-hit');
+    });
+  }
 }

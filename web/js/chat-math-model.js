@@ -2,6 +2,7 @@
 // presentation-MathML parser + allowlist sanitizer (zero innerHTML, zero raw HTML).
 
 export const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
+export const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const MATH_LANGS = new Set(['math', 'latex', 'tex']);
 
@@ -301,6 +302,238 @@ export function buildMathMLDOM(tree, doc = typeof document !== 'undefined' ? doc
   const build = (node) => {
     if (node.type === 'text') return doc.createTextNode(node.text);
     const el = createEl(node.tag);
+    for (let i = 0; i < node.attrs.length; i++) {
+      const [k, v] = node.attrs[i];
+      el.setAttribute(k, v);
+    }
+    for (let i = 0; i < node.children.length; i++) {
+      const child = build(node.children[i]);
+      if (typeof el.appendChild === 'function') el.appendChild(child);
+      else el.append(child);
+    }
+    return el;
+  };
+  return build(tree);
+}
+
+// ---------- Strict KaTeX HTML + inline SVG allowlist parser & DOM builder ----------
+
+const KATEX_SPAN_CLASS_RE = /^[A-Za-z0-9_ -]{1,120}$/;
+const KATEX_DIM_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?$/;
+const KATEX_MULTI_DIM_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?(?:[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?){0,3}$/;
+const KATEX_BORDER_STYLE_RE = /^(?:solid|dashed|dotted|none)(?:[ \t]+(?:solid|dashed|dotted|none)){0,3}$/;
+const KATEX_TEXT_SHADOW_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)$/;
+const KATEX_VIEWBOX_RE = /^-?\d+(?:\.\d+)?[ \t]+-?\d+(?:\.\d+)?[ \t]+\d+(?:\.\d+)?[ \t]+\d+(?:\.\d+)?$/;
+const KATEX_PRESERVE_AR_RE = /^[A-Za-z0-9 ]{1,32}$/;
+const KATEX_PATH_D_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\- \t\r\n]{1,32768}$/;
+
+const KATEX_DIM_PROPS = new Set([
+  'height', 'width', 'min-width', 'max-width', 'top', 'bottom', 'left', 'vertical-align',
+  'margin-left', 'margin-right', 'margin-top', 'margin-bottom',
+  'padding-left', 'padding-right', 'border-bottom-width', 'border-top-width', 'border-right-width', 'border-left-width',
+]);
+
+function sanitizeKaTeXStyle(rawStyle) {
+  const parts = String(rawStyle || '').split(';').map((p) => p.trim()).filter(Boolean);
+  if (!parts.length || parts.length > 16) return '';
+  const kept = [];
+  for (const part of parts) {
+    const colon = part.indexOf(':');
+    if (colon <= 0) return '';
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (!val || val.length > 120 || CTRL_CHARS_TEST_RE.test(val)) return '';
+    if (KATEX_DIM_PROPS.has(prop)) {
+      if (!KATEX_DIM_RE.test(val)) return '';
+    } else if (prop === 'border-width' || prop === 'margin' || prop === 'padding') {
+      if (!KATEX_MULTI_DIM_RE.test(val)) return '';
+    } else if (prop === 'position') {
+      if (val !== 'relative' && val !== 'absolute' && val !== 'static') return '';
+    } else if (prop === 'border-style' || prop === 'border-right-style' || prop === 'border-left-style' || prop === 'border-top-style' || prop === 'border-bottom-style') {
+      if (!KATEX_BORDER_STYLE_RE.test(val)) return '';
+    } else if (prop === 'color' || prop === 'background-color' || prop === 'border-color') {
+      if (!SAFE_COLOR_RE.test(val)) return '';
+    } else if (prop === 'text-shadow') {
+      if (!KATEX_TEXT_SHADOW_RE.test(val)) return '';
+    } else {
+      return '';
+    }
+    kept.push(`${prop}:${val}`);
+  }
+  return kept.join(';');
+}
+
+function validateKaTeXHTMLAttr(tag, rawName, rawVal) {
+  const val = String(rawVal ?? '').trim();
+  if (CTRL_CHARS_TEST_RE.test(val)) return null;
+  const lower = rawName.toLowerCase();
+
+  if (tag === 'span') {
+    if (lower === 'class') return val && KATEX_SPAN_CLASS_RE.test(val) ? ['class', val] : null;
+    if (lower === 'aria-hidden') return val === 'true' ? ['aria-hidden', 'true'] : null;
+    if (lower === 'style') {
+      const s = sanitizeKaTeXStyle(val);
+      return s ? ['style', s] : null;
+    }
+    return null;
+  }
+
+  if (tag === 'svg') {
+    if (lower === 'xmlns') return val === SVG_NS ? ['xmlns', SVG_NS] : null;
+    if (lower === 'width' || lower === 'height') return KATEX_DIM_RE.test(val) ? [lower, val] : null;
+    if (lower === 'viewbox') return KATEX_VIEWBOX_RE.test(val) ? ['viewBox', val] : null;
+    if (lower === 'preserveaspectratio') return KATEX_PRESERVE_AR_RE.test(val) ? ['preserveAspectRatio', val] : null;
+    if (lower === 'style') {
+      const s = sanitizeKaTeXStyle(val);
+      return s ? ['style', s] : null;
+    }
+    return null;
+  }
+
+  if (tag === 'path') {
+    if (lower === 'd') return KATEX_PATH_D_RE.test(val) ? ['d', val] : null;
+    return null;
+  }
+
+  if (tag === 'line') {
+    if (lower === 'x1' || lower === 'y1' || lower === 'x2' || lower === 'y2' || lower === 'stroke-width') {
+      return KATEX_DIM_RE.test(val) ? [lower, val] : null;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function parseKaTeXTagAttrs(attrSlice, tag) {
+  const attrs = [];
+  let pos = 0;
+  const len = attrSlice.length;
+  while (pos < len) {
+    WS_RE.lastIndex = pos;
+    const ws = WS_RE.exec(attrSlice);
+    if (ws) pos = WS_RE.lastIndex;
+    if (pos >= len) break;
+    ATTR_TOKEN_RE.lastIndex = pos;
+    const m = ATTR_TOKEN_RE.exec(attrSlice);
+    if (!m) return null;
+    pos = ATTR_TOKEN_RE.lastIndex;
+    const rawVal = decodeEntities(m[2] ?? m[3] ?? '');
+    const pair = validateKaTeXHTMLAttr(tag, m[1], rawVal);
+    if (pair) attrs.push(pair);
+  }
+  return attrs;
+}
+
+const MAX_KATEX_NODES = 6000;
+
+// Parses KaTeX `output: 'html'` markup into a strictly validated AST allowing ONLY
+// `span` (HTML) and `svg` / `path` / `line` (inside `<svg>`), rejecting any other tag.
+export function parseAndSanitizeKaTeXHTML(markup) {
+  const src = String(markup || '').trim();
+  if (!src.startsWith('<span') || !src.endsWith('</span>')) return null;
+  const len = src.length;
+
+  const rootHolder = { tag: '#root', svgDepth: 0, attrs: [], children: [] };
+  const stack = [rootHolder];
+  let nodeCount = 0;
+  let i = 0;
+
+  while (i < len) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) {
+      if (stack.length !== 1) return null;
+      break;
+    }
+    if (lt > i) {
+      const text = decodeEntities(src.slice(i, lt));
+      if (text) {
+        const top = stack[stack.length - 1];
+        if (top === rootHolder) {
+          if (text.trim()) return null;
+        } else {
+          if (++nodeCount > MAX_KATEX_NODES) return null;
+          top.children.push({ type: 'text', text });
+        }
+      }
+    }
+    if (lt + 1 >= len) return null;
+    const next = src[lt + 1];
+    if (next === '!' || next === '?') return null;
+
+    let gt = lt + 1;
+    let quote = '';
+    while (gt < len) {
+      const ch = src[gt];
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      gt++;
+    }
+    if (gt >= len) return null;
+
+    const inside = src.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!inside) return null;
+
+    if (inside[0] === '/') {
+      const closeName = inside.slice(1).trim().toLowerCase();
+      const top = stack.pop();
+      if (!top || top === rootHolder || top.tag !== closeName) return null;
+      continue;
+    }
+
+    const selfClosing = inside.endsWith('/');
+    const core = selfClosing ? inside.slice(0, -1).trim() : inside;
+    const nameMatch = /^([A-Za-z][A-Za-z0-9:-]*)/.exec(core);
+    if (!nameMatch) return null;
+    const tag = nameMatch[1].toLowerCase();
+    const attrSlice = core.slice(nameMatch[0].length);
+    const parent = stack[stack.length - 1];
+
+    let svgDepth = parent.svgDepth;
+    if (tag === 'span') {
+      if (svgDepth > 0) return null;
+    } else if (tag === 'svg') {
+      if (parent === rootHolder || svgDepth > 0) return null;
+      svgDepth = 1;
+    } else if (tag === 'path' || tag === 'line') {
+      if (svgDepth !== 1) return null;
+    } else {
+      return null;
+    }
+
+    if (parent === rootHolder && rootHolder.children.length > 0) return null;
+    if (stack.length + 1 > MAX_MATH_DEPTH) return null;
+    if (++nodeCount > MAX_KATEX_NODES) return null;
+
+    const attrs = parseKaTeXTagAttrs(attrSlice, tag);
+    if (!attrs) return null;
+
+    const elem = { type: 'element', tag, svg: svgDepth > 0, svgDepth, attrs, children: [] };
+    parent.children.push(elem);
+    if (!selfClosing) stack.push(elem);
+  }
+
+  if (stack.length !== 1 || rootHolder.children.length !== 1) return null;
+  const root = rootHolder.children[0];
+  if (root.tag !== 'span') return null;
+  const cls = root.attrs.find(([k]) => k === 'class')?.[1] || '';
+  if (!/\bkatex(?:-display)?\b/.test(cls)) return null;
+  return root;
+}
+
+export function buildKaTeXDOM(tree, doc = typeof document !== 'undefined' ? document : null) {
+  if (!tree || !doc) return null;
+  const build = (node) => {
+    if (node.type === 'text') return doc.createTextNode(node.text);
+    const el = node.svg && typeof doc.createElementNS === 'function'
+      ? doc.createElementNS(SVG_NS, node.tag)
+      : doc.createElement(node.tag);
     for (let i = 0; i < node.attrs.length; i++) {
       const [k, v] = node.attrs[i];
       el.setAttribute(k, v);

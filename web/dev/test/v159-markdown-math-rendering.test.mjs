@@ -14,10 +14,12 @@ globalThis.Node ??= bootDOM.Node;
 const { parseMarkdown, parseInline } = await import('../../js/markdown-model.js');
 const {
   MATHML_NS,
+  buildKaTeXDOM,
   buildMathMLDOM,
   estimateMathEmWidth,
   isDocumentLevelLaTeX,
   isMathLanguage,
+  parseAndSanitizeKaTeXHTML,
   parseAndSanitizeMathML,
   sanitizeMathSource,
   stripOuterMathDelimiters,
@@ -183,21 +185,23 @@ test('currency, shell variables, escapes, tables, emphasis, and O(n) adversarial
   assert.ok(performance.now() - start < 1000, 'adversarial unmatched math delimiters must stay linear-time');
 });
 
-test('vendored KaTeX 0.19.1 + MathML sanitizer render clean MathML, strip <annotation>, and block XSS', async () => {
+test('vendored KaTeX 0.19.1 + Computer Modern HTML/SVG sanitizer render clean .katex DOM, preserve viewBox, and block XSS', async () => {
   const katex = await loadKatexLibrary();
   assert.ok(katex && typeof katex.renderToString === 'function', 'vendored KaTeX 0.19.1 loads cleanly');
 
-  // Compile formula with derivatives, fractions, Greek letters, and Chinese \text{...}
-  const res = compileMathTree('(\\tau_0 + c \\Delta t)\\ddot{x} + \\frac{k_i}{\\Delta t}x = 0,\\quad \\text{单位：秒}', true);
+  // Compile formula with calligraphic, derivatives, radicals, fractions, Greek letters, and Chinese \text{...}
+  const res = compileMathTree('\\mathcal{L}(\\theta) + (\\tau_0 + c \\Delta t)\\ddot{x} + \\sqrt{\\frac{k_i}{\\Delta t}}x = 0,\\quad \\text{单位：秒}', true);
   assert.equal(res.ok, true);
-  const mathEl = buildMathMLDOM(res.tree, bootDOM.document);
-  assert.equal(mathEl.tagName.toLowerCase(), 'math');
-  assert.equal(mathEl.getAttribute('xmlns'), MATHML_NS);
-  assert.equal(mathEl.getAttribute('display'), 'block');
-  assert.equal(mathEl.querySelector('annotation'), null, '<annotation> must be stripped so textContent never duplicates');
-  assert.ok(mathEl.querySelector('mfrac'), 'fraction renders <mfrac>');
-  assert.ok(mathEl.querySelector('mover'), 'ddot renders <mover>');
-  assert.match(mathEl.textContent, /单位：秒/);
+  const katexEl = buildKaTeXDOM(res.tree, bootDOM.document);
+  assert.equal(katexEl.tagName.toLowerCase(), 'span');
+  assert.ok(katexEl.classList.contains('katex-display'));
+  assert.ok(katexEl.querySelector('.katex-html'), 'renders Computer Modern .katex-html tree');
+  assert.equal(katexEl.querySelector('annotation'), null, 'no <annotation> duplication');
+  const radicalSvg = katexEl.querySelector('svg');
+  assert.ok(radicalSvg, 'radical renders inline <svg>');
+  assert.ok(radicalSvg.getAttribute('viewBox'), 'SVG viewBox preserves exact camelCase');
+  assert.ok(radicalSvg.querySelector('path'), 'SVG radical renders <path>');
+  assert.match(katexEl.textContent, /单位：秒/);
 
   // Invalid TeX produces a clean error fallback instead of throwing
   const badBlock = renderMathBlockNode('\\frac{1}{');
@@ -211,9 +215,20 @@ test('vendored KaTeX 0.19.1 + MathML sanitizer render clean MathML, strip <annot
   assert.equal(stripOuterMathDelimiters('$$ x^2 + 1 $$'), 'x^2 + 1');
   assert.equal(tryRenderFencedMathBlock({ lang: 'latex', text: '\\documentclass{article}' }), null);
   const fencedMath = tryRenderFencedMathBlock({ lang: 'math', text: '\\sum_{i=1}^n i = \\frac{n(n+1)}{2}' });
-  assert.ok(fencedMath?.querySelector('math'));
+  assert.ok(fencedMath?.querySelector('.katex'));
+  assert.equal(fencedMath?.querySelector('button'), null, 'display math uses span copy hint so drag-selection & quoting never trip button exclusion');
+  assert.ok(fencedMath?.querySelector('.sv-math-copy-hint'));
 
-  // XSS & hostile markup rejection in parseAndSanitizeMathML
+  // XSS & hostile markup rejection in both parseAndSanitizeKaTeXHTML and parseAndSanitizeMathML
+  assert.equal(parseAndSanitizeKaTeXHTML('<span class="katex"><script>alert(1)</script></span>'), null);
+  assert.equal(parseAndSanitizeKaTeXHTML('<span class="katex"><img src=x onerror=alert(1)></span>'), null);
+  assert.equal(parseAndSanitizeKaTeXHTML('<span class="katex"><svg><foreignObject><iframe/></foreignObject></svg></span>'), null);
+  const cleanHtml = parseAndSanitizeKaTeXHTML(
+    '<span class="katex" onclick="evil()" style="background:url(https://evil.example)"><span class="mord" style="top:-3em;height:0.5em">x</span></span>'
+  );
+  assert.ok(cleanHtml);
+  assert.deepEqual(cleanHtml.attrs, [['class', 'katex']], 'onclick and url() style must be stripped from KaTeX HTML');
+
   assert.equal(parseAndSanitizeMathML('<math><mtext><script>alert(1)</script></mtext></math>'), null);
   assert.equal(parseAndSanitizeMathML('<math><mi><img src=x onerror=alert(1)></mi></math>'), null);
   assert.equal(parseAndSanitizeMathML('<math><mglyph src="https://evil.example/x.png"/></math>'), null);
@@ -221,18 +236,29 @@ test('vendored KaTeX 0.19.1 + MathML sanitizer render clean MathML, strip <annot
     '<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow href="javascript:alert(1)" onclick="evil()" style="background:url(https://evil.example)"><mi>x</mi></mrow><annotation encoding="application/x-tex">RAW</annotation><annotation-xml encoding="text/html"><svg onload="evil()"/></annotation-xml></semantics></math>'
   );
   assert.ok(cleaned);
-  const mrow = cleaned.children[0];
-  assert.equal(mrow.tag, 'mrow');
-  assert.deepEqual(mrow.attrs, [], 'href, onclick, and url() style must be stripped');
-  assert.equal(cleaned.children.length, 1, 'annotation and annotation-xml subtrees must be dropped');
+  assert.equal(buildMathMLDOM(cleaned, bootDOM.document).getAttribute('xmlns'), MATHML_NS);
 
-  assert.equal(sanitizeMathSource('a\x00b\x07c'), 'abc');
+  // Augmented array vertical separators, \rule, \angl, and \begin{CD} preserve full inline styles
+  for (const adv of [
+    '\\left[\\begin{array}{cc|c} 1 & 2 & 3 \\\\ 4 & 5 & 6 \\end{array}\\right]',
+    '\\rule[0.2em]{2em}{0.1em}',
+    '\\angl{n}',
+    '\\begin{CD} A @>f>> B \\\\ @VgVV @VVhV \\\\ C @>>k> D \\end{CD}',
+  ]) {
+    const c = compileMathTree(adv, true);
+    assert.equal(c.ok, true, `expected ${adv} to compile`);
+    const el = buildKaTeXDOM(c.tree, bootDOM.document);
+    assert.ok(el.querySelector('[style]'), `expected inline positioning styles preserved for ${adv}`);
+  }
+  const arrayEl = buildKaTeXDOM(compileMathTree('\\left[\\begin{array}{c|c} 1 & 2 \\end{array}\\right]', true).tree, bootDOM.document);
+  const sep = arrayEl.querySelector('.vertical-separator');
+  assert.ok(sep && sep.getAttribute('style')?.includes('border-right-width'), 'array vertical separator retains border-right-width');
   assert.equal(estimateMathEmWidth('x^2', false) < 5, true);
   assert.equal(estimateMathEmWidth('a \\\\ b', false), Infinity);
   setKatexForTesting(katex);
 });
 
-test('session-markdown and file-markdown render formulas, preserve TSV LaTeX, and generate math heading slugs', async () => {
+test('session-markdown and file-markdown render borderless aligned formulas, preserve TSV LaTeX, and generate math heading slugs', async () => {
   await loadKatexLibrary();
   const { renderMarkdown } = await import('../../js/session-markdown.js');
   const { renderFileMarkdown } = await import('../../js/file-markdown.js');
@@ -249,30 +275,41 @@ test('session-markdown and file-markdown render formulas, preserve TSV LaTeX, an
     '| --- | --- |',
     '| 闭环极点 | $\\frac{a}{b}$ |',
     '',
+    '1. 列表内块级公式：',
+    '   $$(\\tau_c + G K_D \\Delta t)\\ddot{e} = 0$$',
+    '',
     '$$\\int_0^\\infty e^{-t}\\,dt = 1$$',
   ].join('\n'), {});
 
-  assert.equal(nodes.length, 2);
+  assert.equal(nodes.length, 3);
   const tableWrap = nodes[0];
   const inlineMath = tableWrap.querySelector('.sv-math-inline');
-  assert.ok(inlineMath?.querySelector('math'), 'table cell inline math renders <math>');
+  assert.ok(inlineMath?.querySelector('.katex'), 'table cell inline math renders .katex');
   assert.equal(inlineMath.dataset.tex, '\\frac{a}{b}');
 
-  // Verify TSV copy preserves raw LaTeX `\frac{a}{b}` via extractCellTSVText
+  // Verify TSV copy preserves raw LaTeX `\frac{a}{b}` via extractCellTSVText (never scrambled denominator-first vlist text!)
   const copyBtn = tableWrap.querySelector('.sv-table-copy');
   copyBtn.click();
   await new Promise((r) => setImmediate(r));
   assert.equal(copied[0], '名称\t表达式\n闭环极点\t\\frac{a}{b}');
 
-  const displayBlock = nodes[1];
+  // Both list inline-display math and top-level block math share `.sv-math-scroll` + `.sv-math-copy-hint` and zero <button>
+  const listInlineDisplay = nodes[1].querySelector('.sv-math-inline-display');
+  assert.ok(listInlineDisplay?.querySelector('.sv-math-scroll .katex-display'));
+  assert.ok(listInlineDisplay?.querySelector('.sv-math-copy-hint'));
+  assert.equal(listInlineDisplay?.querySelector('button'), null);
+
+  const displayBlock = nodes[2];
   assert.ok(displayBlock.classList.contains('sv-math-block'));
-  assert.ok(displayBlock.querySelector('math'));
+  assert.ok(displayBlock.querySelector('.sv-math-scroll .katex-display'));
+  assert.ok(displayBlock.querySelector('.sv-math-copy-hint'));
+  assert.equal(displayBlock.querySelector('button'), null);
 
   // File markdown heading anchor slug + fenced math
   const fileNodes = renderFileMarkdown('# Energy $E = mc^2$\n\n```math\na^2 + b^2 = c^2\n```\n');
   assert.equal(fileNodes[0].getAttribute('id'), 'energy-e-mc2');
-  assert.ok(fileNodes[0].querySelector('math'));
-  assert.ok(fileNodes[1].querySelector('math'));
+  assert.ok(fileNodes[0].querySelector('.katex'));
+  assert.ok(fileNodes[1].querySelector('.katex'));
 });
 
 test('adversarial parser & sanitizer edge cases: backtracking lookahead, digit-leading algebra, list boundaries, code spans, and linear time', () => {

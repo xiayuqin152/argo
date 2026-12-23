@@ -1466,6 +1466,9 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 }
 .chat-jump[data-unseen] .i { color: var(--argo-action); }
 
+.chat-message .sv-text :is(ul, ol):not(.sv-task-list) .sv-math-inline-display:not(:first-child) {
+  margin-left: -24px;
+}
 .chat-message .sv-text :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display, .sv-math-scroll) > code:is(.sv-math-pending, .sv-math-fallback),
 :where(:root[data-theme='light']) .chat-message .sv-text :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display, .sv-math-scroll) > code:is(.sv-math-pending, .sv-math-fallback),
 .chat-message[data-role="user"] .sv-text :is(.sv-math-block, .sv-math-inline, .sv-math-inline-display, .sv-math-scroll) > code:is(.sv-math-pending, .sv-math-fallback) {
@@ -1478,18 +1481,18 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   background: transparent;
   padding: 10px 14px;
 }
-.agent-chat .sv-math-copy[data-copied="true"],
-.agent-chat .sv-math-inline[data-copied="true"],
-.agent-chat .sv-math-inline-display[data-copied="true"] {
+.agent-chat :is(.sv-math-block, .sv-math-inline-display)[data-copied="true"] > .sv-math-copy-hint,
+.agent-chat .sv-math-inline[data-copied="true"] {
   color: var(--agent-done);
   background: color-mix(in srgb, var(--agent-done) 14%, var(--card));
 }
 @media (hover: none) and (pointer: coarse) {
-  .chat-message .sv-math-copy { opacity: 1; pointer-events: auto; }
+  .chat-message :is(.sv-math-block, .sv-math-inline-display) > .sv-math-copy-hint { opacity: .75; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .sv-math-copy,
-  .sv-math-copy > svg.i,
+  .sv-math-copy-hint,
+  .sv-math-copy-hint > svg.i,
+  .sv-math-block[data-copy-math],
   .sv-math-inline[data-copy-math],
   .sv-math-inline-display[data-copy-math] { transition: none; }
 }
