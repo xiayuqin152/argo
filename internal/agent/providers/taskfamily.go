@@ -22,14 +22,33 @@ import (
 // FamilyID is the family t belongs to.
 func FamilyID(t TaskMeta) string { return firstNonEmpty(t.TaskID, t.ID) }
 
-// sortRounds orders executions oldest first; equal times fall back to the id,
-// whose prefix is the creation time too.
+// CompareTaskRounds orders executions oldest first, breaking ties by ID.
+// Projections need only these fields, even when the task has a large report.
+func CompareTaskRounds(at time.Time, a string, bt time.Time, b string) int {
+	if c := at.Compare(bt); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+// LatestTaskRounds selects the current execution of each family without
+// copying or sorting reports. The result points into the supplied snapshot.
+func LatestTaskRounds(tasks []TaskMeta) map[string]*TaskMeta {
+	latest := make(map[string]*TaskMeta)
+	for i := range tasks {
+		t := &tasks[i]
+		family := FamilyID(*t)
+		if prev := latest[family]; prev == nil || CompareTaskRounds(t.Created, t.ID, prev.Created, prev.ID) > 0 {
+			latest[family] = t
+		}
+	}
+	return latest
+}
+
 func sortRounds(rounds []TaskMeta) {
 	sort.SliceStable(rounds, func(i, j int) bool {
-		if !rounds[i].Created.Equal(rounds[j].Created) {
-			return rounds[i].Created.Before(rounds[j].Created)
-		}
-		return rounds[i].ID < rounds[j].ID
+		a, b := &rounds[i], &rounds[j]
+		return CompareTaskRounds(a.Created, a.ID, b.Created, b.ID) < 0
 	})
 }
 
@@ -44,6 +63,18 @@ func TaskFamilies(tasks []TaskMeta) map[string][]TaskMeta {
 		sortRounds(rounds)
 	}
 	return out
+}
+
+// familyRounds projects just the requested family from an existing snapshot.
+func familyRounds(tasks []TaskMeta, family string) []TaskMeta {
+	var rounds []TaskMeta
+	for i := range tasks {
+		if FamilyID(tasks[i]) == family {
+			rounds = append(rounds, tasks[i])
+		}
+	}
+	sortRounds(rounds)
+	return rounds
 }
 
 // TaskRef names one execution: ID exactly, or the latest round of the family
@@ -125,7 +156,7 @@ func ResolveTaskRef(ref TaskRef) (TaskMeta, error) {
 // latestRoundHint tells a sender that id is not the latest round of its
 // family, and which execution is.
 func latestRoundHint(tasks []TaskMeta, orig TaskMeta) string {
-	rounds := TaskFamilies(tasks)[FamilyID(orig)]
+	rounds := familyRounds(tasks, FamilyID(orig))
 	if len(rounds) == 0 {
 		return ""
 	}
@@ -221,7 +252,7 @@ func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
 	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" {
 		return nil, refUsage("需要选择任务：<id…>、--run、--team 或 -w <目录>")
 	}
-	tasks, damaged := ListTasksLenient()
+	tasks, damaged := listTasksLenient(!refresh)
 	if tasks == nil && damaged != nil {
 		return nil, damaged
 	}

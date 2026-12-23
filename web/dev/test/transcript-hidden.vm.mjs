@@ -132,7 +132,7 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
   };
   const routing = new vm.SourceTextModule(`
     const {panes, spaces, tab, document} = globalThis.routing;
-    const floating = null, cur = () => 'ctx', T = () => ({active: tab.id, tabs: [tab]});
+    const pendingNewTab = null, floating = null, cur = () => 'ctx', T = () => ({active: tab.id, tabs: [tab]});
     const activeTab = () => tab, zoomKey = () => null, isFloating = () => false;
     const tabOf = () => tab, saveUiNow = () => {}, renderTabs = () => {};
     const $$ = (selector, root) => root.querySelectorAll(selector), bus = {emit() {}};
@@ -159,10 +159,10 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
     './term-fit.js': { OverlayScrollbarFitAddon: class { fit() {} } },
     './term-scheme.js': { bindXtermTheme: () => noop, currentScheme: () => ({ mode: 'dark' }) },
     './state.js': { app },
-    './ui.js': { dialogOpen: () => false, consumeDialogShortcut: () => false },
+    './ui.js': { dialogOpen: () => false, menuOpen: () => false, consumeDialogShortcut: () => false },
     './util.js': null,
   };
-  const real = new Set(['team.js', 'polling.js', 'termsrch.js', 'termsrch-model.js', 'termsrch-addon.js', 'termsrch-client.js', 'termsrch-reader.js', 'ime.js', 'commands.js', 'keylabel.js', 'shortcuts-model.js', 'terminal-themes.js', 'terminal-theme-data.js'].map(file => root + file));
+  const real = new Set(['team.js', 'polling.js', 'termsrch.js', 'termsrch-model.js', 'dependency-error.js', 'termsrch-addon.js', 'termsrch-client.js', 'termsrch-reader.js', 'ime.js', 'commands.js', 'keylabel.js', 'shortcuts-model.js', 'terminal-themes.js', 'terminal-theme-data.js'].map(file => root + file));
   for (const file of ['addon-search.mjs', 'deferred-reflow.mjs']) real.add(fileURLToPath(new URL('../../vendor/xterm/' + file, import.meta.url)));
   const modules = new Map();
   const texts = [source, ...await Promise.all(['termsrch.js', 'commands.js'].map(f => fs.readFile(root + f, 'utf8')))];
@@ -213,8 +213,9 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
   let commands, termsrch;
   if (search) {
     const browserSource = await fs.readFile(root + 'browser.js', 'utf8');
+    const main = await fs.readFile(root + 'main.js', 'utf8');
     const entry = new vm.SourceTextModule(`
-      import {isMac} from './util.js'; import {register} from './commands.js';
+      import {isMac} from './util.js'; import {register, commandSource, run as runCommand} from './commands.js';
       import {focusedPane} from './terminals.js';
       import {openTerminalSearch, canStepTerminalSearch, stepTerminalSearch} from './termsrch.js';
       const settingsOpen = () => false, focusSettingsSearch = () => false, inShell = () => false;
@@ -222,6 +223,9 @@ async function createHarness(hidden, { search = false, mac = true, scrollback = 
       ${section(browserSource, 'const focusedBrowser =', 'const shortcutEnabled =')}
       ${section(browserSource, "register('find',", '// K-05:')}
       ${section(browserSource, 'const findingPane =', "register('browserFocusAddress',")}
+      const needCtx = () => true, showChanges = () => { throw new Error('unexpected diff'); };
+      ${main.split('\n').find(line => line.startsWith('const C = '))}
+      ${section(main, "C('gitPanel',", "C('save',")}
     `, { context, identifier: root + '__transcript_command_fixture__.js' });
     await entry.link(link); await entry.evaluate();
     commands = (await modules.get(root + 'commands.js')).namespace;
@@ -678,7 +682,7 @@ async function createChatHarness(count = 1) {
   const imports = {
     './util.js': { h, bus: context.bus }, './api.js': { apiFor: context.apiFor },
     './host-client.js': { activeClient: () => ({ hostID: state.hostID }), clientFor: ref => typeof ref === 'string' ? { hostID: ref } : ref },
-    './events.js': { subscribeFeed() {} },
+    './events.js': { subscribeFeed() {}, unsubscribeFeed() {} },
     './ui.js': { toast: body => h('div.toast', body), toastError: (_prefix, error) => { throw error; } },
   };
   await approval.link(specifier => {
@@ -741,7 +745,7 @@ async function checkChatCounts() {
   console.log({ hidden, shown, split, collapsed, otherHost, pageHidden });
   assert.deepEqual(hidden, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(shown, { rows: 300, writes: 3, reads: 0 });
-  assert.deepEqual(split, { rows: 600, writes: 6, reads: 0 });
+  assert.deepEqual(split, { rows: 600, writes: 3, reads: 0 }, 'only the newly shown pane writes its status');
   assert.deepEqual(collapsed, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(otherHost, { rows: 0, writes: 0, reads: 0 });
   assert.deepEqual(pageHidden, { rows: 0, writes: 0, reads: 0 });

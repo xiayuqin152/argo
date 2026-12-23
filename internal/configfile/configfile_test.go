@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"loom/internal/statefile/statefiletest"
 )
 
 func isolate(t *testing.T) string {
@@ -21,6 +23,39 @@ func isolate(t *testing.T) string {
 }
 
 func raw(v string) json.RawMessage { return json.RawMessage(v) }
+
+func TestUpdateKeepsLockedDirectory(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	path := filepath.Join(first, "loom", "config.json")
+	statefiletest.Write(t, path, []byte(`{"version":1,"keep":true}`))
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(first, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(second, alias+".next"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", alias)
+	if err := Update(func(cfg map[string]json.RawMessage) error {
+		cfg["gateway"] = raw(`{"listen":"127.0.0.1:6779"}`)
+		return os.Rename(alias+".next", alias)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := Read(); err != nil || exists {
+		t.Fatalf("wrote to the other config: exists=%v err=%v", exists, err)
+	}
+	if after, err := os.Stat(path); err != nil || os.SameFile(before, after) {
+		t.Fatalf("locked config was not atomically replaced: %v", err)
+	}
+	if cfg, _, err := readMap(path); err != nil || cfg["gateway"] == nil || string(cfg["keep"]) != "true" {
+		t.Fatalf("wrong contents in locked config: %s, %v", cfg, err)
+	}
+}
 
 func TestUpdateKeepsConcurrentGoroutineKeys(t *testing.T) {
 	isolate(t)

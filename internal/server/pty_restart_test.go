@@ -120,17 +120,17 @@ func TestPTYRestartRestoreIgnoresPreviousRuntimeAndNotifiesNewFailure(t *testing
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	at := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
-	b, _ := json.Marshal(providers.HookEvent{Event: "UserPromptSubmit", Received: at, SessionID: "root"})
+	// The original prompt and exit predate the notification subscription.
+	// Rewriting this record after restore must preserve its evidence time.
+	promptAt := time.Now().Add(-2 * time.Minute)
+	oldExit, code := promptAt.Add(time.Minute), 129
+	old := model.Runtime{LaunchID: m.LaunchID, Started: promptAt.Add(-time.Minute), Exited: &oldExit, ExitCode: &code}
+	b, _ := json.Marshal(providers.HookEvent{Event: "UserPromptSubmit", Received: promptAt, SessionID: "root"})
 	if err := store.WriteFile(run, "events.jsonl", append(b, '\n')); err != nil {
 		t.Fatal(err)
 	}
-	writeRuntime := func(launch string, exited bool) {
+	writeRuntime := func(rt model.Runtime) {
 		t.Helper()
-		rt := map[string]any{"launch_id": launch, "started": at.Add(time.Minute)}
-		if exited {
-			rt["exited"], rt["exit_code"] = at.Add(2*time.Minute), 129
-		}
 		if err := store.Write(run, "runtime.json", rt); err != nil {
 			t.Fatal(err)
 		}
@@ -187,6 +187,7 @@ func TestPTYRestartRestoreIgnoresPreviousRuntimeAndNotifiesNewFailure(t *testing
 		}
 	}
 	blocked := next()
+	var errorAt time.Time
 	// Each step that expects a run's first state waits for its first read
 	// before releasing the listing (waitFirstRead).
 	advance := func() []string {
@@ -202,6 +203,8 @@ func TestPTYRestartRestoreIgnoresPreviousRuntimeAndNotifiesNewFailure(t *testing
 					value = "ptyd-restarted"
 				} else if ev.Removed {
 					value = ""
+				} else if value == "error" {
+					errorAt = ev.at
 				}
 				notices.HandleAgentState(ev.WS, ev.Run, value, ev.at)
 				states = append(states, value)
@@ -216,7 +219,7 @@ func TestPTYRestartRestoreIgnoresPreviousRuntimeAndNotifiesNewFailure(t *testing
 	}
 	// The old list has completed its handshake, but the old wrapper exits
 	// and ptyd restarts before that list returns.
-	writeRuntime("old", true)
+	writeRuntime(old)
 	setPTY(101, nil)
 	if got := advance(); len(got) != 0 {
 		t.Fatalf("old PTY listing published after restart: %v", got)
@@ -250,22 +253,31 @@ func TestPTYRestartRestoreIgnoresPreviousRuntimeAndNotifiesNewFailure(t *testing
 	if got := advance(); !reflect.DeepEqual(got, []string{"working"}) {
 		t.Fatalf("restored CLI consumed the previous launch's failed runtime: %v", got)
 	}
-	writeRuntime("new", false)
+	restored := model.Runtime{LaunchID: m.LaunchID, Started: time.Now()}
+	writeRuntime(restored)
 	advance()
 	// Even a late exit write AFTER the new startup record remains old.
-	writeRuntime("old", true)
+	writeRuntime(old)
 	for _, value := range advance() {
 		if value == "error" {
 			t.Fatal("late previous-launch exit produced an error")
 		}
 	}
-	// A real failure of the new launch still produces exactly one error.
-	writeRuntime("new", true)
-	if got := advance(); !reflect.DeepEqual(got, []string{"error"}) {
-		t.Fatalf("new CLI failure: %v", got)
+	if got := notices.History("", "", 0, time.Time{}).Total; got != 1 {
+		t.Fatalf("before new failure: %d notifications, want just the PTY restart", got)
+	}
+	// Date the failure at this barrier, after the subscription and restore.
+	newExit := time.Now()
+	restored.Exited, restored.ExitCode = &newExit, &code
+	writeRuntime(restored)
+	if got := advance(); !reflect.DeepEqual(got, []string{"error"}) || !errorAt.Equal(newExit) {
+		t.Fatalf("new CLI failure: %v at %v, want error at %v", got, errorAt, newExit)
 	}
 	if got := advance(); len(got) != 0 {
 		t.Fatalf("unchanged failed launch emitted again: %v", got)
+	}
+	if got := notices.History("", "", 0, time.Time{}).Total; got != 2 {
+		t.Fatalf("after new failure: %d notifications, want the PTY restart and one error", got)
 	}
 	expectNotice("出错")
 }

@@ -73,11 +73,11 @@ func parseInterspersed(f *flag.FlagSet, args []string) ([]string, error) {
 			return nil, err
 		}
 		rest := f.Args()
-		if consumed := len(args) - len(rest); consumed > 0 && args[consumed-1] == "--" {
-			return append(pos, rest...), nil
-		}
 		if len(rest) == 0 {
 			return pos, nil
+		}
+		if endedWithDoubleDash(f, args[:len(args)-len(rest)]) {
+			return append(pos, rest...), nil
 		}
 		pos = append(pos, rest[0])
 		args = rest[1:]

@@ -4,39 +4,60 @@
 import { stateLabel, stateEnded, baseLine } from './team-model.js';
 import { uiStatus, sinceOf } from './agentstate.js';
 import { autonomyLabel } from './autonomy.js';
+import { memberTasks } from './agent-members-model.js';
 
 // Ended tasks stay listed this long; running and queued ones always do.
 export const RECENT_MS = 24 * 3600 * 1000;
-// At most this many rows; the rest is a count.
-export const MAX_ROWS = 30;
-export const NO_TEAM = '未分组';
+export const VISIBLE_TASKS = 3;
 
 const OUTCOME = {
   reported_done: '汇报完成', partial: '部分完成', blocked: '受阻', unreported: '缺少汇报',
   protocol_error: '协议错误', unsupported: '历史协议', failed: '失败', cancelled: '已取消',
 };
 
-// Tasks of a leader run already show in that leader's team; this group is
-// for the rest. Newest first, grouped by team (groups ordered by their
-// newest task, the unnamed group last). more is how many the server left
-// out (GET /api/tasks returns at most 200 rows, BG1-19).
-export function taskGroups(tasks, now = Date.now(), more = 0) {
-  const own = (tasks || []).filter((t) => !t.run);
-  const recent = own.filter((t) => !stateEnded(t.state) || t.autoPending || now - Date.parse(t.finished || t.created) < RECENT_MS);
-  recent.sort((a, b) => Date.parse(b.created) - Date.parse(a.created));
-  const shown = recent.slice(0, MAX_ROWS);
-  const byTeam = new Map();
-  for (const t of shown) {
-    const key = t.team || '';
-    if (!byTeam.has(key)) byTeam.set(key, []);
-    byTeam.get(key).push(t);
+// The task poll covers the current workspace, including CLI-only tasks. The
+// agent feed is immediate and includes work done in a different checkout.
+// Keep ended rows while merging so a stale poll cannot revive a finished run.
+export function taskHeads(tasks, members) {
+  const heads = new Map();
+  const add = (t) => {
+    const key = t.taskID || t.id;
+    const old = heads.get(key);
+    if (old) {
+      if (old.id === t.id) {
+        if (stateEnded(old.state) || !stateEnded(t.state)) return;
+      } else if (Date.parse(old.created) >= Date.parse(t.created)) return;
+    }
+    heads.set(key, t);
+  };
+  for (const t of tasks) add(t);
+  for (const t of members) add(t);
+  return heads;
+}
+
+export function sidebarTasks(tasks, items, { filter = 'all', needle = '', now = Date.now() } = {}) {
+  const owners = new Set();
+  const fromMembers = [];
+  for (const item of items) {
+    if (!item.run) continue;
+    owners.add(item.run);
+    for (const t of memberTasks(item.agent)) fromMembers.push(t);
   }
-  const groups = [...byTeam].map(([team, list]) => ({ team, label: team || NO_TEAM, tasks: list }));
-  groups.sort((a, b) => (a.team === '') - (b.team === ''));
-  const active = recent.filter((t) => ['running', 'starting'].includes(t.state)).length;
-  const queued = recent.filter((t) => t.state === 'queued').length;
-  const attention = recent.filter(needsLead).length;
-  return { groups, total: recent.length + more, hidden: recent.length - shown.length + more, active, queued, attention };
+  const heads = taskHeads(tasks, fromMembers);
+  const byOwner = new Map();
+  for (const t of heads.values()) {
+    const attention = needsLead(t);
+    if (stateEnded(t.state) && !t.autoPending && (!attention || now - Date.parse(t.finished || t.created) > RECENT_MS)) continue;
+    if (filter === 'unseen' || filter === 'working' && attention || filter === 'attention' && !attention) continue;
+    if (needle && ![t.name, t.id, t.team, t.cli].some((v) => v?.toLocaleLowerCase().includes(needle))) continue;
+    const run = owners.has(t.run) ? t.run : '';
+    if (!byOwner.has(run)) byOwner.set(run, []);
+    byOwner.get(run).push(t);
+  }
+  for (const rows of byOwner.values()) rows.sort((a, b) =>
+    Number(b.outcome === 'blocked') - Number(a.outcome === 'blocked') ||
+    Number(needsLead(a)) - Number(needsLead(b)) || Date.parse(b.created) - Date.parse(a.created));
+  return byOwner;
 }
 
 // A task the lead has to look at: a question/blocker, or an ended round that
@@ -45,24 +66,6 @@ export function needsLead(t) {
   if (t.autoPending || t.autoNext) return false;
   if (t.outcome === 'blocked') return true;
   return stateEnded(t.state) && t.outcome !== 'reported_done' && t.outcome !== 'cancelled';
-}
-
-// FT20-05: tasks without a lead that ended their round waiting on the user
-// (a question or blockers), newest first. They have nobody else to answer.
-export function waitingTasks(tasks) {
-  return (tasks || []).filter((t) => !t.run && t.ask && stateEnded(t.state) && t.outcome === 'blocked' && !t.autoPending && !t.autoNext)
-    .sort((a, b) => Date.parse(b.finished || b.created) - Date.parse(a.finished || a.created));
-}
-
-// The status bar item for them: {text, title}, null when there are none.
-export function waitingItem(tasks) {
-  const list = waitingTasks(tasks);
-  if (!list.length) return null;
-  return {
-    text: `${list.length} 个后台任务等你回答`,
-    title: list.map((t) => `${t.name}：${t.ask}`).join('\n') + '\n点击打开最近一个的过程；答复：argo task answer <id>',
-    first: list[0].id,
-  };
 }
 
 // The short state text on a row.
@@ -86,6 +89,7 @@ export function rowTone(t) {
 export function rowDetail(t) {
   return [
     t.name,
+    t.team && '分组：' + t.team,
     `${t.cli}${t.role ? ' · ' + t.role : ''} · ${autonomyLabel(t.autonomy)}`,
     rowState(t),
     t.queueMessage && t.state === 'queued' ? '排队原因：' + t.queueMessage : '',
@@ -99,11 +103,6 @@ export function rowDetail(t) {
     t.workdir,
     t.id,
   ].filter(Boolean).join('\n');
-}
-
-// The collapsed group's one-line summary.
-export function groupSummary(g) {
-  return [g.attention && `${g.attention} 需要处理`, g.active && `${g.active} 运行中`, g.queued && `${g.queued} 排队`].filter(Boolean).join('，');
 }
 
 // FT89-01: the machine-wide task limits (GET /api/tasks capacity) as one

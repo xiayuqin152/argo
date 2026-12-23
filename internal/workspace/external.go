@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	pathutil "loom/internal/paths"
 )
@@ -63,12 +62,11 @@ func (s *Store) AddScanRoots(id string, paths []string) (Project, error) {
 	if len(paths) == 0 {
 		return Project{}, fmt.Errorf("%w：没有选择扫描根", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -103,12 +101,12 @@ func (s *Store) AddScanRoots(id string, paths []string) (Project, error) {
 			added = true
 		}
 		if !added {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }
@@ -118,15 +116,14 @@ func (s *Store) AddScanRoots(id string, paths []string) (Project, error) {
 // do not lose their visibility or protection with the root. Removing an
 // unknown root changes nothing.
 func (s *Store) RemoveScanRoot(id, path string) (Project, error) {
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+	if !filepath.IsAbs(path) {
 		return Project{}, fmt.Errorf("%w：扫描根必须是绝对路径", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -142,13 +139,13 @@ func (s *Store) RemoveScanRoot(id, path string) (Project, error) {
 			kept = append(kept, root)
 		}
 		if !removed {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		p.ScanRoots = kept
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }
@@ -161,16 +158,15 @@ func (s *Store) SetExternalWorktree(id, path, state string) (Project, error) {
 	if state != ExternalHidden && state != ExternalShown && state != ExternalAdopted {
 		return Project{}, fmt.Errorf("%w：未知的外部工作树状态 %q", ErrInvalid, state)
 	}
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+	if !filepath.IsAbs(path) {
 		return Project{}, fmt.Errorf("%w：工作树路径必须是绝对路径", ErrInvalid)
 	}
 	path = filepath.Clean(path)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Project{}, err
 	}
+	defer unlock()
 	for i := range f.Projects {
 		p := &f.Projects[i]
 		if p.ID != id {
@@ -203,13 +199,13 @@ func (s *Store) SetExternalWorktree(id, path, state string) (Project, error) {
 			dirty = true
 		}
 		if !dirty {
-			return *p, nil
+			return p.withRootMetadata(), nil
 		}
 		p.ExternalWorktrees = kept
 		if err := s.write(f); err != nil {
 			return Project{}, err
 		}
-		return *p, nil
+		return p.withRootMetadata(), nil
 	}
 	return Project{}, ErrNotFound
 }

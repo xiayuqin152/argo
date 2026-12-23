@@ -13,7 +13,8 @@
 }
 
 .budget-pop { position: fixed; width: 330px; max-width: calc(100vw - 16px); padding: 10px 12px 8px;
-  display: flex; flex-direction: column; gap: 8px; z-index: 80; }
+  display: flex; flex-direction: column; gap: 8px; z-index: 1000; }
+.budget-pop:has(~ .backdrop), .budget-pop:has(~ .usage-backdrop), .budget-pop:has(~ .monitor-backdrop) { z-index: 850; }
 .budget-head { display: flex; align-items: center; gap: 8px; }
 .budget-head strong { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); }
 .budget-notice { border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); border-radius: var(--radius-sm); padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }

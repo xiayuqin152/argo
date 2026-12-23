@@ -1,7 +1,7 @@
 // Markdown is the persisted document. ProseMirror nodes retain source ranges;
 // unchanged subtrees never pass through a Markdown serializer.
 import { Schema, tableNodes, fromMarkdown, toMarkdown, gfm, gfmFromMarkdown, gfmToMarkdown, math, mathFromMarkdown, mathToMarkdown, frontmatter, frontmatterFromMarkdown } from '../vendor/rich-markdown/rich-markdown.mjs';
-import { applySourceInput } from './markdown-edit-model.js';
+import { applySourceInput } from './text-edit-model.js';
 
 const origin = { default: null };
 const block = (spec) => ({ ...spec, attrs: { ...spec.attrs, origin } });
@@ -121,6 +121,7 @@ export class MarkdownDocument {
     this.ast = ast;
     this._patchCache = new WeakMap();
     this._canonicalCache = new WeakMap();
+    this._patchUsedCanonical = new WeakSet();
     this._hasSourceBlock = new WeakSet();
     const nodes = ast.children.map((n) => this.convert(n));
     this.doc = richSchema.node('doc', null, nodes.length ? nodes : [richSchema.node('paragraph')]);
@@ -144,8 +145,18 @@ export class MarkdownDocument {
     this.records.set(id, r);
     if (['paragraph', 'heading', 'table_header', 'table_cell'].includes(type)) {
       const first = ast.children?.[0], last = ast.children?.at(-1);
-      r.inlineStart = first ? first.position.start.offset : r.start + this.source.slice(r.start, r.end).search(/\S|$/);
-      r.inlineEnd = last ? last.position.end.offset : r.inlineStart;
+      if (first) {
+        r.inlineStart = first.position.start.offset;
+        r.inlineEnd = last.position.end.offset;
+      } else if (type === 'table_header' || type === 'table_cell') {
+        const rawCell = this.source.slice(r.start, r.end);
+        const leadPipe = /^[ \t]*\|[ \t]?/.exec(rawCell);
+        r.inlineStart = r.start + (leadPipe ? leadPipe[0].length : rawCell.search(/\S|$/));
+        r.inlineEnd = r.inlineStart;
+      } else {
+        r.inlineStart = r.start + this.source.slice(r.start, r.end).search(/\S|$/);
+        r.inlineEnd = r.inlineStart;
+      }
       r.inlineSpans = [];
       const walk = (nodes, at = 0) => {
         for (const n of nodes) {
@@ -189,9 +200,19 @@ export class MarkdownDocument {
           if (prefixed) return raw();
           return this.remember(a, 'paragraph', {}, this.inline(a.children));
         }
-        case 'heading': return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
-        case 'blockquote': return this.remember(a, 'blockquote', {}, blocks());
+        case 'heading': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
+          return this.remember(a, 'heading', { level: a.depth }, this.inline(a.children));
+        }
+        case 'blockquote': {
+          const content = blocks();
+          return content.some((n) => this._hasSourceBlock.has(n)) ? raw() : this.remember(a, 'blockquote', {}, content);
+        }
         case 'list': {
+          const leadPrefix = a.position.start.column > 1
+            ? this.source.slice(a.position.start.offset - (a.position.start.column - 1), a.position.start.offset)
+            : '';
+          if (leadPrefix.includes('>')) return raw();
           const content = blocks();
           const unsupported = content.some((n) => this._hasSourceBlock.has(n));
           return unsupported ? raw() : this.remember(a, a.ordered ? 'ordered_list' : 'bullet_list', a.ordered ? { order: a.start || 1 } : {}, content);
@@ -202,16 +223,22 @@ export class MarkdownDocument {
           return this.remember(a, 'list_item', { checked: a.checked ?? null }, content);
         }
         case 'code': {
-          // Indented code, info-string metadata and open fences remain source
-          // blocks: editing them as ordinary code would discard their syntax.
+          // Indented code, container-prefixed multi-line fences, info-string
+          // metadata and open fences remain source blocks so editing preserves
+          // container continuation prefixes and syntax.
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const source = this.source.slice(a.position.start.offset, a.position.end.offset);
           const fence = /^( {0,3})(`{3,}|~{3,})[^\r\n]*\r?\n/.exec(source);
           if (!fence || a.meta || !new RegExp(`(?:^|\\n) {0,3}${fence[2][0]}{${fence[2].length},}[ \\t]*$`).test(source)) return raw();
           return this.remember(a, 'code_block', { language: a.lang || '' }, a.value ? richSchema.text(a.value) : null);
         }
-        case 'math': return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        case 'math': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
+          return this.remember(a, 'math_block', {}, a.value ? richSchema.text(a.value) : null);
+        }
         case 'thematicBreak': return this.remember(a, 'horizontal_rule');
         case 'table': {
+          if (a.position.start.column > 1 && a.position.start.line !== a.position.end.line) return raw();
           const width = a.children[0].children.length;
           if (a.children.some((r) => r.children.length !== width)) return raw();
           const rows = a.children.map((row, i) => this.remember(row, 'table_row', {}, row.children.map((cell, j) => {
@@ -232,6 +259,11 @@ export class MarkdownDocument {
   canonical(node) {
     const cached = this._canonicalCache.get(node);
     if (cached !== undefined) return cached;
+    const colWidth = (s, startCol = 0) => {
+      let col = startCol;
+      for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
+      return col - startCol;
+    };
     const ast = asAST(node);
     let text;
     if (node.type.name === 'list_item') {
@@ -239,9 +271,12 @@ export class MarkdownDocument {
       const ordered = !!marker && /^\d/.test(marker[1]);
       text = print({ type: 'list', ordered, start: ordered ? parseInt(marker[1], 10) : null, children: [ast] }, ordered ? { bulletOrdered: marker[1].at(-1) } : { bullet: marker?.[1] || '-' });
       if (marker) {
+        const lineStart = this.source.lastIndexOf('\n', r.start - 1) + 1;
+        const leadCols = colWidth(this.source.slice(lineStart, r.start));
         const width = /^(?:\d+[.)]|[-*+])[ \t]+/.exec(text)[0].length;
+        const wantCols = colWidth(marker[0], leadCols);
         text = text.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, marker[0]);
-        if (marker[0].length > width) text = text.replace(/\n/g, '\n' + ' '.repeat(marker[0].length - width));
+        if (wantCols > width) text = text.replace(/\n/g, '\n' + ' '.repeat(wantCols - width));
       }
     } else text = print(ast);
     const out = node.type.name === 'source_block' ? text : text.replace(/\r?\n/g, this.eol);
@@ -249,10 +284,17 @@ export class MarkdownDocument {
     return out;
   }
   patchList(node, r) {
+    const prefixCols = (s, startCol = 0) => {
+      let col = startCol;
+      for (const ch of s) col = ch === '\t' ? col + (4 - (col % 4)) : col + 1;
+      return col - startCol;
+    };
     const old = children(r.node), positions = new Map(old.map((n, i) => [n.attrs.origin, i]));
     const first = this.records.get(old[0].attrs.origin);
     const raw = this.source.slice(first.start, first.end), marker = /^(\d+[.)]|[-*+])([ \t]+)/.exec(raw);
-    const indent = ' '.repeat(r.ast.position.start.column - 1), used = new Set();
+    const listLineStart = this.source.lastIndexOf('\n', r.start - 1) + 1;
+    const indentCols = prefixCols(this.source.slice(listLineStart, r.start));
+    const indent = ' '.repeat(indentCols), used = new Set();
     const style = marker ? marker[1] : '-';
     let out = '';
     for (const [i, item] of children(node).entries()) {
@@ -267,10 +309,17 @@ export class MarkdownDocument {
         // keep that item's original marker even when its body is reserialized.
         const own = /^(\d+[.)]|[-*+])([ \t]+)/.exec(this.source.slice(ir.start, ir.end));
         if (own) value = value.replace(/^(\d+[.)]|[-*+])([ \t]+)/, own[0]);
+        if (indent && this._patchUsedCanonical.has(item)) value = value.replace(/\r?\n/g, this.eol + indent);
       } else {
         const nextMarker = /^\d/.test(style) ? `${(node.attrs.order || 1) + i}${style.at(-1)}` : style;
-        value = this.canonical(item).replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextMarker + (marker?.[2] || ' '));
-        value = value.replace(/\r?\n/g, this.eol + indent);
+        const nextPrefix = nextMarker + (marker?.[2] || ' ');
+        const canon = this.canonical(item);
+        const oldPrefix = /^(?:\d+[.)]|[-*+])[ \t]+/.exec(canon)?.[0] || '';
+        const oldCols = prefixCols(oldPrefix, indentCols);
+        const nextCols = prefixCols(nextPrefix, indentCols);
+        const extra = nextCols > oldCols ? ' '.repeat(nextCols - oldCols) : '';
+        value = canon.replace(/^(?:\d+[.)]|[-*+])[ \t]+/, nextPrefix);
+        value = value.replace(/\r?\n/g, () => `${this.eol}${indent}${extra}`);
       }
       out += gap + value;
     }
@@ -280,7 +329,7 @@ export class MarkdownDocument {
     const oldRows = children(r.node), headerRecord = this.records.get(oldRows[0].attrs.origin);
     const afterHeader = this.source.slice(headerRecord.end, r.end);
     const match = /^(\r\n|\n|\r)([^\r\n]+)(\r\n|\n|\r)?/.exec(afterHeader);
-    if (!match) return this.canonical(node);
+    if (!match) { this._patchUsedCanonical.add(node); return this.canonical(node); }
     const delimiter = match[2], parts = delimiter.split('|');
     const left = /^\s*$/.test(parts[0]) ? parts.shift() + '|' : '';
     const right = /^\s*$/.test(parts.at(-1)) ? '|' + parts.pop() : '';
@@ -300,7 +349,10 @@ export class MarkdownDocument {
       const prefix = /^[ \t]*\|/.exec(template)?.[0] || '', suffix = /\|[ \t]*$/.exec(template)?.[0] || '';
       return prefix + children(row).map((cell) => {
         const cr = this.records.get(cell.attrs.origin);
-        if (!cr || !columns.has(cell.attrs.origin)) return ' ' + print({ type: 'paragraph', children: phrasing(cell.firstChild) }).replace(/(?<!\\)\|/g, '\\|') + ' ';
+        if (!cr || !columns.has(cell.attrs.origin)) return ' ' + print({ type: 'tableCell', children: phrasing(cell.firstChild) }) + ' ';
+        if (!cr.node.content.eq(cell.content) && !cr.ast.children?.length) {
+          return ' ' + print({ type: 'tableCell', children: phrasing(cell.firstChild) }) + ' ';
+        }
         const value = cr.node.content.eq(cell.content) ? this.source.slice(cr.start, cr.end) : this.patchInline(cell, cr);
         const column = columns.get(cell.attrs.origin), oldRow = cellRows.get(cell.attrs.origin);
         let body = value;
@@ -314,32 +366,47 @@ export class MarkdownDocument {
   }
   patchInline(node, r) {
     const inline = node.isTextblock ? node : node.firstChild;
+    if (node.type.name === 'heading' && (!r.ast.children?.length || !inline.content.size)) {
+      this._patchUsedCanonical.add(node);
+      return this.canonical(node);
+    }
     const previous = r.node.isTextblock ? r.node : r.node.firstChild;
     const start = previous.content.findDiffStart(inline.content);
     const end = previous.content.findDiffEnd(inline.content);
     if (start === null || !end) return this.source.slice(r.start, r.end);
-    if (end.a < start) { end.b += start - end.a; end.a = start; }
+    const overlap = start - Math.min(end.a, end.b);
+    if (overlap > 0) { end.a += overlap; end.b += overlap; }
     const delta = end.b - end.a;
+    const container = r.ast.type === 'tableCell' ? 'tableCell' : 'paragraph';
     const spans = r.inlineSpans.filter((s) => s.from <= start && s.to >= end.a).sort((a, b) => (a.to - a.from) - (b.to - b.from));
     for (const span of spans) {
       const a = span.ast;
       if (a.type !== 'text') continue;
       const now = inline.content.cut(span.from, span.to + delta), old = previous.content.cut(span.from, span.to);
+      if (now.childCount === 0) continue;
       const sameMarks = children({ childCount: now.childCount, child: (i) => now.child(i) }).every((n) => n.isText && n.sameMarkup(old.firstChild));
       if (!sameMarks) continue;
       const raw = this.source.slice(a.position.start.offset, a.position.end.offset);
       let value = now.textBetween(0, now.size);
-      if (raw.replace(/\r\n?/g, '\n') === a.value) {
-        const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
+      const hasMarks = (old.firstChild?.marks?.length || 0) > 0;
+      if (hasMarks && (/[[\]*_~`\\$<>]/.test(value) || /^\s|\s$/.test(value))) continue;
+      const from = start - span.from, oldTo = end.a - span.from, newTo = end.b - span.from;
+      const atSecondaryLine = a.position.start.line > r.ast.position.start.line;
+      const hasLineStart = a.position.start.column === 1 || span.from === 0 || a.value.includes('\n') || value.includes('\n');
+      const blockTriggerAtLineStart = hasLineStart && (
+        /^(?: {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|>\s?|`{3,}|~{3,}|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$))/m.test(value)
+        || /\n {0,3}(?:=+|-+)[ \t]*$/m.test(value)
+        || (atSecondaryLine && /^ {0,3}(?:=+|-+)[ \t]*$/m.test(value))
+      );
+      if (!blockTriggerAtLineStart && raw.replace(/\r\n?/g, '\n') === a.value && !(start > span.from && a.value[start - span.from - 1] === '\\')) {
         const inserted = value.slice(from, newTo);
         // Give the serializer the surrounding word context: a space typed at
         // the end of a heading is not a leading space of a fresh paragraph.
         const head = from && a.value[from - 1] !== '\n' ? 'a' : '';
         const tail = oldTo < a.value.length && a.value[oldTo] !== '\n' ? 'a' : '';
-        let escaped = inserted ? print({ type: 'paragraph', children: [{ type: 'text', value: head + inserted + tail }] }).slice(head.length, tail ? -tail.length : undefined) : '';
-        if (r.ast.type === 'tableCell') escaped = escaped.replace(/(?<!\\)\|/g, '\\|');
+        const escaped = inserted ? print({ type: container, children: [{ type: 'text', value: head + inserted + tail }] }).slice(head.length, tail ? -tail.length : undefined) : '';
         value = raw.slice(0, offsetInRaw(raw, from)) + escaped.replace(/\r?\n/g, this.eol) + raw.slice(offsetInRaw(raw, oldTo));
-      } else value = print({ type: 'paragraph', children: [{ type: 'text', value }] });
+      } else value = print({ type: container, children: [{ type: 'text', value }] }).replace(/\r?\n/g, this.eol);
       return this.source.slice(r.start, a.position.start.offset) + value + this.source.slice(a.position.end.offset, r.end);
     }
     // A mark/image/link edit rewrites only the touched top-level inline nodes.
@@ -349,12 +416,10 @@ export class MarkdownDocument {
     if (touched.length) {
       const first = touched[0], last = touched.at(-1);
       const fragment = inline.content.cut(first.from, last.to + delta);
-      let value = print({ type: 'paragraph', children: phrasing(schemaParagraph(fragment)) });
-      if (r.ast.type === 'tableCell') value = value.replace(/(?<!\\)\|/g, '\\|');
+      const value = print({ type: container, children: phrasing(schemaParagraph(fragment)) });
       return this.source.slice(r.start, first.ast.position.start.offset) + value.replace(/\r?\n/g, this.eol) + this.source.slice(last.ast.position.end.offset, r.end);
     }
-    let value = print({ type: 'paragraph', children: phrasing(inline) });
-    if (r.ast.type === 'tableCell') value = value.replace(/(?<!\\)\|/g, '\\|');
+    const value = print({ type: container, children: phrasing(inline) });
     return this.source.slice(r.start, r.inlineStart) + value.replace(/\r?\n/g, this.eol) + this.source.slice(r.inlineEnd, r.end);
   }
   patch(node) {
@@ -366,7 +431,7 @@ export class MarkdownDocument {
   }
   _patch(node) {
     const r = this.records.get(node.attrs.origin);
-    if (!r || node.type !== r.node.type) return this.canonical(node);
+    if (!r || node.type !== r.node.type) { this._patchUsedCanonical.add(node); return this.canonical(node); }
     const original = this.source.slice(r.start, r.end);
     if (node.eq(r.node)) return original;
     if (node.type.name === 'source_block') return node.textContent;
@@ -395,7 +460,12 @@ export class MarkdownDocument {
       let at = r.start, out = '';
       for (const child of now) {
         const cr = this.records.get(child.attrs.origin);
-        out += this.source.slice(at, cr.start) + this.patch(child); at = cr.end;
+        const childText = this.patch(child);
+        if (this._patchUsedCanonical.has(child) && cr.ast.position.start.column > 1 && childText.includes('\n')) {
+          this._patchUsedCanonical.add(node);
+          return this.canonical(node);
+        }
+        out += this.source.slice(at, cr.start) + childText; at = cr.end;
       }
       out += this.source.slice(at, r.end);
       if (taskOnly && node.attrs.checked !== r.node.attrs.checked) {
@@ -406,6 +476,7 @@ export class MarkdownDocument {
       }
       return out;
     }
+    this._patchUsedCanonical.add(node);
     return this.canonical(node);
   }
   serialize(doc = this.doc) {

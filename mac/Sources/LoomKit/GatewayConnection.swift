@@ -147,109 +147,6 @@ struct OpenedStream {
     let rest: Data
 }
 
-/// Reads one line on the connection queue. Its owner bounds the whole request;
-/// there is no separate first-reply deadline for an upgrade upload.
-final class LineReader: @unchecked Sendable {
-    private let connection: NWConnection
-    private var buffer: LineBuffer
-    private let done: (Result<(Data, Data), GatewayError>) -> Void
-    private let closedError: () -> GatewayError
-    private var finished = false
-    private var ended = false
-
-    init(_ connection: NWConnection, buffer: LineBuffer = LineBuffer(max: GatewayHeader.maxLine),
-         closedError: @escaping () -> GatewayError,
-         done: @escaping (Result<(Data, Data), GatewayError>) -> Void) {
-        self.connection = connection
-        self.buffer = buffer
-        self.closedError = closedError
-        self.done = done
-    }
-
-    func start() { step() }
-
-    private func step() {
-        switch buffer.next() {
-        case .line(let line):
-            finish(.success((line, buffer.takeRest())))
-        case .tooLong:
-            finish(.failure(.protocolError("网关的回复过长")))
-        case .needMore:
-            if ended {
-                finish(.failure(closedError()))
-                return
-            }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [self] data, _, isComplete, error in
-                guard !finished else { return }
-                if let data { buffer.append(data) }
-                if isComplete || error != nil { ended = true }
-                step()
-            }
-        }
-    }
-
-    private func finish(_ result: Result<(Data, Data), GatewayError>) {
-        guard !finished else { return }
-        finished = true
-        done(result)
-    }
-}
-
-/// Establishes pinned TLS only. `upgrade` must send its body before waiting
-/// for a result; the ordinary StreamOpener adds a header/reply exchange.
-final class GatewayConnector: @unchecked Sendable {
-    private var connection: NWConnection?
-    private var timer: DispatchWorkItem?
-    private let mismatch = Flag()
-    private var completion: ((Result<NWConnection, GatewayError>) -> Void)?
-
-    static func connect(_ endpoint: GatewayEndpoint, queue: DispatchQueue, timeout: TimeInterval = 10,
-                        completion: @escaping (Result<NWConnection, GatewayError>) -> Void) -> GatewayConnector {
-        let connector = GatewayConnector(completion)
-        connector.start(endpoint, queue: queue, timeout: timeout)
-        return connector
-    }
-
-    private init(_ completion: @escaping (Result<NWConnection, GatewayError>) -> Void) {
-        self.completion = completion
-    }
-
-    private func start(_ endpoint: GatewayEndpoint, queue: DispatchQueue, timeout: TimeInterval) {
-        let conn = NWConnection(to: endpoint.nwEndpoint,
-                                using: GatewayTLS.parameters(fingerprint: endpoint.fingerprint, mismatch: mismatch, queue: queue))
-        connection = conn
-        let timer = DispatchWorkItem { [weak self] in
-            self?.finish(.failure(.timeout("连接远程网关 \(endpoint.host):\(endpoint.port) 超时（\(Int(timeout)) 秒）")))
-        }
-        self.timer = timer
-        queue.asyncAfter(deadline: .now() + timeout, execute: timer)
-        conn.stateUpdateHandler = { [self] state in
-            switch state {
-            case .ready: finish(.success(conn))
-            case .waiting(let error), .failed(let error):
-                if mismatch.value { finish(.failure(.fingerprintChanged)) }
-                else if error.closedInHandshake { finish(.failure(.handshakeClosed(describe(error)))) }
-                else { finish(.failure(.network(describe(error)))) }
-            case .cancelled: finish(.failure(.network("连接已取消")))
-            default: break
-            }
-        }
-        conn.start(queue: queue)
-    }
-
-    func cancel() { finish(.failure(.network("连接已取消"))) }
-
-    private func finish(_ result: Result<NWConnection, GatewayError>) {
-        guard let completion else { return }
-        self.completion = nil
-        timer?.cancel(); timer = nil
-        connection?.stateUpdateHandler = nil
-        if case .failure = result { connection?.cancel() }
-        connection = nil
-        completion(result)
-    }
-}
-
 /// Opens one gateway stream: TLS with the pinned certificate, the header
 /// line, the reply line.
 final class StreamOpener: @unchecked Sendable {
@@ -257,8 +154,9 @@ final class StreamOpener: @unchecked Sendable {
     private let headerLine: Data
     private let queue: DispatchQueue
     private let callbackQueue: DispatchQueue
-    private let completion: (Result<OpenedStream, GatewayError>) -> Void
-    private var connector: GatewayConnector?
+    private var completion: ((Result<OpenedStream, GatewayError>) -> Void)?
+    private let mismatch = Flag()
+    private var buffer = LineBuffer(max: GatewayHeader.maxLine)
     private var connection: NWConnection?
     private var finished = false
     private var timer: DispatchWorkItem?
@@ -302,46 +200,58 @@ final class StreamOpener: @unchecked Sendable {
         }
         self.timer = timer
         queue.asyncAfter(deadline: .now() + timeout, execute: timer)
-        connector = GatewayConnector.connect(endpoint, queue: queue, timeout: timeout) { [self] result in
-            guard !finished else {
-                if case .success(let conn) = result { conn.cancel() }
-                return
-            }
-            switch result {
-            case .failure(let error): finish(.failure(error))
-            case .success(let conn):
-                connection = conn
+        let conn = NWConnection(to: endpoint.nwEndpoint,
+                                using: GatewayTLS.parameters(fingerprint: endpoint.fingerprint, mismatch: mismatch, queue: queue))
+        connection = conn
+        conn.stateUpdateHandler = { [self] state in
+            guard !finished else { return }
+            switch state {
+            case .ready:
+                conn.stateUpdateHandler = nil
                 conn.send(content: headerLine, completion: .contentProcessed { [self] error in
                     guard !finished else { return }
                     if let error { finish(.failure(.network(describe(error)))) }
                     else { readReply(conn) }
                 })
+            case .waiting(let error), .failed(let error):
+                if mismatch.value { finish(.failure(.fingerprintChanged)) }
+                else if error.closedInHandshake { finish(.failure(.handshakeClosed(describe(error)))) }
+                else { finish(.failure(.network(describe(error)))) }
+            case .cancelled: finish(.failure(.network("连接已取消")))
+            default: break
             }
         }
+        conn.start(queue: queue)
     }
 
     private func readReply(_ conn: NWConnection) {
-        let reader = LineReader(conn, closedError: { .network("网关关闭了连接（Argo 版本可能不支持这个请求）") }) { [self] result in
-            switch result {
-            case .success(let (line, rest)):
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [self] data, _, ended, error in
+            guard !finished else { return }
+            if let data { buffer.append(data) }
+            switch buffer.next() {
+            case .line(let line):
                 do {
                     let reply = try GatewayReply.parse(line)
                     if let error = reply.failure {
                         finish(.failure(error))
                     } else {
-                        finish(.success(OpenedStream(connection: conn, reply: reply, rest: rest)))
+                        finish(.success(OpenedStream(connection: conn, reply: reply, rest: buffer.takeRest())))
                     }
                 } catch let error as GatewayError {
                     finish(.failure(error))
                 } catch {
                     finish(.failure(.protocolError(error.localizedDescription)))
                 }
-            case .failure(let error):
-                finish(.failure(error))
+            case .tooLong:
+                finish(.failure(.protocolError("网关的回复过长")))
+            case .needMore:
+                if ended || error != nil {
+                    finish(.failure(.network("网关关闭了连接（Argo 版本可能不支持这个请求）")))
+                } else {
+                    readReply(conn)
+                }
             }
         }
-        // The overall timer already bounds the wait.
-        reader.start()
     }
 
     private func finish(_ result: Result<OpenedStream, GatewayError>) {
@@ -349,14 +259,15 @@ final class StreamOpener: @unchecked Sendable {
         finished = true
         timer?.cancel()
         timer = nil
-        connector?.cancel(); connector = nil
+        connection?.stateUpdateHandler = nil
         if case .failure = result { connection?.cancel() }
         connection = nil
         let completion = self.completion
+        self.completion = nil
         if callbackQueue === queue {
-            completion(result)
+            completion?(result)
         } else {
-            callbackQueue.async { completion(result) }
+            callbackQueue.async { completion?(result) }
         }
     }
 }
@@ -368,6 +279,7 @@ final class StreamOpener: @unchecked Sendable {
 final class Splice: @unchecked Sendable {
     private static let chunkSize = 256 * 1024
     private static let maxInFlight = 512 * 1024
+    static let halfCloseTimeout: TimeInterval = 30
 
     private final class PipeState {
         var inFlightBytes = 0
@@ -382,6 +294,8 @@ final class Splice: @unchecked Sendable {
     private let queue: DispatchQueue
     private var open = 2
     private var closed = false
+    private var halfCloseWork: DispatchWorkItem?
+    private var lastActivity: TimeInterval = MonotonicClock.now()
     private let pipeBtoA = PipeState()
     private let pipeAtoB = PipeState()
     var onClose: (() -> Void)?
@@ -436,6 +350,7 @@ final class Splice: @unchecked Sendable {
             state.reading = false
             guard !closed else { return }
             if let data, !data.isEmpty {
+                lastActivity = MonotonicClock.now()
                 pipelinedSend(data, from: from, to: to, state: state)
             }
             if isComplete {
@@ -460,6 +375,7 @@ final class Splice: @unchecked Sendable {
 
     private func pipelinedSend(_ data: Data, from: NWConnection, to: NWConnection, state: PipeState) {
         guard !closed else { return }
+        lastActivity = MonotonicClock.now()
         let count = data.count
         state.inFlightBytes += count
         state.inFlightSends += 1
@@ -472,6 +388,7 @@ final class Splice: @unchecked Sendable {
                 closeOnQueue()
                 return
             }
+            lastActivity = MonotonicClock.now()
             transferred?(toA, count)
             if state.inFlightSends == 0 {
                 if state.eofReceived {
@@ -491,8 +408,16 @@ final class Splice: @unchecked Sendable {
 
     private func send(_ data: Data, to: NWConnection, then: @escaping () -> Void) {
         guard !data.isEmpty else { then(); return }
+        lastActivity = MonotonicClock.now()
         to.send(content: data, completion: .contentProcessed { [self] error in
-            if error != nil { closeOnQueue() } else { transferred?(to === a, data.count); then() }
+            guard !closed else { return }
+            if error != nil {
+                closeOnQueue()
+            } else {
+                lastActivity = MonotonicClock.now()
+                transferred?(to === a, data.count)
+                then()
+            }
         })
     }
 
@@ -510,6 +435,7 @@ final class Splice: @unchecked Sendable {
                 }
             }
             if let data, !data.isEmpty {
+                lastActivity = MonotonicClock.now()
                 filteredSend(data, from: from, to: to, then: next)
             } else {
                 next()
@@ -533,10 +459,15 @@ final class Splice: @unchecked Sendable {
 
     private func finishDirection(_ to: NWConnection) {
         guard !closed else { return }
-        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [self] _ in
+        to.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [self] error in
             guard !closed else { return }
+            if error != nil {
+                closeOnQueue()
+                return
+            }
             open -= 1
             if open == 0 { closeOnQueue() }
+            else if open == 1 { armHalfCloseTimeout() }
         })
     }
 
@@ -546,13 +477,34 @@ final class Splice: @unchecked Sendable {
         queue.async { [self] in closeOnQueue() }
     }
 
+    private func armHalfCloseTimeout(after delay: TimeInterval = Splice.halfCloseTimeout) {
+        guard !closed, halfCloseWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed else { return }
+            self.halfCloseWork = nil
+            let idle = MonotonicClock.now() - self.lastActivity
+            if idle >= Self.halfCloseTimeout {
+                self.closeOnQueue()
+            } else {
+                self.armHalfCloseTimeout(after: Self.halfCloseTimeout - idle)
+            }
+        }
+        halfCloseWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func closeOnQueue() {
         guard !closed else { return }
         closed = true
+        halfCloseWork?.cancel()
+        halfCloseWork = nil
         a.stateUpdateHandler = nil
         b.stateUpdateHandler = nil
         a.cancel()
         b.cancel()
+        transferred = nil
+        filterAtoB = nil
+        filterBtoA = nil
         let onClose = self.onClose
         self.onClose = nil
         onClose?()
@@ -563,14 +515,68 @@ final class Splice: @unchecked Sendable {
 /// credential; the certificate must match the code's fingerprint.
 public enum GatewayPairing {
     public static func pair(_ code: PairingCode, name: String, forwardedPort: Int? = nil) async throws -> GatewayCredential {
-        let queue = DispatchQueue(label: "loom.gateway.pair")
-        let opened: OpenedStream = try await withCheckedThrowingContinuation { continuation in
-            let endpoint = forwardedPort.map { GatewayEndpoint(host: "127.0.0.1", port: $0, fingerprint: code.fingerprint) } ?? GatewayEndpoint(code)
-            StreamOpener.open(endpoint, header: .pair(secret: code.secret, name: name), queue: queue, timeout: 15) {
-                continuation.resume(with: $0.mapError { $0 as Error })
+        final class OpenerBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+            private var opener: StreamOpener?
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
+            func set(_ opener: StreamOpener?) {
+                lock.lock()
+                let cancelNow = cancelled
+                if !cancelNow { self.opener = opener }
+                lock.unlock()
+                if cancelNow { opener?.cancel() }
+            }
+
+            func clear() {
+                lock.lock()
+                opener = nil
+                lock.unlock()
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let opener = self.opener
+                self.opener = nil
+                lock.unlock()
+                opener?.cancel()
             }
         }
+
+        let queue = DispatchQueue(label: "loom.gateway.pair")
+        let box = OpenerBox()
+        let endpoint = forwardedPort.map { GatewayEndpoint(host: "127.0.0.1", port: $0, fingerprint: code.fingerprint) } ?? GatewayEndpoint(code)
+        let opened: OpenedStream = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled || Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let opener = StreamOpener.open(endpoint, header: .pair(secret: code.secret, name: name), queue: queue, timeout: 15) { result in
+                        box.clear()
+                        if box.isCancelled {
+                            if case .success(let opened) = result { opened.connection.cancel() }
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        continuation.resume(with: result.mapError { $0 as Error })
+                    }
+                    box.set(opener)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
         opened.connection.cancel()
+        try Task.checkCancellation()
         guard let device = opened.reply.device, GatewayCredential.validDevice(device),
               let token = opened.reply.token, GatewayCredential.validToken(token) else {
             throw GatewayError.protocolError("网关返回的设备凭据格式不对（远程上的 Argo 版本可能不匹配）")

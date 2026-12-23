@@ -210,7 +210,14 @@ try {
 
     if (!partialExit) process.kill(server.pid, 'SIGCONT');
     const response = await queuePromise;
-    assert.ok(response.status >= 400, `old run was accepted after handoff: ${response.text}`);
+    assert.equal(response.status, 409, `old run was accepted after handoff: ${response.text}`);
+    if (!partialExit) {
+      assert.notEqual(response.data.notSent, true, 'the old CLI already consumed the paste');
+      const queue = await api('GET', `/api/agents/${run}/queue`);
+      const held = queue.items.filter(item => item.text === text);
+      assert.equal(held.length, 1, 'retain exactly one receipt after a partial send');
+      assert.ok(held[0].deliveryUnknown, 'a handoff must prevent the queued paste from replaying');
+    }
     assert.notEqual(response.data.delivered, true);
     assert.equal(fs.existsSync(`${env.HOME}/shell-input`), false, 'old Agent Enter reached the waiting shell');
     event(partialExit ? 'unconsumed-paste-refused' : 'old-run-enter-refused', { response, shellReadStillWaiting: true });

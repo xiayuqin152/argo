@@ -331,9 +331,7 @@ func TestTerminalQuickInputReadsTheScreen(t *testing.T) {
 	// The screen cannot be read: refused with that reason, not as a dialog.
 	t.Run("screen unreadable", func(t *testing.T) {
 		term, log := cli(t, "claude", prompt, 1, "")
-		read := resumeScreen
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, errors.New("screen op failed") }
-		defer func() { resumeScreen = read }()
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return ptyd.Screen{}, errors.New("screen op failed") })()
 		w := send(term, submit)
 		refused(t, w, "guard")
 		if !strings.Contains(w.Body.String(), "screen op failed") {
@@ -554,5 +552,12 @@ func TestTerminalSubmitProgramInputAndBadRequestSetNotSent(t *testing.T) {
 	if body["code"] != "program_input" || body["notSent"] != true || body["error"] != errProgramInput.Error() {
 		t.Fatalf("program_input body = %s, want code=program_input, notSent=true, exact error", w.Body.String())
 	}
+
+	// Non-existent terminal -> 404 with notSent:true.
+	w = e.do(http.MethodPost, "/api/terminals/missing/input", map[string]any{"data": "hello", "submit": true}, bearer)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing terminal status = %d %s, want 404", w.Code, w.Body)
+	}
+	assertNotSent(t, w, true)
 }
 

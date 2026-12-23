@@ -4,33 +4,48 @@ import { activeHostID } from './host-client.js';
 import { addSettingsSection } from './settings.js';
 import { confirmDialog, modal } from './ui.js';
 import { errorLine } from './error-model.js';
-import { app } from './state.js';
+import { app, focusRef, stillFocused } from './state.js';
 import { liveLeaders, rolesMessage } from './team-model.js';
 import { deliver } from './delivery.js';
 import { sendSummary } from './multisend-model.js';
 import { RANKS, QUOTAS, SPEEDS, UNDO_MS, cleanTiers, tierSummary, newTier } from './model-tiers-model.js';
 
 function modelTiersSection() {
-  const api = apiFor(activeHostID());
+  const host = activeHostID();
+  const api = apiFor(host);
   const box = h('div.set-group', { role: 'group', 'aria-labelledby': 'model-tiers-h' },
     h('h3#model-tiers-h', '模型档位'),
     h('p.team-note', 'Lead 按任务难度自动选模型，不用再提醒安排 worker。角色决定职责与权限，档位决定 CLI 与模型；不限量档只看能力和速度。有安全且可派的待办时持续调度。'),
     h('p.team-note', '初始能力与速度来自公开模型资料，按 profile 的明确模型名推导；未识别的模型和账户额度标为未知。可按实际体验修改；模型留空使用 CLI 默认。不会自动测连通或消耗模型额度。'));
   const body = h('div'), status = h('div.team-msg', { role: 'status', 'aria-live': 'polite' });
   box.append(body, status);
-  let rows = [], profiles = [], custom = false, busy = false, loaded = false, undo = null, timer = null;
+  const visibleBox = () => {
+    if (activeHostID() !== host || !box.isConnected) return false;
+    for (let p = box; p; p = p.parentElement) if (p.hidden) return false;
+    return true;
+  };
+  let rows = [], profiles = [], custom = false, busy = false, sending = false, previewing = false, loaded = false, undo = null, timer = null;
   const note = (text, error = false, canUndo = false, tell = false) => {
     status.className = 'team-msg' + (error ? ' err' : '');
     put(status, text);
     if (canUndo && undo) status.append(' ', h('button.btn.sm', { type: 'button', disabled: busy, onclick: undoReset }, '撤销'));
-    const leaders = tell ? liveLeaders(app.agents?.values()) : [];
-    if (leaders.length) status.append(' ', h('button.btn.sm', { type: 'button', disabled: busy, onclick: async () => {
+    const leaders = tell && activeHostID() === host ? liveLeaders(app.agents?.values()) : [];
+    if (leaders.length) status.append(' ', h('button.btn.sm.model-tiers-tell', { type: 'button', disabled: busy || sending, onclick: async () => {
+      if (busy || sending || !visibleBox()) return;
+      const focus = focusRef();
+      const stillHere = () => visibleBox() && stillFocused(focus);
+      sending = true; enable();
       try {
         const table = (await api.runLeadPrompt(leaders[0].run)).roles;
+        if (!stillHere()) return;
         const all = [];
-        for (const a of leaders) all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, text: rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
-        note(sendSummary(all, run => run).state, all.some(x => !x.r.ok || x.r.unknown || x.r.pasted || x.r.native && x.r.native.state !== 'accepted'));
-      } catch (e) { note('读取档位表失败：' + errorLine(e), true); }
+        for (const a of leaders) {
+          if (!stillHere()) return;
+          all.push({ key: a.run, run: a.run, r: await deliver({ run: a.run, hostID: host, valid: stillHere, text: rolesMessage(table), submit: true, source: 'roles', when: 'auto', focus: false, notify: false }) });
+        }
+        if (stillHere()) note(sendSummary(all, run => run).state, all.some(x => !x.r.ok || x.r.unknown || x.r.pasted || x.r.native && x.r.native.state !== 'accepted'));
+      } catch (e) { if (stillHere()) note('读取档位表失败：' + errorLine(e), true); }
+      finally { sending = false; enable(); }
     } }, '发给正在运行的主 Agent'));
   };
   const accept = (r) => { rows = r.tiers || []; custom = !!r.custom; loaded = true; };
@@ -58,19 +73,27 @@ function modelTiersSection() {
     try {
       const r = await api.resetModelTiers(); accept(r); undo = before; clearTimeout(timer);
       render(); note('已恢复默认模型档位' + (r.backup ? `，原表留底为 ${basename(r.backup)}` : '') + (undo ? '（15 秒内可以撤销）' : ''), false, !!undo, true);
-      if (undo) timer = setTimeout(() => { undo = null; note('已恢复默认模型档位', false, false, true); }, UNDO_MS);
+      if (undo) timer = setTimeout(() => { undo = null; if (box.isConnected && activeHostID() === host) note('已恢复默认模型档位', false, false, true); }, UNDO_MS);
     } catch (e) { note('恢复失败：' + errorLine(e), true); }
     finally { busy = false; enable(); }
   };
   const preview = async () => {
+    if (previewing) return;
+    previewing = true; enable();
     try {
       const d = await api.defaultModelTiers();
-      modal({ title: '默认模型档位（只看，不会改动）', center: true,
+      if (!visibleBox()) return;
+      await modal({ title: '默认模型档位（只看，不会改动）', center: true,
         body: h('div', d.tiers.length ? d.tiers.map((t) => h('p.team-note', tierSummary(t), h('br'), `擅长：${t.strengths}；短板：${t.weaknesses}；适合：${t.suitable}`)) : h('p', '没有可用的 Claude 系或 Codex 系 CLI 配置。')),
         buttons: [{ label: '关闭', value: null }] });
-    } catch (e) { note('读取默认表失败：' + errorLine(e), true); }
+    } catch (e) { if (visibleBox()) note('读取默认表失败：' + errorLine(e), true); }
+    finally { previewing = false; enable(); }
   };
-  const enable = () => { for (const el of box.querySelectorAll('input, select, button')) el.disabled = busy; };
+  const enable = () => {
+    for (const el of box.querySelectorAll('input, select, button')) {
+      el.disabled = busy || (el.classList?.contains('model-tiers-tell') && sending) || (el.classList?.contains('model-tiers-preview') && previewing);
+    }
+  };
   function render() {
     body.textContent = '';
     if (!loaded) return;
@@ -101,7 +124,7 @@ function modelTiersSection() {
       h('button.btn.sm', { type: 'button', onclick: () => { rows.push(newTier(profiles[0]?.name)); render(); body.querySelector('.model-tier:last-child input')?.focus(); } }, '添加档位'),
       h('button.btn.sm.primary', { type: 'button', onclick: save }, '保存档位'),
       custom ? h('button.btn.sm', { type: 'button', onclick: reset }, '恢复默认') : null,
-      h('button.btn.sm', { type: 'button', onclick: preview }, '先看看默认表')));
+      h('button.btn.sm.model-tiers-preview', { type: 'button', onclick: preview }, '先看看默认表')));
     enable();
   }
   note('正在读取…');

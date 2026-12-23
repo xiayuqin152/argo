@@ -115,7 +115,7 @@ const q = (sel) => `document.querySelector(${JSON.stringify(sel)})`;
 const byText = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => e.textContent.includes(${JSON.stringify(text)}))`;
 const ctxRow = (key) => `document.querySelector('.directory-option[data-ctx=' + CSS.escape(${JSON.stringify(key)}) + ']')`;
 async function openDirectories() {
-  await click(q('[aria-label="选择工作目录"]'));
+  await ev('void __loom.sidebar.openDirectories(__loom.app.ws)');
   await until(q('.directory-option[data-ctx]'), '按需工作目录选择器打开');
 }
 async function chooseContext(ctx) {

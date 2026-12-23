@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -293,10 +294,28 @@ func TestSessionLibraryShowsTheNewestRunsEnd(t *testing.T) {
 
 func writeLiveClaudeRegistry(t *testing.T, claudeHome, cwd, sessionID string) string {
 	t.Helper()
-	pid := os.Getpid()
+	// Linux /proc still reports the original environment after t.Setenv.
+	// Launch the registry owner with the fixture's Claude home.
+	cmd := exec.Command("cat")
+	cmd.Dir = cwd
+	cmd.Env = []string{"CLAUDE_CONFIG_DIR=" + claudeHome}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	pid := cmd.Process.Pid
 	start := providers.ProcessStart(pid)
 	if start == "" {
-		t.Fatal("empty ProcessStart for current test process")
+		t.Fatal("empty ProcessStart for registry fixture")
 	}
 	dir := filepath.Join(claudeHome, "sessions")
 	if err := os.MkdirAll(dir, 0700); err != nil {

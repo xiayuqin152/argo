@@ -37,8 +37,8 @@ function installSelectors() {
     if (selector === '[data-key]') return nodes.filter((n) => n.dataset.key);
     if (selector === '[data-key]:not(.set-reset)') return nodes.filter((n) => n.dataset.key && !n.classList.contains('set-reset'));
     if (selector === '[role="switch"][data-key]') return nodes.filter((n) => n.getAttribute('role') === 'switch' && n.dataset.key);
-    if (selector === '.set-changed, .set-reset, .set-reset-slot, .set-read-err') {
-      return nodes.filter((n) => ['set-changed', 'set-reset', 'set-reset-slot', 'set-read-err'].some((name) => n.classList.contains(name)));
+    if (selector === '.set-changed, .set-reset, .set-read-err') {
+      return nodes.filter((n) => ['set-changed', 'set-reset',  'set-read-err'].some((name) => n.classList.contains(name)));
     }
     return queries.call(this, selector);
   };

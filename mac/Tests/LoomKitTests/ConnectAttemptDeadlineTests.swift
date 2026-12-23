@@ -33,7 +33,7 @@ final class ConnectAttemptDeadlineTests: XCTestCase {
         let up = try LoomSource.slice(tunnel, from: "private func controlUp(", to: "conn.send(content: ControlMessage.clientHello")
         XCTAssertTrue(up.contains("let helloLimit = controlAttempt.limit(10)")
                       && up.contains("queue.asyncAfter(deadline: .now() + helloLimit, execute: helloDeadline)"))
-        let token = try LoomSource.slice(tunnel, from: "public func loomdToken(", to: "public func upgrade(")
+        let token = try LoomSource.slice(tunnel, from: "public func loomdToken(", to: "// MARK: Lifecycle")
         XCTAssertTrue(token.contains("open(GatewayHeader(op: .token, credential: credential), timeout: timeout)"))
     }
 
@@ -47,16 +47,16 @@ final class ConnectAttemptDeadlineTests: XCTestCase {
                           "the 15 s gateway handshake budget must start after Tailcat bootstrap succeeds")
     }
 
-    /// The session spends what is left on the token and the health check; an upgrade (with its
-    /// confirmation and re-exec) is outside the attempt and starts a new one.
-    func testTheSessionSpendsTheRestOnTokenAndHealthAndAnUpgradeStartsANewOne() throws {
+    func testTheSessionChecksCompatibilityAndSpendsTheRestOnTokenAndHealth() throws {
         let run = try LoomSource.slice(try LoomSource.read("HostSession.swift"),
                                        from: "private func runRemote(seq: Int) async {", to: "private func runLocal(seq: Int) async {")
-        let hello = try XCTUnwrap(run.range(of: "var deadline = tunnel.attemptDeadline"))
-        let wait = try XCTUnwrap(run.range(of: "var hello = try await tunnel.waitHello()"))
+        let hello = try XCTUnwrap(run.range(of: "let deadline = tunnel.attemptDeadline"))
+        let wait = try XCTUnwrap(run.range(of: "let hello = try await tunnel.waitHello()"))
         XCTAssertTrue(wait.upperBound < hello.lowerBound, "the deadline of the attempt that said hello")
-        let upgrade = try LoomSource.slice(run, from: "hello = try await upgrade(", to: "showStatus(\"正在读取访问口令…\"")
-        XCTAssertTrue(upgrade.contains("deadline = ConnectAttemptDeadline()"))
+        let compatibility = try XCTUnwrap(run.range(of: "LoomdAPI.refusal(hello: hello"))
+        let token = try XCTUnwrap(run.range(of: "tunnel.loomdToken("))
+        XCTAssertLessThan(compatibility.upperBound, token.lowerBound)
+        XCTAssertFalse(run.contains("upgrade("))
         XCTAssertTrue(run.contains("tunnel.loomdToken(timeout: try deadline.checked(10, at: \"读取访问口令\"))"))
         XCTAssertTrue(run.contains("let healthLimit = try deadline.checked(20, at: \"健康检查\")")
                       && run.contains("Health.waitDetailed(port: ports.0, token: token, timeout: healthLimit"))

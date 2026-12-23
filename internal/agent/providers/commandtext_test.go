@@ -2,6 +2,7 @@ package providers
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -100,6 +101,83 @@ func TestCommandReaderSeesEachEngine(t *testing.T) {
 	// A non-zero exit failed; exit 0 and a command still running did not.
 	if len(failed) != 3 || !failed["cawa"] || failed["fc1"] || failed["fc2"] {
 		t.Fatalf("codex returned %q", r.returned)
+	}
+}
+
+func TestCodexCommandReaderResultStatus(t *testing.T) {
+	const success = "Chunk ID: fixture\nWall time: 0.1 seconds\nProcess exited with code 0\nOriginal token count: 8\nOutput:\n"
+	const failure = "Chunk ID: fixture\nWall time: 0.1 seconds\nProcess exited with code 17\nFinal output:\n"
+	const running = "Chunk ID: fixture\nWall time: 0.1 seconds\nProcess running with session ID 5\nOutput:\n"
+	const completed = "Script completed\nWall time 0.1 seconds\nOutput:\n"
+	const truncated = `{"exit_code":17,"output":"truncated`
+	const quoted = `{"exit_code":0,"output":"printed \"exit_code\":17"}`
+	const rejected = `{"output":"fixture failure","metadata":{"exit_code":17}}`
+	chunks := func(texts ...string) []object {
+		blocks := make([]object, 0, len(texts))
+		for _, text := range texts {
+			blocks = append(blocks, object{"type": "input_text", "text": text})
+		}
+		return blocks
+	}
+	for _, parser := range []struct {
+		name  string
+		parse func(*codexCollector, string, string) error
+	}{
+		{"wire", (*codexCollector).parse},
+		{"decoded", codexParseReference},
+	} {
+		t.Run(parser.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				output any
+				want   string
+				failed bool
+				script bool
+			}{
+				{"stdout_exit_line", success + "Process exited with code 17", success + "Process exited with code 17\n", false, false},
+				{"stdout_exit_json", success + `{"exit_code":17}`, success + "{\"exit_code\":17}\n", false, false},
+				{"plain_json", `{"exit_code":17}`, "{\"exit_code\":17}\n", false, false},
+				{"outer_failure", failure + "Process exited with code 0", failure + "Process exited with code 0\n", true, false},
+				{"running", running + "Process exited with code 17", running + "Process exited with code 17\n", false, false},
+				{"truncated_stdout", failure + truncated, failure + truncated + "\n", true, false},
+				{"native_failure", object{"output": "fixture failure", "metadata": object{"exit_code": 17}}, "fixture failure", true, false},
+				{"native_success", object{"output": "Process exited with code 17", "metadata": object{"exit_code": 0}, "exit_code": 17}, "Process exited with code 17", false, false},
+				{"native_tool_error", object{"isError": true, "content": chunks("fixture", "denied")}, "fixture\ndenied", true, false},
+				{"script_chunks", chunks(completed, quoted), "\n" + completed + "\n" + quoted, false, true},
+				{"script_multiple_commands", chunks(completed, quoted, rejected), "\n" + completed + "\n" + quoted + "\n" + rejected, true, true},
+				{"script_partial_command", chunks(completed, quoted, truncated), "\n" + completed + "\n" + quoted + "\n" + truncated, false, true},
+				{"script_truncated", completed + truncated, completed + truncated + "\n", false, true},
+				{"script_failed", "Script failed\nOutput:\ndenied", "Script failed\nOutput:\ndenied\n", true, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					r := &recordingReader{}
+					SetCommandReader(r)
+					t.Cleanup(func() { SetCommandReader(nil) })
+
+					path := filepath.Join(t.TempDir(), "root.jsonl")
+					start := encoded(t, call("fixture", "exec_command", object{"cmd": "printf fixture"}, 1))
+					outputType := "function_call_output"
+					if tc.script {
+						start = rawExecCall(1, "fixture", scriptOf("printf fixture"))
+						outputType = "custom_tool_call_output"
+					}
+					result := fmt.Sprintf(`{"timestamp":%s,"ordinal":2,"type":"response_item","payload":{"type":%s,"call_id":"fixture","output":%s}}`+"\n",
+						js(rolloutAt(2)), js(outputType), js(tc.output))
+					if err := os.WriteFile(path, []byte(encoded(t, codexMeta("root", "", ""))+start+result), 0600); err != nil {
+						t.Fatal(err)
+					}
+
+					c := newCodexCollector(model.Agent{ID: "root"})
+					if err := parser.parse(c, path, "root"); err != nil {
+						t.Fatal(err)
+					}
+					want := fmt.Sprintf("root fixture %t %q", tc.failed, tc.want)
+					if len(r.started) != 1 || len(r.returned) != 1 || r.returned[0] != want {
+						t.Fatalf("started=%q returned=%q, want one start and %q", r.started, r.returned, want)
+					}
+				})
+			}
+		})
 	}
 }
 

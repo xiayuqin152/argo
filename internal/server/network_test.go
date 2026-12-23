@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"loom/internal/argocli"
+	"loom/internal/configfile"
 	"loom/internal/fetch"
 )
 
@@ -119,18 +121,106 @@ func TestNetworkPutValidatesAndPreservesConfig(t *testing.T) {
 func TestNetworkPutKeepsMaskedPassword(t *testing.T) {
 	home := networkEnv(t)
 	writeNetworkConfig(t, home, `{"network":{"mode":"custom","proxy":"http://user:supersecret@proxy.test:8080"}}`)
-	// Saving the redacted form must not replace the password with the mask.
 	masked := (&Server{}).networkView(fetch.NetworkSettings{Mode: fetch.NetworkModeCustom, Proxy: "http://user:supersecret@proxy.test:8080"})
-	w := httptest.NewRecorder()
-	(&Server{}).putNetworkProxy(w, networkHTTPRequest(t, http.MethodPut, map[string]any{
-		"mode": "custom", "proxy": masked.Proxy, "noProxyMode": "append",
-	}))
-	if w.Code != 200 {
+	// Rotate the password while the redacted form is waiting to be saved.
+	done := make(chan *httptest.ResponseRecorder, 1)
+	err := configfile.Update(func(cfg map[string]json.RawMessage) error {
+		cfg["network"] = json.RawMessage(`{"mode":"custom","proxy":"http://user:rotated@proxy.test:8080"}`)
+		queueNetworkPut(t, done, map[string]any{"mode": "custom", "proxy": masked.Proxy, "noProxyMode": "append"})
+		waitNetworkPuts(t, 1)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := <-done
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "rotated") || strings.Contains(w.Body.String(), "supersecret") {
 		t.Fatalf("PUT = %d %s", w.Code, w.Body)
 	}
 	st, err := fetch.LoadNetworkSettings()
-	if err != nil || st.Proxy != "http://user:supersecret@proxy.test:8080" {
+	if err != nil || st.Proxy != "http://user:rotated@proxy.test:8080" {
 		t.Fatalf("password not preserved: %+v %v", st, err)
+	}
+}
+
+func queueNetworkPut(t *testing.T, done chan<- *httptest.ResponseRecorder, patch map[string]any) {
+	t.Helper()
+	r := networkHTTPRequest(t, http.MethodPut, patch)
+	go func() {
+		w := httptest.NewRecorder()
+		(&Server{}).putNetworkProxy(w, r)
+		done <- w
+	}()
+}
+
+// Only release the config lock once all PUTs have reached it.
+func waitNetworkPuts(t *testing.T, want int) {
+	t.Helper()
+	eventually(t, "proxy PUTs waiting for the config lock", func() bool {
+		n := 0
+		for _, stack := range goroutinesIn("(*Server).putNetworkProxy(") {
+			if strings.Contains(stack, "configfile.WithLock(") {
+				n++
+			}
+		}
+		return n == want
+	})
+}
+
+func TestNetworkPutConcurrentPatches(t *testing.T) {
+	home := networkEnv(t)
+	writeNetworkConfig(t, home, `{"network":{"mode":"custom","proxy":"http://alpha.test:9800","noProxy":["direct.test"]}}`)
+	done := make(chan *httptest.ResponseRecorder, 2)
+	err := configfile.WithLock(func(_ string) error {
+		queueNetworkPut(t, done, map[string]any{"mode": "custom", "terminals": true})
+		queueNetworkPut(t, done, map[string]any{"mode": "custom", "proxy": "http://beta.test:9800"})
+		waitNetworkPuts(t, 2)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if w := <-done; w.Code != http.StatusOK {
+			t.Errorf("PUT = %d %s", w.Code, w.Body)
+		}
+	}
+	st, err := fetch.LoadNetworkSettings()
+	if err != nil || st.Proxy != "http://beta.test:9800" || !st.Terminals || len(st.NoProxy) != 1 || st.NoProxy[0] != "direct.test" {
+		t.Fatalf("concurrent PUTs lost a field: %+v, %v", st, err)
+	}
+}
+
+func TestNetworkPutCanceledWhileWaiting(t *testing.T) {
+	home := networkEnv(t)
+	const original = `{"network":{"mode":"env"},"extra":123}`
+	writeNetworkConfig(t, home, original)
+	s := &Server{Token: "fixture"}
+	mux := http.NewServeMux()
+	s.registerNetwork(mux)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	err := configfile.WithLock(func(_ string) error {
+		go func() {
+			_, err := s.cliRequest(ctx, mux, argocli.Request{
+				Method: http.MethodPut, Path: "/api/network/proxy", Body: json.RawMessage(`{"mode":"off"}`),
+			}, cliCaller{})
+			done <- err
+		}()
+		waitNetworkPuts(t, 1)
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("CLI error = %v, want context.Canceled", err)
+	}
+	got, err := os.ReadFile(filepath.Join(home, "config", "loom", "config.json"))
+	if err != nil || string(got) != original {
+		t.Fatalf("canceled PUT changed config: %s, %v", got, err)
 	}
 }
 

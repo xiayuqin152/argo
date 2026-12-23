@@ -20,6 +20,27 @@ import (
 	"tailscale.com/types/key"
 )
 
+func TestGatewayAddress(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"default", `{"port":4321}`, "127.0.0.1:4321"},
+		{"IPv6", `{"port":4321,"ipv6Loopback":true}`, "[::1]:4321"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg config
+			if err := json.Unmarshal([]byte(tt.input), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.gatewayAddress(); got != tt.want {
+				t.Fatalf("gateway address = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestKeyPermissionsAndInvalidKey(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "identity.json")

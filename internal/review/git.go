@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -43,14 +45,17 @@ func checkRef(ref string) error {
 	return nil
 }
 
-// emptyTree is git's empty tree, the base of a repository without commits.
-const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+// hash-object without -w uses the repository's object format (SHA-1 or SHA-256).
+func emptyTreeOID(ctx context.Context, repo string) (string, error) {
+	return gitLine(ctx, repo, "hash-object", "-t", "tree", "--stdin")
+}
 
-// isEmptyTree reports whether ref is the empty tree of repo's object format
-// (SHA-1 or SHA-256).
-func isEmptyTree(ctx context.Context, repo, ref string) bool {
-	out, err := gitx.Run(ctx, repo, []byte{}, "hash-object", "-t", "tree", "--stdin")
-	return err == nil && strings.TrimSpace(string(out)) == ref
+// A shallow boundary can also hide the parent from git log. In the raw
+// commit only a root has an author line immediately after the tree line.
+func isRootCommit(ctx context.Context, repo, sha string) bool {
+	header, err := gitLimited(ctx, repo, 128, "cat-file", "commit", sha)
+	_, rest, _ := bytes.Cut(header, []byte{'\n'})
+	return err == nil && bytes.HasPrefix(rest, []byte("author "))
 }
 
 // literalPaths makes every pathspec a literal path: Agent-changed file names
@@ -62,20 +67,152 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return gitx.Run(ctx, dir, nil, append([]string{literalPaths}, args...)...)
 }
 
+// Test hooks for verifying that review git process-group signals are never
+// sent concurrently with or after cmd.Wait reaps the leader PID.
+var (
+	killReviewGitProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitReviewGitCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type reviewGitGroup struct {
+	mu          sync.Mutex
+	pid         int
+	reaped      bool
+	killedByCtx bool
+}
+
+func (g *reviewGitGroup) kill(fromCtx bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if fromCtx {
+		g.killedByCtx = true
+	}
+	_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *reviewGitGroup) killIfAlive(p *os.Process, fromCtx bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if p != nil && errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return
+	}
+	if fromCtx {
+		g.killedByCtx = true
+	}
+	_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *reviewGitGroup) finishAndRelease(killRemaining bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.reaped {
+		if killRemaining && g.pid > 0 {
+			_ = killReviewGitProcessGroup(g.pid, syscall.SIGKILL)
+		}
+		g.reaped = true
+	}
+	return g.killedByCtx
+}
+
+// Both bounded readers can stop Git mid-command. Even with optional locks
+// off, an auto-refresh interrupted on the way out can leave index.lock.
+func readGitCmd(dir string, env, args []string) *exec.Cmd {
+	flags := gitx.WithoutHooks("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+	cmd := exec.Command("git", append(flags, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
+	// A clean filter can outlive Git and keep the patch's pipes open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func startReadGitWatch(cmdCtx context.Context, cmd *exec.Cmd) (*reviewGitGroup, chan struct{}, <-chan struct{}) {
+	group := &reviewGitGroup{pid: cmd.Process.Pid}
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-cmdCtx.Done():
+			if hasWaitReviewChildExitNoReap {
+				group.kill(true)
+			} else {
+				group.killIfAlive(cmd.Process, true)
+			}
+		case <-stopWatch:
+		}
+	}()
+	return group, stopWatch, watchDone
+}
+
+func finishReadGitCmd(cmdCtx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, group *reviewGitGroup, stopEarly bool, stopWatch chan struct{}, watchDone <-chan struct{}) error {
+	if stopEarly {
+		_ = stdout.Close()
+		if hasWaitReviewChildExitNoReap {
+			group.kill(false)
+		} else {
+			group.killIfAlive(cmd.Process, false)
+		}
+	}
+	if hasWaitReviewChildExitNoReap {
+		waitNoReapErr := waitReviewChildExitNoReap(group.pid)
+		close(stopWatch)
+		// While the git leader PID is still an unreaped zombie pinning PGID
+		// pid, kill any surviving filter children and disable further signals
+		// before cmd.Wait reaps pid.
+		killedByCtx := group.finishAndRelease(waitNoReapErr == nil)
+		<-watchDone
+		err := waitReviewGitCmd(cmd)
+		if !stopEarly && killedByCtx && err == nil && cmdCtx.Err() != nil {
+			return cmdCtx.Err()
+		}
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		werr := waitReviewGitCmd(cmd)
+		group.finishAndRelease(false)
+		done <- werr
+	}()
+	err := <-done
+	close(stopWatch)
+	<-watchDone
+	killedByCtx := group.finishAndRelease(false)
+	if !stopEarly && killedByCtx && err == nil && cmdCtx.Err() != nil {
+		return cmdCtx.Err()
+	}
+	return err
+}
+
 // gitLimited runs a read-only git command and reads at most maxBytes+1 bytes of
 // stdout, cancelling git immediately if the output exceeds maxBytes so huge
 // blobs never allocate hundreds of megabytes in memory before checking size.
 func gitLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	return gitLimitedEnv(ctx, dir, nil, maxBytes, append([]string{literalPaths}, args...)...)
+}
+
+// gitLimitedEnv accepts a private index and explicit pathspecs.
+func gitLimitedEnv(ctx context.Context, dir string, env []string, maxBytes int64, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	fullArgs := append([]string{literalPaths}, args...)
-	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
-	cmd.WaitDelay = time.Second
+	if err := cmdCtx.Err(); err != nil {
+		return nil, err
+	}
+	cmd := readGitCmd(dir, env, args)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -85,31 +222,26 @@ func gitLimited(ctx context.Context, dir string, maxBytes int64, args ...string)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	group, stopWatch, watchDone := startReadGitWatch(cmdCtx, cmd)
 	b, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
 	exceeded := int64(len(b)) > maxBytes
-	if exceeded {
-		_ = stdout.Close()
-		cancel()
+	waitErr := finishReadGitCmd(cmdCtx, cmd, stdout, group, exceeded, stopWatch, watchDone)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	waitErr := cmd.Wait()
 	if exceeded {
 		return b, nil
+	}
+	if cmdCtx.Err() != nil {
+		return nil, cmdCtx.Err()
 	}
 	if readErr != nil {
 		return nil, readErr
 	}
 	if waitErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, &gitx.Error{Args: fullArgs, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
+		return nil, &gitx.Error{Dir: dir, Args: args, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return b, nil
-}
-
-// gitEnv is git with env added (a private GIT_INDEX_FILE).
-func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	return gitx.RunEnv(ctx, dir, env, nil, append([]string{literalPaths}, args...)...)
 }
 
 // gitLine runs git and returns its trimmed output.
@@ -123,9 +255,23 @@ func commitOf(ctx context.Context, repo, ref string) (string, error) {
 	if err := checkRef(ref); err != nil {
 		return "", err
 	}
+	return commitOfRef(ctx, repo, ref, ref)
+}
+
+// commitOfBranchOrRef resolves a validated ref to a commit id, preferring local
+// branches and remote-tracking refs over same-named tags while preserving the
+// original ref text in error messages.
+func commitOfBranchOrRef(ctx context.Context, repo, ref string) (string, error) {
+	if err := checkRef(ref); err != nil {
+		return "", err
+	}
+	return commitOfRef(ctx, repo, resolveBaseRef(ctx, repo, ref), ref)
+}
+
+func commitOfRef(ctx context.Context, repo, ref, label string) (string, error) {
 	sha, err := gitLine(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil || sha == "" {
-		return "", invalid("找不到引用 %s", ref)
+		return "", invalid("找不到引用 %s", label)
 	}
 	return sha, nil
 }
@@ -135,8 +281,45 @@ func hasCommit(ctx context.Context, repo, sha string) bool {
 	if !ValidRef(sha) {
 		return false
 	}
-	_, err := git(ctx, repo, "cat-file", "-e", sha+"^{commit}")
+	return hasCommitRef(ctx, repo, sha)
+}
+
+func hasCommitRef(ctx context.Context, repo, ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	_, err := git(ctx, repo, "cat-file", "-e", ref+"^{commit}")
 	return err == nil
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveBaseRef qualifies ref so a same-named tag cannot shadow a local branch
+// or remote-tracking ref (git resolves refs/tags/ before refs/heads/ and
+// refs/remotes/). Explicit full refs (refs/...), HEAD, tag-only names, rev
+// expressions, and commit OIDs pass through unchanged.
+func resolveBaseRef(ctx context.Context, repo, ref string) string {
+	if ref == "" || ref == "HEAD" || ref == "@" || strings.HasPrefix(ref, "refs/") || isHexOID(ref) || strings.ContainsAny(ref, "^~") || !ValidRef(ref) {
+		return ref
+	}
+	if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+ref); err == nil {
+		return "refs/heads/" + ref
+	}
+	if _, err := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/remotes/"+ref); err == nil {
+		return "refs/remotes/" + ref
+	}
+	return ref
 }
 
 // Where a default base came from (DefaultBaseInfo.Source).
@@ -192,7 +375,7 @@ func DefaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 
 func defaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 	w := taskWorktreeOf(repo)
-	if w != nil && ValidRef(w.Base) && hasCommit(ctx, repo, w.Base) {
+	if w != nil && ValidRef(w.Base) && hasCommitRef(ctx, repo, resolveBaseRef(ctx, repo, w.Base)) {
 		return DefaultBaseInfo{Ref: w.Base, Source: BaseTask}, nil
 	}
 	if sha := gitx.BranchBase(ctx, repo, currentBranch(ctx, repo)); sha != "" && hasCommit(ctx, repo, sha) {
@@ -202,8 +385,7 @@ func defaultBaseOf(ctx context.Context, repo string) (DefaultBaseInfo, error) {
 		return DefaultBaseInfo{Ref: w.BaseCommit, Source: BaseTaskCommit, TaskBase: w.Base}, nil
 	}
 	if target, err := gitLine(ctx, repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"); err == nil && target != "" {
-		name := strings.TrimPrefix(target, "refs/remotes/")
-		if ValidRef(name) {
+		if name, ok := strings.CutPrefix(target, "refs/remotes/"); ok && ValidRef(name) {
 			if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", target); err == nil {
 				return DefaultBaseInfo{Ref: name, Source: BaseOrigin}, nil
 			}
@@ -244,12 +426,18 @@ func resolvedPath(p string) string {
 }
 
 // currentBranch is the checked-out branch name, "" when detached.
+// Uses full symbolic-ref (not --short) so a same-named tag does not cause git
+// to return "heads/<branch>".
 func currentBranch(ctx context.Context, repo string) string {
-	b, err := gitLine(ctx, repo, "symbolic-ref", "-q", "--short", "HEAD")
+	ref, err := gitLine(ctx, repo, "symbolic-ref", "-q", "HEAD")
 	if err != nil {
 		return ""
 	}
-	return b
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if !ok || branch == "" {
+		return ""
+	}
+	return branch
 }
 
 // streamGit runs a read-only git command and hands each NUL- or
@@ -260,12 +448,15 @@ func streamGit(ctx context.Context, dir string, sep byte, fn func([]byte) bool, 
 }
 
 func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn func([]byte) bool, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", literalPaths}, args...)...)
-	cmd.Dir = dir
-	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
-	cmd.WaitDelay = time.Second
+	if err := cmdCtx.Err(); err != nil {
+		return err
+	}
+	cmd := readGitCmd(dir, env, append([]string{literalPaths}, args...))
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
@@ -275,6 +466,7 @@ func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn fu
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	group, stopWatch, watchDone := startReadGitWatch(cmdCtx, cmd)
 	const maxRecordBytes = 1 << 20
 	r := bufio.NewReaderSize(out, 64<<10)
 	var rec []byte
@@ -333,18 +525,19 @@ func streamGitEnv(ctx context.Context, dir string, env []string, sep byte, fn fu
 			break
 		}
 	}
+	waitErr := finishReadGitCmd(cmdCtx, cmd, out, group, stopped, stopWatch, watchDone)
 	if stopped {
-		_ = out.Close()
-		cancel()
-		_ = cmd.Wait()
-		return nil
+		return ctx.Err()
 	}
-	if err := cmd.Wait(); err != nil {
+	if waitErr != nil {
+		if cmdCtx.Err() != nil {
+			return cmdCtx.Err()
+		}
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
+		if len(args) > 0 && args[0] == "grep" && errors.As(waitErr, &exit) && exit.ExitCode() == 1 && stderr.Len() == 0 {
 			return nil // git grep: no match
 		}
-		return &gitx.Error{Args: args, Err: err, Stderr: strings.TrimSpace(stderr.String())}
+		return &gitx.Error{Dir: dir, Args: args, Err: waitErr, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	return nil
 }

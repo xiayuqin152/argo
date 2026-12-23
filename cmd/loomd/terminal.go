@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -99,6 +100,9 @@ func terminalRun(args []string, stdout, stderr io.Writer) error {
 	}
 	pos, err := parseInterleaved(f, rest, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, terminalHelp)
+		}
 		return err
 	}
 	mark, err := parseMark(since)

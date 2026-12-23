@@ -98,8 +98,7 @@ func summarizeTask(t providers.TaskMeta) taskSummary {
 // re-reads that can migrate or converge records outside the selected set.
 func summarizeTaskMode(t providers.TaskMeta, snapshot bool) taskSummary {
 	pending, autoErr := t.AutoPending, t.AutoError
-	// TaskCheckView cleans its tail in place; omit it on a copy so compact
-	// presentation never alters the caller's evidence.
+	// A compact summary doesn't need to copy and clean the check log.
 	viewTask := t
 	if t.Check != nil {
 		check := *t.Check

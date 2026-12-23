@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run D41 fault-injection checks in a tar copy inside this worktree.
 
-Invoke through /tmp/argo-feedback-20261101/sandbox.sh. No mutation is applied
+No mutation is applied
 to the source checkout; each copied file is restored before the next case.
 Only assertion failures count as killed mutants, not build errors/timeouts.
 """
@@ -50,37 +50,23 @@ case("no_request_replay", D+"proxy.go", 'if acquisitions.Add(1) > 1 {', 'if fals
 case("no_zero_write_replay", D+"proxy.go", 'if acquisitions.Add(1) > 1 {', 'if false && acquisitions.Add(1) > 1 {', "TestRequestIsNotReplayedAfterZeroWrite")
 case("slow_reads_exempt", D+"timeout.go", 'p := r.URL.Path', 'p := r.URL.Path[:0]', "TestSlowBusinessResponseKeepsLeafStatus")
 case("slow_writes_exempt", D+"timeout.go", '(r.Method != http.MethodGet && r.Method != http.MethodHead)', '(false && r.Method != http.MethodGet && r.Method != http.MethodHead)', "TestSlowBusinessResponseKeepsLeafStatus")
-case("slow_upload_exempt", D+"proxy.go", 'if slowResponse(r, isEditor) {', 'if false && slowResponse(r, isEditor) {', "TestSlowUploadAndHandshake")
-case("slow_editor_exempt", D+"timeout.go", 'if editor ||', 'if (false && editor) ||', "TestSlowEditorColdStart")
+case("slow_upload_exempt", D+"proxy.go", 'if slowResponse(r) {', 'if false && slowResponse(r) {', "TestSlowUploadAndHandshake")
 case("no_transport_header_deadline", D+"proxy.go", 'Proxy: nil, DisableKeepAlives: false,', 'Proxy: nil, DisableKeepAlives: false, ResponseHeaderTimeout: d.o.Timeout,', "TestSlowBusinessResponseKeepsLeafStatus")
-case("fast_headers_not_exempt", D+"proxy.go", 'if slowResponse(r, isEditor) {', 'if true || slowResponse(r, isEditor) {', "TestOneDeadlineCoversDialAndResponseHeaders")
+case("fast_headers_not_exempt", D+"proxy.go", 'if slowResponse(r) {', 'if true || slowResponse(r) {', "TestOneDeadlineCoversDialAndResponseHeaders")
 case("slow_connection_deadline", D+"proxy.go", 'headerTimer := time.AfterFunc(rt.headerTimeout,', 'headerTimer := time.AfterFunc(10*rt.headerTimeout,', "TestSlowAPIStillBoundsConnectionAndCancels")
 case("registration_missing_origin", "internal/auth/auth.go", 'if upgrade && origin == "" {', 'if false && upgrade && origin == "" {', "TestRegistrationRequiresExactOrigin")
 # Mismatched Origin is checked twice: the outer guard and websocket.Accept.
 # Removing both must make the registration test fail; neither alone is a bypass.
 case("registration_wrong_origin", "internal/auth/auth.go", 'if origin != "" && origin != "http://"+r.Host {', 'if false && origin != "" && origin != "http://"+r.Host {', "TestRegistrationRequiresExactOrigin", extra=[(D+"register.go", 'websocket.Accept(w, r, nil)', 'websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})')])
-case("unreachable_error", D+"proxy.go", '502, "host_unreachable", "无法连接目标宿主"', '500, "host_unreachable", "无法连接目标宿主"', "TestHostErrorsNeverFallBack")
-case("timeout_error", D+"proxy.go", '504, "host_timeout", "目标宿主响应超时"', '502, "host_timeout", "目标宿主响应超时"', "TestHostErrorsNeverFallBack")
+case("unreachable_error", D+"proxy.go", '502, "host_unreachable"', '500, "host_unreachable"', "TestHostErrorsNeverFallBack")
+case("timeout_error", D+"proxy.go", '504, "host_timeout"', '502, "host_timeout"', "TestHostErrorsNeverFallBack")
 case("one_attempt_deadline", D+"proxy.go", 'headerTimer := time.AfterFunc(rt.headerTimeout,', 'headerTimer := time.AfterFunc(2*rt.headerTimeout,', "TestOneDeadlineCoversDialAndResponseHeaders")
 case("stream_has_no_total_deadline", D+"proxy.go", 'ModifyResponse: func(resp *http.Response) error {\n\t\t\theaderTimer.Stop()', 'ModifyResponse: func(resp *http.Response) error {\n\t\t\t/* keep deadline active during streaming */', "TestStreamOutlivesHeaderDeadline")
-case("offline_error", D+"desktop.go", 'if !rt.online() {\n\t\tfail(w, 503, id, "host_offline",', 'if !rt.online() {\n\t\tfail(w, 502, id, "host_offline",', "TestHostErrorsNeverFallBack")
+case("offline_error", D+"desktop.go", 'if !rt.online() {\n\t\tfailNotSent(w, 503, id, "host_offline",', 'if !rt.online() {\n\t\tfailNotSent(w, 502, id, "host_offline",', "TestHostErrorsNeverFallBack")
 case("disconnect_removes_routes", D+"register.go", 'delete(d.hosts, id)', '/* keep stale registration */', "TestDisconnectRevokesStreamsAndOldPort")
 case("disconnect_closes_streams", D+"register.go", 'if rt.owner == s {\n\t\t\trt.close()', 'if rt.owner == s {\n\t\t\t/* skip stream revocation */', "TestDisconnectRevokesStreamsAndOldPort")
 case("session_ownership", D+"register.go", 'if old != nil && old.owner != s {', 'if false && old != nil && old.owner != s {', "TestNativeSessionOwnership")
 case("local_declaration_first", D+"register.go", '} else if d.localID == "" || d.localID == m.HostID {', '} else if false && (d.localID == "" || d.localID == m.HostID) {', "TestNativeSessionOwnership")
-case("editor_path_only", D+"editor.go", 'if !strings.HasPrefix(r.URL.Path, "/vscode/") || path.Clean(r.URL.Path) != strings.TrimSuffix(r.URL.Path, "/") {', 'if false && (!strings.HasPrefix(r.URL.Path, "/vscode/") || path.Clean(r.URL.Path) != strings.TrimSuffix(r.URL.Path, "/")) {', "TestEditorOriginIsolationAndFraming")
-case("editor_exact_host", D+"editor.go", 'if r.Host != ed.host {', 'if false && r.Host != ed.host {', "TestEditorOriginIsolationAndFraming")
-case("editor_exact_origin", D+"editor.go", 'if len(origins) > 1 || (origin != "" && origin != ed.origin) ||\n\t\t(origin == "" && (upgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead))) {', 'if false && (len(origins) > 1 || (origin != "" && origin != ed.origin) ||\n\t\t(origin == "" && (upgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead)))) {', "TestEditorOriginIsolationAndFraming")
-case("editor_cookie_required", D+"editor.go", 'if err != nil || !time.Now().Before(expires) || !sameToken(cookie.Value, token) || r.URL.Query().Has("t") {', 'if false && (err != nil || !time.Now().Before(expires) || !sameToken(cookie.Value, token) || r.URL.Query().Has("t")) {', "TestEditorOriginIsolationAndFraming")
-case("editor_cookie_expiry", D+"editor.go", '!time.Now().Before(expires)', '(false && !time.Now().Before(expires))', "TestEditorExpiryAndRenewal")
-case("editor_independent_cookie", D+"editor.go", 'ed.token = hex.EncodeToString(raw[:])', 'ed.token = hex.EncodeToString(raw[:])\n\t\ted.token = d.o.Token', "TestEditorOriginIsolationAndFraming")
-case("editor_cookie_native_only", D+"desktop.go", 'writeJSON(w, 200, info)', 'writeJSON(w, 200, map[string]any{"origin": info.Origin, "cookie": rt.editor.token})', "TestEditorOriginIsolationAndFraming")
-case("editor_no_conflicting_xfo", D+"editor.go", 'headers.Del("X-Frame-Options")', 'headers.Del("Unused-X-Frame-Options")', "TestEditorOriginIsolationAndFraming")
-case("editor_exact_ancestors", D+"editor.go", '!strings.EqualFold(fields[0], "frame-ancestors")', '(true || !strings.EqualFold(fields[0], "frame-ancestors"))', "TestEditorOriginIsolationAndFraming")
-case("editor_other_csp_preserved", D+"editor.go", 'directives = append(directives, strings.TrimSpace(directive))', 'directives = append(directives, "default-src \'none\'")', "TestEditorOriginIsolationAndFraming")
-case("editor_listener_teardown", D+"proxy.go", 'if ed != nil {\n\t\ted.close()\n\t}', 'if false && ed != nil {\n\t\ted.close()\n\t}', "TestRegistrationDisconnectClosesEditor")
-case("local_csp_editor_frames", "internal/server/static.go", 'if s.desktop {', 'if false && s.desktop {', "TestLocalDesktopIntegrationAndCSP", "./internal/server")
-case("main_rejects_editor_cookie", "internal/auth/auth.go", 'session := g.valid(cookie)', 'session := cookie != ""', "TestEditorOriginIsolationAndFraming")
 
 
 def raw_frame_case(name, condition, change):
@@ -124,7 +110,7 @@ def main():
             result = subprocess.run(cmd, cwd=copy, stdout=out, stderr=subprocess.STDOUT, timeout=40)
         return result.returncode, log.read_text()
 
-    tests = "Test(SelfAndExplicit.*|Registration.*|RemoteRouting.*|Proxy.*|SSE.*|HostErrors.*|Disconnect.*|ConcurrentRouting.*|RequestIsNot.*|Editor.*|NativeSession.*|Desktop.*|LocalDesktop.*|OneDeadline.*|StreamOutlives.*|Slow.*)"
+    tests = "Test(SelfAndExplicit.*|Registration.*|RemoteRouting.*|Proxy.*|SSE.*|HostErrors.*|Disconnect.*|ConcurrentRouting.*|RequestIsNot.*|NativeSession.*|Desktop.*|LocalDesktop.*|OneDeadline.*|StreamOutlives.*|Slow.*)"
     baseline = work/"baseline.log"
     with baseline.open("w") as out:
         result = subprocess.run(["go", "test", "-count=1", "./internal/desktop", "./internal/server", "./cmd/loomd", "-run", "^"+tests+"$"], cwd=copy, stdout=out, stderr=subprocess.STDOUT, timeout=120)

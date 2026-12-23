@@ -15,10 +15,11 @@ import (
 )
 
 type Config struct {
-	Mode    string `json:"mode"`
-	Address string `json:"address,omitempty"`
-	Port    int    `json:"port"`
-	KeyFile string `json:"keyFile,omitempty"`
+	Mode         string `json:"mode"`
+	Address      string `json:"address,omitempty"`
+	Port         int    `json:"port"`
+	KeyFile      string `json:"keyFile,omitempty"`
+	IPv6Loopback bool   `json:"ipv6Loopback,omitempty"` // serve only
 }
 type Ready struct {
 	Port    int    `json:"port,omitempty"`

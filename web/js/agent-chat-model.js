@@ -253,13 +253,20 @@ export function chatReceiptStatus(result) {
  return '已投递 · 等待原生确认';
 }
 
-export function normalizeEchoText(text) {
+function stripEchoFraming(text) {
   return String(text ?? '')
     .replace(/<attached_images>[\s\S]*?<\/attached_images>/gi, '')
     .replace(/<\/?pasted_content(?:\s[^>]*)?>/gi, '')
     .replace(/<image(?:\s[^>]*)?>|<\/image>/gi, '')
-    .replace(/\[Image #\d+\]/gi, '')
-    .replace(/\s+/gu, '');
+    .replace(/\[Image #\d+\]/gi, '');
+}
+
+function normalizeEchoStrict(text) {
+  return stripEchoFraming(text).replace(/\r\n?/g, '\n').trim();
+}
+
+export function normalizeEchoText(text) {
+  return stripEchoFraming(text).replace(/\s+/gu, ' ').trim();
 }
 
 function cpLength(s) {
@@ -273,6 +280,48 @@ function cpLength(s) {
     n++;
   }
   return n;
+}
+
+function nonWsCpLength(s) {
+  return cpLength(String(s ?? '').replace(/\s+/gu, ''));
+}
+
+function collapseWs(s) {
+  return String(s ?? '').replace(/\s+/gu, ' ').trim();
+}
+
+function collapseWithMap(strictSeg) {
+  const s = String(strictSeg ?? '');
+  let text = '';
+  const starts = [];
+  const ends = [];
+  const re = /\s+/gu;
+  let last = 0;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) {
+      for (let i = last; i < m.index; i++) {
+        text += s[i];
+        starts.push(i);
+        ends.push(i + 1);
+      }
+    }
+    const wsEnd = m.index + m[0].length;
+    if (text.length > 0 && wsEnd < s.length) {
+      text += ' ';
+      starts.push(m.index);
+      ends.push(wsEnd);
+    }
+    last = wsEnd;
+  }
+  if (last < s.length) {
+    for (let i = last; i < s.length; i++) {
+      text += s[i];
+      starts.push(i);
+      ends.push(i + 1);
+    }
+  }
+  return { text, starts, ends };
 }
 
 const NON_IMAGE_ATTACHMENT_KINDS = new Set(['message', 'comment', 'terminal', 'web', 'page', 'answer', 'path', 'requirements', 'code', 'restored']);
@@ -292,52 +341,114 @@ export function isImageAttachment(a) {
   return !!path && RECEIPT_IMAGE_EXT_RE.test(path.trim());
 }
 
-function matchNormalizedEchoSegments(a, aLen, segs, { allowPrefix = false, prefixOnly = false, exactOnly = false, allowPrefixMatch = !exactOnly } = {}) {
-  if (!a || !segs.length) return null;
-  if (!prefixOnly) {
-    for (let i = 0; i < segs.length; i++) {
-      if (segs[i] === a) {
-        const next = [...segs.slice(0, i), ...segs.slice(i + 1)];
-        return { kind: 'exact', start: 0, end: segs[i].length, segs: next };
-      }
-    }
-    if (exactOnly) return null;
-  }
-  if (aLen < 8) return null;
-  if (!prefixOnly) {
-    for (let i = 0; i < segs.length; i++) {
-      const seg = segs[i];
-      if (cpLength(seg) < 8) continue;
-      const idx = seg.indexOf(a);
-      if (idx >= 0) {
-        const pieces = [];
-        if (idx > 0) pieces.push(seg.slice(0, idx));
-        if (idx + a.length < seg.length) pieces.push(seg.slice(idx + a.length));
-        const next = [...segs.slice(0, i), ...pieces, ...segs.slice(i + 1)];
-        return { kind: 'substring', start: idx, end: idx + a.length, segs: next };
-      }
+function matchStrictExact(strictA, segs) {
+  if (!strictA || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i] === strictA) {
+      return { kind: 'exact', start: 0, end: segs[i].length, segs: [...segs.slice(0, i), ...segs.slice(i + 1)] };
     }
   }
-  if (allowPrefixMatch || prefixOnly) {
-    for (let i = 0; i < segs.length; i++) {
-      const seg = segs[i];
-      if (!(allowPrefix || seg.endsWith('…'))) continue;
-      const clipped = seg.endsWith('…') ? seg.slice(0, -1) : seg;
-      if (cpLength(clipped) >= 8 && a.startsWith(clipped)) {
-        const next = [...segs.slice(0, i), ...segs.slice(i + 1)];
-        return { kind: 'prefix', start: 0, end: seg.length, segs: next };
-      }
+  return null;
+}
+
+function matchCollapsedExact(collapsedA, segs) {
+  if (!collapsedA || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    if (collapseWs(segs[i]) === collapsedA) {
+      return { kind: 'exact', start: 0, end: segs[i].length, segs: [...segs.slice(0, i), ...segs.slice(i + 1)] };
+    }
+  }
+  return null;
+}
+
+function matchStrictSubstring(strictA, nonWsLen, segs) {
+  if (!strictA || nonWsLen < 8 || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.length < strictA.length) continue;
+    const idx = seg.indexOf(strictA);
+    if (idx >= 0) {
+      const end = idx + strictA.length;
+      const pieces = [];
+      const left = seg.slice(0, idx).trim();
+      const right = seg.slice(end).trim();
+      if (left) pieces.push(left);
+      if (right) pieces.push(right);
+      return { kind: 'substring', start: idx, end, segs: [...segs.slice(0, i), ...pieces, ...segs.slice(i + 1)] };
+    }
+  }
+  return null;
+}
+
+function matchCollapsedSubstring(collapsedA, nonWsLen, segs) {
+  if (!collapsedA || nonWsLen < 8 || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.length < collapsedA.length) continue;
+    const mapped = collapseWithMap(seg);
+    const idx = mapped.text.indexOf(collapsedA);
+    if (idx >= 0) {
+      const rawStart = mapped.starts[idx];
+      const rawEnd = mapped.ends[idx + collapsedA.length - 1];
+      const pieces = [];
+      const left = seg.slice(0, rawStart).trim();
+      const right = seg.slice(rawEnd).trim();
+      if (left) pieces.push(left);
+      if (right) pieces.push(right);
+      return { kind: 'substring', start: rawStart, end: rawEnd, segs: [...segs.slice(0, i), ...pieces, ...segs.slice(i + 1)] };
+    }
+  }
+  return null;
+}
+
+function matchStrictPrefix(strictA, nonWsLen, segs, allowPrefix = false) {
+  if (!strictA || nonWsLen < 8 || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!(allowPrefix || seg.endsWith('…'))) continue;
+    const clipped = seg.endsWith('…') ? seg.slice(0, -1) : seg;
+    if (nonWsCpLength(clipped) >= 8 && strictA.startsWith(clipped)) {
+      return { kind: 'prefix', start: 0, end: seg.length, segs: [...segs.slice(0, i), ...segs.slice(i + 1)] };
+    }
+  }
+  return null;
+}
+
+function matchCollapsedPrefix(collapsedA, nonWsLen, segs, allowPrefix = false) {
+  if (!collapsedA || nonWsLen < 8 || !segs.length) return null;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (!(allowPrefix || seg.endsWith('…'))) continue;
+    const clipped = seg.endsWith('…') ? seg.slice(0, -1) : seg;
+    const collapsedClipped = String(clipped ?? '').replace(/\s+/gu, ' ').replace(/^ /, '');
+    if (nonWsCpLength(collapsedClipped) >= 8 && collapsedA.startsWith(collapsedClipped)) {
+      return { kind: 'prefix', start: 0, end: seg.length, segs: [...segs.slice(0, i), ...segs.slice(i + 1)] };
     }
   }
   return null;
 }
 
 export function chatEchoMatchSpan(sentText, residualText, { allowPrefix = false, prefixOnly = false, exactOnly = false } = {}) {
-  const a = normalizeEchoText(sentText);
-  if (!a || typeof residualText !== 'string' || !residualText) return null;
-  const segs = residualText.split('\u0000').map(normalizeEchoText).filter(Boolean);
+  const strictA = normalizeEchoStrict(sentText);
+  if (!strictA || typeof residualText !== 'string' || !residualText) return null;
+  const segs = residualText.split('\u0000').map(normalizeEchoStrict).filter(Boolean);
   if (!segs.length) return null;
-  const hit = matchNormalizedEchoSegments(a, cpLength(a), segs, { allowPrefix, prefixOnly, exactOnly, allowPrefixMatch: !exactOnly });
+  const collapsedA = collapseWs(strictA);
+  const nonWsLen = nonWsCpLength(strictA);
+  const allowPrefixMatch = !exactOnly;
+  let hit = null;
+  if (!prefixOnly) {
+    hit = matchStrictExact(strictA, segs) || matchCollapsedExact(collapsedA, segs);
+    if (!hit && exactOnly) return null;
+  }
+  if (!hit && nonWsLen >= 8) {
+    if (!prefixOnly) {
+      hit = matchStrictSubstring(strictA, nonWsLen, segs) || matchCollapsedSubstring(collapsedA, nonWsLen, segs);
+    }
+    if (!hit && (allowPrefixMatch || prefixOnly)) {
+      hit = matchStrictPrefix(strictA, nonWsLen, segs, allowPrefix) || matchCollapsedPrefix(collapsedA, nonWsLen, segs, allowPrefix);
+    }
+  }
   return hit ? { kind: hit.kind, start: hit.start, end: hit.end, residual: hit.segs.join('\u0000') } : null;
 }
 
@@ -357,7 +468,7 @@ function sameReceiptIdentity(a, b) {
 function receiptEligible(it, identity, source) {
   if (!it || typeof it !== 'object') return false;
   if (it.failed || it.notSent === true || it.unknown === true) return false;
-  if (it.kind === 'sending' || it.kind === 'failed' || it.kind === 'unknown' || it.kind === 'pasted') return false;
+  if (it.kind === 'sending' || it.kind === 'local-queued' || it.kind === 'failed' || it.kind === 'unknown' || it.kind === 'pasted') return false;
   if (it.kind === 'queued' && !it.queueDelivered) return false;
   if (!it.kind && !it.status) return false;
   if (!sameReceiptIdentity(it.context?.identity, identity)) return false;
@@ -367,9 +478,45 @@ function receiptEligible(it, identity, source) {
   return it.reconcilable === true && !!it.status;
 }
 
+const receiptRetentionStates = new WeakMap();
+
 export function reconcileChatReceipts(pending, rows, { identity, source = '', claimed, now = Date.now(), working = false } = {}) {
   const list = Array.isArray(pending) ? pending : [];
   if (!list.length || !identity) return { remaining: [...list], changed: false };
+
+  const map = claimed instanceof Map ? claimed : new Map();
+  let retentionBoundary = Infinity;
+  let hasProtected = false;
+  let reliableBoundary = true;
+  for (const it of list) {
+    if (!it || typeof it !== 'object' || it.notSent === true) continue;
+    const context = it.context;
+    if (!sameReceiptIdentity(context?.identity, identity) || (context?.source ?? '') !== (source ?? '')) continue;
+    hasProtected = true;
+    const boundary = it.boundaryOffset;
+    if (!Number.isSafeInteger(boundary) || boundary < 0) reliableBoundary = false;
+    else if (boundary < retentionBoundary) retentionBoundary = boundary;
+  }
+  // Claimed rows are replay guards, not a history cache. Retire only offsets
+  // strictly before every related unresolved send. Geometric growth avoids
+  // repeated full scans; a large pinned map also retries when its floor moves.
+  if (hasProtected && reliableBoundary) {
+    let state = receiptRetentionStates.get(map);
+    if (!state || state.size > map.size) state = { size: 0, boundary: -1 };
+    const growth = map.size - state.size;
+    const grown = growth >= CHAT_RECEIPT_LIMIT && growth >= state.size;
+    const advanced = map.size >= CHAT_RECEIPT_LIMIT && retentionBoundary > state.boundary;
+    if (grown || advanced) {
+      for (const key of map.keys()) {
+        if (typeof key !== 'string') continue;
+        const match = key.startsWith('event:') ? /^event:(\d+):.+/.exec(key) : /^(\d+):/.exec(key);
+        if (!match) continue;
+        const offset = Number(match[1]);
+        if (Number.isSafeInteger(offset) && offset < retentionBoundary) map.delete(key);
+      }
+      receiptRetentionStates.set(map, { size: map.size, boundary: retentionBoundary });
+    }
+  }
 
   const eligible = new Array(list.length);
   const boundaries = new Array(list.length);
@@ -387,7 +534,6 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
   }
   if (!hasEligible) return { remaining: [...list], changed: false };
 
-  const map = claimed instanceof Map ? claimed : new Map();
   const byOffset = new Map();
   const events = [];
   if (rows && typeof rows[Symbol.iterator] === 'function') {
@@ -415,21 +561,25 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
   const matched = new Array(list.length).fill(false);
   let changed = false;
 
-  // Pass 0: slash-command receipts clear immediately when a post-boundary native
-  // event confirms execution (/compact -> compact|command|command_output; any
-  // /<cmd> -> matching command|command_output).
+  // Pass 0: a command-specific native event confirms one post-boundary send.
+  // Bare command_output has no command or attempt identity, so it cannot
+  // confirm a receipt. /compact is confirmed only by its non-auto boundary:
+  // the command and output may be projected on either side of that boundary
+  // and belong to the same invocation. Claimed events survive page replay.
   if (events.length > 0) {
-    for (let idx = 0; idx < list.length; idx++) {
-      if (!eligible[idx] || matched[idx]) continue;
-      const cmd = slashCommandWord(list[idx].text);
-      if (!cmd) continue;
-      const boundary = boundaries[idx];
-      for (const ev of events) {
-        if (ev.offset < boundary) continue;
+    for (const ev of events) {
+      const eventKey = `event:${ev.offset}:${String(ev.id ?? '')}`;
+      if (map.has(eventKey)) continue;
+      if (ev.name === 'compact' && /^已自动压缩/.test(String(ev.text || '').trim())) continue;
+      if (ev.name !== 'command' && ev.name !== 'compact') continue;
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || ev.offset < boundaries[idx]) continue;
+        const cmd = slashCommandWord(list[idx].text);
         const ok = cmd === '/compact'
-          ? (ev.name === 'compact' || ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, '/compact')))
-          : (ev.name === 'command_output' || (ev.name === 'command' && eventMatchesCommand(ev.text, cmd)));
+          ? ev.name === 'compact'
+          : ev.name === 'command' && eventMatchesCommand(ev.text, cmd);
         if (ok) {
+          map.set(eventKey, list[idx].id || true);
           matched[idx] = true;
           changed = true;
           break;
@@ -448,10 +598,10 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
       if (map.has(key)) {
         const claimedVal = map.get(key);
         if (!claimedVal && !hasImages) continue;
-        segs = claimedVal ? claimedVal.split('\u0000').map(normalizeEchoText).filter(Boolean) : [];
-        imageOnly = !claimedVal && hasImages && !normalizeEchoText(rec.texts.join('\n'));
+        segs = claimedVal ? claimedVal.split('\u0000').map(normalizeEchoStrict).filter(Boolean) : [];
+        imageOnly = !claimedVal && hasImages && !normalizeEchoStrict(rec.texts.join('\n'));
       } else {
-        const normalized = normalizeEchoText(rec.texts.join('\n'));
+        const normalized = normalizeEchoStrict(rec.texts.join('\n'));
         segs = normalized ? [normalized] : [];
         imageOnly = !normalized && hasImages;
       }
@@ -467,77 +617,104 @@ export function reconcileChatReceipts(pending, rows, { identity, source = '', cl
     }
 
     if (records.length > 0) {
-      const normTexts = new Array(list.length);
-      const normLens = new Array(list.length);
+      const strictTexts = new Array(list.length);
+      const collapsedTexts = new Array(list.length);
+      const nonWsLens = new Array(list.length);
       for (let idx = 0; idx < list.length; idx++) {
         if (!eligible[idx]) continue;
-        const norm = normalizeEchoText(list[idx].text);
-        normTexts[idx] = norm;
-        normLens[idx] = cpLength(norm);
+        const strict = normalizeEchoStrict(list[idx].text);
+        strictTexts[idx] = strict;
+        collapsedTexts[idx] = collapseWs(strict);
+        nonWsLens[idx] = nonWsCpLength(strict);
       }
 
-      const isImageOnlyReceipt = (it, idx) => !normTexts[idx]
+      const isImageOnlyReceipt = (it, idx) => !strictTexts[idx]
         || (!String(it.draft ?? '').trim()
           && Array.isArray(it.attachments) && it.attachments.length > 0
           && it.attachments.every(isImageAttachment));
 
-      // Pass 1a: exact matches across all eligible receipts first, so a shorter
-      // receipt never steals a longer exact echo via substring match.
-      for (let idx = 0; idx < list.length; idx++) {
-        if (!eligible[idx] || matched[idx] || !normTexts[idx]) continue;
+      const applyMatch = (idx, tryRec) => {
         const boundary = boundaries[idx];
-        const a = normTexts[idx];
-        const aLen = normLens[idx];
         for (const rec of records) {
           if (rec.offset < boundary || !rec.segs.length) continue;
-          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { exactOnly: true });
+          const hit = tryRec(rec);
           if (hit) {
             rec.segs = hit.segs;
             map.set(rec.key, hit.segs.join('\u0000'));
             matched[idx] = true;
             changed = true;
-            break;
+            return true;
           }
+        }
+        return false;
+      };
+
+      const sweepStrictExact = () => {
+        for (let idx = 0; idx < list.length; idx++) {
+          if (!eligible[idx] || matched[idx] || !strictTexts[idx]) continue;
+          applyMatch(idx, (rec) => matchStrictExact(strictTexts[idx], rec.segs));
+        }
+      };
+
+      const sweepCollapsedExact = (minNonWsLen = 0) => {
+        for (let idx = 0; idx < list.length; idx++) {
+          if (!eligible[idx] || matched[idx] || !collapsedTexts[idx] || nonWsLens[idx] < minNonWsLen) continue;
+          applyMatch(idx, (rec) => matchCollapsedExact(collapsedTexts[idx], rec.segs));
+        }
+      };
+
+      // Pass 1a: strict exact matches across ALL eligible receipts first, so
+      // whitespace-distinct receipts (e.g. 'A  B' vs 'A B') never cross-match
+      // and a shorter receipt never steals a longer exact echo via substring.
+      sweepStrictExact();
+
+      // Pass 1b: collapsed exact matches across remaining unmatched receipts
+      // (handles framing double spaces / '\n' vs ' ', never matches 'A B' with 'AB').
+      sweepCollapsedExact();
+
+      // Pass 1c: strict substring (nonWsLen >= 8); after each cut, sweep strict
+      // exact across all remaining receipts so strict residuals (including <8 cp
+      // receipts) always win before any later substring cut or collapsed match.
+      let pass1cHit = false;
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || !strictTexts[idx] || nonWsLens[idx] < 8) continue;
+        if (applyMatch(idx, (rec) => matchStrictSubstring(strictTexts[idx], nonWsLens[idx], rec.segs))) {
+          pass1cHit = true;
+          sweepStrictExact();
         }
       }
+      if (pass1cHit) sweepCollapsedExact();
 
-      // Pass 1b: substring and residual exact matches across unmatched receipts
-      // (keeping exact enabled so a <8 cp second receipt in a merged rapid send matches).
+      // Pass 1d: collapsed substring (nonWsLen >= 8), back-mapped to strict segs.
+      // After each cut, sweep strict exact (all lengths) and collapsed exact
+      // (nonWsLen >= 8, which cannot have an unconsumed strict match after Pass 1c)
+      // before later receipts attempt collapsed substring; defer <8 cp collapsed
+      // exact until Pass 1d finishes so strict residuals across records still win.
+      let pass1dHit = false;
       for (let idx = 0; idx < list.length; idx++) {
-        if (!eligible[idx] || matched[idx] || !normTexts[idx]) continue;
-        const boundary = boundaries[idx];
-        const a = normTexts[idx];
-        const aLen = normLens[idx];
-        for (const rec of records) {
-          if (rec.offset < boundary || !rec.segs.length) continue;
-          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { allowPrefix: false, allowPrefixMatch: false });
-          if (hit) {
-            rec.segs = hit.segs;
-            map.set(rec.key, hit.segs.join('\u0000'));
-            matched[idx] = true;
-            changed = true;
-            break;
-          }
+        if (!eligible[idx] || matched[idx] || !collapsedTexts[idx] || nonWsLens[idx] < 8) continue;
+        if (applyMatch(idx, (rec) => matchCollapsedSubstring(collapsedTexts[idx], nonWsLens[idx], rec.segs))) {
+          pass1dHit = true;
+          sweepStrictExact();
+          sweepCollapsedExact(8);
         }
       }
+      if (pass1dHit) sweepCollapsedExact();
 
-      // Pass 2: prefix fallback only for truncated records (row.truncated or trailing '…').
+      // Pass 2a: strict prefix fallback only for truncated records (row.truncated or trailing '…').
       for (let idx = 0; idx < list.length; idx++) {
-        if (!eligible[idx] || matched[idx] || normLens[idx] < 8) continue;
-        const boundary = boundaries[idx];
-        const a = normTexts[idx];
-        const aLen = normLens[idx];
-        for (const rec of records) {
-          if (rec.offset < boundary || !rec.segs.length) continue;
-          const hit = matchNormalizedEchoSegments(a, aLen, rec.segs, { allowPrefix: rec.truncated, prefixOnly: true, allowPrefixMatch: true });
-          if (hit) {
-            rec.segs = hit.segs;
-            map.set(rec.key, hit.segs.join('\u0000'));
-            matched[idx] = true;
-            changed = true;
-            break;
-          }
-        }
+        if (!eligible[idx] || matched[idx] || nonWsLens[idx] < 8) continue;
+        const a = strictTexts[idx];
+        const aLen = nonWsLens[idx];
+        applyMatch(idx, (rec) => matchStrictPrefix(a, aLen, rec.segs, rec.truncated));
+      }
+
+      // Pass 2b: collapsed prefix fallback only for truncated records.
+      for (let idx = 0; idx < list.length; idx++) {
+        if (!eligible[idx] || matched[idx] || nonWsLens[idx] < 8) continue;
+        const a = collapsedTexts[idx];
+        const aLen = nonWsLens[idx];
+        applyMatch(idx, (rec) => matchCollapsedPrefix(a, aLen, rec.segs, rec.truncated));
       }
 
       // Pass 3: image-only user records (where CLI stripped/converted text to image blocks only).
@@ -630,7 +807,7 @@ const isRunningSubagent = (m) => !m?.task
 
 // Summarize background activity (background shell commands, plus running
 // workflows and active non-task subagents when the main turn is not working).
-export function backgroundActivitySummary(card) {
+export function backgroundActivitySummary(card, inlineMembers = false) {
   if (!card || typeof card !== 'object') return null;
   if (card.state === 'exited' || card.state === 'closed' || card.state === 'dead'
     || card.exited === true || card.released === true || card.alive === false
@@ -645,7 +822,7 @@ export function backgroundActivitySummary(card) {
   const mainWorking = card.state === 'working';
   const wfs = !mainWorking ? runningWorkflows(card.workflows) : [];
   const hasWorkflow = wfs.length > 0;
-  const activeMemberList = !mainWorking && Array.isArray(card.members)
+  const activeMemberList = !inlineMembers && !mainWorking && Array.isArray(card.members)
     ? card.members.filter(isRunningSubagent)
     : [];
   const activeMembers = activeMemberList.length;

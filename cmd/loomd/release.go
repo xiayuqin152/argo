@@ -24,7 +24,6 @@ import (
 
 	"loom/internal/binname"
 	"loom/internal/fetch"
-	"loom/internal/install"
 	"loom/internal/paths"
 	"loom/internal/preflight"
 	"loom/internal/rgdist"
@@ -59,6 +58,8 @@ func interruptible() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 }
 
+const rgTarballHelp = "offline ripgrep-" + rgdist.Version + " musl tarball for linux/amd64 or linux/arm64 (on macOS, put rg on PATH)"
+
 func rgCommand(args []string, stdout io.Writer) error {
 	usage := usageError(errors.New("usage: argo rg install [--tarball PATH] [--progress] | argo rg status"))
 	if len(args) == 0 {
@@ -77,13 +78,16 @@ func rgCommand(args []string, stdout io.Writer) error {
 		return err
 	case "install":
 		f := flag.NewFlagSet("argo rg install", flag.ContinueOnError)
-		tarball := f.String("tarball", "", "install from a local ripgrep-"+rgdist.Version+" musl tarball (offline)")
+		tarball := f.String("tarball", "", rgTarballHelp)
 		progress := f.Bool("progress", false, "print progress lines")
 		if err := parseCommand(f, args[1:]); err != nil {
 			return err
 		}
 		if f.NArg() > 0 {
 			return usage
+		}
+		if err := requireOperatorCLI("argo rg install", false, "安装本地 rg 工具属于 write-global，仅允许用户交互终端直接执行"); err != nil {
+			return err
 		}
 		ctx, cancel := interruptible()
 		defer cancel()
@@ -109,6 +113,9 @@ func installCommand(args []string, stdout io.Writer) error {
 	}
 	if f.NArg() > 0 {
 		return usageError(errors.New("usage: argo install [--link PATH] [--confirm-terminals CODE] [--json]"))
+	}
+	if err := requireOperatorCLIWithTargets("argo install", false, "安装或切换本地 Argo 二进制属于全局主机操作，仅允许用户交互终端直接执行", *link); err != nil {
+		return err
 	}
 	if err := admitUpgrade(localTarget(), *confirm); err != nil {
 		if *asJSON {
@@ -136,12 +143,9 @@ func installCommand(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	l, err := install.DefaultLayout()
+	l, err := serveLayout(*link)
 	if err != nil {
 		return err
-	}
-	if *link != "" {
-		l.Link = *link
 	}
 	dir, err := l.Install(exe, server.Version)
 	if err != nil {

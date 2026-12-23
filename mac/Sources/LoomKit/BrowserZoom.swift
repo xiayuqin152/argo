@@ -55,11 +55,15 @@ public struct BrowserFitMeasure: Equatable, Sendable {
     public var viewportWidth: Double
     /// The viewport's CSS overflow is hidden/clip: a leftover cannot be read by scrolling.
     public var clipsHorizontally: Bool
+    /// The AppKit view's width in points (`view.bounds.width`), when known.
+    /// Unaffected by classic vertical scrollbars appearing or disappearing on zoom.
+    public var paneWidth: Double?
 
-    public init(contentWidth: Double, viewportWidth: Double, clipsHorizontally: Bool = false) {
+    public init(contentWidth: Double, viewportWidth: Double, clipsHorizontally: Bool = false, paneWidth: Double? = nil) {
         self.contentWidth = contentWidth
         self.viewportWidth = viewportWidth
         self.clipsHorizontally = clipsHorizontally
+        self.paneWidth = paneWidth
     }
 
     /// Body overflow either propagates to the viewport or clips its contents before
@@ -129,6 +133,10 @@ public enum BrowserFit {
     /// A pane whose width changed by less than this is the same pane (the page's
     /// integer scrollWidth and rounding move `viewportWidth × level` by a point).
     static let sameRoom = 1.0
+    /// Classic macOS vertical scrollbars are 15–17 pt wide; when only `clientWidth * level`
+    /// is available (without an AppKit `paneWidth`), a scrollbar toggling across zoom steps
+    /// shifts `viewportWidth * level` by up to ~18 pt without any actual pane resize.
+    static let scrollbarRoom = 20.0
     /// A viewport-following overflow up to this share of the viewport is not worth a
     /// visible trial: a `100vw` row behind a classic scrollbar is 1–2% of the width.
     public static let smallOverflowShare = 0.02
@@ -145,12 +153,19 @@ public enum BrowserFit {
         guard measure.usable, level.isFinite, level > 0 else { return nil }
         // The width the pane gives the page, in points.
         let room = measure.viewportWidth * level
-        if let last = state.room, abs(room - last) > sameRoom {
-            // The pane was resized: retry even a document that did not respond to zoom.
-            state.viewportBound = false
-            state.trial = nil
+        let validPane = measure.paneWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let trackRoom = validPane ?? room
+        let roomThreshold = validPane != nil ? sameRoom : scrollbarRoom
+        if let last = state.room {
+            if abs(trackRoom - last) > roomThreshold {
+                // The pane was resized: retry even a document that did not respond to zoom.
+                state.viewportBound = false
+                state.trial = nil
+                state.room = trackRoom
+            }
+        } else {
+            state.room = trackRoom
         }
-        state.room = room
         let overflow = measure.contentWidth - measure.viewportWidth
 
         var probePassed = false
@@ -431,7 +446,7 @@ public struct BrowserFitLoop: Equatable, Sendable {
 /// (a URL change, a pane resize, a release remeasure) keeps them; only navigation,
 /// closing and a manual zoom cancel them (F-M1/F-N2).
 public struct BrowserFitCoordinator: Equatable, Sendable {
-    public private(set) var late = BrowserLateChecks()
+    public private(set) var late = BrowserLateChecks([])
     public private(set) var lateStartedAt: Double = 0
 
     public init() {}

@@ -337,6 +337,19 @@ public final class BrowserGate {
         try checkBody()
     }
 
+    /// Remaining seconds until `deadline`, capped at `maxSeconds`.
+    /// Returns `maxSeconds` when no deadline is set, or `0` once expired.
+    public func remainingSeconds(
+        cap maxSeconds: TimeInterval,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> TimeInterval {
+        guard maxSeconds > 0 else { return 0 }
+        guard let deadline else { return maxSeconds }
+        guard deadline > now else { return 0 }
+        let remaining = Double(deadline - now) / 1_000_000_000
+        return min(maxSeconds, remaining)
+    }
+
     @MainActor
     public func sleep(_ nanos: UInt64) async throws {
         try check()
@@ -388,13 +401,48 @@ public struct BrowserHandshake: Equatable, Sendable {
         initialReadySettled = true
     }
 
+    /// Only an active `grantState` proves `hs.ready == true` on loomd; inactive
+    /// frames (`host_not_ready`, `usage`, `workspace_not_found`, ungranted
+    /// `expired`) can arrive while the server is still waiting for a matching
+    /// initial `ready`.
+    public mutating func observeGrantState(active: Bool) {
+        if active { initialReadySettled = true }
+    }
+
+    /// Only a `uiResult` that passed loomd's readiness check proves
+    /// `hs.ready == true`; `client_unavailable` and `usage` can be sent while
+    /// `!hs.ready`.
+    public mutating func observeUIResult(ok: Bool, code: String) {
+        if ok || (!code.isEmpty && code != "client_unavailable" && code != "usage") {
+            initialReadySettled = true
+        }
+    }
+
+    /// Only a `closedAck` that passed loomd's readiness check proves
+    /// `hs.ready == true`; `client_unavailable` and `usage` can be sent while
+    /// `!hs.ready`.
+    public mutating func observeClosedAck(ok: Bool, code: String) {
+        if ok || (!code.isEmpty && code != "client_unavailable" && code != "usage") {
+            initialReadySettled = true
+        }
+    }
+
+    /// A `host_not_ready` rejection for a pending grant may retry immediately
+    /// only when a newer `ready` revision has already been sent since that
+    /// grant was issued; otherwise wait for the incoming `catalog` -> `ready`
+    /// -> `reconcileGrant()` to avoid a tight retry spin loop.
+    public func shouldRetryPendingGrant(reason: String, issuedAtReadyRevision: Int) -> Bool {
+        ready && reason == "host_not_ready" && readySentRevision > issuedAtReadyRevision
+    }
+
     public mutating func disconnected() {
         ready = false
     }
 }
 
-/// Connection retry policy. `ReconnectCycle` owns the three-failure budget;
-/// only a validated link that has stayed up long enough starts a new cycle.
+/// Connection retry policy. `ReconnectCycle` owns the three-failure budget.
+/// A stable browser link, a manual retry, or a different verified local
+/// runtime starts a new cycle.
 /// Close code 4000 is a server replacement and is permanently terminal even if
 /// the preceding `replaced` JSON frame was lost.
 public final class BrowserReconnectPolicy {
@@ -406,6 +454,7 @@ public final class BrowserReconnectPolicy {
     }
 
     private let cycle: ReconnectCycle
+    private var localProcess: (pid: Int, start: String)?
 
     public init(maxFailures: Int = 3, queue: DispatchQueue = .main) {
         cycle = ReconnectCycle(maxFailures: maxFailures, queue: queue)
@@ -413,6 +462,16 @@ public final class BrowserReconnectPolicy {
 
     public var failureCount: Int { cycle.failureCount }
     public var isExhausted: Bool { cycle.isExhausted }
+
+    /// A failed probe clears the active connection. Keep just the process
+    /// identity so rebinding to the same daemon cannot replenish its budget.
+    public func bindVerifiedLocalRuntime(_ identity: LocalRuntimeConnectionIdentity) {
+        let process = (identity.pid, identity.start)
+        if let previous = localProcess, previous != process {
+            cycle.resetForManualReconnect()
+        }
+        localProcess = process
+    }
 
     /// The URLSession close-code path and the JSON `replaced` path share this
     /// exact predicate; code 4000 is terminal even if JSON was lost.
@@ -474,6 +533,43 @@ public struct BrowserPendingOpens: Equatable, Sendable {
         let all = tabs.values.sorted { $0.id < $1.id }
         tabs.removeAll()
         return all
+    }
+}
+
+/// Provisional popup IDs whose WKWebView closed via `webViewDidClose(_:)`
+/// before loomd's `adopted` or `adoptError` frame arrived. Late `adopted`
+/// responses immediately emit `closed(reason: "web_close")` without allocating
+/// a second WKWebView, while `adoptError`, epoch changes, disconnect, and
+/// shutdown clear pending IDs without surfacing spurious errors.
+public struct BrowserClosedProvisionals: Equatable, Sendable {
+    public private(set) var ids: Set<String> = []
+
+    public init() {}
+
+    public var isEmpty: Bool { ids.isEmpty }
+
+    public func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    public mutating func markClosed(_ id: String) {
+        ids.insert(id)
+    }
+
+    @discardableResult
+    public mutating func clear(_ id: String) -> Bool {
+        ids.remove(id) != nil
+    }
+
+    /// Consumes a pre-closed provisional on `adopted`. Only valid while the
+    /// controller is open and the epoch matches; mismatches still clear `id`
+    /// without authorizing a `closed` frame.
+    public mutating func consumeForAdopt(_ id: String, closed: Bool, epochMatches: Bool) -> Bool {
+        let wasClosed = ids.remove(id) != nil
+        guard !closed, epochMatches else { return false }
+        return wasClosed
+    }
+
+    public mutating func clearAll() {
+        ids.removeAll()
     }
 }
 
@@ -617,13 +713,15 @@ public struct BrowserPane: Equatable, Sendable {
     public var rect: CGRect
     public var visible: Bool
     public var order: Int
+    public var preview: Bool
 
-    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int) {
+    public init(ws: String, tab: String, rect: CGRect, visible: Bool, order: Int, preview: Bool = false) {
         self.ws = ws
         self.tab = tab
         self.rect = rect
         self.visible = visible
         self.order = order
+        self.preview = preview
     }
 }
 
@@ -670,12 +768,13 @@ public struct BrowserPaneModel: Equatable, Sendable {
         let rect = CGRect(x: number("x"), y: number("y"),
                           width: max(0, number("width")), height: max(0, number("height")))
         let shown = rect.width > 1 && rect.height > 1
+        let preview = frame["preview"] as? Bool ?? false
         if !workspaceMoved, let old = panes[pane], old.order == sequence,
-           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown {
+           old.ws == ws, old.tab == tab, old.rect == rect, old.visible == shown, old.preview == preview {
             return .unchanged
         }
         sequence += 1
-        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence)
+        panes[pane] = BrowserPane(ws: ws, tab: tab, rect: rect, visible: shown, order: sequence, preview: preview)
         return .changed
     }
 

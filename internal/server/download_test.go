@@ -16,11 +16,184 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/artifact"
 	"loom/internal/ptyd"
 )
 
 func downloadURL(ws, path, terminal string) string {
 	return "/api/download?" + url.Values{"ws": {ws}, "path": {path}, "terminal": {terminal}}.Encode()
+}
+
+func TestPreviewThroughSymlinkParent(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	e.s.extras = []Registrar{&artifact.Service{Store: e.s.WS}}
+	const name = "报告 + 结果.html"
+	const image = "../图/示例.svg"
+	const html = `<img src="` + image + `">`
+	const svg = `<svg width="4" height="3"/>`
+	dir := filepath.Join(root, "输出", "页面")
+	write(t, filepath.Join(dir, name), html)
+	write(t, filepath.Join(dir, image), svg)
+	write(t, filepath.Join(root, "页面", name), "同名文件")
+	if err := os.Symlink(filepath.Join(t.TempDir(), name), filepath.Join(dir, "outside.html")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "当前")
+	if err := os.Symlink(filepath.Join(root, "输出", "图"), link); err != nil {
+		t.Fatal(err)
+	}
+	base := link + "/../页面/"
+	query := func(file string) string {
+		return "?" + url.Values{"ws": {ws}, "path": {base + file}}.Encode()
+	}
+	var src textSnapshot
+	e.api("GET", "/api/files/text"+query(name), nil, &src)
+	if src.Text != html {
+		t.Fatalf("source: %q", src.Text)
+	}
+	check := func(route, file string, status int, body string) {
+		t.Helper()
+		w := e.do("GET", route+query(file), nil, bearer)
+		if w.Code != status || status == http.StatusOK && w.Body.String() != body {
+			t.Errorf("%s %s: got %d %q, want %d %q", route, file, w.Code, w.Body, status, body)
+		}
+	}
+	check("/api/image", image, http.StatusOK, svg)
+	for _, route := range []string{"/api/artifact", "/api/download"} {
+		check(route, name, http.StatusOK, src.Text)
+		check(route, "missing.html", http.StatusNotFound, "")
+		check(route, "outside.html", http.StatusForbidden, "")
+		check(route, "missing/../"+name, http.StatusForbidden, "")
+	}
+	check("/api/files/text", "missing/../"+name, http.StatusForbidden, "")
+}
+
+func TestArtifactAndDownloadRanges(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	e.s.extras = []Registrar{&artifact.Service{Store: e.s.WS}}
+	path := filepath.Join(root, "preview.html")
+	query := "?" + url.Values{"ws": {ws}, "path": {path}}.Encode()
+	for _, tc := range []struct {
+		content, bounds string
+		status          int
+		span, body      string
+	}{
+		{"", "bytes=-4", 200, "", ""},
+		{"", "bytes=0-1,-4,-1", 200, "", ""},
+		{"abcdef", "bytes=-0", 416, "bytes */6", ""},
+		{"abcdef", "bytes=0-0,-0", 206, "bytes 0-0/6", "a"},
+		{"abcdef", "bytes=9-, -00, 4-9", 206, "bytes 4-5/6", "ef"},
+		{"abcdef", "bytes=-4", 206, "bytes 2-5/6", "cdef"},
+	} {
+		write(t, path, tc.content)
+		for _, route := range []string{"/api/artifact", "/api/download"} {
+			w := e.do("GET", route+query, nil, bearer, func(r *http.Request) { r.Header.Set("Range", tc.bounds) })
+			if w.Code != tc.status || w.Header().Get("Content-Range") != tc.span ||
+				tc.status != 416 && (w.Body.String() != tc.body || w.Header().Get("Content-Length") != strconv.Itoa(len(tc.body))) {
+				t.Errorf("%s %s on %d bytes: got %d %q, length %q, body %q", route, tc.bounds, len(tc.content),
+					w.Code, w.Header().Get("Content-Range"), w.Header().Get("Content-Length"), w.Body)
+			}
+		}
+	}
+}
+
+func replaceAtFixedTime(t *testing.T, path, text string) {
+	t.Helper()
+	tmp := path + ".next"
+	write(t, tmp, text)
+	when := time.Unix(1700000000, 500000000)
+	if err := os.Chtimes(tmp, when, when); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreviewStampDetectsAtomicReplacement(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "same.html")
+	read := func() string {
+		t.Helper()
+		w := e.do("HEAD", downloadURL(ws, path, ""), nil, bearer)
+		stamp := w.Header().Get("X-Loom-File-Stamp")
+		info := e.do("GET", "/api/stat?ws="+ws+"&path="+url.QueryEscape(path), nil, bearer)
+		var out struct {
+			Stamp string `json:"stamp"`
+		}
+		if err := json.Unmarshal(info.Body.Bytes(), &out); err != nil || stamp == "" || stamp != out.Stamp {
+			t.Fatalf("stat %s, download %v, error %v", info.Body, w.Header(), err)
+		}
+		return stamp
+	}
+	replaceAtFixedTime(t, path, "old")
+	before := read()
+	if read() != before {
+		t.Fatal("unchanged file got a different stamp")
+	}
+	replaceAtFixedTime(t, path, "new")
+	if read() == before {
+		t.Fatal("new file retained the old preview stamp")
+	}
+}
+
+func TestDownloadReplacedInSameSecond(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "报告 + 结果.html")
+	const current = "<p>new</p>"
+	write(t, path, current)
+	stamp := time.Unix(1700000000, 500000000).UTC()
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	// A previous version from the same second had this HTTP date.
+	for _, header := range []string{"If-Modified-Since", "If-Range"} {
+		w := e.do("GET", downloadURL(ws, path, ""), nil, bearer, func(r *http.Request) {
+			r.Header.Set(header, stamp.Format(http.TimeFormat))
+			if header == "If-Range" {
+				r.Header.Set("Range", "bytes=4-")
+			}
+		})
+		if w.Code != http.StatusOK || w.Body.String() != current {
+			t.Errorf("%s: got %d %q, want the full replacement", header, w.Code, w.Body)
+		}
+	}
+}
+
+func TestDownloadRangeAfterAppendAndTruncate(t *testing.T) {
+	e, root, ws := newExplorerEnv(t)
+	path := filepath.Join(root, "output.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("old\n"); err != nil {
+		t.Fatal(err)
+	}
+	u := downloadURL(ws, path, "")
+	head := e.do("HEAD", u, nil, bearer)
+	cursor := head.Header().Get("Content-Length")
+	stamp := head.Header().Get("X-Loom-File-Stamp")
+	if head.Code != 200 || cursor != "4" || stamp == "" {
+		t.Fatalf("HEAD: %d %v", head.Code, head.Header())
+	}
+	fromCursor := func(r *http.Request) { r.Header.Set("Range", "bytes="+cursor+"-") }
+	if _, err := f.WriteString("new\n"); err != nil {
+		t.Fatal(err)
+	}
+	w := e.do("GET", u, nil, bearer, fromCursor)
+	if next := w.Header().Get("X-Loom-File-Stamp"); w.Code != 206 || w.Body.String() != "new\n" ||
+		w.Header().Get("Content-Range") != "bytes 4-7/8" || next == "" || next == stamp {
+		t.Fatalf("after append: %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	if err := f.Truncate(1); err != nil {
+		t.Fatal(err)
+	}
+	w = e.do("GET", u, nil, bearer, fromCursor)
+	if w.Code != 416 || w.Header().Get("Content-Range") != "bytes */1" {
+		t.Fatalf("after truncate: %d %v", w.Code, w.Header())
+	}
 }
 
 func TestDownloadBinaryAttachmentsAndHTTPBoundary(t *testing.T) {

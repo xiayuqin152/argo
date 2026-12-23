@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,20 @@ import (
 	"fmt"
 	"github.com/coder/websocket"
 	"io"
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
+	"loom/internal/control"
+	"loom/internal/events"
+	"loom/internal/ptyd"
+	"loom/internal/server"
 	"loom/internal/uibus"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,9 +30,139 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestArgoDoctorVersion(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	for _, tc := range []struct {
+		version string
+		daemon  updateVersion
+		want    string
+	}{
+		{"v1.2.3", updateVersion{"1.2.3", 42, sha[:12]}, "ok"},
+		{"1.2.3-rc.1+test", updateVersion{"v1.2.3-rc.1+test", 42, sha}, "ok"},
+		{"dev", updateVersion{"dev", 42, sha}, "ok"},
+		{"dev", updateVersion{"vdev", 42, sha}, "warn"},
+		{"v1.2.3", updateVersion{"v1.2.3", 42, sha[:6]}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3", 42, "abcdef012345"}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3", 43, sha}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.4", 42, sha}, "warn"},
+		{"v1.2.3", updateVersion{"1.2.3-rc.1", 42, sha}, "warn"},
+	} {
+		cli := updateVersion{tc.version, 42, sha}
+		if got := doctorVersion(cli, tc.daemon); got.Status != tc.want {
+			t.Errorf("%s: %s, want %s", got.Detail, got.Status, tc.want)
+		}
+	}
+}
+
+func TestArgoCLITaskLimitsRoundTrip(t *testing.T) {
+	root := cliHome(t)
+	t.Setenv("PATH", root)
+	t.Setenv("LOOM_CLI_PATH", root)
+	t.Setenv("SHELL", "/bin/false")
+	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+		t.Setenv(key, "")
+	}
+	t.Cleanup(providers.WaitDetectedCLIs)
+	path, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const original = `{"tasks":{"limit":8,"limits":{"codex":3},"upstream":true,"upstreamErrors":27,"upstreamSessions":24,"upstreamHold":"19m"}}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New("limits-test", workspace.OpenAt(filepath.Join(root, "workspaces.json")), nil, nil, "/bin/false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	c := control.NewServer()
+	s.RegisterCLIControl(c)
+	t.Cleanup(func() { c.Close() })
+	socket, err := control.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	readConfig := func() string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	check := func(want providers.LimitsEdit, args ...string) string {
+		t.Helper()
+		var out strings.Builder
+		if err := argoCLI(args, nil, &out, io.Discard); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		var got providers.LimitsEdit
+		if err := json.Unmarshal([]byte(out.String()), &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%v output: %+v (%v), want %+v", args, got, err, want)
+		}
+		return out.String()
+	}
+	limits, err := providers.LoadTaskLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := providers.EditOf(limits)
+	shown := check(want, "settings", "get", "limits")
+	check(want, "settings", "set", "limits", "--data", shown)
+	if got := readConfig(); got != original {
+		t.Fatalf("roundtrip changed config: %s", got)
+	}
+	want.Limit = 9
+	check(want, "settings", "set", "limits", "--data", `{"limit":9}`)
+	stale := want
+	want.Upstream, want.UpstreamErrors, want.UpstreamSessions, want.UpstreamHold = false, 12, 6, "21m0s"
+	check(want, "settings", "set", "limits", "--data", `{"upstream":false,"upstreamErrors":12,"upstreamSessions":6,"upstreamHold":"21m"}`)
+	check(want, "settings", "get", "limits")
+
+	next := stale
+	next.Limit = 10
+	raw, err := json.Marshal(map[string]providers.LimitsEdit{"base": stale, "next": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := readConfig()
+	var out strings.Builder
+	if err := argoCLI([]string{"api", "PUT", "/api/tasks/limits", "--data", string(raw)}, nil, &out, io.Discard); err == nil || !strings.Contains(err.Error(), "HTTP 409") || out.Len() != 0 {
+		t.Fatalf("stale limits: %v %s", err, out.String())
+	}
+	if got := readConfig(); got != before {
+		t.Fatalf("stale edit changed config: %s", got)
+	}
+
+	want.Limits = map[string]int{"claude": 4}
+	check(want, "settings", "set", "limits", "--data", `{"limits":{"claude":4}}`)
+	check(want, "settings", "get", "limits")
+}
+
+func TestArgoCLITaskLimitsHelp(t *testing.T) {
+	for _, args := range [][]string{{"settings", "--help"}, {"settings", "set", "limits", "--help"}} {
+		var out strings.Builder
+		if err := argoCLI(args, nil, &out, &out); commandExitCode(err) != 0 {
+			t.Fatalf("%v: %v", args, err)
+		}
+		for _, key := range []string{"upstream", "upstreamErrors", "upstreamSessions", "upstreamHold"} {
+			if !strings.Contains(out.String(), `"`+key+`"`) {
+				t.Errorf("%v missing %s", args, key)
+			}
+		}
+	}
+}
 
 func TestArgoCLISettingsAndResources(t *testing.T) {
 	e := newE2E(t)
@@ -1161,3 +1302,761 @@ func TestArgoCLIUsageSummary(t *testing.T) {
 		t.Fatalf("usage reference: %v %s", err, guide)
 	}
 }
+
+func TestArgoCLIAgentForkRouting(t *testing.T) {
+	setup := func(t *testing.T) (chan map[string]any, chan argocli.Request) {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		t.Setenv("LOOM_RUN_ID", "run-self")
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		forkCalls := make(chan map[string]any, 4)
+		cliCalls := make(chan argocli.Request, 4)
+		srv.Handle("agent.fork", func(_ context.Context, req control.Request) (any, error) {
+			var params map[string]any
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return nil, err
+			}
+			forkCalls <- params
+			return map[string]any{
+				"run":      "run-forked",
+				"terminal": "term-forked",
+				"profile":  "codex",
+				"mode":     "fork",
+				"cwd":      "/tmp",
+			}, nil
+		})
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			cliCalls <- p
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return forkCalls, cliCalls
+	}
+
+	t.Run("interleaved flags and target ID route to cli.request", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			args     []string
+			wantBody map[string]any
+		}{
+			{
+				name:     "cli before id",
+				args:     []string{"agent", "fork", "--cli", "codex", "run-other"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+			{
+				name:     "prompt before id",
+				args:     []string{"agent", "fork", "--prompt", "check", "run-other"},
+				wantBody: map[string]any{"prompt": "check"},
+			},
+			{
+				name:     "mode before id",
+				args:     []string{"agent", "fork", "--mode", "handoff", "run-other"},
+				wantBody: map[string]any{"mode": "handoff"},
+			},
+			{
+				name:     "double dash before id",
+				args:     []string{"agent", "fork", "--", "run-other"},
+				wantBody: nil,
+			},
+			{
+				name:     "readonly bool flag before id",
+				args:     []string{"agent", "fork", "--readonly", "run-other"},
+				wantBody: map[string]any{"readonly": true},
+			},
+			{
+				name:     "id before cli",
+				args:     []string{"agent", "fork", "run-other", "--cli", "codex"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+			{
+				name:     "cli then double dash then id",
+				args:     []string{"agent", "fork", "--cli", "codex", "--", "run-other"},
+				wantBody: map[string]any{"cli": "codex"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				forkCalls, cliCalls := setup(t)
+				var out strings.Builder
+				if err := argoCLI(tc.args, strings.NewReader(""), &out, io.Discard); err != nil {
+					t.Fatalf("argoCLI(%v): %v", tc.args, err)
+				}
+				if len(forkCalls) != 0 {
+					t.Fatalf("unexpected agent.fork call for %v: %+v", tc.args, <-forkCalls)
+				}
+				if len(cliCalls) != 1 {
+					t.Fatalf("cli.request count = %d, want 1", len(cliCalls))
+				}
+				got := <-cliCalls
+				if got.Method != "POST" || got.Path != "/api/agents/run-other/fork" {
+					t.Fatalf("cli.request = %s %s, want POST /api/agents/run-other/fork", got.Method, got.Path)
+				}
+				if tc.wantBody == nil {
+					if len(got.Body) != 0 {
+						t.Fatalf("cli.request body = %s, want empty", got.Body)
+					}
+					return
+				}
+				var body map[string]any
+				if err := json.Unmarshal(got.Body, &body); err != nil {
+					t.Fatalf("unmarshal body %q: %v", got.Body, err)
+				}
+				if !reflect.DeepEqual(body, tc.wantBody) {
+					t.Fatalf("cli.request body = %#v, want %#v", body, tc.wantBody)
+				}
+			})
+		}
+	})
+
+	t.Run("self fork routes to agent.fork", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			args       []string
+			wantParams map[string]any
+			wantJSON   bool
+		}{
+			{
+				name: "bare",
+				args: []string{"agent", "fork"},
+				wantParams: map[string]any{
+					"prompt":    "",
+					"cli":       "",
+					"readonly":  false,
+					"placement": "",
+				},
+			},
+			{
+				name: "all self-fork flags",
+				args: []string{"agent", "fork", "--cli", "codex", "--prompt", "hi", "--readonly", "--placement", "down", "--json"},
+				wantParams: map[string]any{
+					"prompt":    "hi",
+					"cli":       "codex",
+					"readonly":  true,
+					"placement": "down",
+				},
+				wantJSON: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				forkCalls, cliCalls := setup(t)
+				var out strings.Builder
+				if err := argoCLI(tc.args, strings.NewReader(""), &out, io.Discard); err != nil {
+					t.Fatalf("argoCLI(%v): %v", tc.args, err)
+				}
+				if len(cliCalls) != 0 {
+					t.Fatalf("unexpected cli.request call for %v: %+v", tc.args, <-cliCalls)
+				}
+				if len(forkCalls) != 1 {
+					t.Fatalf("agent.fork count = %d, want 1", len(forkCalls))
+				}
+				got := <-forkCalls
+				if !reflect.DeepEqual(got, tc.wantParams) {
+					t.Fatalf("agent.fork params = %#v, want %#v", got, tc.wantParams)
+				}
+				if tc.wantJSON {
+					var res map[string]any
+					if err := json.Unmarshal([]byte(out.String()), &res); err != nil || res["run"] != "run-forked" {
+						t.Fatalf("json output = %q (%v), want run-forked", out.String(), err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("help routes to argoResource", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"agent", "fork", "--help"},
+			{"agent", "fork", "-h"},
+			{"agent", "fork", "--cli", "codex", "--help"},
+		} {
+			forkCalls, cliCalls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("argoCLI(%v) err = %v, want flag.ErrHelp", args, err)
+			}
+			if !strings.Contains(out.String(), "argo-cli agent fork <id>") {
+				t.Fatalf("argoCLI(%v) help = %q, want argo-cli agent fork <id>", args, out.String())
+			}
+			if len(forkCalls) != 0 || len(cliCalls) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly dispatched fork=%d cli=%d", args, len(forkCalls), len(cliCalls))
+			}
+		}
+	})
+
+	t.Run("resource-only flags without id return missing-id usage error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"agent", "fork", "--mode", "handoff"},
+			{"agent", "fork", "--hand-off"},
+			{"agent", "fork", "--handoff", `{"summary":"ctx"}`},
+			{"agent", "fork", "--data", `{"mode":"handoff"}`},
+			{"agent", "fork", "--cli", "codex", "--mode", "handoff"},
+		} {
+			forkCalls, cliCalls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil {
+				t.Fatalf("argoCLI(%v) succeeded, want missing-id usage error", args)
+			}
+			if code := control.ExitCode(err); code != 2 {
+				t.Fatalf("argoCLI(%v) exit code = %d, want 2 (err=%v)", args, code, err)
+			}
+			if !strings.Contains(err.Error(), "需要 1 个 ID") {
+				t.Fatalf("argoCLI(%v) err = %q, want missing-ID message", args, err.Error())
+			}
+			if len(forkCalls) != 0 || len(cliCalls) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly dispatched fork=%d cli=%d", args, len(forkCalls), len(cliCalls))
+			}
+		}
+	})
+
+	t.Run("unknown flag without id returns usage error", func(t *testing.T) {
+		forkCalls, cliCalls := setup(t)
+		var out strings.Builder
+		err := argoCLI([]string{"agent", "fork", "--unknown-flag"}, strings.NewReader(""), &out, io.Discard)
+		if err == nil || control.ExitCode(err) != 2 {
+			t.Fatalf("unknown flag err = %v (exit %d), want exit 2", err, control.ExitCode(err))
+		}
+		if len(forkCalls) != 0 || len(cliCalls) != 0 {
+			t.Fatalf("unknown flag unexpectedly dispatched fork=%d cli=%d", len(forkCalls), len(cliCalls))
+		}
+	})
+}
+
+func TestWorkspaceDetailsHelpLikeValues(t *testing.T) {
+	setup := func(t *testing.T) chan argocli.Request {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		calls := make(chan argocli.Request, 8)
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			calls <- p
+			if p.Method == "GET" && strings.HasSuffix(p.Path, "/links") {
+				return argocli.Response{Status: 200, Body: json.RawMessage(`{"revision":"rev-1","links":[]}`)}, nil
+			}
+			if p.Method == "GET" && p.Path == "/api/workspaces" {
+				return argocli.Response{Status: 200, Body: json.RawMessage(`[{"id":"--help","status":"active"}]`)}, nil
+			}
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return calls
+	}
+
+	drain := func(ch chan argocli.Request) []argocli.Request {
+		var out []argocli.Request
+		for {
+			select {
+			case req := <-ch:
+				out = append(out, req)
+			default:
+				return out
+			}
+		}
+	}
+
+	t.Run("notes set --text --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out, errOut strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--text", "--help"}, strings.NewReader(""), &out, &errOut); err != nil {
+			t.Fatalf("argoCLI returned error: %v (stderr=%q)", err, errOut.String())
+		}
+		reqs := drain(calls)
+		if len(reqs) != 2 || reqs[0].Method != "GET" || reqs[0].Path != "/api/workspaces/ws-1/links" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		if reqs[1].Method != "PUT" || reqs[1].Path != "/api/workspaces/ws-1/notes" || reqs[1].IfMatch != "rev-1" {
+			t.Fatalf("unexpected write request: %+v", reqs[1])
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[1].Body, &body); err != nil || body["text"] != "--help" {
+			t.Fatalf("write body = %s (%v), want text=--help", reqs[1].Body, err)
+		}
+	})
+
+	t.Run("notes set --text -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--text", "-h", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "PUT" || reqs[0].Path != "/api/workspaces/ws-1/notes" || reqs[0].IfMatch != "*" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["text"] != "-h" {
+			t.Fatalf("write body = %s (%v), want text=-h", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("notes set --file -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		work := t.TempDir()
+		t.Chdir(work)
+		if err := os.WriteFile(filepath.Join(work, "-h"), []byte("note from -h file"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "notes", "set", "ws-1", "--file", "-h", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "PUT" || reqs[0].Path != "/api/workspaces/ws-1/notes" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["text"] != "note from -h file" {
+			t.Fatalf("write body = %s (%v), want file content", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("links add --title -h reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "links", "add", "ws-1", "--kind", "doc", "--title", "-h", "--url", "https://example.com/doc", "--force"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "POST" || reqs[0].Path != "/api/workspaces/ws-1/links" || reqs[0].IfMatch != "*" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(reqs[0].Body, &body); err != nil || body["title"] != "-h" || body["kind"] != "doc" || body["url"] != "https://example.com/doc" {
+			t.Fatalf("write body = %s (%v)", reqs[0].Body, err)
+		}
+	})
+
+	t.Run("links remove -- --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "links", "remove", "ws-1", "--", "--help"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 2 || reqs[0].Method != "GET" || reqs[1].Method != "DELETE" || reqs[1].Path != "/api/workspaces/ws-1/links/--help" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+	})
+
+	t.Run("status get -- --help reaches daemon", func(t *testing.T) {
+		calls := setup(t)
+		var out strings.Builder
+		if err := argoCLI([]string{"workspace", "status", "get", "--", "--help"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI returned error: %v", err)
+		}
+		reqs := drain(calls)
+		if len(reqs) != 1 || reqs[0].Method != "GET" || reqs[0].Path != "/api/workspaces" {
+			t.Fatalf("unexpected requests: %+v", reqs)
+		}
+		if !strings.Contains(out.String(), `"--help"`) {
+			t.Fatalf("unexpected output: %q", out.String())
+		}
+	})
+
+	t.Run("genuine help flags print help and return flag.ErrHelp", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "set", "--help"},
+			{"workspace", "notes", "set", "ws-1", "--text", "ok", "--help"},
+			{"workspace", "notes", "set", "ws-1", "--text", "-h", "--help"},
+			{"workspace", "links", "add", "ws-1", "--title", "-h", "-h"},
+			{"workspace", "links", "remove", "ws-1", "--help"},
+			{"workspace", "status", "get", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("argoCLI(%v) err = %v, want flag.ErrHelp", args, err)
+			}
+			if out.String() != argoWorkspaceDetailsHelp {
+				t.Fatalf("argoCLI(%v) help = %q, want argoWorkspaceDetailsHelp", args, out.String())
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+
+	t.Run("invalid flag on known subcommand with --help is rejected", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "get", "--title", "x", "--help"},
+			{"workspace", "status", "get", "--force", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil || errors.Is(err, flag.ErrHelp) || control.ExitCode(err) != 2 {
+				t.Fatalf("argoCLI(%v) err = %v (exit %d), want exit 2 usage error", args, err, control.ExitCode(err))
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+
+	t.Run("unknown subcommand with help-like value returns subcommand suggestion", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"workspace", "notes", "bogus", "--text", "--help"},
+			{"workspace", "links", "bogus", "--title", "-h"},
+			{"workspace", "notes", "bogus", "--", "--help"},
+			{"workspace", "status", "set", "ws-1", "--status", "completed", "--help"},
+		} {
+			calls := setup(t)
+			var out strings.Builder
+			err := argoCLI(args, strings.NewReader(""), &out, io.Discard)
+			if err == nil || errors.Is(err, flag.ErrHelp) || control.ExitCode(err) != 2 || !strings.Contains(err.Error(), "未知命令") {
+				t.Fatalf("argoCLI(%v) err = %v (exit %d), want suggestSubcommandError", args, err, control.ExitCode(err))
+			}
+			if reqs := drain(calls); len(reqs) != 0 {
+				t.Fatalf("argoCLI(%v) unexpectedly sent %d requests", args, len(reqs))
+			}
+		}
+	})
+}
+
+func TestArgoCLITerminalSplitPreservesCallerWorkspace(t *testing.T) {
+	setup := func(t *testing.T, contextWS string) chan argocli.Request {
+		t.Helper()
+		cliHome(t)
+		for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+			t.Setenv(key, "")
+		}
+		srv := control.NewServer()
+		t.Cleanup(func() { srv.Close() })
+		calls := make(chan argocli.Request, 8)
+		srv.Handle("cli.context", func(_ context.Context, _ control.Request) (any, error) {
+			out := map[string]any{"run": "", "terminal": "", "task": ""}
+			if contextWS != "" {
+				out["workspace"] = contextWS
+			}
+			return out, nil
+		})
+		srv.Handle("cli.request", func(_ context.Context, req control.Request) (any, error) {
+			var p argocli.Request
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, err
+			}
+			calls <- p
+			if p.Method == "GET" && strings.HasPrefix(p.Path, "/api/terminals/") {
+				ws := "ws-first"
+				if strings.Contains(p.Path, "ws=ws-second") {
+					ws = "ws-second"
+				}
+				return argocli.Response{Status: 200, Body: json.RawMessage(`{"id":"hc-1","ws":"` + ws + `"}`)}, nil
+			}
+			if p.Method == "POST" && p.Path == "/api/terminals" {
+				var body struct{ WS string }
+				if err := json.Unmarshal(p.Body, &body); err != nil {
+					return nil, err
+				}
+				if contextWS != "" && body.WS != contextWS {
+					return argocli.Response{Status: http.StatusForbidden, Body: json.RawMessage(`{"error":"cross workspace"}`)}, nil
+				}
+				return argocli.Response{Status: http.StatusAccepted, Body: json.RawMessage(`{"pending":true,"id":"appr-1"}`)}, nil
+			}
+			return argocli.Response{Status: 200, Body: json.RawMessage(`{"ok":true}`)}, nil
+		})
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+		return calls
+	}
+
+	t.Run("bound caller passes workspace hint to GET and POST", func(t *testing.T) {
+		calls := setup(t, "ws-second")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-1", "--direction", "down"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI(terminal split): %v", err)
+		}
+		getReq := <-calls
+		postReq := <-calls
+		if getReq.Method != "GET" || getReq.Path != "/api/terminals/hc-1?ws=ws-second" {
+			t.Fatalf("GET request = %+v, want GET /api/terminals/hc-1?ws=ws-second", getReq)
+		}
+		if postReq.Method != "POST" || postReq.Path != "/api/terminals" {
+			t.Fatalf("POST request = %+v, want POST /api/terminals", postReq)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(postReq.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ws"] != "ws-second" || body["sourceTerminal"] != "hc-1" || body["splitDirection"] != "down" {
+			t.Fatalf("POST body = %+v, want ws=ws-second sourceTerminal=hc-1 splitDirection=down", body)
+		}
+	})
+
+	t.Run("unbound caller falls back to unhinted GET", func(t *testing.T) {
+		calls := setup(t, "")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-1", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("argoCLI(terminal split unbound): %v", err)
+		}
+		getReq := <-calls
+		postReq := <-calls
+		if getReq.Method != "GET" || getReq.Path != "/api/terminals/hc-1" {
+			t.Fatalf("GET request = %+v, want GET /api/terminals/hc-1", getReq)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(postReq.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ws"] != "ws-first" || body["sourceTerminal"] != "hc-1" || body["splitDirection"] != "right" {
+			t.Fatalf("POST body = %+v, want ws=ws-first sourceTerminal=hc-1 splitDirection=right", body)
+		}
+	})
+
+	t.Run("end-to-end against real server and uibus on shared project external terminal", func(t *testing.T) {
+		root := cliHome(t)
+		t.Setenv("SHELL", "/bin/false")
+		t.Cleanup(providers.WaitDetectedCLIs)
+
+		dirShared := filepath.Join(root, "shared")
+		dirOther := filepath.Join(root, "other")
+		for _, d := range []string{dirShared, dirOther} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		wsStore := workspace.OpenAt(filepath.Join(root, "workspaces.json"))
+		ws1, err := workspacetest.Create(wsStore, "ws1", []workspace.Root{{Path: dirShared, Name: "repo", Kind: workspace.KindFolder}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws2, err := wsStore.Create("ws2", ws1.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsOther, err := workspacetest.Create(wsStore, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.Create(model.Manifest{
+			Version: 1, ID: "run-ws2", Created: time.Now(), WorkspaceID: ws2.ID, CWD: dirShared,
+			Profile: model.Profile{Name: "CC", Engine: "claude"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		terms := map[string]ptyd.Info{
+			"hc-shared": {ID: "hc-shared", External: true, WS: "", CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "shared"},
+			"hc-other":  {ID: "hc-other", External: true, WS: "", CWD: dirOther, CwdNow: dirOther, Alive: true, Title: "other"},
+			"t-ws2":     {ID: "t-ws2", External: false, WS: ws2.ID, CWD: dirShared, CwdNow: dirShared, Alive: true, Title: "plain-ws2"},
+		}
+		sockDir, err := os.MkdirTemp("/tmp", "cli-split-pty-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(sockDir) })
+		ptySock := filepath.Join(sockDir, "pty.sock")
+		ln, err := net.Listen("unix", ptySock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ptyWG sync.WaitGroup
+		t.Cleanup(func() {
+			ln.Close()
+			ptyWG.Wait()
+		})
+		ptyWG.Add(1)
+		go func() {
+			defer ptyWG.Done()
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				ptyWG.Add(1)
+				go func(c net.Conn) {
+					defer ptyWG.Done()
+					defer c.Close()
+					c.SetDeadline(time.Now().Add(5 * time.Second))
+					if _, _, err := ptyd.ReadFrame(c); err != nil {
+						return
+					}
+					if ptyd.WriteJSON(c, &ptyd.Response{OK: true, Version: ptyd.Version, PID: os.Getpid()}) != nil {
+						return
+					}
+					for {
+						_, data, err := ptyd.ReadFrame(c)
+						if err != nil {
+							return
+						}
+						var req ptyd.Request
+						if json.Unmarshal(data, &req) != nil {
+							return
+						}
+						switch req.Op {
+						case "get":
+							info, ok := terms[req.ID]
+							if !ok {
+								if ptyd.WriteJSON(c, ptyd.Response{Error: "terminal not found"}) != nil {
+									return
+								}
+								continue
+							}
+							if ptyd.WriteJSON(c, ptyd.Response{OK: true, Terminal: &info}) != nil {
+								return
+							}
+						default:
+							if ptyd.WriteJSON(c, ptyd.Response{OK: true}) != nil {
+								return
+							}
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		s, err := server.New("split-test", wsStore, &ptyd.Client{Socket: ptySock}, nil, "/bin/false")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+
+		bus := uibus.New(wsStore)
+		bus.Timeout = 2 * time.Second
+		bus.TerminalWS = s.TerminalWorkspace
+		bus.TerminalWSFor = s.TerminalWorkspaceFor
+		s.TerminalSplit = bus.SplitTerminal
+
+		busMux := http.NewServeMux()
+		bus.Register(busMux)
+		postAck := func(ack uibus.Ack) {
+			b, _ := json.Marshal(ack)
+			req := httptest.NewRequest(http.MethodPost, "/api/ui/ack", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			busMux.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		ws1Ev := make(chan uibus.Event, 8)
+		ws2Ev := make(chan uibus.Event, 8)
+		sinkOf := func(ch chan uibus.Event) events.Sink {
+			return cliTestEventSink{ch: ch}
+		}
+		sub1, err := bus.Open(events.Request{WS: ws1.ID}, sinkOf(ws1Ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub1.Close)
+		sub2, err := bus.Open(events.Request{WS: ws2.ID}, sinkOf(ws2Ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub2.Close)
+
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		dispatched := make(chan uibus.Event, 8)
+		for _, ch := range []chan uibus.Event{ws1Ev, ws2Ev} {
+			go func(eventsCh chan uibus.Event) {
+				for {
+					select {
+					case <-done:
+						return
+					case ev := <-eventsCh:
+						dispatched <- ev
+						postAck(uibus.Ack{ID: ev.ID, OK: true})
+					}
+				}
+			}(ch)
+		}
+
+		ctrl := control.NewServer()
+		s.RegisterCLIControl(ctrl)
+		t.Cleanup(func() { ctrl.Close() })
+		socket, err := control.SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.Listen(socket); err != nil {
+			t.Fatal(err)
+		}
+
+		// Managed Agent in non-first workspace ws2 splitting hc-shared gets 202 approval (not 403).
+		t.Setenv("LOOM_RUN_ID", "run-ws2")
+		t.Setenv("LOOM_TERMINAL_ID", "")
+		t.Setenv("LOOM_TASK_ID", "")
+		var out strings.Builder
+		if err := argoCLI([]string{"terminal", "split", "hc-shared", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("ws2 Agent argo-cli terminal split hc-shared failed: %v (out=%s)", err, out.String())
+		}
+		var receipt struct {
+			Pending bool   `json:"pending"`
+			ID      string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(out.String()), &receipt); err != nil || !receipt.Pending || receipt.ID == "" {
+			t.Fatalf("ws2 Agent split output = %q (%v), want pending approval receipt", out.String(), err)
+		}
+
+		// Cross-project external terminal hc-other is still rejected with 403 for ws2 Agent.
+		out.Reset()
+		if err := argoCLI([]string{"terminal", "split", "hc-other", "--direction", "right"}, strings.NewReader(""), &out, io.Discard); err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), wsOther.ID) {
+			t.Fatalf("ws2 Agent splitting hc-other: err=%v out=%q, want 403 mentioning %s", err, out.String(), wsOther.ID)
+		}
+
+		// Plain user in ws2 terminal splitting hc-shared dispatches directly to ws2 (never ws1).
+		t.Setenv("LOOM_RUN_ID", "")
+		t.Setenv("LOOM_TERMINAL_ID", "t-ws2")
+		out.Reset()
+		if err := argoCLI([]string{"terminal", "split", "hc-shared", "--direction", "down"}, strings.NewReader(""), &out, io.Discard); err != nil {
+			t.Fatalf("ws2 plain user argo-cli terminal split hc-shared failed: %v", err)
+		}
+		select {
+		case ev := <-dispatched:
+			if ev.Op != "terminal.split" || ev.WS != ws2.ID || ev.TargetTerminal != "hc-shared" || ev.Direction != "down" {
+				t.Fatalf("dispatched split event = %+v, want WS=%s TargetTerminal=hc-shared Direction=down", ev, ws2.ID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dispatched terminal.split event")
+		}
+	})
+}
+
+type cliTestEventSink struct {
+	ch chan uibus.Event
+}
+
+func (f cliTestEventSink) Send(data []byte) bool {
+	var ev uibus.Event
+	if json.Unmarshal(data, &ev) == nil && ev.Type == "ui" {
+		f.ch <- ev
+	}
+	return true
+}
+
+func (cliTestEventSink) End(string, string) {}

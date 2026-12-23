@@ -8,49 +8,83 @@
 // once per tab session (OR-012); a runtime one never is, and never notifies:
 // the channel that broke may be the one that would carry the report.
 import { bus } from './util.js';
+import { activeHostID } from './host-client.js';
 
 const SEEN_KEY = 'loom.seenHealthWarnings';
-let warnings = [];
-let shownKey = '[]';
-// The highest seq of the current ui socket's health frames; -1 until its
-// snapshot arrives. A boot or retry response only fills in before that.
-let pushSeq = -1;
+const states = new Map(); // hostID → { warnings, shownKey, pushSeq, inFlight }
+let currentHost = activeHostID();
+
+function stateOf(hostID = activeHostID()) {
+  const id = hostID || 'self';
+  let st = states.get(id);
+  if (!st) {
+    st = { warnings: [], shownKey: '[]', pushSeq: -1, inFlight: new Set() };
+    states.set(id, st);
+  }
+  return st;
+}
+
+bus.on('host', () => {
+  const next = activeHostID();
+  for (const id of new Set([currentHost, next])) {
+    if (!id) continue;
+    const st = stateOf(id);
+    st.warnings = [];
+    st.shownKey = '[]';
+    st.pushSeq = -1;
+  }
+  currentHost = next;
+  bus.emit('health-warnings');
+});
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids || []) states.delete(id);
+});
 
 // Browser recovery is shown when its pane first opens, not in the bar.
 const visible = (list) => (Array.isArray(list) ? list : []).filter((w) => w && w.message && w.component !== 'browser');
 
 // setHealthWarnings replaces the visible list and wakes the status bar when
-// it changed.
-export function setHealthWarnings(list) {
+// it changed on the active host.
+export function setHealthWarnings(list, hostID = activeHostID()) {
+  const id = hostID || activeHostID();
+  const st = stateOf(id);
   const next = visible(list);
   const key = JSON.stringify(next);
-  if (key === shownKey) return;
-  warnings = next;
-  shownKey = key;
-  bus.emit('health-warnings');
+  if (key === st.shownKey) return;
+  st.warnings = next;
+  st.shownKey = key;
+  if (id === activeHostID()) bus.emit('health-warnings');
 }
 
-export function healthWarnings() {
-  return warnings;
+export function healthWarnings(hostID = activeHostID()) {
+  return stateOf(hostID).warnings;
 }
 
 // A response read outside the push (boot health, a retry's answer) is only
 // used while no push has arrived on the current socket.
-export function applyHealthRead(list) {
-  if (pushSeq < 0) setHealthWarnings(list);
+export function applyHealthRead(list, hostID = activeHostID()) {
+  const id = hostID || activeHostID();
+  if (id !== activeHostID()) return;
+  const st = stateOf(id);
+  if (st.pushSeq < 0) setHealthWarnings(list, id);
 }
 
 // The ui socket (re)opened: the next frame is its snapshot.
-export function healthSocketOpened() {
-  pushSeq = -1;
+export function healthSocketOpened(hostID = activeHostID()) {
+  const id = hostID || activeHostID();
+  if (id !== activeHostID()) return;
+  stateOf(id).pushSeq = -1;
 }
 
 // applyHealthPush takes a {type:"health", seq, warnings} frame; a frame older
 // than the newest one already applied is dropped.
-export function applyHealthPush(m) {
-  if (!Number.isInteger(m?.seq) || m.seq < pushSeq) return false;
-  pushSeq = m.seq;
-  setHealthWarnings(m.warnings);
+export function applyHealthPush(m, hostID = activeHostID()) {
+  const id = hostID || activeHostID();
+  if (id !== activeHostID()) return false;
+  const st = stateOf(id);
+  if (!Number.isInteger(m?.seq) || m.seq < st.pushSeq) return false;
+  st.pushSeq = m.seq;
+  setHealthWarnings(m.warnings, id);
   return true;
 }
 
@@ -62,8 +96,9 @@ export function warningKey(w) {
 // records them. sessionStorage is per tab session, so reloading the shell (a
 // reconnect or a window reopen) does not repeat the same toast. Runtime
 // warnings are never fresh.
-export function freshWarnings(list, storage = globalThis.sessionStorage) {
+export function freshWarnings(list, storage = globalThis.sessionStorage, hostID = '') {
   const seen = new Set();
+  const prefix = hostID ? `${hostID}\u0000` : '';
   try {
     const raw = storage?.getItem(SEEN_KEY);
     if (raw) for (const k of JSON.parse(raw)) seen.add(k);
@@ -71,7 +106,7 @@ export function freshWarnings(list, storage = globalThis.sessionStorage) {
   const fresh = [];
   for (const w of visible(list)) {
     if (w.kind === 'runtime') continue;
-    const k = warningKey(w);
+    const k = prefix + warningKey(w);
     if (seen.has(k)) continue;
     seen.add(k);
     fresh.push(w);
@@ -102,23 +137,24 @@ export function warningMenuItems(list, { retry, settings, busy = new Set() }) {
   return items;
 }
 
-const inFlight = new Set();
-export const retriesInFlight = () => inFlight;
+export const retriesInFlight = (hostID = activeHostID()) => stateOf(hostID).inFlight;
 
 // retryWarning asks loomd to redo the failed operation once. The list update
 // comes from the push (or the response when there is no socket); only a
 // failure is reported, because the ⚠ item itself shows a recovery.
-export async function retryWarning(w, { request, report }) {
+export async function retryWarning(w, { hostID = activeHostID(), request, report }) {
+  const id = hostID || activeHostID();
+  const inFlight = stateOf(id).inFlight;
   const k = retryKey(w);
   if (inFlight.has(k)) return;
   inFlight.add(k);
   try {
     const r = await request(w.component, w.key || '');
-    applyHealthRead(r?.warnings);
+    applyHealthRead(r?.warnings, id);
   } catch (e) {
-    if (e?.body?.warnings) applyHealthRead(e.body.warnings);
+    if (e?.body?.warnings) applyHealthRead(e.body.warnings, id);
     // 409: it recovered (or was removed) before the click; the push says so.
-    if (e?.status !== 409) report(`重试失败：${e?.message || e}`);
+    if (e?.status !== 409 && id === activeHostID()) report(`重试失败：${e?.message || e}`);
   } finally {
     inFlight.delete(k);
   }

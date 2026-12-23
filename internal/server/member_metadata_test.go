@@ -56,10 +56,20 @@ func memberMetadataRetry(t *testing.T, id string, attempt int) string {
 
 func TestMemberMetadataSnapshotPairing(t *testing.T) {
 	s, run := metadataReuseServer(t, 3)
+	metadataReuseWrite(t, "t0001", func(m *providers.TaskMeta) {
+		m.TaskID, m.Status, m.Started, m.Finished, m.Report = "", providers.TaskQueued, nil, nil, nil
+	})
 	if _, err := s.agents.team(run, ""); err != nil {
 		t.Fatal(err)
 	}
+	queued := memberMetadataRead(t, s, run, "t0001")
+	if queued.Status != model.Pending || !queued.Started.IsZero() || !queued.Ended.IsZero() || queued.Task == nil || queued.Task.TaskID != "t0001" {
+		t.Errorf("queued member: %s started=%v ended=%v task=%+v", queued.Status, queued.Started, queued.Ended, queued.Task)
+	}
 	before := memberMetadataRead(t, s, run, "t0000")
+	if meta, err := providers.ReadTask("t0000"); err != nil || !before.Started.Equal(*meta.Started) || !before.Ended.Equal(*meta.Finished) {
+		t.Errorf("runner timestamps: %v - %v, %v", before.Started, before.Ended, err)
+	}
 	text := memberMetadataRetry(t, "t0000", 1)
 	after := memberMetadataRead(t, s, run, "t0000")
 	if before.Task == nil || before.Task.State != providers.TaskDone || len(before.Process) != 14 {
@@ -78,8 +88,31 @@ func TestMemberMetadataSnapshotPairing(t *testing.T) {
 	}
 }
 
+func TestMemberMetadataPrivateReadDoesNotReconcile(t *testing.T) {
+	s, run := metadataReuseServer(t, 2)
+	metadataReuseWrite(t, "t0001", func(m *providers.TaskMeta) {
+		m.Status, m.Started, m.Finished, m.Report = providers.TaskStarting, nil, nil, nil
+		m.Created = time.Now().Add(-providers.StartTimeout - time.Second)
+	})
+	// Neither browsing a peer nor opening the task itself owns its timeout.
+	memberMetadataRead(t, s, run, "t0000")
+	got := memberMetadataRead(t, s, run, "t0001")
+	m, err := providers.ReadTaskReadOnly("t0001")
+	if err != nil || m.Status != providers.TaskStarting || got.Task == nil || got.Task.State != m.Status {
+		t.Fatalf("private read changed startup state: %s/%s, %v", m.Status, m.ErrorCode, err)
+	}
+	if _, err := s.agents.team(run, ""); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := providers.ReadTaskReadOnly("t0001"); err != nil || m.ErrorCode != "cli_start_timeout" {
+		t.Fatalf("full load did not reconcile startup: %s, %v", m.ErrorCode, err)
+	}
+}
+
 func TestMemberMetadataPrivateReadAndFamily(t *testing.T) {
-	s, run := metadataReuseServer(t, 4)
+	// A full load will prune all three of the oldest family's rounds.
+	s, run := metadataReuseServer(t, 132)
+	metadataReuseWrite(t, "t0131", func(meta *providers.TaskMeta) { meta.Run = "other-run" })
 	metadataReuseWrite(t, "t0001", func(meta *providers.TaskMeta) { meta.TaskID, meta.Prev = "family-t0000", "t0000" })
 	metadataReuseWrite(t, "t0002", func(meta *providers.TaskMeta) {
 		meta.TaskID, meta.Again, meta.Attempts = "family-t0000", "t0000", 2
@@ -110,14 +143,29 @@ func TestMemberMetadataPrivateReadAndFamily(t *testing.T) {
 	if e.loaded() || len(e.snap.Agents) != 0 {
 		t.Fatal("private member read installed a partial team snapshot")
 	}
-	if _, err := s.agents.team(run, ""); err != nil {
-		t.Fatal(err)
+	view, err := s.agents.team(run, "")
+	if err != nil || view.MemberRetention == nil || len(view.Members) != 128 {
+		t.Fatalf("bounded roster: %v, members=%d", err, len(view.Members))
+	}
+	for _, member := range view.Members {
+		if member.ID == first.ID || member.ID == second.ID || member.ID == third.ID {
+			t.Fatalf("expected %s outside the retained roster", member.ID)
+		}
+	}
+	if _, found, err := s.agents.member(t.Context(), run, "task:t0131"); err != nil || found {
+		t.Fatalf("foreign task: found=%t err=%v", found, err)
+	}
+	if got := memberMetadataRead(t, s, run, "t0000"); !reflect.DeepEqual(got.Task, first.Task) || len(got.Process) != 14 {
+		t.Fatalf("pruned execution lost its links or transcript: %+v", got.Task)
 	}
 	complete := memberMetadataRead(t, s, run, "t0002")
 	// codex exec records have no timestamps; a whole reread stamps messages
 	// when parsed. The execution, protocol round and message must stay the same.
 	if !reflect.DeepEqual(fresh.Task, complete.Task) || complete.Status != fresh.Status || len(complete.Process) != 1 || complete.Process[0].Text != text || complete.Process[0].Role != "assistant" {
 		t.Fatalf("complete handoff changed the private member generation: %+v", complete)
+	}
+	if after, err := s.agents.team(run, ""); err != nil || !reflect.DeepEqual(after.Members, view.Members) {
+		t.Fatalf("private history changed the roster: %v", err)
 	}
 }
 
@@ -139,6 +187,9 @@ func TestMemberMetadataPrivatePairSurvivesNextLoad(t *testing.T) {
 	_, next, err := e.loader.LoadMember(context.Background(), e.manifest, "task:t0001")
 	if err != nil || next["t0000"].Attempts != 1 || metadata["t0000"].Attempts != 0 {
 		t.Fatalf("next private load mutated the previous pair: %v", err)
+	}
+	if _, ok := e.loader.CachedTaskMember(metadata["t0000"]); ok {
+		t.Fatal("old metadata retrieved a newer retry from the loader")
 	}
 	after, ok := buildMemberWithMetadata(e.manifest, snap, "task:t0000", metadata)
 	if !ok || !reflect.DeepEqual(before.Task, after.Task) || !reflect.DeepEqual(before.Process, after.Process) {

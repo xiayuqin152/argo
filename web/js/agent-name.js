@@ -3,13 +3,20 @@
 // on each render); the multi-send menu and results, the answer title and the
 // team view read it here by run instead of the bare title.
 import { app } from './state.js';
-import { cliLabel } from './util.js';
+import { bus, cliLabel } from './util.js';
 import { taggedName, unmanagedTitle } from './sidebar-model.js';
 import { keyTerminal } from './manual-agents.js';
 
 const byWs = new Map(); // workspace id → Map run → suffix
 
-export const setRunTags = (wsId, tags) => { byWs.set(wsId, tags); };
+export const setRunTags = (wsId, tags) => {
+  if (!tags || tags.size === 0) byWs.delete(wsId);
+  else byWs.set(wsId, tags);
+};
+if (typeof bus?.on === 'function') {
+  bus.on('workspace-deleted', ({ wsID } = {}) => { if (wsID) byWs.delete(wsID); });
+  bus.on('host', () => byWs.clear());
+}
 
 function tagOf(run) {
   for (const tags of byWs.values()) { const t = tags.get(run); if (t) return t; }

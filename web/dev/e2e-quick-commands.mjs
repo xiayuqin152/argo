@@ -29,7 +29,7 @@ import path from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { runMarker, trackTestEnv, loomdBinary, shotsDir } from './e2e-args.mjs';
+import { hookRelayShell, runMarker, sendAgentHookSync, trackTestEnv, loomdBinary, shotsDir } from './e2e-args.mjs';
 import { safePath } from './safe-path.mjs';
 
 const args = process.argv.slice(2);
@@ -68,6 +68,7 @@ done
 // logged with its run id; loomd's "agents --json" probe gets nothing.
 fs.writeFileSync(`${runtime}/bin/quick-claude`, `#!/bin/sh
 [ "$1" = agents ] && exit 0
+${hookRelayShell(binary)}
 printf '> '
 while IFS= read -r line; do
   printf 'GOT@%s:%s\\n' "\${LOOM_RUN_ID:-}" "$line" >> "$QUICK_AGENT_LOG"
@@ -432,7 +433,7 @@ try {
   const got = (run, text) => readAgentLog().split('\n').filter((l) => l.startsWith(`GOT@${run}:`) && l.includes(text)).length;
   const hook = (run, name, extra = {}) => {
     const m = JSON.parse(fs.readFileSync(`${env.XDG_STATE_HOME}/loom/sessions/${run}/manifest.json`, 'utf8'));
-    const r = spawnSync(binary, ['hook'], { env: { ...env, LOOM_RUN_ID: run, LOOM_LAUNCH_ID: m.launch_id }, input: JSON.stringify({ hook_event_name: name, session_id: m.root_session_id, ...extra }), encoding: 'utf8', timeout: 10000 });
+    const r = sendAgentHookSync(env.XDG_STATE_HOME, run, { hook_event_name: name, session_id: m.root_session_id, ...extra }, 10000);
     assert.equal(r.status, 0, r.stderr);
   };
   const stateOf = async (run) => (await api('GET', `/api/agents/${run}/queue`)).state;
@@ -595,7 +596,7 @@ try {
   ok(true, 'the queued message reaches B once it is done');
 
   // B's request fails once: retry re-sends to B only.
-  await ev(`(() => { window.__plainFetch = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && String(u).includes(${JSON.stringify(`/api/agents/${runB}/queue`)})) { window.fetch = window.__plainFetch; return Promise.reject(new Error('网络断开')); } return window.__plainFetch(u, o); }; })()`);
+  await ev(`(() => { window.__plainFetch = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && String(u).includes(${JSON.stringify(`/api/agents/${runB}/queue`)})) { window.fetch = window.__plainFetch; return Promise.resolve(new Response(JSON.stringify({ error: '服务暂时不可用', notSent: true }), { status: 503, headers: { 'Content-Type': 'application/json' } })); } return window.__plainFetch(u, o); }; })()`);
   await openComposer(A.id);
   await click(inA('.ms-again')); // 再发给同一组: back in the picker for one send
   await until(`${inA('.ms-to')}.textContent.includes('发给 2 个')`, 'group taken again');
@@ -696,8 +697,8 @@ try {
   await ev(`__loom.term.focusTerminal(${JSON.stringify(A.id)})`);
   const errorsBeforeQueue = errors.length;
   await ev(`void (window.__qcQueue = import('/js/quickcommands.js').then(m => m.runQuickCommand(${JSON.stringify(qcCommand)})))`);
-  await until(`document.querySelector('[role=dialog]')?.textContent.includes('当前是 Agent 会话')`, 'Agent session confirmation for A');
-  await click(byText('[role=dialog] footer button', '发送'));
+  await until(`document.querySelector('[role=dialog]:not([hidden])')?.textContent.includes('当前是 Agent 会话')`, 'Agent session confirmation for A');
+  await click(byText('[role=dialog]:not([hidden]) footer button', '发送'));
   ok(await ev(`(async () => await window.__qcQueue)()`) === false && got(runA, qcMark) === 0, 'the guard refused the command: A got nothing');
   const queueToast = byText('.toast', `常用命令「${qcMark}」：`);
   await until(`${queueToast}?.querySelector('.toast-action')?.textContent === '答完后自动发'`, 'the refusal toast offers the queue');
@@ -772,7 +773,7 @@ try {
   ok(await ev(`!document.querySelector('#qc-pal-list').textContent.includes('存为常用命令') && !document.querySelector('#qc-pal-list').textContent.includes('最近用过')`), 'palette: a saved command is not suggested again; nothing used yet');
   await key('Enter'); // the saved command is the first option
   await wait(async () => (await ev(termText(shell2))).split(sugMark).length - 1 >= 7, 'command typed into the shell');
-  await until(`Number.isFinite(JSON.parse(localStorage.getItem('loom.quickCommands.recent') || '{}')[${JSON.stringify(saved2[0].id)}])`, 'successful command receipt recorded before reopening the palette');
+  await until(`Number.isFinite(JSON.parse(localStorage.getItem('loom.quickCommands.recent.self') || '{}')[${JSON.stringify(saved2[0].id)}])`, 'successful command receipt recorded before reopening the palette');
   await key('P', { ctrl: true, shift: true });
   await until(q('.palette'), 'palette again');
   await type('运行常用命令');
@@ -780,7 +781,7 @@ try {
   await key('Enter');
   await until(`${byText('#qc-pal-list li.qc-sec', '最近用过')}`, '最近用过 section');
   ok(await ev(`(() => { const li = [...document.querySelectorAll('#qc-pal-list li')]; const t = li.map((x) => x.className === 'qc-sec' ? '#' + x.textContent : x.getAttribute('aria-label')?.split('，')[0]); return t[0] === '#最近用过' && t[1] === '最近用过' && t[2] === '#全部常用命令' && t[3] === ${JSON.stringify(sugCommand)}; })()`), 'palette: 最近用过 on top, the full list below in its order');
-  ok(await ev(`(() => { const raw = localStorage.getItem('loom.quickCommands.recent'), v = JSON.parse(raw); return Object.keys(v)[0] === ${JSON.stringify(saved2[0].id)} && Object.values(v).every(Number.isFinite) && !raw.includes(${JSON.stringify(sugMark)}); })()`), 'only command ids and times are stored, newest first');
+  ok(await ev(`(() => { const raw = localStorage.getItem('loom.quickCommands.recent.self'), v = JSON.parse(raw); return Object.keys(v)[0] === ${JSON.stringify(saved2[0].id)} && Object.values(v).every(Number.isFinite) && !raw.includes(${JSON.stringify(sugMark)}); })()`), 'only command ids and times are stored, newest first');
   await snapshot('palette-recent-1280');
   await key('Escape');
 
@@ -939,6 +940,8 @@ try {
     });
   });
   const sec = (label) => `[...document.querySelectorAll('.ct-sec')].find((x) => x.querySelector('.ct-head')?.textContent.includes(${JSON.stringify(label)}))`;
+  // Dismiss the export confirmation toast sitting over .settings-foot before clicking 导入配置….
+  await ev(`document.querySelectorAll('.toasts .toast').forEach((t) => t.remove())`);
   const chosen = chooseExport();
   await click(byText('.settings-foot button', '导入配置…'));
   await chosen;

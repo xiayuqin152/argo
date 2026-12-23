@@ -178,6 +178,7 @@ func TestJSONRoutesDeclareOneCapabilityEach(t *testing.T) {
 		}
 	}
 	for _, pattern := range []string{"POST /api/agent-approvals/x/approve", "POST /api/ext/example/mr/reviewers", "POST /api/browser/grant", "DELETE /api/browser/grant", "POST /api/browser/audit", "POST /api/activity", "POST /api/sessions/trash/{token}/restore", "PUT /api/workspaces/{id}/status", "PUT /api/workspaces/{id}/parent", "POST /api/tasks/{id}/stop", "worktree.protection",
+		"GET /api/runtime/argo", "POST /api/runtime/argo/update",
 		// 对抗审阅: only the user decides these.
 		"PUT /api/review-debates/settings", "PUT /api/workspaces/{id}/review-debates/{debate}/brief", "POST /api/workspaces/{id}/review-debates/{debate}/confirm",
 		"POST /api/workspaces/{id}/review-debates/{debate}/pause", "POST /api/workspaces/{id}/review-debates/{debate}/resume", "POST /api/workspaces/{id}/review-debates/{debate}/verdict"} {

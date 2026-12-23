@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 )
 
 // fakeCLI writes its argv (one line per argument) and color environment to a
@@ -218,5 +219,60 @@ func TestAgentBoundaryDropsNoColorForNewLoomdUnderOldPtyd(t *testing.T) {
 	rec, err := os.ReadFile(filepath.Join(dir, "agent-env.json"))
 	if err != nil || !strings.Contains(string(rec), `"FT64_SECRET"`) || strings.Contains(string(rec), "hunter2-value") {
 		t.Fatalf("agent-env.json: %v %s", err, rec)
+	}
+}
+
+func TestAgentBoundaryKeepsNativeHome(t *testing.T) {
+	e := newE2E(t)
+	home := filepath.Join(e.base, "native home")
+	stale := filepath.Join(e.base, "stale home")
+	alias := filepath.Join(e.base, "home alias")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		key := "CLAUDE_CONFIG_DIR"
+		if engine == "codex" {
+			key = "CODEX_HOME"
+		}
+		for _, tc := range []struct {
+			name, command, declared, recorded, inherited, want string
+		}{
+			{"declared wrapper", "wrapper", home, home, stale, home},
+			{"legacy declared wrapper", "wrapper", home, "", stale, home},
+			{"native resume", engine, "", home, stale, home},
+			{"native inherited alias", engine, "", home, alias, alias},
+			{"undeclared wrapper", "wrapper", "", home, stale, stale},
+			{"wrapper default", "wrapper", "", home, "", "unset"},
+			{"native default", engine, "", filepath.Join(e.base, "home", "."+engine), "", "unset"},
+		} {
+			t.Run(engine+"/"+tc.name, func(t *testing.T) {
+				run := store.NewID()
+				dir := filepath.Join(e.state, "loom", "sessions", run)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				m := model.Manifest{Version: 1, ID: run, NativeHome: tc.recorded, CWD: dir,
+					Profile: model.Profile{Engine: engine, Command: tc.command, NativeHome: tc.declared}}
+				data, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				var env []string
+				if tc.inherited != "" {
+					env = []string{key + "=" + tc.inherited}
+				}
+				out, code := e.loomdIn(env, "_agent", run, "--", "/bin/sh", "-c", `printf 'child=%s\n' "${`+key+`-unset}"`)
+				if code != 0 || !strings.Contains(out, "child="+tc.want+"\n") {
+					t.Fatalf("_agent exit %d, want child=%q: %s", code, tc.want, out)
+				}
+			})
+		}
 	}
 }

@@ -147,13 +147,13 @@ try {
 
       await page.getByRole('tab', { name: '只读会诊', exact: true }).getByRole('button', { name: '关闭标签', exact: true }).click();
       await page.locator('.consult-pane').waitFor({ state: 'detached' });
-      await page.locator('button.sb-nav-item').filter({ hasText: '只读会诊' }).click();
+      await page.getByRole('button', { name: '更多工具', exact: true }).click(); await page.locator('.menu [data-item-key="只读会诊"]').click();
       await page.locator('.consult-pane:visible .consult-record').waitFor();
       ok(await page.locator('.consult-pane:visible .consult-column').count() === 2, 'closing and reopening the tab restores the saved record', engine);
       const beforeReload = deliveries.filter((x) => x.engine === engine).length;
       await page.reload(); await page.waitForFunction(() => document.documentElement.dataset.ready === '1');
       if (await page.evaluate((id) => __loom.app.wsId !== id, ws.id)) await page.evaluate((id) => __loom.switchWorkspace(id), ws.id);
-      await page.locator('button.sb-nav-item').filter({ hasText: '只读会诊' }).click();
+      await page.getByRole('button', { name: '更多工具', exact: true }).click(); await page.locator('.menu [data-item-key="只读会诊"]').click();
       await page.locator('.consult-pane:visible .consult-record').waitFor();
       await page.locator('.consult-pane:visible .consult-column[data-status="answered"]').first().waitFor();
       ok(await page.locator('.consult-pane:visible .consult-history-row').count() === 1 && deliveries.filter((x) => x.engine === engine).length === beforeReload, 'page reload reopens persisted answers without resending', engine);

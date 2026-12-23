@@ -202,7 +202,7 @@ test('UX-06: captureDropTarget allows fresh sessions, Gemini/OpenCode CLIs, and 
 test('FT59-07: pasteWatchers forwards captured context.hostID to pastedPathInfo and uploadPastedPath', async () => {
   const dropSource = fs.readFileSync(new URL('../../js/drop.js', import.meta.url), 'utf8');
   const start = dropSource.indexOf('pasteWatchers.push(async (pane, text) => {');
-  const end = dropSource.indexOf('// ---------- save VS Code', start);
+  const end = dropSource.indexOf('export const _debug', start);
   assert.ok(start >= 0 && end > start);
 
   const pasteWatchers = [];

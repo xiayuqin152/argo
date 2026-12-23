@@ -63,14 +63,14 @@ export const HINT_KEY = 'loom.digestHintDay';
 // The hint's read record has the same shape as OR-012's seen warnings, but it
 // is per day across tabs and reloads (localStorage), not per tab session: the
 // first page opened today shows it, later ones and reloads do not.
-export function hintDue(day, storage = globalThis.localStorage) {
-  try { return storage?.getItem(HINT_KEY) !== day; } catch { return false; }
+export function hintDue(day, storage = globalThis.localStorage, key = HINT_KEY) {
+  try { return storage?.getItem(key) !== day; } catch { return false; }
 }
-export function lastHint(storage = globalThis.localStorage) {
-  try { return storage?.getItem(HINT_KEY) || ''; } catch { return ''; }
+export function lastHint(storage = globalThis.localStorage, key = HINT_KEY) {
+  try { return storage?.getItem(key) || ''; } catch { return ''; }
 }
-export function markHint(day, storage = globalThis.localStorage) {
-  try { storage?.setItem(HINT_KEY, day); } catch { /* no storage: hintDue already reports false */ }
+export function markHint(day, storage = globalThis.localStorage, key = HINT_KEY) {
+  try { storage?.setItem(key, day); } catch { /* no storage: hintDue already reports false */ }
 }
 
 // FT143-03: a review row's name: its title, then loomd's suffix for

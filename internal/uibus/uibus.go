@@ -2,8 +2,7 @@
 // (docs/api.md v1.10 `loomd ui`). The `loomd ui` CLI calls the control
 // methods ui.* on the running serve; the bus turns each call into a page
 // event pushed over the window socket (/api/events, feed "ui"), and waits for
-// the page's receipt on POST /api/ui/ack. The page executes the event itself or hands
-// it to the VS Code bridge. Event formats are in EVENTS.md.
+// the page's receipt on POST /api/ui/ack. Event formats are in EVENTS.md.
 package uibus
 
 import (
@@ -20,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,8 +27,8 @@ import (
 	"loom/internal/control"
 	"loom/internal/events"
 	"loom/internal/gitx"
+	"loom/internal/ide"
 	"loom/internal/workspace"
-	"strings"
 )
 
 const (
@@ -51,25 +51,26 @@ const (
 
 // Event is one page event (EVENTS.md).
 type Event struct {
-	Type           string `json:"type"` // always "ui"
-	ID             string `json:"id"`
-	Op             string `json:"op"` // open | diff | changed | notify | terminal.new | url | review.replied (Post, one-way)
-	WS             string `json:"ws,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Line           int    `json:"line,omitempty"`
-	Column         int    `json:"column,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Body           string `json:"body,omitempty"`
-	Key            string `json:"key,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	Focus          bool   `json:"focus,omitempty"`
-	Run            string `json:"run,omitempty"`
-	Terminal       string `json:"terminal,omitempty"`
-	TargetTerminal string `json:"targetTerminal,omitempty"`
-	Direction      string `json:"direction,omitempty"`
-	Note           string `json:"note,omitempty"` // review.replied: the note id
-	URL            string `json:"url,omitempty"`  // url: an http(s) link to open
+	Type           string      `json:"type"` // always "ui"
+	ID             string      `json:"id"`
+	Op             string      `json:"op"` // open | diff | editor.diff | changed | review.open | notify | terminal.new | url | review.replied (Post, one-way)
+	WS             string      `json:"ws,omitempty"`
+	Path           string      `json:"path,omitempty"`
+	Line           int         `json:"line,omitempty"`
+	Column         int         `json:"column,omitempty"`
+	Repo           string      `json:"repo,omitempty"`
+	Title          string      `json:"title,omitempty"`
+	Body           string      `json:"body,omitempty"`
+	Key            string      `json:"key,omitempty"`
+	Cwd            string      `json:"cwd,omitempty"`
+	Focus          bool        `json:"focus,omitempty"`
+	Run            string      `json:"run,omitempty"`
+	Terminal       string      `json:"terminal,omitempty"`
+	TargetTerminal string      `json:"targetTerminal,omitempty"`
+	Direction      string      `json:"direction,omitempty"`
+	Review         *Comparison `json:"review,omitempty"`
+	Note           string      `json:"note,omitempty"` // review.replied: the note id
+	URL            string      `json:"url,omitempty"`  // url: an http(s) link to open
 	// Claim is the one-time token of a link its identifiable caller expects a
 	// tab for: the page puts it on the native open, the shell on its adopt
 	// message, and only that adoption becomes the caller's (internal/browser).
@@ -84,6 +85,7 @@ type Event struct {
 	// caller workspace when no page shows any of them; WS is empty and the
 	// page asks the user which one to use.
 	Candidates []string `json:"candidates,omitempty"`
+	*IDEOptions
 }
 
 // Ack is the page's receipt for one event.
@@ -92,6 +94,14 @@ type Ack struct {
 	OK     bool            `json:"ok"`
 	Error  string          `json:"error,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
+}
+
+type pendingAck struct {
+	reply chan Ack
+	// Only IDE calls are tied to the original subscription and MCP request.
+	editor   *page
+	ctx      context.Context
+	deadline time.Time
 }
 
 // Params of the control methods (what `loomd ui` sends). Paths are absolute.
@@ -189,8 +199,7 @@ type Status struct {
 type PageStatus struct {
 	WS    string    `json:"ws"`
 	Since time.Time `json:"since"`
-	// Present is the page's last presence report; the most recent one gets
-	// the events.
+	// Present is the page's last presence report. Only fresh reports affect routing.
 	Present time.Time `json:"present,omitzero"`
 	// Theme is attached only for the caller's workspace while presence is
 	// fresh. Nil means unknown: no active page/report, or another workspace.
@@ -204,9 +213,8 @@ type ThemeStatus struct {
 	UpdatedAt  time.Time `json:"updatedAt"` // when this serve received the report
 }
 
-// Presence reports already use this away window for user activity. Theme age
-// alone must not hide an active but unchanged theme.
-const themePresenceFresh = 2 * time.Minute
+// Use the same away window for routing, diagnostics and theme visibility.
+const presenceWindow = 2 * time.Minute
 
 type page struct {
 	ws      string
@@ -216,6 +224,14 @@ type page struct {
 	theme   *ThemeStatus
 	sink    events.Sink
 	gone    chan struct{} // closed when the subscription ends
+	next    *page         // same window's replacement, readable after gone closes
+}
+
+func (p *page) recentPresence(now time.Time) time.Time {
+	if now.Sub(p.present) > presenceWindow {
+		return time.Time{}
+	}
+	return p.present
 }
 
 // Bus connects the control methods to the pages.
@@ -229,15 +245,25 @@ type Bus struct {
 	// OnLeave receives 「我先走了」 (FT23-01, {type:"leave"}): away now,
 	// until the next presence report. Same ui subscription, so page order holds.
 	OnLeave func()
+	// OnSelection forwards native editor selections to Claude Code.
+	OnSelection func(ide.Selection)
 	// Snapshot, when set, is the frame after hello on every ui subscription:
 	// the health warnings (FT16-01). Broadcast sends their changes.
 	Snapshot func() []byte
 	// TerminalWS returns the workspace of a terminal (the caller's
 	// LOOM_TERMINAL_ID); nil when no terminal metadata is available.
 	TerminalWS func(id string) (string, error)
+	// TerminalWSFor returns the workspace of a terminal, breaking equal-depth
+	// external terminal ties in favor of preferredWS when set. Falls back to
+	// TerminalWS when nil.
+	TerminalWSFor func(id, preferredWS string) (string, error)
 	// TerminalApproval converts a verified Agent's new/split into the
 	// server's existing terminal creation approval, before sending any event.
 	TerminalApproval func(context.Context, control.Request, Event) (any, error)
+	// ExternalWS resolves a live external hosted Agent peer (e.g. a Claude Code
+	// or Codex CLI running in local tmux) to its verified workspace ID. Non-hosted
+	// callers return ("", false).
+	ExternalWS func(peer int) (ws string, ok bool)
 	// Tabs, when set, attributes the browser tab a link opens to its caller
 	// and reuses a page the caller already has open.
 	Tabs URLTabs
@@ -246,14 +272,14 @@ type Bus struct {
 	mu      sync.Mutex
 	pages   map[*page]struct{}
 	seq     uint64
-	pending map[string]chan Ack
+	pending map[string]pendingAck
 	notices []time.Time            // sent notifications inside the window
 	keys    map[string]time.Time   // notification id → when it was sent
 	urls    map[string][]time.Time // caller → links sent inside the window
 }
 
 func New(store *workspace.Store) *Bus {
-	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]chan Ack{}, keys: map[string]time.Time{}}
+	return &Bus{store: store, Timeout: AckTimeout, now: time.Now, pages: map[*page]struct{}{}, pending: map[string]pendingAck{}, keys: map[string]time.Time{}}
 }
 
 // Target is where path belongs for req's caller, by the rules of every ui
@@ -274,6 +300,9 @@ func (b *Bus) Preview(ctx context.Context, req control.Request, ws string, candi
 // wraps it. The page's events arrive over the window socket: see Feed.
 func (b *Bus) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ui/ack", b.ack)
+	if b.OnSelection != nil {
+		mux.HandleFunc("POST /api/ui/selection", b.selection)
+	}
 }
 
 // Feed adds the "ui" feed to the window socket.
@@ -326,7 +355,25 @@ type target struct {
 // callerWorkspace uses a task's verified team, then the calling Agent's run
 // manifest (LOOM_RUN_ID), else the terminal (LOOM_TERMINAL_ID).
 // "" means a call from outside Loom, or a run started outside any workspace.
+func (b *Bus) hasTerminalWS() bool {
+	return b.TerminalWSFor != nil || b.TerminalWS != nil
+}
+
+func (b *Bus) terminalWS(id, preferredWS string) (string, error) {
+	if b.TerminalWSFor != nil {
+		return b.TerminalWSFor(id, preferredWS)
+	}
+	if b.TerminalWS != nil {
+		return b.TerminalWS(id)
+	}
+	return "", failed("终端元数据不可用")
+}
+
 func (b *Bus) callerWorkspace(req control.Request) (string, error) {
+	return b.callerWorkspaceFor(req, "")
+}
+
+func (b *Bus) callerWorkspaceFor(req control.Request, preferredWS string) (string, error) {
 	if req.TaskRun != "" {
 		m, err := store.ManifestReadOnly(req.TaskRun)
 		if err != nil {
@@ -353,12 +400,27 @@ func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 			return m.WorkspaceID, nil
 		}
 	}
-	if req.Terminal != "" && b.TerminalWS != nil {
-		ws, err := b.TerminalWS(req.Terminal)
+	if req.Terminal != "" && b.hasTerminalWS() {
+		ws, err := b.terminalWS(req.Terminal, preferredWS)
 		if err != nil {
 			return "", failed("读取调用方终端（%s）失败：%v", req.Terminal, err)
 		}
 		return ws, nil
+	}
+	if req.Run == "" && req.Terminal == "" && req.TaskRun == "" {
+		// Preserve ui.terminal.diagnostics's strictly read-only / zero-warning
+		// invariant: diagnostics already fails closed on empty workspace.
+		if req.Method != "ui."+terminalDiagnosticsOp && b.ExternalWS != nil && req.Peer > 0 {
+			if ws, ok := b.ExternalWS(req.Peer); ok {
+				if ws == "" {
+					return "", failed("Agent 调用方没有可信的工作区绑定")
+				}
+				return ws, nil
+			}
+		}
+		if req.Agent {
+			return "", failed("Agent 调用方没有可信的工作区绑定")
+		}
 	}
 	return "", nil
 }
@@ -369,16 +431,30 @@ func (b *Bus) callerWorkspace(req control.Request) (string, error) {
 // candidate. missingOK accepts a path that does not exist when its nearest
 // existing ancestor is inside a root (a deleted file's diff).
 func (b *Bus) resolve(req control.Request, path string, missingOK bool) (target, workspace.Resolved, error) {
+	return b.resolvePath(context.Background(), req, "", path, missingOK)
+}
+
+// IDE sessions have a trusted workspace already. Control calls obtain it
+// from their verified caller, never from command parameters.
+func (b *Bus) resolvePath(ctx context.Context, req control.Request, bound, path string, missingOK bool) (target, workspace.Resolved, error) {
+	if err := ctx.Err(); err != nil {
+		return target{}, workspace.Resolved{}, err
+	}
 	if path == "" || !filepath.IsAbs(path) {
 		return target{}, workspace.Resolved{}, usage("路径必须是绝对路径")
 	}
-	bound, err := b.callerWorkspace(req)
-	if err != nil {
-		return target{}, workspace.Resolved{}, err
+	get := b.store.GetReadOnly
+	var err error
+	if bound == "" {
+		get = b.store.Get
+		bound, err = b.callerWorkspace(req)
+		if err != nil {
+			return target{}, workspace.Resolved{}, err
+		}
 	}
 	var list []workspace.Workspace
 	if bound != "" {
-		w, err := b.store.Get(bound)
+		w, err := get(bound)
 		if err != nil {
 			return target{}, workspace.Resolved{}, failed("调用方所在的工作区读取失败：%v", err)
 		}
@@ -390,7 +466,10 @@ func (b *Bus) resolve(req control.Request, path string, missingOK bool) (target,
 	var res workspace.Resolved
 	notFound := false
 	for _, w := range list {
-		r, err := w.Resolve(path)
+		r, err := w.ResolveContext(ctx, path)
+		if canceled := ctx.Err(); canceled != nil {
+			return target{}, workspace.Resolved{}, canceled
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			notFound = true
 			if !missingOK {
@@ -425,19 +504,7 @@ func (b *Bus) open(ctx context.Context, req control.Request) (any, error) {
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	if p.Line < 0 || p.Column < 0 || (p.Column > 0 && p.Line == 0) {
-		return nil, usage("行号和列号必须是正整数（有列号时必须有行号）")
-	}
-	to, r, err := b.resolve(req, p.Path, false)
-	if err != nil {
-		return nil, err
-	}
-	if info, err := os.Stat(r.Real); err != nil {
-		return nil, failed("文件不存在：%s", p.Path)
-	} else if info.IsDir() {
-		return nil, usage("%s 是目录，open 只能打开文件", p.Path)
-	}
-	return b.send(ctx, to.event(Event{Op: "open", Path: r.Path, Line: p.Line, Column: p.Column}), req)
+	return b.sendFile(ctx, req, Event{Op: "open", Path: p.Path, Line: p.Line, Column: p.Column})
 }
 
 func (b *Bus) diff(ctx context.Context, req control.Request) (any, error) {
@@ -445,16 +512,49 @@ func (b *Bus) diff(ctx context.Context, req control.Request) (any, error) {
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	to, r, err := b.resolve(req, p.Path, true)
+	return b.sendFile(ctx, req, Event{Op: "diff", Path: p.Path})
+}
+
+func (b *Bus) sendFile(ctx context.Context, req control.Request, ev Event) (Result, error) {
+	if ev.IDEOptions != nil && ev.WS == "" {
+		return Result{}, failed("IDE 会话未绑定工作区")
+	}
+	if ev.Line < 0 || ev.Column < 0 || (ev.Column > 0 && ev.Line == 0) {
+		return Result{}, usage("行号和列号必须是正整数（有列号时必须有行号）")
+	}
+	to, r, err := b.resolvePath(ctx, req, ev.WS, ev.Path, ev.Op != "open")
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	if r.Real != "" {
-		if info, err := os.Stat(r.Real); err == nil && info.IsDir() {
-			return nil, usage("%s 是目录；看整个仓库的改动用 argo ui changed --repo", p.Path)
+		info, err := os.Stat(r.Real)
+		if err != nil && ev.Op == "open" {
+			return Result{}, failed("文件不存在：%s", ev.Path)
+		}
+		if err == nil && info.IsDir() {
+			if ev.Op == "open" {
+				return Result{}, usage("%s 是目录，open 只能打开文件", ev.Path)
+			}
+			return Result{}, usage("%s 是目录；看整个仓库的改动用 argo ui changed --repo", ev.Path)
 		}
 	}
-	return b.send(ctx, to.event(Event{Op: "diff", Path: r.Path}), req)
+	ev.Path = r.Path
+	return b.send(ctx, to.event(ev), req)
+}
+
+// Comparison contains only the parameters of an already resolved review.
+// The page does not need an MR's raw provider response or its credentials.
+type Comparison struct {
+	Mode        string `json:"mode"`
+	Base        string `json:"base,omitempty"`
+	Head        string `json:"head,omitempty"`
+	CompareMode string `json:"compareMode,omitempty"`
+	MR          string `json:"mr,omitempty"`
+}
+
+func (b *Bus) OpenReview(ctx context.Context, req control.Request, ws, repo, title string, comparison Comparison) error {
+	_, err := b.send(ctx, Event{Op: "review.open", WS: ws, Repo: repo, Title: title, Review: &comparison}, req)
+	return err
 }
 
 func (b *Bus) changed(ctx context.Context, req control.Request) (any, error) {
@@ -591,13 +691,13 @@ func (b *Bus) terminalEdit(ctx context.Context, req control.Request) (any, error
 	if err := decode(req, &p); err != nil {
 		return nil, err
 	}
-	return b.editTerminal(ctx, req, p)
+	return b.editTerminal(ctx, req, p, "")
 }
 
 // SplitTerminal reuses the UI action after the HTTP creation route admitted
 // a user call or replayed the exact user-approved Agent request.
-func (b *Bus) SplitTerminal(ctx context.Context, caller control.Caller, id, direction string) (any, error) {
-	return b.editTerminal(ctx, control.Request{Method: "ui.terminal.split", Run: caller.Run, Terminal: caller.Terminal}, TerminalEditParams{ID: id, Direction: direction})
+func (b *Bus) SplitTerminal(ctx context.Context, caller control.Caller, ws, id, direction string) (any, error) {
+	return b.editTerminal(ctx, control.Request{Method: "ui.terminal.split", Run: caller.Run, Terminal: caller.Terminal}, TerminalEditParams{ID: id, Direction: direction}, ws)
 }
 
 // NewTerminal sends the original new event after the HTTP creation handler
@@ -609,7 +709,7 @@ func (b *Bus) NewTerminal(ctx context.Context, caller control.Caller, ws, cwd, t
 	return b.send(ctx, Event{Op: "terminal.new", WS: ws, Cwd: cwd, Title: title, Focus: focus}, control.Request{Run: caller.Run, Terminal: caller.Terminal})
 }
 
-func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalEditParams) (any, error) {
+func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalEditParams, preferredWS string) (any, error) {
 	if p.ID == "" {
 		return nil, usage("需要终端 ID")
 	}
@@ -619,22 +719,32 @@ func (b *Bus) editTerminal(ctx context.Context, req control.Request, p TerminalE
 	if req.Method == "ui.terminal.split" && p.Direction != "right" && p.Direction != "down" {
 		return nil, usage("direction 必须是 right 或 down")
 	}
-	if b.TerminalWS == nil {
+	if !b.hasTerminalWS() {
 		return nil, failed("终端元数据不可用")
 	}
-	ws, err := b.TerminalWS(p.ID)
+	bound, err := b.callerWorkspaceFor(req, preferredWS)
+	if err != nil {
+		return nil, err
+	}
+	if bound != "" && preferredWS != "" && bound != preferredWS {
+		return nil, usage("目标终端不在调用方工作区")
+	}
+	targetPreferred := bound
+	if targetPreferred == "" {
+		targetPreferred = preferredWS
+	}
+	ws, err := b.terminalWS(p.ID, targetPreferred)
 	if err != nil {
 		return nil, err
 	}
 	if ws == "" {
 		return nil, usage("终端未绑定工作区")
 	}
-	bound, err := b.callerWorkspace(req)
-	if err != nil {
-		return nil, err
-	}
 	if bound != "" && bound != ws {
 		return nil, usage("目标终端不在调用方工作区")
+	}
+	if preferredWS != "" && ws != preferredWS {
+		return nil, usage("目标终端不在请求的工作区")
 	}
 	if _, err := b.store.Get(ws); err != nil {
 		return nil, err
@@ -671,7 +781,10 @@ func (b *Bus) url(ctx context.Context, req control.Request) (any, error) {
 		}
 	}
 	// A loop calling webbrowser.open must not flood the window (BG121-02).
-	caller := firstNonEmpty(req.Terminal, req.Run)
+	caller := firstNonEmpty(req.Terminal, req.Run, req.TaskRun, req.Session)
+	if caller == "" && ws != "" && req.Peer > 0 {
+		caller = fmt.Sprintf("peer:%d", req.Peer)
+	}
 	now := b.now()
 	b.mu.Lock()
 	if b.urls == nil {
@@ -768,7 +881,7 @@ func (b *Bus) status(ctx context.Context, req control.Request) (any, error) {
 	now := b.now()
 	for p := range b.pages {
 		var theme *ThemeStatus
-		if bound != "" && p.ws == bound && !p.present.IsZero() && now.Sub(p.present) <= themePresenceFresh {
+		if bound != "" && p.ws == bound && !p.recentPresence(now).IsZero() {
 			theme = p.theme
 		}
 		st.Pages = append(st.Pages, PageStatus{WS: p.ws, Since: p.since, Present: p.present.UTC(), Theme: theme})
@@ -827,37 +940,62 @@ func (t target) event(ev Event) Event {
 // keeps them all and the page asks the user.
 func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, error) {
 	ev.Type, ev.ID, ev.Run, ev.Terminal = "ui", newID(), req.Run, req.Terminal
-	reply := make(chan Ack, 1)
-	b.mu.Lock()
-	if ws := b.shownLocked(ev.Candidates); ws != "" {
-		ev.WS, ev.Candidates = ws, nil
+	var msg []byte
+	var err error
+	if len(ev.Candidates) == 0 {
+		// Encoding two editor snapshots must not block other pages' receipts.
+		msg, err = json.Marshal(ev)
+		b.mu.Lock()
+	} else {
+		// Choose the workspace and its page under the same lock.
+		b.mu.Lock()
+		if ws := b.shownLocked(ev.Candidates); ws != "" {
+			ev.WS, ev.Candidates = ws, nil
+		}
+		msg, err = json.Marshal(ev)
 	}
-	msg, err := json.Marshal(ev)
 	if err != nil {
 		b.mu.Unlock()
 		return Result{}, err
 	}
+	reply := make(chan Ack, 1)
 	// One page runs the event: every page used to, so a Mac window plus a
 	// browser tab made two terminals and two notifications (BG3-02), and a
 	// link opened twice (BG121-02). A page that is not reading is skipped
 	// for the next one.
 	var to *page
 	for _, p := range b.rankLocked(ev.WS) {
+		// IDE previews can carry file contents. Never deliver them to a
+		// different workspace, even if no page shows the session's workspace.
+		if ev.IDEOptions != nil && p.ws != ev.WS {
+			continue
+		}
 		// A read never borrows another workspace's page or wakes an inactive
 		// one. Normal UI actions retain their existing selection behavior.
-		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.present.IsZero() || b.now().Sub(p.present) > themePresenceFresh) {
+		if ev.Op == terminalDiagnosticsOp && (p.ws != ev.WS || p.recentPresence(b.now()).IsZero()) {
 			continue
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		if p.sink.Send(msg) {
 			to = p
 			break
 		}
 	}
+	pending := pendingAck{reply: reply}
 	if to != nil {
-		b.pending[ev.ID] = reply
+		if ev.IDEOptions != nil {
+			pending.editor, pending.ctx = to, ctx
+			pending.deadline = time.Now().Add(b.Timeout)
+		}
+		b.pending[ev.ID] = pending
 	}
 	b.mu.Unlock()
 	if to == nil {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsNoPage
 		}
@@ -869,11 +1007,15 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		b.mu.Unlock()
 	}()
 	wait := b.Timeout
+	if ev.IDEOptions != nil {
+		wait = time.Until(pending.deadline)
+	}
 	if ev.Op == terminalDiagnosticsOp && wait > AckTimeout {
 		wait = AckTimeout
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+waitForAck:
 	select {
 	case a := <-reply:
 		if ev.Op == terminalDiagnosticsOp {
@@ -888,19 +1030,41 @@ func (b *Bus) send(ctx context.Context, ev Event, req control.Request) (Result, 
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsTimeout
 		}
+		if ev.IDEOptions != nil {
+			// A timely receipt can be queued before the timer wins select.
+			// Only acceptAck can have removed the entry and published it.
+			b.mu.Lock()
+			_, waiting := b.pending[ev.ID]
+			b.mu.Unlock()
+			if !waiting {
+				return b.result(ev, <-reply)
+			}
+		}
 		return Result{}, failed("Argo 页面 %v 内没有回应", b.Timeout)
 	case <-to.gone:
+		// A page may switch to the requested workspace before it replies.
+		// Follow that one handoff without resending or restarting the timer.
+		if next := to.next; next != nil && to.ws != ev.WS && next.ws == ev.WS {
+			to = next
+			goto waitForAck
+		}
 		if ev.Op == terminalDiagnosticsOp {
 			return Result{}, errDiagnosticsDisconnected
 		}
-		select {
-		case a := <-reply: // answered just before it closed
-			return b.result(ev, a)
-		default:
-		}
-		return Result{}, failed("Argo 页面在回执前断开，这个操作可能没有执行")
+		err = failed("Argo 页面在回执前断开，这个操作可能没有执行")
 	case <-ctx.Done():
-		return Result{}, ctx.Err()
+		err = ctx.Err()
+		if ev.Op != "terminal.new" && ev.Op != "terminal.split" {
+			return Result{}, err
+		}
+	}
+	// The receipt may already have arrived when cancellation or disconnect
+	// won the select. Do not lose a confirmed creation or wait for a new ACK.
+	select {
+	case a := <-reply:
+		return b.result(ev, a)
+	default:
+		return Result{}, err
 	}
 }
 
@@ -919,8 +1083,8 @@ func (b *Bus) result(ev Event, a Ack) (Result, error) {
 }
 
 // rankLocked orders the pages that may run an event on ws: those showing ws
-// (every page when none does, or when ws is empty), the one the user used
-// last first by presence reports, then the newest connection, since a reload
+// (every page when none does, or when ws is empty), the most recent fresh
+// presence report first, then the newest connection, since a reload
 // leaves the old page behind until its socket closes. b.mu is held.
 func (b *Bus) rankLocked(ws string) []*page {
 	var list []*page
@@ -934,8 +1098,9 @@ func (b *Bus) rankLocked(ws string) []*page {
 			list = append(list, p)
 		}
 	}
+	now := b.now()
 	slices.SortFunc(list, func(x, y *page) int {
-		if c := y.present.Compare(x.present); c != 0 {
+		if c := y.recentPresence(now).Compare(x.recentPresence(now)); c != 0 {
 			return c
 		}
 		return cmp.Compare(y.seq, x.seq)
@@ -1006,6 +1171,12 @@ func (b *Bus) Open(req events.Request, sink events.Sink) (events.Subscription, e
 type pageSub struct {
 	b *Bus
 	p *page
+}
+
+func (s pageSub) ReplacedBy(next events.Subscription) {
+	if n, ok := next.(pageSub); ok && n.b == s.b {
+		s.p.next = n.p
+	}
 }
 
 func (s pageSub) Close() {
@@ -1088,16 +1259,27 @@ func (b *Bus) ack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "回执必须是 {id, ok, error?, result?}")
 		return
 	}
-	b.mu.Lock()
-	reply, ok := b.pending[a.ID]
-	if ok {
-		delete(b.pending, a.ID) // the first receipt wins
-	}
-	b.mu.Unlock()
-	if !ok {
+	if !b.acceptAck(a) {
 		writeError(w, http.StatusNotFound, "没有等待这个回执的操作（可能已超时）")
 		return
 	}
-	reply <- a
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (b *Bus) acceptAck(a Ack) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	p, ok := b.pending[a.ID]
+	if !ok {
+		return false
+	}
+	// Close, cancellation or timeout can precede the sender's cleanup.
+	if p.editor != nil {
+		if _, open := b.pages[p.editor]; !open || p.ctx.Err() != nil || !time.Now().Before(p.deadline) {
+			return false
+		}
+	}
+	delete(b.pending, a.ID) // the first receipt wins
+	p.reply <- a            // buffered: publish before Close can signal a disconnect
+	return true
 }

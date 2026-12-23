@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 	"path/filepath"
 
@@ -12,15 +11,23 @@ import (
 // nativeResumeCommand is also used by session details. It uses the same
 // profile/home checks as an actual resume and quotes cwd, env and argv. It
 // only returns text: observing an exit never launches or writes to a CLI.
-func (s *Server) nativeResumeCommand(sess sessions.Session, name string) (string, error) {
+func (s *Server) nativeResumeCommand(sess sessions.Session, name string, sources ...sessions.Session) (string, error) {
+	// A live file descriptor can identify a transcript outside a known
+	// native layout. An empty HOME would let the CLI choose a different copy.
+	if sess.Home == "" {
+		return "", invalid("无法确定原生会话目录，无法复制续接命令")
+	}
 	profile, err := s.sessionProfile(name, sess, sessionPreparation{profiles: providers.SnapshotProfiles, runs: newestRunsBySession})
 	if err != nil {
 		return "", err
 	}
-	if err := checkSessionHome(sess, profile); err != nil {
+	if err := checkSessionHome(sess, profile, s.loginEnvSnapshot()); err != nil {
 		return "", err
 	}
-	if err := s.checkNativeSessionSource(sess); err != nil {
+	if sources == nil {
+		sources, _ = s.sessions.Snapshot()
+	}
+	if err := checkNativeSessionSourceIn(sources, sess); err != nil {
 		return "", err
 	}
 	args := append([]string{profile.Command}, profile.Args...)
@@ -33,34 +40,32 @@ func (s *Server) nativeResumeCommand(sess sessions.Session, name string) (string
 	if sess.Engine == "codex" {
 		env = "CODEX_HOME"
 	}
-	command := "env " + shellQuote(append([]string{env + "=" + sess.Home}, args...))
-	if filepath.IsAbs(sess.CWD) {
-		command = "cd " + shellQuote([]string{sess.CWD}) + " && " + command
+	home := env + "=" + sess.Home
+	// Both the receiving shell and the login shell can interpret cd
+	// logically. Use the directory verified for this native record.
+	cwd := providers.SessionDir(sess.CWD)
+	if sess.CWD != "" && cwd == "" {
+		return "", invalid("无法确定原会话的工作目录，无法复制续接命令")
+	}
+	if profile.Alias {
+		args = providers.LoginShellCommandIn(cwd, args, home)
+	} else if filepath.IsAbs(profile.Path) {
+		// The terminal receiving the copied command may have a different PATH.
+		args[0] = profile.Path
+	}
+	command := shellQuote(append([]string{"env", home}, args...))
+	if cwd != "" {
+		command = "cd " + shellQuote([]string{cwd}) + " && " + command
 	}
 	return command, nil
 }
 
 func (s *Server) sessionResumeCommand(w http.ResponseWriter, r *http.Request) {
-	ws, err := s.workspaceOf(r.URL.Query().Get("ws"))
-	if err != nil {
-		fail(w, err)
+	sess, records, ok := s.requestedSession(w, r)
+	if !ok {
 		return
 	}
-	engine := r.URL.Query().Get("engine")
-	if engine != "claude" && engine != "codex" {
-		fail(w, invalid("engine 只能是 claude 或 codex"))
-		return
-	}
-	sess, ok, err := s.lookupSession(r.Context(), engine, r.PathValue("id"), r.URL.Query().Get("profile"), r.URL.Query().Get("source"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !ok || (newSessionScope(ws).context(sess.CWD) == "" && r.URL.Query().Get("external") != "1") {
-		writeError(w, http.StatusNotFound, errors.New("没有这个工作区的会话"))
-		return
-	}
-	command, err := s.nativeResumeCommand(sess, r.URL.Query().Get("profile"))
+	command, err := s.nativeResumeCommand(sess, r.URL.Query().Get("profile"), records...)
 	if err != nil {
 		fail(w, err)
 		return

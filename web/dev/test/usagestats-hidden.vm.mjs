@@ -57,7 +57,8 @@ async function checkUsageHidden() {
       });
       case './host-client.js': return stub(specifier, { activeHostID: () => 'host-a' });
       case './commands.js': return stub(specifier, { register: noop });
-      case './ui.js': return stub(specifier, { toast: noop, toastError: noop });
+      case './ui.js': return stub(specifier, { toast: noop, toastError: noop, registerDialog: () => ({ isTop: () => true, remove: noop }), menuOpen: () => false });
+      case './ime.js': return stub(specifier, { createImeGuard: () => ({ ownsKeyDown: () => false }), bindImeGuard: () => noop });
       case './usage.js': return stub(specifier, { formatTokens: String });
       case './focus.js': return stub(specifier, { focusableElements: () => [], captureFocusTarget: noop, restoreFocus: noop });
       case './usagestats-model.js': return stub(specifier, model);

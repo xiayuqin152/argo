@@ -57,60 +57,113 @@ var snapshotCommitPair = func(ctx context.Context, repo string, override map[str
 // worktreeIndexFn is a hookable alias of checkpoints.WorktreeIndex for tests.
 var worktreeIndexFn = checkpoints.WorktreeIndex
 
-// worktreeIndexCache keeps one prepared WorktreeIndex alive across multiple
-// diffEnv calls inside a single request (e.g. resolve/changedFiles + Files).
+// Share the read environment and the private diff index for one request.
+// ls-files and check-attr must still see the original tracked paths.
 type worktreeIndexCache struct {
-	idx  string
-	done func()
+	env     []string
+	discard func()
+	idx     string
+	done    func()
 }
 
 func (c *worktreeIndexCache) close() {
-	if c != nil && c.done != nil {
+	if c.done != nil {
 		c.done()
-		c.done = nil
-		c.idx = ""
 	}
+	if c.discard != nil {
+		c.discard()
+	}
+	*c = worktreeIndexCache{}
 }
 
-// diffEnv is the environment of c's diff commands: with a snapshot base a
-// private index that sees the untracked files a snapshot holds
-// (checkpoints.WorktreeIndex, which writes no objects); done cleans up.
-func (c *Compare) diffEnv(ctx context.Context) (env []string, done func(), err error) {
-	if !c.snapshotBase {
-		return nil, func() {}, nil
+// A standalone call owns its temporary files. HTTP callers close them
+// after the last query, including Agent attribution and unchanged files.
+func (c *Compare) prepareIndex(ctx context.Context) (func(), error) {
+	done := func() {}
+	if c.sharedIdx == nil {
+		c.sharedIdx = &worktreeIndexCache{}
+		done = c.sharedIdx.close
 	}
-	if c.sharedIdx != nil {
-		if c.sharedIdx.idx == "" {
-			idx, cleanup, err := worktreeIndexFn(ctx, c.Repo, 0)
-			if err != nil {
-				return nil, nil, err
-			}
-			c.sharedIdx.idx = idx
-			c.sharedIdx.done = cleanup
+	idx := c.sharedIdx
+	if idx.discard == nil {
+		var err error
+		idx.env, idx.discard, err = checkpoints.IndexReadEnv(ctx, c.Repo, false)
+		if err != nil {
+			return nil, err
 		}
-		return []string{"GIT_INDEX_FILE=" + c.sharedIdx.idx}, func() {}, nil
 	}
-	idx, done, err := worktreeIndexFn(ctx, c.Repo, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	return []string{"GIT_INDEX_FILE=" + idx}, done, nil
+	return done, nil
 }
 
-// markReviewed records the working tree as repo's review point. A file
-// marked 已看 keeps the content it had then (its blob, stored by the point
-// taken when it was marked) even if it changed since: the user has not seen
-// the newer one.
-func (s *Service) markReviewed(ctx context.Context, repo, why string) error {
+// Git can refresh the index after checking stat-only changes even with
+// optional locks off. Let it do so on a copy. A snapshot comparison also
+// needs the untracked files that WorktreeCommit would record.
+func (c Compare) diffEnv(ctx context.Context) ([]string, error) {
+	cache := c.sharedIdx
+	if c.Head != "" {
+		return cache.env, nil
+	}
+	if cache.idx == "" {
+		var err error
+		if c.snapshotBase {
+			cache.idx, cache.done, err = worktreeIndexFn(ctx, c.Repo, 0)
+		} else {
+			cache.idx, cache.done, err = checkpoints.CopyIndex(c.Repo)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return append(cache.env, "GIT_INDEX_FILE="+cache.idx), nil
+}
+
+// A snapshot depends on every viewed path. Queue writers per repository
+// from reading the marks through taking the snapshot and saving any mark.
+// Readers and other repositories never wait for git under the notes lock.
+func (s *Service) lockReviewPoint(repo string) func() {
+	done := make(chan struct{})
+	if prev, ok := s.reviewWriters.Swap(repo, done); ok {
+		<-prev.(chan struct{})
+	}
+	return func() {
+		close(done)
+		s.reviewWriters.CompareAndDelete(repo, done)
+	}
+}
+
+// A repeated mark must not move the review point past unrelated changes.
+// Snapshot outside the notes lock, then save the mark and point together.
+func (s *Service) markViewed(ctx context.Context, repo, path, blob string) error {
+	unlock := s.lockReviewPoint(repo)
+	defer unlock()
 	marks, err := s.Notes.Viewed(repo)
 	if err != nil {
 		return err
 	}
-	commit, err := snapshotCommit(ctx, repo, marks)
-	if err != nil {
-		return err
+	previous := marks[path]
+	if previous == blob {
+		if p, err := s.Notes.Since(repo); err != nil || p != nil && hasCommit(ctx, repo, p.Commit) {
+			return err
+		}
 	}
-	return s.Notes.SetSince(repo, SincePoint{Commit: commit, At: s.Notes.now().UTC(), Why: why})
+	marks[path] = blob
+	point := SincePoint{At: s.Notes.now().UTC(), Why: SinceViewed}
+	point.Commit, err = snapshotCommit(ctx, repo, marks)
+	if err != nil {
+		log.Printf("review: review point of %s: %v", repo, err)
+		point.Commit = "" // store the mark but keep the previous point
+	}
+	return s.Notes.update(repo, func(f *notesFile) error {
+		if current := f.Viewed[path]; current != previous {
+			if current == blob {
+				return errUnchanged
+			}
+			return invalid("文件的已看状态已变化，请刷新后重试")
+		}
+		f.setViewed(path, blob)
+		f.advance(point)
+		return nil
+	})
 }
 
 // resolve is Resolve plus the comparisons that need the service's state.

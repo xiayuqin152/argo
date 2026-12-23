@@ -134,16 +134,17 @@ class SimulatorPane {
     if (!this.session || frame.session !== this.session.id || frame.udid !== this.session.device.udid) return;
     // Rotation changes the input coordinate space; retire the old target before decoding.
     if (this.frame && (this.frame.width !== frame.width || this.frame.height !== frame.height)) this.clearFrame();
+    const meta = { session: frame.session, udid: frame.udid, width: frame.width, height: frame.height };
     const source = 'data:image/png;base64,' + frame.png;
     if (this.image.src === source && this.image.complete && this.image.naturalWidth > 0) {
-      this.frame = frame; this.image.hidden = false; this.render(); return;
+      this.frame = meta; this.image.hidden = false; this.render(); return;
     }
     this.image.onload = () => {
-      if (this.disposed || !this.visible() || this.session?.id !== frame.session || this.image.src !== source) return;
-      this.frame = frame; this.image.hidden = false; this.render();
+      if (this.disposed || !this.visible() || this.session?.id !== meta.session || this.image.src !== source) return;
+      this.frame = meta; this.image.hidden = false; this.render();
     };
     this.image.onerror = () => {
-      if (this.disposed || !this.visible() || this.session?.id !== frame.session || this.image.src !== source) return;
+      if (this.disposed || !this.visible() || this.session?.id !== meta.session || this.image.src !== source) return;
       this.clearFrame(); this.poller.stop(); this.message('模拟器画面无法解码，请刷新设备并重新连接。', true);
     };
     this.image.src = source;

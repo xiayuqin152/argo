@@ -263,7 +263,8 @@ var (
 )
 
 // claudeReadonlyTools are the tools a readonly Claude-engine task may use
-// without approval; with dontAsk everything else is denied.
+// without approval. Claude merges allows from project and user settings,
+// so readonly also denies native file edits and delegation explicitly.
 var claudeReadonlyTools = []string{
 	"Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite",
 	"Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
@@ -287,7 +288,8 @@ func AutonomyArgs(engine, level string, resume bool) ([]string, error) {
 		case AutonomyShell:
 			return []string{"--permission-mode", "acceptEdits", "--allowedTools", strings.Join(claudeShellTools, ","), "--disallowedTools", strings.Join(claudeNoAgentTools, ",")}, nil
 		case AutonomyReadonly:
-			return []string{"--permission-mode", "dontAsk", "--allowedTools", strings.Join(claudeReadonlyTools, ","), "--disallowedTools", strings.Join(claudeNoAgentTools, ",")}, nil
+			denied := strings.Join(claudeNoAgentTools, ",") + ",Edit,MultiEdit,Write,NotebookEdit"
+			return []string{"--permission-mode", "dontAsk", "--allowedTools", strings.Join(claudeReadonlyTools, ","), "--disallowedTools", denied}, nil
 		}
 	case "codex":
 		switch level {

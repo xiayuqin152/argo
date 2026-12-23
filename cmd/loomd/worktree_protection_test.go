@@ -40,6 +40,9 @@ func serveProtection(t *testing.T, answer func(paths []string) (map[string]prote
 		t.Fatal(err)
 	}
 	srv := control.NewServer()
+	srv.Handle("cli.operator", func(_ context.Context, _ control.Request) (any, error) {
+		return map[string]any{"operator": true}, nil
+	})
 	srv.Handle("worktree.protection", func(_ context.Context, req control.Request) (any, error) {
 		var p struct {
 			Paths []string `json:"paths"`

@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -31,58 +30,35 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			name, refusal = "legacy-refusal", `unknown op "input-agent"`
 		}
 		t.Run(name, func(t *testing.T) {
-			socket := filepath.Join(t.TempDir(), "q.sock")
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
 			requests := make(chan ptyd.Request, 4)
 			responses := make(chan ptyd.Response, 4)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					func() {
-						defer conn.Close()
-						conn.SetDeadline(time.Now().Add(3 * time.Second))
-						if _, _, err := ptyd.ReadFrame(conn); err != nil {
-							return
-						}
-						if ptyd.WriteJSON(conn, ptyd.Response{OK: true, Version: ptyd.Version}) != nil {
-							return
-						}
-						_, data, err := ptyd.ReadFrame(conn)
-						var req ptyd.Request
-						if err != nil || json.Unmarshal(data, &req) != nil {
-							return
-						}
-						if req.Op == "get" {
-							ptyd.WriteJSON(conn, ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}})
-							return
-						}
-						requests <- req
-						ptyd.WriteJSON(conn, <-responses)
-					}()
+			// Like ptyd, serve observations while the Enter connection is open.
+			client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+				if req.Op == "get" {
+					return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
 				}
-			}()
-			t.Cleanup(func() { close(responses); listener.Close(); <-done })
+				requests <- req
+				return <-responses
+			})
+			t.Cleanup(func() { close(responses) })
 
 			run := "queue-" + name
-			testRun(t, run)
-			s := &Server{PTY: &ptyd.Client{Socket: socket}}
+			manifest := model.Manifest{ID: run, LaunchID: "fixture-launch", Profile: model.Profile{Engine: "claude"}}
+			if err := store.Create(manifest); err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{PTY: client}
 			s.loadEvery.Store(int64(time.Hour))
 			s.agents = newAgentHub(s)
 			s.continues = newContinueEngine(s)
 			s.trust = newTrustNotices()
 			ready := make(chan struct{})
 			close(ready)
+			s.signalWatch = map[string]*signalWatch{"fixture-term": {ready: ready}}
 			now := time.Now()
 			s.agents.runs[run] = &agentRun{
-				manifest: model.Manifest{ID: run, Profile: model.Profile{Engine: "claude"}},
+				manifest: manifest,
+				loader:   s.agents.teams.Loader(),
 				ready:    ready, loadedAt: now, viewAt: now, viewRev: "fixture",
 				snap:         model.Snapshot{Revision: "fixture", Agents: []model.Agent{{ID: "lead", Status: model.Done, StatusAt: now}}},
 				view:         teamView{Engine: "claude", Revision: "fixture"},
@@ -97,7 +73,7 @@ func TestQueueLegacyPTYDNoticeAndRecovery(t *testing.T) {
 			h := &queueHub{s: s, runs: map[string]*runQueue{run: q}}
 			responses <- ptyd.Response{Error: refusal}
 			n, err := h.deliverReady(run, terms)
-			if n != 0 || err == nil || errors.Is(err, ptyd.ErrAgentInputUnsupported) != legacy {
+			if n != 0 || err == nil || errors.Is(err, ptyd.ErrAgentInputUnsupported) != legacy || len(requests) != 1 {
 				t.Fatalf("refusal result: delivered=%d err=%v", n, err)
 			}
 			if req := <-requests; req.Op != "input-agent" || req.Run != run || req.Launch != "fixture-launch" {
@@ -732,20 +708,18 @@ func TestComplete(t *testing.T) {
 	}
 }
 
-// A submitted message is "being worked on" once the state moved after it or
-// the run has a native record after it: a turn shorter than the delivery
-// loop's look goes done → done without a visible working, and must not hold
-// the next message for queueSettle.
+// A native record alone can belong to another turn. A completed turn advances
+// the state time even when the delivery loop missed the working state.
 func TestAutoHoldAfterSubmit(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	doc := queueDoc{SubmittedAt: now.Add(-2 * time.Second), SubmittedRev: "r1"}
+	doc := queueDoc{SubmittedAt: now.Add(-2 * time.Second)}
 	before := state.View{State: state.Done, StateStartedAt: now.Add(-time.Minute)}
 	if h := autoHold(target{view: before, rev: "r1"}, doc, now); h == "" {
 		t.Fatal("nothing happened since the submit: must hold")
 	}
-	if h := autoHold(target{view: before, rev: "r2"}, doc, now); h != "" {
-		t.Fatalf("a native record after the submit: %q", h)
+	if h := autoHold(target{view: before, rev: "r2"}, doc, now); h == "" {
+		t.Fatal("an unrelated native record released the next message")
 	}
 	after := state.View{State: state.Done, StateStartedAt: now.Add(-time.Second)}
 	if h := autoHold(target{view: after, rev: "r1"}, doc, now); h != "" {
@@ -1078,10 +1052,16 @@ func TestQueueLazyTranscriptPathResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An empty queue is evicted on release. Persist the cleared timestamp
+	// so the direct delivery also sees it after reloading from disk.
 	q.mu.Lock()
 	q.doc.SubmittedAt = time.Time{}
+	err = q.save(m.ID)
 	q.mu.Unlock()
 	e.s.queue.release(m.ID, q)
+	if err != nil {
+		t.Fatal(err)
+	}
 	directRes, err := e.s.Deliver(m.ID, "direct-now", DeliverOptions{When: "auto", Submit: true, User: true})
 	if err != nil || !directRes.Delivered {
 		t.Fatalf("direct Deliver = %+v %v", directRes, err)

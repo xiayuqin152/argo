@@ -24,9 +24,7 @@ import (
 // stubScreen replaces the terminal screen the automatic resume inspects.
 func stubScreen(t *testing.T, screen ptyd.Screen, err error) {
 	t.Helper()
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen, err }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen, err }))
 }
 
 var idleScreen = ptyd.Screen{Lines: []string{"", "❯ "}, CursorX: 2, CursorY: 1}
@@ -932,9 +930,7 @@ func TestLoomdResumesAnUpstreamErrorWithNoPageOpen(t *testing.T) {
 	dialog := ptyd.Screen{Lines: []string{"❯ ", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"}, CursorY: 2}
 	var screen atomic.Pointer[ptyd.Screen]
 	screen.Store(&dialog)
-	oldScreen := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }
-	t.Cleanup(func() { resumeScreen = oldScreen })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return *screen.Load(), nil }))
 	e := newEnvWith(t, Timing{LoadEvery: 10 * time.Millisecond, PollEvery: 50 * time.Millisecond})
 	fakeAgent(t, e)
 	bin := filepath.Dir(e.s.Exe)
@@ -1051,13 +1047,13 @@ func TestLoomdErrorResumeRechecksSettings(t *testing.T) {
 
 			reading, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var readOnce, releaseOnce sync.Once
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 				readOnce.Do(func() {
 					close(reading)
 					<-release
 				})
 				return idleScreen, nil
-			}
+			}))
 			go func() {
 				defer close(done)
 				e.s.continues.handleError(ws, run)

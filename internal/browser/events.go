@@ -48,7 +48,7 @@ func (h *Hub) Open(req events.Request, sink events.Sink) (events.Subscription, e
 		return nil, events.Errorf(events.CodeUnavailable, "Argo 正在停止")
 	}
 	h.subs[s] = struct{}{}
-	sink.Send(h.tabsSnapshotEventLocked(req.WS))
+	h.sendLocked(s, h.tabsSnapshotEventLocked(req.WS))
 	return s, nil
 }
 
@@ -65,31 +65,26 @@ func (h *Hub) hostStateLocked(ws string) map[string]any {
 	hs := h.host
 	connected := hs != nil
 	ready := connected && hs.ready
-	granted := ready && hs.grant.covers(ws) && h.now().Before(hs.grant.expiresAt)
-	leaseActive := ready && hs.grant != nil && h.now().Before(hs.grant.expiresAt)
+	var workspace string
+	var expires any
 	reason := "disconnected"
 	if hs != nil {
 		reason = hs.reason
+		if g := hs.grant; g != nil && h.now().Before(g.expiresAt) {
+			workspace = g.workspace
+			expires = g.expiresAt.UTC().Format(time.RFC3339Nano)
+		}
 	}
+	active := ready && expires != nil
 	return map[string]any{
-		"connected":   connected,
-		"ready":       ready,
-		"stale":       !connected,
-		"available":   granted,
-		"leaseActive": leaseActive,
-		"leaseWorkspace": func() string {
-			if hs != nil && hs.grant != nil && h.now().Before(hs.grant.expiresAt) {
-				return hs.grant.workspace
-			}
-			return ""
-		}(),
-		"leaseExpiresAt": func() any {
-			if hs != nil && hs.grant != nil && h.now().Before(hs.grant.expiresAt) {
-				return hs.grant.expiresAt.UTC().Format(time.RFC3339Nano)
-			}
-			return nil
-		}(),
-		"reason": reason,
+		"connected":      connected,
+		"ready":          ready,
+		"stale":          !connected,
+		"available":      active && hs.grant.covers(ws),
+		"leaseActive":    active,
+		"leaseWorkspace": workspace,
+		"leaseExpiresAt": expires,
+		"reason":         reason,
 	}
 }
 
@@ -168,9 +163,7 @@ func (h *Hub) callerTabsStateLocked(c Caller) map[string]any {
 func (h *Hub) tabsEventLocked(ws string) []byte {
 	v := h.tabsStateLocked(ws)
 	v["type"] = "tabs"
-	v["ws"] = ws
-	b, _ := json.Marshal(v)
-	return b
+	return eventBytes(ws, v)
 }
 
 // tabsSnapshotEventLocked is a page subscription's first frame: the directory
@@ -180,34 +173,19 @@ func (h *Hub) tabsEventLocked(ws string) []byte {
 func (h *Hub) tabsSnapshotEventLocked(ws string) []byte {
 	v := h.tabsStateLocked(ws)
 	v["type"] = "tabs"
-	v["ws"] = ws
 	v["downloads"] = h.downloadPageRowsLocked(ws)
+	return eventBytes(ws, v)
+}
+
+func eventBytes(ws string, v map[string]any) []byte {
+	v["ws"] = ws
 	b, _ := json.Marshal(v)
 	return b
 }
 
-func (h *Hub) hostEventLocked(ws string) []byte {
-	b, _ := json.Marshal(map[string]any{"type": "host", "ws": ws, "host": h.hostStateLocked(ws)})
-	return b
-}
-
-func (h *Hub) hasSubsLocked(ws string) bool {
-	for s := range h.subs {
-		if s.ws == ws {
-			return true
-		}
-	}
-	return false
-}
-
 func (h *Hub) publishTabs(ws string) {
 	h.mu.Lock()
-	if !h.hasSubsLocked(ws) {
-		h.mu.Unlock()
-		return
-	}
-	b := h.tabsEventLocked(ws)
-	h.sendWSLocked(ws, b)
+	h.publishWSLocked(ws, func() []byte { return h.tabsEventLocked(ws) })
 	h.mu.Unlock()
 }
 
@@ -215,34 +193,36 @@ func (h *Hub) publishHost() {
 	h.mu.Lock()
 	msgs := map[string][]byte{}
 	for s := range h.subs {
-		if _, ok := msgs[s.ws]; !ok {
-			msgs[s.ws] = h.hostEventLocked(s.ws)
+		b := msgs[s.ws]
+		if b == nil {
+			b = eventBytes(s.ws, map[string]any{"type": "host", "host": h.hostStateLocked(s.ws)})
+			msgs[s.ws] = b
 		}
-	}
-	for s := range h.subs {
-		h.sendLocked(s, msgs[s.ws])
+		h.sendLocked(s, b)
 	}
 	h.mu.Unlock()
 }
 
 func (h *Hub) publishEvent(ws string, v map[string]any) {
-	if _, ok := v["ws"]; !ok {
-		v["ws"] = ws
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
 	h.mu.Lock()
-	h.sendWSLocked(ws, b)
+	h.publishWSLocked(ws, func() []byte { return eventBytes(ws, v) })
 	h.mu.Unlock()
 }
 
-func (h *Hub) sendWSLocked(ws string, b []byte) {
+// Build once under the snapshot lock, and only for a workspace on screen.
+func (h *Hub) publishWSLocked(ws string, build func() []byte) {
+	var b []byte
 	for s := range h.subs {
-		if s.ws == ws {
-			h.sendLocked(s, b)
+		if s.ws != ws {
+			continue
 		}
+		if b == nil {
+			b = build()
+			if b == nil {
+				return
+			}
+		}
+		h.sendLocked(s, b)
 	}
 }
 
