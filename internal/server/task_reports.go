@@ -45,6 +45,7 @@ func (s *Server) reportCallerWorkspace(run, terminal, taskRun string) (string, e
 		if err != nil {
 			return "", err
 		}
+		t = s.resolveExternalTerminalReadOnly(t, ws)
 		if (run != "" || taskRun != "") && ws != t.WS {
 			return "", errors.New("workspace 与可信 caller 元数据不一致")
 		}

@@ -47,8 +47,8 @@ test('each Agent hears the task, its own repo and its siblings', () => {
   const repos = [{ name: 'a', path: '/w/a/worktrees/t' }, { name: 'b', path: '/w/b/worktrees/t' }, { name: 'c', path: '/w/c/worktrees/t' }];
   const p = taskAgentPrompt({ task: 't', repos, self: repos[1].path, text: '  加一个字段\n' });
   assert.equal(p, [
-    '本需求是任务「t」，涉及 3 个仓库，每个仓库一个 Agent。你负责 /w/b/worktrees/t。',
-    '其他仓库的 worktree（只读参考，不要修改，由各自的 Agent 负责）：',
+    '本需求是任务「t」，涉及 3 个仓库。你负责 /w/b/worktrees/t。',
+    '其他仓库的 worktree（只读参考，请勿修改）：',
     '- a: /w/a/worktrees/t',
     '- c: /w/c/worktrees/t',
     '',

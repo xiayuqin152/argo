@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"loom/internal/agent/providers"
 	"loom/internal/herdrcore"
 	"loom/internal/peercred"
 	"loom/internal/procid"
@@ -25,6 +26,7 @@ import (
 // re-executed), like the real `loomd ptyd`, so clients can come and go.
 func TestMain(m *testing.M) {
 	IgnoreOuterScopeForTest()
+	providers.IgnoreOuterTermScopeForTest()
 	// In-process fixtures and the re-exec'd daemon both mirror loomd ptyd:
 	// an inherited ignore must not reach any terminal children.
 	procsig.Absorb(syscall.SIGHUP, syscall.SIGINT, syscall.SIGPIPE)

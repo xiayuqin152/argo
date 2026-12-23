@@ -136,7 +136,7 @@ function page() {
     subscribeFeed: (_src, _ws, _params, h) => { feeds.set(h.client.hostID, h); return h; }, unsubscribeFeed() {},
     soon: fn => { let pending = false; return () => { if (!pending) { pending = true; setImmediate(() => { pending = false; fn(); }); } }; },
     deferRender: () => false, count() {}, renderSidebar() {}, agentName: run => run,
-    allPanes: () => panes, composers: new Map(), drawerExtras: [], addAgentRowExtra() {}, icon: () => '',
+    inspector: null, allPanes: () => panes, composers: new Map(), drawerExtras: [], addAgentRowExtra() {}, icon: () => '',
     toast: x => notices.push(x), toastError: (prefix, e) => notices.push(`${prefix}${e.message}`), errorView: e => e.message, errorLine: e => e.message,
     confirmDialog: async (_title, text) => { assert.match(text, /不会撤回/); return confirmGate ? confirmGate.promise : confirm; },
   };

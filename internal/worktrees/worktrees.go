@@ -208,10 +208,11 @@ type Entry struct {
 	Stale       bool   `json:"stale"`
 	GitStale    bool   `json:"gitStale"`
 	Unremovable string `json:"unremovable,omitempty"`
-	// Fingerprint identifies what this entry showed: HEAD, every uncommitted
+	// Fingerprint identifies the checkout, branch, HEAD, every uncommitted
 	// change with its file stamp, adopted state, occupants and the non-Git keep snapshot. A
 	// delete sends the one it confirmed; anything different is refused (BG2-01).
 	Fingerprint string `json:"fingerprint,omitempty"`
+	checkoutID  string
 	// Initializing: its initialisation command is still running (BG3-03),
 	// or its state cannot be read (setupUnknown says why, BG132-01).
 	Initializing bool `json:"initializing,omitempty"`
@@ -455,6 +456,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 		tasks = nil
 	}
 	tasksByPath := tasksForPath(tasks)
+	taskMatcher := providers.NewTaskWorktreeMatcher(tasks)
 	terminals, terr := s.terminals()
 	if terr != nil {
 		warnings = append(warnings, "读取运行中的终端失败："+terr.Error()+"; 不会把工作树当作空闲")
@@ -606,7 +608,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 	}
 	// One process scan answers every row; a second scan per row would read
 	// /proc hundreds of times. Argo's own terminals' processes are excluded.
-	occ := s.scanOccupants(ctx, worktreePaths, terminals, tasks)
+	occ := s.scanOccupants(ctx, worktreePaths, terminals, tasksByPath, taskMatcher)
 	if occ.err != nil {
 		warnings = append(warnings, "无法读取工作树里的进程："+occ.err.Error()+"；占用者显示为「无法判断」，不会当作没有进程")
 	}
@@ -618,7 +620,7 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, aliveTerms, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved, j.commitTimes, j.baseCommits)
+			entries[i] = s.describe(ctx, j.repo, j.raw, j.baseName, j.baseCommit, tasksByPath, taskMatcher, aliveTerms, terr, tasksUnknown, occ, protections[protectionKey(j.raw.Path)], adopted, saved, j.commitTimes, j.baseCommits)
 		}()
 	}
 	wg.Wait()
@@ -789,7 +791,10 @@ func parseRaw(out string) []rawWorktree {
 		}
 		switch key {
 		case "HEAD":
-			cur.Head = val
+			// Git emits an all-zero OID for an unborn worktree; treat it as no commit.
+			if !isZeroHash(val) {
+				cur.Head = val
+			}
 		case "branch":
 			cur.Branch = strings.TrimPrefix(val, "refs/heads/")
 		case "detached":
@@ -860,57 +865,98 @@ func isHexHash(s string) bool {
 	return true
 }
 
+// baseCommitCandidates returns the peeled commit specs for ref in precedence
+// order: local branch, remote-tracking ref, then bare ref, so a same-named tag
+// cannot shadow a branch or remote base. Explicit full refs (refs/...) and
+// HEAD are resolved as given.
+func baseCommitCandidates(ref string) []string {
+	if ref == "" {
+		return nil
+	}
+	if ref == "HEAD" || strings.HasPrefix(ref, "refs/") {
+		return []string{ref + "^{commit}"}
+	}
+	return []string{
+		"refs/heads/" + ref + "^{commit}",
+		"refs/remotes/" + ref + "^{commit}",
+		ref + "^{commit}",
+	}
+}
+
+// resolveBaseCommit resolves ref to a commit hash, preferring local branches
+// and remote-tracking refs over same-named tags.
+func resolveBaseCommit(ctx context.Context, repo, ref string) string {
+	for _, spec := range baseCommitCandidates(ref) {
+		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", spec); err == nil && isHexHash(commit) {
+			return commit
+		}
+	}
+	return ""
+}
+
 func batchResolveCommits(ctx context.Context, repo string, bases []string) map[string]string {
 	out := make(map[string]string, len(bases))
 	if len(bases) == 0 {
 		return out
 	}
-	resolveSingle := func(b string) {
-		if commit, err := gitTrim(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", b+"^{commit}"); err == nil && commit != "" {
-			out[b] = commit
-		} else {
-			out[b] = ""
-		}
-	}
 	if len(bases) == 1 {
-		resolveSingle(bases[0])
+		out[bases[0]] = resolveBaseCommit(ctx, repo, bases[0])
 		return out
 	}
-	var batchable []string
+	type batchItem struct {
+		base  string
+		count int
+	}
+	var items []batchItem
 	var stdin strings.Builder
+	totalSpecs := 0
 	for _, b := range bases {
-		if strings.ContainsAny(b, " \t\r\n\x00") {
-			resolveSingle(b)
+		if b == "" {
+			out[b] = ""
 			continue
 		}
-		batchable = append(batchable, b)
-		stdin.WriteString(b)
-		stdin.WriteString("^{commit}\n")
+		if strings.ContainsAny(b, " \t\r\n\x00") {
+			out[b] = resolveBaseCommit(ctx, repo, b)
+			continue
+		}
+		cands := baseCommitCandidates(b)
+		items = append(items, batchItem{base: b, count: len(cands)})
+		for _, spec := range cands {
+			stdin.WriteString(spec)
+			stdin.WriteByte('\n')
+		}
+		totalSpecs += len(cands)
 	}
-	if len(batchable) == 0 {
+	if len(items) == 0 {
 		return out
 	}
 	raw, err := gitx.Run(ctx, repo, []byte(stdin.String()), "cat-file", "--batch-check=%(objecttype) %(objectname)")
 	if err != nil {
-		for _, b := range batchable {
-			resolveSingle(b)
+		for _, item := range items {
+			out[item.base] = resolveBaseCommit(ctx, repo, item.base)
 		}
 		return out
 	}
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	if len(lines) != len(batchable) {
-		for _, b := range batchable {
-			resolveSingle(b)
+	if len(raw) == 0 || len(lines) != totalSpecs {
+		for _, item := range items {
+			out[item.base] = resolveBaseCommit(ctx, repo, item.base)
 		}
 		return out
 	}
-	for i, line := range lines {
-		b := batchable[i]
-		if oid, ok := strings.CutPrefix(strings.TrimSpace(line), "commit "); ok && isHexHash(oid) {
-			out[b] = oid
-		} else {
-			out[b] = ""
+	idx := 0
+	for _, item := range items {
+		commit := ""
+		for j := 0; j < item.count; j++ {
+			line := lines[idx+j]
+			if commit == "" {
+				if oid, ok := strings.CutPrefix(strings.TrimSpace(line), "commit "); ok && isHexHash(oid) {
+					commit = oid
+				}
+			}
 		}
+		out[item.base] = commit
+		idx += item.count
 	}
 	return out
 }
@@ -995,7 +1041,7 @@ func (t aliveTerminal) coversCanon(root string) bool {
 // set e.Adopted, so every delete path refuses through the one ErrAdopted
 // guard. `saved` marks the Project's own root paths (everything else that is
 // not a task checkout is an external, view-only worktree).
-func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, terminals []aliveTerminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool, commitTimes map[string]time.Time, baseCommits map[string]string) Entry {
+func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, baseName, baseCommit string, tasksByPath map[string][]providers.TaskMeta, taskMatcher *providers.TaskWorktreeMatcher, terminals []aliveTerminal, terminalsErr error, tasksUnknown bool, occ occupancy, protection Protection, adopted, saved map[string]bool, commitTimes map[string]time.Time, baseCommits map[string]string) Entry {
 	if s.onDescribe != nil {
 		s.onDescribe()
 	}
@@ -1028,7 +1074,7 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 				if commit := baseCommits[t.Worktree.Base]; commit != "" {
 					e.Base, e.BaseCommit = t.Worktree.Base, commit
 				}
-			} else if commit, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", t.Worktree.Base+"^{commit}"); err == nil && commit != "" {
+			} else if commit := resolveBaseCommit(ctx, repo.Path, t.Worktree.Base); commit != "" {
 				e.Base, e.BaseCommit = t.Worktree.Base, commit
 			}
 			baseResolved = true
@@ -1087,12 +1133,15 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 	}
 
 	if !e.Missing && !raw.Bare {
+		id, idErr := gitx.WorktreeID(raw.Path)
 		readStatus := s.opts.ReadStatus
 		if readStatus == nil {
 			readStatus = gitx.ReadWorkTreeStatus
 		}
 		st, statusErr := readStatus(ctx, raw.Path, maxChangedFiles, maxIgnoredSamples)
-		if statusErr != nil && st.Digest == "" {
+		if idErr != nil {
+			e.Error = idErr.Error()
+		} else if statusErr != nil && st.Digest == "" {
 			e.Error = "读取工作树状态失败：" + statusErr.Error()
 		} else {
 			e.Tracked, e.Untracked = st.Tracked, st.Untracked
@@ -1100,7 +1149,8 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 			e.ChangedMore = e.Tracked+e.Untracked > len(e.Changed)
 			e.Ignored = st.Ignored
 			e.IgnoredSample = st.IgnoredTop
-			e.Fingerprint = fingerprint(raw.Head, st.Digest, protectionRevision(protection), fmt.Sprint(e.Adopted), occupancyRevision(occ.byPath[e.Path], occ.err != nil))
+			e.checkoutID = id
+			e.Fingerprint = fingerprint(raw.Head, st.Digest, id, raw.Branch, protectionRevision(protection), fmt.Sprint(e.Adopted), occupancyRevision(occ.byPath[e.Path], occ.err != nil))
 			if statusErr != nil {
 				// A conservative Git snapshot may come with a shared-config error.
 				// Keep the fingerprint for the more specific setup-unknown refusal.
@@ -1114,12 +1164,14 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 		}
 	}
 
+	seenTasks := make(map[string]bool, len(tasks))
 	for _, t := range tasks {
+		seenTasks[t.ID] = true
 		// A queued task owns its checkout just as much as a running one: it
 		// will start there as soon as a slot or dependency frees. Removing it
 		// would make the queue fail at dispatch time.
 		running := providers.TaskWorking(t) || t.Status == providers.TaskQueued || providers.CheckInProgress(t)
-		if providers.CheckInProgress(t) {
+		if providers.CheckInProgress(t) && (t.Worktree == nil || t.Worktree.RemovedAt == nil) {
 			e.CheckBusy = true
 		}
 		status := t.Status
@@ -1140,6 +1192,30 @@ func (s *Service) describe(ctx context.Context, repo repoRef, raw rawWorktree, b
 				Status: status, Running: running,
 			})
 		}
+	}
+	// Non-owning active/queued/checking tasks that target this checkout via -w,
+	// WriteRoot, or --add-dir keep the worktree in use without altering its
+	// ownership metadata (Adopted, Base, External, or worktreeRemoved status).
+	for _, use := range taskMatcher.MatchCanon(canon) {
+		t := use.Task
+		if seenTasks[t.ID] {
+			if use.CheckBusy {
+				e.CheckBusy = true
+			}
+			continue
+		}
+		seenTasks[t.ID] = true
+		if use.CheckBusy {
+			e.CheckBusy = true
+		}
+		label := t.Name
+		if label == "" {
+			label = t.ID
+		}
+		e.Associations = append(e.Associations, Association{
+			Kind: "task", ID: t.ID, Label: label, Status: t.Status,
+			Running: true, Dispatched: t.Run != "",
+		})
 	}
 	// External: not a Project directory and not any task's checkout.
 	if !e.Main && len(tasks) == 0 && !saved[canon] {
@@ -1259,36 +1335,53 @@ type occupancy struct {
 	err    error
 }
 
-func (s *Service) scanOccupants(ctx context.Context, paths []string, terminals []Terminal, tasks []providers.TaskMeta) occupancy {
-	if len(paths) == 0 {
+func (s *Service) scanOccupants(ctx context.Context, scanPaths []string, terminals []Terminal, tasksByPath map[string][]providers.TaskMeta, taskMatcher *providers.TaskWorktreeMatcher) occupancy {
+	if len(scanPaths) == 0 {
 		return occupancy{}
 	}
 	if s.opts.Occupants == nil {
 		return occupancy{err: errOccupantsUnsupported}
 	}
 	var exclude []int
+	seenExclude := map[int]bool{}
+	addExclude := func(pid int) {
+		if pid > 0 && !seenExclude[pid] {
+			seenExclude[pid] = true
+			exclude = append(exclude, pid)
+		}
+	}
 	for _, t := range terminals {
-		if t.Alive && t.PID > 0 {
-			exclude = append(exclude, t.PID)
+		if t.Alive {
+			addExclude(t.PID)
 		}
 	}
-	// Argo's own task/race trees are not outside occupants. The daemon scanner
-	// already drops its descendants, but the CLI scanner runs in a different
-	// process, so name the managed task/runner pids explicitly.
-	for _, t := range tasks {
+	// Argo's own task/race trees are not outside occupants when the task is
+	// actually represented as an association for at least one scanned worktree.
+	// Unmatched tasks (e.g. a readonly task in a parent directory whose child
+	// cds into a worktree) are never hidden from OccupantScanner.
+	seenTask := map[string]bool{}
+	excludeTask := func(t providers.TaskMeta) {
+		if seenTask[t.ID] {
+			return
+		}
+		seenTask[t.ID] = true
 		if !providers.TaskWorking(t) && t.Status != providers.TaskQueued && !providers.CheckInProgress(t) {
-			continue
+			return
 		}
-		// Exclude the managed tree only while the recorded start identity still
-		// matches: a reused pid is somebody else's process and must be seen.
-		if t.PID > 0 && t.ProcessStart != "" && providers.ProcessStart(t.PID) == t.ProcessStart {
-			exclude = append(exclude, t.PID)
-		}
-		if t.RunnerPID > 0 && t.RunnerStart != "" && providers.ProcessStart(t.RunnerPID) == t.RunnerStart {
-			exclude = append(exclude, t.RunnerPID)
+		for _, pid := range providers.TaskOccupantExclude(t) {
+			addExclude(pid)
 		}
 	}
-	byPath, err := s.opts.Occupants(ctx, paths, exclude)
+	for _, p := range scanPaths {
+		canon := paths.Canonical(p)
+		for _, t := range tasksByPath[canon] {
+			excludeTask(t)
+		}
+		for _, use := range taskMatcher.MatchCanon(canon) {
+			excludeTask(use.Task)
+		}
+	}
+	byPath, err := s.opts.Occupants(ctx, scanPaths, exclude)
 	return occupancy{byPath: byPath, err: err}
 }
 

@@ -182,7 +182,7 @@ type ledgerFile struct {
 
 // The purge of internal data rewrites a ledger under its lock (BG212-02).
 var _ = statefile.LockText(ledgerKind.Name, func(path string, fn func() error) error {
-	return withLock(strings.TrimSuffix(filepath.Base(path), ".json"), fn)
+	return withLock(strings.TrimSuffix(filepath.Base(ledgerKind.LivePath(path)), ".json"), fn)
 })
 
 // withLock serialises changes to one run's ledger across the server and CLI.
@@ -447,6 +447,9 @@ func Split(run string, id string, texts []string) (Ledger, error) {
 		it := find(&l, id)
 		if it == nil {
 			return fmt.Errorf("%w：没有台账项 %s", ErrItemNotFound, id)
+		}
+		if strings.Contains(id, ".") || it.Parent != "" {
+			return fmt.Errorf("%w：子台账项 %s 不能再拆分", ErrInvalid, id)
 		}
 		if it.Status == StatusDone {
 			return fmt.Errorf("%w：台账项 %s 已标完成，不能拆分；先改回待办", ErrInvalid, id)

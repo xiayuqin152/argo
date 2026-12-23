@@ -4,16 +4,14 @@
 import { nativeMembers } from './agent-members-model.js';
 import { runningWorkflows, workflowLine, workflowStatusText } from './agent-insight-model.js';
 import { statusText } from './status-words.js';
-
-export const MAX_VISIBLE_SUBAGENTS = 5;
-export const MAX_EXPANDED_DONE = 8;
+import { VISIBLE_TASKS } from './bgtasks-model.js';
 
 const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3;
 const ZERO = (t) => !t || Number.isNaN(Date.parse(t)) || Date.parse(t) < Date.UTC(2000, 0, 1);
 
-// Orca's formatShortTimeAgo: 「now」 under a minute, then 「5m」「3h」「2d」.
+// A compact duration for the narrow sidebar.
 export function shortAgo(ms) {
-  if (!(ms >= MIN)) return 'now';
+  if (!(ms >= MIN)) return '刚刚';
   if (ms < HOUR) return `${Math.floor(ms / MIN)}m`;
   if (ms < DAY) return `${Math.floor(ms / HOUR)}h`;
   return `${Math.floor(ms / DAY)}d`;
@@ -24,7 +22,6 @@ const isEndedStatus = (s) => ENDED_STATUSES.has(s);
 const isWaitingMember = (m) => !!m && ZERO(m.ended) && (m.status === 'waiting' || (m.ask === true && !isEndedStatus(m.status)));
 const isActiveMember = (m) => !!m && ZERO(m.ended) && (m.status === 'active' || m.status === 'working' || m.status === 'running');
 const isLiveMember = (m) => isWaitingMember(m) || isActiveMember(m);
-const isDoneMember = (m) => !!m && !isLiveMember(m) && (!ZERO(m.ended) || isEndedStatus(m.status));
 
 function memberTone(m) {
   if (isWaitingMember(m)) return 'waiting';
@@ -88,7 +85,7 @@ export function subagentStableKey(workflows, members) {
 
 // Minute-granularity age signature for W8 caching of active workflow/subagent
 // elapsed counters.
-export function subagentAgeSig(input, expanded = false, now = Date.now()) {
+export function subagentAgeSig(input, now = Date.now()) {
   const { workflows, members } = extractSource(input);
   const activeWfs = runningWorkflows(workflows);
   const live = members.filter(isLiveMember);
@@ -96,7 +93,7 @@ export function subagentAgeSig(input, expanded = false, now = Date.now()) {
   const ages = [];
   for (const w of activeWfs) ages.push(ZERO(w.started) ? '' : shortAgo(now - Date.parse(w.started)));
   for (const m of live) ages.push(ZERO(m.started) ? '' : shortAgo(now - Date.parse(m.started)));
-  return [expanded ? 1 : 0, ...ages];
+  return ages;
 }
 
 function orderTree(list) {
@@ -190,71 +187,37 @@ function subagentDescriptor(m, { indent = 0, workflowId = '', now }) {
   };
 }
 
-// Project a managed or unmanaged sidebar row's workflows and native subagents
-// into a bounded Orca-style render model. Returns null when nothing to display.
-export function projectSubagents(input, { now = Date.now(), expanded = false } = {}) {
+// Workflows, native members and CLI tasks share the same three rows. Prefer
+// waiting members when clipping, retaining tree order among visible entries.
+export function projectSubagents(input, { now = Date.now(), limit = VISIBLE_TASKS } = {}) {
   const { workflows, members, managed, key } = extractSource(input);
-  if (!workflows.length && !members.length) return null;
+  const active = runningWorkflows(workflows);
+  const live = members.filter(isLiveMember);
+  const total = active.length + live.length;
+  if (!total) return null;
 
-  const activeWfs = runningWorkflows(workflows);
-  const liveMembers = members.filter(isLiveMember);
-
-  if (activeWfs.length > 0 || liveMembers.length > 0) {
-    const items = [];
-    const activeWfIds = new Set(activeWfs.map((w) => w.id).filter(Boolean));
-    let shown = 0;
-    let hidden = 0;
-
-    for (const w of activeWfs) {
-      items.push(workflowDescriptor(w, now));
-      const wfMembers = orderTree(liveMembers.filter((m) => m.workflow && m.workflow === w.id));
-      for (const { member, indent } of wfMembers) {
-        if (shown < MAX_VISIBLE_SUBAGENTS) {
-          items.push(subagentDescriptor(member, { indent, workflowId: w.id || '', now }));
-          shown++;
-        } else {
-          hidden++;
-        }
-      }
-    }
-
-    const standalone = orderTree(liveMembers.filter((m) => !m.workflow || !activeWfIds.has(m.workflow)));
-    for (const { member, indent } of standalone) {
-      if (shown < MAX_VISIBLE_SUBAGENTS) {
-        items.push(subagentDescriptor(member, { indent, workflowId: '', now }));
-        shown++;
-      } else {
-        hidden++;
-      }
-    }
-
-    if (hidden > 0) {
-      items.push({
-        kind: 'overflow',
-        count: hidden,
-        label: `+${hidden} 更多运行中`,
-        status: 'working',
-        meta: '',
-        indent: 0,
-        title: `还有 ${hidden} 个子 Agent 运行中`,
-        ariaLabel: `还有 ${hidden} 个子 Agent 运行中`,
-      });
-    }
-
-    return {
-      key,
-      managed,
-      mode: 'active',
-      expanded: false,
-      summary: null,
-      items,
-      activeCount: liveMembers.length,
-      workflowCount: activeWfs.length,
-      hiddenCount: hidden,
-    };
+  const groups = new Map(active.map(w => [w.id, []]));
+  const standalone = [];
+  for (const m of live) (m.workflow && groups.get(m.workflow) || standalone).push(m);
+  const entries = [];
+  for (const workflow of active) {
+    entries.push({ workflow });
+    entries.push(...orderTree(groups.get(workflow.id)));
   }
+  entries.push(...orderTree(standalone));
 
-  // Only show nested subagents/workflows while at least one is actively
-  // running. Completed-only history stays out of the sidebar to keep it clean.
-  return null;
+  let regularSlots = limit - live.filter(isWaitingMember).length;
+  const visible = [];
+  for (const entry of entries) {
+    if (visible.length === limit) break;
+    if (!isWaitingMember(entry.member)) {
+      if (regularSlots <= 0) continue;
+      regularSlots--;
+    }
+    visible.push(entry);
+  }
+  const items = visible.map(({ workflow, member, indent }) => workflow
+    ? workflowDescriptor(workflow, now)
+    : subagentDescriptor(member, { indent, workflowId: groups.has(member.workflow) ? member.workflow : '', now }));
+  return { key, managed, mode: 'active', items, activeCount: live.length, workflowCount: active.length, hiddenCount: total - items.length };
 }

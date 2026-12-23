@@ -90,7 +90,7 @@ test('unknown members, empty teams, raw mutable inputs and native child clocks k
   publish(a);
   assert.deepEqual(childRunLines(a, now + 60000), ['child · 已 3 分钟'], 'wall-clock labels remain live after publication');
   const waiting = structuredClone(a); waiting.members[0].status = 'waiting';
-  publish(waiting, [a]); assert.equal(agentDisplayStatus(waiting), 'waiting');
+  publish(waiting, [a]); assert.equal(agentDisplayStatus(waiting), 'idle', 'a native child waits for the lead, not the user');
   const ended = structuredClone(waiting); ended.members[0].ended = '2026-11-16T00:59:00Z';
   publish(ended, [waiting]); assert.notEqual(agentDisplayStatus(ended), 'waiting');
   const raw = card([task('mutable')]);

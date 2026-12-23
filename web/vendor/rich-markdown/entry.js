@@ -16,4 +16,3 @@ export { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
 export { frontmatter } from 'micromark-extension-frontmatter';
 export { frontmatterFromMarkdown } from 'mdast-util-frontmatter';
 export { default as katex } from 'katex';
-export { diff3Merge } from 'node-diff3';

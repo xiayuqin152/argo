@@ -115,10 +115,11 @@ func loadConclusions(run string) (l conclusionList, notice string, err error) {
 }
 
 type cachedConclusion struct {
-	size    int64
-	modTime int64
-	list    conclusionList
-	notice  string
+	absent   bool
+	dirStamp fileStamp
+	stamp    fileStamp
+	list     conclusionList
+	notice   string
 }
 
 var conclusionsCache = struct {
@@ -126,48 +127,110 @@ var conclusionsCache = struct {
 	byPath map[string]cachedConclusion
 }{byPath: map[string]cachedConclusion{}}
 
+func putCachedConclusion(path string, ent cachedConclusion) {
+	conclusionsCache.Lock()
+	if len(conclusionsCache.byPath) >= 512 {
+		clear(conclusionsCache.byPath)
+	}
+	conclusionsCache.byPath[path] = ent
+	conclusionsCache.Unlock()
+}
+
+func deleteCachedConclusion(path string) {
+	conclusionsCache.Lock()
+	delete(conclusionsCache.byPath, path)
+	conclusionsCache.Unlock()
+}
+
+// conclusionDirSettled reports whether dir's mtime is old enough that a later
+// create or quarantine rename in dir will advance it even on coarse-clock
+// filesystems.
+func conclusionDirSettled(st fileStamp, now time.Time) bool {
+	return st.ok && now.Sub(time.Unix(0, st.mod)) >= 50*time.Millisecond
+}
+
 // viewConclusions is loadConclusions for a reader outside a change. Reading
 // can upgrade or set the file aside, so it takes the run's lock like a
 // change: otherwise it could write the old list back over a new one.
-// When the file does not exist or its stat metadata matches our cached copy,
-// skip acquiring the OS flock.
+// When the file does not exist (and no quarantined copy sits beside it) or its
+// full fileStamp matches our cached copy, skip acquiring the OS flock.
 func viewConclusions(run string) (l conclusionList, notice string, err error) {
 	path, pathErr := conclusionsPath(run)
 	if pathErr == nil {
 		info, statErr := os.Stat(path)
 		if errors.Is(statErr, os.ErrNotExist) {
-			return conclusionList{Items: []conclusion{}}, "", nil
-		}
-		if statErr == nil {
-			size, mod := info.Size(), info.ModTime().UnixNano()
-			conclusionsCache.Lock()
-			if ent, ok := conclusionsCache.byPath[path]; ok && ent.size == size && ent.modTime == mod {
-				conclusionsCache.Unlock()
-				out := ent.list
-				out.Items = slices.Clone(out.Items)
-				return out, ent.notice, nil
+			dir := filepath.Dir(path)
+			dirInfo, dirErr := os.Stat(dir)
+			if errors.Is(dirErr, os.ErrNotExist) {
+				deleteCachedConclusion(path)
+				return conclusionList{Items: []conclusion{}}, "", nil
 			}
-			conclusionsCache.Unlock()
+			if dirErr == nil {
+				preDir := stampAnyFromInfo(dirInfo)
+				settled := conclusionDirSettled(preDir, time.Now())
+				if settled {
+					conclusionsCache.Lock()
+					ent, ok := conclusionsCache.byPath[path]
+					conclusionsCache.Unlock()
+					if ok && ent.absent && ent.dirStamp == preDir {
+						return conclusionList{Items: []conclusion{}}, "", nil
+					}
+				}
+				if preDir.ok && !statefile.SetAside(path) && statAnyStamp(dir) == preDir {
+					if settled {
+						putCachedConclusion(path, cachedConclusion{absent: true, dirStamp: preDir})
+					}
+					return conclusionList{Items: []conclusion{}}, "", nil
+				}
+			}
+		} else if statErr == nil {
+			if st := stampFromInfo(info); st.ok {
+				conclusionsCache.Lock()
+				ent, ok := conclusionsCache.byPath[path]
+				conclusionsCache.Unlock()
+				if ok && !ent.absent && ent.stamp == st {
+					out := ent.list
+					out.Items = slices.Clone(out.Items)
+					return out, ent.notice, nil
+				}
+			}
 		}
 	}
 	lockErr := store.WithRunLock(run, func() error {
 		l, notice, err = loadConclusions(run)
+		if err != nil || pathErr != nil {
+			return nil
+		}
+		info, statErr := os.Stat(path)
+		if statErr == nil {
+			if st := stampFromInfo(info); st.ok {
+				stored := l
+				stored.Items = slices.Clone(l.Items)
+				putCachedConclusion(path, cachedConclusion{stamp: st, list: stored, notice: notice})
+			} else {
+				deleteCachedConclusion(path)
+			}
+			return nil
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			if notice == "" {
+				if ds := statAnyStamp(filepath.Dir(path)); conclusionDirSettled(ds, time.Now()) {
+					putCachedConclusion(path, cachedConclusion{absent: true, dirStamp: ds})
+				} else {
+					deleteCachedConclusion(path)
+				}
+			} else {
+				// File was just quarantined or is still set aside; keep surfacing
+				// loadConclusions's statefile.SetAside notice until replaced/restored.
+				deleteCachedConclusion(path)
+			}
+			return nil
+		}
+		deleteCachedConclusion(path)
 		return nil
 	})
 	if lockErr != nil {
 		return conclusionList{Items: []conclusion{}}, "", lockErr
-	}
-	if err == nil && pathErr == nil {
-		if info, statErr := os.Stat(path); statErr == nil {
-			stored := l
-			stored.Items = slices.Clone(l.Items)
-			conclusionsCache.Lock()
-			if len(conclusionsCache.byPath) >= 512 {
-				clear(conclusionsCache.byPath)
-			}
-			conclusionsCache.byPath[path] = cachedConclusion{size: info.Size(), modTime: info.ModTime().UnixNano(), list: stored, notice: notice}
-			conclusionsCache.Unlock()
-		}
 	}
 	return l, notice, err
 }
@@ -180,6 +243,7 @@ func changeConclusions(run string, change func(*conclusionList) error) (conclusi
 		return out, err
 	}
 	err = store.WithRunLock(run, func() error {
+		defer deleteCachedConclusion(path)
 		l, _, err := loadConclusions(run)
 		if err != nil {
 			return err

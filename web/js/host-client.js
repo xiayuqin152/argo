@@ -136,7 +136,6 @@ function cleanEntry(raw) {
     kind: raw.kind === 'remote' ? 'remote' : 'local',
     state: raw.state === 'offline' ? 'offline' : 'online',
     capabilities: Array.isArray(raw.capabilities) ? raw.capabilities.filter((x) => typeof x === 'string') : [],
-    ...(typeof raw.editorOrigin === 'string' && raw.editorOrigin ? { editorOrigin: raw.editorOrigin } : {}),
   };
 }
 
@@ -168,8 +167,7 @@ const clients = new Map();
 
 export const pageHostID = () => pageHost;
 // The origin that serves this page. Host-client is the only module allowed to
-// read `location`; the editor path uses it to refuse an E_host equal to the
-// page's own origin.
+// read `location`.
 export const pageOrigin = () => (typeof globalThis.location?.origin === 'string' ? globalThis.location.origin : '');
 export const activeHostID = () => active;
 export const hostDirectory = () => directory;
@@ -356,28 +354,6 @@ export class HostClient {
     // fail here, not be handed to the shell and time out after 8 s (N9).
     this.route;
     return this._validateLeaf(leaf);
-  }
-
-  // A remote host's editor lives on its own loopback origin (E_host). Asking
-  // the local router creates it and makes it send the HttpOnly cookie over the
-  // native registration connection; this response carries only the public
-  // origin and expiry. `refresh` rotates the credential before it expires so a
-  // loaded workbench never meets a gap. The local daemon has no E_host.
-  async editor(force = false, headers = {}) {
-    const id = this.hostID;
-    if (id === pageHost) throw new HostError(HOST_MISSING, '本地编辑器不使用独立来源', id, 400);
-    const entry = directory.get(id);
-    if (!entry) throw new HostError(HOST_UNKNOWN, `未知宿主：${id}`, id, 404);
-    if (entry.kind === 'local') throw new HostError(HOST_MISSING, '本地编辑器不使用独立来源', id, 400);
-    if (entry.state === 'offline') throw new HostError(HOST_OFFLINE, `宿主离线：${entry.name}`, id, 503);
-    const response = await globalThis.fetch(`/api/hosts/${id}/editor${force ? '?refresh=1' : ''}`,
-      { method: 'POST', credentials: 'same-origin', headers: mergePageKeyHeaders({ Accept: 'application/json', ...headers }) });
-    const text = await response.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-    if (!response.ok) throw new ApiError(response.status, data?.error || data?.message || `请求失败（HTTP ${response.status}）`, data, '',
-      response.headers?.get?.('X-Loom-Remote-Host') || null);
-    return data;
   }
 
   // A failed routing decision rejects like any other failed request.

@@ -149,13 +149,13 @@ try {
   ok(await ev(`__loom.term.workspaceStatus() === 'ready'`), '返回时终端列表已读完');
 
   console.log('3. 没有子 Agent 的普通 Agent：会话信息里直接列出改动与提交（FT84-01 / FT87-01）');
-  const run = agent.agent.run, team = `.agent-session-pane[data-run="${run}"][data-view="team"]`;
+  const run = agent.agent.run, team = `.session-info`;
   await apiPost(`/__mock/agents/${run}/files`, { changes: [{ path: roots.web + '/src/app.js' }, { path: path.join(home, 'workspaces', 'demo', 'memory', 'r-report.md'), kind: 'add' }],
     commits: [{ sha: 'c'.repeat(40), subject: '修复：普通 Agent 的提交', at: new Date().toISOString(), action: 'commit' }], earlier: true });
   // The Agent lives in gamma (scenario 1 needs a first visit there).
   await ev(`__loom.switchWorkspace(${JSON.stringify(g.id)})`);
   await until(`__loom.app.wsId === ${JSON.stringify(g.id)} && __loom.term.workspaceStatus() === 'ready'`, '回到 gamma');
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(run)}, 'team')`);
+  await ev(`__loom.agents.openDrawer(${JSON.stringify(run)})`);
   await until(`!!document.querySelector('${team} .cm-row') && !!document.querySelector('${team} .ch-group')`, '会话信息出现「改动」（含检出外）和「提交」');
   ok(await ev(`(() => { const t = document.querySelector('${team}'); const secs = [...t.querySelectorAll('.sec')].map((e) => e.firstChild.textContent);
     return secs.indexOf('改动') >= 0 && secs.indexOf('改动') < secs.indexOf('提交') && t.querySelector('.cm-row').textContent.includes('修复：普通 Agent 的提交'); })()`), '「提交」在「改动」下面');

@@ -337,7 +337,7 @@ function refreshAll() {
 // A plain browser has no shell to ask.
 export function hostAction(op, hostID = '') {
   if (!inNativeShell()) return false;
-  if (op === 'reconnect' || op === 'connect' || op === 'upgrade') { if (hostID) cycleOf(hostID).reset(); }
+  if (op === 'reconnect' || op === 'connect') { if (hostID) cycleOf(hostID).reset(); }
   return post({ type: 'hostAction', op, hostID });
 }
 

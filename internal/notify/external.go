@@ -15,6 +15,7 @@ import (
 type ExternalSession struct {
 	Engine string
 	ID     string
+	Source string // opaque native record identity, independent of the deep link
 	CLI    string
 	Title  string
 	CWD    string
@@ -63,8 +64,7 @@ func (s *Service) externalLoop() {
 
 // PollExternalOnce is one observation of the sessions running outside Argo.
 // A session entering waiting sends agent.question through the same targets
-// as a managed Agent; its identity is the engine, the native session and
-// the status time, so a restart does not announce the same wait twice.
+// as a managed Agent. The native source and status time identify one wait.
 func (s *Service) PollExternalOnce() {
 	if s.opts.External == nil {
 		return
@@ -82,7 +82,7 @@ func (s *Service) PollExternalOnce() {
 		if !x.Live || x.Engine == "" || x.ID == "" {
 			continue
 		}
-		key := x.Engine + "\x00" + x.ID
+		key := x.Engine + "\x00" + x.ID + "\x00" + x.Source
 		p, seen := next[key]
 		// An initial native parse may still be running. Unknown state is not
 		// evidence that a previously observed question ended.
@@ -168,7 +168,9 @@ func (s *Service) externalQuestion(x ExternalSession, at time.Time) Message {
 	}
 	body += "\n请在启动它的终端里回答"
 	info := AgentInfo{WS: x.WS, WSName: x.WSName, Run: externalRun(x.Engine, x.ID), Title: name, Notify: x.Level}
-	return s.agentMessage(EventAgentQuestion, info, "等你回答", body, at)
+	msg := s.agentMessage(EventAgentQuestion, info, "等你回答", body, at)
+	msg.ID = eventIdentity(msg.ID, x.Source)
+	return msg
 }
 
 // externalRun is the same identity the page's attention list uses for a

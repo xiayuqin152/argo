@@ -1,3 +1,4 @@
+import { codePath } from './path-tokens.js';
 import { resolveTermPath } from './linkage.js';
 import { splitDest, lineFromFragment } from './file-markdown-model.js';
 
@@ -17,7 +18,7 @@ export function chatSourceFile(text, source, markdown = false) {
     if (split) value = split.path;
     else { try { value = decodeURIComponent(value); } catch { return null; } }
   }
-  const token = globalThis.loomPathTokens.codePath(value);
+  const token = codePath(value);
   if (!token || /^[a-z][\w+.-]*:/i.test(token.path) || token.path.includes('://')) return null;
   const isRelative = !token.path.startsWith('/') && !token.path.startsWith('~/');
   const path = resolveTermPath(token.path, source.cwd, source.home || '');

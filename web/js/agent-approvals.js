@@ -3,8 +3,17 @@
 import { h, bus } from './util.js';
 import { apiFor } from './api.js';
 import { activeClient, clientFor } from './host-client.js';
-import { subscribeFeed } from './events.js';
+import { subscribeFeed, unsubscribeFeed } from './events.js';
 import { toast, toastError } from './ui.js';
+
+const APPROVAL_TTL_MS = 30 * 60 * 1000;
+function normalizeApproval(item) {
+  if (!item || item.status !== 'pending') return item;
+  const now = Date.now();
+  const expMs = item.expiresAt ? Date.parse(item.expiresAt)
+    : item.createdAt ? Date.parse(item.createdAt) + APPROVAL_TTL_MS : NaN;
+  return Number.isFinite(expMs) && expMs <= now ? { ...item, status: 'expired' } : item;
+}
 
 const cards = new Map();
 const states = new Map(); // hostID -> pending cache and snapshot/event ordering
@@ -92,7 +101,7 @@ export function agentApprovalCard(hostID, item, valid) {
     body.setAttribute('aria-busy', String(!!decision.busy));
     status.textContent = decision.busy && next.status === 'pending'
       ? decision.reading ? '正在核实状态…' : '正在提交决定…'
-      : decision.uncertain ? '状态待核实' : { pending: '待确认', approved: '已确认 · 执行中', executed: '已执行', rejected: '已拒绝', failed: '执行失败' }[next.status];
+      : decision.uncertain ? '状态待核实' : { pending: '待确认', approved: '已确认 · 执行中', executed: '已执行', rejected: '已拒绝', failed: '执行失败', expired: '已过期' }[next.status];
     error.textContent = decision.error || (next.status === 'failed' ? next.error || next.result?.error || `HTTP ${next.httpStatus}` : '');
     error.hidden = !error.textContent;
     feedback.textContent = next.feedbackError || ''; feedback.hidden = !next.feedbackError;
@@ -105,6 +114,7 @@ export function agentApprovalCard(hostID, item, valid) {
 }
 
 function show(client, item, live = false, snapshot = 0) {
+  item = normalizeApproval(item);
   const hostID = client.hostID, key = keyOf(hostID, item), state = stateOf(hostID);
   let decision = state.decisions.get(item.id);
   if (!decision && item.status !== 'pending') { decision = { item }; state.decisions.set(item.id, decision); }
@@ -121,14 +131,34 @@ function show(client, item, live = false, snapshot = 0) {
   // decisions and exact readbacks take priority over an older pending list.
   if (live) state.versions.set(item.id, ++state.seq);
   if (item.status === 'pending') state.items.set(item.id, item); else state.items.delete(item.id);
+  if (state.decisions.size > 64) {
+    for (const [id, d] of state.decisions) {
+      if (state.decisions.size <= 64) break;
+      if (!d.busy && !d.uncertain && d.item?.status !== 'pending' && d.item?.status !== 'approved') {
+        state.decisions.delete(id);
+        state.versions.delete(id);
+      }
+    }
+  }
   if (!snapshot) bus.emit('agent-approval', { hostID, item, live });
   if (activeClient().hostID !== hostID) return;
-  if (cards.get(key)?.isConnected) { cards.get(key)._approvalBody.updateApproval(item); return; }
+  const shown = cards.get(key);
+  if (shown?.isConnected) {
+    const old = shown._approvalBody.dataset.status;
+    shown._approvalBody.updateApproval(item);
+    // Successful decisions stay in the conversation. A notification can
+    // retire once the user has finished reading it. Keep errors actionable.
+    if (item.feedbackError) shown._restart(60 * 60 * 1000);
+    else if (item.status !== old && (item.status === 'executed' || item.status === 'rejected' || item.status === 'expired')) shown._restart(5000);
+    return;
+  }
   cards.delete(key);
   if (item.status !== 'pending') return;
   let card;
   const body = agentApprovalCard(hostID, item, () => activeClient().hostID === hostID && card?.isConnected && cards.get(key) === card);
-  card = toast(body, 'warn', { ms: 60 * 60 * 1000 });
+  card = toast(body, 'warn', { ms: 60 * 60 * 1000, onClose: () => {
+    if (cards.get(key) === card) cards.delete(key);
+  } });
   card.classList.add('agent-approval');
   card.dataset.approval = item.id;
   card._approvalBody = body;
@@ -138,15 +168,18 @@ function show(client, item, live = false, snapshot = 0) {
 // The feed opens with each pending item, but an empty snapshot has no frames.
 // Read the same UI-only list on every (re)subscription and resolve missing
 // requests by ID. Events that arrived after the list began keep priority.
+let floatingApprovalHost = null;
+let floatingApprovalFeed = null;
+
 async function refresh(client) {
   const hostID = client.hostID;
-  if (activeClient().hostID !== hostID) return;
+  if (activeClient().hostID !== hostID && floatingApprovalHost !== hostID) return;
   const state = stateOf(hostID), seq = state.seq, request = ++state.request;
   try {
     const response = await apiFor(client).agentApprovals();
     if (request < state.applied) return;
     state.applied = request;
-    const pending = new Map((response.items || []).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
+    const pending = new Map((response.items || []).map(normalizeApproval).filter((item) => item.status === 'pending').map((item) => [item.id, item]));
     const missing = new Map([...state.items].filter(([id]) => !pending.has(id)));
     for (const [id, decision] of state.decisions) if (decision.item.status === 'approved' || decision.uncertain) missing.set(id, decision.item);
     await Promise.all([...missing].map(async ([id, item]) => {
@@ -173,15 +206,15 @@ async function refresh(client) {
     for (const [id, decision] of state.decisions) items.set(id, decision.item);
     bus.emit('agent-approval', { hostID, live: false, snapshot: request, items: [...items.values()] });
   } catch (e) {
+    if (request < state.applied) return;
     if (activeClient().hostID === hostID) toastError('读取审批卡失败：', e);
   }
 }
 
-function connect() {
-  for (const card of cards.values()) card.remove();
-  cards.clear();
-  const client = activeClient();
-  subscribeFeed('agent-approvals', '', {}, { client,
+function subscribeApprovalClient(client, { core = false } = {}) {
+  return subscribeFeed('agent-approvals', '', {}, {
+    client,
+    core,
     onState: (state) => { if (state === 'open') void refresh(client); },
     onData: (item) => {
       const decision = stateOf(client.hostID).decisions.get(item.id);
@@ -194,5 +227,46 @@ function connect() {
   });
 }
 
+function syncFloatingApprovals() {
+  const activeID = activeClient().hostID;
+  const wantHost = floatingApprovalHost && floatingApprovalHost !== activeID ? floatingApprovalHost : null;
+  if (floatingApprovalFeed && (floatingApprovalFeed.retired || floatingApprovalFeed.client?.hostID !== wantHost)) {
+    if (!floatingApprovalFeed.retired && floatingApprovalFeed.client?.hostID !== activeID) {
+      unsubscribeFeed('agent-approvals', floatingApprovalFeed);
+    }
+    floatingApprovalFeed = null;
+  }
+  if (wantHost && !floatingApprovalFeed) {
+    floatingApprovalFeed = subscribeApprovalClient(clientFor(wantHost), { core: false });
+  }
+}
+
+function connect() {
+  for (const card of cards.values()) card.remove();
+  cards.clear();
+  const client = activeClient();
+  if (floatingApprovalFeed?.client?.hostID === client.hostID) floatingApprovalFeed = null;
+  subscribeApprovalClient(client);
+  syncFloatingApprovals();
+}
+
 connect();
 bus.on('host', connect);
+bus.on('floating-terminal', (st) => {
+  floatingApprovalHost = st?.hostID || null;
+  syncFloatingApprovals();
+});
+bus.on('hosts-removed', (ids = []) => {
+  if (!Array.isArray(ids)) return;
+  for (const id of ids) {
+    states.delete(id);
+    const prefix = `${id}:`;
+    for (const [k, card] of cards) {
+      if (k.startsWith(prefix)) { card.remove(); cards.delete(k); }
+    }
+  }
+  if (ids.includes(floatingApprovalHost)) {
+    floatingApprovalHost = null;
+    syncFloatingApprovals();
+  }
+});

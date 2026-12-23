@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"loom/internal/checkpoints"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/workspace"
@@ -55,16 +57,58 @@ type deletePlan struct {
 	Token string                    `json:"token"`
 }
 
-// deletedRecord is workspace.json in a backup directory.
+// deletedRecord is workspace.json in a backup directory, pinned to the
+// directory and record file observed for one deletion/restore/purge attempt.
 type deletedRecord struct {
 	Version   int                       `json:"version"`
 	Workspace workspace.Workspace       `json:"workspace"`
 	Project   string                    `json:"project"`
 	Deleted   time.Time                 `json:"deletedAt"`
 	Data      map[string]wsdata.Summary `json:"data"`
+	dirInfo   os.FileInfo
+	fileInfo  os.FileInfo
 }
 
 const deletedRecordName = "workspace.json"
+
+func readDeletedRecord(dir string) (deletedRecord, error) {
+	var r deletedRecord
+	var err error
+	r.dirInfo, err = os.Lstat(dir)
+	if err != nil {
+		return r, err
+	}
+	if !r.dirInfo.IsDir() {
+		return r, errors.New("备份目录无效")
+	}
+	path := filepath.Join(dir, deletedRecordName)
+	r.fileInfo, err = os.Lstat(path)
+	if err != nil {
+		return r, err
+	}
+	b, err := paths.ReadIdentity(path)
+	if err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return r, err
+	}
+	if r.Version != 1 {
+		return r, fmt.Errorf("备份版本 %d 不受支持", r.Version)
+	}
+	if _, id, ok := strings.Cut(filepath.Base(dir), "Z-"); !ok || id == "" || id != r.Workspace.ID {
+		return r, errors.New("备份名与工作区 ID 不符")
+	}
+	return r, r.checkCurrent(dir)
+}
+
+func (r deletedRecord) checkCurrent(dir string) error {
+	now, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(r.dirInfo, now) || !paths.FileUnchanged(filepath.Join(dir, deletedRecordName), r.fileInfo) {
+		return fmt.Errorf("%w：工作区备份已改变", workspace.ErrConflict)
+	}
+	return nil
+}
 
 func deletedRoot() (string, error) { return paths.State("deleted-workspaces") }
 
@@ -107,7 +151,7 @@ func (s *Server) planDelete(ctx context.Context, id string) (deletePlan, error) 
 	for _, info := range terms {
 		if !info.Alive {
 			p.Ended++
-			keys = append(keys, "ended:"+info.ID)
+			keys = append(keys, "ended:"+info.ID+":"+info.Created.UTC().Format(time.RFC3339Nano))
 			continue
 		}
 		v := s.terminalViewCached(info, cache, wait)
@@ -115,7 +159,7 @@ func (s *Server) planDelete(ctx context.Context, id string) (deletePlan, error) 
 			p.Agents++
 		}
 		p.Terminals = append(p.Terminals, v)
-		keys = append(keys, "terminal:"+info.ID)
+		keys = append(keys, "terminal:"+info.ID+":"+info.Created.UTC().Format(time.RFC3339Nano))
 	}
 	ctx, cancel := context.WithTimeout(ctx, planSizeBudget)
 	defer cancel()
@@ -170,7 +214,7 @@ func (s *Server) closeTerminal(info ptyd.Info) error {
 	if err := s.PTY.Kill(info.ID); err != nil && !ptyd.NotFound(err) {
 		return err
 	}
-	s.dropSubmitLock(info.ID)
+	s.onTerminalRemoved(info.ID)
 	s.agentTerminalEnded(info, true)
 	if s.OnTerminalClosed != nil {
 		s.OnTerminalClosed(info.WS, info.ID)
@@ -209,32 +253,49 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	name := time.Now().UTC().Format("20060102T150405.000000000Z") + "-" + id
-	dir := filepath.Join(root, name)
 	rec := deletedRecord{Version: 1, Workspace: ws, Deleted: time.Now().UTC(), Data: plan.Data}
+	name := rec.Deleted.Format("20060102T150405.000000000Z") + "-" + id
+	dir := filepath.Join(root, name)
 	if p, err := s.WS.GetProject(ws.ProjectID); err == nil {
 		rec.Project = p.Name
 	}
 	if err := writeDeletedRecord(dir, rec); err != nil {
-		os.RemoveAll(dir)
 		fail(w, fmt.Errorf("写备份失败，工作区没有删除：%w", err))
+		return
+	}
+	rec, err = readDeletedRecord(dir)
+	if err != nil {
+		fail(w, err)
 		return
 	}
 	// The record goes first: a checkpoint waiting for the workspace lock
 	// re-reads it and must find it gone, not write into the backed-up state.
 	beforeWorkspaceRecordDelete(id)
+	if err := rec.checkCurrent(dir); err != nil {
+		fail(w, err)
+		return
+	}
 	if err := s.WS.Delete(id); err != nil {
-		os.RemoveAll(dir)
+		fail(w, errors.Join(err, removeRestoredRecord(dir, rec)))
+		return
+	}
+	if err := rec.checkCurrent(dir); err != nil {
 		fail(w, err)
 		return
 	}
 	for i, o := range s.WorkspaceData {
-		if err := o.BackupData(id, dir, name); err != nil {
-			err = fmt.Errorf("备份%s失败，工作区没有删除：%w", dataLabel(o.Kind()), err)
-			if uerr := s.undoBackup(ws, dir, s.WorkspaceData[:i], plan.Children); uerr != nil {
+		err := o.BackupData(id, dir, name)
+		if changed := rec.checkCurrent(dir); changed != nil {
+			fail(w, errors.Join(err, changed))
+			return
+		}
+		if err != nil {
+			if errors.Is(err, checkpoints.ErrBackupPending) {
+				i++
+			}
+			err = fmt.Errorf("备份%s失败：%w", dataLabel(o.Kind()), err)
+			if uerr := s.undoBackup(rec, dir, s.WorkspaceData[:i], plan.Children); uerr != nil {
 				err = fmt.Errorf("%v；撤回也失败（备份留在 %s）：%v", err, dir, uerr)
-			} else {
-				os.RemoveAll(dir)
 			}
 			fail(w, err)
 			return
@@ -252,13 +313,14 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	if err := removeExports(id); err != nil {
 		log.Printf("workspace %s: session exports not removed: %v", id, err)
 	}
+	s.gitCache.forget(ws.Paths()...)
 	// The terminals end last, and only those the user confirmed (BG175-03):
 	// one started while the deletion ran is not ended but named. Like one
 	// that cannot be closed, it keeps the workspace id and a restore shows
 	// it again. (After the record is gone no terminal can be created in it.)
-	planned := map[string]bool{}
+	planned := map[string]time.Time{}
 	for _, v := range plan.Terminals {
-		planned[v.ID] = true
+		planned[v.ID] = v.Created
 	}
 	terms, err := s.wsTerminals(id)
 	if err != nil {
@@ -266,17 +328,24 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, "没能列出它的终端（"+err.Error()+"）；恢复这个工作区可以重新看到它们")
 	}
 	var stuck, unplanned []string
+	if err := rec.checkCurrent(dir); err != nil {
+		fail(w, err)
+		return
+	}
+	closed := 0
 	for _, info := range terms {
 		if !info.Alive {
 			continue // ended: its output stays for a restore
 		}
-		if !planned[info.ID] {
+		if created, ok := planned[info.ID]; !ok || !created.Equal(info.Created) {
 			unplanned = append(unplanned, "「"+info.Title+"」")
 			continue
 		}
 		if cerr := s.closeTerminal(info); cerr != nil {
 			log.Printf("workspace %s: closing terminal %s: %v", id, info.ID, cerr)
 			stuck = append(stuck, "「"+info.Title+"」")
+		} else {
+			closed++
 		}
 	}
 	if len(stuck) > 0 {
@@ -289,7 +358,7 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		log.Printf("deleted workspaces: purge: %v", err)
 		warnings = append(warnings, "清理更早的工作区备份失败："+err.Error())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backup": name, "closed": len(plan.Terminals), "warnings": warnings})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backup": name, "closed": closed, "warnings": warnings})
 }
 
 // HoldDeletedWorkspace guards the checkpoints' startup sweep (C-04) for
@@ -325,67 +394,108 @@ func (s *Server) HoldDeletedWorkspace(id string) (release func(), ok bool) {
 // and the deletion.
 var beforeWorkspaceRecordDelete = func(string) {}
 
-// runningUnder counts the running terminals of a deleted workspace id.
-func (s *Server) runningUnder(id string) (int, error) {
+// Recheck after the owners finish, using the same list for the decision
+// and the cleanup. A new or still-running terminal keeps the whole backup.
+func (s *Server) purgeTerminals(dir string, rec deletedRecord, closeEnded bool) error {
+	id := rec.Workspace.ID
+	if _, err := s.WS.WorkspaceName(id); !errors.Is(err, workspace.ErrNotFound) {
+		if err == nil {
+			return workspace.ErrConflict
+		}
+		return err
+	}
 	terms, err := s.wsTerminals(id)
-	n := 0
+	if err != nil {
+		return err
+	}
 	for _, info := range terms {
 		if info.Alive {
-			n++
+			return errors.New("还有终端在运行，先恢复这个工作区关掉它们")
+		}
+		if info.Created.After(rec.Deleted) {
+			return errors.New("工作区删除后有新终端，已保留备份")
 		}
 	}
-	return n, err
-}
-
-// closeEndedTerminals ends the exited terminals a deletion kept under a
-// deleted workspace id (BG28-01). It never ends a running one (BG175-02):
-// when any still runs it ends nothing and returns their count, the caller
-// keeps the backup, and the exited ones' output stays for the restore
-// (BG191-01).
-func (s *Server) closeEndedTerminals(id string) (running int, err error) {
-	if running, err = s.runningUnder(id); err != nil || running > 0 {
-		return running, err
+	if err := rec.checkCurrent(dir); err != nil || !closeEnded {
+		return err
 	}
-	terms, err := s.wsTerminals(id)
 	for _, info := range terms {
-		if cerr := s.closeTerminal(info); cerr != nil {
-			err = errors.Join(err, cerr)
+		if err := s.closeTerminal(info); err != nil {
+			return err
 		}
 	}
-	return 0, err
+	return nil
 }
 
 // undoBackup restores the owners already backed up and the record. A failed
 // deletion also puts back the direct-child links it detached; a user-driven
 // restore does not do this, because those children kept their own records.
-func (s *Server) undoBackup(ws workspace.Workspace, dir string, done []wsdata.Owner, children []workspaceChildView) error {
+func (s *Server) undoBackup(rec deletedRecord, dir string, done []wsdata.Owner, children []workspaceChildView) error {
+	ws := rec.Workspace
 	var errs []error
 	for _, o := range done {
 		if err := o.RestoreData(ws.ID, dir); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if _, err := s.WS.Restore(ws); err != nil {
-		errs = append(errs, err)
-	} else {
-		for _, child := range children {
-			if _, err := s.WS.SetParent(child.ID, ws.ID); err != nil {
-				errs = append(errs, fmt.Errorf("恢复子工作区 %s 的父级：%w", child.Name, err))
-			}
+		if err := rec.checkCurrent(dir); err != nil {
+			return errors.Join(append(errs, err)...)
 		}
 	}
-	return errors.Join(errs...)
+	// Do not publish a live workspace with a partially restored backup.
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if _, err := s.WS.Restore(ws); err != nil {
+		return err
+	}
+	for _, child := range children {
+		if _, err := s.WS.SetParent(child.ID, ws.ID); err != nil {
+			errs = append(errs, fmt.Errorf("恢复子工作区 %s 的父级：%w", child.Name, err))
+		}
+	}
+	return errors.Join(append(errs, removeRestoredRecord(dir, rec))...)
 }
 
 func writeDeletedRecord(dir string, rec deletedRecord) error {
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, deletedRecordName), append(b, '\n'), 0600)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, deletedRecordName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
+		return err
+	}
+	return nil
+}
+
+// A restored directory should contain only workspace.json. A leftover
+// prefix or a live workspace never authorizes discarding other data.
+func removeRestoredRecord(dir string, rec deletedRecord) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 1 || entries[0].Name() != deletedRecordName {
+		return errors.New("备份中仍有未恢复的数据")
+	}
+	if err := rec.checkCurrent(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, deletedRecordName)); err != nil {
+		return err
+	}
+	return os.Remove(dir)
 }
 
 type deletedView struct {
@@ -400,9 +510,9 @@ type deletedView struct {
 	// counted among the kept ones (BG175-01, D68).
 	Error string `json:"error,omitempty"`
 	Path  string `json:"path,omitempty"`
-	// Restored is set when its workspace exists again: a leftover of a
-	// restore. A purge only removes its directory (BG175-02).
+	// A restored record can also outlive a later deletion of the same ID.
 	Restored bool `json:"restored,omitempty"`
+	record   deletedRecord
 }
 
 // restoredPrefix marks a restored backup's directory before it is removed,
@@ -420,21 +530,15 @@ func listDeleted(root string) ([]deletedView, error) {
 	}
 	out := []deletedView{}
 	for _, e := range ents {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if strings.HasPrefix(e.Name(), ".") || !e.IsDir() && !strings.Contains(e.Name(), "Z-") {
 			continue
 		}
 		v := deletedView{Name: e.Name()}
-		var rec deletedRecord
-		b, err := os.ReadFile(filepath.Join(root, e.Name(), deletedRecordName))
-		if err == nil {
-			err = json.Unmarshal(b, &rec)
-		}
-		if err == nil && rec.Version != 1 {
-			err = fmt.Errorf("备份版本 %d 不受支持", rec.Version)
-		}
+		rec, err := readDeletedRecord(filepath.Join(root, e.Name()))
 		if err != nil {
 			v.Error, v.Path = err.Error(), filepath.Join(root, e.Name())
 		} else {
+			v.record = rec
 			v.ID, v.WS, v.Project, v.Deleted, v.Data = rec.Workspace.ID, rec.Workspace.Name, rec.Project, rec.Deleted, rec.Data
 		}
 		out = append(out, v)
@@ -455,8 +559,13 @@ func (s *Server) purgeDeleted(root string) error {
 	// Directories of restored backups whose removal failed earlier.
 	if ents, err := os.ReadDir(root); err == nil {
 		for _, e := range ents {
-			if strings.HasPrefix(e.Name(), restoredPrefix) {
-				if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+			if e.IsDir() && strings.HasPrefix(e.Name(), restoredPrefix) {
+				dir := filepath.Join(root, e.Name())
+				rec, err := readDeletedRecord(dir)
+				if err == nil {
+					err = removeRestoredRecord(dir, rec)
+				}
+				if err != nil {
 					errs = append(errs, fmt.Errorf("%s：%w", e.Name(), err))
 				}
 			}
@@ -469,9 +578,7 @@ func (s *Server) purgeDeleted(root string) error {
 		case v.Error != "":
 			continue // unreadable: never purged, not counted (BG175-01)
 		case v.Restored:
-			// A leftover of a restore: its data went back with the
-			// workspace, so only the directory goes (BG175-02).
-			if err := os.RemoveAll(dir); err != nil {
+			if err := removeRestoredRecord(dir, v.record); err != nil {
 				errs = append(errs, fmt.Errorf("%s：%w", v.Name, err))
 			}
 			continue
@@ -479,53 +586,66 @@ func (s *Server) purgeDeleted(root string) error {
 		if kept++; kept <= keptDeletedWorkspaces {
 			continue
 		}
-		// Terminals still running under the deleted id (one that would not
-		// close, one opened while it was deleted) are never ended without
-		// the user: the backup stays and is reported.
-		if running, err := s.runningUnder(v.ID); err != nil || running > 0 {
-			if err == nil {
-				err = fmt.Errorf("还有 %d 个终端在运行，先恢复这个工作区关掉它们", running)
-			}
+		if err := s.purgeBackup(dir, v); err != nil {
 			errs = append(errs, fmt.Errorf("%s：%w", v.Name, err))
-			continue
-		}
-		var perr []error
-		for _, o := range s.WorkspaceData {
-			if err := o.PurgeData(v.ID, dir); err != nil {
-				perr = append(perr, fmt.Errorf("%s：%w", dataLabel(o.Kind()), err))
-			}
-		}
-		// The exited terminals go only with the rest of the backup: a purge
-		// that keeps it keeps their output (BG191-01).
-		if len(perr) == 0 {
-			if _, err := s.closeEndedTerminals(v.ID); err != nil {
-				perr = append(perr, fmt.Errorf("已结束的终端：%w", err))
-			}
-		}
-		if len(perr) == 0 {
-			if err := os.RemoveAll(dir); err != nil {
-				perr = append(perr, err)
-			}
-		}
-		if len(perr) > 0 {
-			errs = append(errs, fmt.Errorf("%s：%w", v.Name, errors.Join(perr...)))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// deletedBackups is listDeleted with Restored set for backups whose
-// workspace exists again.
-func (s *Server) deletedBackups(root string) ([]deletedView, error) {
-	list, err := listDeleted(root)
-	for i := range list {
-		if list[i].Error == "" {
-			if _, gerr := s.WS.Get(list[i].ID); gerr == nil {
-				list[i].Restored = true
-			}
+func (s *Server) purgeBackup(dir string, v deletedView) error {
+	if err := s.purgeTerminals(dir, v.record, false); err != nil {
+		return err
+	}
+	for _, o := range s.WorkspaceData {
+		if err := o.PurgeData(v.ID, dir); err != nil {
+			return fmt.Errorf("%s：%w", dataLabel(o.Kind()), err)
+		}
+		if err := v.record.checkCurrent(dir); err != nil {
+			return err
 		}
 	}
-	return list, err
+	// Keep the exited terminals' output when owner cleanup failed.
+	if err := s.purgeTerminals(dir, v.record, true); err != nil {
+		return err
+	}
+	if err := v.record.checkCurrent(dir); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// Only the newest deletion of a missing workspace can own its terminals
+// and data. An unreadable newer record still reserves the ID in its name.
+func (s *Server) deletedBackups(root string) ([]deletedView, error) {
+	list, err := listDeleted(root)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{} // whether the newest record was readable
+	for i := range list {
+		v := &list[i]
+		if v.Error != "" {
+			_, id, _ := strings.Cut(v.Name, "Z-")
+			seen[id] = false
+			continue
+		}
+		if readable, exists := seen[v.ID]; exists {
+			if readable {
+				v.Restored = true
+			} else {
+				v.Error, v.Path = "同一工作区有更新的备份无法读取", filepath.Join(root, v.Name)
+			}
+			continue
+		}
+		seen[v.ID] = true
+		_, err := s.WS.WorkspaceName(v.ID)
+		if err != nil && !errors.Is(err, workspace.ErrNotFound) {
+			return nil, err
+		}
+		v.Restored = err == nil
+	}
+	return list, nil
 }
 
 func (s *Server) listDeletedHandler(w http.ResponseWriter, r *http.Request) {
@@ -556,31 +676,32 @@ func (s *Server) restoreDeleted(w http.ResponseWriter, r *http.Request) {
 	}
 	s.wsDeleteMu.Lock()
 	defer s.wsDeleteMu.Unlock()
-	dir := filepath.Join(root, name)
-	var rec deletedRecord
-	b, err := os.ReadFile(filepath.Join(dir, deletedRecordName))
-	if errors.Is(err, os.ErrNotExist) {
+	list, err := s.deletedBackups(root)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	i := slices.IndexFunc(list, func(v deletedView) bool { return v.Name == name })
+	if i < 0 {
 		writeError(w, http.StatusNotFound, errors.New("备份不存在"))
 		return
 	}
-	if err == nil {
-		err = json.Unmarshal(b, &rec)
-	}
-	if err == nil && rec.Version != 1 {
-		err = fmt.Errorf("备份版本 %d 不受支持", rec.Version)
-	}
-	if err != nil {
-		fail(w, fmt.Errorf("读取备份失败：%w", err))
+	v := list[i]
+	if v.Error != "" {
+		writeError(w, http.StatusConflict, fmt.Errorf("读取备份失败：%s", v.Error))
 		return
 	}
-	id := rec.Workspace.ID
-	if _, err := s.WS.Get(id); err == nil {
-		writeError(w, http.StatusConflict, errors.New("这个工作区已经存在"))
+	if v.Restored {
+		writeError(w, http.StatusConflict, errors.New("这份备份已经恢复过"))
 		return
 	}
+	dir, id, rec := filepath.Join(root, name), v.ID, v.record
 	redo := func(done []wsdata.Owner) error {
 		var errs []error
 		for _, o := range done {
+			if err := rec.checkCurrent(dir); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
 			if err := o.BackupData(id, dir, name); err != nil {
 				errs = append(errs, err)
 			}
@@ -588,6 +709,10 @@ func (s *Server) restoreDeleted(w http.ResponseWriter, r *http.Request) {
 		return errors.Join(errs...)
 	}
 	for i, o := range s.WorkspaceData {
+		if err := rec.checkCurrent(dir); err != nil {
+			fail(w, err)
+			return
+		}
 		if err := o.RestoreData(id, dir); err != nil {
 			err = fmt.Errorf("恢复%s失败：%w", dataLabel(o.Kind()), err)
 			if uerr := redo(s.WorkspaceData[:i]); uerr != nil {
@@ -596,6 +721,10 @@ func (s *Server) restoreDeleted(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
+	}
+	if err := rec.checkCurrent(dir); err != nil {
+		fail(w, err)
+		return
 	}
 	ws, err := s.WS.Restore(rec.Workspace)
 	if err != nil {
@@ -609,9 +738,11 @@ func (s *Server) restoreDeleted(w http.ResponseWriter, r *http.Request) {
 	// next purge retries it (BG175-02).
 	warnings := []string{}
 	gone := filepath.Join(root, restoredPrefix+name)
-	err = os.Rename(dir, gone)
+	if err = rec.checkCurrent(dir); err == nil {
+		err = paths.RenameNoReplace(dir, gone)
+	}
 	if err == nil {
-		err = os.RemoveAll(gone)
+		err = removeRestoredRecord(gone, rec)
 	}
 	if err != nil {
 		log.Printf("deleted workspaces: remove restored backup %s: %v", dir, err)

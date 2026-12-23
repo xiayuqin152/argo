@@ -63,6 +63,7 @@ enum MacCapOnboarding {
 
     private static func teardown(closing: NSWindow) {
         guard closing === window else { return }
+        UserDefaults.standard.set(true, forKey: doneKey)
         model?.stop()
         model = nil
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }

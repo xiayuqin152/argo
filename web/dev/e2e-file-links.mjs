@@ -1,19 +1,15 @@
 import { createProjectFixture } from './project-fixture.mjs';
-// Real terminal xterm link -> page bridge -> loomd VS Code bridge, with a fake
-// local extension host and fake Agent CLI. No user's services or browsers are used.
+// Real xterm links, a private server, a native file reader and an isolated Agent fixture.
 //   node web/dev/e2e-file-links.mjs [--loomd <path>]
-// LOOM_VSCODE_TARBALL=/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz is
-// installed into this run's private XDG data dir (never the user's install).
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { runMarker, trackTestEnv, installVSCode, loomdBinary } from './e2e-args.mjs';
+import { runMarker, trackTestEnv, loomdBinary } from './e2e-args.mjs';
 import { safePath } from './safe-path.mjs';
 
 const binary = loomdBinary(process.argv.slice(2));
@@ -32,10 +28,9 @@ env.PATH = safePath(fakebin);
 const config = path.join(env.XDG_CONFIG_HOME, 'loom'); await fs.mkdir(config);
 await fs.writeFile(path.join(config, 'config.json'), JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, ext: false,
   profiles: [{ name: 'PathFake', engine: 'claude', command: 'loom-path-fake' }] }));
-installVSCode(binary, env);
 
-let daemon, chrome, page, ptydPID, api, fakeVS;
-const terminals = [], peers = [], opened = [], logs = [];
+let daemon, chrome, page, ptydPID, api;
+const terminals = [], peers = [], logs = [];
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(label, fn, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -43,7 +38,7 @@ async function until(label, fn, timeout = 15000) {
   throw new Error('Timed out: ' + label);
 }
 const ev = (js) => page.evaluate(js);
-const waitDOM = (js) => until(js, () => ev(js));
+const waitDOM = (js) => until(js, () => ev(`!!(${js})`));
 async function click(selector) {
   const point = await ev(`(() => { const e=${selector}; e.scrollIntoView({block:'center'}); const b=e.getBoundingClientRect(); return {x:b.x+b.width/2,y:b.y+b.height/2}; })()`);
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
@@ -73,8 +68,6 @@ try {
       ptydPID = JSON.parse(buffer.subarray(5, 5 + buffer.readUInt32BE(1))).pid; socket.end(); resolve();
     } });
   });
-  fakeVS = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end('<!doctype html><p>Isolated fake VS Code extension host</p>'); });
-  await new Promise((r) => fakeVS.listen(path.join(state, 'vscode/server.sock'), r));
   const rootA = path.join(env.HOME, 'a'), rootB = path.join(env.HOME, 'b');
   await fs.mkdir(rootA, { recursive: true }); await fs.mkdir(rootB, { recursive: true });
   const cwd = path.join(rootA, 'sub');
@@ -97,26 +90,6 @@ try {
   await fs.writeFile(csv, '组,CTR,备注\r\nB,1.05%,"含,逗号"\r\nA,1.35%,"跨\n行"\r\n');
   await fs.writeFile(log, Array.from({ length: 2500 }, (_, i) => `2026-11-06 第 ${i + 1} 行 INFO 日志`).join('\n') + '\n');
   const ws = await createProjectFixture((p,b,m)=>api(p,m,b), 'path acceptance', [rootA, rootB]);
-  const connections = new Map();
-  async function connectVisible(ctx) {
-    const workspaceFile = await until('actual visible iframe scope', () => ev(`(() => {
-      const f=[...document.querySelectorAll('.code-frame')].find(f=>!f.hidden&&f.dataset.ctx===${JSON.stringify(ctx)});
-      const src=f?.querySelector('iframe')?.src;return src&&new URL(src).searchParams.get('workspace');
-    })()`));
-    if (!connections.has(workspaceFile)) {
-      const folders = JSON.parse(await fs.readFile(workspaceFile, 'utf8')).folders.map((f) => f.path);
-      const root = folders.join(','); assert.ok(folders.length === 1 ? [rootA, rootB].includes(root) : ctx.startsWith('task:'), 'only a task window has several folders');
-      const peer = net.connect(path.join(state, 'vscode/bridge.sock')); peers.push(peer); await once(peer, 'connect');
-      let buffer = ''; peer.setEncoding('utf8'); peer.on('data', (b) => { buffer += b; let i; while ((i = buffer.indexOf('\n')) >= 0) {
-        const msg = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
-        if (msg.type === 'open') opened.push({ root, ...msg });
-        if (msg.id) peer.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
-      } });
-      peer.write(JSON.stringify({ type: 'hello', workspaceFile, folders }) + '\n');
-      connections.set(workspaceFile, peer);
-    }
-    await until('visible frame server connection id', () => ev(`pathBridge.expectedWindowID(${JSON.stringify(ctx)})`));
-  }
   const lead = await api('/api/agents', 'POST', { ws: ws.id, cwd, context: 'root:' + rootA, profile: 'PathFake' }); terminals.push(lead);
   const other = await api('/api/agents', 'POST', { ws: ws.id, cwd: rootB, context: 'root:' + rootB, profile: 'PathFake' }); terminals.push(other);
   chrome = await launchChrome(['--headless=new', '--window-size=1440,1000'], env); page = await connectPage(chrome.port);
@@ -124,25 +97,19 @@ try {
   page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error') logs.push(p.args.map((a) => a.value || a.description).join(' ')); });
   await page.send('Runtime.enable'); await page.send('Page.enable'); await page.send('Page.navigate', { url: url + '/?t=' + token });
   await waitDOM('document.documentElement?.dataset.ready === "1"');
-  await ev("(async()=>{window.pathBridge=await import('/js/vsbridge.js');window.pathBus=(await import('/js/util.js')).bus})()");
-  // The right panel opens on 「文件」 by default (Argo's own tree and tabs); this suite drives the VS Code bridge, so it asks for the editor panel.
-  await ev("(async()=>{const f=await import('/js/file-explorer.js'); f.setRightPanel('editor');})()");
-  await ev(`__loom.switchContext(${JSON.stringify('root:' + rootB)});pathBus.emit('editor-show',{ctx:${JSON.stringify('root:' + rootB)},root:${JSON.stringify(rootB)}});__loom.term.focusTerminal(${JSON.stringify(other.id)})`);
-  await connectVisible('root:' + rootB);
+  await ev(`__loom.switchContext(${JSON.stringify('root:' + rootB)});__loom.term.focusTerminal(${JSON.stringify(other.id)})`);
   // Actual xterm link provider, fed a line in its own rendered buffer.
   await ev(`__loom.agents.closeDrawer(); __loom.switchContext(${JSON.stringify('root:' + rootA)}); window.pane=__loom.term.paneOf(${JSON.stringify(lead.id)}); void 0`);
-  assert.equal(await ev('__loom.code.source()?.context'), 'root:' + rootB, 'switching the left terminal context retains the independently selected editor tab');
   await ev(`new Promise(r=>pane.term.write('\\r\\n'+${JSON.stringify('`' + png + '` ' + pdf + ' ' + source.replace('中文 file.js', 'plain.js') + ':9:4' + '\r\n' + [html, md, xlsx, csv, log, json, bin + ':2'].join(' '))}+'\\r\\n',r))`);
   await fs.writeFile(path.join(cwd, 'src/plain.js'), Array.from({ length: 30 }, (_, i) => `// line ${i + 1}`).join('\n') + '\n');
   await ev(`window.links=[]; (async()=>{const b=pane.term.buffer.active;for(let y=1;y<=b.length;y++)links.push(...await pane.linksOf(y));})() `);
   assert.ok(await ev(`links.some(l=>l.text.includes(${JSON.stringify(pdf)}))`));
   // FT3-02: a plain click opens the file menu (like a URL link); ⌘/Ctrl+click stays the default action.
   const menuItems = () => ev(`[...document.querySelectorAll('[role=menu] [role=menuitem]')].map((x) => x.textContent.trim())`);
-  // ⌘/Ctrl+click is the default action: the file opens read-only in an Argo tab (U23), whatever its kind;
-  // VS Code is one menu entry away (the bridge below is what 「在 VS Code 中打开」 drives).
+  // A keyboard modifier opens a preview. The menu can also keep a document.
   const filePane = (p) => `[...document.querySelectorAll('.file-view-pane')].find((e) => e.dataset.file === ${JSON.stringify(p)})`;
   const ctrlClick = (p) => ev(`links.find(l=>l.text===${JSON.stringify(p)}).activate(new MouseEvent('click',{ctrlKey:true,metaKey:true}))`);
-  const closeFile = async (p) => { await ev(`__loom.term.closePane(${JSON.stringify(`file:${ws.id}@${p}`)}, { ask: false })`); await waitDOM(`!${filePane(p)}`); };
+  const closeFile = async (p) => { await ev(`__loom.term.closePane(${filePane(p)}.closest('.file-group').dataset.pane, { ask: false })`); await waitDOM(`!${filePane(p)}`); };
   const openFile = async (p, ready) => { await ctrlClick(p); await waitDOM(`!!${filePane(p)} && (${ready})`); };
   const viaMenu = async (p, label) => {
     await until('no menu left open', () => ev(`!document.querySelector('[role=menu]')`));
@@ -153,8 +120,10 @@ try {
   await ev(`pane.focus(); links.find(l=>l.text===${JSON.stringify(pdf)}).activate(new MouseEvent('click',{clientX:200,clientY:200}))`);
   assert.equal(await ev('!!document.querySelector(".artifact-frame")'), false, 'a plain click does not preview');
   const items = await until('file menu', async () => { const m = await menuItems(); return m.length ? m : false; });
-  assert.deepEqual(items.map((x) => x.replace(/(Ctrl|⌘)\+点击$/, '')), ['在 Argo 标签页打开', '预览', '在 VS Code 中打开', '下载', '在所在目录新建终端', '复制路径', '复制相对路径'], 'file menu: ' + items.join('|'));
+  assert.deepEqual(items.map((x) => x.replace(/(Ctrl|⌘)\+点击$/, '')), ['打开文件', '打开并保留', '在文件树中定位', '下载', '在所在目录新建终端', '复制路径', '复制相对路径'], 'file menu: ' + items.join('|'));
+  await until('file menu receives keyboard focus', () => ev(`!!document.activeElement?.closest('[role=menu]')`));
   await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
   await until('menu closed, keys back in the terminal', () => ev(`!document.querySelector('[role=menu]') && document.activeElement === pane.term.textarea`));
   // 复制相对路径 is relative to the deepest workspace root.
   await ev(`window.__copied=null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (s) => { window.__copied = s; } } }); links.find(l=>l.text===${JSON.stringify(pdf)}).activate(new MouseEvent('click',{clientX:200,clientY:200}))`);
@@ -187,18 +156,18 @@ try {
   const zip = await until('browser zip', async () => { try { const b = await fs.readFile(path.join(downloads, '报告 [1].zip')); return b.subarray(-22, -18).equals(Buffer.from('PK\x05\x06', 'latin1')) && b; } catch { return false; } });
   assert.ok(zip.includes(Buffer.from('报告 [1]/a.txt')) && !zip.includes(Buffer.from('escape.txt')) && !zip.includes(Buffer.from('secret')), 'zip entries');
   await waitDOM(`document.querySelector('.toasts')?.textContent.includes('正在下载 报告 [1].zip：1 个文件；跳过 3 项')`);
-  // FT3-04: a csv, a log and a JSON file are plain read-only text in their Argo tab (the whole file when it is small).
-  const lineTexts = (p) => ev(`[...${filePane(p)}.querySelectorAll('.file-line code')].map((c) => c.textContent)`);
-  await openFile(csv, `${filePane(csv)}.querySelector('.file-line')`);
-  assert.deepEqual((await lineTexts(csv)).slice(0, 2).map((t) => t.replace(/\r$/, '')), ['组,CTR,备注', 'B,1.05%,"含,逗号"'], 'csv rows stay as written');
+  // CodeMirror only mounts visible lines. Verify the full document, including offscreen log rows.
+  const lineTexts = () => ev(`__loom.term.focusedPane().activeDocument.code.view.state.doc.toString().replace(/\\n$/, '').split('\\n')`);
+  await openFile(csv, `${filePane(csv)}.querySelector('.cm-content')`);
+  assert.deepEqual((await lineTexts()).slice(0, 2).map((t) => t.replace(/\r$/, '')), ['组,CTR,备注', 'B,1.05%,"含,逗号"'], 'csv rows stay as written');
   await closeFile(csv);
-  await openFile(log, `${filePane(log)}.querySelectorAll('.file-line').length === 2500`);
-  const logLines = await lineTexts(log);
+  await openFile(log, `${filePane(log)}.querySelector('.cm-content')`);
+  const logLines = await lineTexts();
   assert.deepEqual([logLines.length, logLines[0], logLines.at(-1)], [2500, '2026-11-06 第 1 行 INFO 日志', '2026-11-06 第 2500 行 INFO 日志'], 'the whole small log is shown');
   assert.equal(await ev(`${filePane(log)}.querySelector('.file-status').textContent`), '', 'a complete file has no 「显示文件开头部分」 note');
   await closeFile(log);
-  await openFile(json, `${filePane(json)}.querySelector('.file-line')`);
-  assert.equal(JSON.parse((await lineTexts(json))[0]).data.ads[0].style_id, 7, 'JSON shows its source text');
+  await openFile(json, `${filePane(json)}.querySelector('.cm-content')`);
+  assert.equal(JSON.parse((await lineTexts())[0]).data.ads[0].style_id, 7, 'JSON shows its source text');
   await closeFile(json);
   // FT31-02: hovering a path with a line shows the lines around it, with 打开.
   const plainLine = path.join(cwd, 'src/plain.js') + ':9:4';
@@ -227,9 +196,9 @@ try {
   await ev(`links.find((x) => x.text === '2026-11-03T17:45:00Z').leave()`);
   assert.equal(await ev('pane.host.title'), '');
   // FT3-01 routes outside the Mac client: every local file opens in an Argo
-  // tab; Markdown and previewable files say 预览, the rest say 在 Argo 标签页打开.
+  // tab; Markdown and previewable files say 预览, the rest say 打开文件.
   const hover = (p) => ev(`(links.find(l=>l.text===${JSON.stringify(p)}).hover(new MouseEvent('mousemove')), pane.host.title)`);
-  assert.match(await hover(md), /点击预览 /); assert.match(await hover(html), /点击在 Argo 标签页打开 /); assert.match(await hover(xlsx), /点击在 Argo 标签页打开 /);
+  assert.match(await hover(md), /点击预览 /); assert.match(await hover(html), /点击打开文件 /); assert.match(await hover(xlsx), /点击打开文件 /);
   // ⌘/Ctrl+click opens an Argo tab for every kind. The Markdown editor opens
   // source first; its explicit preview still renders the original heading.
   await openFile(md, `${filePane(md)}.querySelector('.file-source-input')`);
@@ -237,29 +206,30 @@ try {
   await waitDOM(`${filePane(md)}.querySelector('article.file-markdown .fmd-h1')?.textContent === 'notes'`);
   await closeFile(md);
   await openFile(html, `${filePane(html)}.querySelector('iframe.file-html')`); await closeFile(html);
-  await openFile(xlsx, `${filePane(xlsx)}.querySelector('.file-empty, .file-line')`); await closeFile(xlsx);
-  // 「在 VS Code 中打开」 is the explicit editor route, with the same bridge messages as before.
+  await openFile(xlsx, `${filePane(xlsx)}.querySelector('.file-empty, .file-line, .cm-content')`); await closeFile(xlsx);
   const plain = path.join(cwd, 'src/plain.js');
   await ev(`window.savedLink = links.find(l=>l.text===${JSON.stringify(plain + ':9:4')}); void 0`);
-  await viaMenu(plain + ':9:4', '在 VS Code 中打开');
-  // The explicit link shows root A's retained editor tab; that window becomes
-  // visible only now, so its extension connection has to come online before
-  // the queued open can be delivered.
-  await connectVisible('root:' + rootA);
-  await until('terminal code route', () => opened.some((m) => m.path === plain && m.root === rootA && m.line === 9 && m.column === 4));
-  assert.equal(await ev('__loom.code.source()?.context'), 'root:' + rootA, 'the explicit terminal file link activates its matching retained editor tab');
-  await viaMenu(md, '在 VS Code 中打开');
-  await until('markdown editor route', () => opened.some((m) => m.path === md));
-  await viaMenu(xlsx, '在 VS Code 中打开');
-  await until('office editor route outside the Mac client', () => opened.some((m) => m.path === xlsx && !m.markdown));
+  await viaMenu(plain + ':9:4', '打开并保留');
+  const position = (file, ctx, line, column) => `(() => {
+    const reader = __loom.term.focusedPane(), at = reader?.activeDocument?.code?.location();
+    return reader?.ctx === ${JSON.stringify(ctx)} && at?.path === ${JSON.stringify(file)}
+      && at.line === ${line} && at.column === ${column};
+  })()`;
+  await waitDOM(position(plain, 'root:' + rootA, 9, 4));
+  await viaMenu(md, '打开文件');
+  await waitDOM(`!!${filePane(md)}?.querySelector('.file-source-input')`);
+  await viaMenu(xlsx, '打开文件');
+  await waitDOM(`!!${filePane(xlsx)} && !${filePane(md)} && !!${filePane(plain)}`);
+  await closeFile(xlsx);
+  assert.equal(await ev(`!!${filePane(plain)}`), false, 'closing the reader also closes its pinned source');
   // In the Mac client the link opens the same Argo tab (no Quick Look round trip to the shell); the hover still
   // names the route, and a file over 20 MiB stays a link that reads as code.
   await ev(`window.__posts=[]; window.webkit={messageHandlers:{loom:{postMessage:(m)=>{__posts.push(m); if (m.type==='artifact') setTimeout(()=>dispatchEvent(new CustomEvent('loom:artifact-result',{detail:{id:m.id,ok:true}})))}}}}; void 0`);
   await ev(`new Promise(r=>pane.term.write('\\r\\n'+${JSON.stringify([html2, xlsx2, big].join(' '))}+'\\r\\n',r))`);
   await ev(`window.links=[]; (async()=>{const b=pane.term.buffer.active;for(let y=1;y<=b.length;y++)links.push(...await pane.linksOf(y));})() `);
   await until('Mac client links', () => ev(`[${JSON.stringify(html2)},${JSON.stringify(xlsx2)},${JSON.stringify(big)}].every(p=>links.some(l=>l.text===p))`));
-  assert.match(await hover(html2), /点击预览 /); assert.match(await hover(xlsx2), /点击预览 /); assert.match(await hover(big), /点击在 Argo 标签页打开 /);
-  for (const p of [html2, xlsx2]) { await openFile(p, `${filePane(p)}.querySelector('iframe.file-html, .file-empty, .file-line')`); await closeFile(p); }
+  assert.match(await hover(html2), /点击预览 /); assert.match(await hover(xlsx2), /点击预览 /); assert.match(await hover(big), /点击打开文件 /);
+  for (const p of [html2, xlsx2]) { await openFile(p, `${filePane(p)}.querySelector('iframe.file-html, .file-empty, .file-line, .cm-content')`); await closeFile(p); }
   assert.ok(await ev(`!__posts.some((m) => m.type === 'artifact')`), 'the Mac shell is not asked to preview: the file opens in its Argo tab');
   // FT3-02 in the Mac client: 下载到 Mac goes to the shell with this window's file identity;
   // a shell without the capability is asked to upgrade, nothing is posted.
@@ -326,8 +296,7 @@ try {
   assert.ok(agentHere.agent, 'the Agent starts in that directory: ' + JSON.stringify(agentHere));
   await pick(linkAt(pdf), '在所在目录新建终端');
   const atFile = await newAt(cwd); terminals.push(atFile); known.add(atFile.id);
-  // WF-11: a task terminal's file link, sent to VS Code, opens in the task's multi-root editor
-  // (cross-repo search keeps every task folder), never a new one-repo tab.
+  // A file opened from a multi-root task stays in that task.
   const repos = [path.join(env.HOME, 'repo-x'), path.join(env.HOME, 'repo-y')];
   for (const directory of repos) {
     await fs.mkdir(directory); await fs.writeFile(path.join(directory, 'x.go'), 'package x\n'.repeat(20));
@@ -347,23 +316,19 @@ try {
   await ev(`new Promise(r=>pane.term.write('\\r\\n'+${JSON.stringify(taskFile + ':7:2')}+'\\r\\n',r))`);
   await ev(`window.links=[]; (async()=>{const b=pane.term.buffer.active;for(let y=1;y<=b.length;y++)links.push(...await pane.linksOf(y));})() `);
   await until('task file link', () => ev(`links.some(l=>l.text===${JSON.stringify(taskFile + ':7:2')})`));
-  await viaMenu(taskFile + ':7:2', '在 VS Code 中打开');
-  await connectVisible(taskContext);
-  await until('task link opened in the multi-root window', () => opened.some((m) => m.path === taskFile && m.root === [...taskRoots].sort().join(',') && m.line === 7 && m.column === 2));
-  const taskSource = await ev('__loom.code.source()');
-  assert.equal(taskSource.context, taskContext, 'the task link activates the task editor');
-  assert.deepEqual([...taskSource.folders].sort(), [...taskRoots].sort(), 'the task editor keeps every task folder');
-  assert.equal(await ev(`__loom.app.ui.editorTabs.tabs.filter(t=>t.roots.length===1&&t.roots[0]===${JSON.stringify(taskRoots[0])}).length`), 0, 'no single-repo tab was opened for the task file');
+  await viaMenu(taskFile + ':7:2', '打开文件');
+  await waitDOM(position(taskFile, taskContext, 7, 2));
+  const taskDocs = await ev(`__loom.term.allPanes().filter(p => p.kind === 'file' && p.files.has(${JSON.stringify(taskFile)})).map(p => p.ctx)`);
+  assert.deepEqual(taskDocs, [taskContext]);
   const secondWS = await createProjectFixture((p,b,m)=>api(p,m,b), 'another workspace', [rootB]);
   await ev(`__loom.switchWorkspace(${JSON.stringify(secondWS.id)})`);
-  const count = opened.length; await ev('savedLink.activate(new MouseEvent("click",{ctrlKey:true,metaKey:true}))');
+  await ev('savedLink.activate(new MouseEvent("click",{ctrlKey:true,metaKey:true}))');
   await waitDOM('document.querySelector(".toasts")?.textContent.includes("来源工作区或上下文已关闭")');
-  assert.equal(opened.length, count, 'a stale source cannot open in another workspace');
+  assert.equal(await ev(`document.querySelectorAll('.file-group').length`), 0, 'a stale source cannot open in another workspace');
   assert.deepEqual(errors, []);
-  console.log('PASS terminal real xterm link provider: ⌘/Ctrl+click opens an Argo file tab (code/image/PDF/HTML/Markdown/Office/csv/log/JSON), the file menu offers the Argo tab, VS Code (editor bridge), download (browser and Mac), terminal/Agent here, copy; code peek; stale workspace rejected; no page exceptions');
+  console.log('PASS xterm links, file previews, pinning, task navigation, downloads, code peek and stale workspace handling');
 } catch (error) {
   console.error(logs.join('').slice(-5000));
-  console.error('Bridge opens:', JSON.stringify(opened));
   if (page) console.error(await ev('document.body.innerText').catch(() => 'page unavailable'));
   throw error;
 } finally {
@@ -375,6 +340,5 @@ try {
   }
   if (daemon) { const ended = daemon.exitCode !== null || daemon.signalCode !== null ? Promise.resolve() : once(daemon, 'exit'); try { process.kill(-daemon.pid, 'SIGKILL'); } catch { /* exited */ } await ended; }
   for (const peer of peers) peer.destroy();
-  if (fakeVS) await new Promise((r) => fakeVS.close(r));
   await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

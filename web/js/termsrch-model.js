@@ -1,6 +1,7 @@
 // Pure model for terminal search (docs/api.md 「终端」). No DOM, no API: the
 // search bar state machine, result grouping, matching and buffer lookup are
 // unit-tested in web/dev/test/termsrch.test.mjs.
+import { localSearchHint } from './dependency-error.js';
 import { lineSpan } from '../vendor/xterm/deferred-reflow.mjs';
 
 export const MAX_RESULTS = 100;
@@ -389,7 +390,7 @@ export function convoGroups(result, name = () => '') {
 // marks a failure (red); a missing ripgrep or a busy search is a hint.
 export function convoNotice(err) {
   if (!err) return null;
-  if (err.body?.dependency === 'rg') return { text: 'Agent 对话需要 ripgrep（rg）才能搜索，可在「历史会话」里安装', error: false };
+  if (err.body?.dependency === 'rg') return { text: err.body.installation?.managed === false ? localSearchHint : 'Agent 对话需要 ripgrep（rg）才能搜索，可在「历史会话」里安装', error: false };
   if (err.status === 429) return { text: '正在进行的会话搜索过多，Agent 对话这次没有搜索', error: false };
   return { text: 'Agent 对话搜索失败：' + (err.message || '未知错误'), error: true };
 }

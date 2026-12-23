@@ -237,6 +237,24 @@ func validateTaskReport(r *TaskReport) error {
 	return nil
 }
 
+// A process failure takes precedence in taskOutcome, but must not hide a
+// protocol error or a blocking message when deciding whether to run again.
+func taskProtocolStop(t TaskMeta) string {
+	c := t.Coordination
+	if c == nil {
+		return ""
+	}
+	if c.Error != "" {
+		return OutcomeProtocolError
+	}
+	for _, m := range c.Messages {
+		if m.Source.Retry == t.Attempts && (m.Kind == "question" || m.Kind == "blocked") {
+			return OutcomeBlocked
+		}
+	}
+	return ""
+}
+
 func taskOutcome(t TaskMeta) string {
 	if t.Status == TaskCancelled {
 		return OutcomeCancelled
@@ -251,38 +269,34 @@ func taskOutcome(t TaskMeta) string {
 	if t.BlockedReason != "" {
 		return OutcomeBlocked
 	}
-	c := t.Coordination
-	if c != nil && c.Error != "" {
-		return OutcomeProtocolError
-	}
-	if pendingTaskQuestion(t) != nil {
-		return OutcomeBlocked
-	}
-	if c != nil {
-		for _, m := range c.Messages {
-			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
-				return OutcomeBlocked
-			}
-		}
+	if stop := taskProtocolStop(t); stop != "" {
+		return stop
 	}
 	if !t.Ended() {
 		return OutcomeRunning
 	}
-	if c == nil || !c.NativeComplete || t.Report == nil {
+	if t.Coordination == nil || !t.Coordination.NativeComplete || t.Report == nil {
 		return OutcomeUnreported
 	}
 	if t.Report.Status == "blocked" {
 		return OutcomeBlocked
 	}
-	if t.Report.Status != "done" || len(t.Report.Blockers) > 0 || len(t.Report.Verified) == 0 {
+	if !t.Report.verifiedDone() {
 		return OutcomePartial
 	}
-	for _, v := range t.Report.Verified {
+	return OutcomeReportedDone
+}
+
+func (r *TaskReport) verifiedDone() bool {
+	if r.Status != "done" || len(r.Blockers) > 0 || len(r.Verified) == 0 {
+		return false
+	}
+	for _, v := range r.Verified {
 		if !v.OK {
-			return OutcomePartial
+			return false
 		}
 	}
-	return OutcomeReportedDone
+	return true
 }
 
 func pendingTaskQuestion(t TaskMeta) *TaskMessage {
@@ -411,18 +425,81 @@ func appendTaskMessage(t *TaskMeta, frame TaskFrame, source TaskSource) {
 	}
 }
 
-func taskRunMatches(t TaskMeta, run string) error {
-	if t.Run != run {
-		if t.Run == "" || run == "" {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
-		runs, err := TeamRuns(run)
+func sameTaskTeam(run, target string) (bool, error) {
+	if run == target || run == "" || target == "" {
+		return run == target, nil
+	}
+	runs, err := TeamRuns(run)
+	return runs[target], err
+}
+
+// taskTeamAuth holds the calling process's kernel-backed team identity
+// resolved once before acquiring any queue, task, worktree, or race lock.
+// Unaffiliated callers (user terminals and loomd serve HTTP handlers) have
+// scoped=false and bypass team scoping.
+type taskTeamAuth struct {
+	run        string
+	scoped     bool
+	teamLoaded bool
+	team       map[string]bool
+}
+
+func callerTaskTeamAuth() (taskTeamAuth, error) {
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return taskTeamAuth{}, err
+	}
+	return taskTeamAuth{run: run, scoped: scoped}, nil
+}
+
+func (a *taskTeamAuth) authorizeRun(kind, id, targetRun string) error {
+	if a == nil || !a.scoped {
+		return nil
+	}
+	if a.run == targetRun {
+		return nil
+	}
+	if a.run == "" || targetRun == "" {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+	}
+	if !a.teamLoaded {
+		runs, err := TeamRuns(a.run)
 		if err != nil {
 			return err
 		}
-		if !runs[t.Run] {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
+		a.team = runs
+		a.teamLoaded = true
+	}
+	if !a.team[targetRun] {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+	}
+	return nil
+}
+
+// authorizeTaskReadOnly reads id without migrating or converging it and
+// verifies team membership when a.scoped is true. When unscoped, it returns
+// without reading so callers keep their exact missing-target error paths.
+func (a *taskTeamAuth) authorizeTaskReadOnly(id string) (TaskMeta, error) {
+	if a == nil || !a.scoped {
+		return TaskMeta{}, nil
+	}
+	target, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if err := a.authorizeRun("task", id, target.Run); err != nil {
+		return TaskMeta{}, err
+	}
+	return target, nil
+}
+
+func taskRunMatches(t TaskMeta, run string) error {
+	ok, err := sameTaskTeam(run, t.Run)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
 	}
 	return nil
 }
@@ -430,11 +507,27 @@ func taskRunMatches(t TaskMeta, run string) error {
 // AckTask confirms collection of a message identity, never acceptance of work.
 // Embedding execution identity in through prevents cross-task numeric cursors.
 func AckTask(id, through, run string) (TaskMeta, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	verified, err := TaskRunIdentity(os.Getpid(), run, "")
 	if err != nil {
 		return TaskMeta{}, err
 	}
 	run = verified
+	if cap.restricted() {
+		preTarget, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		if err := taskRunMatches(preTarget, run); err != nil {
+			return TaskMeta{}, err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", preTarget); err != nil {
+			return TaskMeta{}, err
+		}
+	}
 	var result TaskMeta
 	err = withTaskLock(id, func() error {
 		t, err := ReadTask(id)
@@ -442,6 +535,9 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 			return err
 		}
 		if err := taskRunMatches(t, run); err != nil {
+			return err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", t); err != nil {
 			return err
 		}
 		if t.ProtocolVersion != TaskProtocolVersion || t.Coordination == nil {
@@ -501,6 +597,27 @@ type TaskEvents struct {
 }
 
 func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, error) {
+	// An ID selects an execution, never the caller's identity. Authorize
+	// before RefreshTaskContext can converge a foreign execution.
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return TaskEvents{}, err
+	}
+	var targetRun string
+	if scoped {
+		target, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		targetRun = target.Run
+		ok, err := sameTaskTeam(run, targetRun)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		if !ok {
+			return TaskEvents{}, fmt.Errorf("task %s does not belong to the caller's team", model.OneLine(id))
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
 	if timeout > 0 {
@@ -518,7 +635,10 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		if err != nil {
 			return TaskEvents{}, err
 		}
-		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: t.TaskID, Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
+		if scoped && t.Run != targetRun {
+			return TaskEvents{}, errors.New("task team changed during observation")
+		}
+		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: FamilyID(t), Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
 		view.Error = t.Error
 		if t.ProtocolVersion != TaskProtocolVersion {
 			return view, errors.New("historical task uses an unsupported protocol; original files are retained")

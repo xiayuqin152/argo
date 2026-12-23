@@ -1,16 +1,15 @@
-import { scheduledText } from './agent-wakes.js';
+import { scheduledText, scheduledChip } from './agent-wakes.js';
 import { terminalContinueText } from './terminal-continue-model.js';
 // Project → Workspace → Agent navigation. Root/task contexts retain their
 // identities and are available on demand in the directory picker and Cmd+K.
-import { h, icon, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
+import { h, icon, asset, $$, bus, store, isMac, cliLabel, cliLogo, debounce, soon, stamp, patchChildren, timeTag, basename } from './util.js';
 import { fullText, whenText } from './time-text.js';
-import { hasCap, CAP } from './caps.js';
-import { api, apiFor, ApiError } from './api.js';
-import { app, saveUiNow, refreshProjectViews, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
+import { apiFor, ApiError } from './api.js';
+import { app, saveUiNow, refreshProjectViews, focusRef, stillFocused, hostFocused, isFocusedWs, stampHost, whileRemovingRoots } from './state.js';
 import { activeHostID, HostScopedMap, pageHostID, sameHostID } from './host-client.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
 import { hostViews, hostView, catalogOf, catalogIssue, hostAction, retryCatalog, appendCatalog, noteCatalog, loadCatalog } from './hosts.js';
-import { ageText, ambiguousProjectNames, stateText } from './hosts-model.js';
+import { ageText, stateText } from './hosts-model.js';
 import { authFailed } from './host-auth.js';
 import { inNativeShell } from './bridge.js';
 import { activeSlot, storageSlot } from './host-storage.js';
@@ -30,10 +29,10 @@ import { projectRootRemovalText } from './project-root-model.js';
 import { shortcutOf } from './commands.js';
 import { uiStatus, stateLabel, attention, asking, wakeupOf } from './agentstate.js';
 import { riskyTip } from './effects-model.js';
-import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_STYLE_KEY, DEFAULT_SIDEBAR_STYLE, normalizeSidebarStyle, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal, personaTrailingMeta } from './sidebar-model.js';
+import { agentRows, sidebarGroupItem, sidebarRowIndicator, agentBusy, agentWaiting, agentDisplayStatus, agentDisplayText, childRunLines, titleParts, matchesAgent, agentRowSig, heldOrder, rowTitle, agentNameTags, tagsByRun, taggedName, selectsOnPress, rowWord, rowAge, rowModel, topicParts, nextRowTick, enterTarget, justStarted, SIDEBAR_FILTERS, matchesStatusFilter, summarizeSidebarCounts, rowTrailingSignal } from './sidebar-model.js';
 import { unseenIn, markSeen } from './seen-all.js';
 import { projectSubagents, subagentAgeSig } from './sidebar-subagents-model.js';
-import { leadBadge, workerCounts } from './lead-badge-model.js';
+import { leadBadge } from './lead-badge-model.js';
 import { setRunTags } from './agent-name.js';
 import { cacheSoonText } from './usage.js';
 import { startClock } from './name-tags.js';
@@ -58,7 +57,8 @@ import { askText, unmanagedAgents } from './manual-agents.js';
 import { acknowledgeWaiting } from './agentstate.js';
 import { requirementLine } from './taskflow-model.js';
 import { answerable, answerMenuItems } from './agent-answer.js';
-import { initBgTasks } from './bgtasks.js';
+import { initBgTasks, bgTasks, openBgTask } from './bgtasks.js';
+import { sidebarTasks, VISIBLE_TASKS, rowDetail, rowState, rowTone } from './bgtasks-model.js';
 import { agentNotifyItems, workspaceNotifyItems } from './agentnotify.js';
 import { agentBudgetItems } from './agentbudget.js';
 import { awayTip } from './away.js';
@@ -73,9 +73,8 @@ import { initWorkspaceLineage, workspaceLineageItems } from './workspace-lineage
 import { orderedProjects, pinnedItems } from './project-layout-model.js';
 import { workspacePinItems, projectPinItems, toggleProjectPin } from './project-layout.js';
 import { repoImportPanel } from './repo-import.js';
-import { externalSessionsGroup } from './external-sessions.js';
 
-let el, treeEl, searchEl, hooks, projectCountEl, styleToggleEl, styleToggleLabelEl, filterBarEl, filterButtons, seenBarEl, seenCountEl;
+let el, treeEl, searchEl, hooks, filterLabel, extraFilters, filterButtons, seenBarEl, seenCountEl;
 let loadError = null;
 // Until the first Project/Workspace list answers, an empty list is not 「暂无项目」:
 // a slow first read showed that empty state (and a 0 count) for a round trip.
@@ -83,50 +82,9 @@ let listsRead = false;
 bus.on('workspace-lists', () => { listsRead = true; });
 let q = '';
 let statusFilter = 'all';
-function readSidebarStyle() {
-  try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SIDEBAR_STYLE_KEY) : null;
-    return normalizeSidebarStyle(raw);
-  } catch { return DEFAULT_SIDEBAR_STYLE; }
-}
-function writeSidebarStyle(style) {
-  try { if (typeof localStorage !== 'undefined') localStorage.setItem(SIDEBAR_STYLE_KEY, style); } catch {}
-}
-let sidebarStyle = readSidebarStyle();
-function syncStyleUi() {
-  if (el && el.dataset.sidebarStyle !== sidebarStyle) el.dataset.sidebarStyle = sidebarStyle;
-  if (!styleToggleEl) return;
-  const persona = sidebarStyle === 'persona';
-  const label = persona ? 'Persona' : '经典';
-  const title = persona
-    ? '切换侧边栏风格（当前：Persona，点击切换经典版）'
-    : '切换侧边栏风格（当前：经典，点击切换 Persona 版）';
-  if (styleToggleEl.dataset.style !== sidebarStyle) styleToggleEl.dataset.style = sidebarStyle;
-  if (styleToggleEl.getAttribute('aria-pressed') !== String(persona)) styleToggleEl.setAttribute('aria-pressed', String(persona));
-  if (styleToggleEl.getAttribute('aria-label') !== title) styleToggleEl.setAttribute('aria-label', title);
-  if (styleToggleEl.title !== title) styleToggleEl.title = title;
-  if (styleToggleLabelEl && styleToggleLabelEl.textContent !== label) styleToggleLabelEl.textContent = label;
-}
-export function getSidebarStyle() { return sidebarStyle; }
-export function setSidebarStyle(next) {
-  const normalized = normalizeSidebarStyle(next);
-  if (normalized === sidebarStyle) { syncStyleUi(); return sidebarStyle; }
-  sidebarStyle = normalized;
-  writeSidebarStyle(sidebarStyle);
-  if (sidebarStyle === 'classic' && statusFilter !== 'all') statusFilter = 'all';
-  syncStyleUi();
-  groups.clear();
-  render();
-  bus.emit('sidebar-style', sidebarStyle);
-  return sidebarStyle;
-}
-export function toggleSidebarStyle() {
-  return setSidebarStyle(sidebarStyle === 'persona' ? 'classic' : 'persona');
-}
-bus.on('sidebar-style-request', (next) => { setSidebarStyle(next); });
 export function getStatusFilter() { return statusFilter; }
 export function setStatusFilter(next) {
-  const value = sidebarStyle === 'persona' && ['all', 'unseen', 'working', 'attention', 'pinned'].includes(next) ? next : 'all';
+  const value = SIDEBAR_FILTERS.includes(next) ? next : 'all';
   if (statusFilter === value) return statusFilter;
   statusFilter = value;
   render();
@@ -160,17 +118,19 @@ function unseenFocusedCards(terminals = agentTerminals()) {
   return candidates;
 }
 function syncTriageBars(counts, pinnedCount, unseenCardCount) {
-  const persona = sidebarStyle === 'persona';
-  if (filterBarEl && filterButtons) {
-    const anySub = counts.unseen > 0 || counts.working > 0 || counts.attention > 0 || pinnedCount > 0 || statusFilter !== 'all';
-    const showBar = persona && anySub;
-    if (filterBarEl.hidden !== !showBar) filterBarEl.hidden = !showBar;
+  if (filterButtons) {
+    const pinned = statusFilter === 'pinned';
+    const label = pinned ? '固定' : '项目';
+    if (filterLabel.textContent !== label) filterLabel.textContent = label;
+    const enabled = !!(pinned || pinnedCount || unseenCardCount);
+    if (!enabled) extraFilters.open = false;
+    extraFilters.hidden = !enabled;
     const spec = [
       ['all', null, true],
-      ['unseen', counts.unseen, counts.unseen > 0 || statusFilter === 'unseen'],
-      ['working', counts.working, counts.working > 0 || statusFilter === 'working'],
-      ['attention', counts.attention, counts.attention > 0 || statusFilter === 'attention'],
-      ['pinned', pinnedCount, pinnedCount > 0 || statusFilter === 'pinned'],
+      ['unseen', counts.unseen, true],
+      ['working', counts.working, true],
+      ['attention', counts.attention, true],
+      ['pinned', pinnedCount, pinnedCount > 0 || pinned],
     ];
     for (const [id, n, visible] of spec) {
       const item = filterButtons[id];
@@ -188,7 +148,7 @@ function syncTriageBars(counts, pinnedCount, unseenCardCount) {
     }
   }
   if (seenBarEl && seenCountEl) {
-    const showSeen = persona && unseenCardCount > 0;
+    const showSeen = unseenCardCount > 0;
     if (seenBarEl.hidden !== !showSeen) seenBarEl.hidden = !showSeen;
     const text = `${unseenCardCount} 个完成未看`;
     if (seenCountEl.textContent !== text) seenCountEl.textContent = text;
@@ -295,17 +255,15 @@ function unpress() {
 // another host is another row. Each host's set is read from its storage key once.
 const COLLAPSED_PROJECTS = 'loom.sidebar.projects.collapsed';
 const COLLAPSED_WORKSPACES = 'loom.sidebar.workspaces.collapsed';
-const expandedSublists = new Set(); // session keys (run || terminalId) whose completed subagent summary is expanded
-const sublistToggleKey = (item) => item?.run || item?.terminalId || '';
-const collapsedSets = new Map(); // host-scoped storage key -> Set
-function collapsedOf(base, hostID = activeHostID()) {
+const sidebarSets = new Map(); // host-scoped storage key -> Set
+function sidebarSet(base, hostID = activeHostID()) {
   const key = storageSlot(base, hostID);
-  let set = collapsedSets.get(key);
-  if (!set) { set = new Set(store.get(key, [])); collapsedSets.set(key, set); }
+  let set = sidebarSets.get(key);
+  if (!set) { set = new Set(store.get(key, [])); sidebarSets.set(key, set); }
   return set;
 }
-const collapsedProjects = (hostID) => collapsedOf(COLLAPSED_PROJECTS, hostID);
-const collapsedWorkspaces = (hostID) => collapsedOf(COLLAPSED_WORKSPACES, hostID);
+const collapsedProjects = (hostID) => sidebarSet(COLLAPSED_PROJECTS, hostID);
+const collapsedWorkspaces = (hostID) => sidebarSet(COLLAPSED_WORKSPACES, hostID);
 const saveCollapsed = (hostID = activeHostID()) => store.set(storageSlot(COLLAPSED_PROJECTS, hostID), [...collapsedProjects(hostID)]);
 const saveCollapsedWorkspaces = (hostID = activeHostID()) => store.set(storageSlot(COLLAPSED_WORKSPACES, hostID), [...collapsedWorkspaces(hostID)]);
 const rows = () => $$('.t-row', treeEl);
@@ -360,8 +318,6 @@ function startHold() {
 
 export function initSidebar(node, hk) {
   el = node; hooks = hk;
-  sidebarStyle = readSidebarStyle();
-  el.dataset.sidebarStyle = sidebarStyle;
   initWorkspaceLineage({ reveal: revealWorkspace, pick: (...args) => hooks.pick(...args) });
   // An explicit sidebar action cancels an unfinished composition before its
   // blur can save phonetic text. Keep the DOM until the click is delivered.
@@ -373,7 +329,10 @@ export function initSidebar(node, hk) {
     bumpHold(true);
   });
   el.addEventListener('pointerleave', releaseHold);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && wordTimer === 0) render(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearTimeout(wordTimer); wordTimer = 0; return; }
+    if (wordTimer === 0) render();
+  });
   // Rows without a menu, the gaps between them and the header must not open
   // the WebView's own menu; text fields keep theirs (copy/paste).
   el.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
@@ -384,10 +343,10 @@ export function initSidebar(node, hk) {
     });
   }, true); // row actions stop bubbling; repaint after their click is delivered
   const searchIme = typeof createImeGuard === 'function' ? createImeGuard() : null;
-  searchEl = h('input', { type: 'search', placeholder: '筛选项目、工作区与 Agent', 'aria-label': '筛选项目、工作区与 Agent', spellcheck: 'false',
+  searchEl = h('input', { type: 'search', placeholder: '搜索项目、会话或任务', 'aria-label': '筛选项目、工作区与 Agent', spellcheck: 'false',
     oninput: () => { q = searchEl.value.trim(); render(); },
     onkeydown: (e) => {
-      if (searchIme?.ownsKeyDown(e)) return;
+      if (searchIme?.ownsKeyDown(e)) { if (e.key === 'Escape') e.stopPropagation?.(); return; }
       if (e.key === 'Escape' && (searchEl.value || statusFilter !== 'all')) {
         e.preventDefault(); e.stopPropagation();
         if (searchEl.value) { searchEl.value = ''; q = ''; }
@@ -428,17 +387,6 @@ export function initSidebar(node, hk) {
   document.addEventListener('pointerup', () => { const p = pressed; if (p) setTimeout(() => { if (pressed === p) unpress(); }); }, true);
   document.addEventListener('pointercancel', unpress, true);
   window.addEventListener('blur', unpress);
-  window.addEventListener('storage', (e) => {
-    if (e.key !== null && e.key !== SIDEBAR_STYLE_KEY) return;
-    const next = readSidebarStyle();
-    if (next === sidebarStyle) return;
-    sidebarStyle = next;
-    if (sidebarStyle === 'classic' && statusFilter !== 'all') statusFilter = 'all';
-    syncStyleUi();
-    groups.clear();
-    render();
-    bus.emit('sidebar-style', sidebarStyle);
-  });
   // N5: a mouse resting on another workspace's row or Agent row prefetches it
   // (main.js). Moving between a row's own children is not leaving it.
   treeEl.addEventListener('pointerover', (e) => {
@@ -462,46 +410,37 @@ export function initSidebar(node, hk) {
       }
     }
   });
-  projectCountEl = h('span.count-pill', { 'aria-hidden': 'true' });
-  styleToggleLabelEl = h('span.sb-style-label');
-  styleToggleEl = h('button.sb-style-toggle', {
-    type: 'button',
-    'aria-label': '切换侧边栏风格',
-    onclick: () => toggleSidebarStyle(),
-  }, icon('layoutLeft'), styleToggleLabelEl);
-  syncStyleUi();
-  const makeFilterBtn = (id, label, { dot = false } = {}) => {
+  filterLabel = h('span.sb-filter-label', '项目');
+  const makeFilterBtn = (id, label, short = label) => {
     const countEl = id === 'all' ? null : h('span.sb-agent-filter-count', { 'aria-hidden': 'true' });
     const btn = h('button.sb-agent-filter', {
       type: 'button',
       dataset: { filter: id },
       'aria-pressed': id === 'all' ? 'true' : 'false',
       'aria-label': `筛选：${label}`,
-      title: id === 'all' ? '显示全部工作区与 Agent' : `只看${label}（再次点击或按 Esc 恢复全部）`,
+      title: id === 'all' ? '显示全部项目和会话' : id === 'attention' ? '等你回答、确认或处理错误的会话' : `只看${label}（Esc 恢复全部）`,
       onclick: () => {
-        statusFilter = id === 'all' ? 'all' : (statusFilter === id ? 'all' : id);
-        render();
+        const direct = id !== 'pinned';
+        if (extraFilters.open) {
+          extraFilters.open = false;
+          if (!direct) trigger.focus();
+        }
+        setStatusFilter(!direct && statusFilter === id ? 'all' : id);
       },
-    }, dot ? h('span.sb-agent-filter-dot', { 'aria-hidden': 'true' }) : null, h('span.sb-agent-filter-label', label), countEl);
+    }, h('span.sb-agent-filter-label', label),
+      label !== short ? h('span.sb-filter-brief', { 'aria-hidden': 'true' }, short) : null, countEl);
     return { id, label, btn, countEl };
   };
   filterButtons = {
     all: makeFilterBtn('all', '全部'),
-    unseen: makeFilterBtn('unseen', '完成未看', { dot: true }),
-    working: makeFilterBtn('working', '运行中', { dot: true }),
-    attention: makeFilterBtn('attention', '待处理', { dot: true }),
+    working: makeFilterBtn('working', '运行中', '运行'),
+    attention: makeFilterBtn('attention', '需要你', '等你'),
+    unseen: makeFilterBtn('unseen', '完成未看', '未看'),
     pinned: makeFilterBtn('pinned', '已固定'),
   };
-  filterBarEl = h('div.sb-agent-filters', {
-    role: 'group', 'aria-label': '按状态筛选 Agent', hidden: true,
-    onkeydown: (e) => {
-      if (e.key === 'Escape' && statusFilter !== 'all') {
-        e.preventDefault(); e.stopPropagation();
-        statusFilter = 'all'; render();
-      }
-    },
-  }, filterButtons.all.btn, filterButtons.unseen.btn, filterButtons.working.btn, filterButtons.attention.btn, filterButtons.pinned.btn);
-  seenCountEl = h('span.sb-agent-seen-count');
+  // Keep the tree at a fixed height while statuses arrive under the pointer.
+  const trigger = h('summary', { title: '其他筛选与已读操作' }, filterLabel, icon('chevron'));
+  seenCountEl = h('span.sb-agent-seen-count.sr-only');
   seenBarEl = h('div.sb-agent-seen-bar', { hidden: true },
     h('button.sb-agent-seen-btn', {
       type: 'button',
@@ -522,34 +461,73 @@ export function initSidebar(node, hk) {
           if (btn) btn.disabled = false;
         }
       },
-    }, icon('circleCheck'), h('span', '全部标为已看')),
+    }, '全部已读'),
     seenCountEl);
+  extraFilters = h('details.sb-filter-extra', {
+    hidden: true,
+    onfocusout: (e) => {
+      if (e.relatedTarget && !extraFilters.contains(e.relatedTarget)) extraFilters.open = false;
+    },
+  }, trigger, h('div.sb-filter-menu', { role: 'group', 'aria-label': '其他筛选' },
+    filterButtons.pinned.btn, seenBarEl));
+  const filterBarEl = h('div.sb-agent-filters', {
+    hidden: false,
+    onkeydown: (e) => {
+      if (e.key !== 'Escape' || !extraFilters.open && statusFilter === 'all') return;
+      e.preventDefault(); e.stopPropagation();
+      if (extraFilters.open) { extraFilters.open = false; trigger.focus(); }
+      else setStatusFilter('all');
+    },
+  }, extraFilters, h('span.sb-title', '项目'),
+  h('div.sb-scope', { role: 'group', 'aria-label': '会话筛选' }, filterButtons.all.btn, filterButtons.working.btn,
+    filterButtons.attention.btn, filterButtons.unseen.btn));
+  document.addEventListener('pointerdown', (e) => {
+    if (extraFilters.open && !extraFilters.contains(e.target)) extraFilters.open = false;
+  });
+  const openMore = ({ currentTarget: anchor }) => {
+    const rect = anchor.getBoundingClientRect();
+    contextMenu(rect.right, rect.bottom + 4, [
+      { label: '总览', onClick: () => bus.emit('run', 'overview') },
+      { label: '活动时间线', onClick: () => bus.emit('run', 'activityTimeline') },
+      { label: '技能中心', onClick: () => bus.emit('run', 'skillsCenter') },
+      { label: '只读会诊', onClick: () => bus.emit('run', 'readonlyConsult') },
+      { label: '自动化', onClick: () => openSettings('automation') },
+      '-',
+      { label: '新建工作区…', icon: 'plus', onClick: () => newWorkspace() },
+      { label: '选择工作目录', icon: 'folderOpen', onClick: () => openDirectories(app.ws) },
+    ], { label: '更多工具', anchor });
+  };
+  const modeButton = (key, label, title) => h('button.sb-mode', {
+    type: 'button', title, dataset: { mode: key },
+    onclick: () => { if (app.settings.workspaceMode !== key) bus.emit('run', 'toggleWorkspaceMode'); },
+  }, label);
+  const session = modeButton('session', '会话', '会话模式 · 交代任务、查看进展与结果');
+  const terminal = modeButton('terminal', '终端', '终端模式 · 直接输入命令、查看实时输出');
+  const syncMode = () => {
+    const term = app.settings.workspaceMode !== 'session';
+    terminal.setAttribute('aria-pressed', String(term));
+    session.setAttribute('aria-pressed', String(!term));
+    searchEl.placeholder = term ? '搜索项目、会话或任务' : '搜索项目、工作区或会话';
+  };
+  syncMode();
+  bus.on('settings', syncMode);
   el.append(
-    h('div.sb-search', icon('search'), searchEl),
-    filterBarEl,
-    seenBarEl,
+    h('div.sb-mast',
+      h('div.sb-brand', h('img', { src: asset('/favicon.svg'), alt: '', width: 19, height: 19 }), 'Argo'),
+      h('div.sb-modes', { role: 'group', 'aria-label': '工作模式' }, session, terminal)),
     h('nav.sb-nav', { 'aria-label': '全局导航' },
-      h('button.sb-nav-item', { type: 'button', title: '总览', onclick: () => bus.emit('run', 'overview') }, icon('layout'), h('span', '总览')),
-      h('button.sb-nav-item', { type: 'button', title: '活动时间线', onclick: () => bus.emit('run', 'activityTimeline') }, icon('chart'), h('span', '时间线')),
-      h('button.sb-nav-item', { type: 'button', title: '技能中心', onclick: () => bus.emit('run', 'skillsCenter') }, icon('sparkle'), h('span', '技能中心')),
-      h('button.sb-nav-item', { type: 'button', title: '只读多 Agent 会诊', onclick: () => bus.emit('run', 'readonlyConsult') }, icon('agents'), h('span', '只读会诊')),
-      h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, icon('clock'), h('span', '历史会话')),
-      h('button.sb-nav-item', { type: 'button', title: '自动化', onclick: () => openSettings('automation') }, icon('bolt'), h('span', '自动化'))),
-    h('div.sb-head', h('span.sb-title', '项目'), projectCountEl,
-      styleToggleEl,
-      h('button.icon-btn.sb-head-search', { type: 'button', title: '筛选项目与 Agent', 'aria-label': '筛选项目与 Agent', onclick: () => searchEl.focus() }, icon('search')),
-      h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus')),
-      h('button.icon-btn', { type: 'button', title: '新建工作区', 'aria-label': '新建工作区', onclick: () => newWorkspace() }, icon('plus'))),
+      h('button.sb-nav-item', { type: 'button', title: '历史会话', onclick: () => bus.emit('run', 'sessionLibrary') }, '历史会话'),
+      h('button.sb-nav-item', { type: 'button', title: '后台任务', onclick: () => bus.emit('run', 'taskHistory') }, '后台任务'),
+      h('button.sb-nav-item.sb-more', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': '更多工具', title: '更多工具', onclick: openMore }, icon('more'))),
+    h('div.sb-search', icon('search'), searchEl),
+    h('div.sb-head', filterBarEl,
+      h('button.icon-btn', { type: 'button', title: '新建项目', 'aria-label': '新建项目', onclick: () => newProject() }, icon('folderPlus'))),
     awayTip(),
     treeEl,
-    externalSessionsGroup(),
     h('div.sb-foot',
-      h('button.icon-btn.sb-foot-overview', { type: 'button', title: `总览 (${shortcutOf('overview')})`, 'aria-label': '总览', onclick: () => bus.emit('run', 'overview') }, icon('layout')),
-      h('button.icon-btn', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, icon('settings')),
+      h('button.sb-nav-item', { type: 'button', title: `设置 (${shortcutOf('settingsPanel')})`, 'aria-label': '设置', onclick: () => bus.emit('run', 'settingsPanel') }, '设置'),
       h('span.fill'),
-      h('button.icon-btn', { type: 'button', title: '浏览工作区文件', 'aria-label': '浏览工作区文件', onclick: () => bus.emit('run', 'workspaceFiles') }, icon('listTree')),
-      h('button.icon-btn', { type: 'button', title: '选择工作目录', 'aria-label': '选择工作目录', onclick: () => openDirectories(app.ws) }, icon('folderOpen')),
-      h('button.icon-btn', { type: 'button', title: `切换上下文 (${shortcutOf('switchContext')})`, 'aria-label': '切换上下文', onclick: () => bus.emit('run', 'switchContext') }, icon('search'))));
+      h('button.sb-nav-item', { type: 'button', title: `切换上下文 (${shortcutOf('switchContext')})`, 'aria-label': '切换上下文', onclick: () => bus.emit('run', 'switchContext') }, '快速切换', h('kbd', shortcutOf('switchContext')))));
   // A hidden page reads nothing; the shared request entry checks visibility
   // for lifecycle events, direct calls and in-flight rereads alike.
   const refresh = debounce(() => refreshAgentTerminals(), 350);
@@ -565,6 +543,17 @@ export function initSidebar(node, hk) {
   const hints = debounce(() => refreshRepoHints(), 800);
   bus.on('workspace', hints);
   bus.on('workspace-updated', hints);
+  bus.on('hosts-removed', ids => {
+    for (const id of ids) {
+      repoHints.bound(id).clear();
+      agentTerminalCache.bound(id).clear();
+      seenRows.bound(id).clear();
+      for (const key of [COLLAPSED_PROJECTS, COLLAPSED_WORKSPACES, REPO_HINT_OFF]) sidebarSets.delete(storageSlot(key, id));
+    }
+  });
+  bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+    if (wsID) seenRows.bound(hostID || activeHostID()).delete(wsID);
+  });
   bus.on('choose-project-repos', (id) => { const p = app.projects.find((x) => x.id === id); if (p) chooseProjectRepos(p); });
   hints();
 
@@ -572,6 +561,7 @@ export function initSidebar(node, hk) {
   // WN: a saved note/link updates this row's marker without a terminals read.
   bus.on('workspace-details', () => render());
   bus.on('workspace-layout', () => render());
+  bus.on('agent-extras', renderSoon);
   // The visible terminal is the sidebar's one current row. Follow focus
   // changes (Agent click, tab switch, pane click) without waiting for the
   // next terminal-list refresh.
@@ -647,6 +637,7 @@ export function initSidebar(node, hk) {
   observeVisibility();
   bus.on('ssh-drops', () => renderSoon());
   bus.on('restore-pending', () => renderSoon());
+  bus.on('bgtasks', () => { if (app.settings.workspaceMode !== 'session') renderSoon(); });
   initBgTasks();
 }
 export const focusFilter = () => { searchEl?.focus(); searchEl?.select(); };
@@ -770,7 +761,13 @@ function activity(ws, terminals = agentTerminals()) {
 }
 // FT63-04: terminals a dead ptyd left in another workspace (restore.js reads
 // them all); the current workspace has the restore bar instead.
-const restoreWaiting = (ws) => (ws.id === app.wsId ? 0 : app.restorePending.get(ws.id)?.n || 0);
+const restoreWaiting = (ws, hostID = activeHostID(), focused = hostID === activeHostID()) => {
+  if (focused && ws.id === app.wsId) return 0;
+  const map = typeof app.restorePending?.bound === 'function'
+    ? app.restorePending.bound(hostID)
+    : (focused ? app.restorePending : null);
+  return map?.get(ws.id)?.n || 0;
+};
 // Project rows only raise what needs the user; totals live on the workspace rows.
 function projectBadge(a) {
   return a.waiting ? h('span.needs-you', String(a.waiting), h('span.ny-word', ' 等你回答')) : a.errors ? statusEl('error', { sm: true }) : null;
@@ -778,10 +775,14 @@ function projectBadge(a) {
 // UD-05: 「退役空闲超过 24 小时的 Agent」. The list comes first (every entry
 // checked, the user can untick); only a confirmed entry that is still idle
 // when the button is pressed is closed. Nothing retires on its own.
-const liveCardOf = (run) => { for (const list of app.agentsByWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
+const liveCard = (run, byWs = app.agentsByWs) => { for (const list of byWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
 export async function retireIdleAgents() {
-  const wsName = (id) => app.workspaces.find((w) => w.id === id)?.name || '';
-  const list = idleAgents(app.agentsByWs, wsName);
+  const hostID = activeHostID();
+  const hostApi = apiFor(hostID);
+  const byWs = typeof app.agentsByWs.bound === 'function' ? app.agentsByWs.bound(hostID) : app.agentsByWs;
+  const workspaces = [...app.workspaces];
+  const wsName = (id) => workspaces.find((w) => w.id === id)?.name || '';
+  const list = idleAgents(byWs, wsName);
   if (!list.length) { toast('没有空闲超过 24 小时的 Agent'); return false; }
   const boxes = list.map((it) => h('input', { type: 'checkbox', checked: true, 'aria-label': `${it.title}，${it.workspace}，空闲 ${it.days} 天` }));
   const body = h('div.retire-list',
@@ -792,16 +793,24 @@ export async function retireIdleAgents() {
   if (ok !== true) return false;
   const chosen = list.filter((_, i) => boxes[i].checked);
   if (!chosen.length) return false;
-  const r = await retireConfirmed(chosen, { current: liveCardOf, close: (id) => api.deleteTerminal(id) });
-  refreshAgentTerminals();
-  bus.emit('agents-changed');
+  const r = await retireConfirmed(chosen, { current: (run) => liveCard(run, byWs), close: (id) => hostApi.deleteTerminal(id) });
+  if (hostFocused(hostID)) {
+    refreshAgentTerminals();
+    bus.emit('agents-changed');
+  }
   const parts = [`已退役 ${r.closed.length} 个`, r.skipped.length && `${r.skipped.length} 个已不再空闲，未关闭`, r.failed.length && `${r.failed.length} 个关闭失败：${r.failed[0].error}`].filter(Boolean);
   toast(parts.join('；'), r.failed.length ? 'err' : r.skipped.length ? 'warn' : undefined);
   return true;
 }
-export function revealWorkspace(id) {
+export function revealWorkspace(id, { preserveFilter = false } = {}) {
   const cancelled = !!(renaming?.composing || renaming?.cancelOnBlur);
   if (cancelled) renaming = null;
+  // The filtered tree expands matches transiently. Selecting one must not
+  // rewrite its parent collapse preferences or the user's active query.
+  if (preserveFilter && (q || statusFilter !== 'all')) {
+    if (cancelled) render();
+    return;
+  }
   const ws = app.workspaces.find((w) => w.id === id);
   const entry = ws && workspaceLineage(app.workspaces).find((e) => e.id === id);
   let changed = false;
@@ -960,29 +969,22 @@ export function render() {
   if (loadError) out.push(h('div.sb-empty', loadError.message,
     loadError.retry ? h('div', h('button.btn.sm', { type: 'button', onclick: () => loadError.retry() }, icon('refresh'), '重试')) : null));
   const needle = q.toLocaleLowerCase();
-  const activeFilter = sidebarStyle === 'persona' ? statusFilter : 'all';
+  const activeFilter = statusFilter;
   const filtering = !!needle || activeFilter !== 'all';
-  // One host: the sidebar is what it always was. Several: every host's projects
-  // follow each other in the host order, remote workspaces carry a host mark,
-  // and a host that is not up (or has nothing yet) gets a row saying so.
+  // Group projects in host order. Offline and empty hosts have their own row.
   const views = hostViews();
   const multi = views.length > 1;
   if (el) {
     const mh = String(multi);
     if (el.dataset.multiHost !== mh) el.dataset.multiHost = mh;
   }
-  syncStyleUi();
-  if (sidebarStyle === 'persona') {
-    const terms = agentTerminals();
-    const counts = summarizeSidebarCounts(app.workspaces, app.agentsByWs, terms);
-    const liveProjects = new Set(app.projects.map((p) => p.id));
-    const liveWorkspaces = new Set(app.workspaces.map((w) => w.id));
-    const pinnedCount = new Set((app.projectLayout?.pinnedProjects || []).filter((id) => liveProjects.has(id))).size
-      + new Set((app.projectLayout?.pinnedWorkspaces || []).filter((id) => liveWorkspaces.has(id))).size;
-    syncTriageBars(counts, pinnedCount, counts.unseen > 0 ? unseenFocusedCards(terms).length : 0);
-  } else {
-    syncTriageBars({ unseen: 0, working: 0, attention: 0 }, 0, 0);
-  }
+  const terms = agentTerminals();
+  const counts = summarizeSidebarCounts(app.workspaces, app.agentsByWs, terms);
+  const liveProjects = new Set(app.projects.map((p) => p.id));
+  const liveWorkspaces = new Set(app.workspaces.map((w) => w.id));
+  const pinnedCount = new Set((app.projectLayout?.pinnedProjects || []).filter((id) => liveProjects.has(id))).size
+    + new Set((app.projectLayout?.pinnedWorkspaces || []).filter((id) => liveWorkspaces.has(id))).size;
+  syncTriageBars(counts, pinnedCount, counts.unseen > 0 ? unseenFocusedCards(terms).length : 0);
   const lists = views.map((view) => {
     const focused = view.id === activeHostID();
     const cat = focused ? { projects: app.projects, workspaces: app.workspaces } : catalogOf(view.id);
@@ -993,18 +995,28 @@ export function render() {
   // Workspace when the view shows no Agent. Identity comes from the visible
   // terminal, so an Agent event or a repaint recomputes the same answer.
   const currentAgent = pickedAgent?.host === activeHostID() ? pickedAgent.id : app.wsId ? landingOn() || currentTerminalId() : null;
-  const tagged = multi ? ambiguousProjectNames(new Map(lists.map((l) => [l.view.id, l.projects]))) : new Set();
-  const projectCount = String(lists.reduce((n, l) => n + l.projects.length, 0));
-  if (projectCountEl.textContent !== projectCount) projectCountEl.textContent = projectCount;
-  const cards = new Map([...treeEl.children].filter((n) => n.dataset.wsCard).map((n) => [`${n.dataset.wsCardHost}|${n.dataset.wsCard}`, n]));
+  const cards = new Map(), headings = new Map();
+  for (const node of treeEl.children) {
+    if (node.dataset.wsCard) cards.set(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`, node);
+    else if (node.dataset.hostHeading) headings.set(node.dataset.hostHeading, node);
+  }
   const nextGroups = new Map();
   const nextLineage = new Map();
   const drawnItems = [];
   let hostRows = 0;
   for (const list of lists) {
+    const start = out.length;
+    if (multi) {
+      const { id, name } = list.view;
+      const prev = headings.get(id);
+      out.push(prev?.title === name ? prev : stamp(h('div.host-heading', {
+        title: name, dataset: { hostHeading: id }, 'aria-hidden': 'true',
+      }, h('span', name))));
+    }
     const row = multi ? hostStatusRow(list) : null;
     if (row) { out.push(row); hostRows++; }
-    renderProjects(list, { multi, needle, activeFilter, tagged, out, currentAgent, nextGroups, nextLineage, drawnItems, cards });
+    renderProjects(list, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards });
+    if (multi && out.length === start + 1) out.pop();
   }
   lineageCache = nextLineage;
   if (!lists.some((l) => l.projects.length) && !loadError && !hostRows) out.push(h('div.sb-empty', '新建的项目会列在这里；在主区新建即可。'));
@@ -1015,7 +1027,9 @@ export function render() {
   }
   if (filtering && !hasRow) {
     out.push(activeFilter !== 'all'
-      ? h('div.sb-empty', '没有符合筛选条件的项目、工作区或 Agent',
+      ? h('div.sb-empty', (!q && {
+          working: '没有运行中的会话', attention: '暂时没有需要你处理的会话', unseen: '已完成的会话都看过了',
+        }[activeFilter]) || '没有符合筛选条件的项目、工作区或会话',
         h('div', h('button.btn.sm', { type: 'button', onclick: () => { statusFilter = 'all'; if (q) { q = ''; if (searchEl) searchEl.value = ''; } render(); } }, '查看全部')))
       : h('div.sb-empty', '没有匹配的项目、工作区或 Agent'));
   }
@@ -1115,7 +1129,11 @@ function hostStatusRow({ view, cat, focused, projects }) {
   if (!view.online) {
     state = stateText(view);
     const at = catalogOf(view.id)?.fetchedAt; // the focused host's lists are app's own, their age is the saved catalog's
-    if (at && projects.length) state += ` · 项目为${ageText(at)}的缓存`;
+    if (at && projects.length) {
+      const cached = `项目缓存 · ${ageText(at)}`;
+      // The active machine's connection and attempt count live in the status bar.
+      state = focused && view.state === 'offline' && view.attempt > 0 ? cached : `${state} · ${cached}`;
+    }
     if (view.action) action = { label: view.action.label, run: () => hostAction(view.action.op, view.id) };
   } else if (denied) {
     // The dev machine refused the shell's credential. The page's token dialog
@@ -1133,7 +1151,7 @@ function hostStatusRow({ view, cat, focused, projects }) {
   } else return null;
   return stamp(h('div.host-row' + (view.online && !issue && !denied ? '' : '.down'), {
     role: 'group', 'aria-label': `${view.name}：${state}`, dataset: { host: view.id, hostRow: '1', id: `host:${view.id}` }, title: view.message || undefined,
-  }, icon('server', 'ic'), h('span.nm', view.name), h('span.host-state', state),
+  }, h('span.host-state', { title: state }, state),
   action ? h('button.btn.sm.host-action', { type: 'button', 'aria-label': `${view.name}：${action.label}`, onclick: action.run }, action.label) : null),
   view.id, action ? action.label : null, view.action?.op ?? null, denied ? 'denied' : null);
 }
@@ -1142,14 +1160,13 @@ function hostStatusRow({ view, cat, focused, projects }) {
 // or counts. Its rows have distinct DOM ids; selection stays on the original row.
 // Only pinned records enter this forest, so an unpinned parent/child never adds
 // an extra row here. Pinned descendants still indent and collapse by lineage.
-function renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage }) {
+function renderPinned({ view, focused, workspaces }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage }) {
   if (!focused) return;
-  const projectMap = new Map(projects.map((p) => [p.id, p]));
   const projectOf = (id) => projectMap.get(id);
   const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
   if (!items.length) return;
   const shown = visibleLineage(cachedWorkspaceLineage(items, `pinned:${view.id}`, nextLineage), collapsedWorkspaces(view.id), !!needle);
-  out.push(stamp(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定'), h('span.count-pill', String(items.length))), items.length));
+  out.push(stamp(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定')), view.name));
   for (const entry of shown) {
     const ws = entry.ws, project = projectOf(ws.projectId), a = activityOf(ws);
     const status = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
@@ -1157,10 +1174,10 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
     const pinnedRow = row({
       sig: ['pinned', view.id, wsSigOf(ws), project?.name || '', entry.depth, entry.childIds, open],
       id: multi ? `pinned-ws:${view.id}:${ws.id}` : `pinned-ws:${ws.id}`, host: multi ? view.id : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row pinned-ws-row' + (entry.hasChildren ? ' has-children' : ''), expanded: entry.hasChildren ? open : undefined,
-      label: [ws.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, '已固定', entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, project?.name].filter(Boolean).join('，'),
-      title: `${ws.name}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
+      label: [ws.name, multi && view.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, '已固定', entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, project?.name].filter(Boolean).join('，'),
+      title: `${ws.name}${multi ? `\n${view.name}` : ''}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
       kids: [statusEl(status || 'idle'), icon('pin', 'ic'), h('div.ws-identity', workspaceName(ws, view.id)), workspaceStatusMark(ws), project ? h('span.br', project.name) : null],
-      onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
+      onClick: (e) => { hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
       onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id, view.id) : null,
       menu: (x, y) => wsMenu(x, y, liveWs(ws)),
     });
@@ -1172,11 +1189,14 @@ function renderPinned({ view, focused, projects, workspaces }, { multi, needle, 
 // The projects of one host with their workspaces. The focused host also shows
 // its Agents and what needs the user; another host's rows are what its catalog
 // last said, and opening one moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces }, { multi, needle, activeFilter = 'all', tagged, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
+function renderProjects({ view, focused, projects, workspaces }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
+  const sessionMode = app.settings?.workspaceMode === 'session';
+  const showDelegates = !sessionMode;
   const filtering = !!needle || activeFilter !== 'all';
   const statusFiltering = activeFilter !== 'all' && activeFilter !== 'pinned';
-  const remote = multi && view.kind === 'remote';
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const showHost = multi || view.kind === 'remote';
   const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
   const zeroActivity = { waiting: 0, active: 0, errors: 0, queued: 0 };
   const terminalsByWs = new Map();
@@ -1227,12 +1247,12 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
   const projectSigOf = (project) => [
     project.id, project.name || '', project.path || '',
     pinnedProjects.has(project.id),
-    repoHints.get(project.id)?.repos.length ? repoHintFolders(project).length : 0,
+    focused && repoHints.get(project.id)?.repos.length ? repoHintFolders(project).length : 0,
   ];
   const liveWs = (ws) => app.workspaces.find((w) => w.id === ws.id) || ws;
   const liveProject = (project) => app.projects.find((p) => p.id === project.id) || project;
   if (activeFilter === 'all') {
-    renderPinned({ view, focused, projects, workspaces }, { multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage });
+    renderPinned({ view, focused, workspaces }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage });
   }
   const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
   const lineage = cachedWorkspaceLineage(workspaces, `projects:${hostID}`, nextLineage);
@@ -1252,16 +1272,15 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     const isProjectPinned = pinnedProjects.has(project.id);
     if (activeFilter === 'pinned' && !isProjectPinned && !members.some((e) => pinned.has(e.ws.id))) continue;
     const open = !collapsedProjects(hostID).has(project.id) || filtering;
-    const hostSig = [multi, view.kind, view.name, tagged.has(project.name.trim().toLocaleLowerCase()), sidebarStyle];
+    const hostSig = [multi, view.kind, view.name];
     const renderProjectRow = (containsActive, summary) => row({
       sig: [hostID, focused, projectSigOf(project)],
       id: rid('project', project.id), host: multi ? hostID : null, lvl: 0, cls: 'project-row' + (containsActive ? ' contains-active' : '') + (isProjectPinned ? ' is-pinned' : ''), expanded: open,
-      label: [project.name, isProjectPinned && '已置顶', `${ownMembers.length} 个工作区`, containsActive && '包含当前工作区', summary.waiting && `${summary.waiting} 等你回答`, summary.active && `${summary.active} 运行中`, summary.errors && `${summary.errors} 出错`, summary.queued && `${summary.queued} 排队`].filter(Boolean).join('，'),
-      title: `${project.name}${isProjectPinned ? '\n已置顶项目' : ''}\n${project.path}`, onClick: () => toggleProject(project.id, hostID), onToggle: () => toggleProject(project.id, hostID),
-      kids: [h('span.project-ico', { 'aria-hidden': 'true' }, icon('folder')), h('span.nm', project.name),
+      label: [project.name, showHost && view.name, isProjectPinned && '已置顶', `${ownMembers.length} 个工作区`, containsActive && '包含当前工作区', summary.waiting && `${summary.waiting} 等你回答`, summary.active && `${summary.active} 运行中`, summary.errors && `${summary.errors} 出错`, summary.queued && `${summary.queued} 排队`].filter(Boolean).join('，'),
+      title: `${project.name}${showHost ? `\n${view.name}` : ''}${isProjectPinned ? '\n已置顶项目' : ''}\n${project.path}`, onClick: () => toggleProject(project.id, hostID), onToggle: () => toggleProject(project.id, hostID),
+      kids: [h('span.nm', project.name),
         isProjectPinned ? h('span.project-pin', { title: '已置顶项目', role: 'img', 'aria-label': '已置顶项目' }, icon('pin')) : null,
-        tagged.has(project.name.trim().toLocaleLowerCase()) ? h('span.host-tag', { title: `位于 ${view.name}` }, view.name) : null,
-        projectBadge(summary)],
+        open ? null : projectBadge(summary)],
       menu: focused ? (x, y) => projectMenu(x, y, liveProject(project)) : null,
       actions: focused ? h('div.row-actions',
         typeof toggleProjectPin === 'function' ? h('button.icon-btn.project-pin-btn' + (isProjectPinned ? '.active' : ''), {
@@ -1301,8 +1320,14 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const items = focused ? holdRows(ws.id, agentItems(ws, terminalsByWs.get(ws.id) || [])) : [];
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const statusMatched = statusFiltering ? items.filter((it) => matchesStatusFilter(it, activeFilter)) : items;
-      const hits = needle && !projectHit && !wsHit ? statusMatched.filter((it) => matchesAgent(it, needle)) : statusMatched;
-      return { entry, ws, items, wsHit, hits, rowMeta: null };
+      const query = !projectHit && !wsHit ? needle : '';
+      const tasks = focused && showDelegates ? sidebarTasks(bgTasks(ws.id), items, { filter: activeFilter, needle: query }) : new Map();
+      const hits = tasks.size
+        ? items.filter((it) => tasks.has(it.run) || (matchesStatusFilter(it, activeFilter) && (!query || matchesAgent(it, query))))
+        : query ? statusMatched.filter((it) => matchesAgent(it, query)) : statusMatched;
+      // A nested workspace can belong to a different project than its parent.
+      const origin = ws.projectId !== project.id ? projectMap.get(ws.projectId)?.name : '';
+      return { entry, ws, items, wsHit, hits, tasks, origin, rowMeta: null };
     };
     let shown;
     if (!filtering) {
@@ -1328,8 +1353,8 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         : members;
       const decorated = candidateMembers.map(decorate);
       const matched = statusFiltering
-        ? decorated.filter((d) => d.hits.length > 0)
-        : (!projectHit ? decorated.filter((d) => d.wsHit || d.hits.length) : decorated);
+        ? decorated.filter((d) => d.hits.length || d.tasks.size)
+        : (!projectHit ? decorated.filter((d) => d.wsHit || d.hits.length || d.tasks.size) : decorated);
       // Finish automatic expansion before deriving visibility or cache keys:
       // both the project and its cards must describe the state actually drawn.
       const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
@@ -1353,7 +1378,8 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     // read (a new kind of row must add its inputs here); a rename in progress
     // always rebuilds (its input holds state).
     // FT106-02: the repository hint arrives asynchronously; it is part of the group.
-    const hintSig = [repoHints.get(project.id)?.sig ?? null, repoHints.get(project.id)?.repos.length ?? 0, hintsOff.has(project.id)];
+    const hint = focused && repoHints.get(project.id);
+    const hintSig = hint && [hint.sig, hint.repos.length, hintsOff(hostID).has(project.id)];
     const summary = { waiting: 0, active: 0, errors: 0, queued: 0 };
     for (const entry of members) {
       const a = activityOf(entry.ws);
@@ -1376,28 +1402,27 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const navSigs = navExtras.length && agentOpen ? new Array(items.length) : null;
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        const gi = sidebarGroupItem(it);
+        const gi = sidebarGroupItem(it, { showDelegates });
         const ct = rowCacheText(it);
         const wd = rowWord(it);
         const ag = rowAge(it);
         const ind = sidebarRowIndicator(it);
-        const tr = typeof personaTrailingMeta === 'function'
-          ? personaTrailingMeta(it, { word: wd, cache: ct, indicator: ind, age: ag })
-          : (typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word: wd, cache: ct, indicator: ind, age: ag }) : null);
+        const tr = rowTrailingSignal({ word: wd, cache: ct, indicator: ind, age: ag });
         const nx = navSigs ? navExtraItemSig(it, ws.id) : null;
         rowMeta.set(it, { gi, ct, wd, ag, ind, tr, nx });
         if (navSigs) navSigs[i] = nx;
         groupItems[i] = gi;
         cacheTexts[i] = ct;
-        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), subagentAgeSig(it, expandedSublists.has(sublistToggleKey(it)))];
+        itemWords[i] = [wd?.text || '', ag, ind, tr?.text || '', tr?.tone || '', rowModel(it), showDelegates && subagentAgeSig(it)];
       }
       d.rowMeta = rowMeta;
-      d.key = groupSig([focused, needle, activeFilter, projectHit, navigationSig, hostSig,
-        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
+      const taskSig = [...d.tasks].map(([run, list]) => [run, list.length, list.slice(0, VISIBLE_TASKS).map(taskSigOf)]);
+      d.key = groupSig([focused, showDelegates, needle, activeFilter, projectHit, navigationSig, hostSig, project.path, project.name, d.origin,
+        wsSigOf(ws), pinned.has(ws.id), entry.depth, entry.childIds, fresh.has(ws.id), groupItems, navSigs, cacheTexts, itemWords, taskSig, wsHit, hits.length, collapsed.has(ws.id), activityOf(ws),
         focused && ws.id === app.wsId && !filtering ? sshDrops() : null,
         // FT30-01: the row's operation badge (git status, current workspace only).
         focused && ws.id === app.wsId ? opsOf(app.git, ws.roots.map((r) => r.path)).map((x) => [x.root, opText(x.op)]) : null,
-        focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws)]);
+        focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : null, restoreWaiting(ws, hostID, focused)]);
     }
     const headKey = shown.some((d) => d.key === null)
       ? null
@@ -1420,12 +1445,12 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     const groupStart = out.length;
     out.push(renderProjectRow(containsActive, summary));
     if (!open) { if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length }); continue; }
-    const hint = focused ? repoHintRow(project) : null;
-    if (hint) out.push(hint);
+    const hintRow = hint && repoHintRow(project, hostID, hint);
+    if (hintRow) out.push(hintRow);
     if (!ownMembers.length && focused) out.push(h('div.project-empty', h('button.btn.sm', { type: 'button', onclick: () => newWorkspace(project.id) }, icon('plus'), '添加工作区')));
-    for (const { entry, ws, items, wsHit, hits, key, rowMeta } of shown) {
+    for (const { entry, ws, items, wsHit, hits, tasks, key, rowMeta, origin } of shown) {
       const a = activityOf(ws);
-      // Focus only narrows requirement/editor navigation; an empty focus is
+      // Focus only narrows requirement navigation; an empty focus is
       // shown as one compact "add repository" action on the selected row.
       const focus = focusPaths(ws);
       const unfocused = focus.length === 0;
@@ -1442,23 +1467,35 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
       const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
-      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => (rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it)) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
+      const itemInd = (it) => rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it);
+      const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => itemInd(it) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
       // FT30-01: git status is read for the current workspace only.
       const opRoots = focused && ws.id === app.wsId ? ws.roots.map((r) => r.path) : [];
       const ops = opsOf(app.git, opRoots);
       // 2026-11: a partial (sparse) checkout is named on the workspace card.
       // app.git holds the roots whose status was read (the tree's rows).
       const sparse = focused && ws.id === app.wsId ? sparseRoots(app.git, ws.roots.map((r) => r.path)) : [];
-      const toRestore = restoreWaiting(ws);
-      const wsDirectoryName = basename(ws.path) || ws.path;
+      const toRestore = restoreWaiting(ws, hostID, focused);
+      const wsDirectoryName = (ws.path ? basename(ws.path) : '') || ws.path || '';
       const cardRows = [];
+      const working = sessionMode ? items.filter(it => { const ind = itemInd(it); return ind === 'working' || ind === 'background'; }).length : 0;
+      const activityTitle = working ? `${working} 个进行中，共 ${items.length} 个会话` : '';
+      const disclosure = items.length ? stamp(h('button.ws-agents-toggle', {
+        type: 'button', tabindex: sessionMode ? '-1' : undefined, title: activityTitle,
+        'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent${working ? `，${working} 个进行中` : ''}`, 'aria-expanded': String(agentOpen),
+        dataset: { key: `agents:${rid('ws', ws.id)}` },
+        onclick: () => toggleWorkspace(ws.id, hostID),
+      }, h(working ? 'span.ws-agents-working' : 'span', working && working < items.length ? `${working}/${items.length}` : String(items.length)),
+      sessionMode ? null : icon('chevron')), working, items.length, agentOpen) : null;
       cardRows.push(row({
         sig: [hostID, focused, wsSigOf(ws), entry.depth],
         id: rid('ws', ws.id), host: multi ? hostID : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row' + (entry.hasChildren ? ' has-children' : '') + (fresh.has(ws.id) ? ' fresh' : '') + (items.some((it) => it.unread) ? ' unread' : ''), selected: focused && ws.id === app.wsId && !agentCurrent && !pickedAgent,
-        expanded: (items.length || entry.hasChildren) ? workspaceOpen : undefined,
-        label: [ws.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, hasDetails(ws.details) && detailsText(ws.details), entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, unfocused && '尚未添加仓库', items.length && `${items.length} 个 Agent`, a.label, ...ops.map((x) => opText(x.op)), sparse.length && sparseLabel(sparse), toRestore && pendingText(toRestore)].filter(Boolean).join('，'),
-        title: [ws.name, `关注仓库：${focus.length} 个`, ws.roots.filter((r) => !r.linked && !r.external).map((r) => r.path).join('\n')].filter(Boolean).join('\n'),
-        kids: [statusEl(wsStatus || 'idle'), icon(view.kind === 'remote' ? 'server' : 'terminal', 'ic'),
+        expanded: (items.length || tasks.size || entry.hasChildren) ? workspaceOpen : undefined,
+        label: [ws.name, showHost && view.name, origin, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, hasDetails(ws.details) && detailsText(ws.details), entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, unfocused && '尚未添加仓库', items.length && `${items.length} 个 Agent`, a.label, ...ops.map((x) => opText(x.op)), sparse.length && sparseLabel(sparse), toRestore && pendingText(toRestore)].filter(Boolean).join('，'),
+        title: [ws.name, showHost && view.name, origin, `关注仓库：${focus.length} 个`, ws.roots.filter((r) => !r.linked && !r.external).map((r) => r.path).join('\n')].filter(Boolean).join('\n'),
+        kids: [
+          sessionMode ? h('span.ws-folder', { 'aria-hidden': 'true' }, icon('folder')) : null,
+          statusEl(wsStatus || 'idle'),
           h('div.ws-identity', { ondblclick: focused ? (e) => { e.preventDefault(); e.stopPropagation(); if (!e.target.closest('input')) renameWorkspace(liveWs(ws)); } : undefined, title: focused ? '双击重命名工作区' : undefined }, workspaceName(ws, hostID)),
           workspaceStatusMark(ws),
           pinned.has(ws.id) ? h('span.ws-pin', { title: '已固定到顶部', role: 'img', 'aria-label': '已固定到顶部' }, icon('pin')) : null,
@@ -1467,33 +1504,49 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
           sparse.length ? h('span.ws-sparse', { title: sparseTitle(sparse) }, sparseLabel(sparse)) : null,
           a.waiting ? h('span.needs-you', `${a.waiting} 等你回答`) : null,
           toRestore ? h('span.count-pill.restore-pending', { title: `上次有 ${toRestore} 个终端/Agent 待恢复，点击切过去恢复` }, pendingText(toRestore)) : null,
+          sessionMode && showHost ? h('span.ws-host-pill', { title: view.name, dataset: { hostKind: view.kind } }, view.kind === 'remote' ? '远程' : '本地') : null,
+          sessionMode ? disclosure : null,
+          h('button.ws-compose', { type: 'button', tabindex: '-1', title: `在「${ws.name}」新建会话`, 'aria-label': `${ws.name}：新会话`,
+            onpointerenter: (e) => {
+              if (!isFocusedWs(ws)) { e.currentTarget.title = `在「${ws.name}」新建会话`; return; }
+              const path = hooks.sessionDirectory();
+              e.currentTarget.title = [`在「${ws.name}」新建会话  ${shortcutOf('newSession')}`, path].filter(Boolean).join('\n');
+            },
+            onclick: (e) => { e.stopPropagation(); composeIn(ws, hostID); } }, icon('plus')),
         ],
         // FT58-03: a pointer click goes to work (the keyboard into the
         // terminal); Enter while browsing the tree (a click with detail 0)
         // keeps the keyboard in the sidebar.
-        onClick: (e) => { revealWorkspace(ws.id); hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
-        onToggle: (items.length || entry.hasChildren) ? () => toggleWorkspace(ws.id, hostID) : null,
+        onClick: (e) => { hooks.pick(ws.id, null, hostID, { focus: !!e?.detail }); },
+        onToggle: (items.length || tasks.size || entry.hasChildren) ? () => toggleWorkspace(ws.id, hostID) : null,
         menu: focused ? (x, y) => wsMenu(x, y, liveWs(ws)) : null,
         actions: focused ? h('div.row-actions',
           h('button.icon-btn.ws-focus', { type: 'button', tabindex: '-1', title: `${unfocused ? '添加仓库' : '管理关注仓库'}（工作区菜单 ${MENU_KEY}）`, 'aria-label': `${ws.name}：${unfocused ? '添加仓库' : '管理关注仓库'}`, onclick: (e) => { e.stopPropagation(); openFocusPicker(liveWs(ws)); } }, icon(unfocused ? 'folderPlus' : 'folderOpen')),
           h('button.icon-btn.row-more', { type: 'button', tabindex: '-1', title: `工作区操作 (${MENU_KEY})`, 'aria-label': `${ws.name}：工作区操作`, 'aria-haspopup': 'menu', onclick: (e) => { e.stopPropagation(); const b = e.currentTarget.getBoundingClientRect(); wsMenu(b.left, b.bottom, liveWs(ws)); } }, icon('more'))) : null,
       }));
-      cardRows.push(stamp(h('div.ws-meta',
-        h('span.ws-host-pill', { title: view.name, dataset: { hostKind: view.kind } }, view.kind === 'remote' ? '远程' : '本地'), h('span', { title: ws.path }, wsDirectoryName)), view.name, view.kind, ws.path));
-      if (items.length) cardRows.push(stamp(h('button.ws-agents-toggle', {
-        type: 'button', 'aria-label': `${agentOpen ? '收起' : '展开'} ${items.length} 个 Agent`, 'aria-expanded': String(agentOpen),
-        dataset: { key: `agents:${rid('ws', ws.id)}` },
-        onclick: () => toggleWorkspace(ws.id, hostID),
-      }, h('span', typeof sidebarStyle !== 'undefined' && sidebarStyle === 'persona' ? `${items.length} 个 Agent` : `${items.length} agents`), icon('chevron')), items.length, agentOpen));
+      const directory = ws.path !== project.path && wsDirectoryName !== project.name && wsDirectoryName !== ws.name ? wsDirectoryName : '';
+      const detail = origin || directory;
+      if (detail) cardRows.push(stamp(h('div.ws-meta',
+        h('span', { title: ws.path }, detail)), ws.path, detail));
+      if (!sessionMode && disclosure) cardRows.push(disclosure);
       if (focused && ws.id === app.wsId && !filtering) cardRows.push(...sshDropRows(ws));
       const previousRows = new Map([...(previous?.querySelectorAll('.agent-row') || [])].map((r) => [r.dataset.id, r]));
-      const previousSublists = new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n]));
+      const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
         const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item)));
-        const sublist = agentSublistEl(ws, item, previousSublists.get(item.terminalId));
-        if (sublist) cardRows.push(sublist);
+        const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
+        const badge = item.agent?.leader ? preview?.total || 0 : 0;
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge));
+        if (!preview) continue;
+        const { view, visible, total } = preview;
+        const count = badge ? 0 : total;
+        if (view?.items.length) cardRows.push(agentSublistEl(ws, item, previousSublists.get(item.terminalId), view, visible.length ? 0 : count));
+        if (visible.length) cardRows.push(...taskRows(ws, visible, 3 + entry.depth, count));
+      }
+      if (workspaceOpen && tasks.has('')) {
+        const list = tasks.get('');
+        cardRows.push(...taskRows(ws, list.slice(0, VISIBLE_TASKS), 2 + entry.depth, list.length));
       }
       const card = stamp(h('div.ws-card', { role: 'presentation', dataset: { wsCard: ws.id, wsCardHost: hostID, active: String(focused && ws.id === app.wsId), lineageDepth: String(entry.depth), parent: ws.parentId || '' }, style: { '--lineage-depth': entry.depth } }),
         hostID, wsSigOf(ws), focused && ws.id === app.wsId, cardRows.map((r) => r._sig));
@@ -1507,62 +1560,67 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     if (groupKey !== null) nextGroups.set(groupId, { key: groupKey, start: groupStart, end: out.length });
   }
 }
-// The small server glyph every workspace of a remote host carries; the host's
-// name is its tooltip and its accessible name.
-const hostMark = (view) => h('span.host-mark', { title: `位于 ${view.name}`, role: 'img', 'aria-label': `位于 ${view.name}` }, icon('server'));
 // ---------- FT106-02: repositories inside a folder-only project ----------
-const repoHints = new Map(); // project id → {sig, repos}
-const hintsOff = new Set(store.get('loom.sidebar.repoHint.off', []));
+const repoHints = new HostScopedMap(); // project id → {sig, repos}
+const REPO_HINT_OFF = 'loom.sidebar.repoHint.off';
+const hintsOff = hostID => sidebarSet(REPO_HINT_OFF, hostID);
 async function refreshRepoHints() {
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const hints = repoHints.bound(hostID), hidden = hintsOff(hostID);
+  const activeProjectIds = new Set((app.projects || []).map((p) => p.id));
+  for (const id of [...hints.keys()]) if (!activeProjectIds.has(id)) hints.delete(id);
   for (const p of app.projects) {
-    const folders = hintsOff.has(p.id) ? [] : repoHintFolders(p);
+    const folders = hidden.has(p.id) ? [] : repoHintFolders(p);
+    if (!folders.length) { if (hints.delete(p.id) && hostFocused(hostID)) renderSoon(); continue; }
     const sig = folders.join('\n');
-    if (!folders.length) { if (repoHints.delete(p.id)) renderSoon(); continue; }
-    if (repoHints.get(p.id)?.sig === sig) continue;
+    if (hints.get(p.id)?.sig === sig) continue;
     const entry = { sig, repos: [] };
-    repoHints.set(p.id, entry);
+    hints.set(p.id, entry);
     for (const f of folders) {
       try { entry.repos.push(...((await hostApi.browse(f, { repos: true }))?.repos || [])); } catch { /* unreadable folder: nothing to offer */ }
     }
-    if (repoHints.get(p.id) === entry) renderSoon();
+    if (hints.get(p.id) === entry && hostFocused(hostID)) renderSoon();
   }
 }
-// Every workspace of the project that already shows its folder shows the
-// repositories too (D65: a focused repository brings its worktrees).
-async function addReposToProject(p, paths) {
-  const hostApi = apiFor(activeHostID());
+// The picker and the write may outlive a host switch. Only the original
+// host's workspaces can supply the existing focus paths for the update.
+async function addReposToProject(p, paths, hostID) {
+  const hostApi = apiFor(hostID);
   const folders = new Set(repoHintFolders(p));
   const { selectedRoots } = await hostApi.addProjectRoots(p.id, paths);
-  for (const ws of app.workspaces.filter((w) => w.projectId === p.id && focusPaths(w).some((f) => folders.has(f)))) {
-    await hostApi.updateWorkspace(ws.id, { focus: [...new Set([...focusPaths(ws), ...selectedRoots])] });
+  const workspaces = hostFocused(hostID) ? app.workspaces : await hostApi.workspaces();
+  for (const ws of workspaces) {
+    if (ws.projectId !== p.id) continue;
+    const focus = focusPaths(ws);
+    if (focus.some(f => folders.has(f))) await hostApi.updateWorkspace(ws.id, { focus: [...new Set([...focus, ...selectedRoots])] });
   }
-  await refreshProjectViews();
+  if (hostFocused(hostID)) await refreshProjectViews();
   return selectedRoots;
 }
 export async function chooseProjectRepos(p) {
+  const hostID = p.hostID || activeHostID();
   const folders = repoHintFolders(p);
-  const paths = await pickFolder({ title: `选择要加入「${p.name}」的仓库`, start: folders[0] || p.path, multi: true });
+  const paths = await pickFolder({ title: `选择要加入「${p.name}」的仓库`, start: folders[0] || p.path, multi: true, hostID });
   if (!paths?.length) return;
-  try { const added = await addReposToProject(p, paths); toast(`已加入 ${added.length} 个目录`); }
+  try { const added = await addReposToProject(p, paths, hostID); toast(`已加入 ${added.length} 个目录`); }
   catch (e) { toastError('加入失败：', e); }
 }
-function repoHintRow(p) {
-  const hint = repoHints.get(p.id);
-  if (!hint?.repos.length || hintsOff.has(p.id) || !repoHintFolders(p).length) return null;
+function repoHintRow(p, hostID, hint) {
+  const hidden = hintsOff(hostID);
+  if (!hint.repos.length || hidden.has(p.id) || !repoHintFolders(p).length) return null;
   const n = hint.repos.length;
   const all = async () => {
-    try { await addReposToProject(p, hint.repos.map((r) => r.path)); toast(`已加入 ${n} 个仓库`); }
+    try { await addReposToProject(p, hint.repos.map((r) => r.path), hostID); toast(`已加入 ${n} 个仓库`); }
     catch (e) { toastError('加入失败：', e); }
   };
-  const off = () => { hintsOff.add(p.id); store.set('loom.sidebar.repoHint.off', [...hintsOff]); render(); };
+  const off = () => { hidden.add(p.id); store.set(storageSlot(REPO_HINT_OFF, hostID), [...hidden]); render(); };
   return stamp(h('div.project-repo-hint', { role: 'note', style: { '--lvl': 1 }, title: hint.repos.map((r) => r.path).join('\n') },
     icon('repo'), h('span.nm', repoHintText(n)),
     h('span.project-repo-hint-acts',
       h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); all(); } }, '加入全部'),
       h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); chooseProjectRepos(p); } }, '选择…'),
       h('button.btn.sm', { type: 'button', onclick: (e) => { e.stopPropagation(); off(); } }, '不再提示'))),
-  p.id, hint.sig, n);
+  hostID, p.id, hint.sig, n);
 }
 
 // What events call: a burst of Agent/terminal changes rebuilds the tree once.
@@ -1592,29 +1650,27 @@ function agentItems(ws, terminals = agentTerminals()) {
   return rows;
 }
 const agentTitle = (item) => rowTitle(item, cliLabel);
-const liveCard = (run) => { for (const list of app.agentsByWs.values()) { const a = list.find((x) => x.run === run); if (a) return a; } return null; };
 // FT129-03: a waiting row says when its prompt cache goes cold (≤ 5 min).
 const rowCacheText = (item) => item.managed ? cacheSoonText(item.status, item.agent?.usage?.cache?.expiresAt) : '';
 // Only explicit aliases shorten a reported model; unrecognised IDs stay exact.
 const SIDEBAR_MODELS = {
-  'gpt-6.1-sol': '6.1 sol', 'gpt-6-astra': 'astra',
+  'gpt-6.1-sol': '6.1 sol', 'gpt-6.2-sol': '6.2 sol', 'gpt-6-astra': 'astra', 'gpt-6.3-astra': '6.3 astra',
   'claude-opus-4-1': 'opus 4.1', 'claude-opus-4-5': 'opus 4.5',
   'claude-opus-4-6': 'opus 4.6', 'claude-sonnet-4-5': 'sonnet 4.5',
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null) {
-  const gi = pre ? pre.gi : sidebarGroupItem(item);
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0) {
+  const sessionMode = app.settings?.workspaceMode === 'session';
+  const showDelegates = !sessionMode;
+  const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
   const cache = pre ? pre.ct : rowCacheText(item);
   const word = pre ? pre.wd : rowWord(item);
   const age = pre ? pre.ag : rowAge(item);
   const indicator = pre ? pre.ind : sidebarRowIndicator(item);
-  const trailing = pre ? pre.tr : (typeof personaTrailingMeta === 'function'
-    ? personaTrailingMeta(item, { word, cache, indicator, age })
-    : (typeof rowTrailingSignal === 'function' ? rowTrailingSignal({ word, cache, indicator, age }) : null));
+  const trailing = pre ? pre.tr : rowTrailingSignal({ word, cache, indicator, age });
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
-  const style = typeof sidebarStyle !== 'undefined' ? sidebarStyle : 'classic';
-  const key = groupSig([ws.id, ws.hostID || '', style, gi, lvl, selected, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
+  const key = groupSig([ws.id, ws.hostID || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1632,15 +1688,16 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   // FT97-01: what it said last this turn, in the tooltip only.
   const said = managed ? saidParts(item.agent?.said, item.status === 'working') : null;
   // Keep workflow progress in the complete row description.
-  const run = runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0] || null;
+  const run = showDelegates && runningWorkflows(managed ? item.agent?.workflows : item.workflows)[0];
   const bgCount = managed ? (item.agent?.backgroundCommands || 0) : (item.backgroundCommands || 0);
   const tag = item.nameTag || '';
   const model = item.model || '';
   const modelText = Object.hasOwn(SIDEBAR_MODELS, model) ? SIDEBAR_MODELS[model] : model;
-  const engine = cliLabel(item.engine || item.profile) || 'Agent';
+  const engine = cliLabel(item.engine === 'other' ? item.profile : item.engine || item.profile) || 'Agent';
   const plan = planOf({ plan: item.agent?.plan });
-  const lead = leadBadge(item.agent);
-  const workers = lead ? workerCounts(item.agent) : null;
+  const lead = showDelegates ? leadBadge(item.agent) : null;
+  const countText = total || lead?.count;
+  const leadTitle = total && total !== lead?.count ? `共 ${total} 项，侧栏显示前 ${VISIBLE_TASKS} 项，查看完整列表` : lead?.title;
   // Keep the existing detail formatters, without competing with the name.
   const hasBg = (item.status === 'done' || item.status === 'interrupted') && bgCount > 0;
   const details = [
@@ -1654,27 +1711,31 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     ...extra.map((x) => x.label),
   ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
   const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
-  const aria = [title, tag, engine, model || '模型未知', lead?.title, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
+  const aria = [title, tag, engine, model || '模型未知', leadTitle, status, ...details, hook && HOOK_FAILURE_TEXT, end?.long, stamp, !managed && '手动启动'].filter(Boolean).join('，');
   const titleNode = h('span.nm.agent-title' + (tag ? '.tagged' : ''),
     parts.type ? h('span.agent-title-field', parts.type) : null,
     parts.type ? h('span.agent-title-sep', ' | ') : null,
     h('span.agent-title-topic', h('span.agent-title-lead', topic.lead), topic.tail ? h('span.agent-title-tail', topic.tail) : null),
     tag ? h('span.agent-title-tag', '· ' + tag) : null);
+  const timer = item.scheduled?.count ? scheduledChip({
+    run: item.run, terminal: item.terminalId, scheduled: item.scheduled, compact: true,
+  }, ws.hostID) : null;
   const trailingTitle = trailing ? (age && trailing.tone !== 'age' ? `${trailing.text} · ${age}` : trailing.text) : '';
   const node = row({
-    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' ? ' is-working' : ''),
+    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
     selected,
     label: aria,
-    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, lead?.title, status, ...details, ...childRunLines(managed ? item.agent : item), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
+    title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
     kids: [statusEl(indicator, { sm: true, label: status }),
-      cliLogo(item.profile || item.engine, item.engine),
+      cliLogo(item.profile, item.engine),
       titleNode,
-      modelText ? h('span.agent-model', { title: model }, modelText) : null,
-      trailing ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
+      item.status === 'working' && modelText ? h('span.agent-model', { title: model }, modelText) : null,
+      timer,
+      trailing && !(timer && trailing.tone === 'age') ? h('span.agent-trailing', { dataset: { tone: trailing.tone }, title: trailingTitle }, trailing.text) : null,
       managed && lead ? h('button.agent-team-entry', {
-        type: 'button', tabindex: '-1', title: `查看团队：${title}\n${lead.title}\n${status}`, 'aria-label': `查看团队：${title}，${lead.title}，${status}`,
-        onclick: (e) => { e.stopPropagation(); openTeam(ws, item); },
-      }, icon('agents'), h('span.agent-team-count', { 'aria-hidden': 'true' }, workers ? workers.running > 99 ? '99+' : workers.running : '?')) : null,
+        type: 'button', tabindex: '-1', title: `查看子代理：${title}\n${leadTitle}\n${status}`, 'aria-label': `查看子代理：${title}，${leadTitle}，${status}`,
+        onclick: (e) => { e.stopPropagation(); openDelegates(ws, item); },
+      }, icon('agents'), countText ? h('span.agent-team-count', { 'aria-hidden': 'true' }, countText > 99 ? '99+' : countText) : null) : null,
       ...extra.map((x) => x.node)],
     onClick: (e) => {
       if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
@@ -1692,23 +1753,57 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   return node;
 }
 
-// Open the existing team pane at its root (or a named member when provided).
-async function openTeam(ws, item, member = null) {
+async function openDelegates(ws, item) {
   const seq = ++navSeq;
   const intent = beginNavigation();
   try { await hooks.pick(ws.id, item.context || null, ws.hostID, { intent }); }
-  catch (e) { toastError('打开团队失败：', e); return; }
+  catch (e) { toastError('打开子代理失败：', e); return; }
   if (seq !== navSeq || !intent() || !isFocusedWs(ws)) return;
-  bus.emit('agent-session-view', { run: item.run, view: 'team', member, intent });
+  bus.emit('show-delegates', { run: item.run, terminal: item.terminalId, intent });
 }
 
 const RETRY_FORK = '用同样的上下文重试';
 
-function agentSublistEl(ws, item, previous = null) {
-  const view = projectSubagents(item);
-  if (!view) return null;
+const taskSigOf = (t) => [t.id, t.name, t.state, t.outcome, rowDetail(t)];
+
+// The search result or a blocked task always gets a slot. Otherwise show
+// at least one task alongside active native members when both are present.
+function delegatePreview(item, list, filtering) {
+  const tasks = list ? list.slice(0, VISIBLE_TASKS) : [];
+  const reserved = filtering || !tasks.length ? tasks.length : Math.max(1, tasks.filter(t => t.outcome === 'blocked').length);
+  const view = projectSubagents(item, { limit: VISIBLE_TASKS - reserved });
+  if (!view && !tasks.length) return null;
+  const rows = view?.items.length || 0;
+  const total = rows + (view?.hiddenCount || 0) + (list?.length || 0);
+  return { view, visible: tasks.slice(0, VISIBLE_TASKS - rows), total: total > VISIBLE_TASKS ? total : 0 };
+}
+
+const taskTotal = n => n > VISIBLE_TASKS ? h('span.task-total', `共 ${n} 项`) : null;
+
+function taskRows(ws, visible, level, total) {
+  return visible.map((t, i) => {
+    const count = i === visible.length - 1 ? total : 0;
+    const title = rowDetail(t);
+    const state = rowState(t);
+    const tone = rowTone(t);
+    return row({
+      id: `task:${t.id}`, kind: 'task', ws: ws.id, lvl: level, cls: 'session-task task-' + tone,
+      title, label: `后台任务 ${t.name}，${state}，查看执行过程`, sig: [ws.hostID, ws.id, taskSigOf(t), count],
+      kids: [h('span.task-name', t.name || t.id),
+        t.state === 'running' && !t.autoRound ? statusEl('working', { sm: true, label: state }) : h('span.task-state', state),
+        taskTotal(count)],
+      onClick: async () => {
+        const intent = beginNavigation();
+        if (!isFocusedWs(ws)) await hooks.pick(ws.id, null, ws.hostID, { intent });
+        if (intent() && isFocusedWs(ws)) openBgTask(t.id);
+      },
+    });
+  });
+}
+
+function agentSublistEl(ws, item, previous, view, total) {
   const ownerTitle = agentTitle(item);
-  const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view]);
+  const key = groupSig([ws.id, ws.hostID || '', item.terminalId, item.run, item.context, ownerTitle, view, total]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarSublistKept'); return previous; }
   const children = [];
   for (const entry of view.items) {
@@ -1720,12 +1815,6 @@ function agentSublistEl(ws, item, previous = null) {
         statusEl(entry.status, { sm: true }),
         h('span.subagent-name', entry.label),
         entry.meta ? h('span.subagent-meta', entry.meta) : null));
-    } else if (entry.kind === 'overflow') {
-      children.push(h('div.subagent-row.subagent-overflow', {
-        title: entry.title,
-        dataset: { key: `submore:${item.terminalId}`, subKind: 'overflow' },
-      },
-        h('span.subagent-name', entry.label)));
     } else {
       const cls = 'div.subagent-row' + (entry.status === 'waiting' ? '.subagent-waiting' : entry.status === 'error' ? '.subagent-error' : '');
       children.push(h(cls, {
@@ -1738,6 +1827,7 @@ function agentSublistEl(ws, item, previous = null) {
         entry.meta ? h('span.subagent-meta', entry.meta) : null));
     }
   }
+  if (total) children.at(-1).append(taskTotal(total));
   const node = stamp(h('div.agent-sublist', {
     role: 'group',
     'aria-label': `${ownerTitle} 子 Agent 与工作流`,
@@ -1766,7 +1856,7 @@ function agentSublistEl(ws, item, previous = null) {
 // included (FT130-01 supersedes U137's tab-only rename).
 function agentMenu(x, y, ws, item, title) {
   const card = item.managed ? liveCard(item.run) || item.agent : null;
-  const plan = planOf({ plan: liveCard(item.run)?.plan || item.agent?.plan });
+  const plan = planOf({ plan: card?.plan });
   const there = async (fn) => {
     if (app.wsId !== ws.id) {
       try { await hooks.pick(ws.id, item.context || null); }
@@ -1779,20 +1869,20 @@ function agentMenu(x, y, ws, item, title) {
     { header: title },
     { label: '打开', icon: 'terminal', onClick: () => openAgentRow(ws, item) },
     card && earlyEnd(card) ? { label: RETRY_FORK, icon: 'branch', onClick: () => bus.emit('fork-retry', { card }) } : null,
-    card ? { label: card.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
-    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', item.run) } : null,
+    card ? { label: '查看会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
+    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: item.run, hostID: ws.hostID || activeHostID(), wsID: ws.id }) } : null,
     card ? interruptItem(card) : null,
     // A failed status hook has its own restart entry (FT68-01, below); one
     // restart per menu.
     card && !card.hookFailure ? restartItem(card) : null,
     card?.hookFailure ? { label: RESTART_LABEL, icon: 'refresh', title: HOOK_FAILURE_TEXT, onClick: () => there(() => bus.emit('agent-restart-keep', item.run)) } : null,
-    ...(answerable(card) ? answerMenuItems({ run: item.run, ws: ws.id, terminal: item.terminalId, ctx: item.context }) : []),
+    ...(answerable(card) ? answerMenuItems({ run: item.run, hostID: ws.hostID || activeHostID(), ws: ws.id, crossWorkspace: ws.id !== app.wsId, terminal: item.terminalId, ctx: item.context }) : []),
     { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(item, card, title) },
     // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
-    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan) } : null,
+    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan, { fallbackAnchor: () => document.querySelector(`.t-row[data-ws="${CSS.escape(ws.id)}"][data-id="${CSS.escape('agent:' + item.terminalId)}"]`) }) } : null,
     { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
-    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id)] : []),
-    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y })] : []),
+    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id, { hostID: ws.hostID || activeHostID(), card })] : []),
+    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID: ws.hostID || activeHostID(), ws: ws.id, card })] : []),
     ...(item.run ? ext.agentMenu.flatMap((fn) => fn(ws, item, title) || []) : []),
     '-',
     { label: '关闭终端', icon: 'x', danger: true, onClick: () => closeAgentTerminal(ws, item, title) },
@@ -1819,31 +1909,41 @@ export async function closeAgentTerminal(ws, item, title) {
   const hostApi = apiFor(hostID);
   // A same-id workspace on another host is not this page's pane.
   if (sameHostID(hostID, activeHostID()) && ws.id === app.wsId && closeTerminal(item.terminalId)) return;
+  const intent = beginNavigation();
+  const origin = focusRef();
   const card = item.agent;
   const bg = card?.state === 'done' ? { count: card.backgroundCommands || 0, names: card.backgroundNames || [] } : null;
-  const { title: q, body, ok } = closePaneText(title, item.managed, bg, item.managed ? await queueNoteOf([item.run], hostID) : '');
-  if (!(await confirmDialog(q, body, { ok, danger: true }))) return;
+  const note = item.managed ? await queueNoteOf([item.run], hostID) : '';
+  if (!intent() || !stillFocused(origin)) return;
+  const { title: q, body, ok } = closePaneText(title, item.managed, bg, note);
+  if (!(await confirmDialog(q, body, { ok, danger: true, navigationIntent: intent }))) return;
   try { await hostApi.deleteTerminal(item.terminalId); }
-  catch (e) { if (e.status !== 404) { toastError('关闭失败：', e); return; } }
-  refreshAgentTerminals();
-  bus.emit('agents-changed');
+  catch (e) { if (e.status !== 404) { if (hostFocused(origin.hostID)) toastError('关闭失败：', e); return; } }
+  if (hostFocused(hostID)) {
+    refreshAgentTerminals();
+    bus.emit('agents-changed');
+  } else {
+    bus.emit('remote-terminal-closed', { hostID, wsID: ws.id, terminalId: item.terminalId, run: item.run || '' });
+  }
 }
 async function openAgentRow(ws, item) {
   const seq = ++navSeq;
   landing = { ws: ws.id, id: item.terminalId, seq };
   let landed = false;
+  const existingPane = typeof paneOf === 'function' ? paneOf(item.terminalId, ws.hostID) : null;
+  const wantLatest = !!(item.unread || existingPane?.unread?.() || existingPane?.chat?.tailEnd !== undefined);
   try {
     const local = sameHostID(ws.hostID || activeHostID(), activeHostID());
     const nav = hooks.pick(ws.id, item.context || null, ws.hostID);
     // N4: a revisited workspace is drawn with its live panes before the list
     // read ends; the Agent's terminal takes the keyboard now.
-    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId);
+    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId, { revealLatest: wantLatest });
     const ui = local ? app.ui : null, ctx = app.ui.ctx;
     try { await nav; }
     catch (e) { toastError('打开 Agent 失败：', e); return; }
     if (seq !== navSeq || !isFocusedWs(ws) || (ui && (app.ui !== ui || app.ui.ctx !== ctx))) return;
     // The existing terminal is the destination; never open a new session page.
-    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq });
+    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq, revealLatest: wantLatest });
   } finally {
     // Not landed (failed, gone, or overtaken): the tree stops showing this
     // Agent as the destination.
@@ -1940,7 +2040,7 @@ function ctxMenu(x, y, ws, it) {
     { header: it.name },
     { label: '新建终端', icon: 'terminal', onClick: () => hooks.newTerminal(ws.id, it.key) },
     { label: '新建 Agent…', icon: 'agents', onClick: () => hooks.newAgent(ws.id, it.key) },
-    hasCap(CAP.editor) ? { label: '在 VS Code 中打开', icon: 'code', onClick: () => hooks.openCode(ws.id, it.key) } : null,
+    { label: '浏览工作区文件', icon: 'files', onClick: () => hooks.openFiles(ws.id, it.key) },
     ...(external.length ? ['-', ...external] : []),
     '-',
     { label: it.roots.length > 1 ? '复制路径（全部仓库）' : '复制路径', icon: 'copy', onClick: () => copy(it.path || it.roots.join('\n')) },
@@ -1979,11 +2079,23 @@ function projectMenu(x, y, p) {
         await apiFor(hostID).deleteProject(p.id);
         if (!hostFocused(hostID)) return; // deleted there; this page shows another host now
         app.projects = app.projects.filter((x) => x.id !== p.id);
+        repoHints.bound(hostID).delete(p.id);
         collapsedProjects().delete(p.id); saveCollapsed();
-        hooks.workspacesChanged(null); // the zero-project screen also drops the editor column
+        hooks.workspacesChanged(null);
       } catch (e) { toastError('删除项目失败：', e); }
     } },
   ], { label: `${p.name} 项目菜单` });
+}
+// Resolve the target workspace first. A subsequent navigation supersedes
+// the request, including when a different host is still connecting.
+async function composeIn(ws, hostID = ws.hostID) {
+  const intent = beginNavigation();
+  try {
+    if (!isFocusedWs(ws) || hostID && !hostFocused(hostID)) await hooks.pick(ws.id, null, hostID, { intent });
+    if (intent() && isFocusedWs(ws) && (!hostID || hostFocused(hostID))) bus.emit('run', 'newSession');
+  } catch (e) {
+    if (intent()) toastError('打开工作区失败：', e);
+  }
 }
 function wsMenu(x, y, w) {
   const focus = focusPaths(w);
@@ -2000,6 +2112,7 @@ function wsMenu(x, y, w) {
     { label: focus.length ? '管理关注仓库…' : '添加仓库…', icon: 'folderOpen', onClick: () => openFocusPicker(w) },
     { label: '选择工作目录…', icon: 'folder', onClick: () => openDirectories(w) },
     ...(external.length ? ['-', ...external, '-'] : ['-']),
+    { label: '新会话', key: isFocusedWs(w) ? shortcutOf('newSession') : '', onClick: () => composeIn(w) },
     withNew('cmd:activeSessions', { label: '活动会话…', icon: 'agents', onClick: () => openActivities(w) }),
     '-',
     { label: '创建检查点', icon: 'restore', onClick: () => import('./checkpoints.js').then((m) => m.createManualCheckpoint(w)).catch((e) => toastError('创建检查点失败：', e)) },
@@ -2297,9 +2410,10 @@ export async function openDirectories(ws, { retired = false } = {}) {
   const offUpdated = bus.on('workspace-updated', () => { ws = app.workspaces.find((w) => w.id === ws.id) || ws; paint(); });
   const offNotes = bus.on('self-notes', paint); // a task note's mark (FT44-04)
   const offPrecheck = bus.on('precheck-changed', paint);
+  const offWs = bus.on('workspace', () => ctl?.close(null, { restoreFocus: false }));
   try {
     await modal({ title: `选择工作目录 · ${ws.name}`, body, buttons: [{ label: '关闭', value: null }], init: (c) => { ctl = c; } });
-  } finally { unbindDirIme?.(); offUpdated(); offNotes(); offPrecheck(); }
+  } finally { unbindDirIme?.(); offUpdated(); offNotes(); offPrecheck(); offWs(); }
 }
 
 // Persist one workspace's focused Project directories. Other workspaces keep
@@ -2318,8 +2432,8 @@ async function updateWorkspaceFocus(ws, paths) {
 // listed; adding a folder uses the OS picker and never scans children.
 export async function openFocusPicker(ws = app.ws) {
   if (!ws) return false;
-  const hostApi = apiFor(ws.hostID || activeHostID()); // the workspace's own host (L1)
-  const target = () => app.workspaces.find((w) => w.id === ws.id) || ws;
+  const hostID = ws.hostID || activeHostID(), hostApi = apiFor(hostID);
+  const target = () => (hostFocused(hostID) && app.workspaces.find((w) => w.id === ws.id)) || ws;
   const selected = new Set(focusPaths(target()));
   const list = h('div.directory-list.focus-list', { role: 'group', 'aria-label': '项目目录' });
   const err = h('div.error-text', { role: 'alert' });
@@ -2350,12 +2464,12 @@ export async function openFocusPicker(ws = app.ws) {
   };
   const add = h('button.btn', { type: 'button', onclick: async () => {
     const current = target();
-    const paths = await pickFolder({ title: '添加项目目录并关注', start: current.path, multi: true });
+    const paths = await pickFolder({ title: '添加项目目录并关注', start: current.path, multi: true, hostID });
     if (!paths?.length) return;
     saving = true; err.textContent = ''; paint();
     try {
       const { selectedRoots } = await hostApi.addProjectRoots(current.projectId, paths);
-      await refreshProjectViews();
+      if (hostFocused(hostID)) await refreshProjectViews();
       for (const root of selectedRoots) selected.add(root);
       paint();
     } catch (e) { showError(err, e); }
@@ -2384,31 +2498,38 @@ export async function openFocusPicker(ws = app.ws) {
 // A directory removal is two requests around one explicit confirmation. A
 // changed plan closes this dialog and opens the fresh server plan; an ordinary
 // failure stays in place with its error and keyboard focus.
-async function removeProjectDirectory(hostApi, project, path) {
+async function removeProjectDirectory(hostID, hostApi, project, path, alive = () => hostFocused(hostID)) {
   let plan;
   try { plan = await hostApi.projectRootRemovalPlan(project.id, path); }
   catch (e) { return { removed: false, error: e }; }
   for (;;) {
+    if (!alive()) return { removed: false, error: null };
     const text = projectRootRemovalText(plan);
     const err = h('div.error-text', { role: 'alert' });
     const body = h('div.root-removal-plan', ...text.body.map((line) => h('p', line)), err);
+    let ctlRef = null;
+    const offHost = bus.on('host', () => { if (!hostFocused(hostID)) ctlRef?.close?.(null); });
     const buttons = [{ label: text.blocked ? '关闭' : '取消', value: null }];
     if (!text.blocked) buttons.push({ label: text.ok, danger: true, onClick: async (ctl) => {
+      if (!hostFocused(hostID)) { ctl.close(null); return false; }
       const btn = ctl.box.querySelector('footer .btn.danger');
       btn.disabled = true; err.textContent = '';
       try {
-        await whileRemovingRoots([path], () => hostApi.removeProjectRoot(project.id, path, plan.token));
+        await whileRemovingRoots([path], () => hostApi.removeProjectRoot(project.id, path, plan.token), hostID);
         // The registration write succeeded. A view refresh failure is not a
         // reason to retry that write; the next worktrees frame also re-reads.
-        try { await refreshProjectViews(); }
-        catch (e) { toastError('解除登记已保存，但刷新项目目录失败：', e); }
+        if (hostFocused(hostID)) {
+          try { await refreshProjectViews(); }
+          catch (e) { if (hostFocused(hostID)) toastError('解除登记已保存，但刷新项目目录失败：', e); }
+        }
         return true;
       } catch (e) {
         if (e instanceof ApiError && e.status === 409 && e.body?.plan) return { changed: e.body.plan };
-        showError(err, e); return false;
-      } finally { btn.disabled = false; btn.focus(); }
+        if (hostFocused(hostID)) showError(err, e);
+        return false;
+      } finally { btn.disabled = false; if (btn.isConnected) btn.focus(); }
     } });
-    const result = await modal({ title: text.title, body, buttons, center: true });
+    const result = await modal({ title: text.title, body, buttons, center: true, init: (c) => { ctlRef = c; }, onDispose: () => offHost() }).finally(() => offHost());
     if (result?.changed) { plan = result.changed; continue; }
     return { removed: result === true, error: null };
   }
@@ -2416,23 +2537,24 @@ async function removeProjectDirectory(hostApi, project, path) {
 
 export async function projectDirectories(project) {
   if (!project) return;
-  const hostApi = apiFor(project.hostID || activeHostID()); // the project's own host (L1)
+  const hostID = project.hostID || activeHostID(), hostApi = apiFor(hostID);
   const list = h('div.directory-list'), err = h('div.error-text', { role: 'alert' });
   const filter = h('input.text', { type: 'search', 'aria-label': '筛选项目目录', placeholder: '筛选目录或路径', oninput: () => paint() });
   let saving = false;
-  const current = () => app.projects.find(p => p.id === project.id);
+  const current = () => hostFocused(hostID) ? app.projects.find(p => p.id === project.id) : project;
   const paint = () => {
     const p = current();
     list.replaceChildren();
     // Project roots carry no view fields; a workspace of the project says which are gone.
-    const missing = new Set((app.workspaces.find((w) => w.projectId === p?.id)?.roots || []).filter((r) => r.missing).map((r) => r.path));
+    const roots = hostFocused(hostID) && app.workspaces.find((w) => w.projectId === p?.id)?.roots;
+    const missing = new Set((roots || []).filter((r) => r.missing).map((r) => r.path));
     for (const root of directoryRows((p?.roots || []).map((r) => ({ ...r, missing: missing.has(r.path) })), filter.value)) {
       const isDefault = root.path === p.path;
       list.append(h('div.directory-entry.project-directory', { dataset: { root: root.path } },
         h('span.directory-label', h('span', root.path), h('small', [isDefault ? '默认目录' : '项目共享目录', root.missing ? '已不存在' : ''].filter(Boolean).join(' · '))),
         h('button.btn.sm', { type: 'button', disabled: isDefault || saving, 'aria-label': `设为默认目录 ${root.path}`, onclick: async () => {
           saving = true; err.textContent = ''; paint();
-          try { await hostApi.updateProject(p.id, { path: root.path }); await refreshProjectViews(); }
+          try { await hostApi.updateProject(p.id, { path: root.path }); if (hostFocused(hostID)) await refreshProjectViews(); }
           catch (e) { showError(err, e); }
           finally { saving = false; paint(); }
         } }, isDefault ? '当前默认' : '设为默认'),
@@ -2443,8 +2565,9 @@ export async function projectDirectories(project) {
           saving = true; err.textContent = '';
           for (const button of $$('button', list)) button.disabled = true;
           add.disabled = true;
-          const outcome = await removeProjectDirectory(hostApi, p, root.path);
+          const outcome = await removeProjectDirectory(hostID, hostApi, p, root.path, () => list.isConnected && hostFocused(hostID));
           saving = false;
+          if (!list.isConnected || !hostFocused(hostID)) return;
           if (outcome.error) showError(err, outcome.error);
           paint();
           const targetRoot = outcome.removed ? nextFocus : root.path;
@@ -2457,10 +2580,10 @@ export async function projectDirectories(project) {
   };
   const add = h('button.btn', { type: 'button', onclick: async () => {
     const p = current();
-    const paths = await pickFolder({ title: '添加项目共享目录', start: p.path, multi: true });
+    const paths = await pickFolder({ title: '添加项目共享目录', start: p.path, multi: true, hostID });
     if (!paths?.length) return;
     saving = true; err.textContent = ''; paint();
-    try { await hostApi.addProjectRoots(p.id, paths); await refreshProjectViews(); }
+    try { await hostApi.addProjectRoots(p.id, paths); if (hostFocused(hostID)) await refreshProjectViews(); }
     catch (e) { showError(err, e); }
     finally { saving = false; paint(); }
   } }, icon('folderPlus'), '添加目录…');
@@ -2555,8 +2678,8 @@ export async function newProject({ hostID: preferred } = {}) {
     pathLabel.textContent = mode === 'existing' ? '默认目录' : '父目录';
     path.setAttribute('aria-label', mode === 'existing' ? '项目默认路径' : '目标父目录');
     path.placeholder = mode === 'existing' ? '选择默认目录' : '选择父目录';
-    pathHint.textContent = mode === 'existing' ? '只加入所选目录；不会自动导入子仓库。创建项目时同时创建默认工作区。'
-      : '目录位于所选宿主上；创建项目时同时创建默认工作区。';
+    pathHint.textContent = mode === 'existing' ? '只加入所选目录；不会自动导入子仓库。新项目包含一个名为 default 的工作区。'
+      : '目录位于所选宿主上；新项目包含一个名为 default 的工作区。';
   } });
   const hostState = h('div.host-pick-state', { role: 'status' });
   const select = h('select.text', { id: 'np-host', 'aria-label': '项目所在位置' });
@@ -2581,8 +2704,12 @@ export async function newProject({ hostID: preferred } = {}) {
     const view = hostView(target);
     if (!view?.online) return;
     const where = view.kind === 'remote' ? `选择 ${view.name} 上的项目默认目录` : '选择项目默认目录';
-    const p = await pickFolder({ title: where, start: path.value, hostID: target });
-    if (p) { path.value = p; path.dispatchEvent(new Event('input', { bubbles: true })); }
+    const hostID = target;
+    const p = await pickFolder({ title: where, start: path.value, hostID });
+    if (!p) return;
+    if (hostID !== target) { drafts.set(hostID, p); return; }
+    path.value = p;
+    path.dispatchEvent(new Event('input', { bubbles: true }));
   });
   select.addEventListener('change', () => {
     if (select.value === ADD_HOST) { select.value = target; hostAction('add'); return; }

@@ -309,6 +309,7 @@ func TestLinkedWorktreesComeWithTheirRepository(t *testing.T) {
 	dial := func(ws wsView, root string) *feedConn {
 		conn := e.feed(t, "watch", ws.ID, map[string]any{"roots": []string{root}})
 		readType(t, conn, "git", 5*time.Second)
+		eventually(t, "git watch in place", func() bool { return e.s.watches.Watching(root) })
 		return conn
 	}
 	conn := dial(v, a)
@@ -368,6 +369,77 @@ func TestLinkedWorktreesComeWithTheirRepository(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("task %+v not saved: %+v", task, p.Roots)
+	}
+}
+
+// Regression test: git for-each-ref --format=%(refname:short) emits
+// "heads/<branch>" when a same-named tag or remote ref exists, causing
+// linkedWorktrees.list to miss merged branches. Verify lightweight tags,
+// annotated tags, slash branches, heads/-prefixed branches, and fresh-at-base
+// worktrees shadowed by same-named tags.
+func TestLinkedWorktreesMergedBranchIgnoresSameNamedTag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, _ := e.repos()
+	wts := filepath.Join(e.home, "repos", "a", "worktrees")
+
+	addMerged := func(dirName, branch, file string) string {
+		wt := filepath.Join(wts, dirName)
+		git(t, a, "worktree", "add", "-q", "-b", branch, wt)
+		write(t, filepath.Join(wt, file), file+"\n")
+		git(t, wt, "add", "-A")
+		git(t, wt, "commit", "-qm", file)
+		git(t, a, "merge", "-q", "--no-ff", branch, "-m", "merge "+branch)
+		age(t, wt, 2*24*time.Hour)
+		return wt
+	}
+
+	feat := addMerged("feat", "feat", "feat.txt")
+	ann := addMerged("ann", "ann", "ann.txt")
+	slash := addMerged("slash", "topic/sub", "slash.txt")
+	heads := addMerged("heads", "heads/weird", "heads.txt")
+
+	// Advance base past all merged branches so raw.Head != baseCommit.
+	write(t, filepath.Join(a, "after.txt"), "after\n")
+	git(t, a, "add", "-A")
+	git(t, a, "commit", "-qm", "after")
+
+	// Fresh worktree still at baseCommit: must remain Idle == "" even with a same-named tag.
+	fresh := filepath.Join(wts, "fresh")
+	git(t, a, "worktree", "add", "-q", "-b", "fresh", fresh)
+	age(t, fresh, 2*24*time.Hour)
+
+	// Create same-named tags that trigger %(refname:short) disambiguation.
+	git(t, a, "tag", "feat")
+	git(t, a, "tag", "-a", "ann", "-m", "annotated tag")
+	git(t, a, "tag", "topic/sub")
+	git(t, a, "tag", "heads/weird")
+	git(t, a, "tag", "fresh")
+
+	var v wsView
+	e.createProject("标签同名", []string{a}, &v)
+	e.s.StartLinkedWorktrees()
+	eventually(t, "linked worktrees listed", func() bool { return rootAt(e.wsRoots(v.ID), feat) != nil })
+
+	w := e.wsRoots(v.ID)
+	got := map[string]string{
+		"feat":  rootAt(w, feat).Idle,
+		"ann":   rootAt(w, ann).Idle,
+		"slash": rootAt(w, slash).Idle,
+		"heads": rootAt(w, heads).Idle,
+		"fresh": rootAt(w, fresh).Idle,
+	}
+	want := map[string]string{
+		"feat":  "merged",
+		"ann":   "merged",
+		"slash": "merged",
+		"heads": "merged",
+		"fresh": "",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("idle with same-named tags = %v, want %v", got, want)
 	}
 }
 

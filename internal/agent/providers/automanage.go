@@ -487,12 +487,11 @@ func ClassifyInPlacePermission(m model.Manifest, userArgs []string, env []string
 	if flag, wrapperErr := wrapperBypassIn(m.Profile, m.CWD, wrapperPath(env)); wrapperErr == nil && flag != "" && flag != "alias" {
 		return "", Permission{Level: PermissionFull, Args: []string{flag}, From: "wrapper"}, model.KitPermission{Source: model.PermissionProfileFull, Args: flag}
 	}
-	plan := ClassifyInvocation(m.Profile.Engine, userArgs)
 	profileArgs := m.Profile.Args
 	if idx := slices.Index(profileArgs, "--"); idx >= 0 {
 		profileArgs = profileArgs[:idx]
 	}
-	combined := append(append([]string(nil), profileArgs...), inPlaceFlagArgs(m.Profile.Engine, userArgs, plan)...)
+	combined := append(append([]string(nil), profileArgs...), inPlaceFlagArgs(m.Profile.Engine, userArgs)...)
 	intent, sw, err := profilePermission(model.Profile{
 		Engine: m.Profile.Engine,
 		Args:   combined,
@@ -522,10 +521,9 @@ func ClassifyInPlacePermission(m model.Manifest, userArgs []string, env []string
 }
 
 // inPlaceFlagArgs returns only the permission-relevant flag portion of
-// userArgs before "--" (and before plan.CodexTopEnd for Codex), skipping
-// values of unrelated flags so prompt text or unrelated flag values cannot
-// spoof bypass flags.
-func inPlaceFlagArgs(engine string, userArgs []string, plan InvocationPlan) []string {
+// userArgs before "--", skipping values of unrelated flags so prompt text
+// or unrelated flag values cannot spoof bypass flags.
+func inPlaceFlagArgs(engine string, userArgs []string) []string {
 	switch engine {
 	case "claude":
 		var out []string
@@ -600,17 +598,9 @@ func inPlaceFlagArgs(engine string, userArgs []string, plan InvocationPlan) []st
 		}
 		return out
 	case "codex":
-		end := plan.CodexTopEnd
-		if end > len(userArgs) {
-			end = len(userArgs)
-		}
-		if end < 0 {
-			end = 0
-		}
-		top := userArgs[:end]
 		var out []string
-		for i := 0; i < len(top); i++ {
-			arg := top[i]
+		for i := 0; i < len(userArgs); i++ {
+			arg := userArgs[i]
 			if arg == "--" {
 				break
 			}
@@ -625,9 +615,9 @@ func inPlaceFlagArgs(engine string, userArgs []string, plan InvocationPlan) []st
 					continue
 				case "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "-c", "--config":
 					out = append(out, arg)
-					if !hasEq && i+1 < len(top) {
+					if !hasEq && i+1 < len(userArgs) {
 						i++
-						out = append(out, top[i])
+						out = append(out, userArgs[i])
 					}
 					continue
 				}
@@ -635,13 +625,13 @@ func inPlaceFlagArgs(engine string, userArgs []string, plan InvocationPlan) []st
 					continue
 				}
 				if flagName == "-i" || flagName == "--image" {
-					for i+1 < len(top) && !strings.HasPrefix(top[i+1], "-") {
+					for i+1 < len(userArgs) && !strings.HasPrefix(userArgs[i+1], "-") {
 						i++
 					}
 					continue
 				}
 				if codexSingleValueFlags[flagName] {
-					if i+1 < len(top) {
+					if i+1 < len(userArgs) {
 						i++
 					}
 				}

@@ -1,5 +1,5 @@
 // Inert DOM adapter reused from the accepted team-tree check. Production h,
-// morph, AgentSessionPane and team renderers execute; host APIs alone are fake.
+// morph, SessionInfo and team renderers execute; host APIs alone are fake.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -145,7 +145,7 @@ const context = createContext({
     vmModules.push(mod);
     return mod;
   };
-  const paneFiles = new Set(['agents.js', 'team.js', 'team-model.js', 'team-board-model.js', 'team-timeline-model.js', 'agent-members-model.js', 'lead-badge-model.js', 'team-workspace.js', 'task-report-comparison.js', 'team-report-search.js']);
+  const paneFiles = new Set(['agents.js', 'team.js', 'team-model.js', 'agent-members-model.js', 'lead-badge-model.js', 'team-search-model.js', 'team-report-search.js', 'task-report-comparison.js']);
   const url = (file) => process.env.ARGO_TEAM_BASE_WEB && !paneFiles.has(file)
     ? pathToFileURL(resolve(process.env.ARGO_TEAM_BASE_WEB, 'js', file)) : new URL('../js/' + file, import.meta.url);
   const read = (file) => readFile(url(file), 'utf8');
@@ -261,30 +261,28 @@ const context = createContext({
   real['./agent-members-model.js'] = await load('agent-members-model.js');
   real['./lead-badge-model.js'] = await load('lead-badge-model.js');
   real['./navigation.js'] = await load('navigation.js');
-  real['./team-board-model.js'] = await load('team-board-model.js');
-  real['./team-timeline-model.js'] = await load('team-timeline-model.js');
-  real['./team-report-search.js'] = await load('team-report-search.js');
-  // Real clipboard writes: team-workspace's copy-id button exercises the
-  // production copyText/toast path against the test context's navigator.
-  // Must link before team-workspace.js, whose imports resolve at link time.
   real['./clipboard.js'] = await load('clipboard.js');
-  real['./team-workspace.js'] = await load('team-workspace.js');
+  real['./team-report-search.js'] = await load('team-report-search.js');
+  real['./team-search-model.js'] = await load('team-search-model.js');
   real['./agent-name.js'] = await load('agent-name.js');
-  const agents = await load('agents.js', '\nexport { AgentSessionPane, renderTeamView };');
+  const agents = await load('agents.js', '\nexport { SessionInfo, renderSessionView }; export const show = p => { inspector = p; };');
   real['./agents.js'] = agents;
   for (const file of ['autonomy.js', 'board-model.js', 'ledger-model.js', 'error-model.js', 'delivery-model.js']) real['./' + file] = await pure(file);
   real['./task-report-comparison.js'] = await load('task-report-comparison.js');
   const team = await load('team.js');
   await load('agent-insight.js');
   const createPane = (leaf = {}) => {
-    // Existing list tests opt in before the constructor's first load; board
-    // tests pass teamLayout:'board' and exercise the production default.
-    const p = new agents.AgentSessionPane({ id: 'lead@team', run: 'lead', teamLayout: 'list', ...leaf }, app.ui.ctx);
-    panes.push(p); context.document.body.append(p.el); return p;
+    const run = leaf.run || 'lead';
+    const p = new agents.SessionInfo(run, app.agents.get(run), leaf.memberId ?? null);
+    const heading = new Element('h2');
+    p.dialog = { box: { querySelector: (selector) => {
+      assert.equal(selector, 'header > h2'); return heading;
+    } }, close: () => { p.body.remove(); p.dispose(); } };
+    agents.show(p); panes.push(p); context.document.body.append(p.body); p.load(); return p;
   };
   return { createPane, agents, util, context, Element, state, calls, card, app, detail, leaves, walk, navigation: real['./navigation.js'], team, api, dialogs,
     memberSnapshots: real['./agent-members-model.js'],
-    workspace: real['./team-workspace.js'],
+    workspace: real['./team-search-model.js'],
     dispatch: (node, type, extra = {}) => {
       assert.ok(node, 'event target exists');
       const event = { target: node, currentTarget: node, preventDefault() {}, stopPropagation() {}, ...extra };

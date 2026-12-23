@@ -54,12 +54,12 @@ function renderTabsFixture() {
   const app = { wsId: 'ws-1', ui: { ctx: 'root:/repo' }, agents: new Map() };
   const sandbox = {
     app, tabsEl, document: dom.document, CSS: { escape: (s) => s },
-    activeHostID: () => 'host-a', leadBadge, paintTileJoin: noop, deferRender: () => false, count: noop,
+    activeHostID: () => 'host-a', leadBadge, paintTileJoin: noop, syncSessionTitle: noop, deferRender: () => false, count: noop,
     T: () => ({ active: tab.id, tabs: [tab] }),
     cur: () => 'root:/repo',
     renaming: null,
     panes: new Map([[pane.key, pane]]),
-    workspaceTags: () => new Map(), overlapSummary: noop,
+    workspaceTags: () => new Map(),
     pendingNewTab: null, pendingNewTabs: new Map(), broadcasts: new Set(),
     canRename: () => true, digitForTab: noop, h, icon: () => h('svg'),
     statusEl: (st) => h('span.st.' + st), planChip: noop, continueChip: noop,

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +19,8 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
+	"loom/internal/workspace"
+	"loom/internal/workspace/workspacetest"
 )
 
 // fakeHandClaude is a Claude Code stand-in typed by hand into a plain
@@ -200,21 +204,145 @@ func TestAdoptHandStartedClaude(t *testing.T) {
 // Its own records say a turn runs or it waits on the user: no key, whatever
 // the screen shows (the busy screen above covers a draft or a dialog).
 func TestAdoptBusyFollowsTheCLIRecords(t *testing.T) {
-	e := newEnv(t)
-	idle := ptyd.Screen{Lines: []string{"ready", "❯ "}, CursorX: 2, CursorY: 1}
-	old := resumeScreen
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return idle, nil }
-	t.Cleanup(func() { resumeScreen = old })
 	u := func(st state.State) *terminalUnmanaged {
 		return &terminalUnmanaged{Engine: "claude", State: string(st), Session: &unmanagedSession{Engine: "claude", ID: "s"}}
 	}
 	for _, st := range []state.State{state.Working, state.Waiting} {
-		if e.s.adoptBusy(ptyd.Info{}, u(st)) == "" {
+		if adoptBusy(u(st), &idleScreen) == "" {
 			t.Errorf("%s: not busy", st)
 		}
 	}
-	if why := e.s.adoptBusy(ptyd.Info{}, u(state.Done)); why != "" {
+	if why := adoptBusy(u(state.Done), &idleScreen); why != "" {
 		t.Errorf("done at its prompt: %s", why)
+	}
+}
+
+// A learned wrapper can identify the engine while its child owns the session.
+// Change the in-memory foreground during the submit wait, screen read or delay.
+func TestAdoptRechecksForeground(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, code string
+		change            func(*takeoverForeground)
+	}{
+		{"plain wrapper", "", "", nil},
+		{"direct Codex", "", "", nil},
+		{"replacement", "lock", "no_session", func(f *takeoverForeground) {
+			f.pid++
+			f.agent.identity.PID = f.pid
+		}},
+		{"PID reused", "lock", "no_session", func(f *takeoverForeground) {
+			f.start = "new"
+			f.agent.identity.Start = f.start
+		}},
+		{"new wrapper", "lock", "no_session", func(f *takeoverForeground) { f.agent.ownerStart = "new" }},
+		{"unproven binding", "lock", "no_session", func(f *takeoverForeground) { f.agent.identity = terminalAgentIdentity{} }},
+		{"session-bearing wrapper", "lock", "wrapper", func(f *takeoverForeground) {
+			f.wrapper = providers.ForegroundProcess{PID: 2, Name: "cc-loop"}
+			f.agent.identity.PID = f.wrapper.PID // learned during the preflight
+		}},
+		{"working", "lock", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
+		{"shell during hello", "hello", "no_session", func(f *takeoverForeground) { f.agent = nil }},
+		{"shell during screen", "screen", "no_session", func(f *takeoverForeground) { f.agent = nil }},
+		{"shell before Enter", "enter", "no_session", func(f *takeoverForeground) { f.agent = nil }},
+		{"same CLI new session", "enter", "no_session", func(f *takeoverForeground) {
+			f.agent.identity.Session, f.agent.Session.ID = "other", "other"
+		}},
+		{"same ID new source", "enter", "no_session", func(f *takeoverForeground) { f.agent.Session.Source = "other" }},
+		{"same source new file", "enter", "no_session", func(f *takeoverForeground) { f.record.file.Ino++ }},
+		{"same file new path", "enter", "no_session", func(f *takeoverForeground) { f.record.path = "other" }},
+		{"working before Enter", "enter", "busy", func(f *takeoverForeground) { f.agent.State = "working" }},
+		{"waiting before Enter", "enter", "busy", func(f *takeoverForeground) { f.agent.State = "waiting" }},
+		{"new inner CLI", "enter", "no_session", func(f *takeoverForeground) { f.pid++ }},
+		{"canceled while waiting", "lock", "canceled", nil},
+		{"canceled before Enter", "paste", "canceled", nil},
+		{"canceled after Enter", "submitted", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := ptyd.Info{ID: "term", PID: 1, Alive: true}
+			s := &Server{ctx: t.Context(), submitLocks: map[string]*submitLock{info.ID: {}}}
+			engine, prompt, cmd := "claude", "❯ ", "/exit"
+			if tc.name == "direct Codex" {
+				engine, prompt, cmd = "codex", "› ", "/quit"
+			}
+			origin := terminalAgentIdentity{Engine: engine, PID: 3, Start: "cli", Started: time.Unix(100, 0), Session: "original"}
+			before := terminalUnmanaged{Engine: engine, ownerPID: 2, ownerStart: "wrapper", identity: origin,
+				Session: &unmanagedSession{Engine: engine, ID: origin.Session, Source: "source"}}
+			if engine == "codex" {
+				before.ownerPID, before.ownerStart = origin.PID, origin.Start
+			}
+			current, session := before, *before.Session
+			current.Session = &session
+			original := takeoverForeground{agent: &before, record: takeoverRecord{path: "record", file: transcriptID{Ino: 1}}}
+			fg := takeoverForeground{agent: &current, record: original.record, pid: origin.PID, start: origin.Start}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			change := func(stage string) {
+				if stage != tc.stage {
+					return
+				}
+				if tc.change == nil {
+					cancel()
+				} else {
+					tc.change(&fg)
+				}
+			}
+			t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+				change("screen")
+				return ptyd.Screen{Lines: []string{"", prompt}, CursorX: 2, CursorY: 1}, nil
+			}))
+			read := func(context.Context, ptyd.Info) (takeoverForeground, error) { return fg, nil }
+			var keys []string
+			write := func(_ context.Context, id string, data []byte, check func() error) (bool, error) {
+				if id != info.ID || !s.isAdopting(id) {
+					t.Errorf("unguarded write to %q: %q", id, data)
+				}
+				hello, ack := "hello", "paste"
+				if string(data) == "\r" {
+					hello, ack = "enter", "submitted"
+				}
+				change(hello)
+				if err := check(); err != nil {
+					return false, err
+				}
+				keys = append(keys, string(data))
+				change(ack)
+				return true, nil
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(ctx, "POST", "/api/terminals/term/adopt", nil)
+			submit := func() bool { return s.submitTakeover(w, r, info, original, exitCommand[engine], read, write) }
+			var ok bool
+			if tc.stage == "lock" {
+				release := s.lockSubmit(info.ID)
+				done := make(chan bool, 1)
+				go func() { done <- submit() }()
+				eventually(t, "takeover waiting for submit", func() bool {
+					s.submitMu.Lock()
+					defer s.submitMu.Unlock()
+					return s.submitLocks[info.ID].waiters == 2
+				})
+				change("lock")
+				release()
+				ok = <-done
+			} else {
+				ok = submit()
+			}
+			var want []string
+			if tc.code == "" {
+				want = []string{cmd, "\r"}
+			} else if tc.stage == "enter" || tc.stage == "paste" {
+				want = []string{cmd}
+			}
+			if ok != (tc.code == "") || s.isAdopting(info.ID) != ok || !slices.Equal(keys, want) || s.submitLocks[info.ID].waiters != 0 {
+				t.Fatalf("ok=%v keys=%q adopting=%v: %s", ok, keys, s.isAdopting(info.ID), w.Body)
+			}
+			if !ok && tc.code != "canceled" && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`)) {
+				t.Fatalf("refusal: %d %s", w.Code, w.Body)
+			}
+			if len(keys) == 1 && strings.Contains(w.Body.String(), `"notSent":true`) {
+				t.Fatalf("lost partial input receipt: %s", w.Body)
+			}
+		})
 	}
 }
 
@@ -285,7 +413,7 @@ func TestAdoptChecksTheResumeBeforeAnyKey(t *testing.T) {
 	}
 	// The holder named is that CLI itself (BG199-01), also when both
 	// terminals' CLIs sit under one claude (the test run inside Claude Code).
-	holder, _ := cliProcess(otherInfo, "claude")
+	holder, _ := cliProcess(otherInfo, "claude", providers.ForegroundProcesses(otherInfo.PID))
 	if code, body := r.adopt(term, nil); code != http.StatusConflict || holder == 0 || !strings.Contains(body, "进程 "+strconv.Itoa(holder)) {
 		t.Fatalf("held in another terminal (pid %d): %d %s", holder, code, body)
 	}
@@ -346,7 +474,8 @@ func TestAdoptUnderAWrapper(t *testing.T) {
 	// The shell reports the typed command, so both are learnt as ways to
 	// start claude (unmanagedOf): the wrapper reads as claude too.
 	for _, line := range []string{"mycc", "cc-loop --session-id " + r.id} {
-		if err := providers.LearnStartupCommand("claude", line); err != nil {
+		wrapper := filepath.Join(r.bin, strings.Fields(line)[0])
+		if err := providers.LearnStartupCommand("claude", line, providers.ForegroundProcess{Argv: []string{"/bin/sh", wrapper}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -363,5 +492,206 @@ func TestAdoptUnderAWrapper(t *testing.T) {
 	var v adoptView
 	if err := json.Unmarshal([]byte(body), &v); code != http.StatusOK || err != nil || v.Agent == nil || v.OldTerminalFree {
 		t.Fatalf("adopt under a wrapper: %d %s", code, body)
+	}
+}
+
+func TestAdoptExternalTerminalHonorsRequestedWS(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, fastTiming())
+	fakeAgent(t, e)
+	old := adoptExitWait
+	adoptExitWait = 2 * time.Second
+	t.Cleanup(func() { adoptExitWait = old })
+
+	dirShared := sessionRoot(t, e, "adopt-shared")
+	dirDeep := filepath.Join(dirShared, "sub")
+	dirOther := sessionRoot(t, e, "adopt-other")
+	dirOut := filepath.Join(e.home, "adopt-outside")
+	for _, d := range []string{dirDeep, dirOut} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws1, err := workspacetest.Create(e.s.WS, "ws1", []workspace.Root{{Path: dirShared, Name: "shared", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := e.s.WS.Create("ws2", ws1.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDeep, err := workspacetest.Create(e.s.WS, "ws-deep", []workspace.Root{{Path: dirDeep, Name: "sub", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsOther, err := workspacetest.Create(e.s.WS, "ws-other", []workspace.Root{{Path: dirOther, Name: "other", Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wsDeep
+
+	idSum := sha256.Sum256([]byte(t.Name()))
+	sid := fmt.Sprintf("6a0c6a7e-4444-4000-8000-%012x", idSum[:6])
+	transcript := filepath.Join(e.home, ".claude", "projects", providersProjectPath(dirShared), sid+".jsonl")
+	write(t, transcript, `{"type":"user","sessionId":"`+sid+`","cwd":"`+dirShared+`","timestamp":"2026-10-31T09:00:00Z","message":{"role":"user","content":"排查问题"}}`+"\n"+
+		`{"type":"assistant","sessionId":"`+sid+`","cwd":"`+dirShared+`","timestamp":"2026-10-31T09:00:01Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"好"}]}}`+"\n")
+
+	bin := filepath.Join(filepath.Dir(e.home), "bin")
+	inLog := filepath.Join(t.TempDir(), "in.log")
+	fakeHandClaude(t, filepath.Join(bin, "claude"), inLog)
+
+	var realTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws1.ID, "cwd": dirShared}, &realTerm)
+	e.api(http.MethodPost, "/api/terminals/"+realTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "claude") + " --session-id " + sid + "\n",
+	}, nil)
+	waitUnmanaged(t, e, realTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "claude" && u.Session != nil
+	})
+	waitScreen(t, e, realTerm.ID, "❯")
+	realInfo, err := e.s.PTY.Get(realTerm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeExternal := func(id, cwd string) ptyd.Info {
+		info := realInfo
+		info.ID = id
+		info.External = true
+		info.WS = ""
+		info.Context = ""
+		info.CWD = cwd
+		info.CwdNow = cwd
+		return info
+	}
+	extTerms := map[string]ptyd.Info{
+		"ext-shared": makeExternal("ext-shared", dirShared),
+		"ext-deep":   makeExternal("ext-deep", dirDeep),
+		"ext-out":    makeExternal("ext-out", dirOut),
+	}
+
+	realPTY := e.s.PTY
+	t.Cleanup(func() { e.s.PTY = realPTY })
+	e.s.PTY = fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version, KeyboardGuard: true}
+	}, func(req ptyd.Request) ptyd.Response {
+		switch req.Op {
+		case "get":
+			if info, ok := extTerms[req.ID]; ok {
+				return ptyd.Response{OK: true, Terminal: &info}
+			}
+			info, err := realPTY.Get(req.ID)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "screen":
+			id := req.ID
+			if _, ok := extTerms[id]; ok {
+				id = realTerm.ID
+			}
+			sc, err := realPTY.Screen(id)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Screen: &sc}
+		case "input":
+			id := req.ID
+			if _, ok := extTerms[id]; ok {
+				id = realTerm.ID
+			}
+			var err error
+			if req.Delivery {
+				_, err = realPTY.InputDeliveryContext(context.Background(), id, req.Data, nil)
+			} else {
+				err = realPTY.Input(id, req.Data)
+			}
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true}
+		case "create":
+			if req.Spec == nil {
+				return ptyd.Response{Error: "missing create spec"}
+			}
+			info, err := realPTY.Create(*req.Spec)
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminal: &info}
+		case "list":
+			list, err := realPTY.List()
+			if err != nil {
+				return ptyd.Response{Error: err.Error()}
+			}
+			return ptyd.Response{OK: true, Terminals: list}
+		case "attach":
+			return ptyd.Response{Error: "attach unsupported in fake pty"}
+		default:
+			return ptyd.Response{OK: true}
+		}
+	})
+
+	// Mismatched workspace requests must fail closed before sending any key to the CLI.
+	for _, tc := range []struct {
+		name   string
+		termID string
+		wsID   string
+	}{
+		{"cross-project", "ext-shared", wsOther.ID},
+		{"deeper-root-mismatch", "ext-deep", ws2.ID},
+		{"outside-all-workspaces", "ext-out", ws2.ID},
+		{"owned-terminal-wrong-ws", realTerm.ID, ws2.ID},
+	} {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			w := e.do(http.MethodPost, "/api/terminals/"+tc.termID+"/adopt", map[string]any{
+				"ws":      tc.wsID,
+				"context": "root:" + dirShared,
+			}, bearer)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d %s, want 400", tc.name, w.Code, w.Body)
+			}
+			if got, _ := os.ReadFile(inLog); len(got) != 0 {
+				t.Fatalf("%s: sent keys to live CLI before rejecting workspace mismatch: %q", tc.name, got)
+			}
+		})
+	}
+
+	// Adopting ext-shared from non-first shared-Project workspace ws2 must bind to ws2, not ws1.
+	w := e.do(http.MethodPost, "/api/terminals/ext-shared/adopt", map[string]any{
+		"ws":      ws2.ID,
+		"context": "root:" + dirShared,
+	}, bearer)
+	if w.Code != http.StatusOK {
+		t.Fatalf("adopt ext-shared into ws2: %d %s", w.Code, w.Body)
+	}
+	var got adoptView
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.WS != ws2.ID || got.Agent == nil || got.Agent.Session != sid {
+		t.Fatalf("adopted view = %+v, want WS=%s Session=%s", got, ws2.ID, sid)
+	}
+	if got.OldTerminalFree {
+		t.Fatalf("external terminal reported OldTerminalFree=true: %s", w.Body)
+	}
+	m, err := store.Manifest(got.Agent.Run)
+	if err != nil || m.WorkspaceID != ws2.ID {
+		t.Fatalf("adopted manifest = %+v, %v; want WorkspaceID=%s", m, err, ws2.ID)
+	}
+
+	// Managed adopted terminal must appear in ws2's listing and NOT in ws1's listing.
+	e.s.PTY = realPTY
+	var ws1Terms, ws2Terms []terminalView
+	e.api(http.MethodGet, "/api/terminals?ws="+ws1.ID, nil, &ws1Terms)
+	e.api(http.MethodGet, "/api/terminals?ws="+ws2.ID, nil, &ws2Terms)
+	if slices.ContainsFunc(ws1Terms, func(v terminalView) bool { return v.ID == got.ID }) {
+		t.Fatalf("adopted managed terminal %s leaked into ws1: %+v", got.ID, ws1Terms)
+	}
+	if !slices.ContainsFunc(ws2Terms, func(v terminalView) bool { return v.ID == got.ID && v.WS == ws2.ID }) {
+		t.Fatalf("adopted managed terminal %s missing from ws2: %+v", got.ID, ws2Terms)
 	}
 }

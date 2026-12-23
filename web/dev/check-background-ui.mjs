@@ -55,7 +55,8 @@ const api = {
 const refused = (output, value) => () => { throw Object.assign(new Error('rm 未执行'), { status: 409, body: { output, ...value } }); };
 const deps = {
   './navigation.js': await import('../js/navigation.js'),
-  './api.js': { api, apiFor: () => api, LiveSocket: class {} }, './events.js': events, './host-client.js': { activeClient: () => hostClient, activeHostID: () => focusedHost }, './state.js': { app, hostFocused: (hostID) => hostID === focusedHost, focusRef: () => ({ hostID: focusedHost, wsID: app.wsId }), stillFocused: (ref) => !!ref && ref.hostID === focusedHost && ref.wsID === app.wsId, loadProfiles: async () => { const hostID = focusedHost; const list = await api.profiles(); if (focusedHost === hostID) app.profiles = list; return list; } },
+  './api.js': { api, apiFor: () => api, LiveSocket: class {} }, './events.js': events, './host-client.js': { activeClient: () => hostClient, activeHostID: () => focusedHost }, './state.js': { app, hostFocused: (hostID) => hostID === focusedHost, focusRef: () => ({ hostID: focusedHost, wsID: app.wsId }), stillFocused: (ref) => !!ref && ref.hostID === focusedHost && ref.wsID === app.wsId },
+  './profiles-cache.js': { refreshProfiles: async () => { const hostID = focusedHost; const list = await api.profiles(); if (focusedHost === hostID) app.profiles = list; return list; } },
   './util.js': { bus, h, cliLogo: (name) => h('logo', name), icon: (name) => h('icon', name) },
   './ui.js': {
     toast: (msg, kind) => toasts.push([msg, kind || '']),

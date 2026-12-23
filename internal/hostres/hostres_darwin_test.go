@@ -8,23 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"testing"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
-
-// TestHostresDarwinHelperProcess is started by the real Darwin test below. It
-// is a private child of this test binary, never a user process, and is killed
-// by its parent after the snapshot.
-func TestHostresDarwinHelperProcess(t *testing.T) {
-	if os.Getenv("HOSTRES_DARWIN_HELPER") != "1" {
-		t.Skip("helper process")
-	}
-	time.Sleep(60 * time.Second)
-}
 
 func TestDarwinMetricsAndNetwork(t *testing.T) {
 	m := New(Options{DiskPath: t.TempDir(), LoomdPID: os.Getpid()})
@@ -65,35 +54,11 @@ func TestDarwinSnapshotAndHandler(t *testing.T) {
 	if got := unsafe.Sizeof(vmStatistics{}); got != 60 || hostVMInfoCount != 15 {
 		t.Fatalf("vm_statistics ABI = size %d count %d, want 60/15", got, hostVMInfoCount)
 	}
-	child := exec.Command(os.Args[0], "-test.run=^TestHostresDarwinHelperProcess$")
-	child.Env = append(os.Environ(), "HOSTRES_DARWIN_HELPER=1")
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = child.Process.Kill()
-		_, _ = child.Process.Wait()
-	}()
-	// Wait until the child has a readable resident size. This uses the same
-	// native API as the product; it does not run ps/vm_stat.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		rss, err := readRSSDarwin(child.Process.Pid)
-		if err == nil && rss > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("helper process %d has no readable RSS: %v", child.Process.Pid, err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
 	dir := t.TempDir()
 	m := New(Options{
 		DiskPath: dir,
 		LoomdPID: os.Getpid(),
-		PTYD:     func() int { return child.Process.Pid },
-		VSCode:   func() int { return os.Getpid() },
+		PTYD:     os.Getpid,
 	})
 	s, err := m.Snapshot()
 	if err != nil {
@@ -113,19 +78,14 @@ func TestDarwinSnapshotAndHandler(t *testing.T) {
 		s.Disk.AvailableBytes > s.Disk.TotalBytes || s.Disk.UsedPercent < 0 || s.Disk.UsedPercent > 100 {
 		t.Fatalf("disk: %+v", s.Disk)
 	}
-	if len(s.Processes) != 3 {
+	if len(s.Processes) != 2 {
 		t.Fatalf("processes: %+v", s.Processes)
 	}
-	loomd, ptyd, vscode := s.Processes[0], s.Processes[1], s.Processes[2]
-	if !loomd.Running || loomd.PID != os.Getpid() || loomd.RSSBytes == 0 || loomd.ProcessCount != 1 {
-		t.Fatalf("argo: %+v", loomd)
-	}
-	if !ptyd.Running || ptyd.PID != child.Process.Pid || ptyd.RSSBytes == 0 || ptyd.ProcessCount != 1 {
-		t.Fatalf("ptyd child: %+v", ptyd)
-	}
-	if !vscode.Running || vscode.PID != os.Getpid() || vscode.RSSBytes == 0 || vscode.ProcessCount < 2 ||
-		vscode.RSSBytes < loomd.RSSBytes {
-		t.Fatalf("vscode tree: %+v (Argo %+v)", vscode, loomd)
+	for i, name := range []string{"argo", "ptyd"} {
+		p := s.Processes[i]
+		if p.Name != name || !p.Running || p.PID != os.Getpid() || p.RSSBytes == 0 || p.ProcessCount != 1 {
+			t.Fatalf("%s: %+v", name, p)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -142,7 +102,7 @@ func TestDarwinSnapshotAndHandler(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Processes) != 3 || !got.Processes[0].Running || !got.Processes[1].Running {
+	if len(got.Processes) != 2 || !got.Processes[0].Running || !got.Processes[1].Running {
 		t.Fatalf("HTTP processes: %+v", got.Processes)
 	}
 }

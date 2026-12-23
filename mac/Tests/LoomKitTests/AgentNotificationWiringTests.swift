@@ -61,6 +61,8 @@ final class AgentNotificationWiringTests: XCTestCase {
         XCTAssertTrue(reply.contains("UNNotificationAction(identifier: AgentNotification.switchCLIAction"))
         let registered = try LoomSource.slice(reply, from: "static func registered()", to: "}")
         XCTAssertTrue(registered.contains("Set(categories.values).union([switchCLICategory"), "registering reply categories keeps the switch category")
+        XCTAssertTrue(registered.contains("budgetCategory"), "registering reply categories keeps the budget category")
+        XCTAssertTrue(registered.contains("continueCategory"), "registering reply categories keeps the continue category after relaunch")
         // Every registration (questions, MAC-05 「继续…」, the switch itself) keeps it.
         XCTAssertEqual(reply.components(separatedBy: "setNotificationCategories(").count,
                        reply.components(separatedBy: "setNotificationCategories(registered())").count)
@@ -142,6 +144,9 @@ final class AgentNotificationWiringTests: XCTestCase {
         let add = try LoomSource.slice(notifier, from: "private static func add(", to: "\n    }\n}")
         XCTAssertTrue(add.contains("NotificationSoundPlayer.shared.play(sound, volume: volume)"))
         XCTAssertTrue(add.contains("UNUserNotificationCenter.current().add(UNNotificationRequest("))
+        let player = try LoomSource.slice(notifier, from: "private final class NotificationSoundPlayer", to: "/// System notifications;")
+        XCTAssertTrue(player.contains("NSSound(named: NSSound.Name(name))?.copy() as? NSSound"),
+                      "copy AppKit's cached named NSSound so overlapping sounds keep independent volume and playback")
         XCTAssertTrue(notifier.contains("content.userInfo[soundKey] = sound.rawValue"), "permission-held content keeps its sound")
         XCTAssertTrue(notifier.contains("sound.volume = Float(AgentNotificationSettings.normalizedVolume(volume)) / 100"))
     }
@@ -258,7 +263,20 @@ final class AgentNotificationWiringTests: XCTestCase {
                         "socket?.cancel(with: .goingAway, reason: nil); socket = nil", "ping?.invalidate(); ping = nil"] {
             XCTAssertTrue(pause.contains(cleanup), cleanup)
         }
-        XCTAssertTrue(host.contains("func stop() { pause(); client.close() }"))
+        let stop = try LoomSource.slice(host, from: "    func stop() {", to: "    func refreshSnapshot()")
+        for line in ["guard !stopped else { return }", "stopped = true", "linkAvailable = false",
+                     "onChange = nil", "onSnapshot = nil",
+                     "recovery.onExternalRestart = nil", "recovery.needsRound = { false }",
+                     "pause()", "client.close()"] {
+            XCTAssertTrue(stop.contains(line), line)
+        }
+        let detachRestart = try XCTUnwrap(stop.range(of: "recovery.onExternalRestart = nil")).lowerBound
+        let detachNeeds = try XCTUnwrap(stop.range(of: "recovery.needsRound = { false }")).lowerBound
+        let pauseCall = try XCTUnwrap(stop.range(of: "pause()")).lowerBound
+        let closeCall = try XCTUnwrap(stop.range(of: "client.close()")).lowerBound
+        XCTAssertLessThan(detachRestart, pauseCall)
+        XCTAssertLessThan(detachNeeds, pauseCall)
+        XCTAssertLessThan(pauseCall, closeCall)
         XCTAssertTrue(host.contains("Timer(timeInterval: 15, repeats: true) { [weak self] _ in"))
         XCTAssertTrue(host.contains("RunLoop.main.add(timer, forMode: .common)"))
         XCTAssertTrue(host.contains("stream = Task { [weak self] in await self?.listen(gen) }"))
@@ -385,5 +403,33 @@ final class AgentNotificationWiringTests: XCTestCase {
         let row = try LoomSource.slice(panel, from: "private struct AttentionQuestionRow", to: "@ViewBuilder private func replyControls")
         XCTAssertTrue(row.contains(".onChange(of: initialText)"), "initialText changes from failed replies must prefill draftText when no explicit draft exists")
         XCTAssertTrue(row.contains("if center.drafts[entry.id] == nil, draftText != next { draftText = next }"))
+    }
+
+    func testDeliveredNotificationCleanupAndPersistedNotifiedStoreAreWired() throws {
+        let notifier = try LoomSource.read("Notifier.swift")
+        let setUp = try LoomSource.slice(notifier, from: "static func setUp(", to: "static func refreshPermission()")
+        XCTAssertTrue(setUp.contains("reconcileDeliveredOnLaunch()"), "launch sweeps leftover MacCap ask notices")
+
+        let launchCleanup = try LoomSource.slice(notifier, from: "static func reconcileDeliveredOnLaunch()", to: "static func reconcileDeliveredWaiting(")
+        XCTAssertTrue(launchCleanup.contains("UNUserNotificationCenter.current().getDeliveredNotifications"))
+        XCTAssertTrue(launchCleanup.contains("AttentionNotice.staleDeliveredMacCapAskIdentifiers(delivered: delivered)"))
+        XCTAssertTrue(launchCleanup.contains("withdraw(toRemove)"))
+
+        let waitingCleanup = try LoomSource.slice(notifier, from: "static func reconcileDeliveredWaiting(", to: "static func forgetHost(")
+        XCTAssertTrue(waitingCleanup.contains("UNUserNotificationCenter.current().getDeliveredNotifications"))
+        XCTAssertTrue(waitingCleanup.contains("AttentionNotice.activeWaitingIdentifiers(host: hostID, questions: activeQuestions)"))
+        XCTAssertTrue(waitingCleanup.contains("AttentionNotice.staleDeliveredWaitingIdentifiers("))
+        XCTAssertTrue(waitingCleanup.contains("guard reconcileGen[hostID] == gen else { return }"))
+        XCTAssertTrue(waitingCleanup.contains("withdraw(stale)"))
+
+        let center = try LoomSource.read("AttentionCenter.swift")
+        XCTAssertTrue(center.contains("private let notifiedStore = NotifiedWaitingQuestionStore()"))
+        let reevaluate = try LoomSource.slice(center, from: "private func reevaluate(host: UUID, fresh: Bool)", to: "private func scheduleTick")
+        XCTAssertTrue(reevaluate.contains("notifiedStore: notifiedStore"))
+        XCTAssertTrue(reevaluate.contains("if snapshot.isComplete {"))
+        XCTAssertTrue(reevaluate.contains("Notifier.reconcileDeliveredWaiting(hostID: host, activeQuestions: snapshot.waiting)"))
+        let remove = try LoomSource.slice(center, from: "func removeHost(_ host: UUID)", to: "func disconnect(")
+        XCTAssertTrue(remove.contains("notifiedStore.remove(host: host)"))
+        XCTAssertTrue(remove.contains("Notifier.forgetHost(host)"))
     }
 }

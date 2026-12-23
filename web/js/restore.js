@@ -268,13 +268,33 @@ export async function refresh(ws = app.wsId) {
 
 // FT63-04: every workspace's offers in one read (the server lists them all
 // without ws). A failed read keeps the last counts; the next trigger retries.
-export async function refreshPending() {
-  const hostID = activeHostID(), hostApi = apiFor(hostID);
+const pendingLoaded = new Set();
+const pendingInFlight = new Map();
+export async function refreshPending(hostID = activeHostID()) {
+  if (!hostID) return null;
+  const hostApi = apiFor(hostID);
   const at = ++pendingSeq;
+  pendingInFlight.set(hostID, (pendingInFlight.get(hostID) || 0) + 1);
   let view;
-  try { view = await hostApi.restoreList(); } catch { return null; }
+  try {
+    view = await hostApi.restoreList();
+  } catch {
+    return null;
+  } finally {
+    const n = (pendingInFlight.get(hostID) || 1) - 1;
+    if (n <= 0) pendingInFlight.delete(hostID);
+    else pendingInFlight.set(hostID, n);
+  }
+  if (!hostDirectory().has(hostID)) return null;
+  pendingLoaded.add(hostID);
   notePending(hostID, at, view, null);
   return app.restorePending.bound(hostID);
+}
+function ensurePendingLoaded(hostID = activeHostID()) {
+  if (!hostID || pendingLoaded.has(hostID) || pendingInFlight.get(hostID)) return;
+  const entry = hostDirectory().get(hostID);
+  if (!entry || entry.state === 'offline') return;
+  void refreshPending(hostID);
 }
 
 function pending(on) {
@@ -301,7 +321,7 @@ async function restore(ws, { ids, andEnded = false } = {}) {
     if (!applyResult(r, focus, res?.restored, res?.skipped)) return;
     if (!stillFocused(focus)) return;
     toastError('', { message: M.resultText(res), detail: M.resultDetail(res) }, { kind: Array.isArray(res?.failed) && res.failed.length ? 'warn' : '' });
-    if (M.heldTerminal(res) && !r.edits.size) focusTerminal(M.heldTerminal(res));
+    if (M.heldTerminal(res) && (!r.edits.size || !res?.restored?.length)) focusTerminal(M.heldTerminal(res));
     hide();
     bus.emit('restore-done', res);
     busy = false;
@@ -321,8 +341,11 @@ async function restore(ws, { ids, andEnded = false } = {}) {
 // refused or skipped here). The list is read fresh: loomd adds a run's cost
 // once it has read the run. → the checked runs, [] when none is offered,
 // null when cancelled. The session library uses it too.
-export async function pickEndedRuns(ws, hostApi = apiFor(activeHostID()), onRead = () => {}) {
+export async function pickEndedRuns(ws, hostApi = apiFor(activeHostID()), onRead = () => {}, { isCurrent } = {}) {
+  const focus = focusRef();
+  const check = isCurrent || (() => stillFocused(focus));
   const view = await hostApi.restoreEnded(ws);
+  if (!check()) return null;
   onRead(view);
   const agents = Array.isArray(view?.agents) ? view.agents : [];
   if (!agents.length) return [];
@@ -364,7 +387,7 @@ async function resumeEnded(ws) {
         if (!currentRecovery(r)) return;
         r.endedUnknown = false;
         for (const id of endedTerminalIDs(ended)) { r.pending.add(id); r.known.delete(id); }
-      });
+      }, { isCurrent: () => currentRecovery(r) && stillFocused(focus) });
     } catch (e) {
       if (currentRecovery(r)) r.endedUnknown = true;
       if (stillFocused(focus)) toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' });
@@ -386,7 +409,7 @@ async function resumeEnded(ws) {
     if (!applyResult(r, focus, restored)) return;
     if (!stillFocused(focus)) return;
     toast(M.resultText(res), Array.isArray(res?.failed) && res.failed.length ? 'warn' : '');
-    if (M.heldTerminal(res) && !r.edits.size) focusTerminal(M.heldTerminal(res));
+    if (M.heldTerminal(res) && (!r.edits.size || !res?.restored?.length)) focusTerminal(M.heldTerminal(res));
     bus.emit('restore-done', res);
     busy = false;
     await refresh(ws); // a refused Agent stays offered
@@ -425,18 +448,22 @@ async function dismiss(ws, mode, { ids, runs }) {
 // FT167-01: the palette's way in. Each reads the offers fresh: the bar may
 // have been dismissed or covered by a toast.
 async function restoreCommand() {
-  const ws = app.wsId;
+  const focus = focusRef();
+  const ws = focus.wsID;
   const now = await refresh(ws);
+  if (!stillFocused(focus)) return;
   if (!now) { toast('读取待恢复列表失败', 'warn'); return; }
   if (M.summary(now.view).count) { if (!bar?.querySelector('.restore-pick')) togglePick(); return; }
   if (M.barState(now.view, now.ended)) { await resumeEnded(ws); return; }
   toast('没有需要恢复的终端');
 }
 async function resumeCommand() {
-  const hostApi = apiFor(activeHostID());
-  const ws = app.wsId;
+  const focus = focusRef();
+  const hostApi = apiFor(focus.hostID);
+  const ws = focus.wsID;
   let ended;
-  try { ended = await hostApi.restoreEnded(ws); } catch (e) { toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' }); return; }
+  try { ended = await hostApi.restoreEnded(ws); } catch (e) { if (stillFocused(focus)) toastError('读取可续接的 Agent 失败：', e, { kind: 'warn' }); return; }
+  if (!stillFocused(focus)) return;
   if (!M.barState(null, ended)) { toast('没有被 ptyd 重启打断、可以续接的 Agent'); return; }
   await resumeEnded(ws);
 }
@@ -448,8 +475,8 @@ register('editHealRules', { title: '编辑自愈规则…', run: () => editHealR
 // A workspace switch is when the offer is for another set of terminals.
 // Runs synchronously when main.js has loaded the saved layout and before it
 // fetches the terminal list, so the copy still has the dead terminals.
-let started = false;
 bus.on('host', () => { refreshSeq++; hide(); offer = null; });
+bus.on('link', ({ hostID } = {}) => { if (hostID && hostID === activeHostID()) ensurePendingLoaded(hostID); });
 bus.on('layout-saving', ({ hostID, wsID, contexts }) => observe(recoveryAt(hostID, wsID), contexts));
 bus.on('terminal-layout-reconcile', ({ phase, hostID, wsID }) => {
   let r = recoveryAt(hostID, wsID);
@@ -494,14 +521,20 @@ function forgetRecovery(hostID, wsID) {
   if (opened.hostID === hostID && (!wsID || opened.ws === wsID)) opened = { hostID: null, ws: null, contexts: {} };
   if (hostID === activeHostID() && (!wsID || wsID === app.wsId)) { refreshSeq++; hide(); offer = null; }
 }
-bus.on('hosts-removed', (ids) => { for (const id of ids) forgetRecovery(id); });
+bus.on('hosts-removed', (ids) => {
+  for (const id of ids) {
+    pendingLoaded.delete(id);
+    app.restorePending.bound(id).clear();
+    forgetRecovery(id);
+  }
+});
 bus.on('workspace-deleted', ({ hostID, wsID }) => forgetRecovery(hostID, wsID));
 function workspacesRead(hostID, workspaces) {
   const present = new Set(workspaces.map((w) => w.id));
   for (const r of recovering.values()) if (r.hostID === hostID && !present.has(r.ws)) forgetRecovery(hostID, r.ws);
   if (opened.hostID === hostID && opened.ws && !present.has(opened.ws)) forgetRecovery(hostID, opened.ws);
 }
-bus.on('workspace-lists', () => workspacesRead(activeHostID(), app.workspaces));
+bus.on('workspace-lists', () => { ensurePendingLoaded(activeHostID()); workspacesRead(activeHostID(), app.workspaces); });
 bus.on('workspace-list-read', ({ hostID, workspaces }) => workspacesRead(hostID, workspaces));
 // An authoritative terminal list can arrive before the offer read, or after
 // edits made since opening. Capture before the first leaf is removed, rather
@@ -511,7 +544,7 @@ bus.on('terminal-layout-prune', () => {
   if (app.wsId) keepSnapshot(app.wsId, true);
 });
 bus.on('workspace', () => {
-  if (!started) { started = true; refreshPending(); }
+  ensurePendingLoaded(activeHostID());
   opened = { hostID: activeHostID(), ws: app.wsId, contexts: M.snapshotContexts(app.ui.contexts) };
   refresh(app.wsId);
 });

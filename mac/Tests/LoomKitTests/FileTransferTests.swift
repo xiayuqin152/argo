@@ -718,6 +718,12 @@ final class TransferFixture: @unchecked Sendable {
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") { headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces) }
         }
+        // Ignore unsolicited loopback port-scanner probes so they do not
+        // increment `count` or invoke test handlers.
+        if headers["user-agent"]?.lowercased().contains("persona-ports") == true {
+            sendAll(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), client)
+            return
+        }
         let length = Int(headers["content-length"] ?? "0") ?? 0
         guard length >= 0, length < 16 << 20 else { return }
         all.reserveCapacity(end.upperBound + length)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -49,6 +50,149 @@ func conditionalTasksRead(t *testing.T, s *Server, ws, etag string) *httptest.Re
 	return w
 }
 
+func TestTaskListLateScan(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	task.Status, task.Created = providers.TaskDone, time.Now().Add(-2*recentTasks)
+	putTaskMeta(t, task)
+	putTaskMeta(t, providers.TaskMeta{ID: "z", Workdir: task.Workdir, Status: providers.TaskQueued})
+
+	// Finish another request after the first has classified the old row
+	// but before it publishes its cache. No sleeps or filesystem races.
+	stat := statTaskMeta
+	defer func() { statTaskMeta = stat }()
+	var tag string
+	statTaskMeta = func(path string) (os.FileInfo, error) {
+		if filepath.Base(filepath.Dir(path)) == "z" {
+			statTaskMeta = stat
+			task.Status = providers.TaskQueued
+			putTaskMeta(t, task)
+			w := conditionalTasksRead(t, s, ws.ID, "")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), task.ID) {
+				t.Fatalf("overlapping read missed requeued task: %d %s", w.Code, w.Body)
+			}
+			tag = w.Header().Get("ETag")
+		}
+		return stat(path)
+	}
+	conditionalTasksRead(t, s, ws.ID, "")
+	if w := conditionalTasksRead(t, s, ws.ID, tag); tag == "" || w.Code != 304 {
+		t.Errorf("late scan displaced newer data: HTTP %d", w.Code)
+	}
+}
+
+func TestTaskListSupersededHints(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, first := conditionalTasksEnv(t)
+	first.Run, first.TaskID, first.SessionID = "lead", first.ID, "session"
+	first.Status, first.Created = providers.TaskDone, first.Created.Truncate(time.Second)
+	question := providers.TaskMessage{ID: first.ID + ":r0:1", Seq: 1,
+		TaskFrame: providers.TaskFrame{Kind: "question", Question: &providers.TaskQuestion{Text: "format?", Blocking: true}}}
+	first.Coordination = &providers.TaskCoordination{Sequence: 1, Messages: []providers.TaskMessage{question}}
+	putTaskMeta(t, first)
+	query := ws.ID + "&teamRun=" + first.Run
+	if w := conditionalTasksRead(t, s, query, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"ask":"format?"`) {
+		t.Fatalf("missing current question: %s", w.Body)
+	}
+
+	reply := first
+	reply.ID, reply.Prev, reply.InReplyTo, reply.Resume = "reply", first.ID, question.ID, true
+	reply.Status, reply.Created = providers.TaskRunning, first.Created.Add(time.Millisecond)
+	reply.Coordination = &providers.TaskCoordination{Progress: &providers.TaskMessage{TaskFrame: providers.TaskFrame{Kind: "progress", Summary: "checking"}}}
+	putTaskMeta(t, reply)
+	before := conditionalTasksRead(t, s, query, "")
+	if before.Code != 200 || !strings.Contains(before.Body.String(), `"progress":"checking"`) {
+		t.Fatalf("missing current progress: %s", before.Body)
+	}
+
+	// A read-only --again can finish before the previous execution exits.
+	again := first
+	again.ID, again.Again, again.SessionID = "again", reply.ID, "new-session"
+	again.Created = reply.Created.Add(time.Millisecond)
+	again.Coordination = &providers.TaskCoordination{NativeComplete: true}
+	again.Report = &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}}
+	putTaskMeta(t, again)
+	w := conditionalTasksRead(t, s, query, before.Header().Get("ETag"))
+	var page struct{ Tasks []taskRow }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tasks) != 3 ||
+		page.Tasks[0].Outcome != providers.OutcomeReportedDone || page.Tasks[1].State != providers.TaskRunning || page.Tasks[2].Outcome != providers.OutcomeBlocked {
+		t.Fatalf("lost execution state: HTTP %d %s", w.Code, w.Body)
+	}
+	if page.Tasks[1].Progress != "" || page.Tasks[2].Ask != "" {
+		t.Fatalf("superseded hints: progress=%q ask=%q", page.Tasks[1].Progress, page.Tasks[2].Ask)
+	}
+}
+
+func TestTaskListCheckSnapshot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := conditionalTasksEnv(t)
+	task.Status, task.RunnerPID = providers.TaskDone, 1<<30
+	task.Coordination = &providers.TaskCoordination{NativeComplete: true}
+	task.Report = &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}}
+	task.CheckSpec = &providers.TaskCheckSpec{Command: "fixture", Source: providers.CheckSourceRepo}
+	putTaskMeta(t, task)
+
+	// A confirmation arrives after collection but before projecting the row.
+	location := taskLocation
+	defer func() { taskLocation = location }()
+	taskLocation = func(path string) (os.FileInfo, error) {
+		taskLocation = location
+		task.CheckSpec.ConfirmedAt = &task.Created
+		task.Check = &providers.TaskCheck{State: "passed", Command: "fixture"}
+		putTaskMeta(t, task)
+		return location(path)
+	}
+	for _, state := range []string{providers.CheckStateUnconfirmed, "passed"} {
+		w := conditionalTasksRead(t, s, ws.ID, "")
+		var page struct{ Tasks []taskRow }
+		if json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Tasks) != 1 || page.Tasks[0].Check == nil || page.Tasks[0].Check.State != state {
+			t.Fatalf("want check %s: HTTP %d %s", state, w.Code, w.Body)
+		}
+	}
+}
+
+func TestTaskListRefreshRetry(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, stage := range []string{"directory", "cancel"} {
+		t.Run(stage, func(t *testing.T) {
+			s, ws, task := conditionalTasksEnv(t)
+			task.Status, task.Created = providers.TaskDone, time.Now().Add(-2*recentTasks)
+			putTaskMeta(t, task)
+			first := conditionalTasksRead(t, s, ws.ID, "")
+			task.Status = providers.TaskQueued
+			putTaskMeta(t, task)
+			s.tasks.oldRefreshAt, s.tasks.dirValid = time.Time{}, false
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			read, stat := readTaskDir, statTaskMeta
+			defer func() { readTaskDir, statTaskMeta = read, stat }()
+			if stage == "directory" {
+				readTaskDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrPermission }
+			} else {
+				statTaskMeta = func(path string) (os.FileInfo, error) { cancel(); return stat(path) }
+			}
+			w := httptest.NewRecorder()
+			s.listTasks(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/tasks?ws="+ws.ID, nil))
+			readTaskDir, statTaskMeta = read, stat
+			if stage == "directory" && w.Code != 500 || stage == "cancel" && (w.Body.Len() != 0 || len(s.tasks.oldIDs) != 1) {
+				t.Errorf("failed sweep: status=%d body=%d old=%d", w.Code, w.Body.Len(), len(s.tasks.oldIDs))
+			}
+			next := conditionalTasksRead(t, s, ws.ID, first.Header().Get("ETag"))
+			if next.Code != 200 || !strings.Contains(next.Body.String(), task.ID) {
+				t.Fatalf("retry missed requeued task: HTTP %d", next.Code)
+			}
+		})
+	}
+}
+
 func TestListTasksConditionalRead(t *testing.T) {
 	if isolate(t) {
 		return
@@ -90,11 +234,79 @@ func TestListTasksConditionalRead(t *testing.T) {
 	}
 }
 
+func TestListTasksAutoSuccessorFallback(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, parent := conditionalTasksEnv(t)
+	parent.Created = time.Now().Add(-2 * recentTasks)
+	parent.Status, parent.AutoPending, parent.AutoContinue = providers.TaskDone, true, 1
+	parent.SessionID, parent.NativeHome, parent.Run = "synthetic-session", parent.Workdir, "synthetic-run"
+	parent.AutoNext = "missing-index"
+	protocolTaskFixture(t, parent, "")
+
+	successor := func(orig providers.TaskMeta, id string) providers.TaskMeta {
+		next := orig
+		next.ID, next.Prev, next.Resume, next.AutoReason = id, orig.ID, true, "unreported"
+		next.AutoPending, next.AutoNext, next.AutoContinue = false, "", 0
+		next.Created, next.Status = orig.Created.Add(time.Second), providers.TaskQueued
+		return next
+	}
+	foreign := successor(parent, "foreign")
+	foreign.Run = "foreign-run"
+	protocolTaskFixture(t, foreign, "")
+	elevated := successor(parent, "elevated")
+	elevated.Autonomy = providers.AutonomyFull
+	protocolTaskFixture(t, elevated, "")
+
+	indexed := parent
+	indexed.ID, indexed.AutoNext = "auto-indexed", "exact-successor"
+	protocolTaskFixture(t, indexed, "")
+	protocolTaskFixture(t, successor(indexed, indexed.AutoNext), "")
+
+	check := func(wantError string) {
+		t.Helper()
+		var out struct{ Tasks []taskRow }
+		w := conditionalTasksRead(t, s, ws.ID, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &out); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("list status=%d decode=%v body=%s", w.Code, err, w.Body)
+		}
+		rows := make(map[string]taskRow)
+		for _, row := range out.Tasks {
+			rows[row.ID] = row
+		}
+		row := rows[parent.ID]
+		if row.ID == "" || row.AutoPending || (wantError == "" && row.AutoError != "") || !strings.Contains(row.AutoError, wantError) {
+			t.Fatalf("fallback row: pending=%v error=%q, want error containing %q", row.AutoPending, row.AutoError, wantError)
+		}
+		if row := rows[indexed.ID]; !row.AutoPending || row.AutoError != "" {
+			t.Fatalf("indexed row: pending=%v error=%q", row.AutoPending, row.AutoError)
+		}
+		if _, visible := rows["old-successor"]; visible {
+			t.Fatal("old successor should only be visible to the fallback scan")
+		}
+	}
+
+	check("没有自动续跑")
+	old := successor(parent, "old-successor")
+	old.Status = providers.TaskDone
+	protocolTaskFixture(t, old, "")
+	check("")
+	protocolTaskFixture(t, successor(parent, "duplicate"), "")
+	check("multiple automatic successors")
+	write(t, filepath.Join(mustTasksDir(t), "broken", "meta.json"), "{broken")
+	check("read task broken")
+	w := conditionalTasksRead(t, s, ws.ID+"&teamRun="+parent.Run, "")
+	if w.Code != 200 || strings.Contains(w.Body.String(), "broken") || !strings.Contains(w.Body.String(), `"autoError":"自动续跑异常"`) {
+		t.Errorf("scoped successor diagnostic: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestListTasksConditionalChanges(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	for _, kind := range []string{"content", "delete", "visibility", "capacity", "keepFull", "capacityError", "brokenRecovery", "window", "refs"} {
+	for _, kind := range []string{"content", "model", "delete", "visibility", "capacity", "keepFull", "capacityError", "brokenRecovery", "window", "refs"} {
 		t.Run(kind, func(t *testing.T) {
 			s, ws, meta := conditionalTasksEnv(t)
 			config, err := providers.ConfigPath()
@@ -105,6 +317,22 @@ func TestListTasksConditionalChanges(t *testing.T) {
 			switch kind {
 			case "content":
 				mutate = func() { meta.Name = "changed task content"; protocolTaskFixture(t, meta, "") }
+			case "model":
+				meta.Model = "model-a"
+				path := protocolTaskFixture(t, meta, "") + "/meta.json"
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mutate = func() {
+					// Rewrite in place, keeping the inode, size and mtime.
+					time.Sleep(10 * time.Millisecond)
+					meta.Model = "model-b"
+					protocolTaskFixture(t, meta, "")
+					if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+				}
 			case "delete":
 				mutate = func() {
 					if err := os.RemoveAll(filepath.Join(mustTasksDir(t), meta.ID)); err != nil {

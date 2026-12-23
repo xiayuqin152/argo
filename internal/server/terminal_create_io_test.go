@@ -33,7 +33,7 @@ func TestCreateTerminalIOCreatesAndAttaches(t *testing.T) {
 	e.api(http.MethodPost, "/api/terminals/"+source.ID+"/input", map[string]any{"data": "cd src\n"}, nil)
 	waitCwdNow(t, e, source.ID, filepath.Join(a, "src"))
 
-	conn, created := createIO(t, e, url.Values{"ws": {id}, "cwd": {a}, "sourceTerminal": {source.ID}, "context": {"root:" + a}, "cols": {"100"}, "rows": {"30"}})
+	conn, created := createIO(t, e, url.Values{"ws": {id}, "cwd": {a}, "sourceTerminal": {source.ID}, "context": {"root:" + a}, "cols": {"100"}, "rows": {"30"}, "display": {viewerDisplayJSON}})
 	defer conn.CloseNow()
 	if created.CWD != filepath.Join(a, "src") || created.Context != "root:"+a || !created.Alive {
 		t.Fatalf("created: %+v", created)
@@ -76,10 +76,13 @@ func TestCreateTerminalIORefusesWithThePostText(t *testing.T) {
 		{"cwd a file", url.Values{"ws": {id}, "cwd": {filepath.Join(a, "README.md")}}},
 		{"context control", url.Values{"ws": {id}, "cwd": {a}, "context": {"x\x1b[31m"}}},
 		{"cols not a number", url.Values{"ws": {id}, "cwd": {a}, "cols": {"wide"}}},
+		{"display missing colors", url.Values{"ws": {id}, "cwd": {a}, "display": {`{"fg":"#ffff00"}`}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			status, want := http.StatusBadRequest, map[string]any{"error": "请求无效：cols 无效"} // JSON cannot carry it; the text is the query's own
-			if c.q.Get("cols") == "" {
+			if c.q.Has("display") {
+				want["error"] = "请求无效：display 无效"
+			} else if c.q.Get("cols") == "" {
 				w := e.do(http.MethodPost, "/api/terminals", map[string]any{"ws": c.q.Get("ws"), "cwd": c.q.Get("cwd"), "context": c.q.Get("context")}, bearer)
 				status, want = w.Code, nil
 				if json.Unmarshal(w.Body.Bytes(), &want) != nil || status == http.StatusOK || want["error"] == "" {

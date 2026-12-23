@@ -999,3 +999,133 @@ func TestRaceRollbackCleansEarlierMembersWhenLaterMemberUnpublished(t *testing.T
 		t.Fatalf("tasks leaked after rollback: %+v", tasks)
 	}
 }
+
+func TestRaceShareIgnoresSameNamedTag(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "dscc", `printf 'func TestShareTag() {}\n' > share_test.go; `+fakeCommit, 0)
+	raceCLI(t, filepath.Join(e.dir, "claude"), "claude", `printf 'one\n' > c.go; `+fakeCommit, 0)
+	if _, err := e.startRace(t, RaceSpec{Name: "sharetag", CLIs: []string{"dscc", "Claude Code"}}); err != nil {
+		t.Fatal(err)
+	}
+	v := awaitRaceSettled(t, "sharetag")
+	// A tag sharing the member branch name at base must not hide the member's commits.
+	gitFixture(t, e.repo, "tag", "race/sharetag/dscc", v.BaseCommit)
+	wantHead := gitFixture(t, e.repo, "rev-parse", "refs/heads/race/sharetag/dscc")
+	s, err := RaceShare("sharetag", "dscc", "claude", "")
+	if err != nil {
+		t.Fatalf("RaceShare with same-named tag failed: %v", err)
+	}
+	if s.Head != wantHead || len(s.Files) != 1 || s.Files[0] != "share_test.go" || !strings.Contains(s.Text, "+++ b/share_test.go") {
+		t.Fatalf("RaceShare resolved tag instead of branch: %+v", s)
+	}
+}
+
+func TestRaceRollbackPreservesTaskDirWhenWorktreeRollbackFails(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	if err := os.WriteFile(filepath.Join(e.repo, ".gitignore"), []byte(".env.local\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, e.repo, "add", "-A")
+	gitFixture(t, e.repo, "commit", "-qm", "add gitignore")
+
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "dscc", "sleep 30", 0)
+	var m0 TaskMeta
+	afterRaceMember = func(i int) {
+		if i != 0 {
+			return
+		}
+		tasks, err := ListTasks()
+		if err != nil || len(tasks) != 1 || tasks[0].Worktree == nil {
+			return
+		}
+		m0 = tasks[0]
+		_ = os.WriteFile(filepath.Join(m0.Worktree.Path, ".env.local"), []byte("secret\n"), 0600)
+	}
+	t.Cleanup(func() { afterRaceMember = func(int) {} })
+
+	// Ghost is configured but not installed, so member 1 fails and triggers rollbackRace.
+	_, err := e.startRace(t, RaceSpec{Name: "rb-ign", CLIs: []string{"dscc", "Ghost"}})
+	if err == nil || !strings.Contains(err.Error(), "保留不删") {
+		t.Fatalf("expected rollback refusal for ignored file, got %v", err)
+	}
+	if m0.ID == "" || m0.Worktree == nil {
+		t.Fatal("member 0 was not captured")
+	}
+	if _, statErr := os.Stat(filepath.Join(m0.Worktree.Path, ".env.local")); statErr != nil {
+		t.Fatalf("member 0 worktree/ignored file was removed: %v", statErr)
+	}
+	if _, readErr := ReadTask(m0.ID); readErr != nil {
+		t.Fatalf("member 0 task record was deleted despite retained worktree: %v", readErr)
+	}
+	if _, statErr := os.Stat(mustTaskFile(t, m0.ID)); statErr != nil {
+		t.Fatalf("member 0 meta.json missing: %v", statErr)
+	}
+}
+
+func TestRaceRollbackPreservesTaskDirWhileCheckRunning(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := raceEnv(t)
+	startedFile := filepath.Join(e.dir, "check-started")
+	releaseFile := filepath.Join(e.dir, "check-release")
+	t.Cleanup(func() { _ = os.WriteFile(releaseFile, []byte("go\n"), 0600) })
+
+	// Member 0 reports done immediately and enters a live --check gated by releaseFile.
+	raceCLI(t, filepath.Join(e.dir, "dscc"), "dscc", "true", 0)
+	var m0 TaskMeta
+	afterRaceMember = func(i int) {
+		if i != 0 {
+			return
+		}
+		awaitTaskCondition(t, func() bool {
+			if _, err := os.Stat(startedFile); err != nil {
+				return false
+			}
+			tasks, err := ListTasks()
+			if err != nil || len(tasks) != 1 {
+				return false
+			}
+			cur := tasks[0]
+			if cur.Check == nil || cur.Check.State != checkRunning || cur.Check.Started.IsZero() {
+				return false
+			}
+			m0 = cur
+			return true
+		})
+	}
+	t.Cleanup(func() { afterRaceMember = func(int) {} })
+
+	checkCmd := fmt.Sprintf(`: > %q; while [ ! -e %q ]; do sleep 0.05; done`, startedFile, releaseFile)
+	_, err := e.startRace(t, RaceSpec{
+		Name:  "rb-chk",
+		CLIs:  []string{"dscc", "Ghost"},
+		Check: checkCmd,
+	})
+	if err == nil || !strings.Contains(err.Error(), "复核或 runner 仍在运行") {
+		t.Fatalf("expected rollback refusal while check is running, got %v", err)
+	}
+	if m0.ID == "" || m0.Worktree == nil {
+		t.Fatal("member 0 was not captured")
+	}
+	if _, statErr := os.Stat(m0.Worktree.Path); statErr != nil {
+		t.Fatalf("member 0 worktree deleted while check was running: %v", statErr)
+	}
+	if _, statErr := os.Stat(mustTaskFile(t, m0.ID)); statErr != nil {
+		t.Fatalf("member 0 meta.json deleted while check was running: %v", statErr)
+	}
+	// Release the check and verify it finishes cleanly into the preserved task directory.
+	if err := os.WriteFile(releaseFile, []byte("go\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	awaitTaskCondition(t, func() bool {
+		cur, err := ReadTask(m0.ID)
+		return err == nil && cur.Check != nil && cur.Check.State == checkPassed && !runnerBusy(m0.ID)
+	})
+}

@@ -1,123 +1,57 @@
-// agentText 的页面投递回执：先投递，后按 requestId 回复扩展。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
+import { dispatchNotes } from '../../js/review-send.js';
 
-const filename = new URL('../../js/review.js', import.meta.url).pathname;
-const original = fs.readFileSync(filename, 'utf8');
-const source = original.replace(/^import .*$/gm, '').replace(/^export /gm, '');
-
-function loadReview(deliverImpl, order) {
-  const handlers = new Map();
-  const sent = [];
-  const errors = [];
-  const noop = () => {};
-  let currentHost = 'host-a';
-  const app = {
-    wsId: 'ws-a',
-    terms: new Map([['t1', { agent: { run: 'run-1' }, alive: true }]]),
-    agents: new Map(), profiles: [], ui: { ctx: 'root:/r' }, ws: { roots: [] },
+const data = { ws: 'work', ids: ['n1','n2'], mode: 'fix', to: { run: 'run', terminal: 't' }, requestId: 'receipt' };
+function fixture() {
+  const calls = [];
+  let current = true;
+  const leave = () => { current = false; };
+  const options = {
+    valid: () => current,
+    host: {
+      sendReviewNotes: async body => { calls.push(['prepare', body]); return { text: 'review this' }; },
+      confirmReviewSend: async body => { calls.push(['confirm', body]); },
+    },
+    send: async text => { calls.push(['deliver', text]); return { ok: true, delivered: true }; },
   };
-  const focusRef = () => ({ hostID: currentHost, wsID: app.wsId });
-  const stillFocused = (ref) => !!ref && ref.hostID === currentHost && ref.wsID === app.wsId;
-  const sandbox = {
-    console, setTimeout, clearTimeout,
-    document: { querySelector: () => null, querySelectorAll: () => [], head: { append: noop } },
-    app, focusRef, stillFocused,
-    storageSlot: (prefix, hostID, id = '') => (id === '' ? `${prefix}.${hostID}` : `${prefix}.${hostID}.${id}`),
-    F: { resolveNoteTarget: () => ({ terminal: 't1' }) },
-    deliver: (...args) => deliverImpl(...args),
-    onBridge: (type, fn) => handlers.set(type, fn),
-    sendBridge: (msg) => { order.push('bridge-result'); sent.push(msg); return true; },
-    toastError: (prefix, err) => { order.push('toast-error'); errors.push({ prefix, err }); },
-    bus: { on: noop, emit: noop },
-    h: () => ({}), icon: noop, asset: noop,
-    drawerExtras: [], drawerSections: [], endedExtras: [], paneChips: [],
-    CAP: { editor: 'editor' },
-  };
-  // 其余导入只参与界面注册，本测试不触发那些界面动作。
-  for (const line of original.match(/^import .*$/gm) || []) {
-    const named = line.match(/\{([^}]+)\}/);
-    if (named) {
-      for (const part of named[1].split(',')) {
-        const name = part.trim().split(/\s+as\s+/).at(-1);
-        if (name && !(name in sandbox)) sandbox[name] = noop;
-      }
-    }
-  }
-  vm.runInNewContext(source, sandbox, { filename });
-  return {
-    handler: handlers.get('agentText'),
-    sent,
-    errors,
-    setFocus: ({ hostID = currentHost, wsId = app.wsId } = {}) => { currentHost = hostID; app.wsId = wsId; },
-  };
+  return { calls, options, leave };
 }
 
-const message = {
-  type: 'agentText', requestId: 'r1', context: 'root:/r', window: 'w1', folders: ['/r'],
-  target: { run: 'run-1' }, text: 'File: /r/a.go',
-};
-
-test('agentTextResult is sent only after delivery finishes', async () => {
-  const order = [];
-  let finish;
-  const { handler, sent, errors } = loadReview(() => {
-    order.push('deliver-start');
-    return new Promise((resolve) => {
-      finish = () => { order.push('deliver-finish'); resolve({ ok: true }); };
-    });
-  }, order);
-  const pending = handler(message);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(order, ['deliver-start']);
-  assert.equal(sent.length, 0, '投递未完成时不能提前回复成功');
-  finish();
-  await pending;
-  assert.deepEqual(order, ['deliver-start', 'deliver-finish', 'bridge-result']);
-  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{
-    type: 'agentTextResult', context: 'root:/r', requestId: 'r1', window: 'w1', folders: ['/r'], ok: true,
-  }]);
-  assert.equal(errors.length, 0);
+test('record delivery only after the original Agent accepted the same note request', async () => {
+  const { calls, options } = fixture();
+  const pending = Promise.withResolvers();
+  options.send = text => { calls.push(['deliver', text]); return pending.promise; };
+  const request = dispatchNotes(data, options);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['prepare', { ...data, target: 'terminal' }], ['deliver', 'review this']]);
+  pending.resolve({ ok: true, delivered: true });
+  assert.equal(await request, '已发送给 Agent');
+  assert.deepEqual(calls.at(-1), ['confirm', { ws: 'work', requestId: 'receipt' }]);
 });
-
-test('a refused delivery shows an error and replies with failure', async () => {
-  const order = [];
-  const { handler, sent, errors } = loadReview(async () => {
-    order.push('deliver');
-    return { ok: false, error: '目标已退出' };
-  }, order);
-  await handler(message);
-  assert.deepEqual(order, ['deliver', 'toast-error', 'bridge-result']);
-  assert.equal(errors.length, 1);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].requestId, 'r1');
-  assert.equal(sent[0].ok, false);
-  assert.equal(sent[0].error, '目标已退出');
-});
-
-test('mid-flight host or workspace switch drops agentTextResult and passes origin guards to deliver', async () => {
-  for (const next of [{ hostID: 'host-b' }, { wsId: 'ws-b' }]) {
-    const order = [];
-    const receivedOpts = [];
-    let finish;
-    const { handler, sent, errors, setFocus } = loadReview((opts) => {
-      receivedOpts.push(opts);
-      order.push('deliver-start');
-      return new Promise((resolve) => {
-        finish = () => { order.push('deliver-finish'); resolve({ ok: true }); };
-      });
-    }, order);
-    const pending = handler(message, { hostID: 'host-a', wsId: 'ws-a' });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(receivedOpts[0].hostID, 'host-a');
-    assert.equal(receivedOpts[0].valid(), true);
-    setFocus(next);
-    assert.equal(receivedOpts[0].valid(), false);
-    finish();
-    await pending;
-    assert.deepEqual(sent, [], `must not reply onto switched bridge (${JSON.stringify(next)})`);
-    assert.deepEqual(errors, []);
+for (const phase of ['before', 'prepare', 'deliver']) {
+  test('changing host, workspace or terminal at ' + phase + ' stops the remaining operations', async () => {
+    const { calls, options, leave } = fixture();
+    if (phase === 'before') leave();
+    if (phase === 'prepare') options.host.sendReviewNotes = async () => { leave(); return { text: 'old' }; };
+    if (phase === 'deliver') options.send = async () => { leave(); return { ok: true }; };
+    await assert.rejects(dispatchNotes(data, options), /切换/);
+    assert.deepEqual(calls.map(c => c[0]), phase === 'deliver' ? ['prepare'] : []);
+  });
+}
+test('refused, ambiguous and paste-only writes are never confirmed or sent twice', async () => {
+  for (const result of [{ ok: false, error: 'refused' }, { ok: true, unknown: true }, { ok: true, pasted: true }]) {
+    const { calls, options } = fixture();
+    options.send = async () => { calls.push(['deliver']); return result; };
+    const request = dispatchNotes(data, options);
+    if (result.pasted) assert.match(await request, /等待发送/);
+    else await assert.rejects(request, /refused|未知/);
+    assert.deepEqual(calls.map(c => c[0]), ['prepare','deliver']);
   }
+});
+test('confirmation errors distinguish a delivered instruction from a failed write', async () => {
+  const { calls, options } = fixture();
+  options.host.confirmReviewSend = async () => { throw new Error('offline'); };
+  await assert.rejects(dispatchNotes(data, options), /已投递.*offline/);
+  assert.deepEqual(calls.map(c => c[0]), ['prepare','deliver']);
 });

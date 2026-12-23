@@ -6,70 +6,38 @@ import (
 	"io"
 	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// countingAPI is a stand-in for loomd that counts the connections made to it
-// and answers every request with "OK".
-func countingAPI(t *testing.T) (addr string, accepted *atomic.Int64) {
+const getHealth = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
+	"Authorization: Bearer " + testAPIToken + "\r\nConnection: close\r\n\r\n"
+
+func checkHealth(t *testing.T, c io.ReadWriter) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+	if _, err := io.WriteString(c, getHealth); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
-	accepted = new(atomic.Int64)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			accepted.Add(1)
-			go func() {
-				defer c.Close()
-				r := bufio.NewReader(c)
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if line == "\r\n" {
-						break
-					}
-				}
-				fmt.Fprint(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
-			}()
-		}
-	}()
-	return ln.Addr().String(), accepted
+	body, err := io.ReadAll(c)
+	if err != nil || !strings.Contains(string(body), `"version":"test"`) {
+		t.Fatalf("health response %q, %v", body, err)
+	}
 }
-
-const getHealth = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
 
 // A warm stream is answered and authenticated, but nothing is dialed until the
 // request starts: an idle one must not hold a connection to loomd, whose own
 // header timeout would end it.
 func TestWarmStreamRepliesAtOnceAndDialsLoomdOnlyWithTheFirstByte(t *testing.T) {
-	api, accepted := countingAPI(t)
-	e := newEnv(t, func(o *Options) { o.API = api })
+	e := newEnv(t, nil)
 	c := e.pair()
 	o := c.mustOpen(map[string]any{"op": "http", "warm": true})
 	time.Sleep(300 * time.Millisecond)
-	if n := accepted.Load(); n != 0 {
+	if n := e.apiDials.Load(); n != 0 {
 		t.Fatalf("argo was dialed %d times before any request", n)
 	}
 	o.conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(o, getHealth); err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(o)
-	if err != nil || !strings.HasSuffix(string(body), "OK") {
-		t.Fatalf("response %q, %v", body, err)
-	}
-	if n := accepted.Load(); n != 1 {
+	checkHealth(t, o)
+	if n := e.apiDials.Load(); n != 1 {
 		t.Fatalf("argo was dialed %d times for one request", n)
 	}
 }
@@ -77,16 +45,11 @@ func TestWarmStreamRepliesAtOnceAndDialsLoomdOnlyWithTheFirstByte(t *testing.T) 
 // What an old gateway does with the field: it ignores it and dials at once.
 // This is the contrast that makes the lazy dial worth having.
 func TestPlainHTTPStreamStillDialsLoomdAtOnce(t *testing.T) {
-	api, accepted := countingAPI(t)
-	e := newEnv(t, func(o *Options) { o.API = api })
+	e := newEnv(t, nil)
 	c := e.pair()
 	c.mustOpen(map[string]any{"op": "http"})
-	deadline := time.Now().Add(2 * time.Second)
-	for accepted.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("a plain http stream did not dial Argo")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if n := e.apiDials.Load(); n != 1 {
+		t.Fatalf("plain http stream dialed Argo %d times before its reply, want 1", n)
 	}
 }
 
@@ -150,16 +113,30 @@ func TestTheIdleLimitDoesNotCutARequestThatAlreadyStarted(t *testing.T) {
 }
 
 func TestUnusedWarmStreamIsClosedAfterTheIdleLimit(t *testing.T) {
-	api, accepted := countingAPI(t)
-	e := newEnv(t, func(o *Options) { o.API = api; o.WarmIdle = 200 * time.Millisecond })
+	const idle = 200 * time.Millisecond
+	e := newEnv(t, func(o *Options) { o.WarmIdle = idle })
 	c := e.pair()
+
+	// A health probe reaches the same API independently of the warm stream.
+	probe, err := net.DialTimeout("tcp", e.g.o.API, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	probe.SetDeadline(time.Now().Add(time.Second))
+	checkHealth(t, probe)
+
+	start := time.Now()
 	o := c.mustOpen(map[string]any{"op": "http", "warm": true})
 	o.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := o.Read(make([]byte, 1)); err == nil || !isClosed(err) {
 		t.Fatalf("an idle warm stream was not closed: %v", err)
 	}
-	if accepted.Load() != 0 {
-		t.Fatal("argo was dialed for a stream nobody used")
+	if elapsed := time.Since(start); elapsed < idle {
+		t.Fatalf("warm stream closed after %v, before the %v idle limit", elapsed, idle)
+	}
+	if n := e.apiDials.Load(); n != 0 {
+		t.Fatalf("argo was dialed for a stream nobody used (dials=%d)", n)
 	}
 }
 
@@ -225,6 +202,9 @@ func TestWarmStreamClosesWhenLoomdIsDownAtFirstByte(t *testing.T) {
 	io.WriteString(o, getHealth)
 	if _, err := io.ReadAll(o); err != nil && !isClosed(err) {
 		t.Fatalf("expected the stream to end: %v", err)
+	}
+	if n := e.apiDials.Load(); n != 1 {
+		t.Fatalf("dial attempts with loomd down = %d, want 1", n)
 	}
 	// pipeWarm releases the slot before it closes the stream (deferred in that
 	// order), so the EOF just read is the deterministic signal that it is gone.
@@ -317,4 +297,3 @@ func BenchmarkGatewayStreamAuthPipe(b *testing.B) {
 		s.conn.Close()
 	}
 }
-

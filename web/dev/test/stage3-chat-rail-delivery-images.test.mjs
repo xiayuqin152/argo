@@ -85,7 +85,7 @@ function chatFixture(t, { managed = true, engine = 'claude', hostID = SELF_HOST,
       return structuredClone(chatPage);
     },
     async terminalUserTurns(id, query = {}, opts = {}) {
-      apiCalls.userTurns.push({ id, query, etag: opts?.conditional?.etag || '' });
+      apiCalls.userTurns.push({ id, query, etag: opts.conditional?.etag });
       if (typeof userTurnsResponse === 'function') return userTurnsResponse(id, query, opts);
       return structuredClone(userTurnsResponse);
     },
@@ -278,12 +278,14 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   // Argo auto-turn tick gets .argo class, .argo-tag preview, and off-page turn.answer excerpt.
   const ticks = rail.el.querySelectorAll('.agent-rail-tick');
   assert.equal(ticks[0].classList.contains('argo'), true);
-  rail.hover(0, false);
+  f.dispatch(ticks[0].querySelector('.bar'), 'pointerover', { relatedTarget: null });
+  assert.equal(rail.activeIndex, 0);
   assert.match(rail.preview.textContent, /Argo 自动续跑.*503/);
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'Off-page assistant reply excerpt.');
 
   // Preview Copy & Insert icon buttons (exact aria-labels) + live assistant answer excerpt.
-  rail.hover(1, false);
+  f.dispatch(ticks[1], 'focusin');
+  assert.equal(rail.focusIndex, 1);
   assert.equal(rail.preview.querySelector('.chat-rail-card-title')?.textContent, 'first prompt');
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt')?.textContent, 'answer one');
   const btns = rail.preview.querySelectorAll('button.agent-rail-act');
@@ -297,7 +299,7 @@ test('ChatRail loads user turns with ETag, falls back cleanly, supports preview 
   const beforeChatCalls = f.apiCalls.chat.length;
   let highlighted = null;
   f.chat.navigation.highlight = (node, q) => { highlighted = { id: node.dataset.id, q }; };
-  await rail.activate(1);
+  f.dispatch(ticks[1].querySelector('.bar'), 'click', { detail: 0 });
   assert.equal(f.apiCalls.chat.length, beforeChatCalls, 'in-DOM jump avoids network');
   assert.deepEqual(highlighted, { id: 'u1:1', q: '' });
 
@@ -421,10 +423,10 @@ test('Persona-style Chat images: composer blob previews, VS Code drop, user bubb
   assert.equal(userNodes[1].querySelector('.chat-message-content').hidden, true);
   assert.equal(userNodes[1].querySelectorAll('.chat-message-images img').length, 1);
 
-  // Verify turn-level .chat-turn-images sits between .chat-activity and assistant message, deduplicated (2 unique tool images).
+  // Verify turn-level .chat-turn-images sits between the single process and assistant message, deduplicated (2 unique tool images).
   const turnBody = f.chat.list.querySelector('.chat-turn-body');
   const stripIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-turn-images'));
-  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-activity'));
+  const actIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-process'));
   const msgIdx = turnBody.children.findIndex((el) => el.classList.contains('chat-message'));
   assert.ok(actIdx >= 0 && stripIdx === actIdx + 1 && msgIdx === stripIdx + 1, 'turn images strip sits between activity and reply');
   assert.equal(turnBody.children[stripIdx].querySelectorAll('img').length, 2);
@@ -579,6 +581,54 @@ test('Immediate send / steer controls, shortcuts, and retryIntent mode-switch at
   u.chat.renderQuestion();
   assert.equal(u.chat.interjectBtn.hidden, true);
   assert.equal(u.chat.interruptSendBtn.hidden, true);
+});
+
+test('Codex terminal-only async questions keep bare Enter on native auto delivery', async (t) => {
+  const askModel = await import('../../js/ask-model.js');
+  for (const [phase, async] of [['active', true], ['ended', false]]) {
+    const f = chatFixture(t, { managed: true, engine: 'codex' });
+    f.context.askChoices = askModel.askChoices;
+    f.context.askLabels = askModel.askLabels;
+    f.context.questionAnswered = () => {};
+    f.setPage([]);
+    await f.chat.load('latest');
+    const ask = {
+      kind: 'question', text: 'Choose in Codex?', questionID: `q-${phase}`, options: ['Yes', 'No'],
+      terminalOnly: '请在 Codex 终端选择', async,
+    };
+    Object.assign(f.cards.get('run-1'), { state: 'waiting', ask });
+    const text = `ordinary ${phase} input`;
+    f.chat.input.value = text;
+    f.chat.updateComposer();
+    f.chat.renderQuestion();
+    assert.equal(f.chat.currentSendDecision().enter, 'auto');
+    let replies = 0;
+    f.api.replyAgent = async () => { replies++; return { status: 'sent', id: ask.questionID }; };
+    f.setDeliverResult({ ok: true, item: { id: `native-${phase}`, native: { state: 'accepted' } } });
+    f.dispatch(f.chat.input, 'keydown', { key: 'Enter' });
+    await flush();
+
+    assert.equal(replies, 0, 'bare Enter must not answer the native question');
+    assert.equal(f.delivered.length, 1);
+    const req = f.delivered[0];
+    assert.equal(req.text, text);
+    assert.equal(req.source, 'chat');
+    assert.equal(req.when, 'auto');
+    assert.equal(req.submit, true);
+    assert.equal(req.run, 'run-1');
+    assert.equal(req.terminal, 'term-1');
+    assert.equal(req.target.engine, 'codex');
+    const receipt = f.chat.pending.at(-1);
+    assert.equal(receipt.kind, 'native-accepted');
+    assert.equal(receipt.status, 'Codex 已接收');
+    assert.equal(receipt.confirmed, true);
+    assert.equal(receipt.queueItemId, undefined);
+    assert.doesNotMatch(f.chat.receiptStatus.textContent, /排队中|已排队/);
+    assert.equal(f.cards.get('run-1').state, 'waiting');
+    assert.equal(f.cards.get('run-1').ask, ask);
+    f.chat.renderQuestion();
+    assert.match(f.chat.cards.textContent, /Choose in Codex\?/);
+  }
 });
 
 test('Inline queue strip renders pending/pasted/later/unknown, folds >4 rows, serializes actions, and skips hidden/empty fetches', async (t) => {
@@ -1373,7 +1423,13 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(nav1.wideBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(nav1.wideBtn.title, '铺满当前窗格宽度');
   assert.equal(f.chat.el.classList.contains('chat-wide'), false);
-  assert.equal(f.storage.getItem('argo.chat.wide'), null);
+  f.document.documentElement ??= f.context.h('html');
+  f.context.app.settings = { chatWidth: 'comfortable', chatTextSize: 'standard', chatFoldPrompts: true };
+  let savedWidth;
+  f.context.saveSettings = () => {
+    savedWidth = f.context.app.settings.chatWidth;
+    vm.runInContext('applyReadingSettings(app.settings)', f.context);
+  };
 
   let resize1 = 0, resize2 = 0;
   f.chat.scheduleResizeInput = () => { resize1++; };
@@ -1385,9 +1441,9 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
   assert.equal(nav2.wideBtn.querySelector('.i').dataset.icon, 'maximize');
 
-  // Toggle ON via pane 1 -> persists '1' and syncs both panes immediately.
+  // Toggle ON via pane 1 -> persists full width and syncs both panes immediately.
   nav1.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), '1');
+  assert.equal(savedWidth, 'full');
   for (const [chat, nav] of [[f.chat, nav1], [chat2, nav2]]) {
     assert.equal(chat.el.classList.contains('chat-wide'), true);
     assert.equal(nav.wideBtn.getAttribute('aria-pressed'), 'true');
@@ -1397,7 +1453,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(resize1, 1);
   assert.equal(resize2, 1);
 
-  // A third AgentChat created while persisted 'argo.chat.wide' === '1' starts wide immediately.
+  // A third AgentChat created while full width is active starts wide immediately.
   const chat3 = new f.context.AgentChat(makePane('term-3'));
   chat3.resizeInput = () => {};
   chat3.schedulePoll = () => {};
@@ -1417,7 +1473,7 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 2);
 
   chat3.navigation.wideBtn.click();
-  assert.equal(f.storage.getItem('argo.chat.wide'), null, 'toggling off removes argo.chat.wide key');
+  assert.equal(savedWidth, 'comfortable');
   assert.equal(nav2ApplyCalls, 0, 'disposed ChatNavigation is removed from liveNavs and never called again');
   assert.equal(chat2.el.classList.contains('chat-wide'), true, 'disposed pane DOM untouched');
   for (const [chat, nav] of [[f.chat, nav1], [chat3, chat3.navigation]]) {
@@ -1434,6 +1490,47 @@ test('Adaptive fluid Chat width CSS + pane-head icon controls + persisted ChatNa
   assert.equal(vm.runInContext('liveNavs.size', f.context), 1);
   f.chat.dispose();
   assert.equal(vm.runInContext('liveNavs.size', f.context), 0);
+});
+
+test('ChatRail validates the first read and never restores ticks from a previous session', async (t) => {
+  const f = chatFixture(t, { managed: false });
+  const { chat } = f;
+  const data = { userTurns: [{ id: 'u1', nativeId: 'u1', text: 'current', offset: 0 }] };
+  f.setUserTurns({ notModified: false, etag: '"first"', data });
+  f.setPage([]);
+  await chat.load('latest');
+  await flush();
+  const rail = chat.rail;
+  assert.equal(f.apiCalls.userTurns[0].etag, '');
+  for (const changed of [true, false]) {
+    let finish;
+    f.setUserTurns(() => new Promise((resolve, reject) => {
+      finish = () => changed ? reject({ status: 409 }) : resolve({ notModified: false, etag: '"old"', data: { userTurns: [] } });
+    }));
+    const pending = rail.loadTurns();
+    chat.identity = { ...chat.identity, session: changed ? 'sess-2' : 'sess-3' };
+    rail.onSessionReset();
+    f.setUserTurns({ notModified: false, etag: '"fresh"', data });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '');
+    finish();
+    await pending;
+    f.setUserTurns({ notModified: true, etag: '"fresh"' });
+    await rail.loadTurns();
+    assert.equal(f.apiCalls.userTurns.at(-1).etag, '"fresh"');
+    assert.equal(rail.turns[0]?.text, 'current');
+    assert.equal(rail.turnsStale, false);
+  }
+
+  f.setUserTurns({ notModified: false, etag: '', data });
+  await rail.loadTurns();
+  f.setUserTurns(() => { throw { status: 409, code: 'session_changed' }; });
+  await rail.loadTurns();
+  assert.equal(f.apiCalls.userTurns.at(-1).etag, '', 'untagged 200 invalidates the previous ETag');
+  assert.equal(rail.turns.length, 0);
+  assert.equal(rail.el.hidden, true);
+  assert.equal(rail.loadTimer, 0);
+  assert.equal(rail.turnsStale, true);
 });
 
 test('r29-1-client: ChatRail debounces activity bursts, deduplicates revisions (incl. mid-flight), and skips history/trim refetches', async (t) => {
@@ -2126,4 +2223,61 @@ test('r32: unwrapPastedContent, stripNativeImagePlaceholders, Codex <image> dedu
   assert.equal(editCalls[0].body.text, '');
   closeModal?.(null);
   await openDone;
+});
+
+test('send boundary rejects the same native identity from a replacement source', async (t) => {
+  const f = chatFixture(t, { managed: true });
+  f.setPage([]);
+  await f.chat.load('latest');
+  const identity = f.chat.identity, queries = [];
+  f.api.terminalChat = async (_id, q = {}) => {
+    queries.push(q);
+    if (q.identity) return { identity, source: 'src-2', end: 0 };
+    return { identity, source: 'src-1', items: [], start: 0, end: 0, newer: false };
+  };
+  f.chat.input.value = 'source A only';
+  f.chat.updateComposer();
+  f.setDeliverResult({ ok: true, delivered: true });
+  await f.chat.send();
+  await flush();
+  assert.equal(f.delivered.length, 0, 'replacement source must not receive the original text');
+  assert.equal(f.chat.pending[0]?.text, 'source A only');
+  assert.equal(f.chat.pending[0]?.draft, 'source A only');
+  assert.equal(f.chat.pending[0]?.context.source, 'src-1');
+  assert.equal(f.chat.pending[0]?.notSent, true);
+  assert.equal(f.chat.pending[0]?.failed, '当前会话已切换，消息未发送');
+  assert.deepEqual({ ...queries[0] }, { identity: 1 });
+  assert.equal(queries.filter(q => q.identity).length, 1);
+  assert.equal(queries.some(q => 'after' in q), false);
+});
+
+test('send identity boundary preserves same, unknown and cleared sources with one read', async (t) => {
+  for (const tc of [
+    { name: 'same source', source: 'src-1' },
+    { name: 'latest source omitted' },
+    { name: 'latest source empty', source: '' },
+    { name: 'cleared codex session', engine: 'codex', source: 'src-1', cleared: true },
+  ]) await t.test(tc.name, async (t) => {
+    const f = chatFixture(t, { managed: true, engine: tc.engine || 'claude' });
+    f.setPage([]);
+    await f.chat.load('latest');
+    const identity = f.chat.identity, queries = [];
+    f.api.terminalChat = async (_id, q = {}) => {
+      queries.push(q);
+      return { identity, end: 100, ...(tc.source !== undefined ? { source: tc.source } : {}), ...(tc.cleared ? { cleared: true } : {}) };
+    };
+    f.chat.input.value = tc.name;
+    f.chat.updateComposer();
+    f.chat.poll = () => {};
+    f.setDeliverResult({ ok: true, delivered: true });
+    await f.chat.send();
+    await flush();
+    assert.equal(f.delivered.length, 1);
+    assert.equal(f.chat.pending[0]?.kind, 'delivered');
+    assert.deepEqual(queries.map(q => ({ ...q })), [{ identity: 1 }]);
+    if (tc.cleared) {
+      assert.equal(f.chat.pending[0]?.clearedFromSession, 'sess-1');
+      assert.equal(f.chat.pending[0]?.boundaryOffset, 0);
+    }
+  });
 });

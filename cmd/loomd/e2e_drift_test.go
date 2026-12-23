@@ -121,6 +121,93 @@ func TestE2EStaleComponentsRestartWhenIdle(t *testing.T) {
 	}
 }
 
+// Regression: when argo serve --daemon is started from a shell carrying an
+// outer Argo's LOOM_TERMINAL_ID / LOOM_RUN_ID / LOOM_TASK_ID, spawnSupervisor
+// and runServeOptions must strip those caller identity variables immediately
+// so neither the supervisor/serve nor a subsequent daemon-spawned
+// `argo _restart-stack` helper carries stale caller claims into `cli.operator`.
+func TestE2EStackRestartWithInheritedOuterLoomEnv(t *testing.T) {
+	t.Parallel()
+	e := newE2E(t)
+	cleanEnv := append([]string(nil), e.env...)
+	e.env = append(append([]string(nil), cleanEnv...),
+		"LOOM_TERMINAL_ID=outer-terminal",
+		"LOOM_RUN_ID=outer-run",
+		"LOOM_TASK_ID=outer-task",
+	)
+	e.startDaemon()
+	e.env = cleanEnv
+
+	assertCleanCallerEnv := func(label string, pid int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+		if err != nil {
+			return
+		}
+		for _, kv := range strings.Split(string(raw), "\x00") {
+			key, _, _ := strings.Cut(kv, "=")
+			if key == "LOOM_TERMINAL_ID" || key == "LOOM_RUN_ID" || key == "LOOM_TASK_ID" {
+				t.Fatalf("%s pid %d still inherited stripped env %q", label, pid, kv)
+			}
+		}
+	}
+	assertCleanCallerEnv("initial supervisor", e.supervisorPID())
+	assertCleanCallerEnv("initial serve", e.servePID())
+
+	out, err := e.loomd("token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.token = strings.TrimSpace(out)
+
+	// Upgrade binary in place and restart serve so supervise is stale.
+	b, err := os.ReadFile(e.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.bin+".new", b, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(e.bin+".new", e.bin); err != nil {
+		t.Fatal(err)
+	}
+	old := e.servePID()
+	syscall.Kill(old, syscall.SIGKILL)
+	e.waitServe(30*time.Second, func(pid int) bool { return pid != old })
+	waitUntil(t, 30*time.Second, "serve answers", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	if got := e.components(); got["serve"] != 1 || got["supervise"] != 0 {
+		t.Fatalf("after in-place upgrade: %v", got)
+	}
+	assertCleanCallerEnv("restarted serve before stack restart", e.servePID())
+
+	sup := e.supervisorPID()
+	if c := e.api(http.MethodPost, "/api/components/supervise/restart", nil, nil); c != http.StatusAccepted {
+		t.Fatalf("restart supervise %d", c)
+	}
+	waitUntil(t, 60*time.Second, "a new supervisor", func() bool { p := e.supervisorPID(); return p > 0 && p != sup })
+	waitUntil(t, 30*time.Second, "serve back", func() bool { return e.api(http.MethodGet, "/api/health", nil, nil) == 200 })
+	waitUntil(t, 60*time.Second, "the restart helper exits", func() bool { return !e.running("_restart-stack") })
+	if got := e.components(); got["supervise"] != 1 || got["serve"] != 1 {
+		t.Fatalf("after stack restart with inherited outer LOOM_* env: %v", got)
+	}
+	assertCleanCallerEnv("restarted supervisor", e.supervisorPID())
+	assertCleanCallerEnv("restarted serve", e.servePID())
+	var health struct {
+		Warnings []struct {
+			Component string `json:"component"`
+			Message   string `json:"message"`
+		} `json:"warnings"`
+	}
+	if c := e.api(http.MethodGet, "/api/health", nil, &health); c != http.StatusOK {
+		t.Fatalf("health %d", c)
+	}
+	for _, w := range health.Warnings {
+		if w.Component == "restart-stack" {
+			t.Fatalf("unexpected restart-stack warning: %+v", w)
+		}
+	}
+}
+
 // running reports whether a process of this test runs `loomd <sub>`.
 func (e *e2e) running(sub string) bool {
 	dirs, _ := os.ReadDir("/proc")

@@ -91,6 +91,70 @@ func TestPrunePreviewKeepsRestoreCheckpoints(t *testing.T) {
 	}
 }
 
+func TestPruneKeepsReusedPreRestoreCheckpoint(t *testing.T) {
+	f := newFixture(t, Options{})
+	repo := f.repos[0]
+	path := filepath.Join(repo, "a.txt")
+	base := f.create(TriggerManual)
+	writeFile(t, path, "B staged\n")
+	gitRun(t, repo, "add", "a.txt")
+	writeFile(t, path, "B working tree\n")
+	saved, err := f.svc.Create(f.ws.ID, TriggerManual, "B", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := f.svc.PlanPrune(f.ws.ID, 0)
+	if err != nil || len(prior.Remove) != 2 || prior.RestoreKept != 0 {
+		t.Fatalf("both manual checkpoints should initially be eligible: %+v %v", prior, err)
+	}
+
+	res, err := f.resetConfirmed(base.ID, "", nil)
+	if err != nil || !res.PreUnchanged || res.PreCheckpoint.ID != saved.Checkpoint.ID || len(res.Failed) != 0 {
+		t.Fatalf("restore should reuse B: %+v %v", res, err)
+	}
+	if got := readFile(t, path); got != "one\n" {
+		t.Fatalf("restored working tree = %q, want A", got)
+	}
+	if got := gitRun(t, repo, "show", ":a.txt"); got != "one" {
+		t.Fatalf("restored index = %q, want A", got)
+	}
+
+	f.svc.Close()
+	f.svc, err = New(Options{Store: f.store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(f.svc.Close)
+	plan, err := f.svc.PlanPrune(f.ws.ID, 0)
+	if err != nil || len(plan.Remove) != 1 || plan.Remove[0].ID != base.ID || plan.RestoreKept != 1 || plan.OtherRefs != 0 {
+		t.Fatalf("reopened cleanup preview must retain reused checkpoint: %+v %v", plan, err)
+	}
+	// Even a confirmation from before the restore must leave B intact.
+	left, err := f.svc.Prune(f.ws.ID, 0, []string{prior.Remove[0].ID, prior.Remove[1].ID}, true)
+	if err != nil || len(left) != 1 || left[0].ID != saved.Checkpoint.ID || left[0].Trigger != TriggerManual || left[0].Note != "B" {
+		t.Fatalf("cleanup should keep B with its original metadata: %+v %v", left, err)
+	}
+	for _, r := range saved.Checkpoint.Repos {
+		if got := gitRun(t, r.Path, "rev-parse", "--verify", repoRef(f.ws.ID, saved.Checkpoint.ID, r)); got != r.Commit {
+			t.Fatalf("B ref in %s points to %s, want %s", r.Path, got, r.Commit)
+		}
+	}
+	if _, err := gitTry(t, repo, "rev-parse", "--verify", refName(f.ws.ID, base.ID)); err == nil {
+		t.Fatal("cleanup left A's ref behind")
+	}
+
+	undo, err := f.resetConfirmed(res.PreCheckpoint.ID, "", nil)
+	if err != nil || undo.Empty || len(undo.Failed) != 0 {
+		t.Fatalf("undo should restore B: %+v %v", undo, err)
+	}
+	if got := readFile(t, path); got != "B working tree\n" {
+		t.Fatalf("undo working tree = %q, want B", got)
+	}
+	if got := gitRun(t, repo, "show", ":a.txt"); got != "B staged" {
+		t.Fatalf("undo index = %q, want B", got)
+	}
+}
+
 // Usage does not count what a branch the Agent committed to also holds: the
 // checkpoint is a sibling of that commit, not its ancestor.
 func TestUsageExcludesObjectsCommittedAfterTheCheckpoint(t *testing.T) {
@@ -135,9 +199,10 @@ func TestDeleteRefsBatchedLooseAndPacked(t *testing.T) {
 		gitRun(t, repo, "update-ref", r, head)
 	}
 
-	// Pass duplicates as well: deleteRefs must deduplicate before update-ref --stdin -z.
-	withDups := []string{refs[0], refs[1], refs[0], refs[2], refs[3], refs[2]}
-	if errs := f.svc.deleteRefs(context.Background(), repo, withDups); len(errs) != 0 {
+	dir := filepath.Join(repo, ".git")
+	planned, err := f.svc.directRefs(context.Background(), dir, refPrefix(f.ws.ID))
+	f.requireOK(err)
+	if errs := f.svc.deleteRefs(context.Background(), dir, planned); len(errs) != 0 {
 		t.Fatalf("batched deleteRefs failed: %+v", errs)
 	}
 	left, err := f.svc.listRefs(context.Background(), repo, f.ws.ID)
@@ -166,7 +231,7 @@ func TestDeleteRefsPartialLockFallback(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Remove(lockPath) })
 
-	errs := f.svc.deleteRefs(context.Background(), repo, []string{r1, r2, r3})
+	errs := f.svc.deleteRefs(context.Background(), filepath.Join(repo, ".git"), map[string]string{r1: head, r2: head, r3: head})
 	if len(errs) != 1 || errs[0].ref != r2 {
 		t.Fatalf("expected only locked ref %s to fail, got: %+v", r2, errs)
 	}
@@ -250,5 +315,42 @@ func TestPruneAndCleanupCommonDirDedup(t *testing.T) {
 	err = f.svc.CleanupWorkspace(ws2)
 	if err == nil || !strings.Contains(err.Error(), "gone-a") || !strings.Contains(err.Error(), "gone-b") {
 		t.Fatalf("expected both unreachable repos in CleanupWorkspace error, got: %v", err)
+	}
+}
+
+func TestPruneKeepsChangedRefOnRetry(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	r := cp.Repos[0]
+	ref := repoRef(f.ws.ID, cp.ID, r)
+	gitRun(t, r.Path, "update-ref", ref, r.Head, r.Commit)
+	for range 2 {
+		left, err := f.svc.Prune(f.ws.ID, 0, []string{cp.ID}, true)
+		if !errors.Is(err, ErrUnsafe) || len(left) != 1 || gitRun(t, r.Path, "rev-parse", ref) != r.Head {
+			t.Fatalf("lost changed tip or its original record: %v %v", left, err)
+		}
+	}
+	gitRun(t, r.Path, "symbolic-ref", ref, "refs/heads/other")
+	gitRun(t, r.Path, "update-ref", "refs/heads/other", r.Commit)
+	f.requireOK(f.store.Delete(f.ws.ID))
+	if err := f.svc.CleanupWorkspace(f.ws.ID); err == nil || gitRun(t, r.Path, "symbolic-ref", ref) != "refs/heads/other" || gitRun(t, r.Path, "rev-parse", ref) != r.Commit {
+		t.Fatalf("followed a symbolic ref during cleanup: %v", err)
+	}
+}
+
+func TestSaveKeepsConcurrentIndex(t *testing.T) {
+	f := newFixture(t, Options{})
+	cp := f.create(TriggerManual)
+	index, err := f.svc.statePath(f.ws.ID)
+	f.requireOK(err)
+	t.Setenv("INDEX", index)
+	f.afterRefCommit(cp.Repos[0], `echo concurrent > "$INDEX"`)
+	if _, err := f.svc.Create(f.ws.ID, TriggerManual, "second", ""); !errors.Is(err, ErrUnsafe) || readFile(t, index) != "concurrent\n" {
+		t.Fatalf("overwrote checkpoint index changed by git hook: %v", err)
+	}
+	for _, r := range cp.Repos {
+		if refs := checkpointRefs(t, r.Path); refs != repoRef(f.ws.ID, cp.ID, r) {
+			t.Fatalf("unexpected refs after rollback: %q", refs)
+		}
 	}
 }

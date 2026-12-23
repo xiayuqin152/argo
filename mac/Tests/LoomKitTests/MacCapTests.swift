@@ -336,8 +336,43 @@ final class MacCapFilePolicyTests: XCTestCase {
         XCTAssertEqual(code { try policy.resolve("~/work/id_rsa", mustExist: false) }, .denied)
         XCTAssertEqual(code { try policy.resolve("~/work/creds.p12", mustExist: false) }, .denied)
         XCTAssertEqual(code { try policy.resolve("~/.gnupg/x", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/.loom-credentials/any.txt", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/.LOOM-CREDENTIALS/any.txt", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/host.gateway.cred", mustExist: false) }, .denied)
+        XCTAssertEqual(code { try policy.resolve("~/work/HOST.TAILCAT.CRED", mustExist: false) }, .denied)
         // A root inside an exclusion does not lift it.
         XCTAssertEqual(code { try box.policy(["~/.ssh"]).resolve("~/.ssh/id_ed25519") }, .denied)
+    }
+
+    func testLocalCredentialsAreExcluded() throws {
+        let box = try Sandbox()
+        let fm = FileManager.default
+        let credDir = box.root.appendingPathComponent("home/work/.loom-credentials")
+        try fm.createDirectory(at: credDir, withIntermediateDirectories: true)
+        try box.write("home/work/.loom-credentials/token.txt", "secret")
+        try box.write("home/work/host.gateway.cred", "secret-gateway")
+        try box.write("home/work/host.tailcat.cred", "secret-tailcat")
+        try fm.createSymbolicLink(atPath: box.home + "/work/cred-dir-link", withDestinationPath: credDir.path)
+        try fm.createSymbolicLink(atPath: box.home + "/work/cred-file-link", withDestinationPath: box.home + "/work/host.gateway.cred")
+
+        let policy = box.policy(["~/work"])
+        for path in [
+            "~/work/.loom-credentials",
+            "~/work/.loom-credentials/token.txt",
+            "~/work/host.gateway.cred",
+            "~/work/host.tailcat.cred",
+            "~/work/cred-dir-link/token.txt",
+            "~/work/cred-file-link",
+            "~/Library/Application Support/Loom/.loom-credentials/abc.gateway.cred",
+        ] {
+            XCTAssertEqual(code { try policy.resolve(path, mustExist: false) }, .denied, path)
+        }
+        XCTAssertEqual(code { try box.policy(["~/work/.loom-credentials"]).resolve("~/work/.loom-credentials/token.txt") }, .denied)
+        let listed = try MacCapFileService().list("~/work", policy: policy)
+        let names = (listed["entries"] as! [[String: Any]]).map { $0["name"] as! String }
+        XCTAssertFalse(names.contains(".loom-credentials"))
+        XCTAssertFalse(names.contains("host.gateway.cred"))
+        XCTAssertFalse(names.contains("host.tailcat.cred"))
     }
 
     func testAgentAndCLICredentialsAreExcluded() throws {
@@ -419,6 +454,63 @@ final class MacCapFileServiceTests: XCTestCase {
         let all = try service.read("~/work/a.txt", offset: 0, length: nil, policy: policy)
         XCTAssertEqual(all["eof"] as? Bool, true)
         XCTAssertEqual(code { try service.read("~/work", offset: 0, length: nil, policy: policy) }, .usage)
+    }
+
+    func testReadVersionChangesOnSameSizeAtomicReplacement() throws {
+        let box = try Sandbox()
+        let service = MacCapFileService()
+        let policy = box.policy()
+        let path = box.home + "/work/large.bin"
+        let chunk = MacCapLimits.maxFileChunk
+        let mtime = Date(timeIntervalSince1970: 1_700_000_000)
+        for (file, byte) in [(path, UInt8(0x41)), (path + ".new", UInt8(0x42))] {
+            try Data(repeating: byte, count: chunk + 1).write(to: URL(fileURLWithPath: file))
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: file)
+        }
+        func read(_ offset: Int) throws -> [String: Any] {
+            let args: [String: Any] = ["path": path, "offset": offset, "length": chunk]
+            return try service.run("fs.read", request("fs.read", args), policy: policy)
+        }
+
+        let tail = try read(chunk)
+        let first = try read(0)
+        XCTAssertEqual(rename(path + ".new", path), 0)
+        let replaced = try read(chunk)
+        XCTAssertEqual(first["size"] as? Int, chunk + 1)
+        XCTAssertEqual(first["eof"] as? Bool, false)
+        XCTAssertEqual(replaced["size"] as? Int, chunk + 1)
+        XCTAssertEqual(replaced["eof"] as? Bool, true)
+        XCTAssertEqual(tail["data"] as? String, Data("A".utf8).base64EncodedString())
+        XCTAssertEqual(replaced["data"] as? String, Data("B".utf8).base64EncodedString())
+        let version = try XCTUnwrap(first["version"] as? String, "fs.read must identify the opened file")
+        XCTAssertFalse(version.isEmpty)
+        XCTAssertEqual(tail["version"] as? String, version)
+        XCTAssertNotEqual(try XCTUnwrap(replaced["version"] as? String), version)
+    }
+
+    func testInPlaceWriteDuringLastChunkRequiresRetry() throws {
+        let box = try Sandbox()
+        let service = MacCapFileService()
+        let policy = box.policy()
+        let path = box.home + "/work/a.txt"
+        // Force a distinct timestamp even on a coarse-grained filesystem.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: path)
+        let first = try service.read(path, offset: 0, length: 6, policy: policy)
+        let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        defer { try? writer.close() }
+        service.testBeforeRead = {
+            try writer.seek(toOffset: 6)
+            try writer.write(contentsOf: Data("there".utf8))
+        }
+        XCTAssertThrowsError(try service.read(path, offset: 6, length: 5, policy: policy)) {
+            let error = $0 as? MacCapError
+            XCTAssertEqual(error?.code, .failed)
+            XCTAssertTrue(error?.message.contains("重试") == true)
+        }
+        service.testBeforeRead = nil
+        let next = try service.read(path, offset: 6, length: 5, policy: policy)
+        XCTAssertEqual(next["data"] as? String, Data("there".utf8).base64EncodedString())
+        XCTAssertNotEqual(next["version"] as? String, first["version"] as? String)
     }
 
     func testEveryFileOpRefusesAgentCredentials() throws {
@@ -1038,6 +1130,7 @@ final class MacCapFileServiceTests: XCTestCase {
 
         let empty = try service.read("~/work/empty.txt", offset: 0, length: nil, policy: policy)
         XCTAssertEqual(empty["data"] as? String, "")
+        XCTAssertNotNil(empty["version"] as? String)
         XCTAssertEqual(empty["size"] as? Int, 0)
         XCTAssertEqual(empty["offset"] as? Int, 0)
         XCTAssertEqual(empty["eof"] as? Bool, true)
@@ -1065,6 +1158,10 @@ final class MacCapFileServiceTests: XCTestCase {
         XCTAssertEqual(full["size"] as? Int, 11)
         XCTAssertEqual(full["offset"] as? Int, 0)
         XCTAssertEqual(full["eof"] as? Bool, true)
+        let version = try XCTUnwrap(full["version"] as? String)
+        for part in [atEnd, pastEnd, zeroLen] {
+            XCTAssertEqual(part["version"] as? String, version)
+        }
 
         let tail = try service.read("~/work/a.txt", offset: 6, length: 100, policy: policy)
         XCTAssertEqual(Data(base64Encoded: tail["data"] as! String), Data("world".utf8))
@@ -1173,6 +1270,51 @@ final class MacCapAuditTests: XCTestCase {
         XCTAssertEqual(log.recent(host: "keep").count, 5, "another host's log is untouched")
         // Removing a host that never wrote a log is not an error.
         XCTAssertNoThrow(try log.remove(host: "never-written"))
+    }
+
+    func testStaleExpectedGenerationCannotResurrectRemovedHostLog() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-gen-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = MacCapAuditLog(directory: dir, maxBytes: 1200, keep: 2)
+
+        try log.append(entry(1, host: "gone"))
+        try log.append(entry(1, host: "keep"))
+        let staleGoneGen = log.generation(for: "gone")
+        let keepGen = log.generation(for: "keep")
+
+        try log.remove(host: "gone")
+
+        XCTAssertEqual(log.generation(for: "gone"), staleGoneGen &+ 1)
+        XCTAssertEqual(log.generation(for: "keep"), keepGen)
+
+        // A detached append queued before host deletion must not recreate the removed log.
+        try log.append(entry(2, host: "gone"), expectedGeneration: staleGoneGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.fileURL(host: "gone").path))
+        XCTAssertTrue(log.recent(host: "gone").isEmpty)
+
+        // Another host's queued append at its unchanged generation still succeeds.
+        try log.append(entry(2, host: "keep"), expectedGeneration: keepGen)
+        XCTAssertEqual(log.recent(host: "keep").count, 2)
+
+        // Sanitized host keys share the same generation table as fileURL.
+        let specialGen = log.generation(for: "a/b")
+        try log.remove(host: "a:b")
+        try log.append(entry(3, host: "a/b"), expectedGeneration: specialGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.fileURL(host: "a/b").path))
+
+        // A fresh generation captured after removal allows subsequent writes.
+        let freshGen = log.generation(for: "gone")
+        try log.append(entry(4, host: "gone"), expectedGeneration: freshGen)
+        XCTAssertEqual(log.recent(host: "gone").map(\.caller), ["agent:r4"])
+
+        // Dropping a stale write before any directory exists does not even create the directory.
+        let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("loom-audit-empty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+        let emptyLog = MacCapAuditLog(directory: emptyDir)
+        let preDeleteGen = emptyLog.generation(for: "never-written")
+        try emptyLog.remove(host: "never-written")
+        try emptyLog.append(entry(5, host: "never-written"), expectedGeneration: preDeleteGen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: emptyDir.path))
     }
 }
 
@@ -1645,6 +1787,34 @@ final class MacCapKillSwitchTests: XCTestCase {
         XCTAssertTrue(all.contains("policyStore.storedHosts()"), "not only the hosts the list can read")
         let off = try XCTUnwrap(all.range(of: "policyStore.switchOffUnreadable(host)"), "unreadable values are stored off")
         XCTAssertLessThan(off.lowerBound, try XCTUnwrap(all.range(of: "setEnabled(false, for: host)")).lowerBound)
+    }
+
+    func testPolicyStoreRemoveDeletesPolicyAndAllCorruptBackupsForOneHostOnly() throws {
+        let suite = "maccap-policy-remove-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacCapPolicyStore(defaults: defaults, diagnostics: ShellDiagnostics())
+        let gone = UUID(), keep = UUID()
+        let goneKey = MacCapPolicyStore.key(gone), keepKey = MacCapPolicyStore.key(keep)
+
+        XCTAssertTrue(store.write(MacCapHostPolicy(enabled: false), host: gone))
+        defaults.set(Data("corrupt1".utf8), forKey: goneKey + ".corrupt")
+        defaults.set(Data("corrupt2".utf8), forKey: goneKey + ".corrupt-1700000000")
+        defaults.set(Data("corrupt3".utf8), forKey: goneKey + ".corrupt-1700000001")
+
+        XCTAssertTrue(store.write(MacCapHostPolicy(enabled: true), host: keep))
+        defaults.set(Data("keep-corrupt".utf8), forKey: keepKey + ".corrupt")
+
+        store.remove(gone)
+
+        XCTAssertEqual(store.read(gone), .absent)
+        XCTAssertNil(defaults.object(forKey: goneKey))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt"))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt-1700000000"))
+        XCTAssertNil(defaults.object(forKey: goneKey + ".corrupt-1700000001"))
+
+        XCTAssertEqual(store.read(keep), .stored(MacCapHostPolicy(enabled: true)))
+        XCTAssertEqual(defaults.data(forKey: keepKey + ".corrupt"), Data("keep-corrupt".utf8))
     }
 }
 

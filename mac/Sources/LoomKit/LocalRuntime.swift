@@ -212,6 +212,35 @@ public struct LoomdStatus: Decodable, Sendable, Equatable {
               let commit = serve.commit, !commit.isEmpty else { return false }
         return serve.bound == "127.0.0.1:\(port)"
     }
+
+    private var verifiedSupervisorIdentity: (pid: Int, start: String)? {
+        guard let supervisor, supervisor.running == true, supervisor.verified == true,
+              let pid = supervisor.pid, pid > 0,
+              let start = supervisor.start, !start.isEmpty else { return nil }
+        return (pid, start)
+    }
+
+    fileprivate func upgradeStopArguments() throws -> [String] {
+        guard verifiedLocal, let serve, let port = serve.port, let pid = serve.pid, let start = serve.start else {
+            throw LocalRuntimeError.unknownOwner("无法确认待升级的本地 Argo 身份，拒绝停止。")
+        }
+        var args = ["stop", "--if-local", String(port), String(pid), start]
+        if let owner = verifiedSupervisorIdentity {
+            args += [String(owner.pid), owner.start]
+        } else if supervisor?.running != false {
+            throw LocalRuntimeError.unknownOwner("无法确认本地看护进程身份，拒绝停止。")
+        }
+        return args
+    }
+
+    /// Called with a verified listener. Matching the requested port alone
+    /// does not establish that the original supervisor brought it back.
+    fileprivate func recoveredFrom(_ previous: LoomdStatus) -> Bool {
+        guard let gone = previous.serve, gone.reason == "process_gone", gone.mode == "local",
+              gone.port == serve?.port, let original = previous.verifiedSupervisorIdentity,
+              let current = verifiedSupervisorIdentity else { return false }
+        return current == original
+    }
 }
 
 public struct LocalRuntimeCommandResult: Sendable, Equatable {
@@ -448,82 +477,77 @@ public actor LocalRuntimeStarter {
         try paths.ensure(fileManager: .default)
         let env = paths.environment(base: baseEnvironment)
         progress?("正在检查本地运行组件…")
-        var status: LoomdStatus
-        if FileManager.default.fileExists(atPath: paths.link.path) {
-            async let installedVersion = self.linkVersionOptional(environment: env)
-            async let prefetchedStatus = self.readStatusResult(environment: env)
-            let (version, prefetched) = await (installedVersion, prefetchedStatus)
-            try Task.checkCancellation()
-            if let version, linkMatchesBundle(version) {
-                status = try prefetched.get()
-            } else {
-                try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
-                status = try await readStatus(environment: env)
-            }
-        } else {
-            try await installLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
-            status = try await readStatus(environment: env)
-        }
-
-        if status.verifiedLocal {
+        let status = try await prepareLink(environment: env, confirmUpgrade: confirmUpgrade, progress: progress)
+        let wasRunning = status.verifiedLocal
+        if wasRunning {
             if versionMatches(status) {
-                return try await endpoint(status, environment: env)
+                return try await Self.endpoint(status, paths: paths, healthProbe: healthProbe)
             }
-            progress?("正在升级本地运行环境…")
-            let existingPort = status.serve?.port.flatMap { (1...65535).contains($0) ? $0 : nil }
-            let reservedExisting = existingPort.map { portReserver($0) } ?? false
-            try await stop(environment: env)
-            var port: Int
-            if reservedExisting, let existingPort {
-                port = existingPort
-            } else {
-                port = portChooser(existingPort ?? preferredPort)
-                if excludedPorts.contains(port) {
-                    port = Ports.pick(excluding: excludedPorts + ((existingPort ?? preferredPort).map { [$0] } ?? []))
-                }
-            }
-            guard (1...65535).contains(port) else {
-                throw LocalRuntimeError.path("没有可用的本地回环端口")
-            }
-            try await startDaemon(port: port, environment: env,
-                                  resolveStartEnvironment: resolveStartEnvironment,
-                                  progress: progress)
-            status = try await waitForStatus(port: port, environment: env)
-            return try await endpoint(status, environment: env)
+        } else if let refusal = Self.launchRefusal(status.serve) {
+            throw refusal
         }
 
-        guard let serve = status.serve else {
-            return try await startFresh(preferredPort: preferredPort, forcePort: false,
-                                        environment: env,
-                                        resolveStartEnvironment: resolveStartEnvironment,
-                                        progress: progress)
-        }
-        if serve.verified == true, serve.mode != "local" {
-            throw LocalRuntimeError.wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
-        }
-        if serve.verified == false {
-            let reason = serve.reason ?? ""
-            if reason.isEmpty || reason == "process_gone" {
-                return try await startFresh(preferredPort: serve.port ?? preferredPort,
-                                            forcePort: status.supervisor?.running == true,
-                                            environment: env,
-                                            resolveStartEnvironment: resolveStartEnvironment,
-                                            progress: progress)
+        let servePort = status.serve?.port.flatMap { (1...65535).contains($0) ? $0 : nil }
+        let preferred = servePort ?? preferredPort.flatMap { (1...65535).contains($0) ? $0 : nil }
+        let supervised = servePort != nil && status.supervisor?.running == true
+        let existingPort = (wasRunning || supervised) ? servePort : nil
+        let reserved = existingPort.map(portReserver) ?? false
+
+        // A replacement may already be at the target build. Recheck it once
+        // without authorizing another stop or launching over it.
+        func stopForUpgrade(_ old: LoomdStatus) async throws -> LocalRuntimeEndpoint? {
+            progress?("正在升级本地运行环境…")
+            let result = try await run(paths.link, old.upgradeStopArguments(), env, timeout: 30)
+            if result.exitCode == 1, result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "local_changed" {
+                let current = try await readStatus(environment: env)
+                guard current.verifiedLocal, current.serve?.port == old.serve?.port, versionMatches(current) else {
+                    throw LocalRuntimeError.invalidStatus("本地 Argo 身份已变化，已取消本次升级。请重试。")
+                }
+                return try await Self.endpoint(current, paths: paths, healthProbe: healthProbe)
             }
-            throw LocalRuntimeError.unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
+            guard result.exitCode == 0 else {
+                throw LocalRuntimeError.commandFailed(command: "argo stop", status: result.exitCode, stderr: result.stderr)
+            }
+            return nil
         }
-        if serve.running != true {
-            return try await startFresh(preferredPort: serve.port ?? preferredPort,
-                                        forcePort: status.supervisor?.running == true,
-                                        environment: env,
-                                        resolveStartEnvironment: resolveStartEnvironment,
-                                        progress: progress)
+
+        var port: Int
+        if wasRunning {
+            if let current = try await stopForUpgrade(status) { return current }
+            port = try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
+        } else {
+            // A live supervisor keeps its port until stopped, even on a reservation conflict.
+            port = try choosePort(preferred: preferred, forced: existingPort)
         }
-        throw LocalRuntimeError.unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
+        let daemonEnv: [String: String]
+        if let resolveStartEnvironment {
+            daemonEnv = paths.environment(base: await resolveStartEnvironment())
+        } else {
+            daemonEnv = env
+        }
+        func launch(_ port: Int) async throws -> LoomdStatus {
+            try await startDaemon(port: port, environment: daemonEnv, progress: progress)
+            return try await waitForStatus(port: port, environment: env)
+        }
+
+        var running = try await launch(port)
+        // --daemon can succeed by waiting for the old supervisor's binary.
+        // Give that recovered serve the same single upgrade as a live one.
+        if !wasRunning, running.recoveredFrom(status), !versionMatches(running) {
+            if let current = try await stopForUpgrade(running) { return current }
+            port = try choosePort(preferred: preferred, forced: reserved ? existingPort : nil)
+            running = try await launch(port)
+        }
+        guard versionMatches(running) else {
+            let serve = running.serve
+            let actual = "\(serve?.version ?? "")（commit \(serve?.commit ?? "")，build \(serve?.build ?? 0)）"
+            let target = "\(bundle.version ?? "")（commit \(bundle.commit ?? "")，build \(bundle.buildNumber)）"
+            throw LocalRuntimeError.invalidStatus("本地 Argo 在端口 \(port) 运行 \(actual)，目标版本为 \(target)。")
+        }
+        return try await Self.endpoint(running, paths: paths, healthProbe: healthProbe)
     }
 
-    /// Used only by the supported local upgrade/integration path. It never
-    /// stops ptyd and never touches user terminals.
+    /// Explicit, unconditional stop. Automatic upgrades always pin the verified snapshot.
     public func stop(environment: [String: String]) async throws {
         let env = paths.environment(base: environment)
         guard FileManager.default.fileExists(atPath: paths.link.path) else { return }
@@ -615,21 +639,15 @@ public actor LocalRuntimeStarter {
             return .needsStart(likelyNeedsDaemonStart: true)
         }
         let env = paths.environment(base: baseEnvironment)
-        async let installedVersion = Self.linkVersionOptional(paths: paths, runner: runner, environment: env)
-        async let statusResult = Self.readStatusOptional(paths: paths, runner: runner, environment: env)
-        let (version, status) = await (installedVersion, statusResult)
-        guard !Task.isCancelled else {
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        let linkMatches = version.map { Self.linkMatchesBundle($0, bundle: bundle) } ?? false
-        guard let status else {
+        let installed = await inspectLink(paths: paths, bundle: bundle, runner: runner, environment: env)
+        guard !Task.isCancelled, let status = try? installed.status.get() else {
             return .needsStart(likelyNeedsDaemonStart: false)
         }
         if status.verifiedLocal {
             if !Self.versionMatches(status, bundle: bundle) {
                 return .needsStart(likelyNeedsDaemonStart: true)
             }
-            if !linkMatches {
+            if !installed.matches {
                 return .needsStart(likelyNeedsDaemonStart: false)
             }
             if let ep = try? await Self.endpoint(status, paths: paths, healthProbe: healthProbe) {
@@ -637,26 +655,38 @@ public actor LocalRuntimeStarter {
             }
             return .needsStart(likelyNeedsDaemonStart: false)
         }
-        guard let serve = status.serve else {
-            return .needsStart(likelyNeedsDaemonStart: true)
-        }
-        if serve.verified == true, serve.mode != "local" {
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        if serve.verified == false {
-            let reason = serve.reason ?? ""
-            if reason.isEmpty || reason == "process_gone" {
-                return .needsStart(likelyNeedsDaemonStart: true)
-            }
-            return .needsStart(likelyNeedsDaemonStart: false)
-        }
-        if serve.running != true {
-            return .needsStart(likelyNeedsDaemonStart: true)
-        }
-        return .needsStart(likelyNeedsDaemonStart: false)
+        return .needsStart(likelyNeedsDaemonStart: launchRefusal(status.serve) == nil)
     }
 
     // MARK: internals
+
+    /// Shared by startup and prewarm when there is no verified local listener.
+    private static func launchRefusal(_ serve: LoomdStatus.Serve?) -> LocalRuntimeError? {
+        guard let serve else { return nil }
+        if serve.verified == true, serve.mode != "local" {
+            return .wrongMode("检测到非本地模式的 Argo（端口 \(serve.port.map(String.init) ?? "未知")）；拒绝把它当作 Argo 本地运行时，也不会发送访问口令。")
+        }
+        if serve.verified == false {
+            if let reason = serve.reason, !reason.isEmpty, reason != "process_gone" {
+                return .unknownOwner("本地 Argo 状态无法验证（\(reason)）；拒绝探测口令、结束未知进程或回退到远程。请检查后重试。")
+            }
+        } else if serve.running == true {
+            return .unknownOwner("本地 Argo 状态不完整；拒绝复用未知监听者。")
+        }
+        return nil
+    }
+
+    private func prepareLink(environment: [String: String],
+                             confirmUpgrade: (@Sendable (String) async -> Bool)?,
+                             progress: (@Sendable (String) -> Void)?) async throws -> LoomdStatus {
+        if FileManager.default.fileExists(atPath: paths.link.path) {
+            let installed = await Self.inspectLink(paths: paths, bundle: bundle, runner: runner, environment: environment)
+            try Task.checkCancellation()
+            if installed.matches { return try installed.status.get() }
+        }
+        try await installLink(environment: environment, confirmUpgrade: confirmUpgrade, progress: progress)
+        return try await readStatus(environment: environment)
+    }
 
     private struct InstallPreflightReply: Decodable {
         let ok: Bool?
@@ -666,10 +696,6 @@ public actor LocalRuntimeStarter {
         let confirm: String?
     }
 
-    private func linkMatchesBundle(_ version: LoomdVersion) -> Bool {
-        Self.linkMatchesBundle(version, bundle: bundle)
-    }
-
     private static func linkMatchesBundle(_ version: LoomdVersion, bundle: LocalRuntimeBundle) -> Bool {
         version.version == bundle.version
             && version.commit == bundle.commit
@@ -677,28 +703,20 @@ public actor LocalRuntimeStarter {
             && version.buildNumber == bundle.buildNumber
     }
 
-    private func linkVersionOptional(environment: [String: String]) async -> LoomdVersion? {
-        await Self.linkVersionOptional(paths: paths, runner: runner, environment: environment)
-    }
-
-    private static func linkVersionOptional(paths: LocalRuntimePaths,
-                                            runner: any LocalRuntimeCommandRunning,
-                                            environment: [String: String]) async -> LoomdVersion? {
-        try? await linkVersion(paths: paths, runner: runner, environment: environment)
-    }
-
-    private func readStatusResult(environment: [String: String]) async -> Result<LoomdStatus, Error> {
+    /// Inspect both in parallel. A status error from the current link must
+    /// surface on start; after an install we read status from the new link.
+    private static func inspectLink(paths: LocalRuntimePaths, bundle: LocalRuntimeBundle,
+                                    runner: any LocalRuntimeCommandRunning, environment: [String: String])
+        async -> (matches: Bool, status: Result<LoomdStatus, Error>) {
+        async let version = try? linkVersion(paths: paths, runner: runner, environment: environment)
+        let status: Result<LoomdStatus, Error>
         do {
-            return .success(try await readStatus(environment: environment))
+            status = .success(try await readStatus(paths: paths, runner: runner, environment: environment))
         } catch {
-            return .failure(error)
+            status = .failure(error)
         }
-    }
-
-    private static func readStatusOptional(paths: LocalRuntimePaths,
-                                           runner: any LocalRuntimeCommandRunning,
-                                           environment: [String: String]) async -> LoomdStatus? {
-        try? await readStatus(paths: paths, runner: runner, environment: environment)
+        let matches = await version.map { linkMatchesBundle($0, bundle: bundle) } ?? false
+        return (matches, status)
     }
 
     private func installLink(environment: [String: String],
@@ -748,7 +766,7 @@ public actor LocalRuntimeStarter {
                 let labels = (reply.terminals ?? []).map(\.label)
                 let body = labels.isEmpty
                     ? (replyError ?? "升级本地 Argo 会切换终端守护进程协议，当前运行中的本地终端将无法接回。")
-                    : PtydUpgradeNotice.informativeText(stranded: labels, isLocal: true)
+                    : PtydUpgradeNotice.informativeText(stranded: labels)
                 guard await confirmUpgrade(body) else {
                     throw LocalRuntimeError.cancelled("已取消本地 Argo 升级，现有本地终端保持不变。")
                 }
@@ -764,10 +782,6 @@ public actor LocalRuntimeStarter {
                                               stderr: lastErrorText ?? lastResult.stderr)
     }
 
-    private func linkVersion(environment: [String: String]) async throws -> LoomdVersion {
-        try await Self.linkVersion(paths: paths, runner: runner, environment: environment)
-    }
-
     private static func linkVersion(paths: LocalRuntimePaths,
                                     runner: any LocalRuntimeCommandRunning,
                                     environment: [String: String]) async throws -> LoomdVersion {
@@ -779,45 +793,29 @@ public actor LocalRuntimeStarter {
         return version
     }
 
-    private func startFresh(preferredPort: Int?, forcePort: Bool = false,
-                            environment: [String: String],
-                            resolveStartEnvironment: (@Sendable () async -> [String: String])?,
-                            progress: (@Sendable (String) -> Void)?) async throws -> LocalRuntimeEndpoint {
-        let forced = forcePort ? preferredPort : nil
+    private func choosePort(preferred: Int?, forced: Int?) throws -> Int {
         var port: Int
         if let forced {
-            _ = portReserver(forced)
             port = forced
         } else {
-            port = portChooser(preferredPort)
+            port = portChooser(preferred)
             if excludedPorts.contains(port) {
-                port = Ports.pick(excluding: excludedPorts + (preferredPort.map { [$0] } ?? []))
+                port = Ports.pick(excluding: excludedPorts + (preferred.map { [$0] } ?? []))
             }
         }
         guard (1...65535).contains(port) else {
             throw LocalRuntimeError.path("没有可用的本地回环端口")
         }
-        try await startDaemon(port: port, environment: environment,
-                              resolveStartEnvironment: resolveStartEnvironment,
-                              progress: progress)
-        let status = try await waitForStatus(port: port, environment: environment)
-        return try await endpoint(status, environment: environment)
+        return port
     }
 
     private func startDaemon(port: Int, environment: [String: String],
-                             resolveStartEnvironment: (@Sendable () async -> [String: String])?,
                              progress: (@Sendable (String) -> Void)?) async throws {
-        let daemonEnv: [String: String]
-        if let resolveStartEnvironment {
-            daemonEnv = paths.environment(base: await resolveStartEnvironment())
-        } else {
-            daemonEnv = environment
-        }
         progress?("正在启动本地运行环境（端口 \(port)）…")
         let result = try await run(paths.link,
                                    ["serve", "--local", "--daemon", "--port", String(port),
                                     "--link", paths.link.path],
-                                   daemonEnv, timeout: commandTimeout)
+                                   environment, timeout: commandTimeout)
         guard result.exitCode == 0 else {
             throw LocalRuntimeError.commandFailed(command: "argo serve --local --daemon",
                                                   status: result.exitCode, stderr: result.stderr)
@@ -875,10 +873,6 @@ public actor LocalRuntimeStarter {
             throw LocalRuntimeError.invalidStatus("argo status schema 不是 1")
         }
         return status
-    }
-
-    private func endpoint(_ status: LoomdStatus, environment: [String: String]) async throws -> LocalRuntimeEndpoint {
-        try await Self.endpoint(status, paths: paths, healthProbe: healthProbe)
     }
 
     private static func endpoint(_ status: LoomdStatus, paths: LocalRuntimePaths,
@@ -1025,31 +1019,41 @@ public struct LocalShellPathHydrator: Sendable {
     }
 }
 
+/// Classifies whether a child command run by `DarwinLocalCommandRunner` should
+/// be placed in its own process group so timeout/cancellation can signal `-pid`
+/// (reaping hung login-shell rc subprocesses) without ever touching daemonized
+/// `serve --daemon` launches.
+public enum LocalRuntimeProcessGroupPolicy {
+    public static func shouldIsolateProcessGroup(executable: URL, arguments: [String]) -> Bool {
+        if arguments.contains("--daemon") { return false }
+        if arguments.first == "serve" { return false }
+        return true
+    }
+}
+
 #if canImport(Darwin)
 // MARK: - Darwin command runner / hasher
 
-/// Runs one owned child process with a hard timeout. Timeout/cancel signals
-/// only that child (and its direct process), never a guessed PID or unrelated
-/// process. stdout/stderr are bounded for diagnostics.
+/// Runs one owned child process with a hard timeout. Short-lived probes and
+/// login-shell PATH hydration run in an isolated process group so timeout or
+/// cancellation signals `-pid` (when `getpgid(pid) == pid`) and prevents hung
+/// shell rc subprocesses from surviving as orphans; daemonized `serve --daemon`
+/// launches are never group-signalled. stdout/stderr are bounded for diagnostics.
 public final class DarwinLocalCommandRunner: LocalRuntimeCommandRunning, @unchecked Sendable {
     public init() {}
 
     public func run(executable: URL, arguments: [String], environment: [String: String],
                     timeout: TimeInterval) async throws -> LocalRuntimeCommandResult {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
         let outPipe = Pipe(), errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
+        let isolateProcessGroup = LocalRuntimeProcessGroupPolicy.shouldIsolateProcessGroup(
+            executable: executable, arguments: arguments)
         let state = CommandRunState(outPipe: outPipe, errPipe: errPipe)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard state.install(continuation) else { return }
-                state.spawn(process, command: executable.lastPathComponent, timeout: timeout)
+                state.spawn(executable: executable, arguments: arguments, environment: environment,
+                            command: executable.lastPathComponent,
+                            isolateProcessGroup: isolateProcessGroup, timeout: timeout)
             }
         } onCancel: {
             state.cancel(command: executable.lastPathComponent)
@@ -1071,7 +1075,9 @@ private final class CommandRunState: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "argo.local-command.io")
     private var continuation: CheckedContinuation<LocalRuntimeCommandResult, Error>?
     private var pending: Result<LocalRuntimeCommandResult, Error>?
-    private var process: Process?
+    private var spawnedPID: pid_t?
+    private var isolatedProcessGroup = false
+    private var procSource: DispatchSourceProcess?
     private var timer: DispatchWorkItem?
     private var finished = false
     private var out = Data(), err = Data()
@@ -1099,15 +1105,17 @@ private final class CommandRunState: @unchecked Sendable {
         return true
     }
 
-    func spawn(_ process: Process, command: String, timeout: TimeInterval) {
+    func spawn(executable: URL, arguments: [String], environment: [String: String],
+               command: String, isolateProcessGroup: Bool, timeout: TimeInterval) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
-        self.process = process
         let outHandle = outPipe.fileHandleForReading
         let errHandle = errPipe.fileHandleForReading
         guard setNonBlocking(outHandle), setNonBlocking(errHandle) else {
             try? outHandle.close()
             try? errHandle.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
             lock.unlock()
             finish(.failure(LocalRuntimeError.commandFailed(
                 command: command, status: -1, stderr: "无法设置本地命令非阻塞管道")))
@@ -1126,21 +1134,134 @@ private final class CommandRunState: @unchecked Sendable {
         outStream = Stream(source: outSource, handle: outHandle)
         errStream = Stream(source: errSource, handle: errHandle)
         outSource.resume(); errSource.resume()
-        process.terminationHandler = { [self] exited in
-            ioQueue.async { self.processExited(status: exited.terminationStatus) }
-        }
-        do {
-            try process.run()
-        } catch {
+
+        isolatedProcessGroup = isolateProcessGroup
+        let spawnError = spawnProcessLocked(executable: executable, arguments: arguments,
+                                            environment: environment,
+                                            isolateProcessGroup: isolateProcessGroup)
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        if let spawnError {
             lock.unlock()
             finish(.failure(LocalRuntimeError.commandFailed(
-                command: command, status: -1, stderr: error.localizedDescription)))
+                command: command, status: -1, stderr: spawnError)))
             return
         }
         let work = DispatchWorkItem { [weak self] in self?.timedOut(command) }
         timer = work
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + max(0.1, timeout), execute: work)
+    }
+
+    /// Spawns one owned child via `posix_spawn`. When `isolateProcessGroup` is
+    /// true, places the child in its own process group (`POSIX_SPAWN_SETPGROUP`
+    /// with `pgroup = 0`) so `getpgid(pid) == pid`; daemonized `serve --daemon`
+    /// launches keep the inherited process group and are never group-signalled.
+    /// Must be called with `lock` held.
+    private func spawnProcessLocked(executable: URL, arguments: [String],
+                                    environment: [String: String],
+                                    isolateProcessGroup: Bool) -> String? {
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            return "posix_spawn_file_actions_init 失败"
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            return "posix_spawnattr_init 失败"
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        let outWriteFD = outPipe.fileHandleForWriting.fileDescriptor
+        let errWriteFD = errPipe.fileHandleForWriting.fileDescriptor
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        if outWriteFD == STDOUT_FILENO {
+            posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO)
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, outWriteFD, STDOUT_FILENO)
+        }
+        if errWriteFD == STDERR_FILENO {
+            posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO)
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, errWriteFD, STDERR_FILENO)
+        }
+        var flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        if isolateProcessGroup {
+            flags |= Int16(POSIX_SPAWN_SETPGROUP)
+            posix_spawnattr_setpgroup(&attr, 0)
+        }
+        posix_spawnattr_setflags(&attr, flags)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) }
+        cArgs.append(nil)
+        defer { for ptr in cArgs { free(ptr) } }
+
+        var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+        defer { for ptr in cEnv { free(ptr) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executable.path, &actions, &attr, &cArgs, &cEnv)
+        guard rc == 0 else {
+            return String(cString: strerror(rc))
+        }
+        spawnedPID = pid
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: ioQueue)
+        source.setEventHandler { [weak self] in self?.handleSpawnedExit(fromExitEvent: true) }
+        procSource = source
+        source.resume()
+        ioQueue.async { [weak self] in self?.handleSpawnedExit(fromExitEvent: false) }
+        return nil
+    }
+
+    private func handleSpawnedExit(fromExitEvent: Bool) {
+        var reapedStatus: Int32?
+        var sourceToCancel: DispatchSourceProcess?
+        var retryReap = false
+        lock.lock()
+        if !finished, let pid = spawnedPID {
+            if fromExitEvent {
+                sourceToCancel = procSource
+                procSource = nil
+            }
+            var wstatus: Int32 = 0
+            let got = waitpid(pid, &wstatus, WNOHANG)
+            if got == pid {
+                spawnedPID = nil
+                if sourceToCancel == nil {
+                    sourceToCancel = procSource
+                    procSource = nil
+                }
+                reapedStatus = Self.decodeWaitStatus(wstatus)
+            } else if got < 0 && errno == ECHILD {
+                spawnedPID = nil
+                if sourceToCancel == nil {
+                    sourceToCancel = procSource
+                    procSource = nil
+                }
+                reapedStatus = -1
+            } else if fromExitEvent && (got == 0 || (got < 0 && errno == EINTR)) {
+                retryReap = true
+            }
+        }
+        lock.unlock()
+        sourceToCancel?.cancel()
+        if let status = reapedStatus {
+            processExited(status: status)
+        } else if retryReap {
+            ioQueue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                self?.handleSpawnedExit(fromExitEvent: true)
+            }
+        }
+    }
+
+    private static func decodeWaitStatus(_ status: Int32) -> Int32 {
+        let low7 = status & 0x7f
+        if low7 == 0 {
+            return (status >> 8) & 0xff
+        }
+        return low7
     }
 
     private func setNonBlocking(_ handle: FileHandle) -> Bool {
@@ -1249,16 +1370,23 @@ private final class CommandRunState: @unchecked Sendable {
         let continuation = self.continuation
         self.continuation = nil
         timer?.cancel(); timer = nil
-        let process = self.process
-        self.process = nil
+        let pid = self.spawnedPID
+        self.spawnedPID = nil
+        let isolated = self.isolatedProcessGroup
+        let procSource = self.procSource
+        self.procSource = nil
         if continuation == nil { pending = result }
         lock.unlock()
 
-        process?.terminationHandler = nil
-        if terminate, process?.isRunning == true {
-            process?.terminate()
+        procSource?.cancel()
+        if terminate, let pid, pid > 1 {
+            let groupOwned = isolated && getpgid(pid) == pid && pid != getpgrp()
+            let target: pid_t = groupOwned ? -pid : pid
+            _ = kill(target, SIGTERM)
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                if process?.isRunning == true { kill(process!.processIdentifier, SIGKILL) }
+                _ = kill(target, SIGKILL)
+                var status: Int32 = 0
+                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
             }
         }
         ioQueue.async { [self] in
