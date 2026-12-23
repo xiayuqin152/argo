@@ -33,7 +33,7 @@ import { isImage, fileURL, extractChatImagePaths, chatImageURL, unwrapPastedCont
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { copyText } from './clipboard.js';
-import { openLocalPath } from './file-links.js';
+import { openLocalPath, probeLocalPaths } from './file-links.js';
 import { questionAnswered } from './agent-seen.js';
 import { toast, contextMenu } from './ui.js';
 import { permissionMark } from './panehead-model.js';
@@ -3235,6 +3235,7 @@ export class AgentChat {
         openFile: openLocalPath,
         openLink: (url, ev) => this.openHttpLink(url, ev),
         linkHint: (url) => this.httpLinkHint(url),
+        ...this.sourceLinkProbeOpts(),
       };
       const inlinePaths = new Set();
       const msgGallery = [];
@@ -3574,6 +3575,78 @@ export class AgentChat {
     }
     return '';
   }
+  sourceLinkKey(file) {
+    return JSON.stringify([file.hostID || '', file.ws || '', file.ctx || '', file.path || '', file.relPath || '', Boolean(file.line)]);
+  }
+  canProbeSourceLinks() {
+    return typeof probeLocalPaths === 'function' && typeof apiFor === 'function' && typeof apiFor(this.p.hostID)?.stats === 'function';
+  }
+  sourceLinkProbeOpts() {
+    if (!this.canProbeSourceLinks()) return {};
+    this.sourceLinkCache ||= new Map();
+    this.pendingSourceProbes ||= [];
+    const now = Date.now();
+    return {
+      checkSourceFile: (file) => {
+        if (!file?.relPath) return true;
+        const entry = this.sourceLinkCache.get(this.sourceLinkKey(file));
+        if (!entry) return undefined;
+        if (now > entry.exp) { this.sourceLinkCache.delete(this.sourceLinkKey(file)); return undefined; }
+        if (entry.verdict === false) return false;
+        if (entry.matchedPath && entry.matchedPath !== file.path) return { ...file, path: entry.matchedPath };
+        return true;
+      },
+      onCodeSourceCandidate: (file, codeEl, actions) => {
+        if (!file?.relPath || this.disposed) return;
+        this.pendingSourceProbes.push({ file, codeEl, actions });
+        if (!this._sourceProbeScheduled) {
+          this._sourceProbeScheduled = true;
+          Promise.resolve().then(() => {
+            this._sourceProbeScheduled = false;
+            void this.flushSourceLinkProbes();
+          });
+        }
+      },
+    };
+  }
+  async flushSourceLinkProbes() {
+    if (this.disposed || !this.pendingSourceProbes?.length || !this.canProbeSourceLinks()) {
+      if (this.pendingSourceProbes) this.pendingSourceProbes.length = 0;
+      return;
+    }
+    const batch = this.pendingSourceProbes.splice(0);
+    const live = batch.filter((it) => it.codeEl && this.list?.contains?.(it.codeEl));
+    if (!live.length) return;
+    const uniqueByKey = new Map();
+    for (const it of live) {
+      const k = this.sourceLinkKey(it.file);
+      if (!uniqueByKey.has(k)) uniqueByKey.set(k, it.file);
+    }
+    const keys = [...uniqueByKey.keys()];
+    const files = [...uniqueByKey.values()];
+    const probed = await probeLocalPaths(files);
+    if (this.disposed || !Array.isArray(probed)) return;
+    const now = Date.now();
+    const cache = (this.sourceLinkCache ||= new Map());
+    const resultByKey = new Map();
+    for (let i = 0; i < keys.length; i++) {
+      const r = probed[i];
+      if (!r) continue;
+      resultByKey.set(keys[i], r);
+      cache.delete(keys[i]);
+      if (r.matchedPath) cache.set(keys[i], { verdict: true, matchedPath: r.matchedPath, exp: now + 60000 });
+      else if (r.demote) cache.set(keys[i], { verdict: false, matchedPath: '', exp: now + 60000 });
+      else if (r.unknown) cache.set(keys[i], { verdict: true, matchedPath: '', exp: now + 30000 });
+      while (cache.size > 512) cache.delete(cache.keys().next().value);
+    }
+    for (const it of live) {
+      if (!this.list?.contains?.(it.codeEl)) continue;
+      const r = resultByKey.get(this.sourceLinkKey(it.file));
+      if (!r) continue;
+      if (r.demote) it.actions?.demoteToCopy?.();
+      else if (r.matchedPath && r.matchedPath !== it.file.path) it.actions?.updateTarget?.({ ...it.file, path: r.matchedPath });
+    }
+  }
   assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
     const cwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
     const home = this.hostHome();
@@ -3583,6 +3656,7 @@ export class AgentChat {
       openFile: openLocalPath,
       openLink: (url, ev) => this.openHttpLink(url, ev),
       linkHint: (url) => this.httpLinkHint(url),
+      ...this.sourceLinkProbeOpts(),
     };
     let activeBlockPaths = null;
     if (memo) {
@@ -7302,6 +7376,8 @@ export class AgentChat {
     this.approvalItems?.clear?.();
     this.approvalVersions?.clear?.();
     this.approvalCards = null;
+    this.sourceLinkCache?.clear?.();
+    if (this.pendingSourceProbes) this.pendingSourceProbes.length = 0;
     if (this.resizeFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = 0;
     document.removeEventListener('visibilitychange', this.onVisibility);

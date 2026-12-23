@@ -6,6 +6,7 @@ import * as bridge from './bridge.js';
 import { h, modKey } from './util.js';
 import { bus } from './util.js';
 import { modal, toast } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { errorLine } from './error-model.js';
 import { failureDiagnosticText } from './failure-diagnostics-model.js';
 
@@ -29,7 +30,7 @@ function preview(text, masked, versionError, onClose) {
       { label: '取消', value: null },
       { label: '复制', primary: true, onClick: () => {
         // Keep the write inside the click, as in the existing work summary.
-        const write = navigator.clipboard?.writeText ? navigator.clipboard.writeText(area.value) : Promise.reject(new Error('clipboard unavailable'));
+        const write = typeof writeClipboard === 'function' ? writeClipboard(area.value) : (navigator.clipboard?.writeText ? navigator.clipboard.writeText(area.value) : Promise.reject(new Error('clipboard unavailable')));
         return write.then(() => { toast('已复制失败诊断'); return true; }, () => {
           area.focus();
           area.select();

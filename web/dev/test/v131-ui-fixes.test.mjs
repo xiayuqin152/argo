@@ -122,6 +122,7 @@ test('Specs #3 & #4: delivery.js pins discuss readonly storage to pane.hostID an
       stillFocused: (ref) => ref.hostID === activeHost && ref.wsID === activeWs,
     },
     './ui.js': { modal: async () => { modals++; }, toast: noop },
+    './clipboard.js': { writeClipboard: async () => {} },
     './worksummary-model.js': await import('../../js/worksummary-model.js'),
   };
   const wsMod = new SourceTextModule(readJS('worksummary.js'), { context: ctx, identifier: 'worksummary.js' });

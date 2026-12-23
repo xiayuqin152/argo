@@ -8,6 +8,7 @@ import { activeHostID } from './host-client.js';
 import { storageSlot } from './host-storage.js';
 import { hasCap, CAP } from './caps.js';
 import { modal, toast, toastError, promptDialog } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { register } from './commands.js';
 import { formatTokens } from './usage.js';
 import { statusText } from './status-words.js';
@@ -367,7 +368,7 @@ function todoBlock(todos) {
 
 async function copyMarkdown(markdown) {
   try {
-    await navigator.clipboard.writeText(markdown);
+    await (typeof writeClipboard === 'function' ? writeClipboard(markdown) : navigator.clipboard.writeText(markdown));
     toast('已复制回顾 Markdown');
   } catch (e) {
     toastError('复制失败：', e);

@@ -36,6 +36,7 @@ const deps = {
   './host-client.js': { activeHostID: () => active, pageHostID: () => PAGE },
   './hosts.js': { hostView: (id) => views[id] || null },
   './ui.js': { contextMenu: () => assert.fail('no menu for a modifier click'), toast: (_m, _k, opts) => { lastToast = opts; } },
+  './clipboard.js': { writeClipboard: async () => {} },
 };
 const mod = new SourceTextModule(await readFile(new URL('../js/link-actions.js', import.meta.url), 'utf8'), { context });
 await mod.link((path) => (path === './host-egress-model.js' ? model : path === './link-routing.js' ? routing : (assert.ok(deps[path], path), synthetic(deps[path]))));

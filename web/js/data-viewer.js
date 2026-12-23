@@ -16,6 +16,7 @@
 // document costs only what is on screen.
 import { h, icon, debounce, asset, ensureStylesheet } from './util.js';
 import { modal, toast, contextMenu } from './ui.js';
+import { copyText } from './clipboard.js';
 import { timeNodes } from './time-hints.js';
 import {
   MAX_PARSE_BYTES, extractJSON, pathText, childCount, childAt, keyAt, valueText, findKeys,
@@ -31,7 +32,7 @@ const SHOW_CHARS = 2000; // a longer string is cut on screen, copied whole
 export const TIME_HINT_LINES = 2000;
 
 function clipboardCopy(text, msg) {
-  // Synchronous in the click: WebKit refuses a write after an await.
+  if (typeof copyText === 'function') { void copyText(text, msg); return; }
   navigator.clipboard.writeText(text).then(() => toast(msg), () => toast('复制失败：浏览器不允许访问剪贴板', 'err'));
 }
 

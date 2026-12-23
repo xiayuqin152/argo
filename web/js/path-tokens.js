@@ -11,7 +11,7 @@ function pathOf(value) {
   const m = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(value);
   const path = m[1], base = path.split('/').pop();
   if (!path || /^[.~]+\/?$/.test(path) || !/\p{L}/u.test(base)) return null;
-  if (!path.includes('/') && !/\.[\p{L}][\p{L}\p{N}_]{0,9}$/u.test(base)) return null;
+  if (!path.includes('/') && !/[^\s./]\.[\p{L}][\p{L}\p{N}_]{0,9}$/u.test(base)) return null;
   return { path, line: +(m[2] || 0), col: +(m[3] || 0) };
 }
 

@@ -4,6 +4,7 @@ import { hasRunTasks } from './bgtasks.js';
 import { CODEX_RULES_NOTE, codexRulesPrompt } from './agent-kit-model.js';
 import { hoverImage, leaveImage } from './images.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
+import { writeClipboard } from './clipboard.js';
 import { openPathMenu, hoverPath, leavePath } from './path-menu.js';
 import { terminalCommitLinks, findCommitTokens, probeCommits, openCommitMenu, commitHint, MAX_COMMITS } from './commit-links.js';
 import { answerable, answerMenuItems, openAnswer, copyAnswer } from './agent-answer.js';
@@ -3255,7 +3256,8 @@ class TerminalPane {
     if (!t?.hasSelection()) return;
     const text = this.tidySelection() ?? t.getSelection();
     if (!text) return;
-    navigator.clipboard.writeText(text).then(() => {
+    const clipWrite = typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text);
+    clipWrite.then(() => {
       if (copyOnSelectSaid) return;
       copyOnSelectSaid = true;
       toast('已复制选中内容（选中后自动复制已打开，可在设置 › 终端里关掉）');
@@ -4144,8 +4146,11 @@ export function visibleFocusedPane() {
   return focusedPane();
 }
 async function copyText(text, msg = '已复制') {
-  try { await navigator.clipboard.writeText(text); toast(msg); return true; }
-  catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
+    toast(msg);
+    return true;
+  } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
 }
 
 // ---------- recently closed terminals + output export (docs/api.md v1.41) ----------
@@ -4561,7 +4566,7 @@ async function confirmLargeOutput(out, action) {
 async function copyAllOutput(pane) {
   const out = paneOutput(pane);
   if (!out?.text) { toast('终端没有可复制的输出'); return false; }
-  if (!(await confirmLargeOutput(out, '复制'))) return false;
+  if (out.lines > MAX_EXPORT_LINES && !(await confirmLargeOutput(out, '复制'))) return false;
   return copyText(out.text, out.alternate ? '已复制当前屏幕（全屏程序只复制当前屏，不含回滚）' : out.cut ? `已复制，${cutNote(out.lines)}` : '已复制全部输出');
 }
 

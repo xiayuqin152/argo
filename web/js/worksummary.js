@@ -7,6 +7,7 @@ import { h } from './util.js';
 import { apiFor } from './api.js';
 import { focusRef, stillFocused } from './state.js';
 import { modal, toast } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { summaryMarkdown } from './worksummary-model.js';
 
 let opening = false;
@@ -44,7 +45,7 @@ export async function openWorkSummary(p) {
     buttons: [
       { label: '取消', value: null },
       // writeText runs in the click itself: WebKit refuses it after an await.
-      { label: '复制', primary: true, onClick: () => navigator.clipboard.writeText(text.value)
+      { label: '复制', primary: true, onClick: () => (typeof writeClipboard === 'function' ? writeClipboard(text.value) : navigator.clipboard.writeText(text.value))
         .then(() => { toast('已复制摘要'); return true; }, (e) => { toast('复制失败：' + (e?.message || e), 'err'); return false; }) },
     ],
     init: () => { setTimeout(() => { text.setSelectionRange(0, 0); text.scrollTop = 0; }, 0); },

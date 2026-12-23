@@ -764,9 +764,17 @@ function copyToastText(btn, body, label, detail = '') {
     }, 2000);
   };
   const text = viewText(body) + (detail ? '\n' + detail : '');
+  const tryShellCopy = () => {
+    if (typeof text !== 'string' || !text) return false;
+    if (typeof inNativeShell !== 'function' || !inNativeShell() || typeof shellHas !== 'function' || typeof SHELL_CAP !== 'object' || !SHELL_CAP?.clipboardWrite || !shellHas(SHELL_CAP.clipboardWrite)) return false;
+    if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(text).length : text.length * 3;
+    return bytes <= (1 << 20) && typeof post === 'function' && post({ type: 'clipboardWrite', text }) === true;
+  };
   const write = navigator.clipboard?.writeText ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard'));
   write.then(() => say('已复制'), () => {
     if (!current()) return;
+    if (tryShellCopy()) { say('已复制'); return; }
     // Selection is shared across rows: an older failure keeps its own feedback
     // without replacing the newer copy's selection or claiming it selected text.
     if (copySelectionIntent !== intent) { say('复制失败，请手动选中'); return; }

@@ -16,6 +16,7 @@ import { activeSlot, storageSlot } from './host-storage.js';
 import { buildTree, rootKey, allContexts, searchContexts, focusPaths, focusFilter as treeFocus, contextDetail, repoHintFolders, repoHintText, directoryRows, switcherContexts, switcherKey, CTX_MRU_KEY } from './contexts.js';
 import { modal, pickFolder, contextMenu, confirmDialog, toast, promptDialog, toastError } from './ui.js';
 import { agentsByContext, renameAgentDialog, syncBackgroundHostAgents } from './agents.js';
+import { writeClipboard } from './clipboard.js';
 import { openPlan } from './agentplan.js';
 import { showError } from './error-detail.js';
 import { gitOpBadge } from './git-op.js';
@@ -2166,8 +2167,10 @@ function ctxMenu(x, y, ws, it) {
   ].filter(Boolean), { label: `${it.name} 菜单` });
 }
 async function copy(text, done = '已复制路径') {
-  try { await navigator.clipboard.writeText(text); toast(done); }
-  catch { toast('复制失败：浏览器不允许访问剪贴板', 'warn'); }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
+    toast(done);
+  } catch { toast('复制失败：浏览器不允许访问剪贴板', 'warn'); }
 }
 function projectMenu(x, y, p) {
   const members = app.workspaces.filter((w) => w.projectId === p.id).length;

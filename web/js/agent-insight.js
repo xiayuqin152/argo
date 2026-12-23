@@ -10,6 +10,7 @@ import { h, icon, bus } from './util.js';
 import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { toast, confirmDialog, toastError } from './ui.js';
+import { copyText } from './clipboard.js';
 import { sessionNotices, memberResults, memberExtras, memberOrder, memberGroups, saidNode, foldText } from './agents.js';
 import { paneOf, focusTerminal, swapTerminal, adoptTerminal, defaultSize } from './terminals.js';
 import { draftInsert } from './delivery.js';
@@ -113,6 +114,7 @@ memberResults.push((rec, a, p) => {
     if (draftInsert(a.terminal, resultQuote(name, r), a.hostID || p.hostID)) toast('已放进主 Agent 的输入框；补充说明后发送');
   };
   const copy = async () => {
+    if (typeof copyText === 'function') { await copyText(r.text, '已复制交回的结果'); return; }
     try { await navigator.clipboard.writeText(r.text); toast('已复制交回的结果'); }
     catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
   };

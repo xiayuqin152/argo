@@ -104,7 +104,8 @@ export function pathRoute(file) {
       return null;
     },
     (e) => {
-      if (e?.status || !lastStatStatus.has(key)) noteStatStatus(key, Number(e?.status) || 0);
+      const code = Number(e?.status) || 0;
+      if (!lastStatStatus.has(key) || (code && lastStatStatus.get(key) !== 404)) noteStatStatus(key, code);
       return null;
     },
   );
@@ -113,7 +114,7 @@ export function pathRoute(file) {
       : clientFor(hostID).fetch(fileURL({ ...file, hostID }, previewKind(file.path) === 'data' ? 'download' : isImage(file.path), { leaf: true }), { method: 'HEAD', credentials: 'same-origin' })
         .then((r) => {
           if (r.ok) return true;
-          if (r.status === 403) noteStatStatus(key, 403);
+          if (r.status === 403 || r.status === 404) noteStatStatus(key, r.status);
           return false;
         }, () => false).then((ok) => (ok ? 'preview' : stat()));
   const p = raw.then((route) => {
@@ -175,16 +176,96 @@ export function pathRoutes(files) {
   return Promise.all(out);
 }
 
+// Batched workspace existence probe for inline-code source candidates in AgentChat.
+// Uses only GET /api/stats (HTTP 200 batch, zero 404 console spam, zero negative route caching).
+// Returns Array<{ matched: object } | { demote: true } | { unknown: true }>, or null if stats API unavailable.
+export async function probeLocalPaths(files) {
+  if (!Array.isArray(files) || !files.length) return [];
+  const perFile = files.map((file) => {
+    if (!file || typeof file !== 'object') return { hostID: '', ws: '', cands: [], outsideCwd: false, onActiveWs: false };
+    const hostID = file.hostID || activeHostID();
+    const ws = file.ws || '';
+    const onActiveWs = !!(app?.ws && hostID === activeHostID() && ws === app.wsId);
+    const seen = new Set();
+    const cands = [];
+    const outsideCwd = !!(file.path && onActiveWs && isOutsideWorkspace(app.ws, file.path));
+    if (file.path && !outsideCwd) {
+      seen.add(file.path);
+      cands.push(file.path);
+    }
+    if (file.relPath && onActiveWs) {
+      for (const rootPath of workspaceProbeRoots(app.ws, file.ctx)) {
+        const joined = joinRootPath(file.relPath, rootPath);
+        if (joined && !seen.has(joined)) {
+          seen.add(joined);
+          cands.push(joined);
+        }
+      }
+    }
+    return { file, hostID, ws, cands, outsideCwd, onActiveWs };
+  });
+
+  const groups = new Map(); // groupKey -> Set(path)
+  for (const entry of perFile) {
+    if (!entry.ws || !entry.cands.length) continue;
+    const gKey = JSON.stringify([entry.hostID, entry.ws]);
+    if (!groups.has(gKey)) groups.set(gKey, new Set());
+    const set = groups.get(gKey);
+    for (const p of entry.cands) set.add(p);
+  }
+
+  const found = new Map(); // `${gKey}\0${path}` -> stat item
+  for (const [gKey, pathSet] of groups) {
+    const [hostID, ws] = JSON.parse(gKey);
+    const hostApi = apiFor(hostID);
+    if (typeof hostApi?.stats !== 'function') return null;
+    const allPaths = [...pathSet];
+    for (let k = 0; k < allPaths.length; k += STATS_MAX) {
+      const slice = allPaths.slice(k, k + STATS_MAX);
+      let items;
+      try {
+        const res = await hostApi.stats(ws, slice);
+        items = Array.isArray(res?.items) ? res.items : null;
+      } catch {
+        return null;
+      }
+      if (!items) return null;
+      for (let j = 0; j < slice.length; j++) {
+        if (items[j]) found.set(`${gKey}\0${slice[j]}`, items[j]);
+      }
+    }
+  }
+
+  return perFile.map(({ file, hostID, ws, cands, outsideCwd, onActiveWs }) => {
+    if (!file || !ws || !onActiveWs) return { unknown: true };
+    const gKey = JSON.stringify([hostID, ws]);
+    for (const p of cands) {
+      if (found.has(`${gKey}\0${p}`)) {
+        return { matchedPath: p };
+      }
+    }
+    if (outsideCwd && file.terminal && (file.relPath?.includes('/') || file.line > 0)) {
+      return { unknown: true };
+    }
+    return cands.length > 0 || outsideCwd ? { demote: true } : { unknown: true };
+  });
+}
+
 export async function openLocalPath(file, { intent = navigationIntent(), pin = false } = {}) {
   try {
     if (!intent() || !file || typeof file !== 'object') return;
     const source = { hostID: file.hostID || activeHostID(), ws: file.ws, ctx: file.ctx };
     if (!file.hostID) file = { ...file, hostID: source.hostID };
     if (!app || file.ws !== app.wsId || !contextExists(app.ws, file.ctx)) throw new Error('来源工作区或上下文已关闭，请重新打开这条回复');
+    const sameActiveHost = source.hostID === activeHostID();
     let targetFile = file;
+    const primaryStatKey = file.path ? JSON.stringify([source.hostID, file.ws, file.path, file.terminal]) : '';
     let route = file.path ? await pathRoute(file) : null;
+    const hasPrimaryStatus = primaryStatKey ? lastStatStatus.has(primaryStatKey) : false;
+    let primaryStatus = hasPrimaryStatus ? lastStatStatus.get(primaryStatKey) : null;
+    if (primaryStatKey) lastStatStatus.delete(primaryStatKey);
     if (!intent()) return;
-    if (route === null && file.relPath) {
+    if (route === null && file.relPath && sameActiveHost) {
       const seenPaths = new Set(file.path ? [file.path] : []);
       const candidates = [];
       for (const rootPath of workspaceProbeRoots(app.ws, file.ctx)) {
@@ -203,18 +284,30 @@ export async function openLocalPath(file, { intent = navigationIntent(), pin = f
         }
       }
     }
+    // Allow opening real files inside an Agent's creation-time out-of-workspace worktree (authorized via /api/download?terminal=...).
+    if (route === null && file.path && file.terminal && (!sameActiveHost || isOutsideWorkspace(app.ws, file.path))
+      && typeof clientFor === 'function' && typeof fileURL === 'function') {
+      try {
+        const headRes = await clientFor(source.hostID).fetch(fileURL({ ...file, hostID: source.hostID }, 'download', { leaf: true }), { method: 'HEAD', credentials: 'same-origin' });
+        if (!intent()) return;
+        if (headRes?.ok) {
+          route = previewsPath(file.path, inNativeShell()) ? 'preview' : 'code';
+        } else if (headRes?.status === 404) {
+          primaryStatus = 404;
+        }
+      } catch { /* fall through */ }
+    }
     if (route === 'preview' || route === 'code') (await import('./file-view.js')).openFileView(targetFile, { intent, pin });
     else if (route === 'dir') {
       // The file explorer browses the current scope; file panes accept their source context.
       if (source.hostID !== activeHostID() || source.ws !== app.wsId || source.ctx !== app.ui.ctx || !contextExists(app.ws, source.ctx)) throw new Error('请先切回文件夹所在的主机、工作区和上下文');
       bus.emit('files-reveal', targetFile);
     } else {
-      if (file.path) {
-        const key = JSON.stringify([source.hostID, file.ws, file.path, file.terminal]);
-        const hasRecorded = lastStatStatus.has(key);
-        let status = hasRecorded ? lastStatStatus.get(key) : null;
-        lastStatStatus.delete(key);
-        if (!hasRecorded && typeof apiFor(source.hostID)?.stat === 'function') {
+      // Only treat explicit non-relative paths (/abs/... or ~/...) as intentional outside-workspace paths;
+      // relative tokens whose tentative cwd join missed are simply non-existent files in this workspace.
+      if (file.path && !file.relPath) {
+        let status = primaryStatus;
+        if (!hasPrimaryStatus && status === null && typeof apiFor(source.hostID)?.stat === 'function') {
           try {
             await apiFor(source.hostID).stat(file.ws, file.path);
             status = 0;
@@ -223,10 +316,14 @@ export async function openLocalPath(file, { intent = navigationIntent(), pin = f
           }
           if (!intent()) return;
         }
-        if (status === 403 || isOutsideWorkspace(app.ws, file.path)) {
+        if (status !== 404 && (status === 403 || (sameActiveHost && isOutsideWorkspace(app.ws, file.path)))) {
           if (typeof copyText === 'function') {
-            const ok = await copyText(file.path, '该路径不在当前工作区目录内，已复制路径');
-            if (ok === false && typeof toast === 'function') toast('该路径不在当前工作区目录内', 'warn');
+            const ok = await copyText(file.path, '该路径不在当前工作区目录内，已复制路径', { silentFail: true });
+            if (ok === false && typeof toast === 'function') {
+              toast('该路径不在当前工作区目录内', 'warn', {
+                action: { label: '复制路径', run: () => copyText(file.path, '已复制路径') },
+              });
+            }
           } else if (typeof toast === 'function') {
             toast('该路径不在当前工作区目录内，已复制路径');
           }

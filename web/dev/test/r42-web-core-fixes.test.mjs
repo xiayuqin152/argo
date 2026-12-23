@@ -451,6 +451,7 @@ test('B37: restartKeepSession binds apiFor(hostID), guards cross-host races, and
         confirmDialog: () => { confirmCalls++; return confirmResult(); },
         toastError: (...a) => toasts.push(['err', ...a]),
       },
+      './clipboard.js': { copyText: async () => true },
       './agents.js': { sessionNotices: [], memberResults: [], memberExtras: [], memberOrder: [], memberGroups: [], saidNode: () => null, foldText: () => null },
       './terminals.js': {
         paneOf: (id, hostID) => { calls.push(['paneOf', hostID, id]); return paneMock; },

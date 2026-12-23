@@ -12,6 +12,7 @@
 //   xterm: no key reaches the shell, and an input method cannot compose there.
 import { bus, h } from './util.js';
 import { dialogOpen, menuOpen } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { focusRef, stillFocused } from './state.js';
 import { pickHints, hintKey } from './termhints-model.js';
 
@@ -181,6 +182,8 @@ function clickPoint(item, pane) {
 }
 
 async function copyLink(text) {
-  try { await navigator.clipboard.writeText(text); env.toast('已复制 ' + (text.length > 60 ? text.slice(0, 59) + '…' : text)); }
-  catch { env.toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
+    env.toast('已复制 ' + (text.length > 60 ? text.slice(0, 59) + '…' : text));
+  } catch { env.toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
 }

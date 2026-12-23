@@ -8,6 +8,7 @@ import { manualReconnect } from './reconnect.js';
 import { activeClient, activeHostID, pageHostID, HostScopedMap, HostScopedSet } from './host-client.js';
 import { BrowserConnection } from './browser-client.js';
 import { inNativeShell, post as nativePost, shellHas, shellUpgradeToast, SHELL_CAP } from './bridge.js';
+import { writeClipboard } from './clipboard.js';
 import { mention } from './drop-format.js';
 import { isHttpUrl, linkDestinations } from './link-actions.js';
 import { contextMenu, toast, toastError, modal, confirmDialog, registerDialog, menuOpen } from './ui.js';
@@ -2669,7 +2670,7 @@ async function sendDemo() {
     const text = demoDraft(item.saved.markdown, item.saved.json);
     const target = item.mode === 'copy' ? null : item.target && paneOf(item.target.id, hostID) === item.target && visiblePane(item.target.key) ? item.target : pickTarget(tabById(item.tab));
     if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${item.saved.name}」已存进演示库，并放进「${target.label()}」的输入框；补充说明后发送`);
-    else { await navigator.clipboard.writeText(text); toast(item.mode === 'copy' ? `演示「${item.saved.name}」已存进演示库，引用已复制` : '没有可见的 Agent；演示已存进演示库，引用已复制，粘贴给 Agent 即可'); }
+    else { await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text)); toast(item.mode === 'copy' ? `演示「${item.saved.name}」已存进演示库，引用已复制` : '没有可见的 Agent；演示已存进演示库，引用已复制，粘贴给 Agent 即可'); }
     const own = pendingDemos.bound(hostID);
     if (own.get(item.ws) === item) own.delete(item.ws);
   } catch (e) { toastError(`演示交付失败：`, e, { kind: 'warn', suffix: '；点录制按钮重试' }); }
@@ -2697,7 +2698,7 @@ async function demoLibrary(pane) {
         if (target && draftInsert(target.id, text, target.hostID || hostID)) toast(`演示「${d.name}」已放进「${target.label()}」的输入框`);
         else toast('没有可见的 Agent 终端；先打开一个 Agent', 'warn');
       } },
-      { label: '复制回放命令', onClick: () => navigator.clipboard.writeText(replayCommand(`demo:${d.id}`, d.vars || [])).then(() => toast('回放命令已复制'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) },
+      { label: '复制回放命令', onClick: () => (typeof writeClipboard === 'function' ? writeClipboard(replayCommand(`demo:${d.id}`, d.vars || [])) : navigator.clipboard.writeText(replayCommand(`demo:${d.id}`, d.vars || []))).then(() => toast('回放命令已复制'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) },
       '-',
       { label: '删除', danger: true, onClick: async () => {
         if (!(await confirmDialog('删除演示', `删除演示「${d.name}」？已经引用它的 Agent 将无法再回放。`, { ok: '删除', danger: true }))) return;
@@ -2742,10 +2743,10 @@ async function sendPick(sel, ev = null) {
       grantPageTo(liveTarget, sel.tab, ws, hostID);
       const t = toast(`已放进「${liveTarget.label()}」的输入框；写好问题再发送`, '', 8000);
       // FT42-03: the table itself, for a spreadsheet or a message. The click is the gesture the clipboard needs.
-      if (sel.table?.tsv && t) t.append(h('button.btn.sm', { type: 'button', onclick: () => navigator.clipboard.writeText(sel.table.tsv).then(() => toast('表格已复制为 TSV'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) }, '复制为 TSV'));
+      if (sel.table?.tsv && t) t.append(h('button.btn.sm', { type: 'button', onclick: () => (typeof writeClipboard === 'function' ? writeClipboard(sel.table.tsv) : navigator.clipboard.writeText(sel.table.tsv)).then(() => toast('表格已复制为 TSV'), (e) => toast(`复制失败：${e.message || e}`, 'warn')) }, '复制为 TSV'));
       return;
     }
-    await navigator.clipboard.writeText(text);
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
     toast('没有可见的 Agent 终端；元素引用已复制，粘贴给 Agent 即可');
   } catch (e) {
     if (hostFocused(hostID) && app.wsId === ws) {
@@ -2808,7 +2809,7 @@ async function sendProblems(tab, chosen, ev) {
     }
     const liveTarget = target && paneOf(target.id, hostID) === target && visiblePane(target.key) ? target : pickTarget(tab);
     if (liveTarget && draftInsert(liveTarget.id, text, liveTarget.hostID || hostID)) { toast(`已放进「${liveTarget.label()}」的输入框；补充说明后发送`); return; }
-    await navigator.clipboard.writeText(text);
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
     toast('没有可见的 Agent 终端；报错已复制，粘贴给 Agent 即可');
   } catch (e) {
     if (hostFocused(hostID) && app.wsId === ws) toastError('报错没有发给 Agent：', e, { kind: 'warn' });

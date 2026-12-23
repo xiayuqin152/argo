@@ -7,6 +7,7 @@ import { apiFor, onLinkRecovery, api } from './api.js';
 import { activeHostID, pageHostID, sameHostID } from './host-client.js';
 import { hostView } from './hosts.js';
 import { toast, modal, registerDialog, menuOpen } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { openExternal, inNativeShell, post as nativePost } from './bridge.js';
 import { register } from './commands.js';
@@ -217,7 +218,8 @@ function act(p, kind, hostID = activeHostID()) {
   const model = openModel(targetHost);
   if (kind === 'copy') {
     if (!model.copy) { toast('复制的是本地地址，对远程上的端口没有意义', 'warn'); return; }
-    navigator.clipboard?.writeText(url).then(() => toast(`已复制 ${url}`), () => toast('复制失败', 'err'));
+    const clip = typeof writeClipboard === 'function' ? writeClipboard(url) : (navigator.clipboard?.writeText ? navigator.clipboard.writeText(url) : Promise.reject(new Error('no clipboard')));
+    clip.then(() => toast(`已复制 ${url}`), () => toast('复制失败', 'err'));
     return;
   }
   if (kind === 'argo') {

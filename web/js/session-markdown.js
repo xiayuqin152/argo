@@ -238,33 +238,61 @@ function makeExternalLink(href, children, options, cls = '') {
 }
 
 function inlineNodes(nodes, options) {
+  const makeAnchor = (file, children) => {
+    const labelPath = file ? (file.path || file.relPath || '') : '';
+    return h('a.chat-source-link', { href: '#', title: `${labelPath}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children);
+  };
   const local = (text, children, markdown = false) => {
     const file = options?.openFile && chatSourceFile(text, options.source, markdown);
-    const labelPath = file ? (file.path || file.relPath || '') : '';
-    return file ? h('a.chat-source-link', { href: '#', title: `${labelPath}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children) : null;
+    return file ? makeAnchor(file, children) : null;
+  };
+  const makeCopyCodeEl = (rawText, chip) => {
+    const codeEl = h('code', {
+      dataset: chip ? { chip: '', copyCode: '' } : { copyCode: '' },
+      title: '点击复制',
+      onclick: (e) => {
+        if (codeEl.dataset?.copyCode === undefined) return;
+        if (e && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return;
+        if (codeEl.closest?.('a')) return;
+        if (hasNonEmptySelection()) return;
+        Promise.resolve(copyValue(rawText, '已复制')).then((ok) => { if (ok !== false) flashMdCopied(codeEl); });
+      },
+    }, rawText);
+    return codeEl;
   };
   return nodes.map((n, idx) => {
     switch (n.type) {
       case 'code': {
         const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
         if (!options?.inLink) {
-          const link = local(n.text, [n.text]);
-          if (link) return h('code', chip ? { dataset: { chip: '' } } : null, link);
+          const candidate = options?.openFile ? chatSourceFile(n.text, options.source, false) : null;
+          if (candidate) {
+            const verdict = typeof options?.checkSourceFile === 'function' ? options.checkSourceFile(candidate) : true;
+            if (verdict !== false) {
+              const effectiveFile = verdict && typeof verdict === 'object' ? verdict : candidate;
+              let anchor = makeAnchor(effectiveFile, [n.text]);
+              const codeWrap = h('code', chip ? { dataset: { chip: '' } } : null, anchor);
+              if (verdict === undefined && typeof options?.onCodeSourceCandidate === 'function') {
+                options.onCodeSourceCandidate(candidate, codeWrap, {
+                  updateTarget: (resolved) => {
+                    if (!resolved || resolved === effectiveFile) return;
+                    const nextAnchor = makeAnchor(resolved, [n.text]);
+                    codeWrap.replaceChildren(nextAnchor);
+                    anchor = nextAnchor;
+                  },
+                  demoteToCopy: () => {
+                    codeWrap.replaceWith?.(makeCopyCodeEl(n.text, chip));
+                  },
+                });
+              }
+              return codeWrap;
+            }
+          }
           const codeUrl = resolveCodeHttpUrl(n.text);
           if (codeUrl) return makeExternalLink(codeUrl, [h('code', chip ? { dataset: { chip: '' } } : null, n.text)], options, 'chat-code-link');
         }
         if (!n.text || options?.inLink) return h('code', chip ? { dataset: { chip: '' } } : null, n.text);
-        const codeEl = h('code', {
-          dataset: chip ? { chip: '', copyCode: '' } : { copyCode: '' },
-          title: '点击复制',
-          onclick: (e) => {
-            if (e && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) return;
-            if (codeEl.closest?.('a')) return;
-            if (hasNonEmptySelection()) return;
-            Promise.resolve(copyValue(n.text, '已复制')).then((ok) => { if (ok !== false) flashMdCopied(codeEl); });
-          },
-        }, n.text);
-        return codeEl;
+        return makeCopyCodeEl(n.text, chip);
       }
       case 'math': {
         if (typeof renderMathInlineNode === 'function') {

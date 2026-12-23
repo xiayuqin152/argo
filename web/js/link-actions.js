@@ -6,6 +6,7 @@ import { activeHostID, pageHostID } from './host-client.js';
 import { forwardTarget, loopbackOpenPlan, LOOPBACK_UNREACHABLE } from './host-egress-model.js';
 import { hostView } from './hosts.js';
 import { contextMenu, toast } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { isHttpUrl, linkDestinations, terminalLinkHint, displayUrl, requestedLinkAction, isLoopbackUrl, remoteLoopbackLabels } from './link-routing.js';
 
 export { isHttpUrl, linkDestinations, terminalLinkHint };
@@ -68,8 +69,11 @@ function run(destination, raw, { ctx, key, hostID, claim, reuse, onArgo } = {}) 
 }
 
 async function copy(raw) {
-  try { await navigator.clipboard.writeText(raw); toast('已复制链接'); return true; }
-  catch { toast('复制链接失败：浏览器不允许访问剪贴板', 'err'); return false; }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(raw) : navigator.clipboard.writeText(raw));
+    toast('已复制链接');
+    return true;
+  } catch { toast('复制链接失败：浏览器不允许访问剪贴板', 'err'); return false; }
 }
 
 function restore(focusTerminal, reason) {
