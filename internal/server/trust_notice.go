@@ -154,30 +154,110 @@ func statPathStamp(path string) (fileStamp, error) {
 	return st, nil
 }
 
+// maxTrustCachedRuns bounds the number of per-run entries cached in
+// trustNotices (runs, counts, read, broken, errs) even for closed runs or runs
+// probed directly via GET /api/agents/{run}/trust-notice.
+const maxTrustCachedRuns = 512
+
 // trustNotices caches each run's notice file (absent included) and the
 // directories noticed by this loomd, so two Agents started at once in one new
 // repository give one notice. A record that cannot be read is cached only for
 // its exact fileStamp so polling does not re-read unchanged broken files while
 // any repair, chmod, delete or symlink swap takes effect immediately.
+//
+// t.mu is strictly an in-memory leaf lock: disk stat/read/write never run
+// while t.mu is held. Per-path and per-run in-flight writes are serialized via
+// addingPaths and writingRuns reservations acquired atomically under t.mu.
 type trustNotices struct {
-	mu     sync.RWMutex
-	runs   map[string]*trustNotice
-	counts map[string]*trustCounts
-	read   map[string]bool
-	broken map[string]brokenTrust
-	errs   map[string]string // last logged read error per run
-	paths  map[string]bool
+	mu          sync.RWMutex
+	runs        map[string]*trustNotice
+	counts      map[string]*trustCounts
+	read        map[string]bool
+	broken      map[string]brokenTrust
+	errs        map[string]string // last logged read error per run
+	paths       map[string]bool
+	gen         uint64
+	order       map[string]uint64 // per-run write/insert order for bounded eviction
+	orderSeq    uint64
+	addingPaths map[string]chan struct{}
+	writingRuns map[string]chan struct{}
+	writeFn     func(run, name string, value any) error // nil defaults to store.Write (test hook)
 }
 
 func newTrustNotices() *trustNotices {
 	return &trustNotices{
-		runs:   map[string]*trustNotice{},
-		counts: map[string]*trustCounts{},
-		read:   map[string]bool{},
-		broken: map[string]brokenTrust{},
-		errs:   map[string]string{},
-		paths:  map[string]bool{},
+		runs:        map[string]*trustNotice{},
+		counts:      map[string]*trustCounts{},
+		read:        map[string]bool{},
+		broken:      map[string]brokenTrust{},
+		errs:        map[string]string{},
+		paths:       map[string]bool{},
+		order:       map[string]uint64{},
+		addingPaths: map[string]chan struct{}{},
+		writingRuns: map[string]chan struct{}{},
 	}
+}
+
+func (t *trustNotices) deleteRunLocked(run string) {
+	delete(t.runs, run)
+	delete(t.counts, run)
+	delete(t.read, run)
+	delete(t.broken, run)
+	delete(t.errs, run)
+	delete(t.order, run)
+}
+
+func (t *trustNotices) recordOrderLocked(run string) {
+	if t.order == nil {
+		t.order = map[string]uint64{}
+	}
+	t.orderSeq++
+	t.order[run] = t.orderSeq
+	for len(t.order) > maxTrustCachedRuns {
+		var victim string
+		var minSeq uint64
+		found := false
+		for r, seq := range t.order {
+			if r == run {
+				continue
+			}
+			if !found || seq < minSeq || (seq == minSeq && r < victim) {
+				victim = r
+				minSeq = seq
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		t.deleteRunLocked(victim)
+	}
+}
+
+// drop evicts one run's cached notice state while preserving t.paths.
+func (t *trustNotices) drop(run string) {
+	if t == nil || run == "" {
+		return
+	}
+	t.mu.Lock()
+	t.deleteRunLocked(run)
+	t.gen++
+	t.mu.Unlock()
+}
+
+// dropRuns evicts a batch of runs' cached notice state while preserving t.paths.
+func (t *trustNotices) dropRuns(runs []string) {
+	if t == nil || len(runs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, run := range runs {
+		if run != "" {
+			t.deleteRunLocked(run)
+		}
+	}
+	t.gen++
+	t.mu.Unlock()
 }
 
 func (t *trustNotices) cachedReadLocked(run string) (*trustNotice, *trustCounts) {
@@ -199,6 +279,7 @@ func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
 		return n, c, nil
 	}
 	br, hasBroken := t.broken[run]
+	startGen := t.gen
 	t.mu.RUnlock()
 
 	var preStamp fileStamp
@@ -211,10 +292,13 @@ func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
 				t.mu.Unlock()
 				return n, c, nil
 			}
-			delete(t.errs, run)
-			delete(t.broken, run)
-			t.counts[run] = nil
-			t.read[run] = true
+			if t.gen == startGen && t.writingRuns[run] == nil {
+				delete(t.errs, run)
+				delete(t.broken, run)
+				t.counts[run] = nil
+				t.read[run] = true
+				t.recordOrderLocked(run)
+			}
 			t.mu.Unlock()
 			return nil, nil, nil
 		}
@@ -235,11 +319,14 @@ func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
 			t.mu.Unlock()
 			return cur, curC, nil
 		}
-		delete(t.errs, run)
-		delete(t.broken, run)
-		t.runs[run] = &n
-		t.counts[run] = c
-		t.read[run] = true
+		if t.gen == startGen && t.writingRuns[run] == nil {
+			delete(t.errs, run)
+			delete(t.broken, run)
+			t.runs[run] = &n
+			t.counts[run] = c
+			t.read[run] = true
+			t.recordOrderLocked(run)
+		}
 		t.mu.Unlock()
 		return &n, c, nil
 	case errors.Is(err, os.ErrNotExist):
@@ -249,10 +336,13 @@ func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
 			t.mu.Unlock()
 			return cur, curC, nil
 		}
-		delete(t.errs, run)
-		delete(t.broken, run)
-		t.counts[run] = nil
-		t.read[run] = true
+		if t.gen == startGen && t.writingRuns[run] == nil {
+			delete(t.errs, run)
+			delete(t.broken, run)
+			t.counts[run] = nil
+			t.read[run] = true
+			t.recordOrderLocked(run)
+		}
 		t.mu.Unlock()
 		return nil, nil, nil
 	default:
@@ -262,14 +352,17 @@ func (t *trustNotices) load(run string) (*trustNotice, *trustCounts, error) {
 			t.mu.Unlock()
 			return cur, curC, nil
 		}
-		if t.errs[run] != err.Error() {
-			t.errs[run] = err.Error()
-			log.Printf("agent %s: trust notice: %v", run, err)
-		}
-		if preStamp.ok {
-			t.broken[run] = brokenTrust{stamp: preStamp, err: err}
-		} else {
-			delete(t.broken, run)
+		if t.gen == startGen && t.writingRuns[run] == nil {
+			if t.errs[run] != err.Error() {
+				t.errs[run] = err.Error()
+				log.Printf("agent %s: trust notice: %v", run, err)
+			}
+			if preStamp.ok {
+				t.broken[run] = brokenTrust{stamp: preStamp, err: err}
+			} else {
+				delete(t.broken, run)
+			}
+			t.recordOrderLocked(run)
 		}
 		t.mu.Unlock()
 		return nil, &brokenTrustCounts, err
@@ -295,30 +388,126 @@ func (t *trustNotices) card(run string) *trustCounts {
 }
 
 // add records a new notice unless this directory was already noticed. It
-// reports whether a notice was written.
+// reports whether a notice was written. Disk I/O runs outside t.mu while
+// per-path and per-run reservations keep concurrent launches deduplicated.
 func (t *trustNotices) add(run string, n trustNotice) (bool, error) {
 	c := n
 	c.Items = slices.Clone(n.Items)
 	counts := c.counts()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.paths[c.Path] {
-		return false, nil
+
+	var pathDone, runDone chan struct{}
+	var writeFn func(string, string, any) error
+	for {
+		t.mu.Lock()
+		if t.paths[c.Path] {
+			t.mu.Unlock()
+			return false, nil
+		}
+		if ch := t.addingPaths[c.Path]; ch != nil {
+			t.mu.Unlock()
+			<-ch
+			continue
+		}
+		if ch := t.writingRuns[run]; ch != nil {
+			t.mu.Unlock()
+			<-ch
+			continue
+		}
+		if t.addingPaths == nil {
+			t.addingPaths = map[string]chan struct{}{}
+		}
+		if t.writingRuns == nil {
+			t.writingRuns = map[string]chan struct{}{}
+		}
+		pathDone = make(chan struct{})
+		runDone = make(chan struct{})
+		t.addingPaths[c.Path] = pathDone
+		t.writingRuns[run] = runDone
+		writeFn = t.writeFn
+		t.mu.Unlock()
+		break
 	}
-	if err := store.Write(run, trustNoticeFile, c); err != nil {
+	released := false
+	releaseLocked := func() {
+		if released {
+			return
+		}
+		released = true
+		delete(t.addingPaths, c.Path)
+		delete(t.writingRuns, run)
+	}
+	defer func() {
+		if !released {
+			t.mu.Lock()
+			releaseLocked()
+			t.mu.Unlock()
+		}
+		close(pathDone)
+		close(runDone)
+	}()
+
+	var err error
+	if writeFn != nil {
+		err = writeFn(run, trustNoticeFile, c)
+	} else {
+		err = store.Write(run, trustNoticeFile, c)
+	}
+	if err != nil {
 		return false, err
 	}
+
+	t.mu.Lock()
 	t.paths[c.Path] = true
 	t.runs[run] = &c
 	t.counts[run] = counts
 	t.read[run] = true
 	delete(t.errs, run)
 	delete(t.broken, run)
+	t.gen++
+	t.recordOrderLocked(run)
+	releaseLocked()
+	t.mu.Unlock()
 	return true, nil
 }
 
 // seen marks the run's notice seen; a missing notice is os.ErrNotExist.
+// Disk I/O runs outside t.mu while writingRuns serializes writes for run.
 func (t *trustNotices) seen(run string) error {
+	var runDone chan struct{}
+	var writeFn func(string, string, any) error
+	for {
+		t.mu.Lock()
+		if ch := t.writingRuns[run]; ch != nil {
+			t.mu.Unlock()
+			<-ch
+			continue
+		}
+		if t.writingRuns == nil {
+			t.writingRuns = map[string]chan struct{}{}
+		}
+		runDone = make(chan struct{})
+		t.writingRuns[run] = runDone
+		writeFn = t.writeFn
+		t.mu.Unlock()
+		break
+	}
+	released := false
+	releaseLocked := func() {
+		if released {
+			return
+		}
+		released = true
+		delete(t.writingRuns, run)
+	}
+	defer func() {
+		if !released {
+			t.mu.Lock()
+			releaseLocked()
+			t.mu.Unlock()
+		}
+		close(runDone)
+	}()
+
 	n, _, err := t.load(run)
 	if err != nil {
 		return err // kept as it is, never overwritten
@@ -329,25 +518,28 @@ func (t *trustNotices) seen(run string) error {
 	if n.Seen {
 		return nil
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if cur := t.runs[run]; cur != nil {
-		if cur.Seen {
-			return nil
-		}
-		n = cur
-	}
 	c := *n
 	c.Items = slices.Clone(n.Items)
 	c.Seen = true
-	if err := store.Write(run, trustNoticeFile, c); err != nil {
+	if writeFn != nil {
+		err = writeFn(run, trustNoticeFile, c)
+	} else {
+		err = store.Write(run, trustNoticeFile, c)
+	}
+	if err != nil {
 		return err
 	}
+
+	t.mu.Lock()
 	t.runs[run] = &c
 	t.counts[run] = nil
 	t.read[run] = true
 	delete(t.errs, run)
 	delete(t.broken, run)
+	t.gen++
+	t.recordOrderLocked(run)
+	releaseLocked()
+	t.mu.Unlock()
 	return nil
 }
 

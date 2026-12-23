@@ -1,4 +1,4 @@
-// Real AgentSessionPane and renderer with the accepted inert DOM fixture.
+// Real SessionInfo and renderer with the accepted inert DOM fixture.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { teamFixture, deferred, settle } from '../team-workspace-fixture.mjs';

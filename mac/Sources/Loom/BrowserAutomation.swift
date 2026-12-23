@@ -12,7 +12,10 @@ final class BrowserAutomation {
     private static let scriptlessHistoryOps: Set<String> = [
         "open", "goto", "ask-user", "back", "forward", "reload", "eval", "dialog", "stop", "close",
     ]
-    private unowned let tabs: BrowserTabsController
+    private static let hostMemoryReadOps: Set<String> = [
+        "console", "network", "history",
+    ]
+    private weak var tabsRef: BrowserTabsController?
     /// The host connection's loomd endpoint, for `upload` downloads.
     private let transfer: FileTransferEndpoint?
     /// (run, tab, op) for every Agent command that touched a tab.
@@ -24,28 +27,59 @@ final class BrowserAutomation {
     private var relocatedHistory: [String: Any]?
 
     init(tabs: BrowserTabsController, transfer: FileTransferEndpoint?) {
-        self.tabs = tabs
+        self.tabsRef = tabs
         self.transfer = transfer
+    }
+
+    private func requireTabs() throws -> BrowserTabsController {
+        guard let tabs = tabsRef, !tabs.isClosed else { throw BrowserError.hostNotReady }
+        return tabs
+    }
+
+    private func callTimeout(cap: TimeInterval = 15) -> TimeInterval {
+        activeGate?.remainingSeconds(cap: cap) ?? cap
     }
 
     func run(_ command: BrowserCommand, gate: BrowserGate) async -> Result<Any, BrowserError> {
         activeGate = gate
+        defer { activeGate = nil }
+        if Self.hostMemoryReadOps.contains(command.op) {
+            do {
+                try gate.check()
+                let request = BrowserRequest(id: command.id, op: command.op, tab: command.tab,
+                                             run: command.caller.run, args: command.args)
+                return .success(try executeHostMemoryRead(request, workspace: command.workspace, gate: gate))
+            } catch let error as BrowserError {
+                return .failure(error)
+            } catch is CancellationError {
+                return .failure(.cancelled)
+            } catch {
+                return .failure(BrowserError("failed", error.localizedDescription))
+            }
+        }
+        guard tabsRef?.isClosed == false else { return .failure(.hostNotReady) }
         let controlsBrowser = !command.caller.user && command.op != "ask-user"
         if controlsBrowser { KeepAwakeCenter.shared.control(.browser, active: true, owner: self) }
         defer { if controlsBrowser { KeepAwakeCenter.shared.control(.browser, active: false, owner: self) } }
+        if ["goto", "reload"].contains(command.op), let id = command.tab {
+            tabsRef?.clearMemoryEviction(for: id)
+        }
         // historyStep also evaluates page JavaScript before execute(): cover the
         // whole command, not only the later action and its snapshot.
-        let renderView = controlsBrowser ? command.tab.flatMap({ tabs.webView(for: $0, load: command.op != "close") }) : nil
-        if let renderView { tabs.holdAgentRender(renderView) }
-        defer { if let renderView { tabs.releaseAgentRender(renderView) } }
+        let renderView: LoomBrowserView? = controlsBrowser ? command.tab.flatMap({
+            guard let tabs = tabsRef else { return nil }
+            return tabs.webView(for: $0, load: command.op != "close" && command.op != "goto")
+        }) : nil
+        if let renderView { tabsRef?.holdAgentRender(renderView) }
+        defer { if let renderView { tabsRef?.releaseAgentRender(renderView) } }
         let tracked = !command.caller.user && (BrowserRequest.mutating.contains(command.op) || ["ask-user", "open"].contains(command.op))
         let tab = command.tab ?? ""
         // BG5-01: only what happens while (or right after) this runs is the Agent's.
         let agentTab = command.caller.user || tab.isEmpty ? nil : tab
-        if let agentTab { tabs.agentCommandBegan(agentTab) }
-        defer { if let agentTab { tabs.agentCommandEnded(agentTab) } }
-        let ticket = tabs.history.ticket(tab)
-        let startURL = tabs.state(for: tab)?.url ?? command.string("url") ?? "about:blank"
+        if let agentTab { tabsRef?.agentCommandBegan(agentTab) }
+        defer { if let agentTab { tabsRef?.agentCommandEnded(agentTab) } }
+        let ticket = tabsRef?.history.ticket(tab) ?? ""
+        let startURL = tabsRef?.state(for: tab)?.url ?? command.string("url") ?? "about:blank"
         var raw: [String: Any]?
         var failure: BrowserError?
         var outcome: Result<Any, BrowserError> = .failure(.cancelled)
@@ -56,27 +90,27 @@ final class BrowserAutomation {
         // helper owns the release, so a forgotten end() is structurally impossible (F-M3).
         await BrowserZoomHoldPolicy.withZoomHold(op: command.op,
                                                  ref: BrowserTarget.from(command) != nil,
-                                                 hold: { self.tabs.holdZoom(tab) },
-                                                 release: { self.tabs.releaseZoom($0) }) {
+                                                 hold: { self.tabsRef?.holdZoom(tab) },
+                                                 release: { self.tabsRef?.releaseZoom($0) }) {
             do {
                 try gate.check()
-                if tracked, Self.scriptlessHistoryOps.contains(command.op) || tabs.pendingDialog(tab)?.blocksScript != true {
+                if tracked, try Self.scriptlessHistoryOps.contains(command.op) || requireTabs().pendingDialog(tab)?.blocksScript != true {
                     do { raw = try await historyStep(command) }
                     catch { raw = nil } // The action itself reports stale/blocked targets.
                 }
                 let request = BrowserRequest(id: command.id, op: command.op, tab: command.tab,
                                              run: command.caller.run, args: command.args)
-                if let agentTab { try await tabs.recoverCrashed(agentTab, gate: gate) }
+                if let agentTab { try await (try requireTabs()).recoverCrashed(agentTab, gate: gate) }
                 var value = try await execute(request, tabMeta: command.tabMeta,
                                               workspace: command.workspace, gate: gate, nested: false)
                 // BG51-01: say once that the page was reloaded after a crash.
-                if let agentTab, var dict = value as? [String: Any], tabs.takeCrashNote(agentTab) {
+                if let agentTab, var dict = value as? [String: Any], tabsRef?.takeCrashNote(agentTab) == true {
                     dict["crashed"] = true
                     value = dict
                 }
                 if let relocatedHistory { raw = relocatedHistory }
                 if command.op == "type" {
-                    if tabs.pendingDialog(tab)?.blocksScript != true {
+                    if tabsRef?.pendingDialog(tab)?.blocksScript != true {
                         do { raw = try await historyStep(command, finalValue: true) }
                         catch { raw = nil }
                     }
@@ -95,8 +129,7 @@ final class BrowserAutomation {
                 outcome = .failure(e)
             }
         }
-        if tracked { tabs.recordHistory(command, raw: raw, error: failure, startURL: startURL, ticket: ticket) }
-        activeGate = nil
+        if tracked { tabsRef?.recordHistory(command, raw: raw, error: failure, startURL: startURL, ticket: ticket) }
         return outcome
     }
 
@@ -183,6 +216,7 @@ final class BrowserAutomation {
             if command.op == "dialog" { args["action"] = command.string("action"); if command.args["text"] != nil { args["text"] = "{{dialog_text}}" } }
             return ["action": "command", "op": command.op, "args": args]
         }
+        let tabs = try requireTabs()
         guard let tab = command.tab else { throw BrowserError("tab_not_found", "标签已关闭") }
         guard tabs.pendingDialog(tab)?.blocksScript != true else {
             throw tabs.pendingDialog(tab)?.pendingError ?? BrowserError("dialog_pending", "页面有待处理的对话框")
@@ -246,7 +280,11 @@ final class BrowserAutomation {
         if r.op == "tabs" || r.op == "use" {
             throw BrowserError.unsupported
         }
+        if Self.hostMemoryReadOps.contains(r.op) {
+            return try executeHostMemoryRead(r, workspace: workspace, gate: gate)
+        }
         if r.op == "open" {
+            let tabs = try requireTabs()
             guard let meta = tabMeta, meta.id == r.tab, meta.ws == workspace else {
                 throw BrowserError.badArgs("open 缺少服务端 tabMeta 或工作区不匹配")
             }
@@ -265,35 +303,39 @@ final class BrowserAutomation {
             // The page may be parked and hidden (perf_audit M1); rendering it
             // while this command runs is invisible to the user.
             tabs.holdAgentRender(view)
-            defer { tabs.releaseAgentRender(view) }
+            defer { tabsRef?.releaseAgentRender(view) }
             activity(r, meta.id)
             do {
                 let loaded = try await waitLoad(view, timeout: r.navigationTimeout)
                 try gate.check()
-                guard let state = tabs.state(for: meta.id) else {
+                guard let state = (try requireTabs()).state(for: meta.id) else {
                     throw BrowserError("failed", "无法读取新页面状态")
                 }
                 guard loaded else { throw BrowserError("timeout", "页面在 \(Int(r.navigationTimeout * 1_000)) 毫秒内没有加载完") }
                 return ["tab": meta.json(), "tabState": state.json]
             } catch {
-                tabs.closeAgentTab(meta.id)
+                tabsRef?.closeAgentTab(meta.id)
                 throw error
             }
         }
-        let (id, view) = try target(r, workspace: workspace, load: r.op != "close")
+        let initialTabs = try requireTabs()
+        if ["goto", "reload"].contains(r.op), let targetID = try? resolveTabID(r, workspace: workspace, tabs: initialTabs) {
+            initialTabs.clearMemoryEviction(for: targetID)
+        }
+        let (id, view) = try target(r, workspace: workspace, load: r.op != "close" && r.op != "goto")
         // A tab nobody is looking at is hidden (perf_audit M1). The command
         // needs WebKit to render it; the view stays below Argo's page, so the
         // temporary reveal is not visible.
-        tabs.holdAgentRender(view)
-        defer { tabs.releaseAgentRender(view) }
+        initialTabs.holdAgentRender(view)
+        defer { tabsRef?.releaseAgentRender(view) }
         activity(r, id)
         try gate.check()
-        if r.mutates, tabs.catalog.tab(id)?.takeover == true {
+        if r.mutates, (try requireTabs()).catalog.tab(id)?.takeover == true {
             throw BrowserError.takenOver
         }
         // alert/confirm/prompt suspend the page's script: commands that need
         // it fail fast with how to answer instead of hanging to the deadline.
-        if let d = tabs.pendingDialog(id), d.blocksScript, !["history", "ask-user", "dialog", "console", "network", "close", "snapshot"].contains(r.op) {
+        if let d = (try requireTabs()).pendingDialog(id), d.blocksScript, !["history", "ask-user", "dialog", "console", "network", "close", "snapshot"].contains(r.op) {
             throw d.pendingError
         }
         let status = r.op == "dialog" && (r.string("action") ?? "").isEmpty
@@ -301,20 +343,20 @@ final class BrowserAutomation {
             return try await act(r, id: id, view: view, workspace: workspace, gate: gate)
         }
         let before = mark(view)
-        let consoleMark = tabs.observeBuffer(id)?.consoleSeq
-        let networkMark = tabs.observeBuffer(id)?.networkSeq
+        let consoleMark = tabsRef?.observeBuffer(id)?.consoleSeq
+        let networkMark = tabsRef?.observeBuffer(id)?.networkSeq
         // A help request belongs to the user until they hand it back. Do not
         // install an action observer during that wait.
         let f = frames(view)
         var notices: [BrowserPageFrames.FeedbackMark] = []
-        if r.op != "ask-user" && tabs.pendingDialog(id)?.blocksScript != true {
+        if r.op != "ask-user" && tabsRef?.pendingDialog(id)?.blocksScript != true {
             notices = try await f.feedbackStart()
         }
         var result: [String: Any]
         do {
             result = try await act(r, id: id, view: view, workspace: workspace, gate: gate) as? [String: Any] ?? [:]
             try await settle(view)
-            if tabs.pendingDialog(id)?.blocksScript == true {
+            if tabsRef?.pendingDialog(id)?.blocksScript == true {
                 // The page's alert suspended JS. Cleanup runs once the Agent
                 // answers it; the current command must return the dialog now.
                 Task { await f.feedbackCancel(notices) }
@@ -335,11 +377,11 @@ final class BrowserAutomation {
             page["title"] = BrowserRedact.text(page["title"] as? String ?? "")
             result["page"] = page
         }
-        if let consoleMark, let buffer = tabs.observeBuffer(id) {
+        if let consoleMark, let buffer = tabsRef?.observeBuffer(id) {
             result["consoleErrors"] = buffer.errors(since: consoleMark)
             result["consoleSince"] = consoleMark
         }
-        if let networkMark, let buffer = tabs.observeBuffer(id) {
+        if let networkMark, let buffer = tabsRef?.observeBuffer(id) {
             let failed = buffer.failures(since: networkMark)
             if failed.count > 0 {
                 result["networkFailed"] = failed.count
@@ -348,7 +390,7 @@ final class BrowserAutomation {
             }
         }
         // "dialog" in a write reply always means one still pending.
-        let dialog = tabs.pendingDialog(id)
+        let dialog = tabsRef?.pendingDialog(id)
         if let dialog { result["dialog"] = dialog.json }
         if let options = BrowserFeedback.snapshotOptions(r.args) {
             if let dialog, dialog.blocksScript {
@@ -360,18 +402,45 @@ final class BrowserAutomation {
         return result
     }
 
+    private func executeHostMemoryRead(_ r: BrowserRequest, workspace: String, gate: BrowserGate) throws -> Any {
+        let tabs = try requireTabs()
+        let id = try resolveTabID(r, workspace: workspace, tabs: tabs)
+        activity(r, id)
+        try gate.check()
+        switch r.op {
+        case "history":
+            return ["entries": tabs.history.list(id, limit: Int(r.number("limit") ?? 200))]
+        case "console", "network":
+            guard let buffer = tabs.observeBuffer(id) else {
+                throw BrowserError("failed", "标签 \(id) 没有在记录控制台和网络（只在 Agent 授权期间记录）")
+            }
+            let since = r.number("since").map { Int($0) }
+            let limit = max(1, min(500, Int(r.number("limit") ?? 50)))
+            if r.op == "console" {
+                return buffer.consoleResult(errorsOnly: r.bool("errors"), since: since, limit: limit)
+            }
+            return buffer.networkResult(failedOnly: r.bool("failed"), filter: r.string("filter"), since: since, limit: limit)
+        default:
+            throw BrowserError("unknown_op", "不支持的浏览器命令：\(r.op)")
+        }
+    }
+
     private func act(_ r: BrowserRequest, id: String, view: LoomBrowserView, workspace: String,
                      gate: BrowserGate) async throws -> Any {
         if BrowserRequest.mutating.contains(r.op) && !["click", "hover"].contains(r.op) {
             try await commitWrite(view, r)
         }
+        let tabs = try requireTabs()
         switch r.op {
         case "history":
             return ["entries": tabs.history.list(id, limit: Int(r.number("limit") ?? 200))]
         case "ask-user":
             var pointer: (@MainActor () async -> BrowserPointSample?)?
             if let ref = r.string("point") {
-                pointer = { @MainActor [unowned self] in await self.pointSample(view, ref: ref) }
+                pointer = { @MainActor [weak self, weak view] in
+                    guard let self, let view else { return nil }
+                    return await self.pointSample(view, ref: ref)
+                }
             }
             return try await tabs.askUser(id, message: r.string("message") ?? "", untilURL: r.string("untilUrl"), point: pointer, gate: gate)
         case "goto":
@@ -383,6 +452,7 @@ final class BrowserAutomation {
             if let refusal = tabs.loopbackRefusalMessage(for: target) {
                 throw BrowserError("blocked_egress", refusal)
             }
+            view.loaded = true
             view.load(URLRequest(url: target))
             _ = try await waitLoad(view, timeout: r.navigationTimeout)
             try gate.check()
@@ -409,7 +479,15 @@ final class BrowserAutomation {
                 throw BrowserError("blocked_egress", refusal)
             }
             try gate.check()
-            if r.bool("hard") { view.reloadFromOrigin() } else { view.reload() }
+            if view.url != nil {
+                if r.bool("hard") { view.reloadFromOrigin() } else { view.reload() }
+            } else if !view.isLoading, let fallbackURL = tabs.catalog.tab(id).flatMap({ BrowserURL.check($0.url) }) {
+                if let refusal = tabs.loopbackRefusalMessage(for: fallbackURL) {
+                    throw BrowserError("blocked_egress", refusal)
+                }
+                view.loaded = true
+                view.load(URLRequest(url: fallbackURL))
+            }
             _ = try await waitLoad(view, timeout: r.navigationTimeout)
             try gate.check()
             return tabResult(id)
@@ -630,26 +708,42 @@ final class BrowserAutomation {
     /// one @eN opens (a file input is clicked from script, which WebKit
     /// treats as a user gesture; another element gets a trusted click).
     private func upload(_ r: BrowserRequest, id: String, view: LoomBrowserView, workspace: String) async throws -> Any {
+        let tabs = try requireTabs()
         let files = try BrowserUploadFile.parse(r.args["files"])
         guard let transfer else { throw BrowserError("failed", "本地文件传输连接不可用") }
+        let reservation = try tabs.beginUpload(tab: id)
+        var stagedDir: URL?
+        var handedToWebKit = false
+        var armed: BrowserArmedUpload?
+        defer {
+            if let tabs = tabsRef {
+                if let armed { tabs.disarmUpload(tab: id, armed) }
+                if !handedToWebKit && armed?.outcome != "" {
+                    if let dir = stagedDir { tabs.discardStagedUpload(tab: id, dir: dir) }
+                }
+                tabs.endUpload(tab: id, token: reservation)
+            }
+        }
         let chooser = tabs.pendingDialog(id).map { $0.kind == "file" } ?? false
         let target = BrowserTarget.from(r)
         guard chooser || target != nil else {
             throw BrowserError.badArgs("页面没有打开的文件选择框；upload 需要 @eN 指向文件输入框或上传按钮")
         }
         if let target, case .point = target { throw BrowserError.badArgs("upload 只接受元素引用（如 @e12）") }
-        let urls = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        let (dir, urls) = try await tabs.stageUpload(tab: id, files: files, ws: workspace, endpoint: transfer)
+        stagedDir = dir
         try check(view)
         let names = files.map(\.name)
         if chooser {
             try tabs.fulfillChooser(tab: id, urls: urls)
+            handedToWebKit = true
             return ["files": names, "via": "chooser"]
         }
         guard case .ref(let raw)? = target else { throw BrowserError.badArgs("upload 需要元素引用（如 @e12）") }
         let f = frames(view)
         let (t, ref) = try f.route(raw)
-        let armed = tabs.armUpload(tab: id, urls: urls)
-        defer { tabs.disarmUpload(tab: id, armed) }
+        let upload = try tabs.armUpload(tab: id, urls: urls)
+        armed = upload
         let how = try await f.refCall(t, ref: ref, "return __loomAgent.chooseFile(ref, count)", ["ref": ref, "count": urls.count]) as? [String: Any]
         let method = how?["method"] as? String ?? "click"
         if method != "input" {
@@ -657,13 +751,14 @@ final class BrowserAutomation {
             try click(view, p.point, count: 1, right: false)
         }
         let end = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        while armed.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
+        while upload.outcome == nil, DispatchTime.now().uptimeNanoseconds < end {
             try await sleep(view, 50_000_000)
         }
-        guard let outcome = armed.outcome else {
+        guard let outcome = upload.outcome else {
             throw BrowserError("failed", "操作 @\(ref) 后页面没有打开文件选择框（@eN 应指向 <input type=file> 或会打开它的按钮）")
         }
         guard outcome.isEmpty else { throw BrowserError.badArgs(outcome) }
+        handedToWebKit = true
         return ["files": names, "via": method]
     }
 
@@ -761,7 +856,7 @@ final class BrowserAutomation {
 
     /// Removes the dragstart guard; no command gate (see drag).
     private func dragCleanup(_ view: LoomBrowserView, _ st: BrowserFrameTarget) async {
-        _ = try? await BrowserPageFrames(view: view).call(st, "return globalThis.__loomAgent ? __loomAgent.dragStop() : null", [:], agent: false)
+        _ = try? await BrowserPageFrames(view: view, timeout: { 1.5 }).call(st, "return globalThis.__loomAgent ? __loomAgent.dragStop() : null", [:], agent: false)
     }
 
     private func releaseMouse(_ view: LoomBrowserView, at css: CGPoint) {
@@ -812,10 +907,19 @@ final class BrowserAutomation {
         return url
     }
 
-    private func target(_ r: BrowserRequest, workspace: String, load: Bool = true) throws -> (String, LoomBrowserView) {
+    private func resolveTabID(_ r: BrowserRequest, workspace: String, tabs: BrowserTabsController) throws -> String {
         let id = r.tab ?? tabs.catalog.currentTab(ws: workspace, run: r.run) ?? tabs.catalog.activeID(ws: workspace)
         guard let id, let tab = tabs.catalog.tab(id), tab.ws == workspace else {
             throw BrowserError("tab_not_found", "没有可用的标签，先 open 一个")
+        }
+        return id
+    }
+
+    private func target(_ r: BrowserRequest, workspace: String, load: Bool = true) throws -> (String, LoomBrowserView) {
+        let tabs = try requireTabs()
+        let id = try resolveTabID(r, workspace: workspace, tabs: tabs)
+        if tabs.isMemoryEvicted(id) {
+            throw BrowserError("memory_evicted", BrowserMemoryWatchdog.evictionLoadError)
         }
         guard let view = tabs.webView(for: id, load: load) else {
             throw BrowserError("tab_not_found", "标签 \(id) 不存在")
@@ -824,7 +928,7 @@ final class BrowserAutomation {
     }
 
     private func tabResult(_ id: String) -> [String: Any] {
-        guard let tab = tabs.catalog.tab(id) else { return [:] }
+        guard let tab = tabsRef?.catalog.tab(id) else { return [:] }
         return ["tab": tab.json()]
     }
 
@@ -869,7 +973,16 @@ final class BrowserAutomation {
 
     /// The tab's frame documents, behind this command's gate.
     private func frames(_ view: LoomBrowserView) -> BrowserPageFrames {
-        BrowserPageFrames(view: view, check: { [unowned self] in try self.check(view) })
+        BrowserPageFrames(
+            view: view,
+            check: { [weak self, weak view] in
+                guard let self else { throw BrowserError.cancelled }
+                try self.check(view)
+            },
+            timeout: { [weak self] in
+                self?.callTimeout(cap: 15) ?? 15
+            }
+        )
     }
 
     /// Calls the glue in the main frame's document (Loom's content world),
@@ -954,6 +1067,7 @@ final class BrowserAutomation {
     /// An actionable target: outline it (a click keeps its ring) and name the
     /// action in the pane's top bar.
     private func cue(_ view: LoomBrowserView, _ op: String, _ a: BrowserPageFrames.Attempt) {
+        guard let tabs = tabsRef else { return }
         if BrowserActionCue.outlines(op), let css = a.rect,
            let rect = BrowserActionCue.viewRect(css, zoom: view.pageZoom * view.magnification, bounds: view.bounds, flipped: view.isFlipped) {
             tabs.outline(view, rect: rect)
@@ -979,7 +1093,7 @@ final class BrowserAutomation {
     /// nil: the page is not on screen, so there is nothing to look at.
     private func pointSample(_ view: LoomBrowserView, ref raw: String) async -> BrowserPointSample? {
         guard !view.parked, view.window != nil else { return nil }
-        let f = BrowserPageFrames(view: view)
+        let f = BrowserPageFrames(view: view, timeout: { 2.5 })
         do {
             let (t, ref) = try f.route(raw)
             // A remote frame's box is in its own viewport and cannot be placed on the pane.
@@ -1006,6 +1120,7 @@ final class BrowserAutomation {
 
     /// No single element: flash the pane's edge (screenshot, page scroll).
     private func cueEdge(_ view: LoomBrowserView, _ op: String) {
+        guard let tabs = tabsRef else { return }
         tabs.outline(view, rect: BrowserActionCue.edge(view.bounds))
         tabs.announceAction(view, op: op, target: "")
     }
@@ -1020,6 +1135,7 @@ final class BrowserAutomation {
 
     private func click(_ view: LoomBrowserView, _ css: CGPoint, count: Int, right: Bool) throws {
         try check(view)
+        let tabs = try requireTabs()
         let local = viewPoint(view, css)
         guard view.bounds.contains(local) else { throw BrowserError("not_visible", "坐标 \(Int(css.x)),\(Int(css.y)) 不在页面可见区域内") }
         tabs.flash(view, at: local)
@@ -1191,6 +1307,7 @@ final class BrowserAutomation {
         let selector = r.string("selector")
         let hasClip = r.args["clip"] != nil
         let padding = r.number("padding")
+        let tabs = try requireTabs()
         let sourceURL = view.url ?? tabs.catalog.tab(view.tabID).flatMap { BrowserURL.check($0.url) }
         let plan = try BrowserCapturePlan.resolve(
             full: full,
@@ -1222,7 +1339,7 @@ final class BrowserAutomation {
 
         var offscreenView: LoomBrowserView?
         defer {
-            if let offscreenView { tabs.releaseOffscreenCaptureView(offscreenView) }
+            if let offscreenView, let tabs = tabsRef { tabs.releaseOffscreenCaptureView(offscreenView) }
         }
         let cancelSlot = OffscreenCaptureCancellation(tabs: tabs)
 
@@ -1244,6 +1361,7 @@ final class BrowserAutomation {
             let targetView: LoomBrowserView
             if let offscreenSize = plan.size, let sourceURL {
                 let prepared = try await prepareOffscreenCapture(
+                    sourceTab: view.tabID,
                     sourceURL: sourceURL,
                     size: offscreenSize,
                     plan: plan,
@@ -1510,6 +1628,7 @@ final class BrowserAutomation {
     /// Re-evaluated immediately before each mutation because takeover can happen
     /// while a WebKit await is in flight.
     private func captureMutationAllowed(_ view: LoomBrowserView) throws {
+        let tabs = try requireTabs()
         if !BrowserCapturePolicy.allowsMutation(takeover: tabs.catalog.tab(view.tabID)?.takeover == true) {
             throw BrowserError.takenOver
         }
@@ -1517,8 +1636,8 @@ final class BrowserAutomation {
 
     /// Restore the pre-capture scroll only while the user has not taken over.
     private func restoreScroll(_ view: LoomBrowserView, to point: CGPoint) async {
-        guard tabs.catalog.tab(view.tabID)?.takeover != true else { return }
-        _ = try? await scrollTo(view, x: point.x, y: point.y, checkGate: false)
+        guard let tabs = tabsRef, tabs.catalog.tab(view.tabID)?.takeover != true else { return }
+        _ = try? await scrollTo(view, x: point.x, y: point.y, checkGate: false, timeout: 1.5)
     }
 
     /// Restore only styles hidden by this capture. Deliberately no command gate:
@@ -1527,13 +1646,13 @@ final class BrowserAutomation {
     private func restoreFixed(_ view: LoomBrowserView) async {
         _ = try? await view.callAsyncJavaScript(
             "if (globalThis.__loomAgent) return __loomAgent.restoreFixed(); return true",
-            arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld)
+            arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld, timeout: 1.5)
     }
 
     private func resetCaptureScroller(_ view: LoomBrowserView) async {
         _ = try? await view.callAsyncJavaScript(
             "if (globalThis.__loomAgent && typeof __loomAgent.resetCaptureScroller === 'function') return __loomAgent.resetCaptureScroller(); return true",
-            arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld)
+            arguments: [:], in: nil, contentWorld: BrowserTabsController.agentWorld, timeout: 1.5)
     }
 
     /// Allocates and prepares an ephemeral offscreen capture view for `sourceURL`
@@ -1542,6 +1661,7 @@ final class BrowserAutomation {
     /// redirects, waits for SPA hydration, applies `hideSelectors`, and runs a
     /// bounded settle pass so polling dashboards settle promptly.
     private func prepareOffscreenCapture(
+        sourceTab: String,
         sourceURL: URL,
         size: CGSize,
         plan: BrowserCapturePlan,
@@ -1550,10 +1670,11 @@ final class BrowserAutomation {
         onAllocated: (LoomBrowserView) -> Void
     ) async throws -> (view: LoomBrowserView, idle: [String: Any]?) {
         try check()
+        let tabs = try requireTabs()
         if let refusal = tabs.loopbackRefusalMessage(for: sourceURL) {
             throw BrowserError("blocked_egress", refusal)
         }
-        let captureView = try tabs.makeOffscreenCaptureView(size: size)
+        let captureView = try tabs.makeOffscreenCaptureView(size: size, sourceTab: sourceTab)
         onAllocated(captureView)
         let idle = try await waitOffscreenReady(
             captureView: captureView,
@@ -1673,7 +1794,8 @@ final class BrowserAutomation {
         } else {
             _ = try? await captureView.callAsyncJavaScript(
                 "if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, ms))]); return true",
-                arguments: ["ms": 1500], in: nil, contentWorld: BrowserTabsController.agentWorld)
+                arguments: ["ms": 1500], in: nil, contentWorld: BrowserTabsController.agentWorld,
+                timeout: min(2.5, callTimeout(cap: 15)))
         }
 
         // Short bounded layout & canvas stability pass (max 2.5 s) so ECharts /
@@ -1828,7 +1950,7 @@ final class BrowserAutomation {
     /// Scrolls the active capture target (inner scroll container or window)
     /// without smooth-scroll animation, waits two frames so WebKit has painted
     /// the new position, and reports where it actually landed (clamped at end).
-    private func scrollTo(_ view: LoomBrowserView, x: CGFloat, y: CGFloat, checkGate: Bool = true) async throws -> CGPoint {
+    private func scrollTo(_ view: LoomBrowserView, x: CGFloat, y: CGFloat, checkGate: Bool = true, timeout: TimeInterval? = nil) async throws -> CGPoint {
         if checkGate { try check(view) }
         let js = """
         if (globalThis.__loomAgent && typeof __loomAgent.scrollCaptureTarget === 'function') {
@@ -1846,7 +1968,8 @@ final class BrowserAutomation {
         let out: [String: Any]?
         do {
             out = try await view.callAsyncJavaScript(js, arguments: ["x": Double(x), "y": Double(y)], in: nil,
-                                                     contentWorld: BrowserTabsController.agentWorld) as? [String: Any]
+                                                     contentWorld: BrowserTabsController.agentWorld,
+                                                     timeout: timeout ?? callTimeout(cap: 15)) as? [String: Any]
         } catch let error as BrowserError {
             throw error
         } catch is CancellationError {
@@ -1878,7 +2001,9 @@ final class BrowserAutomation {
         // directly instead of stalling until CaptureTimeout.
         config.afterScreenUpdates = view.window?.occlusionState.contains(.visible) == true
         config.snapshotWidth = NSNumber(value: Double(max(1, pixelsWide * clipped.width / rect.width / max(1, screenScale))))
-        do { return try await view.takeSnapshot(configuration: config) } catch {
+        do { return try await view.takeSnapshot(configuration: config, timeout: callTimeout(cap: 15)) } catch let error as BrowserError {
+            throw error
+        } catch {
             if error is CancellationError { throw BrowserError.cancelled }
             throw BrowserError("screenshot_failed", "截图失败：\(error.localizedDescription)")
         }
@@ -1902,7 +2027,8 @@ final class BrowserAutomation {
         try checkHealth()
         _ = try? await view.callAsyncJavaScript(
             "if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, ms))]); return true",
-            arguments: ["ms": 5000], in: nil, contentWorld: BrowserTabsController.agentWorld)
+            arguments: ["ms": 5000], in: nil, contentWorld: BrowserTabsController.agentWorld,
+            timeout: min(6.0, callTimeout(cap: 15)))
         try checkHealth()
         var quietSince: Date?
         var lastResources = -1
@@ -1911,7 +2037,8 @@ final class BrowserAutomation {
             try checkHealth()
             let net = ((try? await view.callAsyncJavaScript(
                 "const f = globalThis[Symbol.for('loom.netPending')]; return typeof f === 'function' ? f() : 0",
-                arguments: [:], in: nil, contentWorld: .page)) as? NSNumber)?.intValue ?? 0
+                arguments: [:], in: nil, contentWorld: .page,
+                timeout: min(5.0, callTimeout(cap: 15)))) as? NSNumber)?.intValue ?? 0
             try checkHealth()
             let state: [String: Any]?
             do {
@@ -1952,11 +2079,13 @@ final class BrowserAutomation {
     /// and the clipboard is allowed (not "每次询问"). Audited like `clip.set`.
     /// `bytes` is nil for the check before capturing, the PNG size when writing.
     private func clipboardAllowed(_ r: BrowserRequest, bytes: Int?) throws {
+        let tabs = try requireTabs()
         let center = MacCapCenter.shared
         let caller = r.run.map { "agent:\($0)" } ?? "cli"
         let target = "浏览器截图 \(r.tab ?? "")" + (bytes.map { " \($0) 字节 PNG" } ?? "")
         let error: MacCapError?
-        switch MacCapPolicyEngine.decide(.clipboard, policy: center.policy(tabs.hostID)) {
+        let policy = center.existingPolicy(tabs.hostID) ?? MacCapHostPolicy(enabled: false, unrestricted: false, allowAllTools: false)
+        switch MacCapPolicyEngine.decide(.clipboard, policy: policy) {
         case .allow: error = nil
         case .deny(let e): error = e
         case .ask: error = MacCapError(.denied, "Mac 能力的「剪贴板」设为每次询问；--copy 只在允许时可用（在 Mac 能力设置里改为允许，或去掉 --copy）")
@@ -2025,7 +2154,9 @@ final class BrowserAutomation {
         config.allowTransparentBackground = false
         try check(view)
         let data: Data
-        do { data = try await view.pdf(configuration: config) } catch {
+        do { data = try await view.pdf(configuration: config, timeout: callTimeout(cap: 15)) } catch let error as BrowserError {
+            throw error
+        } catch {
             if error is CancellationError { throw BrowserError.cancelled }
             throw BrowserError("pdf_failed", "生成 PDF 失败：\(error.localizedDescription)")
         }
@@ -2100,7 +2231,7 @@ final class BrowserAutomation {
             // its await; a revoked/deadlined command cannot start another
             // expression or syntax fallback.
             try check(view)
-            let value = try await view.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: .page)
+            let value = try await view.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: .page, timeout: callTimeout(cap: 15))
             try check(view)
             return value
         }

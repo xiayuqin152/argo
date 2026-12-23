@@ -29,8 +29,22 @@ export function errorDetails(detail, { label = '详情', copy = detail, diagnost
     target._copyReset = null;
     const currentSource = () => target._x?.source === source && target._x?.copy === copy;
     let feedback = '已复制';
-    try { await navigator.clipboard.writeText(copy); }
-    catch { feedback = '复制失败，请手动选中'; }
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(copy);
+      else throw new Error('no clipboard');
+    } catch {
+      const hasDocFocus = typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus();
+      const canShellCopy = typeof copy === 'string' && copy.length > 0 && hasDocFocus
+        && typeof window !== 'undefined' && window.loom?.shell?.caps?.includes?.('clipboard.write')
+        && typeof window.webkit?.messageHandlers?.loom?.postMessage === 'function'
+        && (typeof TextEncoder === 'function' ? new TextEncoder().encode(copy).length : copy.length * 3) <= (1 << 20);
+      if (canShellCopy) {
+        try { window.webkit.messageHandlers.loom.postMessage({ type: 'clipboardWrite', text: copy }); }
+        catch { feedback = '复制失败，请手动选中'; }
+      } else {
+        feedback = '复制失败，请手动选中';
+      }
+    }
     // A retained node can change source without receiving another click.
     if (target._copyIntent !== intent || !currentSource()) return;
     target.textContent = feedback;

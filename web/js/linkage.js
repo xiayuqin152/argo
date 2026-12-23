@@ -1,8 +1,4 @@
-// Pure helpers for VS Code <-> terminal linkage (docs/api.md v1.1 「联动」,
-// v1.5 「loom-bridge 扩展与联动」). No DOM access, so they run under
-// `node --test` too.
-
-import './path-tokens.js';
+export { findPathTokens } from './path-tokens.js';
 
 export const PASTE_START = '\x1b[200~';
 export const PASTE_END = '\x1b[201~';
@@ -131,10 +127,6 @@ export function pickTarget(order) {
   const live = order.filter((t) => t.alive !== false);
   return live.find((t) => t.agent) || live[0] || null;
 }
-
-// Shared terminal/reply paths: one rule set with loom-bridge's report
-// preview (FT85-01), see path-tokens.js.
-export const { findPathTokens } = globalThis.loomPathTokens;
 
 // Full-width / CJK punctuation never belongs to a URL: “ ” ‘ ’ … — and the
 // CJK symbol, vertical, compatibility and full-width form blocks (，。：（）【】「」…).

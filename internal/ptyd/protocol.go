@@ -33,12 +33,15 @@
 //	    viewer:{run,launch,connection}; only that live
 //	    stream may send {type:"viewer-ready",viewer:{…}} after parser/color/reply
 //	    initialization. Disconnect/timeout/close never acts as ready.
-//	{"op":"input","id":ID,"data":base64,"user":bool?} → {"ok":true}
-//	    user defaults to true. false is a terminal-generated reply (DA/DSR/
-//	    color) and does not count as user/model interaction.
+//	{"op":"input","id":ID,"data":base64,"user":bool?,"delivery":bool?} → {"ok":true}
+//	    user defaults to true. With user=false, only an explicit Argo
+//	    delivery may activate an observer. Terminal replies (DA/DSR/color)
+//	    stay passive. Only user input without delivery advances the keyboard.
 //	{"op":"input-agent","id":ID,"run":RUN,"launch":LAUNCH,"data":base64,"user":bool?}
 //	    writes only to that managed launch, atomically with shell handoff;
 //	    older daemons reject this operation instead of ignoring its guards.
+//	    With hello.keyboardGuard, input and input-agent may condition Enter
+//	    on the keyboard snapshot from screen or get. A legacy peer ignores fields.
 //	{"op":"resize","id":ID,"cols":C,"rows":R}
 //	{"op":"repaint","id":ID} → {"ok":true}
 //	    sends a non-destructive same-size SIGWINCH to the live foreground
@@ -78,7 +81,7 @@
 //
 // Two requests turn the connection into a stream:
 //
-//	{"op":"attach","id":ID,"flow"?:true,"since"?:N} → {"ok":true,"terminal":Info},
+//	{"op":"attach","id":ID,"flow"?:true,"since"?:N,"focusGroup"?:G} → {"ok":true,"terminal":Info,"displaySupported"?:true},
 //	    then a 'J' {"type":"snapshot","modes":{"1049":bool,…},"cols","rows",
 //	    "offset":O,"end":E,"sizes":[{offset,cols,rows}],"prefix":P,"resume":bool,
 //	    "outputEndSupported":true}, then 'D' frames: when prefix > 0
@@ -113,6 +116,12 @@
 //	    The client sends 'D'
 //	    frames as input, {"type":"resize","cols","rows"} and, with flow,
 //	    {"type":"ack","n":bytes} for 'D' payload bytes it has processed.
+//	    Only with displaySupported may it send {"type":"display","display":Display}.
+//	    This control frame does not consume an input-origin or output credit.
+//	    Windows sharing a focus counter opt in with the same focusGroup.
+//	    Include its positive focusSeq on both display and resize. Advance it
+//	    on focus gain and on replacing a focused connection. Only that same
+//	    connection can reuse the number for further updates in this focus.
 //	    Before a 'D' frame the client may send
 //	    {"type":"input-origin","user":false} for a terminal-generated reply;
 //	    the next frame defaults back to user input.
@@ -233,6 +242,8 @@ type Info struct {
 	NotifyAt    time.Time `json:"notifyAt,omitzero"`
 	BellAt      time.Time `json:"bellAt,omitzero"`
 	LastCommand string    `json:"lastCommand,omitempty"`
+	// Only get needs a keyboard snapshot for plain terminal submits.
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 	// StartupTrust is this terminal's startup trust confirmation (FT50-03,
 	// BG128-03): TrustPending while a TrustSpec is watched, TrustConfirmed
 	// once the daemon itself wrote the Enter on the native screen (at
@@ -274,7 +285,8 @@ type CreateSpec struct {
 	Env         []string `json:"env,omitempty"`     // extra KEY=VALUE entries
 	Cols        int      `json:"cols"`
 	Rows        int      `json:"rows"`
-	Title       string   `json:"title,omitempty"` // 用户固定标题；设置后不再采用 OSC 自动标题
+	Display     *Display `json:"display,omitempty"` // initial viewer facts, before argv starts
+	Title       string   `json:"title,omitempty"`   // 用户固定标题；设置后不再采用 OSC 自动标题
 	// AutoTitle 替代 argv[0] 的文件名作为初始及清除手动名后的自动标题，
 	// 不固定标题。旧版 daemon 忽略此字段并沿用 argv[0]。
 	AutoTitle string `json:"autoTitle,omitempty"`
@@ -315,6 +327,9 @@ type Request struct {
 	Spec    *CreateSpec `json:"spec,omitempty"`
 	Data    []byte      `json:"data,omitempty"`
 	User    *bool       `json:"user,omitempty"` // input: ordinary user/model input; nil means true
+	// Delivery distinguishes Argo submissions from raw keys and terminal replies.
+	Delivery bool          `json:"delivery,omitempty"`
+	Keyboard KeyboardState `json:"keyboard,omitzero"`
 	// input-agent / attach-agent / detach-agent: distinct operations so older
 	// daemons refuse rather than ignoring these guards.
 	Run       string          `json:"run,omitempty"`
@@ -327,6 +342,9 @@ type Request struct {
 	Title  string    `json:"title,omitempty"`
 	Flow   bool      `json:"flow,omitempty"`  // attach: acknowledgement flow control
 	Since  *int64    `json:"since,omitempty"` // attach: resume after this stream offset
+
+	FocusGroup string `json:"focusGroup,omitempty"` // attach: windows sharing a focus counter
+
 	// kill-verified: the resource snapshot's exact shell incarnation. An
 	// older ptyd rejects the unknown op instead of ignoring this guard.
 	PID       int    `json:"pid,omitempty"`
@@ -345,6 +363,9 @@ type Request struct {
 
 // Response answers a request.
 type Response struct {
+	DisplaySupported bool `json:"displaySupported,omitempty"` // attach capability
+	KeyboardGuard    bool `json:"keyboardGuard,omitempty"`    // hello capability
+
 	AwaitViewer bool             `json:"awaitViewer,omitempty"` // hello capability
 	DocEvents   bool             `json:"docEvents,omitempty"`   // hello capability: supports daemon-wide event stream
 	Allowed     bool             `json:"allowed,omitempty"`
@@ -390,6 +411,9 @@ type Event struct {
 	Rows    int          `json:"rows,omitempty"`
 	N       int          `json:"n,omitempty"` // ack
 
+	Display  *Display `json:"display,omitempty"`  // live viewer facts
+	FocusSeq uint64   `json:"focusSeq,omitempty"` // inbound display and resize
+
 	// snapshot and gap
 	Modes   map[string]bool `json:"modes,omitempty"`
 	Offset  int64           `json:"offset,omitempty"`
@@ -401,6 +425,7 @@ type Event struct {
 	Blocks  []Block         `json:"blocks,omitempty"` // snapshot: the command blocks still buffered
 
 	OutputEndSupported bool   `json:"outputEndSupported,omitempty"` // snapshot capability, not completion
+	DisplaySupported   bool   `json:"-"` // filled from the negotiated attach response
 	Reason             string `json:"reason,omitempty"`             // output-error: aborted, read-failed, history-unavailable
 
 	Block *Block `json:"block,omitempty"` // block

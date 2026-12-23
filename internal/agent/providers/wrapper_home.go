@@ -79,6 +79,11 @@ func usageScriptHome(script []byte, key, home string, getenv func(string) string
 	for _, raw := range strings.Split(string(script), "\n") {
 		line := strings.TrimSpace(raw)
 		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		// A script that sets HOME no longer expands in the daemon's
+		// environment. Leave it uncovered unless native_home is declared.
+		if strings.HasPrefix(line, "HOME=") {
+			return "", false
+		}
 		if !strings.HasPrefix(line, key+"=") {
 			continue
 		}
@@ -88,7 +93,8 @@ func usageScriptHome(script []byte, key, home string, getenv func(string) string
 	if !found || !ok || !filepath.IsAbs(value) {
 		return "", false
 	}
-	return filepath.Clean(value), true
+	// Preserve symlink/.. until the home is resolved on the filesystem.
+	return value, true
 }
 
 func usageExpandScriptValue(v, home string, getenv func(string) string) (string, bool) {
@@ -112,7 +118,7 @@ func usageExpandScriptValue(v, home string, getenv func(string) string) (string,
 		}
 	}
 	if !quoted && (v == "~" || strings.HasPrefix(v, "~/")) {
-		v = home + v[1:]
+		v = "${HOME}" + v[1:]
 	}
 	return usageExpandVars(v, home, getenv)
 }
@@ -134,6 +140,9 @@ func usageExpandVars(v, home string, getenv func(string) string) (string, bool) 
 			name, def, hasDef := strings.Cut(body, ":-")
 			switch {
 			case name == "HOME" && !hasDef:
+				if home == "" {
+					return "", false
+				}
 				b.WriteString(home)
 			case hasDef && usageValidName(name):
 				if got := getenv(name); got != "" {
@@ -150,6 +159,9 @@ func usageExpandVars(v, home string, getenv func(string) string) (string, bool) 
 			}
 			i = end + 1
 		case strings.HasPrefix(v[i:], "$HOME") && (i+5 == len(v) || !usageNameByte(v[i+5])):
+			if home == "" {
+				return "", false
+			}
 			b.WriteString(home)
 			i += 5
 		case v[i] == '$':

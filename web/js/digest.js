@@ -3,10 +3,12 @@
 // derives states from prompts or outputs.
 import { h, icon, bus, store, asset, ensureStylesheet } from './util.js';
 import { whenText } from './time-text.js';
-import { apiFor, api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
+import { storageSlot } from './host-storage.js';
 import { hasCap, CAP } from './caps.js';
 import { modal, toast, toastError, promptDialog } from './ui.js';
+import { writeClipboard } from './clipboard.js';
 import { register } from './commands.js';
 import { formatTokens } from './usage.js';
 import { statusText } from './status-words.js';
@@ -14,12 +16,12 @@ import { ledgerStatusLabel } from './ledger-model.js';
 import { formatCost } from './usagestats-model.js';
 import { showError } from './error-detail.js';
 import { digestRange, pageZone, zoneList, dateIn } from './tz.js';
-import { rowTarget, requirementTarget, markdownWithout, unfinishedCount, hintDue, markHint, lastHint, hintRange, recheckDue, rowName, notedRows, outgoing, effectCounts } from './digest-model.js';
-import { readNotes as readStored, noteList } from './self-notes-model.js';
+import { HINT_KEY, rowTarget, requirementTarget, markdownWithout, unfinishedCount, hintDue, markHint, lastHint, hintRange, recheckDue, rowName, notedRows, outgoing, effectCounts } from './digest-model.js';
+import { NOTES_KEY, readNotes as readStored, noteList } from './self-notes-model.js';
 import { answerable, openAnswer } from './agent-answer.js';
 import { app } from './state.js';
 
-const readNotes = () => readStored(store); // FT44-04 notes (page user state)
+const readNotes = (hostID = activeHostID()) => readStored(store, storageSlot(NOTES_KEY, hostID)); // FT44-04 notes (per-host user state)
 
 const RANGES = [
   ['today', '今天'],
@@ -56,9 +58,11 @@ function stateTag(state) {
 // WF-19: an Agent/task row opens what it describes; main.js owns the jump
 // (digest-open). The dialog closes first so the target is visible.
 let closeDialog = () => {};
+let dialogHostID = '';
 function linkRow(row, target, label, ...children) {
   if (!target) return h('li.dg-row', ...children);
-  const open = () => { closeDialog(); bus.emit('digest-open', target); };
+  const hostID = dialogHostID || activeHostID();
+  const open = () => { closeDialog(); bus.emit('digest-open', { ...target, hostID }); };
   return h('li.dg-row.dg-link', {
     role: 'button', tabindex: '0', title: target.kind === 'task' ? '打开这个任务的过程' : '打开这个 Agent 的终端或会话',
     'aria-label': label, onclick: open,
@@ -70,11 +74,14 @@ function linkRow(row, target, label, ...children) {
 // back to the review for the next row. The row itself still jumps.
 function answerButton(a) {
   if (a.kind !== 'agent' || !answerable({ run: a.id, engine: a.engine })) return null;
+  const hostID = dialogHostID || activeHostID();
   const open = (e) => {
     e.stopPropagation();
-    const card = app.agents.get(a.id);
-    const info = card?.terminal ? app.terms.get(card.terminal) : null;
-    void openAnswer({ run: a.id, ws: a.workspaceId || '', terminal: card?.terminal || '', ctx: info?.context || '' });
+    const agents = typeof app.agents?.bound === 'function' ? app.agents.bound(hostID) : app.agents;
+    const terms = typeof app.terms?.bound === 'function' ? app.terms.bound(hostID) : app.terms;
+    const card = agents?.get?.(a.id);
+    const info = card?.terminal ? terms?.get?.(card.terminal) : null;
+    void openAnswer({ hostID, crossWorkspace: true, run: a.id, ws: a.workspaceId || '', terminal: card?.terminal || '', ctx: info?.context || '' });
   };
   return h('button.btn.sm.dg-answer', { type: 'button', title: '查看本轮回答（回顾不关闭，Esc 回到回顾）', 'aria-label': `看「${rowName(a)}」的本轮回答`,
     onclick: open, onkeydown: (e) => e.stopPropagation() }, '看回答');
@@ -272,8 +279,7 @@ function workspaceBlock(w, noted = new Set(), days = false) {
 // FT24-02 合入: per repository, what landed on its integration branch.
 // Subjects start ticked; unticking one drops its line from the copy.
 const MERGED_LABEL = (t) => t || '未分类';
-function mergedBlock(list, unticked, reload) {
-  const hostApi = apiFor(activeHostID());
+function mergedBlock(list, unticked, reload, hostApi = apiFor(activeHostID())) {
   if (!list?.length) return null;
   const repoBlock = (m) => {
     const branchBtn = h('button.btn.sm.dg-branch', {
@@ -362,7 +368,7 @@ function todoBlock(todos) {
 
 async function copyMarkdown(markdown) {
   try {
-    await navigator.clipboard.writeText(markdown);
+    await (typeof writeClipboard === 'function' ? writeClipboard(markdown) : navigator.clipboard.writeText(markdown));
     toast('已复制回顾 Markdown');
   } catch (e) {
     toastError('复制失败：', e);
@@ -389,9 +395,11 @@ function downloadMarkdown(markdown, from) {
 // hint opens it on 「昨天」.
 // custom ({from, to, label}, FT148-02) is the hint's own window, shown as a
 // fourth toolbar entry.
-export function openDigest({ range = 'today', custom = null } = {}) {
+export function openDigest({ range = 'today', custom = null, hostID = activeHostID() } = {}) {
   ensureStylesheet('digest', asset('/css/digest.css'));
-  const hostApi = apiFor(activeHostID());
+  const hostApi = apiFor(hostID);
+  dialogHostID = hostID;
+  let closed = false;
   let selected = range === 'custom' && custom ? 'custom' : RANGES.some(([id]) => id === range) ? range : 'today';
   let markdown = '';
   let report = null;
@@ -440,20 +448,20 @@ export function openDigest({ range = 'today', custom = null } = {}) {
       } else {
         if (!cachedZone) {
           const tz = (await hostApi.timezone()).timezone;
-          if (seq !== loadSeq) return;
+          if (seq !== loadSeq || closed || activeHostID() !== hostID) return;
           cachedZone = tz || '';
         }
         ({ from, to } = digestRange(selected, cachedZone));
       }
       const data = await hostApi.digest(from, to);
-      if (seq !== loadSeq) return; // a newer range/reload owns the dialog
+      if (seq !== loadSeq || closed || activeHostID() !== hostID) return; // a newer range/reload owns the dialog
       report = data;
       markdown = data.markdown || '';
       status.textContent = `${stamp(data.from)} – ${stamp(data.to)} · ${data.timezone || ''} · 状态为此刻的状态`;
       render(data);
       copy.disabled = download.disabled = !markdown;
     } catch (e) {
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq || closed || activeHostID() !== hostID) return;
       showError(status, e, '读取失败：');
       body.append(h('button.btn.sm', { type: 'button', onclick: load }, '重试'));
     }
@@ -464,7 +472,7 @@ export function openDigest({ range = 'today', custom = null } = {}) {
     const workspaces = data.workspaces || [];
     const merged = (data.merged || []).some((m) => m.total > 0);
     currency = data.usage?.currency || 'USD';
-    const noted = notedRows(data, readNotes());
+    const noted = notedRows(data, readNotes(hostID));
     if (!workspaces.length && !merged && !noted.length) {
       // FT32-05: an empty 今天 (the day has not started) offers the earlier ranges.
       body.append(h('div.dg-empty-state', h('p.dg-empty', '这段时间没有需要回顾的内容。'),
@@ -479,7 +487,7 @@ export function openDigest({ range = 'today', custom = null } = {}) {
     // A window longer than a day dates each command (Markdown does the same).
     const days = Date.parse(data.to) - Date.parse(data.from) > 86400000;
     for (const w of workspaces) body.append(workspaceBlock(w, inNotes, days));
-    const mergedEl = mergedBlock(data.merged, unticked, load);
+    const mergedEl = mergedBlock(data.merged, unticked, load, hostApi);
     if (mergedEl) body.append(mergedEl);
     body.append(usageBlock(data.usage));
     body.append(todoBlock(data.todos));
@@ -493,9 +501,10 @@ export function openDigest({ range = 'today', custom = null } = {}) {
 
   modal({
     title: '每日回顾',
-    body: h('div.dg-wrap', h('div.dg-head', toolbar, actions), status, body),
+    body: h('div.dg-wrap', { dataset: { draft: 'off' } }, h('div.dg-head', toolbar, actions), status, body),
     buttons: [{ label: '关闭', value: null }],
     init: (ctl) => { ctl.box.classList.add('dg-dialog'); closeDialog = () => ctl.close(null); },
+    onDispose: () => { closed = true; loadSeq++; },
   });
   load();
   return true;
@@ -508,44 +517,67 @@ export function openDigest({ range = 'today', custom = null } = {}) {
 // FT148-02: the window runs from the day the hint last ran (「周五以来」 on a
 // Monday) and the check runs again on the first present report of a new day,
 // so a page left open overnight still gets it.
-let hint = null; // { count, from, to, label } while the entry is shown
-const checked = { zone: '', day: '' };
-export async function checkDigestHint({ now = new Date(), storage } = {}) {
-  const hostApi = apiFor(activeHostID());
-  let zone, report;
-  try { zone = (await hostApi.timezone()).timezone; }
-  catch { return null; } // not marked: the next page opened today tries again
-  const day = dateIn(zone, now);
-  // The clock's own day: a test's injected now must not look like a new day.
-  Object.assign(checked, { zone, day: dateIn(zone) });
-  if (!hintDue(day, storage)) return null;
-  const range = hintRange(lastHint(storage), day);
-  if (!range) return null;
-  try { report = await hostApi.digest(range.from, range.to); }
-  catch { return null; }
-  markHint(day, storage);
-  const notes = readNotes();
-  const n = unfinishedCount(report, notes);
-  // FT44-04: the user's own notes show on the hint's hover, newest first.
-  hint = n > 0 ? { count: n, ...range, notes: noteList(notes).map((x) => `${x.kind === 'task' ? x.name : x.title || 'Agent'}：${x.text}`) } : null;
-  bus.emit('digest-hint');
-  return n;
+const hints = new Map(); // hostID -> { count, from, to, label, notes }
+const checkedByHost = new Map(); // hostID -> { zone, day }
+const checkingHosts = new Map(); // hostID -> Promise
+let bootChecked = false;
+export function checkDigestHint({ now = new Date(), storage } = {}) {
+  bootChecked = true;
+  const hostID = activeHostID();
+  if (checkingHosts.has(hostID)) return checkingHosts.get(hostID);
+  const run = (async () => {
+    const hostApi = apiFor(hostID);
+    const key = storageSlot(HINT_KEY, hostID);
+    let zone, report;
+    try { zone = (await hostApi.timezone()).timezone; }
+    catch { return null; } // not marked: the next page opened today tries again
+    if (activeHostID() !== hostID) return null;
+    const day = dateIn(zone, now);
+    const due = hintDue(day, storage, key);
+    const range = due ? hintRange(lastHint(storage, key), day) : null;
+    if (!due || !range) {
+      // The clock's own day: a test's injected now must not look like a new day.
+      checkedByHost.set(hostID, { zone, day: dateIn(zone) });
+      return null;
+    }
+    try { report = await hostApi.digest(range.from, range.to); }
+    catch { return null; }
+    if (activeHostID() !== hostID) return null;
+    checkedByHost.set(hostID, { zone, day: dateIn(zone) });
+    markHint(day, storage, key);
+    const notes = readNotes(hostID);
+    const n = unfinishedCount(report, notes);
+    // FT44-04: the user's own notes show on the hint's hover, newest first.
+    if (n > 0) hints.set(hostID, { count: n, ...range, notes: noteList(notes).map((x) => `${x.kind === 'task' ? x.name : x.title || 'Agent'}：${x.text}`) });
+    else hints.delete(hostID);
+    bus.emit('digest-hint');
+    return n;
+  })();
+  checkingHosts.set(hostID, run);
+  return run.finally(() => {
+    if (checkingHosts.get(hostID) === run) checkingHosts.delete(hostID);
+  });
 }
 // The boot check (5 s after ready) does the first one.
 export function recheckDigestHint(now = new Date()) {
-  return checked.zone && recheckDue(checked, now) ? checkDigestHint({ now }) : null;
+  if (!bootChecked) return null;
+  const checked = checkedByHost.get(activeHostID());
+  return recheckDue(checked, now) ? checkDigestHint({ now }) : null;
 }
-export function dismissDigestHint() { hint = null; bus.emit('digest-hint'); }
+export function dismissDigestHint(hostID = activeHostID()) { hints.delete(hostID); bus.emit('digest-hint'); }
 export function digestHintItem() {
+  const hostID = activeHostID();
+  const hint = hints.get(hostID) || null;
   if (!hint) return null;
   ensureStylesheet('digest', asset('/css/digest.css'));
   const text = `${hint.label} ${hint.count} 项没做完`;
   const custom = { from: hint.from, to: hint.to, label: hint.label };
   return h('span.sb-item.dg-hint', { dataset: { key: 'digest-hint' } },
     h('button.dg-hint-open', { type: 'button', title: [`打开每日回顾（${hint.label}）`, ...hint.notes].join('\n'), 'aria-label': `${text}，打开这段时间的回顾`,
-      onclick: () => { dismissDigestHint(); openDigest({ range: 'custom', custom }); } }, icon('clock'), `${text} · 看回顾`),
-    h('button.dg-hint-close', { type: 'button', title: '关闭提示（今天不再出现）', 'aria-label': '关闭「昨天没做完」提示', onclick: dismissDigestHint }, icon('x')));
+      onclick: () => { dismissDigestHint(hostID); openDigest({ range: 'custom', custom, hostID }); } }, icon('clock'), `${text} · 看回顾`),
+    h('button.dg-hint-close', { type: 'button', title: '关闭提示（今天不再出现）', 'aria-label': '关闭「昨天没做完」提示', onclick: () => dismissDigestHint(hostID) }, icon('x')));
 }
+bus.on('host', () => bus.emit('digest-hint'));
 
 register('dailyDigest', {
   title: '每日回顾…', run: () => openDigest(), icon: 'clock', category: '视图',
@@ -563,7 +595,8 @@ function panelVisible(el) {
 // digestSettings is the settings group under 通知外发.
 export function digestSettings() {
   ensureStylesheet('digest', asset('/css/digest.css'));
-  const hostApi = apiFor(activeHostID());
+  const hostID = activeHostID(), hostApi = apiFor(hostID);
+  const current = () => group.isConnected && activeHostID() === hostID;
   const enabled = h('input', { type: 'checkbox' });
   const time = h('input.text', { type: 'text', inputmode: 'numeric', value: '19:00', placeholder: '19:00', maxlength: '5', 'aria-label': '发送时间（按所选时区）', spellcheck: 'false' });
   const onlyContent = h('input', { type: 'checkbox' });
@@ -572,7 +605,7 @@ export function digestSettings() {
   // 时区: follow this page's zone (the Mac's) or pin one. It also decides
   // where usage statistics start a day.
   const here = pageZone();
-  const zone = h('select.text', { 'aria-label': '时区' },
+  const zone = h('select.text', { 'aria-label': '时区', disabled: true },
     h('option', { value: '' }, `跟随本地（${here || '未知'}）`),
     zoneList().map((z) => h('option', { value: z }, z)));
   const zoneNote = h('span.dg-kind');
@@ -581,30 +614,48 @@ export function digestSettings() {
     // Following this page needs no note; another page's zone or the host's does.
     zoneNote.textContent = info.source === 'manual' || info.timezone === here ? '' : info.source === 'page' ? `当前 ${info.timezone}` : `当前 ${info.timezone}（远程）`;
   }
-  zone.addEventListener('change', async () => {
-    err.textContent = '';
-    try {
-      renderZone(await hostApi.setTimezone(zone.value));
-      toast(zone.value ? `时区已设为 ${zone.value}` : '时区跟随本地');
-      load();
-    } catch (e) {
-      showError(err, e, '保存时区失败：');
-    }
-  });
   const targetsBox = h('div.dg-targets', h('span.dg-empty', '正在读取…'));
   const status = h('div.dg-last');
   const err = h('div.error-text', { role: 'alert' });
-  const save = h('button.btn.sm', { type: 'button' }, '保存');
+  const save = h('button.btn.sm', { type: 'button', disabled: true }, '保存');
   let targetList = [];
-  let loaded = false, loading = false, dirty = false, loadSeq = 0;
+  let loaded = false, loading = false, saving = false, savingZone = false, dirty = false, loadSeq = 0;
+  const syncControls = () => {
+    save.disabled = !loaded || loading || saving;
+    zone.disabled = !loaded || loading || savingZone;
+  };
+  zone.addEventListener('change', async () => {
+    if (!loaded || loading || savingZone) return;
+    const chosenZone = zone.value;
+    savingZone = true;
+    syncControls();
+    err.textContent = '';
+    try {
+      const info = await hostApi.setTimezone(chosenZone);
+      if (!current()) return;
+      renderZone(info);
+      toast(chosenZone ? `时区已设为 ${chosenZone}` : '时区跟随本地');
+      load();
+    } catch (e) {
+      if (current()) showError(err, e, '保存时区失败：');
+    } finally {
+      savingZone = false;
+      if (group.isConnected) syncControls();
+    }
+  });
 
   async function load() {
     const seq = ++loadSeq;
     loading = true;
     dirty = false;
+    err.textContent = '';
+    syncControls();
+    if (!loaded) {
+      targetsBox.replaceChildren(h('span.dg-empty', '正在读取…'));
+    }
     try {
       const [s, n, z] = await Promise.all([hostApi.digestSettings(), hostApi.notifyTargets(), hostApi.timezone()]);
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       loaded = true;
       renderZone(z);
       enabled.checked = !!s.enabled;
@@ -616,11 +667,16 @@ export function digestSettings() {
       renderStatus(s);
       err.textContent = '';
     } catch (e) {
-      if (seq !== loadSeq || !group.isConnected) return;
+      if (seq !== loadSeq || !current()) return;
       showError(err, e, '读取每日回顾设置失败：');
-      targetsBox.textContent = '';
+      if (!loaded) {
+        targetsBox.replaceChildren(h('button.btn.sm.dg-retry', { type: 'button', onclick: () => load() }, '重试'));
+      }
     } finally {
-      if (seq === loadSeq && group.isConnected) loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+        if (group.isConnected) syncControls();
+      }
     }
   }
 
@@ -649,17 +705,21 @@ export function digestSettings() {
   }
 
   save.addEventListener('click', async () => {
-    save.disabled = true;
+    if (!loaded || loading || saving) return;
+    saving = true;
+    syncControls();
     err.textContent = '';
     const targets = [...targetsBox.querySelectorAll('input[type=checkbox]')].filter((c) => c.checked).map((c) => c.value);
     try {
       const s = await hostApi.updateDigestSettings({ enabled: enabled.checked, time: time.value, targets, onlyWhenContent: onlyContent.checked, days: days.value });
+      if (!current()) return;
       renderStatus(s);
       toast('已保存每日回顾设置');
     } catch (e) {
-      showError(err, e, '保存失败：');
+      if (current()) showError(err, e, '保存失败：');
     } finally {
-      save.disabled = false;
+      saving = false;
+      if (group.isConnected) syncControls();
     }
   });
 

@@ -31,21 +31,23 @@ const (
 )
 
 type trustObserver struct {
-	done    atomic.Bool // fast-path once finished or closed: avoids acquiring mu in readLoop
-	mu      sync.Mutex
-	emu     *termvt.Emulator
-	term    *terminal
-	path    string
-	run     string
-	cols    int
-	rows    int
-	phase   trustPhase
-	reason  string
-	feedEnd int64 // outputEnd of the last chunk actually fed into emu
-	seenAt  time.Time
-	closed  bool
-	timer   *time.Timer // startup/focus/composer lifecycle
-	refusal *time.Timer // native TrustDialog refusal window
+	done     atomic.Bool // fast-path once finished or closed: avoids acquiring mu in readLoop
+	mu       sync.Mutex
+	slot     *screenEmuSlot
+	emu      *termvt.Emulator
+	term     *terminal
+	path     string
+	run      string
+	cols     int
+	rows     int
+	phase    trustPhase
+	reason   string
+	feedEnd  int64 // outputEnd of the last chunk actually fed into emu
+	seenAt   time.Time
+	closed   bool
+	timer    *time.Timer // startup/focus/composer lifecycle
+	timerGen uint64      // generation of the active lifecycle timer
+	refusal  *time.Timer // native TrustDialog refusal window
 }
 
 func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd string, cols, rows int) (*trustObserver, error) {
@@ -78,36 +80,62 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 	if len(agent) == 0 || json.Unmarshal(agent, &meta) != nil || meta.Run != spec.Run || meta.Engine != "claude" {
 		return nil, errors.New("startup trust agent metadata mismatch")
 	}
-	// Close InputPipe immediately and cap scrollback (via newScreenEmulator)
-	// so no drain goroutine is spawned and no unbounded scrollback accumulates.
-	emu := newScreenEmulator(cols, rows)
-	tr := &trustObserver{emu: emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1}
-	tr.timer = time.AfterFunc(trustStartupWindow, tr.timeout)
+	// Reuse screenEmuPool's VT emulator (which closes InputPipe immediately
+	// and caps scrollback) so managed Claude launches avoid allocating a fresh
+	// ~4.5 MiB emulator per launch.
+	slot := acquireScreenEmulator(cols, rows)
+	tr := &trustObserver{slot: slot, emu: slot.emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1}
+	tr.mu.Lock()
+	tr.armLocked(trustStartupWindow)
+	tr.mu.Unlock()
 	return tr, nil
 }
 
 func (t *trustObserver) timeout() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
+	t.timeoutLocked()
+}
+
+func (t *trustObserver) timeoutGen(gen uint64) {
+	t.mu.Lock()
+	if t.closed || t.timerGen != gen {
+		t.mu.Unlock()
 		return
 	}
+	t.timeoutLocked()
+}
+
+// timeoutLocked finishes the observer on lifecycle timeout; caller holds t.mu
+// and timeoutLocked releases it before returning the emulator slot to the pool.
+func (t *trustObserver) timeoutLocked() {
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	var slot *screenEmuSlot
 	switch t.phase {
 	case trustWaitFocus:
-		t.finishLocked(trustRejected, "native focus did not move after Down")
+		slot = t.finishLocked(trustRejected, "native focus did not move after Down")
 	case trustWaitComposer:
-		t.finishLocked(trustRejected, "composer did not appear after Enter")
+		slot = t.finishLocked(trustRejected, "composer did not appear after Enter")
 	default:
-		t.finishLocked(trustRejected, "native trust startup timed out")
+		slot = t.finishLocked(trustRejected, "native trust startup timed out")
 	}
-	log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+	reason := t.reason
+	t.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
+	log.Printf("ptyd: native trust not confirmed: %s", reason)
 }
 
 func (t *trustObserver) armLocked(d time.Duration) {
 	if t.timer != nil {
 		t.timer.Stop()
 	}
-	t.timer = time.AfterFunc(d, t.timeout)
+	t.timerGen++
+	gen := t.timerGen
+	t.timer = time.AfterFunc(d, func() {
+		t.timeoutGen(gen)
+	})
 }
 
 // native TrustDialog refuses input for 150ms after it opens. The dialog is
@@ -126,41 +154,48 @@ func (t *trustObserver) armRefusalLocked(d time.Duration) {
 
 func (t *trustObserver) refusalExpired() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed || t.term == nil || t.phase != trustWaitScreen || t.seenAt.IsZero() || t.feedEnd < 0 {
+		t.mu.Unlock()
 		return
 	}
 	if left := claudeTrustRefusalMs - time.Since(t.seenAt); left > 0 {
 		t.armRefusalLocked(left)
+		t.mu.Unlock()
 		return
 	}
-	t.evaluateLocked()
+	slot := t.evaluateLocked()
+	t.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
 }
 
-// resizeLocked is called while holding trust.mu and t.mu. A same-size resize
-// is idempotent. Before any key, a real geometry change invalidates the
-// current screen/feed boundary and waits for a real output chunk; after a key
-// it aborts the confirmation.
-func (t *trustObserver) resizeLocked(cols, rows int) {
-	if t.closed || t.emu == nil || (t.cols == cols && t.rows == rows) {
-		return
+// resizeLocked is called while holding trust.mu. A same-size resize is
+// idempotent. Before any key, a real geometry change invalidates the current
+// screen/feed boundary and waits for a real output chunk; after a key it aborts
+// the confirmation and returns any detached slot to release outside trust.mu.
+func (t *trustObserver) resizeLocked(cols, rows int) *screenEmuSlot {
+	if t.closed || t.slot == nil || t.emu == nil || (t.cols == cols && t.rows == rows) {
+		return nil
 	}
 	if t.phase == trustWaitScreen {
 		t.cols, t.rows = cols, rows
-		t.emu.Resize(max(cols, 1), max(rows, 1))
+		t.slot.resize(cols, rows)
 		t.feedEnd = -1
-		return
+		return nil
 	}
-	t.finishLocked(trustRejected, "terminal geometry changed after confirmation started")
+	slot := t.finishLocked(trustRejected, "terminal geometry changed after confirmation started")
 	log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+	return slot
 }
 
 func (t *trustObserver) stopTimersLocked() {
+	t.timerGen++
 	if t.timer != nil {
 		t.timer.Stop()
+		t.timer = nil
 	}
 	if t.refusal != nil {
 		t.refusal.Stop()
+		t.refusal = nil
 	}
 }
 
@@ -177,23 +212,30 @@ func (t *trustObserver) active() bool {
 
 func (t *trustObserver) close() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
 		return
 	}
 	t.closed = true
 	t.done.Store(true)
 	t.stopTimersLocked()
+	slot := t.slot
+	t.slot = nil
 	t.emu = nil
 	t.term = nil
+	t.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
 }
 
-func (t *trustObserver) finishLocked(phase trustPhase, reason string) {
+func (t *trustObserver) finishLocked(phase trustPhase, reason string) *screenEmuSlot {
 	t.phase, t.reason, t.closed = phase, reason, true
 	t.done.Store(true)
 	t.stopTimersLocked()
+	slot := t.slot
+	t.slot = nil
 	t.emu = nil
 	t.term = nil
+	return slot
 }
 
 // observe feeds the terminal output into the approved VT emulator. feedEnd is
@@ -203,63 +245,70 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed || t.emu == nil {
+		t.mu.Unlock()
 		return
 	}
 	if err := safeEmulatorWrite(t.emu, chunk); err != nil {
+		// Discard a failed/panicked emulator instead of returning it to the pool.
+		t.slot = nil
 		t.finishLocked(trustRejected, "vt write failed")
+		t.mu.Unlock()
 		log.Printf("ptyd: native trust observer stopped: %v", err)
 		return
 	}
 	t.feedEnd = outputEnd
-	t.evaluateLocked()
+	slot := t.evaluateLocked()
+	t.mu.Unlock()
+	releaseScreenEmulatorSlot(slot)
 }
 
-func (t *trustObserver) evaluateLocked() {
+func (t *trustObserver) evaluateLocked() *screenEmuSlot {
 	if t.feedEnd < 0 || t.term == nil || t.emu == nil {
-		return
+		return nil
 	}
 	match := claudeTrustMatchText(t.emu.String(), t.path)
 	switch t.phase {
 	case trustWaitScreen:
 		switch match.action {
 		case trustActionComposer:
-			t.finishLocked(trustAccepted, "")
+			return t.finishLocked(trustAccepted, "")
 		case trustActionDown:
 			if t.seenAt.IsZero() {
 				t.seenAt = time.Now()
 				t.armRefusalLocked(claudeTrustRefusalMs)
-				return
+				return nil
 			}
 			if left := claudeTrustRefusalMs - time.Since(t.seenAt); left > 0 {
 				t.armRefusalLocked(left)
-				return
+				return nil
 			}
 			if err := t.term.startupInput(1, []byte("\x1b[B"), t.path, t.run, t.feedEnd, t.cols, t.rows); err != nil {
-				t.finishLocked(trustRejected, err.Error())
+				slot := t.finishLocked(trustRejected, err.Error())
 				log.Printf("ptyd: native trust Down not sent: %v", err)
-				return
+				return slot
 			}
 			t.phase = trustWaitFocus
 			t.armLocked(trustFocusWait)
 			log.Printf("ptyd: native trust Down sent after native refusal window")
 		case trustActionEnter:
-			t.finishLocked(trustRejected, "cancel-first focus was not the first screen")
+			slot := t.finishLocked(trustRejected, "cancel-first focus was not the first screen")
 			log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+			return slot
 		case trustActionReject:
-			t.finishLocked(trustRejected, match.reason)
+			slot := t.finishLocked(trustRejected, match.reason)
 			log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+			return slot
 		}
 	case trustWaitFocus:
 		switch match.action {
 		case trustActionComposer:
-			t.finishLocked(trustAccepted, "composer appeared after Down")
+			return t.finishLocked(trustAccepted, "composer appeared after Down")
 		case trustActionEnter:
 			if err := t.term.startupInput(2, []byte("\r"), t.path, t.run, t.feedEnd, t.cols, t.rows); err != nil {
-				t.finishLocked(trustRejected, err.Error())
+				slot := t.finishLocked(trustRejected, err.Error())
 				log.Printf("ptyd: native trust Enter not sent: %v", err)
-				return
+				return slot
 			}
 			t.phase = trustWaitComposer
 			t.armLocked(trustAcceptWait)
@@ -267,17 +316,21 @@ func (t *trustObserver) evaluateLocked() {
 		case trustActionDown:
 			// The renderer may still show the old focus for a moment.
 		case trustActionReject:
-			t.finishLocked(trustRejected, match.reason)
+			slot := t.finishLocked(trustRejected, match.reason)
 			log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+			return slot
 		}
 	case trustWaitComposer:
 		switch match.action {
 		case trustActionComposer:
-			t.finishLocked(trustAccepted, "")
+			slot := t.finishLocked(trustAccepted, "")
 			log.Printf("ptyd: native Claude directory trust confirmed for %s", t.path)
+			return slot
 		case trustActionReject:
-			t.finishLocked(trustRejected, match.reason)
+			slot := t.finishLocked(trustRejected, match.reason)
 			log.Printf("ptyd: native trust not confirmed: %s", t.reason)
+			return slot
 		}
 	}
+	return nil
 }

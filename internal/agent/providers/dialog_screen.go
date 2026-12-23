@@ -41,9 +41,48 @@ func QuestionOnScreen(engine string, lines []string, items []model.AskItem) (Dia
 	return DialogPosition{}, false
 }
 
+// A single question has no tab bar. A highlighted menu may also be a
+// permission request, so match the question and its numbered choices.
+func claudeSingleQuestion(rows []string, item model.AskItem) bool {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if _, n, ok := parseClaudeMenuOption(strings.TrimSpace(rows[i])); !ok || n != 1 {
+			continue
+		}
+		end, ok := highlightedMenu(rows, i)
+		if !ok || len(item.Options) == 0 {
+			return false
+		}
+		want, text := squash(item.Text), ""
+		for j := i - 1; j >= 0 && len(text) < len(want); j-- {
+			text = squash(strings.TrimLeft(rows[j], " │┃")) + text
+		}
+		if want == "" || text != want {
+			return false
+		}
+		k := 0
+		for _, row := range rows[i:end] {
+			row = strings.TrimSpace(row)
+			if prefix := claudeMenuOption.FindString(row); prefix != "" {
+				if strings.TrimSpace(row[len(prefix):]) != item.Options[k] {
+					return false
+				}
+				k++
+				if k == len(item.Options) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
 func claudeQuestionOnScreen(rows []string, items []model.AskItem) (DialogPosition, bool) {
-	for i, row := range rows {
-		bar := strings.TrimSpace(row)
+	if len(items) == 1 {
+		return DialogPosition{}, claudeSingleQuestion(rows, items[0])
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		bar := strings.TrimSpace(rows[i])
 		if !strings.HasPrefix(bar, "←") || !strings.HasSuffix(bar, "→") || !strings.Contains(bar, "Submit") {
 			continue
 		}
@@ -60,13 +99,16 @@ func claudeQuestionOnScreen(rows []string, items []model.AskItem) (DialogPositio
 			return DialogPosition{}, false
 		}
 		var text strings.Builder
-		for _, line := range rows[i+1:] {
-			line = strings.TrimSpace(strings.TrimLeft(line, " │┃"))
+		for r, raw := range rows[i+1:] {
+			line := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
 			switch {
 			case line == "":
 				continue
-			case line == "Review your answers":
-				return DialogPosition{Review: true, Answered: answered}, true
+			case text.Len() == 0 && line == "Review your answers":
+				if claudeReviewOnScreen(rows[i+1+r+1:], items) {
+					return DialogPosition{Review: true, Answered: answered}, true
+				}
+				return DialogPosition{}, false
 			case choiceRow(line):
 				k, ok := onlyItem(items, text.String())
 				return DialogPosition{Index: k, Answered: answered}, ok
@@ -76,6 +118,134 @@ func claudeQuestionOnScreen(rows []string, items []model.AskItem) (DialogPositio
 		return DialogPosition{}, false
 	}
 	return DialogPosition{}, false
+}
+
+// claudeReviewOnScreen verifies that the rows below "Review your answers" show
+// an active Claude Review confirmation dialog for items rather than stale
+// scrollback overwritten by later output, a prompt, or a permission dialog:
+//  1. There must be an active highlightedMenu whose first option is "1. Submit answers".
+//  2. Only blank or dialog-footer rows may appear below that Submit menu (no
+//     other highlighted menu, box border, transcript bullet, or prompt row).
+//  3. Any "● <question>" summary bullets above the Submit menu must each match
+//     one of items (spacing and wrapping ignored).
+func claudeReviewOnScreen(rest []string, items []model.AskItem) bool {
+	menuEnd := -1
+	var bullets []string
+	var bullet strings.Builder
+	inBullet := false
+	flushBullet := func() {
+		if inBullet {
+			bullets = append(bullets, bullet.String())
+			bullet.Reset()
+			inBullet = false
+		}
+	}
+	for j := 0; j < len(rest); j++ {
+		raw := rest[j]
+		if end, ok := highlightedMenu(rest, j); ok {
+			flushBullet()
+			if !isClaudeSubmitAnswersMenu(rest[j:end]) {
+				return false
+			}
+			menuEnd = end
+			break
+		}
+		if isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedBorder(raw) || promptRow("❯", raw) {
+			return false
+		}
+		line := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
+		switch {
+		case line == "":
+			flushBullet()
+		case strings.HasPrefix(line, "● "):
+			flushBullet()
+			bullet.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "● ")))
+			inBullet = true
+		case line == "●":
+			flushBullet()
+			inBullet = true
+		case strings.HasPrefix(line, "→ ") || line == "→":
+			flushBullet()
+		case equalFoldASCII(line, "ready to submit your answers?"):
+			flushBullet()
+		case inBullet && isIndentedBoxRow(raw) && !choiceRow(line):
+			bullet.WriteString(line)
+		default:
+			flushBullet()
+		}
+	}
+	if menuEnd < 0 {
+		return false
+	}
+	for _, q := range bullets {
+		if !matchesAnyItem(items, q) {
+			return false
+		}
+	}
+	for k := menuEnd; k < len(rest); k++ {
+		raw := rest[k]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := highlightedMenu(rest, k); ok {
+			return false
+		}
+		if isBoxBorder(raw) || isTopBoxBorder(raw) || isDashedBorder(raw) ||
+			promptRow("❯", raw) || isSelectionChoiceRow(raw) ||
+			isClaudeTranscriptRow(raw, trimmed) || strings.HasPrefix(trimmed, "● ") ||
+			isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) {
+			return false
+		}
+		if !isClaudeReviewFooterRow(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+func isClaudeSubmitAnswersMenu(menu []string) bool {
+	if len(menu) < 2 {
+		return false
+	}
+	first := strings.TrimSpace(menu[0])
+	m := claudeMenuOption.FindStringSubmatch(first)
+	if m == nil || m[2] != "1" {
+		return false
+	}
+	label := strings.TrimSpace(first[len(m[0]):])
+	for k := 1; k < len(menu); k++ {
+		row := strings.TrimSpace(menu[k])
+		if claudeMenuOption.MatchString(row) {
+			break
+		}
+		if row != "" && strings.HasPrefix(menu[k], "     ") {
+			label += " " + row
+		}
+	}
+	return equalFoldASCII(label, "submit answers")
+}
+
+func isClaudeReviewFooterRow(row string) bool {
+	return hasDialogFooterText(row) ||
+		isModalOverlayHint(row) ||
+		containsFoldASCII(row, "enter to submit") ||
+		containsFoldASCII(row, "arrow keys to navigate") ||
+		containsFoldASCII(row, "↑/↓ to navigate") ||
+		containsFoldASCII(row, "←/→ to navigate")
+}
+
+func matchesAnyItem(items []model.AskItem, text string) bool {
+	want := squash(text)
+	if want == "" {
+		return false
+	}
+	for _, it := range items {
+		if squash(it.Text) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func codexQuestionOnScreen(rows []string, items []model.AskItem) (DialogPosition, bool) {

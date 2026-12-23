@@ -104,7 +104,7 @@ func TestTaskTranscriptGenerationAndCardMessages(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	meta := providers.TaskMeta{ID: "round", TaskID: "family", ProtocolVersion: 1, Run: "lead", Engine: "claude", CLI: "claude", Status: providers.TaskRunning, PID: os.Getpid(), Created: time.Now(), Attempts: 1, Coordination: &providers.TaskCoordination{Sequence: 2, Progress: &providers.TaskMessage{TaskFrame: providers.TaskFrame{Kind: "progress", Summary: "checking"}}, Messages: []providers.TaskMessage{{ID: "round:r1:2", Seq: 2, Source: providers.TaskSource{Retry: 1}, TaskFrame: providers.TaskFrame{Kind: "question", Summary: "needs input", Question: &providers.TaskQuestion{Text: "format?", Blocking: true}, Artifacts: []providers.TaskArtifact{{Path: "notes.md", Label: "<img onerror=alert(1)>"}}}}}}}
 	text := "new generation " + strings.Repeat("x", 300)
 	event, _ := json.Marshal(map[string]any{"type": "assistant", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}})
@@ -142,7 +142,7 @@ func TestTaskCardCarriesCheckAndCrosscheck(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	newEnv(t)
+	taskMetadataEnv(t)
 	code, done := 3, time.Now()
 	protocolTaskFixture(t, providers.TaskMeta{
 		ID: "chk", ProtocolVersion: 1, Engine: "claude", CLI: "claude", Status: providers.TaskDone, Created: done, Finished: &done,

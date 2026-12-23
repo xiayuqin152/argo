@@ -100,8 +100,49 @@ export function judge(rows, metric) {
 
 const fmt = (v) => (Math.abs(v) >= 1000 ? Math.round(v).toLocaleString('en-US') : Number(v.toFixed(2)).toString());
 
+// These are the durable outputs of the two synthetic CLI scripts. Count
+// only runs we actually launched. Unknown files, excess bytes in any one
+// run and all other state remain subject to the ordinary growth check.
+const runMetadata = new Set([
+  'manifest.json', 'kit.json', 'binding.json', 'runtime.json', 'review-base.json',
+  'statusline-settings.json', 'agent-env.json', 'fg-bin/claude', 'fg.sid', 'otel-token',
+  'observer/hooks/hooks.json', 'observer/.claude-plugin/plugin.json',
+]);
+
+export function measureState(files, runs, seconds, sessions) {
+  const sizes = new Map();
+  let total = 0, metadata = 0, events = 0, index = 0;
+  for (const [file, bytes] of files) {
+    total += bytes;
+    if (file === 'usage-stats.json') index = bytes;
+    const match = /^sessions\/([^/]+)\/(.+)$/.exec(file);
+    if (!match || !runs.has(match[1])) continue;
+    const [, id, name] = match;
+    if (name === 'events.jsonl') {
+      // One SessionStart, then four hooks per three seconds. The short
+      // fixture emits at most one extra hook. Actual lines are 300–340 B.
+      const count = runs.get(id) ? 1 + 4 * (1 + Math.floor(seconds / 3)) : 2;
+      events += Math.min(bytes, count * 384);
+    } else if (runMetadata.has(name)) {
+      sizes.set(id, (sizes.get(id) || 0) + bytes);
+    }
+  }
+  // ~6 KiB per run and ~350 B per synthetic transcript on disk. Never
+  // offset excess data for one run with unused space from a different one.
+  for (const bytes of sizes.values()) metadata += Math.min(bytes, 8192);
+  index = Math.min(index, (sessions + runs.size) * 512);
+  return { state_bytes: total, run_count: sizes.size, run_bytes: metadata, event_bytes: events,
+    index_bytes: index, state_other_bytes: total - metadata - events - index };
+}
+
 export function analyze(rows) {
-  return METRICS.map((m) => judge(rows, m));
+  return METRICS.map(m => {
+    if (m.key !== 'state_bytes' || !rows.some(r => r.state_other_bytes != null)) return judge(rows, m);
+    const result = judge(rows, { ...m, key: 'state_other_bytes', label: 'state excluding bounded history (bytes)' });
+    const peak = Math.max(...column(rows, 'state_bytes'));
+    result.note = [`目录总量峰值 ${fmt(peak)} B`, result.note].filter(Boolean).join('；');
+    return result;
+  });
 }
 
 export function growing(results) {

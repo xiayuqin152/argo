@@ -190,6 +190,85 @@ func TestCommandChangesExcludeOthersAndPulls(t *testing.T) {
 	}
 }
 
+func TestAgentCompareAfterMoveAndOtherRunExit(t *testing.T) {
+	repo := newRepo(t, filepath.Join(isolate(t), "repo"))
+	now := time.Now()
+	start, exit := now.Add(-time.Hour), now.Add(-time.Minute)
+	for _, id := range []string{"run-a", "run-b"} {
+		if err := store.Create(model.Manifest{Version: 1, ID: id, Created: start, CWD: repo}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	RecordAgentStart(t.Context(), "run-a", repo)
+	if err := store.Write("run-b", "runtime.json", model.Runtime{Started: start, Exited: &exit}); err != nil {
+		t.Fatal(err)
+	}
+	fakeSnapshots(t, map[string]model.Snapshot{
+		"run-a": {Agents: []model.Agent{{Started: start, Status: model.Active,
+			Changes: []model.Change{{Path: "draft.txt", Kind: "add", At: now}}}}},
+		"run-b": {Agents: []model.Agent{{Started: start, Status: model.Done, Seen: exit,
+			Changes: []model.Change{{Path: "README.md", At: exit.Add(-time.Minute)}}}}},
+	})
+	// The uncommitted edit survives run-b, even if touched after exit.
+	other := filepath.Join(repo, "README.md")
+	touch(t, other, "run-b\n", exit.Add(-time.Minute))
+	if err := os.Chtimes(other, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// A shell move leaves the old name in the edit record.
+	draft := filepath.Join(repo, "draft.txt")
+	touch(t, draft, "run-a\n", now)
+	if err := os.Rename(draft, filepath.Join(repo, "mine.txt")); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Resolve(t.Context(), repo, Spec{Kind: KindAgent, Run: "run-a"})
+	if err != nil || c.Inferred != InferredSnapshot || !slices.Equal(c.Paths, []string{"mine.txt"}) || !slices.Equal(c.Shell, c.Paths) || c.Unlisted != 1 {
+		t.Fatalf("base=%s paths=%v shell=%v unlisted=%d err=%v", c.Inferred, c.Paths, c.Shell, c.Unlisted, err)
+	}
+}
+
+func TestAgentFilesDoNotExpandADeletedFileIntoADirectory(t *testing.T) {
+	repo := newRepo(t, filepath.Join(isolate(t), "repo"))
+	run(t, repo, "mv", "src/app.go", "moved.go")
+	old := filepath.Join(repo, "README.md")
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	// The other run's copy looks like a rename of the deleted README.
+	write(t, filepath.Join(old, "copy"), "hello\n")
+	write(t, filepath.Join(old, "other"), "unrelated\n")
+	run(t, repo, "add", "-A")
+	c := Compare{Kind: KindAgent, Repo: repo, Base: "HEAD", Paths: []string{"README.md", "moved.go", "src/app.go"}}
+	files, totals, err := Files(t.Context(), c)
+	if err != nil || !slices.Equal(statusList(files), []string{"D README.md", "R moved.go"}) ||
+		files[1].OldPath != "src/app.go" || totals.Added != 0 || totals.Removed != 1 {
+		t.Fatalf("files=%+v totals=%+v err=%v", files, totals, err)
+	}
+}
+
+func TestCommandChangesRespectDirectoryBoundaries(t *testing.T) {
+	base := isolate(t)
+	repo := newRepo(t, filepath.Join(base, "repo"))
+	// The old tracked file is deleted. A different file reachable through
+	// the new link must not supply a modification time for that deletion.
+	run(t, repo, "rm", "-q", "src/app.go")
+	outside := filepath.Join(base, "outside")
+	write(t, filepath.Join(outside, "app.go"), "other\n")
+	if err := os.Symlink(outside, filepath.Join(repo, "src")); err != nil {
+		t.Fatal(err)
+	}
+	// Git lists a nested bare repository's metadata as untracked. A file
+	// named HEAD in an ordinary directory still belongs to this checkout.
+	run(t, repo, "init", "-q", "--bare", "nested.git")
+	write(t, filepath.Join(repo, "ordinary/HEAD"), "ordinary\n")
+	c := Compare{Kind: KindAgent, Repo: repo, Base: "HEAD"}
+	snap := model.Snapshot{Agents: []model.Agent{{Status: model.Active, Started: time.Now().Add(-time.Minute)}}}
+	err := commandChanges(t.Context(), &c, model.Manifest{CWD: repo}, model.Runtime{}, false, snap)
+	if err != nil || !slices.Equal(c.Shell, []string{"ordinary/HEAD", "src"}) {
+		t.Fatalf("shell=%v err=%v", c.Shell, err)
+	}
+}
+
 // cli_more 缺口 6: a run of another engine (gemini, opencode) has no native
 // records. Its own Agent review lists every file changed while it ran, except
 // those in a claude/codex run's busy time; it never hides a claude run's

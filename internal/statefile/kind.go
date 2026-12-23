@@ -436,21 +436,58 @@ func (k *Kind) LoadReadOnlyLimit(path string, limit int64) (Doc, int64, error) {
 	return read.loadLimit(path, limit, true)
 }
 
+// LoadReadOnlyRegular is a quiet metadata read that rejects links and
+// special files without imposing a new size limit on existing records.
+func (k *Kind) LoadReadOnlyRegular(path string) (Doc, error) {
+	read := *k
+	read.Lazy, read.InPlace = true, true
+	doc, _, err := read.loadRegular(path, 0, true)
+	return doc, err
+}
+
+// LoadReadOnlyFile applies LoadReadOnlyLimit to a file already opened and
+// checked by the caller. The caller owns f.
+func (k *Kind) LoadReadOnlyFile(f *os.File, limit int64) (Doc, error) {
+	if limit <= 0 {
+		return Doc{}, fmt.Errorf("invalid state read limit")
+	}
+	read := *k
+	read.Lazy, read.InPlace = true, true
+	if err := read.check(); err != nil {
+		return Doc{}, err
+	}
+	b, err := readLimited(f, limit)
+	return read.loaded(f.Name(), b, err, true)
+}
+
+func readLimited(f *os.File, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(b)) > limit {
+		err = fmt.Errorf("记录超过读取上限（%d 字节）", limit)
+	}
+	return b, err
+}
+
 func (k *Kind) loadLimit(path string, limit int64, quiet bool) (Doc, int64, error) {
 	if limit <= 0 {
 		return Doc{}, 0, fmt.Errorf("invalid state read limit")
 	}
+	return k.loadRegular(path, limit, quiet)
+}
+
+func (k *Kind) loadRegular(path string, limit int64, quiet bool) (Doc, int64, error) {
 	if err := k.check(); err != nil {
 		return Doc{}, 0, err
 	}
 	var b []byte
 	f, err := paths.OpenRegular(path, os.O_RDONLY, 0)
 	if err == nil {
-		b, err = io.ReadAll(io.LimitReader(f, limit+1))
-		f.Close()
-		if err == nil && int64(len(b)) > limit {
-			err = fmt.Errorf("记录超过读取上限（%d 字节）", limit)
+		if limit > 0 {
+			b, err = readLimited(f, limit)
+		} else {
+			b, err = io.ReadAll(f)
 		}
+		f.Close()
 	}
 	doc, err := k.loaded(path, b, err, quiet)
 	return doc, int64(len(b)), err

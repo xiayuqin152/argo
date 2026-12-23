@@ -120,7 +120,7 @@ export function herdrCoreSettings(opts = {}) {
       syncButtons();
       const msg = `更新失败：${errorLine(e)}`;
       setFeedback(msg, 'error');
-      toastError(e);
+      toastError('更新 herdr-core 失败：', e);
     }
   };
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Directory names Claude Code 2.1.289 itself reports: `claude purge --dry-run
@@ -122,6 +123,29 @@ func TestClaudeResumedInWorktreeResolvesOriginalProjectTranscript(t *testing.T) 
 	if s := Load(m); s.Source != realTranscript || !s.Observed {
 		t.Fatalf("Load source=%q observed=%v, want %q", s.Source, s.Observed, realTranscript)
 	}
+	if fork, err := ForkManifest(m); err != nil || fork.ForkSourceID != id || !SameSessionDir(fork.NativeHome, home) {
+		t.Fatalf("worktree fork lost the resumed transcript: source=%q home=%q err=%v", fork.ForkSourceID, fork.NativeHome, err)
+	}
+}
+
+func TestClaudeWorktreeFallbackStaysInBoundHome(t *testing.T) {
+	t.Parallel()
+	a, b := t.TempDir(), t.TempDir()
+	id := "c668592e-6f57-4c3b-8b8d-71daadd499f3"
+	path := func(home, project string) string {
+		return filepath.Join(home, "projects", project, id+".jsonl")
+	}
+	m := model.Manifest{CWD: "/worktree", Profile: model.Profile{Engine: "claude"}, RootSessionID: id, NativeHome: a, Transcript: path(a, "orig")}
+	writeLines(t, m.Transcript, claudePrompt("2026-11-01T10:00:00Z", "other copy"))
+	hook := Binding{SessionID: id, Transcript: path(b, ClaudeProjectPath(m.CWD))}
+	if got := claudeTranscript(m, hook); got != hook.Transcript {
+		t.Errorf("unwritten hook in B read another home: %q", got)
+	}
+	real := path(b, "orig")
+	writeLines(t, real, claudePrompt("2026-11-01T10:00:00Z", "right copy"))
+	if got := claudeTranscript(m, hook); got != real {
+		t.Errorf("worktree lookup left bound home: %q, want %q", got, real)
+	}
 }
 
 func TestClaudeTranscriptPathResolvesSymlinkedCWDDirectly(t *testing.T) {
@@ -147,5 +171,85 @@ func TestClaudeTranscriptPathResolvesSymlinkedCWDDirectly(t *testing.T) {
 	}
 	if got := ClaudeTranscriptPath(home, symlinkCWD, id); got != realTranscript {
 		t.Fatalf("ClaudeTranscriptPath(symlinkCWD) = %q, want %q", got, realTranscript)
+	}
+}
+
+func TestClaudeProjectDirHasFileSeesNewTranscriptImmediately(t *testing.T) {
+	home := t.TempDir()
+	subDir := filepath.Join(home, "projects", "cached-other-spelling")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		claudeTranscriptCache.mu.Lock()
+		delete(claudeTranscriptCache.projDirs, subDir)
+		delete(claudeTranscriptCache.projList, filepath.Join(home, "projects"))
+		claudeTranscriptCache.mu.Unlock()
+	})
+
+	existingFile := "existing-session.jsonl"
+	if err := os.WriteFile(filepath.Join(subDir, existingFile), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-30 * time.Second)
+	if err := os.Chtimes(subDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	newID := "44444444-5555-6666-7777-888888888888"
+	newFile := newID + ".jsonl"
+	if claudeProjectDirHasFile(subDir, newFile, now) {
+		t.Fatal("expected negative lookup before new transcript exists")
+	}
+	if !claudeProjectDirHasFile(subDir, existingFile, now) {
+		t.Fatal("expected cached positive lookup for existing transcript")
+	}
+	claudeTranscriptCache.mu.Lock()
+	_, cached := claudeTranscriptCache.projDirs[subDir]
+	claudeTranscriptCache.mu.Unlock()
+	if !cached {
+		t.Fatal("expected >5s-old project subdir to populate projDirs cache")
+	}
+
+	// Create a new transcript right after the negative lookup (well under 2s),
+	// updating subDir's mtime to now.
+	newPath := filepath.Join(subDir, newFile)
+	if err := os.WriteFile(newPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	afterCreate := time.Now()
+	if !claudeProjectDirHasFile(subDir, newFile, afterCreate) {
+		t.Fatal("expected immediate positive discovery after new transcript creation in cached subdir")
+	}
+	if got := ClaudeTranscriptPath(home, "/workspace/other-cwd", newID); got != newPath {
+		t.Fatalf("ClaudeTranscriptPath after immediate creation = %q, want %q", got, newPath)
+	}
+
+	// Also verify modNano invalidation when subDir is modified and its mtime is >5s old.
+	laterFile := "55555555-6666-7777-8888-999999999999.jsonl"
+	if err := os.WriteFile(filepath.Join(subDir, laterFile), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	differentOldTime := time.Now().Add(-15 * time.Second)
+	if err := os.Chtimes(subDir, differentOldTime, differentOldTime); err != nil {
+		t.Fatal(err)
+	}
+	if !claudeProjectDirHasFile(subDir, laterFile, time.Now()) {
+		t.Fatal("expected modNano change on >5s-old subdir to refresh projDirs cache")
+	}
+
+	// Removing subDir must evict its stale cache entry and return false.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if claudeProjectDirHasFile(subDir, existingFile, time.Now()) {
+		t.Fatal("expected false after removing project subdir")
+	}
+	claudeTranscriptCache.mu.Lock()
+	_, stillCached := claudeTranscriptCache.projDirs[subDir]
+	claudeTranscriptCache.mu.Unlock()
+	if stillCached {
+		t.Fatal("expected removed project subdir to be evicted from projDirs cache")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
+	"loom/internal/sessions"
 )
 
 // FT121-01: an Agent at a workspace root that is no git repository but holds
@@ -252,6 +255,132 @@ func TestCompleteSessions(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(editedPath, 0600) })
 	if code, got := ref(edited); code != http.StatusOK || !strings.Contains(got["text"], "改过的文件：记录读不出") {
 		t.Fatalf("an unreadable record: %d %q", code, got["text"])
+	}
+}
+
+func TestCompleteSessionRefWorkspaceSources(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, home := newVaultBodyCacheServer(t)
+	home = paths.Canonical(home)
+	realDir := func() string { return paths.Canonical(t.TempDir()) }
+	alpha, beta, empty := realDir(), realDir(), realDir()
+	alias := filepath.Join(realDir(), "alpha-link")
+	if err := os.Symlink(alpha, alias); err != nil {
+		t.Fatal(err)
+	}
+	workspaceID := func(name, root string) string {
+		t.Helper()
+		_, ws, err := s.WS.CreateProject(name, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ws.Paths(), []string{root}) {
+			t.Fatalf("workspace roots: got %v, want [%s]", ws.Paths(), root)
+		}
+		return ws.ID
+	}
+	wsAlpha, wsBeta, wsEmpty := workspaceID("Alpha", alias), workspaceID("Beta", beta), workspaceID("Empty", empty)
+
+	const unique = "shared-id"
+	const ambiguous = "multiple-id"
+	otherAlphaHome, betaHome := realDir(), realDir()
+	s.sessions.AddHome("claude", filepath.Join(otherAlphaHome, ".claude"))
+	s.sessions.AddHome("claude", filepath.Join(betaHome, ".claude"))
+	alphaPath := writeClaudeSession(t, home, alpha, unique, "alpha prompt", "alpha")
+	betaPath := writeClaudeSession(t, betaHome, beta, unique, "beta prompt", "beta")
+	alphaFirst := writeClaudeSession(t, home, alpha, ambiguous, "alpha first prompt", "alpha-first")
+	alphaSecond := writeClaudeSession(t, otherAlphaHome, alpha, ambiguous, "alpha second prompt", "alpha-second")
+	betaOther := writeClaudeSession(t, betaHome, beta, ambiguous, "beta other prompt", "beta-other")
+
+	mux := http.NewServeMux()
+	s.registerQueue(mux)
+	get := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		return w
+	}
+	list := func(ws string, want map[string]string) map[string]string {
+		t.Helper()
+		w := get("/api/complete/sessions?ws=" + ws)
+		var rows []sessionCompletion
+		if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || w.Code != http.StatusOK || len(rows) != len(want) {
+			t.Fatalf("completion: status %d, body %s, decode %v", w.Code, w.Body, err)
+		}
+		sources := make(map[string]string, len(want))
+		for _, row := range rows {
+			if row.ID != want[row.Title] || row.Source == "" || sources[row.Title] != "" {
+				t.Fatalf("unexpected completion row: %+v", row)
+			}
+			sources[row.Title] = row.Source
+		}
+		return sources
+	}
+	alphaSources := list(wsAlpha, map[string]string{"alpha": unique, "alpha-first": ambiguous, "alpha-second": ambiguous})
+	betaSources := list(wsBeta, map[string]string{"beta": unique, "beta-other": ambiguous})
+	ref := func(ws, id, source string) *httptest.ResponseRecorder {
+		q := url.Values{"ws": {ws}, "engine": {"claude"}, "id": {id}}
+		if source != "" {
+			q.Set("source", source)
+		}
+		return get("/api/complete/session-ref?" + q.Encode())
+	}
+	for _, tc := range []struct {
+		name, ws, id, source, title, path string
+	}{
+		{"alpha implicit through alias", wsAlpha, unique, "", "alpha", alphaPath},
+		{"beta implicit", wsBeta, unique, "", "beta", betaPath},
+		{"alpha explicit through alias", wsAlpha, ambiguous, alphaSources["alpha-second"], "alpha-second", alphaSecond},
+		{"beta explicit", wsBeta, ambiguous, betaSources["beta-other"], "beta-other", betaOther},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := ref(tc.ws, tc.id, tc.source)
+			var got struct{ Title, Text string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.Title != tc.title || !strings.Contains(got.Text, "· 记录 "+tc.path+" ·") {
+				t.Fatalf("reference: status %d, body %s, decode %v", w.Code, w.Body, err)
+			}
+		})
+	}
+	t.Run("ambiguity contains only allowed sources", func(t *testing.T) {
+		w := ref(wsAlpha, ambiguous, "")
+		var got struct {
+			Code    string                  `json:"code"`
+			Sources []sessions.SourceChoice `json:"sources"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusConflict || got.Code != "session_ambiguous" || len(got.Sources) != 2 {
+			t.Fatalf("scoped ambiguity: status %d, body %s, decode %v", w.Code, w.Body, err)
+		}
+		want := map[string]struct{ path, home string }{
+			alphaSources["alpha-first"]:  {alphaFirst, filepath.Join(home, ".claude")},
+			alphaSources["alpha-second"]: {alphaSecond, filepath.Join(otherAlphaHome, ".claude")},
+		}
+		for _, c := range got.Sources {
+			expected := want[c.Source]
+			if c.ID != ambiguous || c.Engine != "claude" || c.Transcript != expected.path || c.Home != expected.home {
+				t.Fatalf("unexpected ambiguity candidate: %+v", c)
+			}
+			delete(want, c.Source)
+		}
+		if strings.Contains(w.Body.String(), betaHome) || strings.Contains(w.Body.String(), betaSources["beta-other"]) {
+			t.Fatalf("foreign source in ambiguity response: %s", w.Body)
+		}
+	})
+	for _, tc := range []struct {
+		name, ws, id, source, code string
+		status                     int
+	}{
+		{"foreign explicit", wsAlpha, unique, betaSources["beta"], "", http.StatusNotFound},
+		{"no candidates in workspace", wsEmpty, ambiguous, "", "", http.StatusNotFound},
+		{"stale explicit", wsAlpha, unique, "stale-source", "session_source_changed", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := ref(tc.ws, tc.id, tc.source)
+			var got struct{ Code string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != tc.status || tc.code != "" && got.Code != tc.code || strings.Contains(w.Body.String(), `"sources"`) || strings.Contains(w.Body.String(), betaHome) {
+				t.Fatalf("refusal: status %d, body %s", w.Code, w.Body)
+			}
+		})
 	}
 }
 

@@ -91,16 +91,16 @@ func (b *Bus) terminalDiagnostics(ctx context.Context, req control.Request) (any
 	if err != nil {
 		return nil, err
 	}
-	if ws == "" || b.TerminalWS == nil {
+	if ws == "" || !b.hasTerminalWS() {
 		return nil, failed("拒绝访问：诊断需要调用方工作区")
 	}
 	if req.Terminal != "" {
-		own, err := b.TerminalWS(req.Terminal)
+		own, err := b.terminalWS(req.Terminal, ws)
 		if err != nil || own != ws {
 			return nil, failed("拒绝访问：调用方工作区不一致")
 		}
 	}
-	target, err := b.TerminalWS(p.ID)
+	target, err := b.terminalWS(p.ID, ws)
 	if err != nil || target != ws {
 		return nil, failed("拒绝访问：终端不存在或不在调用方工作区")
 	}

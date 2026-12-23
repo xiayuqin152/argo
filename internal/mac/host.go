@@ -11,18 +11,40 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/sync/semaphore"
 
 	"loom/internal/channel"
 	"loom/internal/control"
 )
 
+type callbackKind int
+
+const (
+	cbBarrier callbackKind = iota
+	cbHostConnected
+	cbHostDisconnected
+	cbChannelStats
+	cbRevokeChannels
+)
+
+type hostCallback struct {
+	kind      callbackKind
+	hs        *host
+	stats     []channel.Stats
+	phoneOnly bool
+	done      chan struct{}
+}
+
 // host is one connection of the Mac app.
 type host struct {
-	conn     *websocket.Conn
-	wmu      sync.Mutex
-	pending  map[int64]*pendingCall // guarded by Hub.mu
-	done     chan struct{}
-	replaced bool // guarded by Hub.mu
+	conn             *websocket.Conn
+	wmu              *semaphore.Weighted
+	sentPhoneControl bool                   // guarded by wmu
+	sentActivity     map[int64]bool         // guarded by wmu
+	pending          map[int64]*pendingCall // guarded by Hub.mu
+	done             chan struct{}
+	replaced         bool   // guarded by Hub.mu
+	epoch            uint64 // guarded by Hub.mu
 }
 
 // hostRequest is loomd → host.
@@ -43,6 +65,14 @@ type pendingCall struct {
 	replies  chan hostReply
 	overflow chan struct{}
 	once     sync.Once
+	// A run can be waiting for the consumer or queued to send its ACK.
+	cancelOutput context.CancelFunc
+}
+
+func (p *pendingCall) interruptOutput() {
+	if p.cancelOutput != nil {
+		p.cancelOutput()
+	}
 }
 
 type hostReply struct {
@@ -62,8 +92,10 @@ type hostReply struct {
 var levelPattern = regexp.MustCompile(`^[A-Za-z0-9:._-]{0,32}$`)
 
 func (hs *host) send(ctx context.Context, v any) error {
-	hs.wmu.Lock()
-	defer hs.wmu.Unlock()
+	if err := hs.wmu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer hs.wmu.Release(1)
 	return hs.write(ctx, v)
 }
 
@@ -73,9 +105,8 @@ func (hs *host) write(ctx context.Context, v any) error {
 	if err != nil {
 		return err
 	}
-	// A request's cancellation is a protocol cancel frame, not a transport
-	// failure. coder/websocket closes the whole connection when its Write
-	// context is cancelled, affecting every other in-flight Mac operation.
+	// Once writing, finish the frame and cancel the request by ID.
+	// Canceling coder/websocket's Write would close the shared connection.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	return hs.conn.Write(ctx, websocket.MessageText, b)
@@ -105,23 +136,33 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxHostMessage)
-	hs := &host{conn: conn, pending: map[int64]*pendingCall{}, done: make(chan struct{})}
+	hs := &host{
+		conn:         conn,
+		wmu:          semaphore.NewWeighted(1),
+		sentActivity: map[int64]bool{},
+		pending:      map[int64]*pendingCall{},
+		done:         make(chan struct{}),
+	}
 
 	// Reserve the first frame before publishing the host. Open/close requests
 	// may now target it, but their writes follow this authoritative snapshot.
-	hs.wmu.Lock()
+	_ = hs.wmu.Acquire(context.Background(), 1)
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		hs.wmu.Unlock()
+		hs.wmu.Release(1)
 		conn.Close(websocket.StatusGoingAway, "argo stopping")
 		return
 	}
 	old := h.host
+	h.hostEpoch++
+	hs.epoch = h.hostEpoch
 	h.host = hs
+	h.lastHost = hs
 	if old != nil {
 		old.replaced = true
 	}
+	h.publishLocked(hostEvent{Type: "host", Connected: true})
 	// Device operations already running are counted by the new host too
 	// (beginActivity/endActivity write behind this snapshot under wmu).
 	var running []inflightActivity
@@ -138,22 +179,27 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	for _, a := range running {
 		if err == nil {
 			err = hs.write(r.Context(), hostActivity{Type: "activity", ID: a.ID, Op: a.Op})
+			if err == nil {
+				hs.sentActivity[a.ID] = true
+			}
 		}
 	}
 	if phoneControl && err == nil {
 		err = hs.write(r.Context(), hostPhoneControl{Type: "phoneControl", Active: true})
+		if err == nil {
+			hs.sentPhoneControl = true
+		}
 	}
-	hs.wmu.Unlock()
+	hs.wmu.Release(1)
 	if old != nil {
 		go func() {
 			old.send(context.Background(), map[string]string{"type": "replaced"})
 			old.conn.Close(4000, "replaced")
 		}()
 	}
-	if h.opts.HostChanged != nil {
-		h.opts.HostChanged(true)
+	if err == nil {
+		h.notifyHostConnected(hs)
 	}
-	h.publish(hostEvent{Type: "host", Connected: true})
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -174,16 +220,214 @@ func (h *Hub) serveHost(w http.ResponseWriter, r *http.Request) {
 	current := h.host == hs
 	if current {
 		h.host = nil
+		h.publishLocked(hostEvent{Type: "host", Connected: false})
 	}
 	close(hs.done)
+	for _, p := range hs.pending {
+		p.interruptOutput()
+	}
 	h.mu.Unlock()
-	conn.Close(websocket.StatusNormalClosure, "")
 	if current {
-		if h.opts.HostChanged != nil {
+		h.notifyHostDisconnected()
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func (h *Hub) enqueueCallback(cb hostCallback) {
+	h.cbMu.Lock()
+	if h.cbClosed {
+		h.cbMu.Unlock()
+		if cb.done != nil {
+			close(cb.done)
+		}
+		return
+	}
+	switch cb.kind {
+	case cbChannelStats:
+		for i := len(h.cbQueue) - 1; i >= 0; i-- {
+			cur := h.cbQueue[i]
+			if cur.kind == cbBarrier || cur.kind == cbHostConnected || cur.kind == cbHostDisconnected || cur.hs != cb.hs {
+				break
+			}
+			if cur.kind == cbChannelStats {
+				copy(h.cbQueue[i:], h.cbQueue[i+1:])
+				h.cbQueue[len(h.cbQueue)-1] = hostCallback{}
+				h.cbQueue = h.cbQueue[:len(h.cbQueue)-1]
+				break
+			}
+		}
+		h.cbQueue = append(h.cbQueue, cb)
+	case cbRevokeChannels:
+		merged := false
+		for i := len(h.cbQueue) - 1; i >= 0; i-- {
+			cur := h.cbQueue[i]
+			if cur.kind == cbBarrier || cur.kind == cbHostConnected || cur.kind == cbHostDisconnected || cur.hs != cb.hs {
+				break
+			}
+			if cur.kind == cbRevokeChannels {
+				h.cbQueue[i].phoneOnly = h.cbQueue[i].phoneOnly && cb.phoneOnly
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			h.cbQueue = append(h.cbQueue, cb)
+		}
+	default:
+		h.cbQueue = append(h.cbQueue, cb)
+	}
+	if !h.cbRunning {
+		h.cbRunning = true
+		h.cbDone = make(chan struct{})
+		go h.drainCallbacks()
+	}
+	h.cbMu.Unlock()
+}
+
+func (h *Hub) waitCallbacks() {
+	h.cbMu.Lock()
+	if h.cbClosed || !h.cbRunning {
+		h.cbMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	h.cbQueue = append(h.cbQueue, hostCallback{kind: cbBarrier, done: done})
+	h.cbMu.Unlock()
+	<-done
+}
+
+func (h *Hub) drainCallbacks() {
+	for {
+		h.cbMu.Lock()
+		if len(h.cbQueue) == 0 {
+			h.cbRunning = false
+			done := h.cbDone
+			h.cbDone = nil
+			h.cbMu.Unlock()
+			close(done)
+			return
+		}
+		cb := h.cbQueue[0]
+		h.cbQueue[0] = hostCallback{}
+		h.cbQueue = h.cbQueue[1:]
+		if len(h.cbQueue) == 0 {
+			h.cbQueue = nil
+		}
+		closed := h.cbClosed
+		h.cbMu.Unlock()
+		if !closed {
+			h.runCallback(cb)
+		}
+		if cb.done != nil {
+			close(cb.done)
+		}
+	}
+}
+
+func (h *Hub) runCallback(cb hostCallback) {
+	switch cb.kind {
+	case cbHostConnected:
+		h.mu.Lock()
+		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
+		h.mu.Unlock()
+		if mine && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
+			h.opts.HostChanged(true)
+		}
+	case cbHostDisconnected:
+		h.mu.Lock()
+		disconnected := !h.closed && h.host == nil
+		h.mu.Unlock()
+		if disconnected && h.opts.HostChanged != nil {
+			h.cbActiveEpoch.Store(0)
 			h.opts.HostChanged(false)
 		}
-		h.publish(hostEvent{Type: "host", Connected: false})
+	case cbChannelStats:
+		h.mu.Lock()
+		mine := !h.closed && h.host == cb.hs
+		epoch := cb.hs.epoch
+		h.mu.Unlock()
+		if mine && h.opts.ChannelStats != nil {
+			h.cbActiveEpoch.Store(epoch)
+			defer h.cbActiveEpoch.Store(0)
+			h.opts.ChannelStats(cb.stats)
+		}
+	case cbRevokeChannels:
+		h.mu.Lock()
+		valid := !h.closed && (h.host == cb.hs || (h.host == nil && h.lastHost == cb.hs))
+		h.mu.Unlock()
+		if valid && h.opts.RevokeChannels != nil {
+			h.opts.RevokeChannels(cb.phoneOnly)
+		}
 	}
+}
+
+func (h *Hub) closeCallbacks() {
+	h.cbMu.Lock()
+	h.cbClosed = true
+	dropped := h.cbQueue
+	h.cbQueue = nil
+	done := h.cbDone
+	h.cbMu.Unlock()
+	for _, cb := range dropped {
+		if cb.done != nil {
+			close(cb.done)
+		}
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (h *Hub) notifyHostConnected(hs *host) {
+	if h.opts.HostChanged == nil {
+		return
+	}
+	h.mu.Lock()
+	mine := !h.closed && h.host == hs
+	h.mu.Unlock()
+	if !mine {
+		return
+	}
+	h.enqueueCallback(hostCallback{kind: cbHostConnected, hs: hs})
+}
+
+func (h *Hub) notifyHostDisconnected() {
+	if h.opts.HostChanged == nil {
+		h.waitCallbacks()
+		return
+	}
+	done := make(chan struct{})
+	h.enqueueCallback(hostCallback{kind: cbHostDisconnected, done: done})
+	<-done
+}
+
+func (h *Hub) notifyChannelStats(hs *host, stats []channel.Stats) {
+	if h.opts.ChannelStats == nil {
+		return
+	}
+	h.mu.Lock()
+	mine := !h.closed && h.host == hs
+	h.mu.Unlock()
+	if !mine {
+		return
+	}
+	h.enqueueCallback(hostCallback{kind: cbChannelStats, hs: hs, stats: stats})
+}
+
+func (h *Hub) notifyRevokeChannels(hs *host, phoneOnly bool) {
+	if h.opts.RevokeChannels == nil {
+		return
+	}
+	h.mu.Lock()
+	mine := !h.closed && h.host == hs
+	h.mu.Unlock()
+	if !mine {
+		return
+	}
+	h.enqueueCallback(hostCallback{kind: cbRevokeChannels, hs: hs, phoneOnly: phoneOnly})
 }
 
 // ping notices a host that went away without closing (a sleeping Mac).
@@ -222,44 +466,52 @@ func (h *Hub) receive(hs *host, m hostMessage, raw []byte) {
 		if pending != nil {
 			select {
 			case pending.replies <- m.hostReply:
+				if !m.output && (m.Error != "" || m.Code != "") {
+					pending.interruptOutput()
+				}
 			default:
 				pending.once.Do(func() { close(pending.overflow) })
+				pending.interruptOutput()
 			}
 		}
 	case "channel-stats":
-		h.mu.Lock()
-		mine := h.host == hs
-		h.mu.Unlock()
-		if mine && len(raw) <= maxEvent && h.opts.ChannelStats != nil {
+		if len(raw) <= maxEvent && h.opts.ChannelStats != nil {
 			var event struct{ Channels []channel.Stats }
 			if json.Unmarshal(raw, &event) == nil && len(event.Channels) <= 32 {
-				h.opts.ChannelStats(event.Channels)
+				h.notifyChannelStats(hs, event.Channels)
 			}
 		}
 	case "macActivity", "status", "channels-revoked":
 		// The Mac's own state changes (switch on/off, a foreground takeover
 		// starting or ending) go to the pages unchanged.
-		h.mu.Lock()
-		mine := h.host == hs
-		h.mu.Unlock()
-		if mine && len(raw) <= maxEvent {
-			if h.opts.RevokeChannels != nil {
-				var event struct {
-					Type  string
-					Scope string
-					State struct{ Enabled *bool }
-				}
-				if json.Unmarshal(raw, &event) == nil && (event.Type == "channels-revoked" || (event.Type == "status" && event.State.Enabled != nil && !*event.State.Enabled)) {
-					h.opts.RevokeChannels(event.Scope == "phone")
-				}
+		if len(raw) > maxEvent {
+			return
+		}
+		var revoke, phoneOnly bool
+		if h.opts.RevokeChannels != nil && (m.Type == "channels-revoked" || m.Type == "status") {
+			var event struct {
+				Type  string
+				Scope string
+				State struct{ Enabled *bool }
 			}
-			h.send(append([]byte(nil), raw...))
+			if json.Unmarshal(raw, &event) == nil && (event.Type == "channels-revoked" || (event.Type == "status" && event.State.Enabled != nil && !*event.State.Enabled)) {
+				revoke = true
+				phoneOnly = event.Type == "channels-revoked" && event.Scope == "phone"
+			}
+		}
+		if !h.sendFromHost(hs, raw) {
+			return
+		}
+		if revoke {
+			h.notifyRevokeChannels(hs, phoneOnly)
 		}
 	}
 }
 
 // call sends one request to the host and waits for its reply.
 func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller Caller, timeout time.Duration) (*Reply, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	h.mu.Lock()
 	hs := h.host
 	if hs == nil {
@@ -269,7 +521,10 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 	h.nextID++
 	id := h.nextID
 	pending := &pendingCall{replies: make(chan hostReply, 4), overflow: make(chan struct{})}
-	ch := pending.replies
+	outputCtx := ctx
+	if op == "run" {
+		outputCtx, pending.cancelOutput = context.WithCancel(ctx)
+	}
 	hs.pending[id] = pending
 	h.mu.Unlock()
 	defer func() {
@@ -278,12 +533,20 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		h.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	if args == nil {
 		args = map[string]any{}
 	}
+	cancelErr := func() error {
+		err := ctx.Err()
+		if err == context.DeadlineExceeded {
+			return failed("Mac 命令 %s 超时（%s）", op, timeout)
+		}
+		return err
+	}
 	if err := hs.send(ctx, hostRequest{ID: id, Op: op, Args: args, Caller: caller}); err != nil {
+		if err == ctx.Err() {
+			return nil, cancelErr() // never sent, so no cancel frame
+		}
 		return nil, &control.Error{Msg: "Mac 连接已断开，发送失败：" + err.Error(), Code: control.CodeDisconnected}
 	}
 	lastSeq := int64(0)
@@ -293,18 +556,32 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 		case <-pending.overflow:
 			cancelHost()
 			return nil, failed("Mac 工具输出超过接收窗口，已取消")
-		case rep := <-ch:
+		case rep := <-pending.replies:
 			if rep.output || rep.Stream != "" {
+				// Discard queued chunks after interruption. Their sequence can
+				// no longer advance and must not mask the terminal error.
+				if outputCtx.Err() != nil {
+					continue
+				}
 				if op != "run" || rep.Seq != lastSeq+1 || len(rep.Data) > 16<<10 || (rep.Stream != "stdout" && rep.Stream != "stderr") {
 					cancelHost()
 					return nil, failed("Mac 工具输出块或序号无效")
 				}
-				if err := control.Emit(ctx, rep.Stream, rep.Data); err != nil {
+				err := control.Emit(outputCtx, rep.Stream, rep.Data)
+				if outputCtx.Err() != nil {
+					// Read the queued host error, disconnect or cancellation
+					// instead of replacing it with the interrupted ACK wait.
+					continue
+				}
+				if err != nil {
 					cancelHost()
 					return nil, err
 				}
 				lastSeq = rep.Seq
-				if err := hs.send(ctx, map[string]any{"type": "run-ack", "id": id, "seq": lastSeq}); err != nil {
+				// As with Emit, an interrupted ACK leaves the terminal result
+				// or cancellation for the next iteration.
+				err = hs.send(outputCtx, map[string]any{"type": "run-ack", "id": id, "seq": lastSeq})
+				if err != nil && err != outputCtx.Err() {
 					return nil, disconnected()
 				}
 				continue
@@ -333,7 +610,7 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			if len(rep.Result) == 0 || string(rep.Result) == "null" {
 				rep.Result = json.RawMessage("{}")
 			}
-			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation}, nil
+			return &Reply{Result: rep.Result, Effect: rep.Effect, Escalation: rep.Escalation, hostEpoch: hs.epoch}, nil
 		case <-hs.done:
 			h.mu.Lock()
 			replaced := hs.replaced
@@ -344,11 +621,8 @@ func (h *Hub) call(ctx context.Context, op string, args map[string]any, caller C
 			return nil, &control.Error{Msg: "Mac 客户端在命令执行中断开了连接，请等待重连", Code: control.CodeDisconnected}
 		case <-ctx.Done():
 			// Tell the host to stop working on it (best effort).
-			go hs.send(context.Background(), map[string]any{"type": "cancel", "id": id})
-			if ctx.Err() == context.DeadlineExceeded {
-				return nil, failed("Mac 命令 %s 超时（%s）", op, timeout)
-			}
-			return nil, ctx.Err()
+			cancelHost()
+			return nil, cancelErr()
 		}
 	}
 }

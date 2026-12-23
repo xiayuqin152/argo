@@ -19,10 +19,102 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/control"
+	"loom/internal/paths"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/testisolate"
 )
+
+func TestShellAndFileProfileSelection(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	bin := t.TempDir()
+	exe := filepath.Join(bin, "claude")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(bin, "linked-cc")
+	if err := os.Symlink(exe, linked); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOM_CLI_PATH", bin)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	shell := filepath.Join(t.TempDir(), "shell")
+	writeExec(t, shell, "#!/bin/sh\necho \"alias claude='command claude'\"\necho \"alias linked-cc='command claude'\"\n")
+	t.Setenv("SHELL", shell)
+	config, err := providers.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := paths.Canonical(t.TempDir())
+	write(t, config, `{"profiles":[
+		{"name":"Shell","engine":"claude","command":"claude","alias":true,"native_home":"`+home+`"},
+		{"name":"File","engine":"claude","command":"claude"}]}`)
+	providers.RescanCLIs()
+	for _, tc := range []struct {
+		alias     bool
+		name, cli string
+	}{{true, "Shell", "claude"}, {false, "File", exe}} {
+		p, cli, reason := resolveAutoManageProfile("claude", bin, true, bin, tc.alias)
+		if reason != "" || p.Name != tc.name || cli != tc.cli || p.Alias != tc.alias {
+			t.Errorf("promote alias=%v: %+v %q %q", tc.alias, p, cli, reason)
+		}
+	}
+	for _, name := range []string{"claude", "File", "Shell"} {
+		first, err := findProfile(name)
+		bg, bgErr := backgroundProfile(name)
+		if err != nil || bgErr != nil || first.Name == "" || first.Name != bg.Name || first.Alias != (name == "Shell") {
+			t.Errorf("launch/background profile %q: %+v %v, %+v %v", name, first, err, bg, bgErr)
+		}
+	}
+	p := model.Profile{Engine: "claude", NativeHome: home}
+	hint := paths.Canonical(t.TempDir())
+	if got := resolveAutoManageHome(p, map[string]string{"CLAUDE_CONFIG_DIR": hint}); got != home {
+		t.Errorf("terminal hint overrode declared home: %q", got)
+	}
+	p.NativeHome = ""
+	if got := resolveAutoManageHome(p, map[string]string{"CLAUDE_CONFIG_DIR": hint}); got != hint {
+		t.Errorf("undeclared home lost terminal hint: %q", got)
+	}
+	child := filepath.Join(hint, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(bin, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveAutoManageHome(p, map[string]string{"CLAUDE_CONFIG_DIR": link + "/.."}); got != hint {
+		t.Errorf("terminal home through symlink parent = %q, want %q", got, hint)
+	}
+	profiles, err := providers.Profiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := providers.ManualSession{Engine: "claude", CWD: bin}
+	for _, word := range []string{exe, linked, "./claude"} {
+		got, err := typedProfile(bound.StartupCommand(word+" --resume"), bound, profiles, nil)
+		if err != nil || got == nil || got.Name != "File" {
+			t.Errorf("explicit CLI path %q selected %+v instead of File: %v", word, got, err)
+		}
+	}
+	if p, cli, reason := resolveAutoManageProfile("linked-cc", bin, true, bin, false); reason != "" || p.Name != "File" || cli != linked || p.Path != linked {
+		t.Errorf("linked command lost its file profile: %+v %q %q", p, cli, reason)
+	}
+	writeExec(t, filepath.Join(hint, "linked-cc"), "#!/bin/sh\nexit 1\n")
+	if _, _, reason := resolveAutoManageProfile("linked-cc", hint, true, bin, false); reason != "unknown_command" {
+		t.Errorf("a different file inherited the link's profile: %q", reason)
+	}
+	want := filepath.Join(hint, "claude")
+	writeExec(t, want, "#!/bin/sh\nexit 0\n")
+	for _, path := range []string{link + "/..", "link/.."} {
+		if got := providers.ExecutableInPath("claude", path, bin); got != want {
+			t.Errorf("terminal PATH %q selected %q, want %q", path, got, want)
+		}
+	}
+}
 
 func TestAutoManageSettingsHTTP(t *testing.T) {
 	if isolate(t) {
@@ -363,7 +455,7 @@ func TestAutoManageRegressionsK01K02K05K08K10(t *testing.T) {
 		}
 	}
 
-	// K08: resolveExecutableInPath handles relative and empty PATH entries against shellCWD,
+	// K08: providers.ExecutableInPath handles relative and empty PATH entries against shellCWD,
 	//      and resolveAutoManageProfile honors explicit empty PATH and updates prof.Path.
 	projDir := t.TempDir()
 	relBin := filepath.Join(projDir, "node_modules", ".bin")
@@ -374,10 +466,10 @@ func TestAutoManageRegressionsK01K02K05K08K10(t *testing.T) {
 	if err := os.WriteFile(relClaude, []byte("#!/bin/sh\nexec real --settings /tmp/w.json \"$@\"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveExecutableInPath("claude", "./node_modules/.bin", projDir); got != relClaude {
+	if got := providers.ExecutableInPath("claude", "./node_modules/.bin", projDir); got != relClaude {
 		t.Fatalf("relative PATH lookup = %q, want %q", got, relClaude)
 	}
-	if got := resolveExecutableInPath("claude", ":", relBin); got != relClaude {
+	if got := providers.ExecutableInPath("claude", ":", relBin); got != relClaude {
 		t.Fatalf("empty PATH entry lookup = %q, want %q", got, relClaude)
 	}
 	// Explicit empty PATH must NOT fall back to daemon PATH.
@@ -599,6 +691,9 @@ func TestAutoManageEndToEndWithControlGate(t *testing.T) {
 	if isolate(t) {
 		return
 	}
+	// A worker-exported task ID legitimately disables auto-manage; this fixture
+	// models a fresh interactive shell rather than a nested task.
+	t.Setenv("LOOM_TASK_ID", "")
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash required")
@@ -613,7 +708,7 @@ func TestAutoManageEndToEndWithControlGate(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	argoBin := filepath.Join(tmp, "argo")
-	build := exec.Command(goBin, "build", "-o", argoBin, "../../cmd/loomd")
+	build := exec.Command(goBin, "build", "-tags=argo_test_bin", "-o", argoBin, "../../cmd/loomd")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/loomd: %v\n%s", err, out)
 	}

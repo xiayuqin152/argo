@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -742,6 +743,7 @@ func TestUploadFirstClaimAfterEmptyDateSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer k.release()
 	if err := cleanUploads(k.root, now); err != nil {
 		t.Fatal(err)
 	}
@@ -932,5 +934,163 @@ func TestUploadLazyQueueScanAndSizeCache(t *testing.T) {
 	uploadSizeCache.Unlock()
 	if !invalidAfterClean {
 		t.Fatal("uploadSizeCache was not invalidated when cleanUploads removed a directory")
+	}
+}
+
+// A multipart upload keeps all of its earlier parts registered in liveUploadDirs
+// until the entire request finishes, so a concurrent upload triggering trimUploads
+// cannot evict Part 1 while Part 2 is still streaming.
+func TestUploadMultipartKeepsPartsLiveUntilRequestFinishes(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e, root := uploadEnv(t)
+	uploadCap = 1000
+	t.Cleanup(func() { uploadCap = 2 << 30 })
+
+	part1 := bytes.Repeat([]byte{'a'}, 400)
+	part2 := bytes.Repeat([]byte{'b'}, 400)
+	partB := bytes.Repeat([]byte{'c'}, 700)
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	part2Started := make(chan struct{})
+	releasePart2 := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockPart2 := func() { releaseOnce.Do(func() { close(releasePart2) }) }
+	writeErr := make(chan error, 1)
+
+	go func() {
+		defer pw.Close()
+		writePart := func(name string) (io.Writer, error) {
+			h := textproto.MIMEHeader{}
+			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, name))
+			h.Set("Content-Type", "application/octet-stream")
+			return mw.CreatePart(h)
+		}
+		w1, err := writePart("part1.bin")
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		if _, err := w1.Write(part1); err != nil {
+			writeErr <- err
+			return
+		}
+		w2, err := writePart("part2.bin")
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		// Write enough bytes of part 2 to pass bufio.Peek(16) inside put(),
+		// which can only happen after put() for part 1 has completely returned.
+		if _, err := w2.Write(part2[:32]); err != nil {
+			writeErr <- err
+			return
+		}
+		close(part2Started)
+		<-releasePart2
+		if _, err := w2.Write(part2[32:]); err != nil {
+			writeErr <- err
+			return
+		}
+		if err := mw.Close(); err != nil {
+			writeErr <- err
+			return
+		}
+		writeErr <- nil
+	}()
+
+	reqA := httptest.NewRequest(http.MethodPost, "/api/upload", pr)
+	reqA.Host = e.host
+	reqA.Header.Set("Content-Type", contentType)
+	bearer(reqA)
+	recA := httptest.NewRecorder()
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		e.s.Handler().ServeHTTP(recA, reqA)
+	}()
+	t.Cleanup(func() {
+		unblockPart2()
+		_ = pr.Close()
+		<-doneA
+	})
+
+	<-part2Started
+	// Wait until Part 1's directory has finished (.uploading removed) and Part 2's
+	// directory has been created (.uploading present), confirming Part 1's put()
+	// has returned while Request A is blocked mid-Part-2.
+	var part1Dir string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dirs := storedDirs(root)
+		var completed, inProgress string
+		for _, d := range dirs {
+			if _, err := os.Stat(filepath.Join(d, uploadInProgress)); os.IsNotExist(err) {
+				completed = d
+			} else if err == nil {
+				inProgress = d
+			}
+		}
+		if completed != "" && inProgress != "" {
+			part1Dir = completed
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Part 1 completed and Part 2 in-progress; dirs=%v", dirs)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Concurrent Request B exceeds uploadCap (400 + 32 + 700 > 1000) and invokes
+	// trimUploads. Because Part 1 stays registered in liveUploadDirs for the
+	// entire Request A, Part 1 must not be evicted mid-request.
+	recB := e.upload("/api/upload", []upFile{{name: "other.bin", ctype: "application/octet-stream", body: partB}}, bearer)
+	if recB.Code != http.StatusInsufficientStorage {
+		t.Fatalf("concurrent Request B status = %d, want 507 (%s)", recB.Code, recB.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(part1Dir, "part1.bin")); err != nil {
+		t.Fatalf("Part 1 was evicted mid-request by concurrent trimUploads: %v", err)
+	}
+
+	// Unblock Part 2 and wait for Request A to finish with 200 OK.
+	unblockPart2()
+	if err := <-writeErr; err != nil {
+		t.Fatalf("multipart writer: %v", err)
+	}
+	<-doneA
+
+	outA := decodeUploads(t, recA)
+	if len(outA) != 2 || outA[0].Name != "part1.bin" || outA[1].Name != "part2.bin" {
+		t.Fatalf("Request A uploads = %+v, want [part1.bin, part2.bin]", outA)
+	}
+	for i, want := range [][]byte{part1, part2} {
+		got, err := os.ReadFile(outA[i].Path)
+		if err != nil {
+			t.Fatalf("Request A file %d (%s) missing after 200 OK: %v", i, outA[i].Path, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Request A file %d content mismatch: got %d bytes, want %d", i, len(got), len(want))
+		}
+	}
+
+	// Once Request A has finished, both directories must be released from liveUploadDirs
+	// so subsequent uploads can trim them normally.
+	liveUploadDirs.Lock()
+	for _, f := range outA {
+		dir := filepath.Dir(f.Path)
+		if liveUploadDirs.dirs[dir] {
+			liveUploadDirs.Unlock()
+			t.Fatalf("directory %s leaked in liveUploadDirs after Request A finished", dir)
+		}
+	}
+	liveUploadDirs.Unlock()
+
+	recC := e.upload("/api/upload", []upFile{{name: "later.bin", ctype: "application/octet-stream", body: partB}}, bearer)
+	if recC.Code != http.StatusOK {
+		t.Fatalf("post-release Request C status = %d, want 200 (%s)", recC.Code, recC.Body.String())
 	}
 }

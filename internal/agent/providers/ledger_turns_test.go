@@ -118,6 +118,98 @@ func TestLoadUserTurnsMatchesNativeClassification(t *testing.T) {
 	}
 }
 
+func TestCodexMixedUserBlocks(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	rec := native("response_item", object{"type": "message", "id": "mixed", "role": "user",
+		"content": []any{
+			object{"type": "input_text", "text": "<environment_context>cwd=/work</environment_context>"},
+			object{"type": "input_text", "text": "<permissions instructions>sandbox</permissions instructions>"},
+			object{"type": "input_text", "text": "<image name=[Image #1]>"},
+			object{"type": "input_image", "image_url": "data:image/png;base64," + testTinyPNGBase64(t)},
+			object{"type": "input_text", "text": "</image>"},
+			object{"type": "input_text", "text": "Explain this error"},
+			object{"type": "input_text", "text": "  <subagent_notification>done</subagent_notification>"},
+			object{"type": "input_text", "text": "<user_query>and suggest a fix</user_query>"},
+			object{"type": "input_text", "text": "# AGENTS.md instructions for /work"},
+		}}, 1)
+	const want = "Explain this error\n<user_query>and suggest a fix</user_query>"
+	m := ledgerTurnRun(t, "codex", rec)
+	turns, err := LoadUserTurns(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := Load(m).Agents[0]
+	for name, entries := range map[string][]model.Entry{"LoadUserTurns": turns, "UserTurns": lead.UserTurns, "Entries": lead.Entries} {
+		if len(entries) != 1 || entries[0].NativeID != "mixed" || entries[0].Text != want {
+			t.Errorf("%s = %+v, want one mixed turn with %q", name, entries, want)
+		}
+	}
+	if title := strings.ReplaceAll(want, "\n", " "); lead.Task != title {
+		t.Errorf("Task = %q, want %q", lead.Task, title)
+	}
+	if msg, ok := SearchMessageOf("codex", rec); !ok || msg.ID != "mixed" || msg.Text != want {
+		t.Errorf("SearchMessageOf = %+v, %v", msg, ok)
+	}
+	if msg, ok := SearchMessageFromJSON("codex", []byte(jsonLine(t, rec))); !ok || msg.ID != "mixed" || msg.Text != want {
+		t.Errorf("SearchMessageFromJSON = %+v, %v", msg, ok)
+	}
+	if items := ChatRecord("codex", rec); len(items) != 1 || items[0].ID != "mixed" || items[0].Text != want || len(items[0].Images) != 1 {
+		t.Errorf("ChatRecord = %+v, want prompt and image", items)
+	}
+	if _, _, ok := ExtractChatImage("codex", rec, 0, "mixed", 0); !ok {
+		t.Error("ExtractChatImage dropped the user's image")
+	}
+	if seen, edited, _, err := SawPromptOrAny("codex", m.Transcript, 0, want); err != nil || !seen || edited {
+		t.Errorf("mixed prompt delivery: seen=%v edited=%v err=%v", seen, edited, err)
+	}
+}
+
+func TestCodexMixedUserBlocksPastedLog(t *testing.T) {
+	const log = "<system-reminder>copied log</system-reminder>"
+	rec := native("response_item", object{"type": "message", "id": "pasted", "role": "user",
+		"content": []any{
+			object{"type": "input_text", "text": "<system-reminder>injected</system-reminder>"},
+			object{"type": "input_text", "text": "<pasted_content>" + log + "</pasted_content>"},
+			object{"type": "input_text", "text": "Explain this"},
+		}}, 1)
+	const want = log + "\nExplain this"
+	if entries, _ := SessionRecord("codex", rec); len(entries) != 1 || entries[0].Text != want {
+		t.Errorf("session lost pasted log: %+v", entries)
+	}
+	if items := ChatRecord("codex", rec); len(items) != 1 || items[0].Text != want {
+		t.Errorf("chat lost pasted log: %+v", items)
+	}
+	if msg, ok := SearchMessageOf("codex", rec); !ok || msg.Text != want {
+		t.Errorf("search changed pasted log: %+v", msg)
+	}
+	if msg, ok := SearchMessageFromJSON("codex", []byte(jsonLine(t, rec))); !ok || msg.Text != want {
+		t.Errorf("wire search changed pasted log: %+v", msg)
+	}
+}
+
+func TestCodexMixedUserBlocksControlOnly(t *testing.T) {
+	rec := native("response_item", object{"type": "message", "id": "control", "role": "user",
+		"content": []any{
+			object{"type": "input_text", "text": "<subagent_notification>done</subagent_notification>"},
+			object{"type": "input_image", "image_url": "data:image/png;base64," + testTinyPNGBase64(t)},
+			object{"type": "input_text", "text": " \n "},
+			object{"type": "input_text", "text": "<pasted_content> </pasted_content>"},
+			object{"type": "input_text", "text": "<send_user_message_question_reply>blue</send_user_message_question_reply>"},
+		}}, 1)
+	c := newCodexCollector(model.Agent{ID: "root", Status: model.Done, Ask: &model.Ask{Async: true}})
+	c.apply(&codexFile{seen: map[string]bool{}}, "root", rec)
+	a := c.agents["root"]
+	if a.Ask != nil || a.Status != model.Done || len(a.UserTurns) != 0 || len(a.Entries) != 0 {
+		t.Errorf("control blocks should only clear the ask: ask=%+v status=%s turns=%+v", a.Ask, a.Status, a.UserTurns)
+	}
+	if items := ChatRecord("codex", rec); len(items) != 0 {
+		t.Errorf("control blocks exposed an image-only prompt: %+v", items)
+	}
+	if _, _, ok := ExtractChatImage("codex", rec, 0, "control", 0); ok {
+		t.Error("image lookup exposed a hidden control message")
+	}
+}
+
 func TestLoadUserTurnsForkOrdinalResumeAndBinding(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	for _, engine := range []string{"codex", "claude"} {

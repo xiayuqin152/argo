@@ -28,8 +28,14 @@ async function createPage({ roots, listFor, recent = [] }) {
     'clis.js': { cliIcon: () => null }, 'cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
     'perf.js': { count: noop }, 'page-state.js': { hydratePageState: noop, mirrorWrite: noop },
     'time-text.js': Object.fromEntries(['whenText', 'relText', 'waitText', 'fullText', 'overnight'].map((k) => [k, String])),
-    'state.js': { app }, 'host-client.js': { activeHostID: () => 'self' },
-    'api.js': { api: {}, apiFor: () => ({ fileQuickList: async (_ws, root) => listFor(root) }), failureDetails: () => [] },
+    'state.js': { app },
+    'host-client.js': {
+      activeHostID: () => 'self',
+      pageHostID: () => 'self',
+      isHostID: (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v),
+      hostOf: (v) => (typeof v === 'string' ? v : v?.hostID),
+    },
+    'api.js': { api: {}, apiFor: () => ({ fileQuickList: async (_ws, root) => ({ data: listFor(root) }) }), failureDetails: () => [] },
     'toast-log.js': { createToastLog: () => ({ add: noop, list: () => [], take: noop, update: noop }) },
     'error-detail.js': { errorView: noop, showError: noop }, 'error-model.js': { copyText: String },
     'disk-banner-model.js': { isDiskCode: () => false },
@@ -105,4 +111,17 @@ test('multi-root merges deduplicated recent files when any root is truncated', a
   await settle();
   const paths = p.document.querySelectorAll('.qo-row').map((el) => el.getAttribute('title'));
   assert.deepEqual(paths, ['/repo-b/tail-only.js', '/repo-a/one.js', '/repo-b/two.js']);
+});
+
+test('more repositories than the cache limit keep distinct picker entries for identical filenames', async () => {
+  const roots = Array.from({ length: 141 }, (_, i) => `/dev/service-${i}/worktrees/fix`);
+  const p = await createPage({ roots, listFor: root => ({ items: [{ path: root + '/src/main.go' }] }) });
+  p.quick.openQuickOpen();
+  await settle();
+  const list = p.document.querySelectorAll('.qo-row');
+  assert.equal(list.length, 100);
+  const names = list.map(el => el.getAttribute('aria-label'));
+  assert.equal(new Set(names).size, list.length);
+  assert.ok(names.every(name => /^service-\d+\/worktrees\/fix\/src\/main.go$/.test(name)));
+  assert.match(p.document.querySelector('.qo-foot').textContent, /141/);
 });

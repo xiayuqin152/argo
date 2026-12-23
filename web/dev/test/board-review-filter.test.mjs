@@ -45,7 +45,10 @@ async function fixture(t, rows) {
     return new Response(JSON.stringify(data), { status: 200 });
   } });
   const dependencies = {
-    './util.js': f.util, './api.js': { api }, './state.js': { app: f.app },
+    './util.js': f.util, './api.js': { api, apiFor: () => api },
+    './host-client.js': { activeHostID: () => 'self' },
+    './state.js': { app: f.app, hostFocused: () => true, stillFocused: () => true },
+    './host-storage.js': { storageSlot: (prefix, hostID) => `${prefix}.${hostID || 'self'}` },
     './commands.js': { register: (id, command) => commands.set(id, command), shortcutOf: () => 'Ctrl+P' },
     './ui.js': { modal: (options) => new Promise((resolve) => {
       const ctl = { box: f.util.h('div'), close: resolve };
@@ -158,7 +161,8 @@ test('a result actually opened in the team stays LD pending and filtering produc
   const f = await fixture(t, [row('read-but-unreviewed')]);
   const report = f.body.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'read-but-unreviewed 的汇报');
   await f.dispatch(report, 'click'); await settle(); await settle();
-  assert.ok(JSON.parse(f.stored.get('loom.teamResultOpened')).some((key) => key[3] === 'read-but-unreviewed-round-2'), 'real team result-opened marker was saved');
+  assert.equal(f.pane.selected, 'task:read-but-unreviewed-round-2');
+  assert.equal(f.stored.has('loom.teamResultOpened'), false, 'reading does not persist a review decision');
   await f.reopen();
   for (const filter of ['all', 'pending', 'changes', 'accepted', 'merged', 'pending']) f.filter(filter);
   assert.deepEqual(f.families(), ['read-but-unreviewed']);

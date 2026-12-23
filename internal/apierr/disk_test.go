@@ -163,9 +163,7 @@ func TestRefusedWriteNamesTheRefusingDisk(t *testing.T) {
 	if b.Mount != tiny || b.Free == nil || *b.Free > 4096 {
 		t.Fatalf("full: %+v", b)
 	}
-	if err := syscall.Mount("", tiny, "", syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
-		t.Skipf("cannot remount read-only: %v", err)
-	}
+	testdisk.RemountReadOnly(t, tiny)
 	b = BodyOf(diskTool{text: "fatal: Read-only file system", dirs: []string{roomy, tiny}})
 	if b.Code != "disk_readonly" || b.Mount != tiny {
 		t.Fatalf("read-only: %+v", b)

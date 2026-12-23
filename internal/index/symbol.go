@@ -13,9 +13,11 @@
 package index
 
 import (
+	"bytes"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -141,6 +143,7 @@ var langByExt = map[string]Lang{
 	".mm":       LangObjC,
 	".py":       LangPython,
 	".pyi":      LangPython,
+	".pyw":      LangPython,
 	".js":       LangJavaScript,
 	".jsx":      LangJavaScript,
 	".mjs":      LangJavaScript,
@@ -192,7 +195,12 @@ func Extract(path string, content []byte) []Symbol {
 	return extractLang(lang, content)
 }
 
+var utf8BOM = []byte("\ufeff")
+
 func extractLang(lang Lang, content []byte) []Symbol {
+	// Keep line offsets relative to the same bytes as the extractor. A BOM
+	// contributes one UTF-16 column on the first line, not indentation.
+	content, bom := bytes.CutPrefix(content, utf8BOM)
 	e := newEmitter(content)
 	switch lang {
 	case LangGo:
@@ -204,11 +212,9 @@ func extractLang(lang Lang, content []byte) []Symbol {
 	case LangPython:
 		extractPython(e, content)
 	case LangJavaScript, LangTypeScript:
-		extractJS(e, content)
-	case LangJava:
-		extractJava(e, content)
-	case LangKotlin:
-		extractKotlin(e, content)
+		extractJS(e, content, lang)
+	case LangJava, LangKotlin:
+		extractJVM(e, content, lang)
 	case LangRust:
 		extractRust(e, content)
 	case LangThrift:
@@ -227,6 +233,11 @@ func extractLang(lang Lang, content []byte) []Symbol {
 		}
 		return a.Column < b.Column
 	})
+	if bom {
+		for i := 0; i < len(e.syms) && e.syms[i].Line == 1; i++ {
+			e.syms[i].Column++
+		}
+	}
 	return e.syms
 }
 
@@ -237,16 +248,27 @@ type emitter struct {
 	lineStarts []int
 	syms       []Symbol
 	interned   map[string]string
+	colOff     int // previous byte offset and its UTF-16 units from line start
+	colUnits   int
 }
 
 func newEmitter(src []byte) *emitter {
-	starts := make([]int, 1, len(src)/32+1)
+	starts := make([]int, 1, bytes.Count(src, nlBytes)+1)
 	for i, c := range src {
 		if c == '\n' {
 			starts = append(starts, i+1)
 		}
 	}
 	return &emitter{src: src, lineStarts: starts}
+}
+
+// line uses the same offsets for the source and its newline-preserving copy.
+func (e *emitter) line(src []byte, i int) []byte {
+	end := len(src)
+	if i+1 < len(e.lineStarts) {
+		end = e.lineStarts[i+1] - 1
+	}
+	return src[e.lineStarts[i]:end]
 }
 
 func (e *emitter) intern(s string) string {
@@ -275,7 +297,14 @@ func (e *emitter) pos(off int) (int, int) {
 			hi = mid
 		}
 	}
-	return lo + 1, utf16Len(e.src[e.lineStarts[lo]:off]) + 1
+	// Avoid rescanning the entire line for each field in generated code.
+	start, units := e.lineStarts[lo], 0
+	if start < e.colOff && e.colOff < off && utf8.RuneStart(e.src[e.colOff]) {
+		start, units = e.colOff, e.colUnits
+	}
+	units += utf16Len(e.src[start:off])
+	e.colOff, e.colUnits = off, units
+	return lo + 1, units + 1
 }
 
 func (e *emitter) add(name string, kind Kind, container string, off int) {
@@ -332,6 +361,22 @@ func byteOffsetOfColumn(line []byte, column int) int {
 		}
 	}
 	return i
+}
+
+// IsIdentifierStart reports whether r can start a name in cross-language
+// navigation, including JavaScript's '$' and Unicode Other_ID_Start.
+func IsIdentifierStart(r rune) bool {
+	return r == '_' || r == '$' || unicode.IsLetter(r) || unicode.In(r, unicode.Nl, unicode.Other_ID_Start)
+}
+
+// IsIdentifierPart also accepts continuation characters such as middle dot
+// and JavaScript's zero-width joiners.
+func IsIdentifierPart(r rune) bool {
+	if uint(r) < utf8.RuneSelf {
+		return isIdentByte(byte(r))
+	}
+	return IsIdentifierStart(r) || unicode.In(r, unicode.Nd, unicode.Mn, unicode.Mc, unicode.Pc,
+		unicode.Other_ID_Continue, unicode.Join_Control)
 }
 
 func isIdentByte(c byte) bool {

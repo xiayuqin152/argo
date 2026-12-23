@@ -660,6 +660,54 @@ func FDs(pid int) []string {
 	return fdsOwned(pid)
 }
 
+// HoldsLock checks the candidate's own open file description. A copied PID
+// record and an unrelated process locking its copy are not ownership.
+func HoldsLock(pid int, start string, f *os.File) bool {
+	var want unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &want) != nil || start == "" || Start(pid) != start {
+		return false
+	}
+	base := "/proc/" + strconv.Itoa(pid)
+	dir, err := openReadOnly(base+"/fd", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(dir)
+	// PID locks are acquired early. Keep getdents small so the kernel need
+	// not enumerate hundreds of unrelated sockets to answer the first read.
+	var buf [256]byte
+	for {
+		n, err := syscall.ReadDirent(dir, buf[:])
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || n == 0 {
+			return false
+		}
+		_, _, names := syscall.ParseDirent(buf[:n], -1, nil)
+		for _, fd := range names {
+			var got unix.Stat_t
+			if unix.Fstatat(dir, fd, &got, 0) != nil || want.Dev != got.Dev || want.Ino != got.Ino {
+				continue
+			}
+			info, err := readProcFileRaw(base+"/fdinfo/"+fd, buf[:], 64<<10)
+			if err != nil {
+				continue
+			}
+			for line := range bytes.Lines(info) {
+				if !bytes.HasPrefix(line, []byte("lock:")) {
+					continue
+				}
+				// lock: <id>: FLOCK ADVISORY WRITE <pid> <dev:ino> ...
+				fields := bytes.Fields(line)
+				if len(fields) >= 5 && string(fields[2]) == "FLOCK" && string(fields[4]) == "WRITE" {
+					return startMatchesLinux(pid, start)
+				}
+			}
+		}
+	}
+}
+
 func fdsOwned(pid int) []string {
 	dir := "/proc/" + strconv.Itoa(pid) + "/fd"
 	entries, err := os.ReadDir(dir)

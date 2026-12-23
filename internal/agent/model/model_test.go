@@ -94,8 +94,9 @@ func TestRecordClipMasksBeforeCutting(t *testing.T) {
 		{"AddUserTurn", maxEntryText, func(s string) string { return AddUserTurn(nil, Entry{NativeID: "u", Text: s})[0].Text }},
 		{"NoteSearch", 160, func(s string) string {
 			var a Agent
-			a.Act(s, at)
-			a.NoteSearch("w", s, at, at, false)
+			call := &ToolCall{ID: "w"}
+			a.ActTool(call, s, at)
+			a.NoteSearch(call, at, false)
 			if !strings.HasSuffix(a.Activity, Unsearched) {
 				t.Fatalf("NoteSearch lost the step: %q", a.Activity)
 			}

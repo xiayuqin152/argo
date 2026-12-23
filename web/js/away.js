@@ -8,7 +8,8 @@
 // changes are ignored here; coming back from it calls showSince with the
 // departure, and the line then also says when nothing happened.
 import { h, icon, bus } from './util.js';
-import { app } from './state.js';
+import { activeHostID, sameHostID } from './host-client.js';
+import { app, hostFocused } from './state.js';
 import { awaySummary, awayLabel, presenceStep, AWAY_KINDS, SHOW_FOR } from './away-model.js';
 import { openOverview } from './overview.js';
 
@@ -18,7 +19,7 @@ const POINTER_GRACE = 1000;
 
 let el = null;
 let leftAt = 0;
-let shown = null; // { since, back, timer, sig, force }
+let shown = null; // { since, back, timer, sig, force, hostID }
 let held = false;
 
 const here = () => document.visibilityState !== 'hidden' && document.hasFocus();
@@ -41,14 +42,19 @@ export function awayTip() {
   window.addEventListener('blur', check);
   document.addEventListener('keydown', onKey, true);
   document.addEventListener('pointerdown', onPointer, true);
-  bus.on('agents', () => { if (shown) render(); });
+  bus.on('agents', (ev) => { if (shown && (!ev?.hostID || sameHostID(ev.hostID, shown.hostID))) render(); });
+  bus.on('host', () => { hide(); leftAt = 0; });
+  bus.on('hosts-removed', (ids) => {
+    if (shown && Array.isArray(ids) && ids.some((id) => sameHostID(id, shown.hostID))) hide();
+  });
   check();
   return el;
 }
 
-function show(since, now, force = false) {
+function show(since, now, force = false, hostID = activeHostID()) {
+  if (!hostFocused(hostID)) return;
   hide();
-  shown = { since, back: now, timer: setTimeout(hide, SHOW_FOR), force };
+  shown = { since, back: now, timer: setTimeout(hide, SHOW_FOR), force, hostID };
   render();
 }
 
@@ -57,9 +63,10 @@ function show(since, now, force = false) {
 export function holdAway(on) {
   held = on;
   leftAt = 0;
+  if (on) hide();
 }
-export function showSince(since) {
-  if (el) show(since, Date.now(), true);
+export function showSince(since, hostID = activeHostID()) {
+  if (el && hostFocused(hostID)) show(since, Date.now(), true, hostID);
 }
 
 function hide() {
@@ -71,6 +78,7 @@ function hide() {
 }
 
 function render() {
+  if (!shown || !hostFocused(shown.hostID)) { hide(); return; }
   const c = awaySummary(cards(), shown.since);
   // Agent events arrive often; rebuild (and re-announce) only on a change.
   const sig = `${c.done}/${c.error}/${c.waiting}`;
@@ -85,7 +93,7 @@ function render() {
     if (parts.length) parts.push(h('span.sb-away-sep', { 'aria-hidden': 'true' }, '·'));
     const text = `${c[kind]} ${suffix}`;
     parts.push(h('button.sb-away-seg', { type: 'button', dataset: { kind }, title: '在总览里只看这些 Agent', 'aria-label': `${text}，在总览里查看`,
-      onclick: () => { const since = shown.since; hide(); openOverview({ away: { since, kind } }); } }, text));
+      onclick: () => { if (!shown || !hostFocused(shown.hostID)) { hide(); return; } const since = shown.since; hide(); openOverview({ away: { since, kind } }); } }, text));
   }
   // In a narrow sidebar the parts move under the lead as one group; × stays
   // on the right.
@@ -106,7 +114,7 @@ function onPointer(e) {
 }
 function agentPane(target) {
   if (!target?.closest) return false;
-  if (target.closest('.agent-session-pane')) return true;
+  if (target.closest('.session-info')) return true;
   const term = target.closest('.pane-term')?.dataset.term;
   return !!term && cards().some((a) => a.terminal === term);
 }

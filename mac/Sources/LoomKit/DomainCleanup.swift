@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// The immutable scope of a user-confirmed daemon purge. Never infer defaults
 /// from a missing field: a malformed request performs no local deletion.
@@ -82,6 +85,39 @@ public struct DomainCleanupJournal {
         try JSONEncoder().encode(receipts).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
+
+    /// Runs `perform` for an unrecorded `scopeID`, persisting the interrupted
+    /// placeholder beforehand and the completed receipt afterward unless
+    /// `isClosed()` became true (permanent host removal or app shutdown), so a
+    /// deleted host's journal is never recreated. Transient disconnects
+    /// (`stop()`) leave `isClosed() == false`, preserving completed receipt
+    /// persistence for the next reconnect ACK.
+    @MainActor
+    public func recordPurge(
+        scopeID: String,
+        hostID: UUID,
+        into saved: inout [String: DomainCleanupReceipt],
+        isClosed: @MainActor () -> Bool,
+        perform: @MainActor () async -> DomainCleanupReceipt
+    ) async throws -> DomainCleanupReceipt {
+        if let previous = saved[scopeID] { return previous }
+        guard !isClosed() else { throw CancellationError() }
+        saved[scopeID] = DomainCleanupReceipt(
+            id: scopeID,
+            client: hostID.uuidString,
+            records: 0,
+            cookies: 0,
+            tabs: 0,
+            keychain: 0,
+            error: "Mac 清理执行中断，部分结果未知；未重复删除。需要再次清理时请重新确认。"
+        )
+        try save(saved) // abort before any deletion if persistence fails
+        let receipt = await perform()
+        guard !isClosed() else { throw CancellationError() }
+        saved[scopeID] = receipt
+        try save(saved)
+        return receipt
+    }
 }
 
 /// Edits only the old Mac tab archive during an explicitly confirmed purge.
@@ -108,5 +144,106 @@ public enum LegacyBrowserTabsCleanup {
             saved.removeValue(forKey: "activeID")
         }
         return (try JSONSerialization.data(withJSONObject: saved), removed.count)
+    }
+}
+
+/// Strictly serialized, generation-tracked drain coordinator for
+/// `DomainCleanupConsumer`. Keeps at most one `work` invocation in flight so a
+/// reconnect drain can never overlap an unwinding non-cancellable purge and read
+/// its interrupted journal placeholder, suppresses cancellation and stale
+/// generation errors, and permanently closes on `shutdown()`.
+@MainActor
+public final class DomainCleanupDrainCoordinator {
+    public typealias Endpoint = (port: Int, token: String)
+    public typealias IsCurrent = @MainActor () -> Bool
+    public typealias Work = @MainActor (_ port: Int, _ token: String, _ isCurrent: @escaping IsCurrent) async throws -> Void
+    public typealias ErrorHandler = @MainActor (_ error: Error) -> Void
+    public typealias ShutdownHandler = @MainActor () -> Void
+
+    private let work: Work
+    private let onError: ErrorHandler
+    private let onShutdown: ShutdownHandler
+    private var generation = 0
+    private var closed = false
+    private var task: Task<Void, Never>?
+    private var requested = false
+    private var connection: Endpoint?
+
+    public var isClosed: Bool { closed }
+    public var isRunning: Bool { task != nil }
+
+    public init(
+        work: @escaping Work,
+        onError: @escaping ErrorHandler,
+        onShutdown: @escaping ShutdownHandler = {}
+    ) {
+        self.work = work
+        self.onError = onError
+        self.onShutdown = onShutdown
+    }
+
+    public static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if (error as? URLError)?.code == .cancelled { return true }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
+    public func drain(port: Int, token: String) {
+        guard !closed else { return }
+        connection = (port, token)
+        requested = true
+        guard task == nil else { return }
+        startTask()
+    }
+
+    public func stop() {
+        generation += 1
+        requested = false
+        connection = nil
+        task?.cancel()
+    }
+
+    public func shutdown() {
+        let wasClosed = closed
+        closed = true
+        stop()
+        if !wasClosed {
+            onShutdown()
+        }
+    }
+
+    private func startTask() {
+        let gen = generation
+        task = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.task = nil
+                    if !self.closed && self.requested && self.connection != nil {
+                        self.startTask()
+                    }
+                }
+            }
+            while true {
+                guard let self, !self.closed, self.requested, self.generation == gen, !Task.isCancelled else {
+                    return
+                }
+                self.requested = false
+                guard let current = self.connection else { return }
+                let work = self.work
+                let onError = self.onError
+                let isCurrent: IsCurrent = { [weak self] in
+                    guard let self else { return false }
+                    return !self.closed && self.generation == gen && !Task.isCancelled
+                }
+                do {
+                    try await work(current.port, current.token, isCurrent)
+                } catch {
+                    if isCurrent() && !Self.isCancellation(error) {
+                        onError(error)
+                    }
+                }
+            }
+        }
     }
 }

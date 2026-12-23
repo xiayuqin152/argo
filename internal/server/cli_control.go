@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,11 @@ func cliCallerFrom(ctx context.Context) cliCaller {
 	return caller
 }
 
+// IsCLIAgent reports whether ctx belongs to an Agent-originated argo-cli call.
+func IsCLIAgent(ctx context.Context) bool {
+	return cliCallerFrom(ctx).Agent
+}
+
 // RegisterCLIControl shares the web UI's handlers with the CLI. The socket's
 // peer identity and ControlGate run first; cli.request is never admitted for
 // restricted background tasks. The token stays inside the daemon.
@@ -92,7 +98,7 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 		}
 		s.Handler() // initialise the full API mux once, including fixed endpoints
 		// clone is write-global, denied to Agent/task callers by default.
-		ctx = context.WithValue(ctx, repoCloneCLIKey{}, req.Run == "" && req.Task == "")
+		ctx = context.WithValue(ctx, repoCloneCLIKey{}, req.Run == "" && req.Task == "" && !req.Agent)
 		r, handler, route, err := s.prepareCLIRequest(ctx, s.apiMux, p)
 		if err != nil {
 			return nil, err
@@ -119,6 +125,12 @@ func (s *Server) RegisterCLIControl(c *control.Server) {
 			}
 		}
 		return out, nil
+	})
+	c.Handle("cli.operator", func(_ context.Context, req control.Request) (any, error) {
+		if req.Agent || req.Run != "" || req.Task != "" {
+			return nil, &control.Error{Msg: "仅允许用户交互终端直接执行该操作", Code: control.CodeFailed}
+		}
+		return map[string]any{"operator": true}, nil
 	})
 }
 
@@ -208,7 +220,12 @@ func callerRestrictedAutonomy(caller cliCaller) (string, error) {
 
 type repoCloneCLIKey struct{}
 
+const errRepoCloneAgentDenied = "仓库克隆属于 write-global，Agent 默认不能调用；请由用户在新建项目中克隆"
+
 func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p argocli.Request) (*http.Request, http.Handler, argocli.Route, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, argocli.Route{}, err
+	}
 	bad := func(msg string) (*http.Request, http.Handler, argocli.Route, error) {
 		return nil, nil, argocli.Route{}, &control.Error{Msg: msg, Code: control.CodeUsage}
 	}
@@ -239,7 +256,7 @@ func (s *Server) prepareCLIRequest(ctx context.Context, mux *http.ServeMux, p ar
 	}
 	handler, pattern := mux.Handler(r)
 	if pattern == "POST /api/repositories/clone" && ctx.Value(repoCloneCLIKey{}) != true {
-		return bad("仓库克隆属于 write-global，Agent 默认不能调用；请由用户在新建项目中克隆")
+		return bad(errRepoCloneAgentDenied)
 	}
 	route, ok := argocli.LookupRoute(pattern)
 	if !ok {
@@ -262,6 +279,9 @@ func (s *Server) cliRequest(ctx context.Context, mux *http.ServeMux, p argocli.R
 }
 
 func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route argocli.Route, p argocli.Request, caller cliCaller) (argocli.Response, error) {
+	if (caller.Agent || caller.Task != "") && route.Pattern == "POST /api/repositories/clone" {
+		return argocli.Response{}, &control.Error{Msg: errRepoCloneAgentDenied, Code: control.CodeUsage}
+	}
 	if caller.Agent && route.Capability != argocli.Read {
 		level, err := callerRestrictedAutonomy(caller)
 		if err != nil {
@@ -275,34 +295,36 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	terminalCreate := route.Pattern == "POST /api/terminals"
-	if terminalCreate && caller.Task != "" {
-		return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
-	}
-	if terminalCreate && !caller.taskUnowned {
-		task, owned, err := providers.TaskExecutionFromPeer(caller.Peer)
-		if err != nil {
-			return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+	if terminalCreate {
+		hasTask := caller.Task != ""
+		if !hasTask && !caller.taskUnowned {
+			// Without a gate result, use the same permission check as ControlGate.
+			// Display-only creator lookup can omit unreadable task records.
+			peer := providers.ResolveTaskPeer(caller.Peer, "", true)
+			if err := cmp.Or(peer.CallerErr, peer.CapErr); err != nil {
+				return argocli.Response{}, fmt.Errorf("确认终端创建任务失败，未创建终端：%w", err)
+			}
+			hasTask = peer.HasCaller
 		}
-		if owned {
-			caller.Creator = &ptyd.TerminalCreator{Execution: task.ID, Name: task.Name}
+		if hasTask {
+			return argocli.Response{}, &control.Error{Msg: "后台任务不能新建可见终端标签。执行命令请用当前任务的原生 shell 工具；验收复用 task 的 --check（argo task check <id> 查看既有复核）；读取任务输出用 argo task read <id>。需要交互终端时由用户在页面新建", Code: control.CodeFailed}
 		}
 	}
 	if terminalCreate && caller.Agent {
-		ws, err := s.cliTargetWorkspace(r, p.Body)
+		ws, err := s.cliTargetWorkspace(r, p.Body, caller.Workspace)
 		if err == nil && ws != caller.Workspace {
 			err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", ws, caller.Workspace)
 		}
 		if err == nil {
 			var input terminalRequest
 			if err = json.Unmarshal(p.Body, &input); err == nil {
-				if input.SplitDirection != "" {
-					_, err = s.splitTerminalSource(input)
-				} else if input.UI {
-					_, err = s.terminalCWD(input.WS, input.CWD)
-				}
+				err = s.prepareTerminalAction(r.Context(), &input)
 			}
 		}
 		if err != nil {
+			if canceled := r.Context().Err(); canceled != nil {
+				return argocli.Response{}, canceled
+			}
 			body, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
 			return argocli.Response{Status: http.StatusForbidden, Body: body}, marshalErr
 		}
@@ -311,7 +333,7 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 	if caller.Agent && route.Pattern == "POST /api/sessions/{id}/resume" {
 		var body sessionAction
 		if json.Unmarshal(p.Body, &body) == nil && body.NewTab {
-			wsID, err := s.cliTargetWorkspace(r, p.Body)
+			wsID, err := s.cliTargetWorkspace(r, p.Body, caller.Workspace)
 			if err == nil && wsID != caller.Workspace {
 				err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", wsID, caller.Workspace)
 			}
@@ -335,10 +357,13 @@ func (s *Server) cliRequestPrepared(r *http.Request, handler http.Handler, route
 		}
 	}
 	if needsApproval {
+		if err := r.Context().Err(); err != nil {
+			return argocli.Response{}, err
+		}
 		if s.approvals == nil {
 			return argocli.Response{}, errors.New("Agent 审批存储不可用")
 		}
-		approval, err := s.approvals.create(p, route, caller)
+		approval, err := s.approvals.create(r.Context(), p, route, caller)
 		if err != nil {
 			return argocli.Response{}, err
 		}
@@ -399,7 +424,7 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 		// tz is the page's zone report: the handler persists it as the user's
 		// observed zone and re-cuts every day boundary. That is a write, so a
 		// read route must not carry it (the summary then uses the user's zone).
-		if route.Pattern == "GET /api/usage/summary" && routed.URL.Query().Has("tz") {
+		if (route.Pattern == "GET /api/usage/summary" || route.Pattern == "GET /api/usage/upstream") && routed.URL.Query().Has("tz") {
 			writeError(w, http.StatusBadRequest, errors.New("tz 会改写 Argo 记录的用户时区，argo-cli 不能传；用量按用户当前时区切天"))
 			return
 		}
@@ -419,7 +444,7 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 			}
 		}
 		if caller.Agent && route.Capability == argocli.WriteOwnWS {
-			ws, err := s.cliTargetWorkspace(routed, p.Body)
+			ws, err := s.cliTargetWorkspace(routed, p.Body, caller.Workspace)
 			if err == nil && ws != caller.Workspace {
 				err = fmt.Errorf("目标工作区 %s 不属于调用方工作区 %s", ws, caller.Workspace)
 			}
@@ -428,14 +453,18 @@ func (s *Server) dispatchCLIRequest(r *http.Request, p argocli.Request, handler 
 				return
 			}
 		}
-		handler.ServeHTTP(w, routed)
+		if routed.Context().Err() == nil {
+			handler.ServeHTTP(w, routed)
+		}
 	}))
 	ctx := context.WithValue(r.Context(), cliCallerKey{}, caller)
-	auth.New(s.Token, s.BrowserSessions).Embed(Embedded).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
+	auth.New(s.Token, s.BrowserSessions).Wrap(mux).ServeHTTP(w, r.WithContext(ctx))
 	if w.err != nil {
 		return argocli.Response{}, w.err
 	}
-	if err := r.Context().Err(); err != nil {
+	// A successful mutation has a receipt even if the caller canceled while
+	// it was committing. Never turn an unwritten response into an implicit 200.
+	if err := r.Context().Err(); err != nil && (route.Capability == argocli.Read || w.status/100 != 2) {
 		return argocli.Response{}, err
 	}
 	if w.status == 0 {
@@ -466,7 +495,7 @@ func cliPathValue(pattern string, r *http.Request, name string) string {
 // cliTargetWorkspace resolves the one resource scope used by both the guard
 // and the handler. Path, query and body must agree: accepting the first value
 // would let ?ws=A hide a write whose body actually targets B.
-func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (string, error) {
+func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage, preferredWS string) (string, error) {
 	candidates := []string{}
 	add := func(ws string) {
 		if ws == "" {
@@ -492,20 +521,6 @@ func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (stri
 		}
 		add(m.WorkspaceID)
 	}
-	if id := r.PathValue("id"); id != "" && strings.HasPrefix(r.URL.Path, "/api/terminals/") {
-		if s.PTY == nil {
-			return "", errors.New("终端元数据不可用")
-		}
-		term, err := s.PTY.Get(id)
-		if err != nil {
-			return "", err
-		}
-		term = s.resolveExternalTerminal(term, "")
-		if term.WS == "" {
-			return "", errors.New("目标终端没有工作区")
-		}
-		add(term.WS)
-	}
 	for _, ws := range r.URL.Query()["ws"] {
 		add(ws)
 	}
@@ -524,6 +539,24 @@ func (s *Server) cliTargetWorkspace(r *http.Request, body json.RawMessage) (stri
 	add(input.WS)
 	add(input.Workspace)
 	add(input.Target.WS)
+	if id := r.PathValue("id"); id != "" && strings.HasPrefix(r.URL.Path, "/api/terminals/") {
+		if s.PTY == nil {
+			return "", errors.New("终端元数据不可用")
+		}
+		term, err := s.PTY.Get(id)
+		if err != nil {
+			return "", err
+		}
+		termPreferred := preferredWS
+		if termPreferred == "" && len(candidates) == 1 {
+			termPreferred = candidates[0]
+		}
+		term = s.resolveExternalTerminal(term, termPreferred)
+		if term.WS == "" {
+			return "", errors.New("目标终端没有工作区")
+		}
+		add(term.WS)
+	}
 	if len(candidates) == 0 {
 		return "", errors.New("无法确定目标工作区，拒绝 Agent 写入")
 	}

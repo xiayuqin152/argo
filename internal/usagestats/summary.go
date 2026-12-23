@@ -1,8 +1,6 @@
 package usagestats
 
 import (
-	"loom/internal/nametags"
-
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -11,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"loom/internal/agent/model"
+	"loom/internal/nametags"
 	"loom/internal/paths"
 )
 
@@ -100,16 +100,145 @@ type Run struct {
 	Workspace string
 	CLI       string // profile name
 	Engine    string
-	// Sessions are the run's native session ids, current first.
+	// Sessions pairs the current ID with Transcript and, if distinct, the
+	// launch binding's ID with RootTranscript. A move can keep the same ID.
 	Sessions []string
 	// Title is the manual rename, used as is; Transcript is the run's main
 	// transcript, whose size and mtime keep a resolved title valid.
-	Title      string
-	Transcript string
+	Title          string
+	Transcript     string
+	NativeHome     string // recorded launch home when the transcript is unavailable
+	RootTranscript string // launch transcript when the binding has moved
 	// Place (the worktree, nametags.Place) and Started feed the suffix that
 	// tells same-titled runs of a workspace apart (FT143-03).
 	Place   string
 	Started time.Time
+}
+
+type runSource struct{ engine, session, home string }
+
+func (s *Service) runsBySource(files map[string]*fileState) (map[runSource]Run, error) {
+	if s.opts.Runs == nil || len(files) == 0 {
+		return nil, nil
+	}
+	list, err := s.opts.Runs()
+	if err != nil {
+		return nil, err
+	}
+	return indexRuns(list, files, func(st *fileState) homeKey { return homeKey{st.Engine, st.Home} }), nil
+}
+
+// RunsForTranscripts matches the rate meter's recent files to their runs
+// without requiring the historical index to have completed a scan.
+func RunsForTranscripts(list []Run, files map[string]Home) map[string]Run {
+	runs := indexRuns(list, files, Home.key)
+	out := make(map[string]Run)
+	for path, h := range files {
+		if r, ok := runs[runSource{h.Engine, SessionOf(h.Engine, path), h.Path}]; ok {
+			out[path] = r
+		}
+	}
+	return out
+}
+
+// indexRuns keeps the newest recorded binding per engine, session and home.
+// A legacy ID-only match can fill a gap, never displace a recorded binding
+// just because the rate meter can see only one of the session's homes.
+// Exact bindings hit the reader's existing path index. For a miss, index
+// only the available sessions before resolving aliases on disk. Most runs
+// in a daemon's history have no files in the rate meter's recent window.
+func indexRuns[T any](list []Run, files map[string]T, homeOf func(T) homeKey) map[runSource]Run {
+	type sessionKey struct{ engine, id string }
+	type location struct{ home, path string }
+	var sessions map[sessionKey][]location
+	aliases := map[string]string{}
+	canonical := func(dir string) string {
+		if _, ok := aliases[dir]; !ok {
+			aliases[dir] = paths.Canonical(dir)
+		}
+		return aliases[dir]
+	}
+	resolve := func(engine, sid, transcript, native string) string {
+		if file, ok := files[transcript]; ok && homeOf(file).engine == engine {
+			return homeOf(file).path
+		}
+		if sessions == nil {
+			sessions = make(map[sessionKey][]location)
+			for path, file := range files {
+				h := homeOf(file)
+				key := sessionKey{h.engine, SessionOf(h.engine, path)}
+				if key.id != "" {
+					sessions[key] = append(sessions[key], location{h.path, path})
+				}
+			}
+		}
+		candidates := sessions[sessionKey{engine, sid}]
+		switch {
+		case len(candidates) == 0:
+			return ""
+		case filepath.IsAbs(transcript):
+			// The bound main file can be idle while a subagent is active.
+			// Resolve both sides, including linked projects/ and sessions/.
+			path := paths.Canonical(transcript)
+			for _, c := range candidates {
+				if IsTranscript(canonical(TranscriptRoot(engine, c.home)), path) {
+					return c.home
+				}
+			}
+			// Discovery may have selected another hard link. Require the
+			// same physical file before accepting a different home.
+			if bound, err := os.Stat(transcript); err == nil {
+				for _, c := range candidates {
+					if info, err := os.Stat(c.path); err == nil && os.SameFile(bound, info) {
+						return c.home
+					}
+				}
+			}
+		case filepath.IsAbs(native):
+			return canonical(native)
+		case transcript == "" && native == "":
+			// Legacy manifests require one home, possibly with subagents.
+			home := candidates[0].home
+			for _, c := range candidates[1:] {
+				if c.home != home {
+					return ""
+				}
+			}
+			return home
+		}
+		return ""
+	}
+
+	runs := make(map[runSource]Run)
+	legacy := make(map[runSource]Run)
+	for _, r := range list {
+		for i, sid := range r.Sessions {
+			if sid == "" {
+				continue
+			}
+			transcript := r.Transcript
+			if i > 0 {
+				transcript = r.RootTranscript
+			}
+			key := runSource{r.Engine, sid, resolve(r.Engine, sid, transcript, r.NativeHome)}
+			if key.home == "" {
+				continue
+			}
+			dst := runs
+			if transcript == "" && r.NativeHome == "" {
+				dst = legacy
+			}
+			if _, seen := dst[key]; !seen {
+				dst[key] = r
+			}
+		}
+	}
+	for key, r := range legacy {
+		if _, seen := runs[key]; !seen {
+			runs[key] = r
+		}
+	}
+	return runs
 }
 
 // AgentRank is one row of byAgent: an Argo run (kind agent) or the usage of
@@ -161,44 +290,43 @@ type Summary struct {
 
 type accum struct {
 	Bucket
-	cost     float64
-	priced   bool
+	cost     charge
 	unpriced bool
 	overflow bool
 	declared bool
 }
 
-func (a *accum) add(input, output, cacheRead, cacheWrite, requests int64, cost float64, priced bool) {
-	a.Input += input
-	a.Output += output
-	a.CacheRead += cacheRead
-	a.CacheWrite += cacheWrite
-	a.Requests += requests
-	a.Total += input + output + cacheRead + cacheWrite
-	// Money is the only field JSON cannot encode once it becomes Inf/NaN. A
-	// priced event whose unit price overflows the counters, or a running sum
-	// that overflows, is dropped from the cost (and flagged) rather than
-	// poisoning the whole Summary; the caller surfaces an explicit warning.
-	if priced && isFinite(cost) && isFinite(a.cost) && isFinite(a.cost+cost) {
-		a.cost += cost
-		a.priced = true
-	} else if priced {
+func (a *accum) add(b aggregate, cost charge) {
+	a.Input += b.Input
+	a.Output += b.Output
+	a.CacheRead += b.CacheRead
+	a.CacheWrite += b.CacheWrite
+	a.Requests += b.Requests
+	if cost.units == nil {
 		a.unpriced = true
-		a.overflow = true
-	} else {
-		a.unpriced = true
+		return
+	}
+	a.cost.add(cost)
+	if a.cost.overflows() {
+		// Retain the finite lower bound and all the token counters.
+		a.cost.units.Sub(a.cost.units, cost.units)
+		a.overflow, a.unpriced = true, true
 	}
 }
 
 func (a *accum) result() Bucket {
 	b := a.Bucket
 	b.Total = b.Input + b.Output + b.CacheRead + b.CacheWrite
-	if a.priced && isFinite(a.cost) {
-		cost := a.cost
+	if a.cost.units != nil {
+		cost := a.cost.amount()
 		b.Cost = &cost
 		b.CostPartial = a.unpriced
 	}
 	return b
+}
+
+func (b aggregate) tokens() model.ModelTokens {
+	return model.ModelTokens{Model: b.Model, Input: b.Input, Output: b.Output, CacheRead: b.CacheRead, CacheWrite: b.CacheWrite}
 }
 
 // Summary aggregates the cached per-file buckets for the last days local
@@ -236,30 +364,36 @@ func (s *Service) RangeWithin(from, to time.Time, roots []string) Summary {
 // than the fixed 31-day retention.
 func (s *Service) Range(from, to time.Time) Summary { return s.RangeWithin(from, to, nil) }
 
+func signedDayNumber(t time.Time, loc *time.Location) int64 {
+	y, m, d := t.In(loc).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400
+}
+
 // rangeDays is the local day span of [from,to), clamped to the retention.
+// Empty, inverted, or wholly out-of-retention ranges return (0, 0, 0).
 func (s *Service) rangeDays(from, to time.Time) (uint32, uint32, int) {
-	loc, _, _ := s.zone()
-	first := from.In(loc)
-	// to is exclusive: the last included day is the local day of to-1ns.
-	last := to.Add(-time.Nanosecond).In(loc)
-	firstDay := dayNumber(first, loc)
-	lastDay := dayNumber(last, loc)
-	if lastDay < firstDay {
-		lastDay = firstDay
+	if !from.Before(to) {
+		return 0, 0, 0
 	}
-	now := s.now().In(loc)
-	todayDay := dayNumber(now, loc)
-	earliest := todayDay - uint32(historyDays-1)
+	loc, _, _ := s.zone()
+	firstDay := signedDayNumber(from, loc)
+	// to is exclusive: the last included day is the local day of to-1ns.
+	lastDay := signedDayNumber(to.Add(-time.Nanosecond), loc)
+	todayDay := signedDayNumber(s.now(), loc)
+	earliest := todayDay - int64(historyDays-1)
+	if earliest < 0 {
+		earliest = 0
+	}
 	if firstDay < earliest {
 		firstDay = earliest
 	}
 	if lastDay > todayDay {
 		lastDay = todayDay
 	}
-	if lastDay < firstDay {
-		lastDay = firstDay
+	if firstDay > lastDay {
+		return 0, 0, 0
 	}
-	return firstDay, lastDay, int(lastDay-firstDay) + 1
+	return uint32(firstDay), uint32(lastDay), int(lastDay-firstDay) + 1
 }
 
 // aggregate sums the buckets of [firstDay,lastDay]; keep, when set, admits a
@@ -269,7 +403,13 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	now := s.now().In(loc)
 	todayDay := dayNumber(now, loc)
 	today := dayString(todayDay)
-	first := dayString(firstDay)
+	if days < 0 || (days > 0 && firstDay > lastDay) {
+		days = 0
+	}
+	first := ""
+	if days > 0 {
+		first = dayString(firstDay)
+	}
 
 	s.mu.RLock()
 	files := s.files
@@ -293,22 +433,9 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 		}
 	}
 	resolve := newResolver(projects)
-	runs := map[string]Run{}
-	if s.opts.Runs != nil {
-		list, err := s.opts.Runs()
-		if err != nil {
-			warnings = append(warnings, "读取 Agent 记录失败，用量按目录归属："+err.Error())
-		}
-		for _, r := range list {
-			for _, sid := range r.Sessions {
-				if sid == "" {
-					continue
-				}
-				if _, seen := runs[r.Engine+"\x00"+sid]; !seen {
-					runs[r.Engine+"\x00"+sid] = r
-				}
-			}
-		}
+	runs, err := s.runsBySource(files)
+	if err != nil {
+		warnings = append(warnings, "读取 Agent 记录失败，用量按目录归属："+err.Error())
 	}
 	byAgent := map[string]*accum{}
 	agentRows := map[string]AgentRank{}
@@ -328,8 +455,10 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	}
 
 	daily := map[uint32]*accum{}
-	for day := firstDay; day <= lastDay; day++ {
-		daily[day] = &accum{}
+	if days > 0 {
+		for day := firstDay; day <= lastDay; day++ {
+			daily[day] = &accum{}
+		}
 	}
 	total := &accum{}
 	byCLI := map[string]*accum{}
@@ -343,22 +472,25 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	costOverflow := map[string]bool{}
 	sumOverflow := map[string]bool{}
 
-	paths := make([]string, 0, len(files))
-	for path, st := range files {
-		if st == nil || len(st.Buckets) == 0 {
-			continue
+	var paths []string
+	if days > 0 {
+		paths = make([]string, 0, len(files))
+		for path, st := range files {
+			if st == nil || len(st.Buckets) == 0 {
+				continue
+			}
+			paths = append(paths, path)
 		}
-		paths = append(paths, path)
+		sort.Strings(paths)
 	}
-	sort.Strings(paths)
 	cwdLabels := make(map[string]string, 64)
 	for _, path := range paths {
 		st := files[path]
 		if st == nil {
 			continue
 		}
-		run, isRun := runs[st.Engine+"\x00"+SessionOf(st.Engine, path)]
-		home := homeSet[st.Home]
+		run, isRun := runs[runSource{st.Engine, SessionOf(st.Engine, path), st.Home}]
+		home := homeSet[homeKey{st.Engine, st.Home}]
 		for _, b := range st.Buckets {
 			if b.Day < firstDay || b.Day > lastDay || keep != nil && !keep(b.CWD) {
 				continue
@@ -379,26 +511,20 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 				}
 				cwdLabels[b.CWD] = workspace
 			}
-			cost, priced := 0.0, false
-			if c, ok := table.cost(Event{Model: b.Model, Input: b.Input, Output: b.Output, CacheRead: b.CacheRead, CacheWrite: b.CacheWrite}); ok {
-				if isFinite(c) {
-					cost, priced = c, true
-				} else {
-					// The configured unit price overflows these counters: keep
-					// tokens but never put an unencodable cost in the Summary.
-					costOverflow[model] = true
-					unpriced[b.Model] = true
-				}
-			} else {
+			cost := table.cost(b.tokens())
+			if cost.units != nil && cost.overflows() {
+				costOverflow[model] = true
+				cost = charge{}
+			}
+			if cost.units == nil {
 				unpriced[b.Model] = true
 			}
-			requests := b.Requests
-			total.add(b.Input, b.Output, b.CacheRead, b.CacheWrite, requests, cost, priced)
+			total.add(b, cost)
 			if a := daily[b.Day]; a != nil {
-				a.add(b.Input, b.Output, b.CacheRead, b.CacheWrite, requests, cost, priced)
+				a.add(b, cost)
 			}
 			cli, declared, claimEngine := cliOf(st, home, run, isRun, b.Model)
-			addRank(byCLI, cli, b, requests, cost, priced)
+			addRank(byCLI, cli, b, cost)
 			if declared {
 				byCLI[cli].declared = true
 				for _, w := range home.Wrappers {
@@ -423,7 +549,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 					if unclaimed[cli] == nil {
 						unclaimed[cli] = map[string]*accum{}
 					}
-					addRank(unclaimed[cli], model, b, requests, cost, priced)
+					addRank(unclaimed[cli], model, b, cost)
 				}
 			}
 			key := "ext\x00" + b.CWD
@@ -440,9 +566,9 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 			} else if _, ok := agentRows[key]; !ok {
 				agentRows[key] = AgentRank{Kind: "external", Name: top.short(b.CWD)}
 			}
-			addRank(byAgent, key, b, requests, cost, priced)
-			addRank(byModel, model, b, requests, cost, priced)
-			addRank(byWS, workspace, b, requests, cost, priced)
+			addRank(byAgent, key, b, cost)
+			addRank(byModel, model, b, cost)
+			addRank(byWS, workspace, b, cost)
 			if workspace == "其他" {
 				info := repoOf(b.CWD)
 				var key string
@@ -469,7 +595,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 						child = &otherChildAccum{path: childKey}
 						row.children[childKey] = child
 					}
-					child.add(b.Input, b.Output, b.CacheRead, b.CacheWrite, requests, cost, priced)
+					child.add(b, cost)
 					if b.Day > child.lastDay {
 						child.lastDay = b.Day
 					}
@@ -482,7 +608,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 						byOther[key] = row
 					}
 				}
-				row.add(b.Input, b.Output, b.CacheRead, b.CacheWrite, requests, cost, priced)
+				row.add(b, cost)
 			}
 		}
 	}
@@ -557,8 +683,10 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 		out.Pricing.UnpricedModels = append(out.Pricing.UnpricedModels, model)
 	}
 	sort.Strings(out.Pricing.UnpricedModels)
-	for day := firstDay; day <= lastDay; day++ {
-		out.Daily = append(out.Daily, Day{Date: dayString(day), Bucket: daily[day].result()})
+	if days > 0 {
+		for day := firstDay; day <= lastDay; day++ {
+			out.Daily = append(out.Daily, Day{Date: dayString(day), Bucket: daily[day].result()})
+		}
 	}
 	return out
 }
@@ -748,13 +876,13 @@ func claimProfileOf(w Wrapper) ClaimProfile {
 	return ClaimProfile{Name: w.Name, Command: w.Command, Models: slices.Clone(w.Models)}
 }
 
-func addRank(m map[string]*accum, name string, b aggregate, requests int64, cost float64, priced bool) {
+func addRank(m map[string]*accum, name string, b aggregate, cost charge) {
 	a := m[name]
 	if a == nil {
 		a = &accum{}
 		m[name] = a
 	}
-	a.add(b.Input, b.Output, b.CacheRead, b.CacheWrite, requests, cost, priced)
+	a.add(b, cost)
 }
 
 func ranks(m map[string]*accum) []Rank {

@@ -25,7 +25,7 @@ import { waitingSeenRead } from './waiting-seen-reads.js';
 import { contextMenu, toast } from './ui.js';
 import { openAddMenu } from './terminals.js';
 import { closeAgentTerminal, newWorkspace } from './sidebar.js';
-import { createImeGuard, bindImeGuard } from './ime.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { attentionKind } from './agentstate.js';
 import { attentionCounts, groupByWorkspace, filterAgents, sortCards, SORTS, usageLine, cardClock, nextMatching, spatialTarget,
   OVERVIEW_STATES, MR_FILTERS, filterAndCountCards, hasFilters, sanitizeFilters, loadOverviewFilters, saveOverviewFilters, projectOptions, stateBucket,
@@ -72,7 +72,7 @@ hostScope = loadOverviewHostScope(filterStore);
 if (hostScope !== HOST_SCOPE_ALL && filters.hosts.length) filters = sanitizeFilters({ ...filters, hosts: [] });
 let clock = 0, launching = false;
 const ime = createImeGuard();
-const visible = () => open && !document.hidden;
+const visible = () => open && !document.hidden && !document.getElementById?.('main')?.classList?.contains?.('settings-active');
 const scheduledUpdates = [];
 
 export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
@@ -120,7 +120,7 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
       hostScopeEl,
       sortEl,
       stopAllBtn,
-      h('button.icon-btn', { type: 'button', title: '刷新', 'aria-label': '刷新总览', onclick: () => load() }, icon('refresh')),
+      h('button.icon-btn', { type: 'button', title: '刷新', 'aria-label': '刷新总览', onclick: () => load({ manual: true }) }, icon('refresh')),
       h('button.icon-btn', { type: 'button', title: '关闭 (Esc)', 'aria-label': '关闭总览', onclick: () => closeOverview() }, icon('x'))),
     filtersEl,
     bodyEl);
@@ -138,9 +138,67 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
     const r = hostResults.get(hostID || activeHostID());
     if (r) { r.agentsEtag = ''; r.terminalsEtag = ''; }
   });
+  bus.on('seen-marked', ({ items } = {}) => {
+    if (!Array.isArray(items) || !items.length) return;
+    let touched = false;
+    for (const { run, hostID, at } of items) {
+      if (!run) continue;
+      for (const [key, r] of hostResults) {
+        if (!r || !sameHostID(key, hostID || activeHostID())) continue;
+        r.agentsEtag = '';
+        r.fetchedAt = 0;
+        for (const list of [r.agentsData, r.agents]) {
+          if (!Array.isArray(list)) continue;
+          for (const c of list) {
+            if (c?.run === run && c.state === 'done' && c.stateStartedAt === at) {
+              c.unread = false;
+              if (c.attention === 2) c.attention = 0;
+            }
+          }
+        }
+        touched = true;
+      }
+    }
+    if (loading) { pending = true; pendingForceAll = true; }
+    if (touched && loaded) {
+      syncAgents();
+      if (visible()) render();
+    }
+  });
+  bus.on('seen-undone', ({ hostIDs } = {}) => {
+    const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
+    let touched = false;
+    for (const [key, r] of hostResults) {
+      if (!r || !targets.some((h) => sameHostID(key, h))) continue;
+      r.agentsEtag = '';
+      r.fetchedAt = 0;
+      if (Array.isArray(r.agentsData)) keepUnread(r.agentsData, key);
+      if (Array.isArray(r.agents)) keepUnread(r.agents.filter((a) => !a?.unmanaged), key);
+      touched = true;
+    }
+    if (loading) { pending = true; pendingForceAll = true; }
+    if (touched && loaded) {
+      syncAgents();
+      if (visible()) render();
+    }
+  });
   bus.on('terminal-seen', ({ hostID } = {}) => {
     const r = hostResults.get(hostID || activeHostID());
     if (r) r.terminalsEtag = '';
+  });
+  bus.on('remote-terminal-closed', ({ hostID } = {}) => {
+    if (!hostID) return;
+    let touched = false;
+    for (const [key, r] of hostResults) {
+      if (!r || !sameHostID(key, hostID)) continue;
+      r.agentsEtag = '';
+      r.terminalsEtag = '';
+      r.fetchedAt = 0;
+      touched = true;
+    }
+    if (!touched) return;
+    if (loading) { pending = true; pendingForceAll = true; }
+    else if (visible() && hostScope === HOST_SCOPE_ALL) load({ forceAll: false });
   });
   // The sidebar's MR badges are the only MR source (no extra read here): when
   // a batch lands or its account scope changes, redraw the MR counts.
@@ -183,8 +241,11 @@ export function initOverview({ host, pick, pickWorkspace, mr } = {}) {
 export function openOverview({ only: o = null, away: filter = null, focus = null, allProjects = false } = {}) {
   if (!overlay) return false;
   ensureStylesheet('overview', asset('/css/overview.css'));
+  const prevMode = viewMode;
+  const prevScope = hostScope;
+  const prevHasFilters = hasFilters(filters);
+  if (allProjects || o || filter || focus) viewMode = 'agents';
   if (allProjects) {
-    viewMode = 'agents';
     filters = sanitizeFilters(null);
     saveOverviewFilters(filterStore, filters);
     setHostScope(HOST_SCOPE_CURRENT, { reload: false });
@@ -193,8 +254,18 @@ export function openOverview({ only: o = null, away: filter = null, focus = null
   const refilter = filter !== away || o !== only;
   away = filter;
   only = o;
-  if (open) { if (visible()) { if (refilter || focus) render(); else refreshHeader(); } return true; }
+  if (open) {
+    bus.emit('overview-visibility', true);
+    if (visible()) {
+      if (hostScope !== prevScope && !loaded) void load();
+      else if (refilter || focus || viewMode !== prevMode || hostScope !== prevScope || (allProjects && prevHasFilters)) render();
+      else refreshHeader();
+      if (!overlay.contains(document.activeElement)) overlay.focus();
+    }
+    return true;
+  }
   open = true;
+  bus.emit('overview-visibility', true);
   prevFocus = document.activeElement;
   prevTarget = captureFocusTarget(prevFocus);
   query = ''; sortBy = 'attention'; launching = false;
@@ -257,6 +328,7 @@ export function closeOverview({ restore = true } = {}) {
   launching = false;
   overlay.hidden = true;
   document.removeEventListener('keydown', onKey, true);
+  bus.emit('overview-visibility', false);
   const prev = prevFocus, target = prevTarget;
   prevFocus = prevTarget = null;
   if (restore && (had || document.activeElement === document.body)) restoreFocus(prev, target);
@@ -319,12 +391,21 @@ function clearFilters() {
   render();
 }
 
+const UPPER_OVERLAY = '.dialog, .palette, .backdrop, .menu, .ws-details-pop, .ports-pop, .tbs, .plan-pop, .usage-pop, .panel-shade:not([hidden]), #activity-timeline:not([hidden]), [role="dialog"]:not([hidden])';
+const hasUpperOverlay = () => [...document.querySelectorAll(UPPER_OVERLAY)]
+  .some((el) => !el.closest('[hidden], #terminal-grid'));
+
 function onKey(e) {
-  if (document.querySelector('.dialog, .palette, .backdrop, .menu')) return; // a dialog or menu above us owns the keys
+  if (hasUpperOverlay()) return; // a dialog, popover or menu above us owns the keys
   const t = e.target;
   const inFilter = t === filterEl;
   if (inFilter && ime.ownsKeyDown(e)) return;
   if (e.key === 'Escape') {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || isImeOwned(e)) return;
+    const active = document.activeElement;
+    const activeOutside = active && active !== document.body && active !== document.documentElement && !overlay.contains(active);
+    const targetOutside = t && t !== document && t !== document.body && t !== document.documentElement && !overlay.contains(t);
+    if (activeOutside || targetOutside) return;
     consume(e);
     // Text first, then the structured chips, then close.
     if (filterEl.value) setQuery('');
@@ -500,13 +581,17 @@ function syncAgents() {
   agents = mergeHostCards(results).agents;
 }
 
-async function load({ forceAll = true } = {}) {
+async function load({ forceAll = true, manual = false } = {}) {
   if (!visible()) return;
-  // Coalesce calls while one read is in flight without bumping `seq`, so an
-  // in-flight read for the same host and scope still commits when it lands
-  // while `pending` schedules one follow-up refresh. Host/scope/visibility
-  // transitions bump `seq` and abort `loadController` explicitly.
+  // Coalesce passive calls while one read is in flight without bumping `seq`, so
+  // an in-flight read for the same host and scope still commits when it lands
+  // while `pending` schedules one follow-up refresh. Explicit user refreshes and
+  // host/scope/visibility transitions bump `seq` and abort `loadController`.
   if (loading) {
+    if (manual) {
+      ++seq;
+      loadController?.abort();
+    }
     pending = true;
     if (forceAll) pendingForceAll = true;
     return;
@@ -550,11 +635,15 @@ async function loadCurrentHost(my, signal) {
       const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
       const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
       const terms304 = isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      const agentsBlanked = agents304 && !!prevAgentsEtag && agentsRes.etag === '';
+      const termsBlanked = terms304 && !!prevTermsEtag && termsRes.etag === '';
       return {
         agents304,
         terms304,
-        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
-        terminalsEtag: terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : ''),
+        agentsBlanked,
+        termsBlanked,
+        agentsEtag: agents304 ? (agentsBlanked ? '' : (agentsRes.etag || prevAgentsEtag)) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: terms304 ? (termsBlanked ? '' : (termsRes.etag || prevTermsEtag)) : (isEnv(termsRes) ? termsRes.etag || '' : ''),
         list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
         terminals: terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes),
       };
@@ -569,8 +658,25 @@ async function loadCurrentHost(my, signal) {
       return [env.list, env.terminals];
     });
     if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return false;
+    const curPrev = hostResults.get(hostID);
+    const agentsInvalidated = envelope.agents304 && (envelope.agentsBlanked || (!!prevAgentsEtag && curPrev?.agentsEtag !== prevAgentsEtag));
+    const termsInvalidated = envelope.terms304 && (envelope.termsBlanked || (!!prevTermsEtag && curPrev?.terminalsEtag !== prevTermsEtag));
+    if (agentsInvalidated) envelope.agentsEtag = '';
+    if (termsInvalidated) envelope.terminalsEtag = '';
+    if (agentsInvalidated || termsInvalidated) {
+      if (typeof pending !== 'undefined') { pending = true; pendingForceAll = true; }
+    }
     const now = Date.now();
     if (envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      if (agentsInvalidated || termsInvalidated) {
+        if (curPrev) {
+          if (agentsInvalidated) curPrev.agentsEtag = '';
+          if (termsInvalidated) curPrev.terminalsEtag = '';
+          curPrev.fetchedAt = 0;
+        }
+        error = '';
+        return false;
+      }
       prev.agentsEtag = envelope.agentsEtag;
       prev.terminalsEtag = envelope.terminalsEtag;
       prev.fetchedAt = now;
@@ -591,7 +697,7 @@ async function loadCurrentHost(my, signal) {
     const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
     hostResults.set(hostID, {
       status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
-      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: rawTerms, fetchedAt: now,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: rawTerms, fetchedAt: (agentsInvalidated || termsInvalidated) ? 0 : now,
     });
     error = '';
     return true;
@@ -635,12 +741,16 @@ async function loadOneHost(entry, my, hostIDs, signal) {
       const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
       const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
       const terms304 = !partial && isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      const agentsBlanked = agents304 && !!prevAgentsEtag && agentsRes.etag === '';
+      const termsBlanked = terms304 && !!prevTermsEtag && termsRes.etag === '';
       return {
         agents304,
         terms304,
+        agentsBlanked,
+        termsBlanked,
         partial,
-        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
-        terminalsEtag: partial ? '' : (terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : '')),
+        agentsEtag: agents304 ? (agentsBlanked ? '' : (agentsRes.etag || prevAgentsEtag)) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: partial ? '' : (terms304 ? (termsBlanked ? '' : (termsRes.etag || prevTermsEtag)) : (isEnv(termsRes) ? termsRes.etag || '' : '')),
         list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
         terminals: partial ? null : (terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes)),
       };
@@ -655,8 +765,24 @@ async function loadOneHost(entry, my, hostIDs, signal) {
       return [env.list, env.terminals];
     });
     if (!current()) return false;
+    const curPrev = hostResults.get(hostID);
+    const agentsInvalidated = envelope.agents304 && (envelope.agentsBlanked || (!!prevAgentsEtag && curPrev?.agentsEtag !== prevAgentsEtag));
+    const termsInvalidated = envelope.terms304 && (envelope.termsBlanked || (!!prevTermsEtag && curPrev?.terminalsEtag !== prevTermsEtag));
+    if (agentsInvalidated) envelope.agentsEtag = '';
+    if (termsInvalidated) envelope.terminalsEtag = '';
+    if (agentsInvalidated || termsInvalidated) {
+      if (typeof pending !== 'undefined') { pending = true; pendingForceAll = true; }
+    }
     const now = Date.now();
     if (!envelope.partial && envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      if (agentsInvalidated || termsInvalidated) {
+        if (curPrev) {
+          if (agentsInvalidated) curPrev.agentsEtag = '';
+          if (termsInvalidated) curPrev.terminalsEtag = '';
+          curPrev.fetchedAt = 0;
+        }
+        return false;
+      }
       prev.agentsEtag = envelope.agentsEtag;
       prev.terminalsEtag = envelope.terminalsEtag;
       prev.fetchedAt = now;
@@ -674,7 +800,7 @@ async function loadOneHost(entry, my, hostIDs, signal) {
     hostResults.set(hostID, {
       status: envelope.partial ? 'partial' : 'ok', name: entry.name, error: envelope.partial,
       agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
-      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: envelope.partial ? null : rawTerms, fetchedAt: now,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: envelope.partial ? null : rawTerms, fetchedAt: (agentsInvalidated || termsInvalidated) ? 0 : now,
     });
     return true;
   } catch (e) {

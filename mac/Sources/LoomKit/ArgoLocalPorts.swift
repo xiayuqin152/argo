@@ -239,8 +239,28 @@ public final class ArgoLocalPorts: @unchecked Sendable {
     /// The refusal for a channel of `channelHost` that would reach `target`,
     /// or nil. Every loopback spelling reaches the same port, so only the port
     /// counts; a unix socket target is never an Argo port.
-    public func refusal(target: ChannelTarget, channelHost: UUID) -> MacCapError? {
-        guard target.unixPath == nil, let owner = owner(of: target.port) else { return nil }
+    ///
+    /// When `forToMacChannel` is provided, a live listener owned by the exact
+    /// same `(channelHost, channel)` (with no saved tunnel entry and no
+    /// in-flight reservation on the port) is exempt so idempotent to-mac
+    /// re-open/restore does not refuse its own active port.
+    public func refusal(target: ChannelTarget, channelHost: UUID, forToMacChannel channel: String? = nil) -> MacCapError? {
+        guard target.unixPath == nil else { return nil }
+        let owner: Owner?
+        lock.lock()
+        if let savedOwner = saved[target.port] {
+            owner = savedOwner
+        } else if let liveOwner = owners[target.port] {
+            if let channel, liveOwner.host == channelHost, liveOwner.channel == channel {
+                owner = pending[target.port]?.owner
+            } else {
+                owner = liveOwner
+            }
+        } else {
+            owner = pending[target.port]?.owner
+        }
+        lock.unlock()
+        guard let owner else { return nil }
         let whose = owner.host == channelHost ? "本主机" : "主机"
         return MacCapError(.denied, "通道目标是\(whose) \(owner.hostName) 的隧道（Argo 在本地 127.0.0.1:\(target.port) 上的\(owner.service)），已拒绝")
     }

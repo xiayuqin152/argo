@@ -29,7 +29,7 @@ function createSessionCleanupView(hostApi, plan, { onDone, onOpenTrash, isCurren
     if (!valid()) return;
     dialog?.close(null); onOpenTrash?.();
   } }, '在回收站查看/撤销');
-  const node = h('section.session-cleanup', { 'aria-label': '批量清理计划' },
+  const node = h('section.session-cleanup', { 'aria-label': '批量清理计划', dataset: { draft: 'off' } },
     h('p.hint', `快照 ${plan.generation}：按当前过滤条件生成。执行只使用下面精确列出的会话，并再次检查日志指纹和活跃占用。`),
     summary, h('label.session-cleanup-all', all, '全选过滤结果'), list,
     h('div.vault-pagination', previous, next),

@@ -391,3 +391,113 @@ func TestTabLimitSkipsUserPagesInTheAgentsTabAndPagesWaitingForTheUser(t *testin
 		t.Fatal("a page that must not move was moved")
 	}
 }
+
+func openReplyTab(t *testing.T, e *brokerEnv, f *fakeHost, c Caller, tab, url string, args map[string]any) (map[string]any, string) {
+	t.Helper()
+	payload := map[string]any{"url": url}
+	for k, v := range args {
+		payload[k] = v
+	}
+	a, _ := json.Marshal(payload)
+	ch := e.doAsync(c, Params{Op: "open", Tab: tab, Args: a})
+	m := f.nextCommand()
+	if m.Op != "open" && m.Op != "goto" {
+		t.Fatalf("unexpected command: %+v", m)
+	}
+	replySessionPage(f, m)
+	r := <-ch
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	return r.v.(map[string]any), m.Op
+}
+
+func TestAgentExplicitTabWithNewRespectsTabLimit(t *testing.T) {
+	e, f := sessionBrowser(t)
+	c := Caller{WS: "w1", Run: "r1", Terminal: "term1"}
+	var ids []string
+	for _, u := range []string{"https://ex/1", "https://ex/2", "https://ex/3"} {
+		reply, op := openReply(t, e, f, c, u, true)
+		if op != "open" {
+			t.Fatalf("under limit op=%s", op)
+		}
+		ids = append(ids, reply["tab"].(Tab).ID)
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Use ids[0] so ids[1] is the least recently used page.
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: ids[0]}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Combining explicit --tab with --new (or --new-tab) must still enforce TabLimit.
+	reply, op := openReplyTab(t, e, f, c, ids[0], "https://ex/4", map[string]any{"new": true})
+	if op != "goto" || reply["tab"].(Tab).ID != ids[1] || reply["reused"] != true || reply["reason"] != "tab_limit" || reply["limit"] != DefaultTabLimit {
+		t.Fatalf("explicit --tab + --new bypassed limit: op=%s reply=%v, want LRU %s", op, reply, ids[1])
+	}
+	time.Sleep(2 * time.Millisecond)
+	reply, op = openReplyTab(t, e, f, c, ids[0], "https://ex/5", map[string]any{"newTab": true})
+	if op != "goto" || reply["tab"].(Tab).ID != ids[2] || reply["reused"] != true || reply["reason"] != "tab_limit" {
+		t.Fatalf("explicit --tab + --newTab bypassed limit: op=%s reply=%v, want LRU %s", op, reply, ids[2])
+	}
+	if n := len(ownTabs(e, c)); n != DefaultTabLimit {
+		t.Fatalf("own tabs = %d, want %d", n, DefaultTabLimit)
+	}
+
+	// Explicit --tab WITHOUT --new still navigates that exact tab directly.
+	reply, op = openReplyTab(t, e, f, c, ids[0], "https://ex/explicit", nil)
+	if op != "goto" || reply["tab"].(Tab).ID != ids[0] || reply["reason"] != nil {
+		t.Fatalf("explicit --tab without --new: op=%s reply=%v", op, reply)
+	}
+
+	// Unauthorized foreign explicit --tab with --new is still refused before open.
+	other := Caller{WS: "w1", Run: "r2", Terminal: "term2"}
+	otherReply, _ := openReply(t, e, f, other, "https://other/1", true)
+	foreignID := otherReply["tab"].(Tab).ID
+	raw, _ := json.Marshal(map[string]any{"url": "https://ex/foreign", "new": true})
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "open", Tab: foreignID, Args: raw}); faultCode(err) != "forbidden" {
+		t.Fatalf("foreign --tab + --new err = %v, want forbidden", err)
+	}
+
+	// Nonexistent explicit --tab with --new still returns tab_not_found.
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "open", Tab: "t999", Args: raw}); faultCode(err) != "tab_not_found" {
+		t.Fatalf("missing --tab + --new err = %v, want tab_not_found", err)
+	}
+
+	// User callers remain exempt from TabLimit even with explicit --tab + --new.
+	user := Caller{WS: "w1", User: true}
+	var userTab string
+	for i := 1; i <= DefaultTabLimit+1; i++ {
+		r, op := openReplyTab(t, e, f, user, userTab, "https://user/"+string(rune('0'+i)), map[string]any{"new": true})
+		if op != "open" {
+			t.Fatalf("user caller limited on tab %d: op=%s reply=%v", i, op, r)
+		}
+		userTab = r["tab"].(Tab).ID
+	}
+
+	// If the tab_limit-selected own page is closed mid-goto, open reports tab_not_found (not foreign_page).
+	if _, err := e.h.Do(context.Background(), c, Params{Op: "use", Tab: ids[2]}); err != nil {
+		t.Fatal(err)
+	}
+	rawMid, _ := json.Marshal(map[string]any{"url": "https://ex/mid-close", "new": true})
+	ch := e.doAsync(c, Params{Op: "open", Tab: ids[2], Args: rawMid})
+	cmd := f.nextCommand()
+	if cmd.Op != "goto" {
+		t.Fatalf("expected goto for tab_limit reuse, got %+v", cmd)
+	}
+	movedID := messageTabID(cmd.Tab)
+	e.h.mu.Lock()
+	otherGroup := e.h.callerGroupLocked(other).ID
+	for i := range e.h.state.Tabs {
+		if e.h.state.Tabs[i].ID == movedID {
+			e.h.state.Tabs[i].Group = otherGroup // simulate ownership change right as goto replies
+		}
+	}
+	e.h.mu.Unlock()
+	// Reply directly (without an intervening state frame) so goto returns into
+	// open()'s post-goto ownership check, exercising explicitTab == false.
+	f.reply(f.commandID(cmd), map[string]any{"page": map[string]any{"url": "https://ex/mid-close", "title": "Moved"}})
+	res := <-ch
+	if faultCode(res.err) != "tab_not_found" {
+		t.Fatalf("mid-goto ownership loss after tab_limit rewrite err = %v, want tab_not_found", res.err)
+	}
+}

@@ -132,6 +132,9 @@ test('FT65-05: Argo\'s own parts, counted from the page', () => {
   const b = argoParts({ editors: 1, editorShown: false, tabs: 0, terminals: 2, terminalMax: 40, inShell: false });
   assert.equal(b.text, '编辑器 1 个（隐藏 1 个） · 实时终端 2 个');
   assert.equal(argoParts({ editors: 0, editorShown: false, tabs: 0, terminals: 0, terminalMax: 40, inShell: true }).text, '编辑器 0 个 · 网页标签 0 个 · 实时终端 0 个');
+  // Native tabs (no embedded editor count passed): omit editor segment cleanly without "undefined".
+  assert.equal(argoParts({ tabs: 4, terminals: 12, terminalMax: 40, inShell: true }).text, '网页标签 4 个 · 实时终端 12 个');
+  assert.equal(argoParts({ tabs: 0, terminals: 2, terminalMax: 40, inShell: false }).text, '实时终端 2 个');
 });
 
 test('FT65-05: 释放后台的 runs every registered part once and says what it freed', async () => {

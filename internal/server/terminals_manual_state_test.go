@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -83,7 +84,7 @@ func TestTerminalUnmanagedClaudeNativeState(t *testing.T) {
 	// item, shared by Web and Mac, must rearm after item 1 was viewed.
 	screen := "claude-q1.txt"
 	oldScreen := askScreen
-	askScreen = func(*Server, string) (ptyd.Screen, error) {
+	askScreen = func(*ptyd.Client, context.Context, string) (ptyd.Screen, error) {
 		b, err := os.ReadFile(filepath.Join("..", "agent", "providers", "testdata", "dialogs", screen))
 		return ptyd.Screen{Lines: strings.Split(string(b), "\n")}, err
 	}
@@ -148,13 +149,16 @@ func TestManualTerminalStateRules(t *testing.T) {
 	question := done
 	question.Agents = []model.Agent{done.Agents[0].Clone()}
 	question.Agents[0].Entries = []model.Entry{{Role: "assistant", Text: "是否同意终止？", Time: at(-10 * time.Second)}}
-	check("unanswered final question", question, bell, state.Waiting, "等你回答")
+	gotPlain, plainAsk := manualTerminalState(question, providers.ManualSession{}, bell, termSignals{}, generic(bell), now)
+	if gotPlain.State != state.Waiting || gotPlain.StateText != "等你回答" || plainAsk == nil || plainAsk.Text != "是否同意终止？" || !plainAsk.PlainText {
+		t.Fatalf("unanswered final question: %+v %+v", gotPlain, plainAsk)
+	}
 	question.Agents[0].Interrupted = true
 	check("interrupted final question", question, bell, state.Done, "已中断")
 	check("no turn yet", model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Unknown}}}, bell, state.Done, "已完成")
 	asked := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Active, StatusAt: at(-time.Second), Ask: &model.Ask{Kind: "question", Text: "继续吗？", Options: []string{"是", "否"}, At: at(-time.Second)}}}}
 	got, ask := manualTerminalState(asked, providers.ManualSession{}, ptyd.Info{}, termSignals{}, terminalState{}, now)
-	if got.State != state.Waiting || ask == nil || ask.Text != "继续吗？" || len(ask.Options) != 2 {
+	if got.State != state.Waiting || ask == nil || ask.Text != "继续吗？" || len(ask.Options) != 2 || ask.PlainText {
 		t.Fatalf("ask: %+v %+v", got, ask)
 	}
 	failed := model.Snapshot{Agents: []model.Agent{{ID: "s", Status: model.Failed, Upstream: true, StatusAt: at(-time.Second)}}}
@@ -209,10 +213,8 @@ func TestManualInputState(t *testing.T) {
 		{"claude permission navigation", "claude", waiting, permission, ptyd.Screen{Lines: []string{"Do you want to proceed?", "❯ 1. Yes", "  2. No", "Esc to cancel"}, CursorY: 1}, now, nil, state.Waiting, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prev := resumeScreen
-			defer func() { resumeScreen = prev }()
-			resumeScreen = func(*Server, string) (ptyd.Screen, error) { return tc.screen, tc.err }
-			got, ask := new(Server).manualInputState(tc.engine, ptyd.Info{InputAt: tc.input, OutputAt: now}, tc.current, tc.ask, true)
+			defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return tc.screen, tc.err })()
+			got, ask := new(Server).manualInputState(context.Background(), tc.engine, ptyd.Info{InputAt: tc.input, OutputAt: now}, tc.current, tc.ask, true)
 			if got.State != tc.want || (ask != nil) != tc.keepAsk {
 				t.Fatalf("state = %+v ask = %+v, want %s keepAsk=%v", got, ask, tc.want, tc.keepAsk)
 			}
@@ -222,12 +224,10 @@ func TestManualInputState(t *testing.T) {
 		})
 	}
 	t.Run("quiet notification-only CLI is still running", func(t *testing.T) {
-		prev := resumeScreen
-		defer func() { resumeScreen = prev }()
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) { return busy, nil }
+		defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return busy, nil })()
 		info := ptyd.Info{InputAt: old, OutputAt: old.Add(time.Second)}
 		gs := genericTerminalState(info, termSignals{}, now)
-		got, _ := new(Server).manualInputState("codex", info, gs, nil, false)
+		got, _ := new(Server).manualInputState(context.Background(), "codex", info, gs, nil, false)
 		if got.State != state.Working {
 			t.Fatalf("quiet CLI with a live Working indicator: %+v", got)
 		}

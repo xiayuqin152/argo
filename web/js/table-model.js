@@ -13,9 +13,12 @@ export const cellText = (nodes) => (nodes || []).map((n) => (n.children ? cellTe
 // =HYPERLINK(...) would run): it gets a leading ' so it pastes as text
 // (BG50-02). A plain signed number (-0.5, +3.2%) or a placeholder (-)
 // stays as it is.
+export function safeTSVCell(v) {
+  return /^[=+\-@]/.test(v) && !NUMBER.test(v.trim()) && !EMPTY.test(v.trim()) ? "'" + v : v;
+}
+
 export function tableTSV(t, rows = t.rows) {
-  const safe = (v) => (/^[=+\-@]/.test(v) && !NUMBER.test(v.trim()) && !EMPTY.test(v.trim()) ? "'" + v : v);
-  const line = (cells) => cells.map((c) => safe(cellText(c).replace(/[\t\r\n]+/g, ' '))).join('\t');
+  const line = (cells) => cells.map((c) => safeTSVCell(cellText(c).replace(/[\t\r\n]+/g, ' '))).join('\t');
   return [line(t.head), ...rows.map(line)].join('\n');
 }
 

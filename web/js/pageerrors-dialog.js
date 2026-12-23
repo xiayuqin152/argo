@@ -3,6 +3,7 @@
 // records, across reloads and hosts, are in Argo 体检.
 import { h } from './util.js';
 import { modal, toast } from './ui.js';
+import { copyText } from './clipboard.js';
 import { pageErrors } from './pageerrors.js';
 import { headline, reportText } from './pageerrors-model.js';
 
@@ -19,7 +20,8 @@ export function openPageErrors() {
     buttons: [
       ...(lines ? [{
         label: '复制', primary: true, onClick: async () => {
-          try { await navigator.clipboard.writeText(text); toast('已复制'); } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
+          if (typeof copyText === 'function') await copyText(text, '已复制');
+          else { try { await navigator.clipboard.writeText(text); toast('已复制'); } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); } }
           return false;
         },
       }] : []),

@@ -9,8 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
+	"loom/internal/control"
 	"loom/internal/testisolate"
 )
 
@@ -181,5 +185,149 @@ cat <<'EOF'
 	}
 	if b, _ := os.ReadFile(checked); string(b) != "ran" {
 		t.Fatalf("confirmed check ran %q", b)
+	}
+}
+
+func TestTaskCheckCLIEnforcesCapAndTeamAuthBeforeRefresh(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "runtime"))
+	t.Setenv("LOOM_RUN_ID", "")
+	t.Setenv("LOOM_TASK_ID", "")
+
+	tasksDir, err := providers.TasksDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTask := func(id string, meta providers.TaskMeta) {
+		t.Helper()
+		dir := filepath.Join(tasksDir, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(struct {
+			Version int `json:"version"`
+			providers.TaskMeta
+		}{Version: 2, TaskMeta: meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state := os.Getenv("XDG_STATE_HOME")
+	teamA := model.Manifest{
+		ID: "cli-team-a", WorkspaceID: "ws-a", Created: time.Now(),
+		Profile: model.Profile{Engine: "codex"}, NativeHome: state,
+		RootSessionID: "cli-sess-a", Transcript: filepath.Join(base, "a.jsonl"),
+	}
+	teamB := model.Manifest{
+		ID: "cli-team-b", WorkspaceID: "ws-b", Created: time.Now(),
+		Profile: model.Profile{Engine: "codex"}, NativeHome: state,
+		RootSessionID: "cli-sess-b", Transcript: filepath.Join(base, "b.jsonl"),
+	}
+	for _, m := range []model.Manifest{teamA, teamB} {
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UTC()
+	secretWD := filepath.Join(base, "team-b-secret-wd")
+	if err := os.MkdirAll(secretWD, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const secretCmd = "echo secret-check-token"
+	// Foreign Team B task is stale TaskStarting so any accidental RefreshTask would converge it.
+	writeTask("tb-stale", providers.TaskMeta{
+		ID: "tb-stale", Run: teamB.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyWorkspace,
+		Workdir: secretWD, WriteRoot: secretWD, Status: providers.TaskStarting, Created: now.Add(-time.Hour),
+		CheckSpec: &providers.TaskCheckSpec{Command: secretCmd, Source: providers.CheckSourceRepo},
+	})
+	writeTask("tb-done", providers.TaskMeta{
+		ID: "tb-done", Run: teamB.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyWorkspace,
+		Workdir: secretWD, WriteRoot: secretWD, Status: providers.TaskDone, Created: now, Finished: &now,
+		Outcome:      providers.OutcomeReportedDone,
+		CheckSpec:    &providers.TaskCheckSpec{Command: secretCmd, Source: providers.CheckSourceRepo},
+		Coordination: &providers.TaskCoordination{Messages: []providers.TaskMessage{}, NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Summary: "ok", Verified: []providers.VerifiedStep{{Cmd: "true", OK: true}}},
+	})
+	writeTask("ta-done", providers.TaskMeta{
+		ID: "ta-done", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyWorkspace,
+		Workdir: base, WriteRoot: base, Status: providers.TaskDone, Created: now, Finished: &now,
+		Outcome:      providers.OutcomeReportedDone,
+		CheckSpec:    &providers.TaskCheckSpec{Command: "echo team-a-check", Source: providers.CheckSourceRepo},
+		Coordination: &providers.TaskCoordination{Messages: []providers.TaskMessage{}, NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Summary: "ok", Verified: []providers.VerifiedStep{{Cmd: "true", OK: true}}},
+	})
+	// Queued checks on same team A: workspace-shell cancels same-tier checks,
+	// and is refused on higher-autonomy (full) checks (BG1-04).
+	writeTask("ta-cancel-shell", providers.TaskMeta{
+		ID: "ta-cancel-shell", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyShell,
+		Workdir: base, WriteRoot: base, Status: providers.TaskDone, Created: now, Finished: &now,
+		CheckSpec: &providers.TaskCheckSpec{Command: "true", Source: providers.CheckSourceTask},
+		Check:     &providers.TaskCheck{Command: "true", State: providers.CheckStateRunning, Queued: &now},
+	})
+	writeTask("ta-cancel-full", providers.TaskMeta{
+		ID: "ta-cancel-full", Run: teamA.ID, CLI: "claude", Engine: "claude", Autonomy: providers.AutonomyFull,
+		Workdir: base, WriteRoot: base, Status: providers.TaskDone, Created: now, Finished: &now,
+		CheckSpec: &providers.TaskCheckSpec{Command: "true", Source: providers.CheckSourceTask},
+		Check:     &providers.TaskCheck{Command: "true", State: providers.CheckStateRunning, Queued: &now},
+	})
+
+	// 1) Capped workspace-shell worker on Team A cannot preview or confirm ta-done,
+	// cannot cancel a higher-autonomy queued check (ta-cancel-full), and CAN cancel
+	// a same-tier queued check (ta-cancel-shell).
+	pid := os.Getpid()
+	start := providers.ProcessStart(pid)
+	writeTask("caller-shell", providers.TaskMeta{
+		ID: "caller-shell", Run: teamA.ID, CLI: "codex", Engine: "codex", Autonomy: providers.AutonomyShell,
+		Workdir: base, Status: providers.TaskRunning, PID: pid, ProcessStart: start, Created: now,
+	})
+	for _, args := range [][]string{{"ta-done"}, {"ta-done", "--yes"}} {
+		err := taskCheck(args)
+		if err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "不能确认运行复核命令") {
+			t.Fatalf("capped worker taskCheck(%v) = %v (code=%d), want cap refusal", args, err, control.ExitCode(err))
+		}
+	}
+	if err := taskCheck([]string{"cancel", "ta-cancel-full"}); err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "取消排队中的复核") {
+		t.Fatalf("capped worker task check cancel on AutonomyFull target = %v (code=%d), want autonomy cap refusal", err, control.ExitCode(err))
+	}
+	if got, err := providers.ReadTaskReadOnly("ta-cancel-full"); err != nil || got.Check == nil || got.Check.State != providers.CheckStateRunning {
+		t.Fatalf("refused cancel mutated ta-cancel-full: %+v %v", got.Check, err)
+	}
+	if err := taskCheck([]string{"cancel", "ta-cancel-shell"}); err != nil {
+		t.Fatalf("same-team capped worker task check cancel on same-tier target failed: %v", err)
+	}
+
+	// 2) Full-autonomy Team A worker cannot preview, converge, or confirm Team B tasks,
+	// can cancel Team A's AutonomyFull queued check, and previewing Team A's own task
+	// without --yes still exits with usage code 2.
+	writeTask("caller-shell", providers.TaskMeta{
+		ID: "caller-shell", Run: teamA.ID, CLI: "codex", Engine: "codex", Autonomy: providers.AutonomyFull,
+		Workdir: base, Status: providers.TaskRunning, PID: pid, ProcessStart: start, Created: now,
+	})
+	if err := taskCheck([]string{"cancel", "ta-cancel-full"}); err != nil {
+		t.Fatalf("full-autonomy Team A worker task check cancel on ta-cancel-full failed: %v", err)
+	}
+	for _, args := range [][]string{{"tb-stale"}, {"tb-done"}, {"tb-done", "--yes"}} {
+		err := taskCheck(args)
+		if err == nil || control.ExitCode(err) != control.CodeFailed || !strings.Contains(err.Error(), "caller's team") {
+			t.Fatalf("Team A caller taskCheck(%v) = %v (code=%d), want caller's team refusal", args, err, control.ExitCode(err))
+		}
+	}
+	if got, err := providers.ReadTaskReadOnly("tb-stale"); err != nil || got.Status != providers.TaskStarting {
+		t.Fatalf("foreign taskCheck converged tb-stale: status=%s err=%v", got.Status, err)
+	}
+	if err := taskCheck([]string{"ta-done"}); control.ExitCode(err) != control.CodeUsage {
+		t.Fatalf("authorized preview without --yes got %v (code=%d), want usage code 2", err, control.ExitCode(err))
 	}
 }

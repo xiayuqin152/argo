@@ -41,7 +41,7 @@ export const EVENTS = [
   ['agent.done', 'Agent 做完一轮'],
   ['task.done', '后台任务完成'],
   ['task.failed', '后台任务失败'],
-  ['task.question', '没有 Lead 的后台任务提问或受阻（勾了「后台任务完成」也会收到）'],
+  ['task.question', '独立任务受阻（仅发送状态）'],
   ['schedule.result', '定时任务结果'],
   ['scm.result', 'SCM 编译失败或超时'],
   ['scm.passed', 'SCM 编译通过'],

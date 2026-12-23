@@ -22,9 +22,12 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // Probe is why this host cannot start commands in user scopes, "" when it
@@ -150,6 +153,73 @@ func TerminalUnit(id string) string { return prefix + "-term-" + id + ".scope" }
 // current name or the one a 1.0.9 ptyd gave it.
 func IsTerminalUnit(unit, id string) bool {
 	return unit == TerminalUnit(id) || unit == legacyPrefix+"-term-"+id+".scope"
+}
+
+// IsTerminalScopeUnit reports whether unit is any Argo/Loom terminal scope
+// (`argo-term-*.scope` or `loom-term-*.scope`).
+func IsTerminalScopeUnit(unit string) bool {
+	if !strings.HasSuffix(unit, ".scope") {
+		return false
+	}
+	body := strings.TrimSuffix(unit, ".scope")
+	if id, ok := strings.CutPrefix(body, prefix+"-term-"); ok && id != "" {
+		return true
+	}
+	if id, ok := strings.CutPrefix(body, legacyPrefix+"-term-"); ok && id != "" {
+		return true
+	}
+	return false
+}
+
+// CurrentUnit returns this process's systemd scope/service unit name on Linux,
+// or "" outside Linux or when no systemd cgroup is present.
+func CurrentUnit() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	b, err := os.ReadFile(procDir + "/self/cgroup")
+	if err != nil {
+		return ""
+	}
+	_, cg, ok := SystemdCgroup(b)
+	if !ok {
+		return ""
+	}
+	return Unit(cg)
+}
+
+var (
+	daemonScopeSeq   atomic.Uint64
+	daemonScopeProbe = Unavailable
+	daemonScopeWrap  = Wrap
+)
+
+// DaemonUnit returns a unique non-terminal user scope unit name for a detached
+// Argo daemon process (distinct from argo-term-*, argo-task-*, and argo-runner-*).
+func DaemonUnit(role string) string {
+	now := time.Now().UnixNano()
+	if now < 0 {
+		now = 0
+	}
+	return fmt.Sprintf("%s-daemon-%s-%d-%d-%d.scope", prefix, role, os.Getpid(), now, daemonScopeSeq.Add(1))
+}
+
+// LeaveTerminalScope rewrites cmd to start in a dedicated non-terminal user
+// scope when the current process is inside an argo-term-*/loom-term-* scope on
+// Linux and systemd user scopes are available. When not in a terminal scope or
+// when user scopes are unavailable, cmd is left unchanged.
+func LeaveTerminalScope(cmd *exec.Cmd, role string) (unit, why string) {
+	if runtime.GOOS != "linux" || !IsTerminalScopeUnit(CurrentUnit()) {
+		return "", ""
+	}
+	if why = daemonScopeProbe(); why != "" {
+		return "", why
+	}
+	unit = DaemonUnit(role)
+	if why = daemonScopeWrap(cmd, unit); why != "" {
+		return "", why
+	}
+	return unit, ""
 }
 
 // SystemdCgroup returns the systemd hierarchy line of a /proc/<pid>/cgroup

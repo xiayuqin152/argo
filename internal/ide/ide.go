@@ -47,10 +47,7 @@ type SessionInfo struct {
 
 // Options configures a Manager.
 type Options struct {
-	// AuthorizeContext checks a current exact editor source, whose context may
-	// differ from the target Agent. It does not extend the session's IDE roots.
-	AuthorizeContext func(ws, context, window string, folders []string, path string) error
-	// Bridge forwards tool calls to loom-bridge. Required.
+	// Bridge forwards tool calls to the workspace's editor. Required.
 	Bridge Bridge
 	// Live lists the runs whose agent terminal still exists; sessions of
 	// other runs are stopped. An error (ptyd briefly unreachable) keeps
@@ -119,7 +116,7 @@ type Session struct {
 	conns map[*client]struct{}
 
 	// Selections are coalesced and sent from one goroutine so a slow
-	// Claude never blocks loom-bridge's read loop; only the latest counts.
+	// Claude never blocks the editor; only the latest counts.
 	selMu         sync.Mutex
 	selNext       *Selection
 	selAck        chan error
@@ -181,6 +178,7 @@ type client struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wmu     sync.Mutex
+	calls   sync.Map // request ID -> context.CancelFunc, local to this client
 	closing sync.Once
 }
 
@@ -248,7 +246,7 @@ func (m *Manager) StartSession(run string, info SessionInfo) ([]string, error) {
 	for _, r := range roots {
 		sv.Roots = append(sv.Roots, r.Path)
 	}
-	if _, err := m.open(sv, ln, dir); err != nil {
+	if _, err := m.open(sv, ln, dir, true); err != nil {
 		return nil, err
 	}
 	return []string{
@@ -288,8 +286,10 @@ func savedDir() (string, error) {
 }
 
 // open serves sv on ln, writes its lock file and its record, and registers
-// the session.
-func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, error) {
+// the session. When replace is true (StartSession), an existing session for
+// sv.Run is forgotten and closed atomically without racing on the shared saved
+// record path; Restore passes replace=false so it never clobbers a newer session.
+func (m *Manager) open(sv saved, ln net.Listener, lockDir string, replace bool) (*Session, error) {
 	sdir, err := savedDir()
 	if err != nil {
 		ln.Close()
@@ -322,17 +322,36 @@ func (m *Manager) open(sv saved, ln net.Listener, lockDir string) (*Session, err
 		s.close()
 		return nil, errors.New("Argo 正在关闭")
 	}
-	if _, dup := m.sessions[sv.Run]; dup {
-		m.mu.Unlock()
-		s.close()
-		return nil, errors.New("这个 Agent 已有 IDE 会话")
+	var prev *Session
+	if existing, dup := m.sessions[sv.Run]; dup {
+		if !replace {
+			m.mu.Unlock()
+			s.close()
+			return nil, errors.New("这个 Agent 已有 IDE 会话")
+		}
+		// Wake any pending manual-context clear and remove the prior saved
+		// record under prev.manualMu before writing the replacement's record
+		// at the same <state>/ide/<run>.json path.
+		existing.signalClose()
+		existing.manualMu.Lock()
+		existing.forget()
+		existing.manualMu.Unlock()
+		prev = existing
 	}
+	// Serialize the initial record with manual context changes for this run.
+	s.manualMu.Lock()
 	m.sessions[sv.Run] = s
 	m.mu.Unlock()
 	b, _ := json.Marshal(sv)
 	s.saved = filepath.Join(sdir, sv.Run+".json")
-	if err := writeAtomic(s.saved, b); err != nil {
-		m.StopSession(sv.Run)
+	err = writeAtomic(s.saved, b)
+	s.manualMu.Unlock()
+	if prev != nil {
+		prev.close()
+	}
+	if err != nil {
+		m.stopSessionIf(sv.Run, s)
+		s.close()
 		return nil, err
 	}
 	go func() { _ = s.srv.Serve(ln) }()
@@ -368,10 +387,12 @@ func (m *Manager) Restore(live map[string]bool) {
 		}
 		path := filepath.Join(sdir, e.Name())
 		var sv saved
-		b, err := os.ReadFile(path)
-		if err == nil {
-			err = json.Unmarshal(b, &sv)
+		b, err := paths.ReadIdentity(path)
+		if err != nil {
+			log.Printf("ide: 无法读取 %s，保留原文件：%v", path, err)
+			continue
 		}
+		err = json.Unmarshal(b, &sv)
 		if err == nil && (sv.Run+".json" != e.Name() || sv.Port <= 0 || sv.Token == "") {
 			err = errors.New("记录不完整")
 		}
@@ -396,7 +417,7 @@ func (m *Manager) Restore(live map[string]bool) {
 			_ = os.Remove(path)
 			continue
 		}
-		if _, err := m.open(sv, ln, dir); err != nil {
+		if _, err := m.open(sv, ln, dir, false); err != nil {
 			log.Printf("ide: 恢复 %s：%v", sv.Run, err)
 		}
 	}
@@ -412,13 +433,26 @@ func writeAtomic(path string, b []byte) error {
 
 // StopSession ends one agent's endpoint and removes its lock file.
 func (m *Manager) StopSession(run string) {
+	m.stopSessionIf(run, nil)
+}
+
+func (m *Manager) stopSessionIf(run string, target *Session) {
 	m.mu.Lock()
 	s := m.sessions[run]
-	delete(m.sessions, run)
+	if s != nil && (target == nil || s == target) {
+		// Wake a pending clear before waiting for the last record write.
+		// A replacement must not reuse the record until it is removed.
+		s.signalClose()
+		s.manualMu.Lock()
+		s.forget()
+		s.manualMu.Unlock()
+		delete(m.sessions, run)
+	} else {
+		s = nil
+	}
 	m.mu.Unlock()
 	if s != nil {
 		s.close()
-		s.forget()
 	}
 }
 
@@ -426,6 +460,7 @@ func (m *Manager) StopSession(run string) {
 func (s *Session) forget() {
 	if s.saved != "" {
 		_ = os.Remove(s.saved)
+		_ = os.Remove(s.saved + ".tmp")
 	}
 }
 
@@ -487,15 +522,15 @@ func (m *Manager) reap() {
 		return
 	}
 	m.mu.Lock()
-	var gone []string
+	var gone []*Session
 	for run, s := range m.sessions {
 		if !live[run] && time.Since(s.started) > m.opts.StartGrace {
-			gone = append(gone, run)
+			gone = append(gone, s)
 		}
 	}
 	m.mu.Unlock()
-	for _, run := range gone {
-		m.StopSession(run)
+	for _, s := range gone {
+		m.stopSessionIf(s.Run, s)
 	}
 }
 
@@ -602,8 +637,12 @@ func (s *Session) showLock() {
 	}
 }
 
-func (s *Session) close() {
+func (s *Session) signalClose() {
 	s.closing.Do(func() { close(s.done) })
+}
+
+func (s *Session) close() {
+	s.signalClose()
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
@@ -636,7 +675,7 @@ func (m *Manager) sweep() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		b, err := os.ReadFile(path)
+		b, err := paths.ReadIdentity(path)
 		if err != nil {
 			continue
 		}
@@ -661,19 +700,21 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// Selection is one selection change in a VS Code window. Lines are 1-based
+// Selection is one selection change in an editor window. Lines are 1-based
 // and EndLine/EndChar are the raw selection end (a selection ending at
 // column 0 keeps that line); characters are 0-based. Empty Text clears the
 // selection.
 type Selection struct {
-	Workspaces         []string // workspaces the window is bound to
-	Path               string
-	StartLine, EndLine int
-	StartChar, EndChar int
-	Text               string
+	Workspaces []string `json:"-"` // Set by the sender after checking the workspace.
+	Path       string   `json:"path"`
+	StartLine  int      `json:"startLine"`
+	EndLine    int      `json:"endLine"`
+	StartChar  int      `json:"startCharacter"`
+	EndChar    int      `json:"endCharacter"`
+	Text       string   `json:"text"`
 }
 
-// Selection reports a selection from loom-bridge to the agents of the
+// Selection reports an editor selection to the agents of the
 // window's workspaces whose roots contain the file.
 func (m *Manager) Selection(sel Selection) {
 	if !filepath.IsAbs(sel.Path) || len(sel.Workspaces) == 0 {
@@ -743,14 +784,10 @@ func (m *Manager) Register(mux *http.ServeMux) {
 			WS      string `json:"ws"`
 			Context string `json:"context"`
 			Path    string `json:"path"`
-			Source  *struct {
-				WS      string   `json:"ws"`
-				Context string   `json:"context"`
-				Window  string   `json:"window"`
-				Folders []string `json:"folders"`
-			} `json:"source"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v); err != nil || v.WS == "" || v.Context == "" {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&v); err != nil || v.WS == "" || v.Context == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "需要工作区和上下文"})
 			return
 		}
@@ -761,15 +798,15 @@ func (m *Manager) Register(mux *http.ServeMux) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Agent IDE 会话不属于当前上下文"})
 			return
 		}
-		authorized := filepath.IsAbs(v.Path) && s.contains(v.Path)
-		if v.Source != nil {
-			authorized = v.Source.WS == v.WS && m.opts.AuthorizeContext != nil && m.opts.AuthorizeContext(v.WS, v.Source.Context, v.Source.Window, v.Source.Folders, v.Path) == nil
-		}
-		if !authorized {
+		if _, err := s.checkPath(v.Path); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "路径不在 Agent 工作区根目录内"})
 			return
 		}
-		if err := s.useManualContext(filepath.Clean(v.Path)); err != nil {
+		if err := s.useManualContext(r.Context(), filepath.Clean(v.Path)); err != nil {
+			if err == r.Context().Err() {
+				writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "切换上下文的请求已取消"})
+				return
+			}
 			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -782,9 +819,19 @@ func (m *Manager) Register(mux *http.ServeMux) {
 	})
 }
 
-func (s *Session) useManualContext(path string) error {
+var errSessionClosed = errors.New("Agent IDE 会话已关闭")
+
+func (s *Session) useManualContext(ctx context.Context, path string) error {
 	s.manualMu.Lock()
 	defer s.manualMu.Unlock()
+	// The request may have been canceled while another clear was in flight.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return errSessionClosed
+	default:
+	}
 	record := s.record
 	record.ManualContext, record.ContextPath = true, path
 	b, err := json.Marshal(record)
@@ -810,7 +857,7 @@ func (s *Session) useManualContext(path string) error {
 	case err := <-ack:
 		return err
 	case <-s.done:
-		return errors.New("Agent IDE 会话已关闭")
+		return errSessionClosed
 	}
 }
 
@@ -818,16 +865,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-// contains reports whether path is inside one of the session's roots. A path
-// that does not exist yet resolves through its nearest existing parent.
-func (s *Session) contains(path string) bool {
-	real, err := resolveExisting(path)
-	if err != nil {
-		return false
-	}
-	return s.containsResolved(real, nil)
 }
 
 func (s *Session) containsResolved(real string, resolvedRoots map[string]string) bool {

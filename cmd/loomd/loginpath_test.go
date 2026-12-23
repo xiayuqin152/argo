@@ -317,7 +317,7 @@ func TestLoginPathDoesNotWaitForAHangingShell(t *testing.T) {
 	}
 	t.Setenv("PATH", testisolate.Path())
 	snap, home := loginPathFixture(t, "sleep 30\n")
-	snap.Timeout = 400 * time.Millisecond
+	snap.Timeout = 1500 * time.Millisecond
 	before := os.Getenv("PATH")
 	start := time.Now()
 	l := startLoginPathEvery(snap, 20*time.Millisecond)
@@ -325,16 +325,50 @@ func TestLoginPathDoesNotWaitForAHangingShell(t *testing.T) {
 		t.Fatalf("starting the watcher took %v", d)
 	}
 	defer l.close()
-	time.Sleep(700 * time.Millisecond)
+	select {
+	case <-l.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hanging shell did not release waiting launches")
+	}
 	if got := os.Getenv("PATH"); got != before {
 		t.Fatalf("PATH after a hanging shell = %q, want %q", got, before)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("export PATH=\"$HOME/late/bin:$PATH\"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeRC(t, filepath.Join(home, ".profile"), "export PATH=\"$HOME/late/bin:$PATH\"\n")
 	waitForPath(t, "the fixed rc", func(p string) bool {
 		return strings.HasPrefix(p, filepath.Join(home, "late", "bin")+":")
 	})
+}
+
+func TestLoginPathFollowsHomeIdentity(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	snap, _ := loginPathCountingFixture(t)
+	// The same shell and cache can be shared by homes without any rc files.
+	link := filepath.Join(t.TempDir(), "home")
+	first, next := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", first)
+	stamp := snap.Stamp()
+	t.Setenv("HOME", next)
+	if snap.Stamp() == stamp {
+		t.Error("another login home reused the previous PATH stamp")
+	}
+	if err := os.Symlink(first, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", link)
+	if _, err := snap.Get(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(next, link+".new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(link+".new", link); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Changed() {
+		t.Fatal("retargeting HOME kept the old login snapshot")
+	}
 }
 
 func TestLoginPathDiskCacheSyncSeedAndNoOpApply(t *testing.T) {
@@ -347,8 +381,16 @@ func TestLoginPathDiskCacheSyncSeedAndNoOpApply(t *testing.T) {
 	one := filepath.Join(home, "one", "bin")
 
 	l1 := startLoginPathEvery(snap, time.Hour)
-	waitForPath(t, "initial capture", func(p string) bool { return strings.HasPrefix(p, one+":") })
+	select {
+	case <-l1.ready:
+	case <-time.After(5 * time.Second):
+		l1.close()
+		t.Fatal("login PATH never became ready")
+	}
 	l1.close()
+	if got := os.Getenv("PATH"); !strings.HasPrefix(got, one+":") {
+		t.Fatalf("PATH at first capture = %q", got)
+	}
 
 	cachePath, err := loginPathCachePath()
 	if err != nil {
@@ -388,6 +430,9 @@ func TestLoginPathDiskCacheSyncSeedAndNoOpApply(t *testing.T) {
 	snap2 := &loginenv.Snapshot{Shell: snap.Shell, Exe: exe, Timeout: 3 * time.Second}
 	l2 := startLoginPathEvery(snap2, time.Hour)
 	defer l2.close()
+	if l2.ready != nil {
+		t.Fatal("valid login PATH cache still waits for the shell")
+	}
 
 	// Synchronous seed must already be visible immediately after startLoginPathEvery.
 	if got := os.Getenv("PATH"); !strings.HasPrefix(got, one+":") {

@@ -36,6 +36,54 @@ public final class TailcatForward: @unchecked Sendable {
     // Test injection stays internal. Production always checks the app resource.
     init(queue: DispatchQueue, executable: URL) { self.queue = queue; self.executable = executable }
 
+    /// Runs `operation` against either the host's direct gateway address or an
+    /// ephemeral loopback Tailcat forwarder torn down on exit, error, or cancellation.
+    internal static func withEndpoint<T>(
+        host: LoomHost,
+        tailcatAddress: String?,
+        queue: DispatchQueue,
+        executable: URL? = nil,
+        operation: (String, Int) async throws -> T
+    ) async throws -> T {
+        try host.validate()
+        guard host.transport == .tailcat else {
+            return try await operation(host.address, host.gatewayPort)
+        }
+        guard let address = tailcatAddress else {
+            throw LoomError.message("本地凭据存储里没有 Tailcat 凭据，请编辑远程并粘贴 argo tailcat code 的连接码")
+        }
+        let forward = executable.map { TailcatForward(queue: queue, executable: $0) } ?? TailcatForward(queue: queue)
+        let cancelled = Flag()
+        defer { queue.async { forward.stop() } }
+        return try await withTaskCancellationHandler {
+            let ready: Ready = try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if cancelled.value {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    forward.start(
+                        address: address,
+                        port: host.gatewayPort,
+                        completion: { result in
+                            if cancelled.value {
+                                continuation.resume(throwing: CancellationError())
+                            } else {
+                                continuation.resume(with: result.mapError { $0 as Error })
+                            }
+                        },
+                        exited: {}
+                    )
+                }
+            }
+            try Task.checkCancellation()
+            return try await operation("127.0.0.1", ready.port)
+        } onCancel: {
+            cancelled.raise()
+            queue.async { forward.stop() }
+        }
+    }
+
     deinit {
         releasePipes()
         if let p = process, p.isRunning {

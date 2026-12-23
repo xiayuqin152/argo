@@ -50,35 +50,73 @@ func (e *env) conflict(target string, body any) (msg, suggestion string) {
 	return out.Error, out.Suggestion
 }
 
+// Register the selected checkouts through the Project API. The v3 fixture
+// supplies its own repository labels and workspace name, unlike a new project.
+func (e *env) taskWorkspace(paths ...string) wsView {
+	e.t.Helper()
+	var result struct {
+		Created []struct {
+			Project   struct{ ID, Name, Path string }
+			Workspace wsView
+		}
+	}
+	e.api(http.MethodPost, "/api/projects/import", map[string]any{"name": "acme", "paths": paths}, &result)
+	if len(result.Created) != 1 {
+		e.t.Fatalf("imported projects: %+v", result.Created)
+	}
+	p, ws := result.Created[0].Project, result.Created[0].Workspace
+	if p.Name != "acme" || p.Path != paths[0] || ws.ProjectID != p.ID || ws.Name != "default" || ws.Path != p.Path {
+		e.t.Fatalf("initial project and workspace: %+v", result.Created[0])
+	}
+	return ws
+}
+
 func TestContainerTaskCreateAppendChangesDeleteAndRetire(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
-	c := e.container()
-	v := e.projectFixture(c, "acme")
-	id := v.ID
+	e := taskMetadataEnv(t)
+	// The project keeps the selected spelling. Git identifies the repository
+	// and reports changed files using physical checkout paths.
+	physical, err := filepath.EvalSymlinks(e.container())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := filepath.Join(e.home, "project alias")
+	if err := os.Symlink(physical, c); err != nil {
+		t.Fatal(err)
+	}
 	a, b := filepath.Join(c, "repos/a"), filepath.Join(c, "repos/b")
-	head := git(t, filepath.Join(a, "main"), "rev-parse", "HEAD")
+	mainA, mainB := filepath.Join(a, "main"), filepath.Join(b, "main")
+	repoA, repoB := filepath.Join(physical, "repos/a/main"), filepath.Join(physical, "repos/b/main")
+	wtA, wtB := filepath.Join(a, "worktrees/t1"), filepath.Join(b, "worktrees/t1")
+	id := e.taskWorkspace(c,
+		mainA, filepath.Join(a, "worktrees/feat"),
+		mainB, filepath.Join(b, "worktrees/feat"),
+		filepath.Join(c, "repos/flat/svc"),
+	).ID
+	head := git(t, mainA, "rev-parse", "HEAD")
 
 	var tv wsTaskView
 	e.api(http.MethodPost, "/api/workspaces/"+id+"/tasks", map[string]any{"name": "t1", "repos": []string{"a"}, "base": "master"}, &tv)
 	if tv.Name != "t1" || len(tv.Repos) != 1 {
 		t.Fatalf("created: %+v", tv)
 	}
-	if r := tv.Repos[0]; r.Name != "a" || r.Repo != "a" || r.Path != filepath.Join(a, "worktrees/t1") || r.Branch != "t1" || r.Base != "master" || r.Commit != head || !r.NewBranch {
+	if r := tv.Repos[0]; r.Name != "a" || r.Root != mainA || r.Repo != repoA ||
+		r.Path != wtA || r.Branch != "t1" || r.Base != "master" || r.Commit != head || !r.NewBranch {
 		t.Fatalf("repo a: %+v", r)
 	}
-	if roots := taskOf(tv.Workspace, "t1"); len(roots) != 1 || roots[0] != filepath.Join(a, "worktrees/t1") {
+	if roots := taskOf(tv.Workspace, "t1"); len(roots) != 1 || roots[0] != wtA {
 		t.Fatalf("task in workspace: %+v", tv.Workspace.Tasks)
 	}
 
 	// Append b: base defaults to b's current branch.
 	e.api(http.MethodPost, "/api/workspaces/"+id+"/tasks/t1/repos", map[string]any{"repo": "b"}, &tv)
-	if r := tv.Repos[0]; r.Name != "b" || r.Repo != "b" || r.Path != filepath.Join(b, "worktrees/t1") || r.Base != "master" || r.Branch != "t1" {
+	if r := tv.Repos[0]; r.Name != "b" || r.Root != mainB || r.Repo != repoB ||
+		r.Path != wtB || r.Base != "master" || r.Branch != "t1" {
 		t.Fatalf("appended: %+v", r)
 	}
-	if roots := taskOf(tv.Workspace, "t1"); len(roots) != 2 {
+	if roots := taskOf(tv.Workspace, "t1"); !reflect.DeepEqual(roots, []string{wtA, wtB}) {
 		t.Fatalf("task after append: %+v", tv.Workspace.Tasks)
 	}
 	for _, tc := range []struct {
@@ -115,7 +153,8 @@ func TestContainerTaskCreateAppendChangesDeleteAndRetire(t *testing.T) {
 	}
 
 	// Delete summary: uncommitted work per worktree, read-only.
-	write(t, filepath.Join(a, "worktrees/t1/新文件.txt"), "x")
+	changed := filepath.Join(wtA, "新文件.txt")
+	write(t, changed, "x")
 	var ch struct {
 		Name      string `json:"name"`
 		Worktrees []struct {
@@ -128,11 +167,13 @@ func TestContainerTaskCreateAppendChangesDeleteAndRetire(t *testing.T) {
 		} `json:"worktrees"`
 	}
 	e.api(http.MethodGet, "/api/workspaces/"+id+"/tasks/t1/changes", nil, &ch)
-	if len(ch.Worktrees) != 2 || ch.Worktrees[0].Repo != filepath.Join(a, "main") || ch.Worktrees[0].Count != 1 || ch.Worktrees[0].Branch != "t1" ||
-		ch.Worktrees[0].Files[0].Path != filepath.Join(a, "worktrees/t1/新文件.txt") || ch.Worktrees[0].Files[0].Status != "?" || ch.Worktrees[1].Count != 0 {
+	if len(ch.Worktrees) != 2 || ch.Worktrees[0].Root != wtA || ch.Worktrees[0].Repo != repoA ||
+		ch.Worktrees[0].Count != 1 || ch.Worktrees[0].Branch != "t1" || len(ch.Worktrees[0].Files) != 1 ||
+		ch.Worktrees[0].Files[0].Path != filepath.Join(physical, "repos/a/worktrees/t1/新文件.txt") || ch.Worktrees[0].Files[0].Status != "?" ||
+		ch.Worktrees[1].Root != wtB || ch.Worktrees[1].Repo != repoB || ch.Worktrees[1].Count != 0 {
 		t.Fatalf("changes: %+v", ch)
 	}
-	if _, err := os.Stat(filepath.Join(git(t, filepath.Join(a, "main"), "rev-parse", "--absolute-git-dir"), "index.lock")); err == nil {
+	if _, err := os.Stat(filepath.Join(git(t, mainA, "rev-parse", "--absolute-git-dir"), "index.lock")); err == nil {
 		t.Fatal("status left an index lock")
 	}
 
@@ -145,15 +186,15 @@ func TestContainerTaskCreateAppendChangesDeleteAndRetire(t *testing.T) {
 	if !del.OK || !retiredTask(del.Workspace, "t1") {
 		t.Fatalf("deleted: %+v", del)
 	}
-	if _, err := os.Stat(filepath.Join(a, "worktrees/t1/新文件.txt")); err != nil {
+	if _, err := os.Stat(changed); err != nil {
 		t.Fatal("deleting a task removed its worktree")
 	}
-	if git(t, filepath.Join(a, "main"), "branch", "--list", "t1") == "" {
+	if git(t, mainA, "branch", "--list", "t1") == "" {
 		t.Fatal("deleting a task removed its branch")
 	}
 	var reloaded []wsView
 	e.api(http.MethodGet, "/api/workspaces", nil, &reloaded)
-	if len(reloaded) != 1 || !retiredTask(reloaded[0], "t1") || taskOf(reloaded[0], "feat") == nil {
+	if len(reloaded) != 1 || reloaded[0].Path != c || !retiredTask(reloaded[0], "t1") || taskOf(reloaded[0], "feat") == nil {
 		t.Fatalf("saved manual task membership %+v", reloaded)
 	}
 	if !retiredTask(del.Workspace, "t1") || taskOf(del.Workspace, "feat") == nil {
@@ -275,40 +316,55 @@ func TestTaskCreateRollsBackWhenOneRepoFails(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	a, b := e.repos()
 	git(t, b, "checkout", "-qb", "t2") // t2 is checked out in b: worktree add fails there
-	id := e.workspace(a, b)
+	before := e.taskWorkspace(a, b)
+	id := before.ID
+	if len(before.Roots) != 2 || before.Roots[0].Kind != "repo" || before.Roots[1].Kind != "repo" {
+		t.Fatalf("initial checkouts: %+v", before.Roots)
+	}
+	worktrees := git(t, a, "worktree", "list", "--porcelain")
+	wtA := filepath.Join(filepath.Dir(a), "worktrees", "t2")
+	wtB := b + "-worktrees/t2"
 	w := e.do(http.MethodPost, "/api/workspaces/"+id+"/tasks", map[string]any{"name": "t2", "repos": []string{a, b}}, bearer)
-	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), b) {
+	if failure := errorBody(t, w); w.Code != http.StatusConflict || failure.Code != "git_branch_in_use" || !strings.Contains(failure.Error, b) {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
 	}
-	if _, err := os.Lstat(filepath.Join(filepath.Dir(a), "worktrees", "t2")); err == nil {
-		t.Fatal("the worktree of the first repo was left behind")
+	if _, err := os.Lstat(wtA); !os.IsNotExist(err) {
+		t.Fatalf("want first worktree removed, lstat: %v", err)
 	}
 	if out := git(t, a, "branch", "--list", "t2"); out != "" {
 		t.Fatalf("the new branch of the first repo was left behind: %q", out)
 	}
-	if out := git(t, a, "worktree", "list", "--porcelain"); strings.Contains(out, "t2") {
-		t.Fatalf("worktree still registered: %s", out)
+	if out := git(t, a, "worktree", "list", "--porcelain"); out != worktrees {
+		t.Fatalf("worktrees changed on rollback: %s -> %s", worktrees, out)
 	}
-	if ws, _ := e.s.WS.Get(id); len(ws.Roots) != 2 {
-		t.Fatalf("workspace changed: %+v", ws.Roots)
+	var list []wsView
+	e.api(http.MethodGet, "/api/workspaces", nil, &list)
+	if len(list) != 1 || !reflect.DeepEqual(list[0], before) {
+		t.Fatalf("workspace changed on rollback: %+v", list)
 	}
 	// A failed attempt does not retire the name.
 	git(t, b, "checkout", "-q", "master")
 	var tv wsTaskView
 	e.api(http.MethodPost, "/api/workspaces/"+id+"/tasks", map[string]any{"name": "t2", "repos": []string{a, b}}, &tv)
-	if len(tv.Repos) != 2 || tv.Repos[1].Path != b+"-worktrees/t2" || tv.Repos[1].NewBranch || tv.Repos[1].Base != "t2" {
+	if len(tv.Repos) != 2 || tv.Repos[0].Path != wtA || !tv.Repos[0].NewBranch ||
+		tv.Repos[1].Path != wtB || tv.Repos[1].NewBranch || tv.Repos[1].Base != "t2" {
 		t.Fatalf("retry: %+v", tv.Repos)
 	}
-	// Hand-picked workspaces keep their roots and gain the worktrees.
-	got := []string{}
-	for _, r := range tv.Workspace.Roots {
-		got = append(got, r.Kind+":"+r.Worktree)
+	// The first worktree turns each checkout into a main checkout. The
+	// registered paths and repository identities must survive the change.
+	roots := tv.Workspace.Roots
+	if len(roots) != 4 || !reflect.DeepEqual(taskOf(tv.Workspace, "t2"), []string{wtA, wtB}) {
+		t.Fatalf("retry workspace: %+v", tv.Workspace)
 	}
-	if strings.Join(got, ",") != "repo:,repo:,worktree:t2,worktree:t2" || len(taskOf(tv.Workspace, "t2")) != 2 {
-		t.Fatalf("roots: %v", got)
+	for i, original := range before.Roots {
+		main, wt := roots[i], roots[i+len(before.Roots)]
+		if main.Path != original.Path || main.Repo != original.Repo || main.Kind != "main" || main.Worktree != "" ||
+			wt.Path != tv.Repos[i].Path || wt.Repo != main.Repo || wt.Kind != "worktree" || wt.Worktree != "t2" {
+			t.Fatalf("checkout %+v became %+v with worktree %+v", original, main, wt)
+		}
 	}
 }
 

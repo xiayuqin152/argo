@@ -59,25 +59,32 @@ modelgw_tokens_total{model="broken",type="output"
 	}
 }
 
-// fakeGateway serves the scripted responses in order and fails the test on
-// any request that is not a plain GET of /metrics.
+const fakeMetricsURL = "http://gateway.test/metrics"
+
+// fakeGateway serves scripted metrics responses through the real HTTP client
+// without opening a socket.
 type fakeGateway struct {
 	t     *testing.T
 	pages []func(http.ResponseWriter)
 	hits  atomic.Int32
 }
 
-func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	n := int(f.hits.Add(1))
-	if r.Method != http.MethodGet || r.URL.Path != "/metrics" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-		f.t.Errorf("unexpected request %s %s auth=%q", r.Method, r.URL.Path, r.Header.Get("Authorization"))
+func (f *fakeGateway) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
 	}
+	n := int(f.hits.Add(1))
+	if r.Method != http.MethodGet || r.URL.String() != fakeMetricsURL || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+		f.t.Errorf("unexpected request %s %s auth=%q", r.Method, r.URL, r.Header.Get("Authorization"))
+	}
+	w := httptest.NewRecorder()
 	if n > len(f.pages) {
 		f.t.Errorf("unexpected fetch %d", n)
 		w.WriteHeader(http.StatusInternalServerError)
-		return
+	} else {
+		f.pages[n-1](w)
 	}
-	f.pages[n-1](w)
+	return w.Result(), nil
 }
 
 func page(body string) func(http.ResponseWriter) {
@@ -90,10 +97,10 @@ func status(code int) func(http.ResponseWriter) {
 
 func newFake(t *testing.T, pages ...func(http.ResponseWriter)) (*fakeGateway, *Gateway, *clock) {
 	f := &fakeGateway{t: t, pages: pages}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
 	c := newClock(t0)
-	return f, NewGateway(GatewaySettings{MetricsURL: srv.URL + "/metrics"}, nil, c.now), c
+	g := NewGateway(GatewaySettings{MetricsURL: fakeMetricsURL}, nil, c.now)
+	g.client.Transport = f
+	return f, g, c
 }
 
 // Two samples 10 s or more apart give Δoutput ÷ (Δduration − Δfirst token);
@@ -188,6 +195,7 @@ func TestGatewaySettingsEndpoints(t *testing.T) {
 	}
 	r := newRig(t, time.Second)
 	gw := NewGateway(GatewaySettings{}, nil, r.clock.now)
+	gw.client.Transport = &fakeGateway{t: t, pages: []func(http.ResponseWriter){page(metricsPage(1, 1, 1, 0, 1))}}
 	r.svc.opts.Gateway = gw
 	mux := http.NewServeMux()
 	r.svc.Register(mux)
@@ -202,8 +210,7 @@ func TestGatewaySettingsEndpoints(t *testing.T) {
 	if code, body := call("PUT", `{"gatewayMetricsURL":"http://u:p@gw/metrics"}`); code != http.StatusBadRequest || !strings.Contains(body, "不能包含账号") {
 		t.Fatalf("bad PUT: %d %s", code, body)
 	}
-	_, fake, _ := newFake(t, page(metricsPage(1, 1, 1, 0, 1)))
-	want := fake.Settings().MetricsURL
+	want := fakeMetricsURL
 	if code, body := call("PUT", `{"gatewayMetricsURL":" `+want+` "}`); code != http.StatusOK {
 		t.Fatalf("PUT: %d %s", code, body)
 	}

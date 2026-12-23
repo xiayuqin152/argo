@@ -438,7 +438,12 @@ func TestManifestValidate(t *testing.T) {
 		"sha":     func(m *Manifest) { m.SHA256 = strings.Repeat("A", 64) },
 		"time":    func(m *Manifest) { m.PublishedAt = "yesterday" },
 		"file":    func(m *Manifest) { m.File = "../escape.zip" },
+		"zipCPU":  func(m *Manifest) { m.File = "Argo-macos-amd64.zip" },
 		"commit":  func(m *Manifest) { m.Commit = "a b" },
+		"conflicting commits": func(m *Manifest) {
+			m.Commit = "0123456789ab"
+			m.LocalLoomd = LoomdInfo{Version: "0.2.0", PTYD: 2, Commit: "abcdef012345"}
+		},
 	} {
 		m := good
 		mutate(&m)
@@ -513,7 +518,7 @@ func validEntries(build, version, commit, exeArch string) []zipEntry {
 	}
 	if commit != "" {
 		entries = append(entries, zipEntry{name: "Argo.app/Contents/Resources/local/manifest.json",
-			body: []byte(`{"loomd":{"commit":"` + commit + `"}}`)})
+			body: []byte(`{"loomd":{"version":"` + version + `","commit":"` + commit + `","ptyd":1}}`)})
 	}
 	return entries
 }
@@ -656,11 +661,6 @@ func TestPublishCarriesNotesAndRefusalsLeaveNothing(t *testing.T) {
 	if got, _ := Latest("arm64"); got.Notes != "修好：切回不卡\n新增：⌃⌘J" {
 		t.Fatalf("notes after re-publish: %q", got.Notes)
 	}
-	// The Mac's own upload carries no notes.
-	up, err := PublishUpload(bytes.NewReader(mustRead(t, zip11)), "arm64")
-	if err != nil || up.Notes != "" {
-		t.Fatalf("upload: %+v %v", up, err)
-	}
 }
 
 // A hand-edited manifest with bad notes is refused when read back, like any
@@ -690,28 +690,27 @@ func mustRead(t *testing.T, path string) []byte {
 	return b
 }
 
-// FT138-01: the manifest says which loomd the package carries for the dev
-// machines (Contents/Resources/remote/manifest.json), so the Mac can tell
-// before the update whether a reconnect will replace a host's loomd or its
-// ptyd protocol.
-func TestPublishRecordsTheBundledRemoteLoomd(t *testing.T) {
-	remote := "Argo.app/Contents/Resources/remote/manifest.json"
+func TestPublishRecordsTheBundledLocalLoomd(t *testing.T) {
+	const local = "Argo.app/Contents/Resources/local/manifest.json"
+	const remote = "Argo.app/Contents/Resources/remote/manifest.json"
 	for _, c := range []struct {
 		name, manifest string
 		want           LoomdInfo
 		err            string
 	}{
-		{"current", `{"loomd":{"version":"0.2.0","commit":"abc1234","ptyd":2,"build":130},"files":{}}`, LoomdInfo{Version: "0.2.0", Commit: "abc1234", PTYD: 2, Build: 130}, ""},
+		{"current", `{"loomd":{"version":"0.2.0","commit":" abc1234 ","ptyd":2,"build":130},"files":{}}`, LoomdInfo{Version: "0.2.0", Commit: "abc1234", PTYD: 2, Build: 130}, ""},
 		{"before build numbers", `{"loomd": {"version": "0.1.0", "commit": "f5c7b162218a", "ptyd": 1},"files":{}}`, LoomdInfo{Version: "0.1.0", Commit: "f5c7b162218a", PTYD: 1}, ""},
-		{"no remote Argo", "", LoomdInfo{}, ""},
-		{"damaged", `{"loomd":`, LoomdInfo{}, "remote/manifest.json"},
+		{"no local manifest", "", LoomdInfo{}, ""},
+		{"damaged", `{"loomd":`, LoomdInfo{}, "local/manifest.json"},
 		{"no ptyd", `{"loomd":{"version":"0.2.0"}}`, LoomdInfo{}, "ptyd"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			stateDir(t)
+			dir := stateDir(t)
 			extra := map[string]string{}
 			if c.manifest != "" {
-				extra[remote] = c.manifest
+				extra[local] = c.manifest
+			} else {
+				extra[remote] = `{"loomd":`
 			}
 			m, err := Publish(writeZip(t, t.TempDir(), "Argo-macos-arm64.zip", "130", "0.2.0", "", extra), "", "", "", false)
 			if c.err != "" {
@@ -723,12 +722,51 @@ func TestPublishRecordsTheBundledRemoteLoomd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if m.RemoteLoomd != c.want {
-				t.Fatalf("remoteLoomd = %+v, want %+v", m.RemoteLoomd, c.want)
+			if m.LocalLoomd != c.want || m.Commit != c.want.Commit {
+				t.Fatalf("localLoomd = %+v, commit = %q, want %+v", m.LocalLoomd, m.Commit, c.want)
 			}
-			if got, _ := Latest("arm64"); got != m {
-				t.Fatalf("latest = %+v", got)
+			if got, err := Latest("arm64"); err != nil || got != m {
+				t.Fatalf("latest = %+v, %v", got, err)
+			}
+			body := mustRead(t, manifestPath(dir, "arm64"))
+			wantLocal := c.want != (LoomdInfo{})
+			if bytes.Contains(body, []byte(`"localLoomd"`)) != wantLocal || bytes.Contains(body, []byte(`"remoteLoomd"`)) {
+				t.Fatalf("stored manifest: %s", body)
 			}
 		})
+	}
+}
+
+func TestReadLegacyManifestIgnoresRemoteLoomd(t *testing.T) {
+	dir := stateDir(t)
+	want, err := Publish(writeZip(t, t.TempDir(), "Argo-macos-arm64.zip", "10", "0.1.0", "", nil), "", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := struct {
+		Manifest
+		RemoteLoomd LoomdInfo `json:"remoteLoomd"`
+	}{want, LoomdInfo{Version: "0.9.0", Commit: "old123", PTYD: 2, Build: 8}}
+	body, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := manifestPath(dir, "arm64")
+	if err := os.WriteFile(index, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, f, err := Open("arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got != want {
+		t.Fatalf("open = %+v, want %+v", got, want)
+	}
+	if got, err := Verify("arm64"); err != nil || got.Manifest != want {
+		t.Fatalf("verify = %+v, %v", got, err)
+	}
+	if !bytes.Equal(mustRead(t, index), body) {
+		t.Fatal("reading the legacy manifest rewrote it")
 	}
 }

@@ -14,7 +14,7 @@ import (
 // chart can be explained after it is over. Inside the minute sample that
 // already runs (no new timer): one full process scan, CPU ticks since the
 // previous minute's scan, grouped by owner the same way as the 资源 tab
-// (ptyd terminal trees, tasks, VS Code, ptyd, loomd); a process outside them
+// (ptyd terminal trees, tasks, ptyd, loomd); a process outside them
 // is named after the workspace its working directory is in, else by its
 // process name. Shares are of the whole machine, like the CPU chart.
 const topCount = 3
@@ -118,9 +118,6 @@ func (m *Module) ownerLabels(procs map[int]procSample, o ProcOwners) func(int) s
 				owned[id.pid] = in(t.WS, t.Name)
 			}
 		}
-	}
-	if pid := pidOf(m.o.VSCode); pid > 0 {
-		owned[pid] = "VS Code"
 	}
 	if pid := pidOf(m.o.PTYD); pid > 0 {
 		owned[pid] = "ptyd"

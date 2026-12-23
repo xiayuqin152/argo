@@ -45,89 +45,73 @@ type appLayout struct {
 	spaces []any
 }
 
-// SyncHerdrAppPlacement synchronizes a newly created or adopted terminal with
-// Herdr App's "herdr-app" layout document:
-//   - Reads doc.get("herdr-app").
-//   - If value is null or empty (fresh machine that never ran Herdr Desktop App),
-//     initializes {"spaces": []} and commits via doc.set CAS so Persona iOS
-//     immediately gets full named Spaces & Tabs.
-//   - If value is malformed non-null JSON (errUnrecognizedAppLayout), it NEVER
-//     writes "herdr-app", and only sets terminal label where="<wsName> / <tabTitle>".
-//   - If "herdr-app" IS valid, decodes via json.Decoder with UseNumber() to
-//     preserve unknown fields and exact numeric precision, reuses a space with
-//     matching cleaned folder or appends sp<32hex>, appends tab tb<32hex> +
-//     block p<32hex> holding {"terminal": terminalAddr}, commits via doc.set
-//     CAS (retrying up to 4 times on conflict), and sets labels herdr.space,
-//     herdr.tab, herdr.seen="0", where="<spaceTitle> / <tabTitle>".
-func SyncHerdrAppPlacement(ctx context.Context, client LayoutClient, cwd, wsName, tabTitle, terminalAddr string) error {
-	newSpaceID := "sp" + randHex(16)
-	tabID := "tb" + randHex(16)
-	blockID := "p" + randHex(16)
-
-	spaceName := wsName
-	if cwd != "" && spaceName == filepath.Base(filepath.Clean(cwd)) {
-		spaceName = ""
-	}
-
-	var chosenSpaceID string
-	var chosenWhere string
-
+// Rebuild both the edit and its labels from the same snapshot on each retry.
+// Only placement may initialize an absent document. An unrecognized document
+// stays read-only, with a fallback "where" label for placement and rename.
+func editAppLayout(ctx context.Context, client LayoutClient, fallbackWS string, edit func(*appLayout, layoutLabels) (bool, error)) error {
 	for retry := 0; ; retry++ {
 		doc, err := client.DocGet(ctx, HerdrAppDocName)
 		if err != nil {
 			return err
 		}
 		layout, err := parseAppLayout(doc.Value)
-		if errors.Is(err, errEmptyAppLayout) {
-			layout = &appLayout{
-				doc:    map[string]any{"spaces": []any{}},
-				spaces: []any{},
+		if err != nil {
+			layout = &appLayout{}
+			if errors.Is(err, errEmptyAppLayout) {
+				layout.doc = map[string]any{}
 			}
-		} else if err != nil {
-			// Document is malformed non-null JSON: do NOT write herdr-app; only set where label if non-empty.
-			where := formatWhereLabel(wsName, tabTitle)
-			if where != "" && terminalAddr != "" {
-				_, lerr := client.TerminalLabel(ctx, terminalAddr, map[string]string{LabelWhere: where})
-				return lerr
-			}
-			return nil
 		}
-
-		space := layout.folderSpace(cwd)
-		if space == nil {
-			space = layout.addSpace(newSpaceID, cwd, spaceName)
-		}
-		chosenSpaceID = layoutString(space["id"])
-		tabDisplay := tabTitle
-		if tabDisplay == "" {
-			tabDisplay = strconv.Itoa(len(space["tabs"].([]any)) + 1)
-		}
-		chosenWhere = formatWhereLabel(spaceTitle(space, wsName), tabDisplay)
-		addLayoutTab(space, tabID, blockID, tabTitle, terminalAddr)
-
-		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
-		if err == nil {
-			break
-		}
-		if !IsKind(err, "conflict") || retry >= maxLayoutConflictRetries {
+		labels := layoutLabels{}
+		changed, err := edit(layout, labels)
+		if err != nil {
 			return err
 		}
+		version := doc.Version
+		if changed {
+			saved, err := client.DocSet(ctx, HerdrAppDocName, layout.value(), version)
+			if IsKind(err, "conflict") && retry < maxLayoutConflictRetries {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			version = saved.Version
+		}
+		return labels.sync(ctx, client, version, fallbackWS)
 	}
-
-	if terminalAddr == "" {
-		return nil
-	}
-	_, err := client.TerminalLabel(ctx, terminalAddr, map[string]string{
-		LabelHerdrSpace: chosenSpaceID,
-		LabelHerdrTab:   tabID,
-		LabelHerdrSeen:  "0",
-		LabelWhere:      chosenWhere,
-	})
-	return err
 }
 
-// SyncHerdrAppSpaceName updates the name of the herdr-app space matching folder
-// (if present) and refreshes the "where" label of every terminal inside that space.
+// SyncHerdrAppPlacement adds one tab or reuses the peer's existing pane,
+// including its chosen space, title and seen state.
+func SyncHerdrAppPlacement(ctx context.Context, client LayoutClient, cwd, wsName, tabTitle, terminalAddr string) error {
+	if !localAddress(terminalAddr) {
+		return nil
+	}
+	spaceName := wsName
+	if cwd != "" && spaceName == filepath.Base(filepath.Clean(cwd)) {
+		spaceName = ""
+	}
+	return editAppLayout(ctx, client, wsName, func(l *appLayout, labels layoutLabels) (bool, error) {
+		if l.doc == nil {
+			labels.setWhere(terminalAddr, formatWhereLabel(wsName, tabTitle))
+			return false, nil
+		}
+		tab, _ := l.findTerminal(terminalAddr)
+		create := tab.fields == nil
+		if create {
+			space := l.folderSpace(cwd)
+			if space == nil {
+				space = l.addSpace("sp"+randHex(16), cwd, spaceName)
+			}
+			tab = addLayoutTab(space, "tb"+randHex(16), "p"+randHex(16), tabTitle, terminalAddr)
+		}
+		// Even a new tab can be marked seen by a peer as soon as doc.set succeeds.
+		labels[terminalAddr] = tab.placement(wsName)
+		return create, nil
+	})
+}
+
+// SyncHerdrAppSpaceName updates the matching space and its local labels.
 func SyncHerdrAppSpaceName(ctx context.Context, client LayoutClient, folder, newName string) error {
 	if strings.TrimSpace(folder) == "" {
 		return nil
@@ -138,171 +122,94 @@ func SyncHerdrAppSpaceName(ctx context.Context, client LayoutClient, folder, new
 		storedName = ""
 	}
 
-	type termWhere struct {
-		addr  string
-		where string
-	}
-	var targets []termWhere
-
-	for retry := 0; ; retry++ {
-		doc, err := client.DocGet(ctx, HerdrAppDocName)
-		if err != nil {
-			return err
+	var spaceID string
+	return editAppLayout(ctx, client, newName, func(l *appLayout, labels layoutLabels) (bool, error) {
+		space := l.folderSpace(folder)
+		if space == nil || (spaceID != "" && space["id"] != spaceID) {
+			return false, nil
 		}
-		layout, err := parseAppLayout(doc.Value)
-		if err != nil {
-			return nil
-		}
-		space := layout.folderSpace(folder)
-		if space == nil {
-			return nil
-		}
-
+		spaceID = layoutString(space["id"])
 		changed := layoutString(space["name"]) != storedName
 		space["name"] = storedName
-		spaceLabel := spaceTitle(space, newName)
-
-		targets = targets[:0]
-		tabs, _ := space["tabs"].([]any)
-		for idx, t := range tabs {
-			tm, _ := t.(map[string]any)
-			if tm == nil {
-				continue
-			}
-			tabDisplay := strings.TrimSpace(layoutString(tm["name"]))
-			if tabDisplay == "" {
-				tabDisplay = strconv.Itoa(idx + 1)
-			}
-			where := formatWhereLabel(spaceLabel, tabDisplay)
-			if where == "" {
-				continue
-			}
-			if root, ok := tm["root"].(map[string]any); ok {
-				visitNodeTerminals(root, func(addr string) {
-					targets = append(targets, termWhere{addr: addr, where: where})
-				})
-			}
+		for idx, tab := range space["tabs"].([]any) {
+			labels.addTab(layoutTab{space, tab.(map[string]any), idx}, newName)
 		}
-
-		if !changed {
-			break
-		}
-		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
-		if err == nil {
-			break
-		}
-		if !IsKind(err, "conflict") || retry >= maxLayoutConflictRetries {
-			return err
-		}
-	}
-
-	var firstErr error
-	for _, tw := range targets {
-		if tw.addr == "" || tw.where == "" {
-			continue
-		}
-		if _, err := client.TerminalLabel(ctx, tw.addr, map[string]string{LabelWhere: tw.where}); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+		return changed, nil
+	})
 }
 
 // RemoveHerdrAppTerminal removes a single terminal block from herdr-app layout.
 func RemoveHerdrAppTerminal(ctx context.Context, client LayoutClient, terminalAddr string) error {
-	if terminalAddr == "" {
-		return nil
-	}
 	return RemoveHerdrAppTerminals(ctx, client, []string{terminalAddr})
 }
 
-// RemoveHerdrAppTerminals prunes all blocks referencing terminalAddrs from
-// herdr-app, collapsing 1-child non-root containers while preserving tab roots,
-// dropping tabs with 0 blocks left, and dropping spaces that lost all tabs.
+// RemoveHerdrAppTerminals closes local panes and renumbers shifted unnamed tabs.
 func RemoveHerdrAppTerminals(ctx context.Context, client LayoutClient, terminalAddrs []string) error {
-	removeSet := make(map[string]bool, len(terminalAddrs))
-	for _, addr := range terminalAddrs {
-		if addr != "" {
-			removeSet[addr] = true
-		}
-	}
-	if len(removeSet) == 0 {
-		return nil
-	}
-
-	for retry := 0; ; retry++ {
-		doc, err := client.DocGet(ctx, HerdrAppDocName)
-		if err != nil {
-			return err
-		}
-		layout, err := parseAppLayout(doc.Value)
-		if err != nil {
-			return nil
-		}
-		if !layout.pruneTerminals(removeSet) {
-			return nil
-		}
-		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
-		if err == nil {
-			return nil
-		}
-		if !IsKind(err, "conflict") || retry >= maxLayoutConflictRetries {
-			return err
-		}
-	}
+	return RemoveHerdrAppTerminalsIf(ctx, client, terminalAddrs, nil)
 }
 
-// PruneDeadHerdrAppTerminals sweeps dead local terminals from herdr-app.
-// Inside each CAS attempt it calls DocGet FIRST and TerminalList(All: true)
-// SECOND so terminals created after DocGet can never be falsely pruned.
-// Remote addresses (containing "/") are never touched.
-func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient) (int, error) {
-	for retry := 0; ; retry++ {
-		doc, err := client.DocGet(ctx, HerdrAppDocName)
-		if err != nil {
-			return 0, err
-		}
-		layout, err := parseAppLayout(doc.Value)
-		if err != nil {
-			return 0, nil
-		}
-		localAddrs := layout.localTerminals()
-		if len(localAddrs) == 0 {
-			return 0, nil
-		}
-
-		listRes, err := client.TerminalList(ctx, ListParams{All: true})
-		if err != nil {
-			return 0, err
-		}
-		keepSet := make(map[string]bool, len(listRes.Terminals))
-		for _, ht := range listRes.Terminals {
-			if ht.State == "live" || (ht.Keep && ht.State != "finished") {
-				keepSet[ht.Address] = true
-			}
-		}
-
-		removeSet := make(map[string]bool)
-		for addr := range localAddrs {
-			if !keepSet[addr] {
-				removeSet[addr] = true
-			}
-		}
-		if len(removeSet) == 0 {
-			return 0, nil
-		}
-		if !layout.pruneTerminals(removeSet) {
-			return 0, nil
-		}
-
-		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
-		if err == nil {
-			return len(removeSet), nil
-		}
-		if !IsKind(err, "conflict") || retry >= maxLayoutConflictRetries {
-			return 0, err
+// RemoveHerdrAppTerminalsIf rechecks terminal identity after each document
+// read. A recycled address must not prevent other stopped panes being removed.
+func RemoveHerdrAppTerminalsIf(ctx context.Context, client LayoutClient, terminalAddrs []string, mayRemove func(string) (bool, error)) error {
+	remove := make(map[string]bool, len(terminalAddrs))
+	for _, addr := range terminalAddrs {
+		if localAddress(addr) {
+			remove[addr] = true
 		}
 	}
+	if len(remove) == 0 {
+		return nil
+	}
+	var targets map[layoutTarget]bool
+	return editAppLayout(ctx, client, "", func(l *appLayout, labels layoutLabels) (bool, error) {
+		if len(l.spaces) == 0 {
+			return false, nil
+		}
+		if mayRemove != nil {
+			for addr := range remove {
+				ok, err := mayRemove(addr)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					delete(remove, addr)
+				}
+			}
+		}
+		targets = l.pruneTerminals(remove, targets, labels)
+		return len(targets) > 0, nil
+	})
+}
+
+// PruneDeadHerdrAppTerminals lists terminals after each DocGet so a startup
+// sweep never prunes terminals created after the snapshot. On a shared core,
+// mayPrune protects listed terminals belonging to another client.
+func PruneDeadHerdrAppTerminals(ctx context.Context, client LayoutListClient, mayPrune func(Terminal) bool) (int, error) {
+	var targets map[layoutTarget]bool
+	err := editAppLayout(ctx, client, "", func(l *appLayout, _ layoutLabels) (bool, error) {
+		remove := l.localTerminals()
+		if len(remove) != 0 {
+			list, err := client.TerminalList(ctx, ListParams{All: true})
+			if err != nil {
+				return false, err
+			}
+			for _, ht := range list.Terminals {
+				if ht.State == "live" || (ht.Keep && ht.State != "finished") || (mayPrune != nil && !mayPrune(ht)) {
+					delete(remove, ht.Address)
+				}
+			}
+		}
+		targets = l.pruneTerminals(remove, targets, nil)
+		return len(targets) > 0, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	removed := make(map[string]bool, len(targets))
+	for target := range targets {
+		removed[target.addr] = true
+	}
+	return len(removed), nil
 }
 
 type roAppLayout struct {
@@ -392,118 +299,153 @@ func extractHerdrAppTabTitlesUntyped(raw json.RawMessage) map[string]string {
 		return nil
 	}
 	out := make(map[string]string)
-	for _, s := range layout.spaces {
-		sm := s.(map[string]any)
-		tabs, _ := sm["tabs"].([]any)
-		for _, t := range tabs {
-			tm, _ := t.(map[string]any)
-			if tm == nil {
-				continue
-			}
-			tabName := layoutString(tm["name"])
-			if root, ok := tm["root"].(map[string]any); ok {
-				visitNodeTerminals(root, func(addr string) {
-					out[addr] = tabName
-				})
-			}
-		}
-	}
+	layout.visitTerminals(func(tab layoutTab, addr, _ string) {
+		out[addr] = layoutString(tab.fields["name"])
+	})
 	return out
 }
 
-// SyncHerdrAppTitle updates the tab title in Herdr App's "herdr-app" layout
-// document (if present and containing terminalAddr) and refreshes the terminal's
-// "where" label so Persona iOS and Herdr App reflect terminal renames immediately.
+// SyncHerdrAppTitle renames the original tab and refreshes all its local panes.
 func SyncHerdrAppTitle(ctx context.Context, client LayoutClient, terminalAddr, fallbackWS, newTitle string) error {
-	if terminalAddr == "" {
+	if !localAddress(terminalAddr) {
 		return nil
 	}
 	newTitle = strings.TrimSpace(newTitle)
-	var chosenWhere string
-	updatedDoc := false
+	var original layoutTarget
+	return editAppLayout(ctx, client, fallbackWS, func(l *appLayout, labels layoutLabels) (bool, error) {
+		tab, target := l.findTerminal(terminalAddr)
+		if original.tab != "" && original != target {
+			// The pane moved or closed while we were trying to rename it.
+			return false, nil
+		}
+		if tab.fields == nil {
+			labels.setWhere(terminalAddr, formatWhereLabel(fallbackWS, newTitle))
+			return false, nil
+		}
+		original = target
+		changed := tab.fields["name"] != newTitle
+		tab.fields["name"] = newTitle
+		labels.addTab(tab, fallbackWS)
+		return changed, nil
+	})
+}
 
-	for retry := 0; ; retry++ {
+func localAddress(addr string) bool {
+	return addr != "" && !strings.Contains(addr, "/")
+}
+
+// A terminal address alone is not stable across a CAS conflict.
+type layoutTarget struct {
+	space, tab, block, addr string
+}
+
+type layoutTab struct {
+	space, fields map[string]any
+	index         int
+}
+
+func (t layoutTab) target(addr, block string) layoutTarget {
+	return layoutTarget{layoutString(t.space["id"]), layoutString(t.fields["id"]), block, addr}
+}
+
+func (t layoutTab) where(fallbackWS string) string {
+	title := strings.TrimSpace(layoutString(t.fields["name"]))
+	if title == "" {
+		title = strconv.Itoa(t.index + 1)
+	}
+	return formatWhereLabel(spaceTitle(t.space, fallbackWS), title)
+}
+
+func (t layoutTab) placement(fallbackWS string) map[string]string {
+	return map[string]string{
+		LabelHerdrSpace: layoutString(t.space["id"]),
+		LabelHerdrTab:   layoutString(t.fields["id"]),
+		LabelWhere:      t.where(fallbackWS),
+	}
+}
+
+type layoutLabels map[string]map[string]string
+
+func (labels layoutLabels) setWhere(addr, where string) {
+	if localAddress(addr) && where != "" {
+		labels[addr] = map[string]string{LabelWhere: where}
+	}
+}
+
+func (labels layoutLabels) addTab(tab layoutTab, fallbackWS string) {
+	where := tab.where(fallbackWS)
+	visitNodeTerminals(tab.fields["root"].(map[string]any), func(addr, _ string) {
+		labels.setWhere(addr, where)
+	})
+}
+
+// terminal.label has no CAS. A peer may have committed and labeled a newer
+// layout before our labels arrive. Repair stale labels without replaying the
+// document edit or resetting herdr.seen.
+func (labels layoutLabels) sync(ctx context.Context, client LayoutClient, version uint64, fallbackWS string) error {
+	var firstErr error
+	for retry := 0; len(labels) > 0; retry++ {
+		if retry > maxLayoutConflictRetries {
+			return errors.New("herdr-app layout kept changing while updating labels")
+		}
+		for addr, values := range labels {
+			if _, err := client.TerminalLabel(ctx, addr, values); err != nil {
+				delete(labels, addr)
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		if len(labels) == 0 {
+			break
+		}
 		doc, err := client.DocGet(ctx, HerdrAppDocName)
 		if err != nil {
 			return err
+		}
+		if doc.Version <= version {
+			break
 		}
 		layout, err := parseAppLayout(doc.Value)
 		if err != nil {
 			break
 		}
-		space, tab, tabIdx := layout.findTerminal(terminalAddr)
-		if tab == nil {
-			break
-		}
-		tabDisplay := newTitle
-		if tabDisplay == "" {
-			tabDisplay = strconv.Itoa(tabIdx + 1)
-		}
-		chosenWhere = formatWhereLabel(spaceTitle(space, fallbackWS), tabDisplay)
-		if curName, hasName := tab["name"].(string); hasName && curName == newTitle {
-			updatedDoc = true
-			break
-		}
-		tab["name"] = newTitle
-		_, err = client.DocSet(ctx, HerdrAppDocName, layout.value(), doc.Version)
-		if err == nil {
-			updatedDoc = true
-			break
-		}
-		if !IsKind(err, "conflict") || retry >= maxLayoutConflictRetries {
-			return err
-		}
+		version = doc.Version
+		next := layoutLabels{}
+		layout.visitTerminals(func(tab layoutTab, addr, _ string) {
+			prev := labels[addr]
+			if prev == nil {
+				return
+			}
+			where := tab.where(fallbackWS)
+			if prev[LabelHerdrTab] != "" {
+				if prev[LabelWhere] != where || prev[LabelHerdrSpace] != tab.space["id"] || prev[LabelHerdrTab] != tab.fields["id"] {
+					next[addr] = tab.placement(fallbackWS)
+				}
+			} else if prev[LabelWhere] != where {
+				next.setWhere(addr, where)
+			}
+		})
+		labels = next
 	}
+	return firstErr
+}
 
-	if !updatedDoc {
-		chosenWhere = formatWhereLabel(fallbackWS, newTitle)
-	}
-	if chosenWhere == "" {
-		return nil
-	}
-	_, err := client.TerminalLabel(ctx, terminalAddr, map[string]string{
-		LabelWhere: chosenWhere,
+func (l *appLayout) findTerminal(addr string) (layoutTab, layoutTarget) {
+	var found layoutTab
+	var target layoutTarget
+	l.visitTerminals(func(tab layoutTab, current, block string) {
+		if current == addr && found.fields == nil {
+			found, target = tab, tab.target(addr, block)
+		}
 	})
-	return err
+	return found, target
 }
 
-func (l *appLayout) findTerminal(addr string) (map[string]any, map[string]any, int) {
-	for _, s := range l.spaces {
-		sm := s.(map[string]any)
-		tabs, _ := sm["tabs"].([]any)
-		for i, t := range tabs {
-			tm, _ := t.(map[string]any)
-			if tm == nil {
-				continue
-			}
-			if root, ok := tm["root"].(map[string]any); ok && nodeHasTerminal(root, addr) {
-				return sm, tm, i
-			}
-		}
-	}
-	return nil, nil, -1
-}
-
-func nodeHasTerminal(node map[string]any, addr string) bool {
-	if content, ok := node["content"].(map[string]any); ok {
-		if layoutString(content["terminal"]) == addr {
-			return true
-		}
-	}
-	if children, ok := node["children"].([]any); ok {
-		for _, child := range children {
-			if cm, ok := child.(map[string]any); ok && nodeHasTerminal(cm, addr) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func visitNodeTerminals(node map[string]any, fn func(addr string)) {
+func visitNodeTerminals(node map[string]any, fn func(addr, block string)) {
 	if content, ok := node["content"].(map[string]any); ok {
 		if addr := layoutString(content["terminal"]); addr != "" {
-			fn(addr)
+			fn(addr, layoutString(node["id"]))
 		}
 	}
 	if children, ok := node["children"].([]any); ok {
@@ -515,104 +457,98 @@ func visitNodeTerminals(node map[string]any, fn func(addr string)) {
 	}
 }
 
-func (l *appLayout) localTerminals() map[string]bool {
-	out := make(map[string]bool)
+func (l *appLayout) visitTerminals(fn func(layoutTab, string, string)) {
 	for _, s := range l.spaces {
-		sm := s.(map[string]any)
-		tabs, _ := sm["tabs"].([]any)
-		for _, t := range tabs {
-			tm, _ := t.(map[string]any)
-			if tm == nil {
-				continue
-			}
-			if root, ok := tm["root"].(map[string]any); ok {
-				visitNodeTerminals(root, func(addr string) {
-					if !strings.Contains(addr, "/") {
-						out[addr] = true
-					}
-				})
-			}
+		space := s.(map[string]any)
+		for idx, t := range space["tabs"].([]any) {
+			tab := layoutTab{space, t.(map[string]any), idx}
+			visitNodeTerminals(tab.fields["root"].(map[string]any), func(addr, block string) {
+				fn(tab, addr, block)
+			})
 		}
 	}
+}
+
+func (l *appLayout) localTerminals() map[string]bool {
+	out := make(map[string]bool)
+	l.visitTerminals(func(_ layoutTab, addr, _ string) {
+		if localAddress(addr) {
+			out[addr] = true
+		}
+	})
 	return out
 }
 
-func (l *appLayout) pruneTerminals(removeSet map[string]bool) bool {
-	anyChanged := false
-	keptSpaces := make([]any, 0, len(l.spaces))
+// A retry can only remove panes already selected in the previous snapshot.
+func (l *appLayout) pruneTerminals(remove map[string]bool, previous map[layoutTarget]bool, labels layoutLabels) map[layoutTarget]bool {
+	if len(remove) == 0 {
+		return nil
+	}
+	removed := make(map[layoutTarget]bool)
+	keptSpaces := l.spaces[:0]
 	for _, s := range l.spaces {
-		sm := s.(map[string]any)
-		tabs, _ := sm["tabs"].([]any)
-		hadTabs := len(tabs) > 0
-		keptTabs := make([]any, 0, len(tabs))
-		spaceChanged := false
-		for _, t := range tabs {
-			tm, _ := t.(map[string]any)
-			if tm == nil {
-				keptTabs = append(keptTabs, t)
-				continue
+		space := s.(map[string]any)
+		tabs := space["tabs"].([]any)
+		keptTabs := tabs[:0]
+		for idx, t := range tabs {
+			tab := layoutTab{space, t.(map[string]any), idx}
+			root, changed := pruneLayoutNode(tab.fields["root"].(map[string]any), true, func(addr, block string) bool {
+				if !remove[addr] {
+					return false
+				}
+				target := tab.target(addr, block)
+				if previous != nil && !previous[target] {
+					return false
+				}
+				removed[target] = true
+				return true
+			})
+			if changed {
+				if root == nil || !nodeHasAnyBlock(root) {
+					continue
+				}
+				root["id"] = tab.fields["id"]
+				tab.fields["root"] = root
 			}
-			root, ok := tm["root"].(map[string]any)
-			if !ok {
-				keptTabs = append(keptTabs, t)
-				continue
+			if labels != nil && idx != len(keptTabs) && strings.TrimSpace(layoutString(tab.fields["name"])) == "" {
+				tab.index = len(keptTabs)
+				labels.addTab(tab, "")
 			}
-			nextRoot, changed := pruneLayoutNode(root, removeSet, true)
-			if !changed {
-				keptTabs = append(keptTabs, tm)
-				continue
-			}
-			spaceChanged = true
-			if nextRoot == nil || !nodeHasAnyBlock(nextRoot) {
-				// 0 blocks left in this tab: drop the tab.
-				continue
-			}
-			// Preserve tab["root"] as a valid container with id == tabID.
-			if tabID := layoutString(tm["id"]); tabID != "" {
-				nextRoot["id"] = tabID
-			}
-			tm["root"] = nextRoot
-			keptTabs = append(keptTabs, tm)
+			keptTabs = append(keptTabs, t)
 		}
-		if spaceChanged {
-			anyChanged = true
-			sm["tabs"] = keptTabs
-			if hadTabs && len(keptTabs) == 0 {
-				// All tabs in this space were pruned: drop the space.
-				continue
+		if len(tabs) != 0 && len(keptTabs) == 0 {
+			if l.doc["activeSpaceId"] == space["id"] {
+				delete(l.doc, "activeSpaceId")
 			}
+			continue
 		}
-		keptSpaces = append(keptSpaces, sm)
+		space["tabs"] = keptTabs
+		keptSpaces = append(keptSpaces, space)
 	}
-	if anyChanged {
-		l.spaces = keptSpaces
-	}
-	return anyChanged
+	l.spaces = keptSpaces
+	return removed
 }
 
-func pruneLayoutNode(node map[string]any, removeSet map[string]bool, isRoot bool) (map[string]any, bool) {
-	if content, ok := node["content"].(map[string]any); ok {
-		if addr := layoutString(content["terminal"]); addr != "" && removeSet[addr] {
-			return nil, true
+func pruneLayoutNode(node map[string]any, isRoot bool, remove func(addr, block string) bool) (map[string]any, bool) {
+	// Content and children can coexist, including non-terminal content.
+	content, _ := node["content"].(map[string]any)
+	changed := remove(layoutString(content["terminal"]), layoutString(node["id"]))
+	if changed {
+		delete(content, "terminal")
+		if len(content) == 0 {
+			delete(node, "content")
 		}
-		return node, false
 	}
-	children, ok := node["children"].([]any)
-	if !ok {
-		return node, false
-	}
-	changed := false
-	kept := make([]any, 0, len(children))
+	children, _ := node["children"].([]any)
+	kept := children[:0]
 	for _, child := range children {
 		cm, ok := child.(map[string]any)
 		if !ok {
 			kept = append(kept, child)
 			continue
 		}
-		next, c := pruneLayoutNode(cm, removeSet, false)
-		if c {
-			changed = true
-		}
+		next, c := pruneLayoutNode(cm, false, remove)
+		changed = changed || c
 		if next != nil {
 			kept = append(kept, next)
 		}
@@ -620,34 +556,49 @@ func pruneLayoutNode(node map[string]any, removeSet map[string]bool, isRoot bool
 	if !changed {
 		return node, false
 	}
-	if len(kept) == 0 {
+	if len(kept) == 0 && !hasLayoutContent(node) {
 		return nil, true
 	}
-	nodeType := layoutString(node["type"])
-	if !isRoot && len(kept) == 1 && (nodeType == "row" || nodeType == "column") {
+	if !isRoot && len(kept) == 1 && plainSplit(node) {
 		if only, ok := kept[0].(map[string]any); ok {
 			return only, true
 		}
 	}
-	node["children"] = kept
+	if children != nil {
+		node["children"] = kept
+	}
 	return node, true
 }
 
-func nodeHasAnyBlock(node map[string]any) bool {
-	if node == nil {
+// Collapsing a styled split would lose its weight and extension fields.
+func plainSplit(node map[string]any) bool {
+	if node["type"] != "row" && node["type"] != "column" {
 		return false
 	}
-	if layoutString(node["type"]) == "block" {
+	for key := range node {
+		if key != "id" && key != "type" && key != "children" {
+			return false
+		}
+	}
+	return true
+}
+
+func hasLayoutContent(node map[string]any) bool {
+	if content, ok := node["content"].(map[string]any); ok {
+		return len(content) != 0
+	}
+	return node["content"] != nil
+}
+
+func nodeHasAnyBlock(node map[string]any) bool {
+	kind := layoutString(node["type"])
+	if hasLayoutContent(node) || (kind != "" && kind != "row" && kind != "column") {
 		return true
 	}
-	if _, ok := node["content"].(map[string]any); ok {
-		return true
-	}
-	if children, ok := node["children"].([]any); ok {
-		for _, child := range children {
-			if cm, ok := child.(map[string]any); ok && nodeHasAnyBlock(cm) {
-				return true
-			}
+	children, _ := node["children"].([]any)
+	for _, child := range children {
+		if cm, ok := child.(map[string]any); !ok || nodeHasAnyBlock(cm) {
+			return true
 		}
 	}
 	return false
@@ -739,7 +690,7 @@ func (l *appLayout) addSpace(id, folder, name string) map[string]any {
 	return s
 }
 
-func addLayoutTab(space map[string]any, tabID, blockID, tabName, terminalAddr string) {
+func addLayoutTab(space map[string]any, tabID, blockID, tabName, terminalAddr string) layoutTab {
 	tab := map[string]any{
 		"id":   tabID,
 		"name": tabName,
@@ -755,7 +706,9 @@ func addLayoutTab(space map[string]any, tabID, blockID, tabName, terminalAddr st
 			},
 		},
 	}
-	space["tabs"] = append(space["tabs"].([]any), tab)
+	tabs := space["tabs"].([]any)
+	space["tabs"] = append(tabs, tab)
+	return layoutTab{space, tab, len(tabs)}
 }
 
 func spaceTitle(space map[string]any, fallbackWS string) string {

@@ -29,6 +29,22 @@ type config struct {
 
 func newConfig() config { return config{Version: configVersion, Targets: []Target{}} }
 
+func (c config) foreignIDs() map[string]bool {
+	if len(c.foreign) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(c.foreign))
+	for _, b := range c.foreign {
+		var t struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(b, &t) == nil && t.ID != "" {
+			ids[t.ID] = true
+		}
+	}
+	return ids
+}
+
 // configKind is notify.json (D68).
 var configKind = statefile.Register(statefile.Kind{
 	Text: statefile.NoText,

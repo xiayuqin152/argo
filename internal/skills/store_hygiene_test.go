@@ -641,3 +641,192 @@ func TestSkillsSecondUninstallPreservesOtherBackupsAndPruneIgnoresUninstalls(t *
 		}
 	}
 }
+
+func TestSkillsUninstallReadOnlyHistoryPreservesData(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	fixture(t, source, "v1")
+	s := Store{Dir: filepath.Join(base, "state")}
+	target := Target{Scope: "global", CLI: "codex", Root: filepath.Join(base, "selected")}
+
+	installed := installOnce(t, s, target, "demo", Source{Kind: "local", Path: source})
+	dest := filepath.Join(target.Root, "demo")
+	verDir := filepath.Join(s.Dir, "versions", installed.ID)
+	pending, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewDir := filepath.Join(s.Dir, "reviews", pending.ID)
+
+	// Rewrite history.json as version 2 (written by a newer Argo build).
+	historyPath := filepath.Join(s.Dir, "history.json")
+	var doc map[string]any
+	if err := json.Unmarshal(mustRead(t, historyPath), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["version"] = 2
+	v2Bytes, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Bytes = append(v2Bytes, '\n')
+	if err := os.WriteFile(historyPath, v2Bytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only History queries still work against a newer-version file.
+	hist, err := s.History(target, "demo")
+	if err != nil || len(hist) != 1 || hist[0].ID != installed.ID {
+		t.Fatalf("History on v2 file = %+v, err=%v", hist, err)
+	}
+
+	// Uninstall must fail fast with *statefile.ReadOnlyError before mutating disk.
+	_, err = s.Uninstall(target, "demo")
+	var ro *statefile.ReadOnlyError
+	if !errors.As(err, &ro) || ro.Version != 2 {
+		t.Fatalf("Uninstall on v2 history err = %v, want *statefile.ReadOnlyError(v2)", err)
+	}
+	if got := string(mustRead(t, filepath.Join(dest, "SKILL.md"))); !strings.Contains(got, "v1") {
+		t.Fatalf("installed skill was altered or removed: %q", got)
+	}
+	if _, err := os.Stat(verDir); err != nil {
+		t.Fatalf("version backup %s was deleted on read-only Uninstall: %v", installed.ID, err)
+	}
+	if _, err := os.Stat(reviewDir); err != nil {
+		t.Fatalf("pending review %s was deleted on read-only Uninstall: %v", pending.ID, err)
+	}
+	if got := string(mustRead(t, historyPath)); got != string(v2Bytes) {
+		t.Fatalf("read-only history.json was modified:\ngot:  %s\nwant: %s", got, v2Bytes)
+	}
+	if entries, err := os.ReadDir(target.Root); err != nil || len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Fatalf("unexpected entries left in target root: %v (err=%v)", entries, err)
+	}
+
+	// Apply must also fail fast with *statefile.ReadOnlyError without creating a version dir.
+	_, err = s.Apply(pending.ID)
+	ro = nil
+	if !errors.As(err, &ro) || ro.Version != 2 {
+		t.Fatalf("Apply on v2 history err = %v, want *statefile.ReadOnlyError(v2)", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "versions", pending.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Apply created version dir on read-only history: err=%v", err)
+	}
+	if _, err := os.Stat(reviewDir); err != nil {
+		t.Fatalf("pending review was removed on read-only Apply: %v", err)
+	}
+}
+
+func TestSkillsUninstallSaveHistoryFailureRestoresTargetAndPreservesBackups(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 is bypassed by root")
+	}
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	fixture(t, source, "v1")
+	s := Store{Dir: filepath.Join(base, "state")}
+	target := Target{Scope: "global", CLI: "claude", Root: filepath.Join(base, "selected")}
+
+	installed := installOnce(t, s, target, "demo", Source{Kind: "local", Path: source})
+	dest := filepath.Join(target.Root, "demo")
+	verDir := filepath.Join(s.Dir, "versions", installed.ID)
+	pending, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewDir := filepath.Join(s.Dir, "reviews", pending.ID)
+
+	// Make state dir read-only so loading v1 history succeeds, staging dest succeeds,
+	// and saveHistory fails on atomic temp-file creation in s.Dir.
+	t.Cleanup(func() { _ = os.Chmod(s.Dir, 0700) })
+	if err := os.Chmod(s.Dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Uninstall(target, "demo"); err == nil {
+		t.Fatal("expected Uninstall to fail when state dir is unwritable")
+	}
+	if err := os.Chmod(s.Dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Target directory, version backups, and pending review must all remain intact.
+	if p, err := Inspect(dest); err != nil || p.Version != installed.Version {
+		t.Fatalf("target was not restored after saveHistory failure: version=%q want=%q err=%v", p.Version, installed.Version, err)
+	}
+	if _, err := os.Stat(verDir); err != nil {
+		t.Fatalf("version backup was deleted before saveHistory succeeded: %v", err)
+	}
+	if _, err := os.Stat(reviewDir); err != nil {
+		t.Fatalf("pending review was deleted before saveHistory succeeded: %v", err)
+	}
+	if entries, err := os.ReadDir(target.Root); err != nil || len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Fatalf("staging directory left behind after rollback: %v (err=%v)", entries, err)
+	}
+
+	// Retrying Uninstall after permissions are restored must succeed cleanly.
+	rec, err := s.Uninstall(target, "demo")
+	if err != nil {
+		t.Fatalf("retry Uninstall failed: %v", err)
+	}
+	if rec.Action != "uninstall" {
+		t.Fatalf("retry record = %+v", rec)
+	}
+	if _, err := os.Stat(dest); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("skill dir survived retry Uninstall: %v", err)
+	}
+	if _, err := os.Stat(verDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("version backup survived retry Uninstall: %v", err)
+	}
+	if _, err := os.Stat(reviewDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("pending review survived retry Uninstall: %v", err)
+	}
+}
+
+func TestSkillsUninstallUpgradesLegacyV0History(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	fixture(t, source, "v1")
+	s := Store{Dir: filepath.Join(base, "state")}
+	target := Target{Scope: "global", CLI: "codex", Root: filepath.Join(base, "selected")}
+
+	installed := installOnce(t, s, target, "demo", Source{Kind: "local", Path: source})
+	pending, err := s.Prepare(context.Background(), target, "demo", Source{Kind: "local", Path: source}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rewrite history.json as a legacy v0 bare array so Uninstall must upgrade
+	// via historyKind.Load instead of failing a pre-Load Writable check.
+	historyPath := filepath.Join(s.Dir, "history.json")
+	v0Bytes, err := json.Marshal([]Record{installed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(historyPath, v0Bytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := s.Uninstall(target, "demo")
+	if err != nil {
+		t.Fatalf("Uninstall on legacy v0 history failed: %v", err)
+	}
+	if rec.Action != "uninstall" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	if _, err := os.Stat(filepath.Join(target.Root, "demo")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("skill dir not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "versions", installed.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("version backup not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "reviews", pending.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("pending review not removed: %v", err)
+	}
+	doc, err := historyKind.Load(historyPath)
+	if err != nil || doc.From != 1 || doc.ReadOnly {
+		t.Fatalf("history not upgraded to v1: from=%d ro=%v err=%v", doc.From, doc.ReadOnly, err)
+	}
+	hist, err := s.History(target, "demo")
+	if err != nil || len(hist) != 2 || hist[0].ID != installed.ID || hist[1].Action != "uninstall" {
+		t.Fatalf("upgraded history = %+v, err=%v", hist, err)
+	}
+}

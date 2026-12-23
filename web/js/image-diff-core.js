@@ -1,6 +1,3 @@
-// Pure image-diff decisions shared by Argo's page and the VS Code webview.
-// The two runtime packages carry byte-identical copies (web/js and
-// vscode-ext/loom-bridge); web/dev/test/image-diff.test.mjs guards the drift.
 // No DOM and no I/O here, so `node --test` covers every rule.
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg)$/i;

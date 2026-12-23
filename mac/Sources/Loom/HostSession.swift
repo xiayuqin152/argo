@@ -16,26 +16,20 @@ final class HostSession {
     /// The window's browser tabs; nil while detached.
     private weak var tabs: BrowserTabsController?
     private var browserHost: BrowserHostConnection?
-    private lazy var domainCleanup = DomainCleanupConsumer(hostID: hostID) { [weak self] js in
-        self?.onEvaluate?(js)
-    }
+    private var domainCleanup: DomainCleanupConsumer?
 
     private var tunnel: Tunnel?
     private var connectTask: Task<Void, Never>?
+    private var supersededConnectTask: Task<Void, Never>?
     private var launchTask: Task<Void, Never>?
+    private var didReconnectInLastUpdate = false
     private var pendingDeviceToken: (seq: Int, token: String)?
     /// FT63-02: the running pass's overlay text and its once-a-second repaint.
     private var progress = ConnectProgress()
     private var progressTicker: Task<Void, Never>?
-    /// FT63-03: the upload running behind a shown page.
-    private var background = BackgroundUpgrade()
-    private var backgroundTask: Task<Void, Never>?
-    /// The title bar strip while an upload runs behind the page.
-    var backgroundStatus: String? { background.status }
-    var onBackgroundStatus: ((String?) -> Void)?
     /// An external wake/network event arrived while a connect pass was in
     /// flight. Since R2 this is set even when the pass has already created its
-    /// Tunnel (hello, token, health, upgrade): the event is forwarded to the
+    /// Tunnel (hello, token, health): the event is forwarded to the
     /// Tunnel and kept here, so if the pass tears the Tunnel down and fails,
     /// the failure claims it. A successful pass or a new pass clears it.
     private var pendingExternalRound = false
@@ -46,9 +40,6 @@ final class HostSession {
     private var connectSeq = 0
     private var stopped = false
     private var lastTunnelError: String?
-    /// Which page-dependent work may run now. A dev machine can connect after
-    /// the window's page loaded, so this is driven by its own connection too.
-    private var ready = HostReadyDelivery()
     private var localPathWarning: String?
     private var localLifeNotice: String?
     private var localMonitorTask: Task<Void, Never>?
@@ -63,10 +54,6 @@ final class HostSession {
     /// a fresh `/api/health` probe before declaring the route online.
     private var healthHello: GatewayHello?
     private var tunnelEventSeq = 0
-    /// D64: the next pass pushes the bundled loomd even with the automatic upgrade off.
-    private var forceUpgrade = false
-    /// The latest gateway hello, for the update confirmation (FT138-01).
-    var gatewayHello: GatewayHello? { lastHello }
     /// The newest progress text, replayed to a window that attaches while a
     /// connection pass is still running.
     private var lastStatus: (text: String, busy: Bool, retry: Bool)?
@@ -79,11 +66,6 @@ final class HostSession {
     /// opens a dev machine's loopback only when this is true (R1/N1).
     private var appliedViaDevMachine = false
     private var nativeAttention = false
-    /// The current mismatch, recomputed from every hello (K-4). The page's
-    /// status bar shows `notice`; `currentSkew` drives the downgrade entry.
-    private var loomdNotice: LoomdMismatchNotice?
-    private var currentSkew: LoomdSkew?
-
     /// The window re-renders status/overlay from these. Only the page host's
     /// session (the local one) drives the overlay, the page load and the banner;
     /// every other session reports through the host list the page shows.
@@ -107,14 +89,9 @@ final class HostSession {
     var onRTT: ((Int) -> Void)?
     var onBanner: ((String?) -> Void)?
     var onBrowserFailure: (() -> Void)?
-    var onNotes: (([String]) -> Void)?
-    /// Asked before a pushed loomd strands live terminals, with the body of
-    /// the question (which terminals). nil while no window is attached, which
-    /// means "do not upgrade".
+    /// Asked before changing the local runtime would strand live terminals.
+    /// With no window attached, the running local runtime is kept.
     var confirmUpgrade: ((String) async -> Bool)?
-    /// Asked before replacing a strictly newer loomd on the dev machine
-    /// (S-1); nil while no window is attached, which means "do not downgrade".
-    var confirmDowngrade: ((LoomdSkew) async -> Bool)?
     /// A manual reconnect also restarts the app-level registration channel.
     var onManualReconnect: (() -> Void)?
     /// The control stream said hello again; the app-level registration channel
@@ -148,6 +125,7 @@ final class HostSession {
     /// A connection pass is running. A second reconnect click is ignored until
     /// it ends, so repeated clicks are one connection task.
     var isConnecting: Bool { connectTask != nil || launchTask != nil }
+    var hasActiveConnection: Bool { tunnel != nil || connectTask != nil || launchTask != nil }
     var lastRTT: Int? { core.rtt }
     var capabilities: [String] { core.capabilities }
     /// The host exposes native attention/reply streams; the page's badge
@@ -173,6 +151,13 @@ final class HostSession {
         self.host = host
         tabs?.observeBodies = BrowserObserveBodyRule(projectHosts: [host.address])
         core.updateName(host.displayName)
+        didReconnectInLastUpdate = false
+        if HostSessionCore.requiresReconnectForConfigChange(previous: previous, current: host),
+           hasActiveConnection {
+            didReconnectInLastUpdate = true
+            reconnectForConfigChange()
+            return
+        }
         switch BrowserEgress.liveUpdateAction(previous: previous, current: host,
                                               hasTunnel: tunnel != nil,
                                               tunnelSocksPort: tunnel?.socksPort ?? 0,
@@ -279,7 +264,6 @@ final class HostSession {
         browserHost?.stop(reason: "detach")
         browserHost = nil
         tabs = nil
-        ready.detach()
         onStatus = nil
         onPage = nil
         onHello = nil
@@ -290,10 +274,7 @@ final class HostSession {
         onRTT = nil
         onBanner = nil
         onBrowserFailure = nil
-        onNotes = nil
-        onBackgroundStatus = nil
         confirmUpgrade = nil
-        confirmDowngrade = nil
         onBeginConnect = nil
         onChange = nil
     }
@@ -314,11 +295,13 @@ final class HostSession {
         launchTask = Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> (outcome: HostLaunchOutcome, token: String?) in
                 var readToken: String?
-                let outcome = HostLaunch.outcome(for: snapshot) {
+                let outcome = HostLaunch.outcome(for: snapshot, token: {
                     let read = DeviceTokenStore.readNonInteractive(snapshot.id)
                     readToken = read.token
                     return read.access
-                }
+                }, tailcat: snapshot.transport == .tailcat ? {
+                    TailcatCredentialStore.readNonInteractive(snapshot.id).access
+                } : nil)
                 return (outcome, readToken)
             }.value
             guard let self else { return }
@@ -370,10 +353,50 @@ final class HostSession {
     func manualReconnect() {
         stopped = false
         guard connectTask == nil else { return }
-        // D64: reconnecting a host that needs an upgrade means "upgrade it".
-        if case .needsUpgrade = core.state { forceUpgrade = true }
         connect(manual: true)
         onManualReconnect?()
+    }
+
+    /// Replaces any live tunnel or in-flight connect pass after a transport,
+    /// endpoint, certificate, device-id, or credential change so the session
+    /// never stays pinned to stale transport settings or credentials.
+    func reconnectForConfigChange() {
+        stopped = false
+        launchTask?.cancel(); launchTask = nil
+        pendingDeviceToken = nil
+        pendingEgressReconnect = false
+        if let activeTask = connectTask {
+            connectSeq += 1
+            activeTask.cancel()
+            endProgress()
+            connectTask = nil
+            stopTunnel()
+            supersededConnectTask = activeTask
+        }
+        connect(manual: true)
+        onManualReconnect?()
+    }
+
+    /// Called after saving rotated credentials (such as a fresh Tailcat PSK)
+    /// when `HostStore.$hosts` may not have seen any changed `LoomHost` field.
+    func reconnectForCredentialsChange() {
+        if didReconnectInLastUpdate {
+            didReconnectInLastUpdate = false
+            return
+        }
+        guard hasActiveConnection else { return }
+        reconnectForConfigChange()
+    }
+
+    /// Called after re-pairing an existing host: avoids double-reconnecting if
+    /// `updateHost` already restarted the active session, and otherwise starts
+    /// a fresh connect pass unconditionally.
+    func reconnectAfterRepair() {
+        if didReconnectInLastUpdate {
+            didReconnectInLastUpdate = false
+            return
+        }
+        reconnectForConfigChange()
     }
 
     private func connect(manual: Bool) {
@@ -386,7 +409,6 @@ final class HostSession {
         pendingDeviceToken = nil
         pendingExternalRound = false
         pendingEgressReconnect = false
-        cancelBackgroundUpgrade()
         onBeginConnect?()
         stopLocalMonitor()
         browserHost?.stop(reason: "connect")
@@ -395,7 +417,6 @@ final class HostSession {
         // old live tunnel; on the first connect it is nil.
         stopTunnel()
         lastTunnelError = nil
-        ready.beginConnect()
         activeSocksPort = host.socksPort
         connectSeq += 1
         let seq = connectSeq
@@ -404,8 +425,14 @@ final class HostSession {
         showStatus(host.isLocal ? "正在启动本地运行环境…"
                                 : "正在连接 \(host.isPaired ? host.gatewayLabel : host.displayName)…",
                    busy: true, retry: false)
+        let previousTask = supersededConnectTask
+        supersededConnectTask = nil
         let isLocal = host.isLocal
         connectTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+                guard let self, !self.stopped, self.connectSeq == seq, !Task.isCancelled else { return }
+            }
             if isLocal {
                 await self?.runLocal(seq: seq)
             } else {
@@ -537,41 +564,11 @@ final class HostSession {
             recordAppliedEgress(egress)
 
             let tunnel = startTunnel(host, deviceToken: deviceToken, tailcatAddress: tailcatAddress, port: ports.0)
-            var hello = try await tunnel.waitHello()
+            let hello = try await tunnel.waitHello()
             // The 15 s of the control attempt that said hello also cover the token
             // and the health check (multihost design §4).
-            var deadline = tunnel.attemptDeadline
+            let deadline = tunnel.attemptDeadline
             try checkOpen(seq)
-            // The tunnel's onHello also recomputes this; doing it here closes
-            // the small window before that MainActor task runs.
-            refreshLoomdSkew(hello)
-
-            let bundle = RemoteBundle.main
-            let plan = UpgradePlan(hello: hello, manifest: bundle?.manifest, autoInstall: host.autoInstall || forceUpgrade)
-            forceUpgrade = false
-            ready.setNotes(plan.notes)
-            var afterPage: (file: Manifest.File, url: URL, bundled: LoomdVersion?)?
-            if let key = plan.key, let file = plan.file, let bundle, let url = bundle.url(key) {
-                switch UpgradeTiming.decide(plan: plan, hasWindow: tabs != nil) {
-                case .none:
-                    break
-                case .deferToWindow:
-                    // Nobody opened this host: launch never pushes a binary to a
-                    // machine on its own. The first window reconnects and asks.
-                    core.deferUpgrade()
-                case .beforePage:
-                    hello = try await upgrade(tunnel, hello: hello, plan: plan, file: file,
-                                              url: url, bundled: bundle.manifest.loomd, seq: seq)
-                    // The confirmation, upload and re-exec are outside the attempt.
-                    deadline = ConnectAttemptDeadline()
-                case .afterPage:
-                    afterPage = (file, url, bundle.manifest.loomd)
-                }
-            }
-
-            // D64: below the minimum protocol nothing of this loomd is used: no
-            // token, no route, no page. The host shows only that it needs an
-            // upgrade (the upgrade above was declined, deferred or not offered).
             if let refusal = LoomdAPI.refusal(hello: hello, hostName: displayName) {
                 stopTunnel()
                 core.needsUpgrade(reason: refusal)
@@ -597,24 +594,26 @@ final class HostSession {
             healthHello = hello
             core.transportOnline(port: ports.0, token: token,
                                  capabilities: health.capabilities ?? [])
+            if core.macRecovery.isExhausted || core.attentionRecovery.isExhausted { core.restartStreamsAfterExternalEvent(linkRecovered: true) }
+            onLinkRecovered?()
             bindRemoteDependents(port: ports.0, token: token, health: health, tunnel: tunnel)
             pushConnection()
-            // Record the final hello (after any upgrade) before the page loads,
+            // Record the hello before the page loads,
             // so a later same-version hello does not look like new server code.
             lastHello = hello
             onHello?(hello)
             pendingExternalRound = false
             onPage?(ports.0, token)
-            // This host's browser channel, cleanup drain and upgrade notes no
-            // longer wait for the page: the page may have loaded long ago.
-            applyReady(ready.connected(hasToken: core.token != nil,
-                                       hasBrowserTabs: tabs != nil,
-                                       browserHostLive: browserHost != nil))
-            if let afterPage {
-                startBackgroundUpgrade(tunnel, hello: hello, plan: plan, file: afterPage.file,
-                                       url: afterPage.url, bundled: afterPage.bundled, seq: seq)
-            }
+            activateHostServices()
         } catch is CancellationError {
+            guard !stopped, connectSeq == seq, !Task.isCancelled else { return }
+            let error = GatewayError.network("连接已中断，请重试")
+            stopTunnel()
+            core.connectFailed(reason: error.localizedDescription, pairingRequired: false,
+                               retryable: RecoveryFailure.isRetryable(error))
+            pushConnection()
+            onStatus?(error.localizedDescription, false, true)
+            claimPendingExternalRound()
         } catch {
             guard !stopped, connectSeq == seq else { return }
             stopTunnel()
@@ -699,195 +698,6 @@ final class HostSession {
         return GatewayError.timeout(text)
     }
 
-    /// UD-02: what the running loomd still has open, so the ptyd-protocol
-    /// confirmation can name the Agents it leaves behind. nil when it cannot
-    /// be read; the confirmation then says so.
-    private func liveTerminals(_ tunnel: Tunnel) async -> LiveTerminals? {
-        guard let token = try? await tunnel.loomdToken() else { return nil }
-        let client = AttentionClient(port: activePort, token: token)
-        defer { client.close() }
-        return try? await client.liveTerminals()
-    }
-
-    /// FT63-03: a plain upgrade runs after the page is shown; the page keeps
-    /// the running loomd and the title bar strip shows the upload. The new
-    /// hello reloads the page (LoomWindow's onHello).
-    private func startBackgroundUpgrade(_ tunnel: Tunnel, hello: GatewayHello, plan: UpgradePlan,
-                                        file: Manifest.File, url: URL, bundled: LoomdVersion?, seq: Int) {
-        let detail = plan.skew?.upgradeText ?? "\(hello.version ?? "未知版本") → \(bundled?.version ?? "新版本")"
-        guard let token = background.start(detail: detail) else { return }
-        onBackgroundStatus?(background.status)
-        backgroundTask = Task { @MainActor [weak self] in
-            _ = try? await self?.upgrade(tunnel, hello: hello, plan: plan, file: file, url: url,
-                                         bundled: bundled, seq: seq, background: token)
-            guard let self, !self.stopped, self.connectSeq == seq else { return }
-            self.background.finish(token)
-            self.onBackgroundStatus?(self.background.status)
-            // The page is already shown: its notes come now.
-            self.applyReady(self.ready.connected(hasToken: self.core.token != nil, hasBrowserTabs: self.tabs != nil, browserHostLive: self.browserHost != nil))
-        }
-    }
-
-    private func cancelBackgroundUpgrade() {
-        guard background.running else { return }
-        backgroundTask?.cancel()
-        backgroundTask = nil
-        background.cancel()
-        onBackgroundStatus?(nil)
-    }
-
-    private func backgroundProgress(_ token: Int, sent: Int64, size: Int64) {
-        background.progress(token, sent: sent, size: size)
-        onBackgroundStatus?(background.status)
-    }
-
-    private func upgrade(_ tunnel: Tunnel, hello: GatewayHello, plan: UpgradePlan,
-                         file: Manifest.File, url: URL, bundled: LoomdVersion?, seq: Int,
-                         background token: Int? = nil) async throws -> GatewayHello {
-        // Behind a shown page the title bar strip says what happens instead.
-        func say(_ text: String) {
-            if token == nil { showStatus(text, busy: true, retry: false) }
-        }
-        let skew = plan.skew
-        // S-1/K-3: a strictly newer loomd on the dev machine would lose
-        // features and the next Mac would push it back. IN-05: the same build
-        // from another commit is usually another Mac's push, and replacing it
-        // automatically made two Macs overwrite each other on every connect.
-        // Ask before either, but only once per (host, builds[, commits]): a
-        // previous decline is persisted across relaunches.
-        var confirmed = false
-        if let skew, skew.needsConfirmation {
-            let decline = DowngradeDecline(skew)
-            let store = DowngradeDeclineStore(hostID: hostID)
-            if !DowngradeDecision.shouldAsk(remembered: store.decline(), current: decline) {
-                try checkOpen(seq)
-                return hello
-            }
-            guard let ask = confirmDowngrade else {
-                try checkOpen(seq)
-                return hello
-            }
-            let answer = await ask(skew)
-            try checkOpen(seq)
-            guard answer else {
-                store.remember(decline)
-                return hello
-            }
-            store.clear()
-            confirmed = true
-        }
-        guard plan.allowsPush(confirmed: confirmed) else { return hello }
-        // D68: a gateway with upgrade-preflight lists the terminals the new
-        // ptyd would strand and wants their code; an older one only knows
-        // force, so ask before uploading as before (UD-02: naming the live
-        // Agents read from the running loomd).
-        let preflight = hello.has("upgrade-preflight")
-        if !preflight, plan.ptydConflict,
-           !(await (confirmUpgrade?(PtydUpgradeNotice.informativeText(await liveTerminals(tunnel))) ?? false)) {
-            ready.appendNote("已按你的选择暂不升级 Argo，继续使用远程上现有的版本。")
-            return hello
-        }
-        try checkOpen(seq)
-        let from = hello.version ?? "未知版本", to = bundled?.version ?? "新版本"
-        let size = file.size ?? ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
-        let relay = StatusRelay { [weak self] text in self?.showStatus(text, busy: true, retry: false) }
-        let throttle = ProgressThrottle()
-        // The status names the builds and their commits; two 0.1.0 packages
-        // used to read 「0.1.0 → 0.1.0」.
-        let detail = skew?.upgradeText ?? "\(from) → \(to)"
-        say("正在升级远程上的 Argo（\(detail)）…")
-        var confirmTerminals: String?
-        do {
-            while true {
-                do {
-                    _ = try await tunnel.upgrade(file: url, sha256: file.sha256, size: size,
-                                                 force: plan.ptydConflict && !preflight,
-                                                 allowDowngrade: confirmed && skew?.isDowngrade == true,
-                                                 replaceCommit: confirmed && skew?.isSameBuildConflict == true ? skew?.runningCommit : nil,
-                                                 confirmTerminals: confirmTerminals) { sent in
-                        guard throttle.due() else { return }
-                        if let token {
-                            Task { @MainActor [weak self] in self?.backgroundProgress(token, sent: sent, size: size) }
-                        } else {
-                            relay.post("正在上传 Argo（\(Self.mb(sent)) / \(Self.mb(size)) MB）")
-                        }
-                    }
-                    break
-                } catch GatewayError.strandsTerminals(_, let terminals, let code) where code != confirmTerminals {
-                    try checkOpen(seq)
-                    guard await (confirmUpgrade?(PtydUpgradeNotice.informativeText(stranded: terminals)) ?? false) else {
-                        try checkOpen(seq)
-                        ready.appendNote("已按你的选择暂不升级 Argo，远程上的终端和现有 Argo 照常使用。")
-                        return hello
-                    }
-                    try checkOpen(seq)
-                    confirmTerminals = code
-                    say("正在升级远程上的 Argo（\(detail)）…")
-                }
-            }
-        } catch let error as GatewayError where error.isFatal {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try checkOpen(seq)
-            // The gateway's own words (e.g. 「拒绝降级：…」) are the useful
-            // part; keep them verbatim instead of a generic wrapper.
-            ready.appendNote(LoomdUpgradeFailure.note(error, running: from))
-            return hello
-        }
-        try checkOpen(seq)
-        if let token {
-            background.uploaded(token)
-            onBackgroundStatus?(background.status)
-        }
-        say("正在等待远程上的 Argo 重启…")
-        let deadline = Date().addingTimeInterval(30)
-        var latest = hello
-        while Date() < deadline {
-            do {
-                latest = try await tunnel.waitHello(timeout: max(1, deadline.timeIntervalSinceNow))
-            } catch GatewayError.timeout where token != nil {
-                try checkOpen(seq)
-                refreshLoomdSkew(latest)
-                ready.appendNote("已上传 Argo \(to)，但等待远程重启超时（30 秒），请检查连接状态。")
-                return latest
-            }
-            try checkOpen(seq)
-            if latest.version == bundled?.version && latest.commit == bundled?.commit
-                && (latest.build ?? 0) == (bundled?.buildNumber ?? 0) {
-                refreshLoomdSkew(latest)
-                return latest
-            }
-            try await Task.sleep(nanoseconds: 500_000_000)
-        }
-        refreshLoomdSkew(latest)
-        ready.appendNote("已上传 Argo \(to)，但远程上运行的仍是 \(latest.version ?? "未知版本")。")
-        return latest
-    }
-
-    /// K-4: recompute from every hello, not only during `runRemote`. Another
-    /// Mac pushing a newer loomd or a supervisor rollback changes the notice
-    /// while the session stays connected.
-    private func refreshLoomdSkew(_ hello: GatewayHello) {
-        let bundle = RemoteBundle.main
-        loomdNotice = LoomdSkew.notice(hello: hello, manifest: bundle?.manifest, autoInstall: host.autoInstall)
-        guard let bundled = bundle?.manifest.loomd else { currentSkew = nil; return }
-        currentSkew = LoomdSkew(hello: hello, bundled: bundled)
-    }
-
-    /// The page's 「降级…」/「替换…」 entry: forget the remembered decline and
-    /// run one user-initiated connection cycle, which asks the question again.
-    func allowDowngradeNow() {
-        guard let skew = currentSkew, skew.needsConfirmation else { return }
-        DowngradeDeclineStore(hostID: hostID).clear()
-        manualReconnect()
-    }
-
-    private nonisolated static func mb(_ bytes: Int64) -> String {
-        String(format: "%.1f", Double(bytes) / 1_048_576)
-    }
-
     private func startTunnel(_ host: LoomHost, deviceToken: String, tailcatAddress: String?,
                              port: Int) -> Tunnel {
         let tunnel = Tunnel(host: host, localPort: port,
@@ -944,46 +754,59 @@ final class HostSession {
                 let eventSeq = self.tunnelEventSeq
                 self.lastHello = hello
                 self.progress.linkUp()
+                // Initial/manual connect passes have core.token == nil until runRemote
+                // completes LoomdAPI checks, token fetch, and /api/health; only a
+                // reconnect hello for an already-established session runs here.
+                guard let token = self.core.token else { return }
                 // The desktop route was marked offline when the control stream
                 // dropped. A fresh hello is the reconnect boundary: declare the
                 // host again with the token that belongs to the daemon. When
-                // the daemon binary changed (e.g. after background upgrade),
-                // re-probe /api/health before declaring online so capabilities
-                // and dependents reflect the new build without a double route.
-                if let token = self.core.token {
-                    let daemonChanged = self.healthHello.map { prev in
-                        prev.version != hello.version || prev.commit != hello.commit
-                            || (prev.build ?? 0) != (hello.build ?? 0)
-                    } ?? false
-                    if daemonChanged {
-                        if let refusal = LoomdAPI.refusal(hello: hello, hostName: self.displayName) {
-                            self.stopTunnel()
-                            self.core.needsUpgrade(reason: refusal)
-                            self.pushConnection()
-                            self.onStatus?(refusal, false, true)
-                            return
-                        }
-                        let port = self.localPort
-                        let refreshed = await Health.wait(port: port, token: token, timeout: 10)
-                        guard !self.stopped, tunnel === self.tunnel,
-                              self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
-                        if let health = refreshed {
-                            self.healthHello = hello
-                            self.core.transportOnline(port: port, token: token,
-                                                      capabilities: health.capabilities ?? [])
-                            self.bindRemoteDependents(port: port, token: token, health: health, tunnel: tunnel)
-                        } else {
-                            self.core.transportOnline(port: port, token: token,
-                                                      capabilities: self.core.capabilities)
-                        }
-                    } else {
-                        self.core.transportOnline(port: self.localPort, token: token,
-                                                  capabilities: self.core.capabilities)
+                // the daemon binary changed (e.g. after a remote update),
+                // refresh the token and re-probe /api/health before declaring
+                // online so capabilities and dependents reflect the new build.
+                var activeToken = token
+                let daemonChanged = self.healthHello.map { prev in
+                    prev.version != hello.version || prev.commit != hello.commit
+                        || (prev.build ?? 0) != (hello.build ?? 0)
+                } ?? false
+                if daemonChanged {
+                    if let refusal = LoomdAPI.refusal(hello: hello, hostName: self.displayName) {
+                        self.stopTunnel()
+                        self.core.needsUpgrade(reason: refusal)
+                        self.pushConnection()
+                        self.onStatus?(refusal, false, true)
+                        return
                     }
-                    self.domainCleanup.drain(port: self.localPort, token: token)
+                    let port = self.localPort
+                    let fetchedToken = (try? await tunnel.loomdToken(timeout: 10)) ?? ""
+                    guard !self.stopped, tunnel === self.tunnel,
+                          self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
+                    let refreshed = fetchedToken.isEmpty ? nil : await Health.wait(port: port, token: fetchedToken, timeout: 10)
+                    guard !self.stopped, tunnel === self.tunnel,
+                          self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
+                    guard let health = refreshed else {
+                        self.stopTunnel()
+                        let reason = "远程守护进程重启后健康检查未通过，请稍后重连"
+                        self.core.connectFailed(reason: reason, pairingRequired: false, retryable: true)
+                        self.pushConnection()
+                        self.onStatus?(reason, false, true)
+                        return
+                    }
+                    activeToken = fetchedToken
+                    if activeToken != token {
+                        self.browserHost?.stop(reason: "token")
+                        self.browserHost = nil
+                    }
+                    self.healthHello = hello
+                    self.core.transportOnline(port: port, token: activeToken,
+                                              capabilities: health.capabilities ?? [])
+                    self.bindRemoteDependents(port: port, token: activeToken, health: health, tunnel: tunnel)
+                } else {
+                    self.core.transportOnline(port: self.localPort, token: activeToken,
+                                              capabilities: self.core.capabilities)
                 }
+                self.domainCleanupConsumer().drain(port: self.localPort, token: activeToken)
                 self.core.markLinkUp()
-                self.refreshLoomdSkew(hello)
                 self.pushConnection()
                 // A new control generation is the recovery boundary: a stream
                 // that used up its own three attempts gets a new round even if
@@ -1052,6 +875,9 @@ final class HostSession {
     }
 
     private func bindLocalDependents(_ endpoint: LocalRuntimeEndpoint) {
+        if let identity = localConnection.identity {
+            core.browserRecovery.bindVerifiedLocalRuntime(identity)
+        }
         FileTransferCenter.shared.connect(hostID, port: endpoint.port, token: endpoint.token,
                                           supported: endpoint.health.has("files.transfer"))
         MacCapCenter.shared.connect(host: host, port: endpoint.port, token: endpoint.token,
@@ -1075,8 +901,6 @@ final class HostSession {
         FileTransferCenter.shared.disconnect(hostID)
         AttentionCenter.shared.disconnect(hostID)
         MacCapCenter.shared.disconnect(hostID, forTermination: forTermination)
-        AttentionCenter.shared.link(hostID, live: false)
-        MacCapCenter.shared.link(hostID, live: false)
     }
 
     // MARK: Local monitor
@@ -1212,9 +1036,6 @@ final class HostSession {
             max: attempts.max,
             exhausted: attempts.exhausted,
             message: message))
-        // Keep the mismatch visible (or clear it) on every page load and after
-        // an upgrade attempt; the page's status bar renders it.
-        onEvaluate?(NativeBridge.loomdMismatch(loomdNotice, hostID: hostID))
         onChange?()
     }
 
@@ -1236,35 +1057,30 @@ final class HostSession {
         browserHost?.retry()
     }
 
-    func drainDomainCleanup() {
-        guard let token = core.token else { return }
-        domainCleanup.drain(port: localPort, token: token)
-    }
-
-    /// Runs the page-dependent work the delivery rules allow now. A connection
-    /// that finishes before the page does keeps its notes; `pageDidLoad`
-    /// delivers them. If no window is attached, notes are put back rather than
-    /// dropped: the next window shows them.
-    private func applyReady(_ actions: HostReadyDelivery.Actions) {
-        if actions.startBrowserHost { startBrowserHost() }
-        if actions.drainDomainCleanup { drainDomainCleanup() }
-        guard !actions.notes.isEmpty else { return }
-        if let onNotes {
-            onNotes(actions.notes)
-        } else {
-            for note in actions.notes { ready.appendNote(note) }
+    private func domainCleanupConsumer() -> DomainCleanupConsumer {
+        if let domainCleanup { return domainCleanup }
+        let consumer = DomainCleanupConsumer(hostID: hostID) { [weak self] js in
+            self?.onEvaluate?(js)
         }
+        domainCleanup = consumer
+        return consumer
     }
 
-    /// The window's page finished loading: it learns the link state it missed,
-    /// upgrade notes that waited surface, the cleanup is drained, and a host
-    /// that connected before the page did starts its browser channel.
+    func drainDomainCleanup() {
+        guard !stopped, let token = core.token else { return }
+        domainCleanupConsumer().drain(port: localPort, token: token)
+    }
+
+    // The page and its hosts can become ready in either order. Both operations
+    // already check the session token and whether they have work to do.
+    private func activateHostServices() {
+        startBrowserHost()
+        drainDomainCleanup()
+    }
+
     func pageDidLoad() {
         pushConnection()
-        applyReady(ready.pageDidLoad(hasToken: core.token != nil,
-                                     hasBrowserTabs: tabs != nil,
-                                     browserHostLive: browserHost != nil))
-        if background.running { onBackgroundStatus?(background.status) }
+        activateHostServices()
     }
 
     // MARK: Ports / resources
@@ -1377,11 +1193,12 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
-        cancelBackgroundUpgrade()
         connectTask = nil
+        supersededConnectTask = nil
         stopTunnel()
         onTransportStopped?()
     }
@@ -1419,14 +1236,15 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
-        cancelBackgroundUpgrade()
         connectTask = nil
+        supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel(forTermination: forTermination, timeout: timeout)
-        domainCleanup.stop()
+        domainCleanup?.shutdown()
         core.shutdown()
     }
 
@@ -1436,7 +1254,7 @@ final class HostSession {
     func disconnectByUser() {
         stopped = true
         disconnect()
-        domainCleanup.stop()
+        domainCleanup?.stop()
         core.disconnectedByUser()
         pushConnection()
     }
@@ -1447,14 +1265,15 @@ final class HostSession {
         launchTask?.cancel(); launchTask = nil
         pendingDeviceToken = nil
         pendingEgressReconnect = false
+        didReconnectInLastUpdate = false
         connectSeq += 1
         connectTask?.cancel()
         endProgress()
-        cancelBackgroundUpgrade()
         connectTask = nil
+        supersededConnectTask = nil
         stopLocalMonitor()
         stopTunnel()
-        domainCleanup.stop()
+        domainCleanup?.shutdown()
         core.removed()
     }
 

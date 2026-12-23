@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,5 +200,191 @@ func TestManifestRewriteHoldsRenameAndFirstRead(t *testing.T) {
 		if saved.LaunchID != "new" || saved.Title != "新名字" || cached.LaunchID != "new" || cached.Title != "新名字" {
 			t.Errorf("loaded=%v: saved %q/%q, cached %q/%q", loaded, saved.LaunchID, saved.Title, cached.LaunchID, cached.Title)
 		}
+	}
+}
+
+// reloadManifests must acquire lockRun -> entry.mu before reading store.Manifest,
+// so a concurrent TextRewritten cannot cache a stale pre-rewrite LaunchID and
+// revert a live restart/rename/switch mutation, and must invalidate newestRunsCache.
+func TestReloadManifestsHoldsRunLockAgainstConcurrentLaunchAdvance(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	run := "20261106-010002-dddddddd"
+	if err := store.Create(model.Manifest{
+		Version:       1,
+		ID:            run,
+		LaunchID:      "L1",
+		Title:         "before",
+		RootSessionID: "sess-reload-lock",
+		Profile:       model.Profile{Engine: "claude", Command: "claude"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.agents.entry(run); err != nil {
+		t.Fatal(err)
+	}
+	// Warm newestRunsCache before the concurrent rewrite + reload.
+	if _, err := newestRunsBySessionCached(); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := make(chan struct{})
+	if err := e.s.WithManifest(run, func() error {
+		go func() {
+			statefile.TextRewritten()
+			close(reloaded)
+		}()
+		select {
+		case <-reloaded:
+			t.Error("reloadManifests completed while WithManifest held lockRun")
+		case <-time.After(150 * time.Millisecond):
+		}
+		m, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		m.LaunchID = "L2"
+		m.Title = "after-restart"
+		return store.Write(run, "manifest.json", m)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reloaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reloadManifests did not complete after WithManifest released lockRun")
+	}
+
+	saved, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := e.s.agents.manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.LaunchID != "L2" || cached.LaunchID != "L2" || cached.Title != "after-restart" {
+		t.Fatalf("manifest reverted after concurrent reloadManifests: saved=%+v cached=%+v", saved, cached)
+	}
+
+	// Verify reloadManifests also clears newestRunsCache after an external rewrite.
+	if _, err := newestRunsBySessionCached(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.Manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Title = "purged-title"
+	if err := store.Write(run, "manifest.json", m); err != nil {
+		t.Fatal(err)
+	}
+	e.s.agents.reloadManifests()
+	newestRunsCache.mu.Lock()
+	cacheCleared := newestRunsCache.runs == nil
+	newestRunsCache.mu.Unlock()
+	if !cacheCleared {
+		t.Fatal("reloadManifests did not invalidate newestRunsCache")
+	}
+	gotCached, err := e.s.agents.manifest(run)
+	if err != nil || gotCached.Title != "purged-title" {
+		t.Fatalf("cached manifest after reloadManifests = %+v %v, want purged-title", gotCached, err)
+	}
+}
+
+func TestReloadManifestsConcurrentWithManifestStress(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	run := "20261106-010003-eeeeeeee"
+	if err := store.Create(model.Manifest{
+		Version:  1,
+		ID:       run,
+		LaunchID: "0",
+		Title:    "init",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.agents.entry(run); err != nil {
+		t.Fatal(err)
+	}
+
+	const steps = 40
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				statefile.TextRewritten()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		maxSeen := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				m, err := e.s.agents.manifest(run)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				n, err := strconv.Atoi(m.LaunchID)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if n < maxSeen {
+					errCh <- fmt.Errorf("cached LaunchID reverted: %d -> %d", maxSeen, n)
+					return
+				}
+				maxSeen = n
+			}
+		}
+	}()
+
+	for i := 1; i <= steps; i++ {
+		if err := e.s.WithManifest(run, func() error {
+			m, err := store.Manifest(run)
+			if err != nil {
+				return err
+			}
+			m.LaunchID = strconv.Itoa(i)
+			m.Title = fmt.Sprintf("step-%d", i)
+			return store.Write(run, "manifest.json", m)
+		}); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	finalCached, err := e.s.agents.manifest(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLaunch := strconv.Itoa(steps)
+	wantTitle := fmt.Sprintf("step-%d", steps)
+	if finalCached.LaunchID != wantLaunch || finalCached.Title != wantTitle {
+		t.Fatalf("final cached manifest = %+v, want LaunchID=%q Title=%q", finalCached, wantLaunch, wantTitle)
 	}
 }

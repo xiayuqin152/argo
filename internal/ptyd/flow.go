@@ -4,30 +4,37 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"math/bits"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 )
 
 // Output flow (see the protocol comment): every attached client reads the
 // terminal's replay ring through its own cursor, so a slow client never
-// holds up the PTY or the other clients and costs no memory beyond the ring;
-// one that falls behind the ring gets a gap and a fresh snapshot.
+// builds a private backlog. A client that falls behind the ring gets a gap
+// and a fresh snapshot.
 const (
-	frameMax   = 64 << 10             // largest data frame
-	frameDelay = 8 * time.Millisecond // longest wait to merge output into a frame
-	flowHigh   = 480 << 10            // unacknowledged bytes that stop output to a client
-	flowLow    = 240 << 10            // ... and that resume it
-	flowStall  = 5 * time.Second      // longest PTY read pause while every client is stopped
-	maxEvents  = 64                   // queued events per client; resizes at one boundary collapse and a resize backlog resyncs the client instead of dropping a boundary
+	frameMaxShift = 16
+	frameMax      = 1 << frameMaxShift   // largest data frame
+	frameDelay    = 8 * time.Millisecond // longest wait to merge output into a frame
+	flowHigh      = 480 << 10            // unacknowledged bytes that stop output to a client
+	flowLow       = 240 << 10            // ... and that resume it
+	flowStall     = 5 * time.Second      // longest PTY read pause while every client is stopped
+	maxEvents     = 64                   // queued events per client; resizes at one boundary collapse and a resize backlog resyncs the client instead of dropping a boundary
 )
+
+const outputBufferMinShift = 12 // pool payload sizes from 4 KiB to frameMax
+
+var outputBufferPools [frameMaxShift - outputBufferMinShift + 1]sync.Pool
 
 type queuedEvent struct {
 	off int64 // sent once the client's output reached this offset
 	ev  Event
 }
 
-// client is one attached stream; every field is guarded by terminal.mu.
+// client is one attached stream. terminal.mu guards it unless noted.
 type client struct {
 	conn          net.Conn
 	flow          bool
@@ -45,6 +52,8 @@ type client struct {
 	notify        chan struct{}
 	viewer        string
 	viewerReady   bool
+	focus         *focusGroup // fixed at attach
+	focusSeq      uint64      // guarded by terminal.viewMu
 }
 
 func (c *client) ensureNotifyLocked() chan struct{} {
@@ -186,6 +195,37 @@ func (c *client) queueLocked(off int64, ev Event) {
 	c.events = append(c.events, queuedEvent{off, ev})
 }
 
+// pruneEventsLocked drops queued events superseded by a snapshot covering
+// through snapEnd, collapsing titles up to snapEnd to at most the single
+// latest while preserving lifecycle/control events and entries after snapEnd.
+func (c *client) pruneEventsLocked(snapEnd int64) {
+	if len(c.events) == 0 {
+		return
+	}
+	lastTitle := -1
+	for i, q := range c.events {
+		if q.off <= snapEnd && q.ev.Type == "title" {
+			lastTitle = i
+		}
+	}
+	kept := c.events[:0]
+	for i, q := range c.events {
+		if q.off <= snapEnd {
+			switch q.ev.Type {
+			case "resize", "block", "viewer-request":
+				continue
+			case "title":
+				if i != lastTitle {
+					continue
+				}
+			}
+		}
+		kept = append(kept, q)
+	}
+	clear(c.events[len(kept):])
+	c.events = kept
+}
+
 // snapshotLocked positions c at the oldest safe boundary still buffered and
 // returns the snapshot event and the mode prefix to send before the replay.
 func (t *terminal) snapshotLocked(c *client) (Event, []byte) {
@@ -202,6 +242,10 @@ func (t *terminal) snapshotLocked(c *client) (Event, []byte) {
 }
 
 func (s *Server) attach(conn net.Conn, req Request) {
+	if len(req.FocusGroup) > MaxFocusGroupLen {
+		WriteJSON(conn, errResponse(errors.New("focus group too long")))
+		return
+	}
 	t, err := s.lookup(req.ID)
 	if err != nil {
 		WriteJSON(conn, errResponse(err))
@@ -241,24 +285,38 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	if t.outputError != "" {
 		c.queueLocked(t.replay.End(), Event{Type: "output-error", Reason: t.outputError})
 	}
+	c.focus = t.focusGroupLocked(req.FocusGroup)
 	t.clients[c] = struct{}{}
+	needPauseSync := false
 	if c.flow {
 		t.mayStop.Store(true)
+		if t.readerWaiting {
+			t.signalReaderLocked()
+		}
+		needPauseSync = t.outputPaused.Load()
 	}
 	info := t.infoLocked()
+	_, displaySupported := t.sess.(displaySession)
 	// A view that cannot resume replays the raw output buffer; a full-screen
 	// program that updates cells in place (vim, htop) has lost its first paint
 	// by then. Ask it to repaint once the client is registered: its output
-	// lands after the snapshot's end, so it follows the replay.
-	repaint := !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && t.meta.Alive
+	// lands after the snapshot's end, so it follows the replay. A passive
+	// view of someone else's terminal must not signal its foreground job.
+	repaint := !info.External && !c.awaitBoundary && c.flow && !snap.Resume && t.vt.modes&altModes != 0 && info.Alive
 	t.mu.Unlock()
+	if sess, ok := t.sess.(*hcSession); ok && info.Alive {
+		sess.signalReadRetry()
+	}
+	if needPauseSync {
+		t.syncOutputPaused()
+	}
 	if repaint && !t.trust.active() {
 		if pgrp := t.foregroundGroup(); pgrp > 0 {
 			syscall.Kill(-pgrp, syscall.SIGWINCH)
 		}
 	}
 	defer t.detach(c)
-	if err := WriteJSON(conn, Response{OK: true, Terminal: &info}); err != nil {
+	if err := WriteJSON(conn, Response{OK: true, Terminal: &info, DisplaySupported: info.Alive && displaySupported}); err != nil {
 		return
 	}
 	if !c.awaitBoundary {
@@ -302,8 +360,7 @@ func parseFastAck(payload []byte) (int, bool) {
 	return n, true
 }
 
-// readClient takes input, resizes and acknowledgements until the client
-// goes away.
+// readClient takes input and control events until the client goes away.
 func (t *terminal) readClient(c *client) {
 	defer t.detach(c)
 	br := bufio.NewReaderSize(c.conn, 4<<10)
@@ -316,6 +373,10 @@ func (t *terminal) readClient(c *client) {
 		}
 		switch kind {
 		case FrameData:
+			if len(payload) == 0 {
+				nextUser = true // Consume the origin without reporting a keystroke.
+				continue
+			}
 			// Copy out of scratch before enqueueing for asynchronous inputLoop writes.
 			data := make([]byte, len(payload))
 			copy(data, payload)
@@ -333,8 +394,8 @@ func (t *terminal) readClient(c *client) {
 			switch ev.Type {
 			case "input-origin":
 				nextUser = ev.User == nil || *ev.User
-			case "resize":
-				t.resize(ev.Cols, ev.Rows)
+			case "resize", "display":
+				t.updateView(c, &ev)
 			case "viewer-ready":
 				t.readyViewer(c, ev.Viewer)
 			case "ack":
@@ -373,11 +434,31 @@ func (t *terminal) ack(c *client, n int) {
 	}
 }
 
+// writeClientData copies the selected replay bytes with the replay read lock
+// held. The buffer belongs to this write until the connection returns, so a
+// blocked write holds neither lock and an idle attachment keeps no buffer.
+func (t *terminal) writeClientData(conn net.Conn, off int64, n int) error {
+	class := bits.Len(uint((n - 1) >> outputBufferMinShift))
+	pool := &outputBufferPools[class]
+	buf, _ := pool.Get().(*[]byte)
+	if buf == nil {
+		buf = new([]byte)
+		*buf = make([]byte, frameHeaderSize+(1<<(outputBufferMinShift+class)))
+	}
+	n = t.replay.readIntoLocked((*buf)[frameHeaderSize:frameHeaderSize+n], off)
+	t.replay.RUnlock()
+	var err error
+	if n > 0 {
+		err = writePrependFrame(conn, FrameData, *buf, n)
+	}
+	pool.Put(buf)
+	return err
+}
+
 // writeClient sends c its output and events until it goes away.
 func (t *terminal) writeClient(c *client) {
 	var coalesceTimer *time.Timer
 	var lastSent time.Time
-	var frameBuf []byte
 	defer func() {
 		if coalesceTimer != nil {
 			coalesceTimer.Stop()
@@ -388,7 +469,6 @@ func (t *terminal) writeClient(c *client) {
 		var prefix []byte
 		var readOff int64
 		dataLen := 0
-		lockedReplay := false
 		needPauseSync := false
 		t.mu.Lock()
 		notify := c.ensureNotifyLocked()
@@ -397,6 +477,9 @@ func (t *terminal) writeClient(c *client) {
 				t.mu.Unlock()
 				return
 			}
+			// close can wake us before the last Read returns. Give the
+			// reader and any pending ACK until closeGrace to drain.
+			closed := t.closedClients && (t.readDone == nil || t.outputDone || t.outputError != "")
 			if c.awaitBoundary {
 				cp := t.vt.ReplayPoint(t.replay.Start())
 				switch {
@@ -405,7 +488,7 @@ func (t *terminal) writeClient(c *client) {
 					// enters another sequence. Publish all complete output now.
 					c.resync = true
 					c.awaitBoundary = false
-				case t.closedClients || t.outputError != "" || (t.outputDone && !t.meta.Alive):
+				case closed || t.outputError != "" || (t.outputDone && !t.meta.Alive):
 					// There is no safe replay suffix to publish. Drop only this
 					// interval, and explicitly fail this attachment instead of
 					// certifying unread bytes as a complete (blank) history.
@@ -428,9 +511,7 @@ func (t *terminal) writeClient(c *client) {
 			}
 			canSend := !c.blocked
 			if canSend && (c.resync || c.pos < t.replay.Start()) {
-				resync := c.resync
 				old := c.pos
-				dropped := t.replay.Start() - old
 				var snap Event
 				snap, prefix = t.snapshotLocked(c)
 				if c.awaitBoundary {
@@ -443,16 +524,21 @@ func (t *terminal) writeClient(c *client) {
 					continue
 				}
 				c.resync = false
-				if resync {
-					// The snapshot restarts at the oldest safe replay boundary.
-					// Bytes the client already had are replayed, not dropped;
-					// only bytes between its cursor and that boundary are skipped.
-					dropped = max(0, c.pos-old)
-				}
+				c.pruneEventsLocked(*snap.End)
+				// The snapshot restarts at the oldest safe replay boundary.
+				// Bytes the client already had are replayed, not dropped;
+				// everything between its cursor and that boundary is skipped.
+				dropped := max(0, c.pos-old)
 				events = append(events, Event{Type: "gap", Dropped: dropped}, snap)
 				c.unacked, c.blocked, c.since = len(prefix), false, time.Time{}
 				if c.flow {
 					t.mayStop.Store(true)
+					if t.outputPaused.Load() {
+						needPauseSync = true
+					}
+					if t.readerWaiting {
+						t.signalReaderLocked()
+					}
 				}
 				break
 			}
@@ -469,7 +555,7 @@ func (t *terminal) writeClient(c *client) {
 			if len(events) > 0 {
 				break
 			}
-			if t.closedClients && (c.pos >= t.replay.End() || c.blocked || c.awaitBoundary) {
+			if closed && c.pos >= t.replay.End() {
 				t.mu.Unlock()
 				return // removed, and nothing left this client can take
 			}
@@ -522,7 +608,6 @@ func (t *terminal) writeClient(c *client) {
 					dataLen = want
 					c.pos += int64(want)
 					t.replay.RLock()
-					lockedReplay = true
 				}
 				if c.pos < t.replay.End() {
 					lastSent = time.Time{} // remaining backlog is already due immediately
@@ -554,59 +639,89 @@ func (t *terminal) writeClient(c *client) {
 			t.mu.Lock()
 		}
 		t.mu.Unlock()
-		if lockedReplay {
-			need := frameHeaderSize + dataLen
-			if len(frameBuf) < need {
-				size := max(len(frameBuf)*2, 4<<10)
-				for size < need {
-					size *= 2
+		var err error
+		if dataLen > 0 {
+			err = t.writeClientData(c.conn, readOff, dataLen)
+		} else {
+			for i := range events {
+				err = WriteJSON(c.conn, &events[i])
+				if err != nil {
+					break
 				}
-				size = min(size, frameHeaderSize+frameMax)
-				frameBuf = make([]byte, size)
 			}
-			dataLen = t.replay.readIntoLocked(frameBuf[frameHeaderSize:frameHeaderSize+dataLen], readOff)
-			t.replay.RUnlock()
-		}
-		syncPauseIfNeeded := func() {
-			if needPauseSync {
-				needPauseSync = false
-				t.syncOutputPaused()
+			if err == nil && len(prefix) > 0 {
+				err = WriteFrame(c.conn, FrameData, prefix)
 			}
 		}
-		for i := range events {
-			if WriteJSON(c.conn, &events[i]) != nil {
-				syncPauseIfNeeded()
-				return
-			}
+		if needPauseSync {
+			t.syncOutputPaused()
 		}
-		if len(prefix) > 0 && WriteFrame(c.conn, FrameData, prefix) != nil {
-			syncPauseIfNeeded()
+		if err != nil {
 			return
 		}
-		if dataLen > 0 && writePrependFrame(c.conn, FrameData, frameBuf, dataLen) != nil {
-			syncPauseIfNeeded()
-			return
-		}
-		syncPauseIfNeeded()
 	}
 }
 
 // syncOutputPaused synchronizes the backend PTY's output pause state with
 // allStoppedLocked() outside t.mu, serialized by t.pauseMu so an earlier pause
-// never overtakes a later resume.
+// never overtakes a later resume. Lock order: t.pauseMu -> t.mu.
 func (t *terminal) syncOutputPaused() {
 	t.pauseMu.Lock()
 	defer t.pauseMu.Unlock()
 	t.mu.Lock()
 	want := t.allStoppedLocked()
-	sess := t.session()
-	t.mu.Unlock()
 	if want == t.outputPaused.Load() {
+		t.mu.Unlock()
 		return
 	}
 	t.outputPaused.Store(want)
+	sess := t.session()
+	t.mu.Unlock()
+	if want {
+		t.pauseGen++
+		gen := t.pauseGen
+		if t.pauseTimer != nil {
+			t.pauseTimer.Stop()
+		}
+		t.pauseTimer = time.AfterFunc(flowStall, func() {
+			t.stallPausedClients(gen)
+		})
+	} else if t.pauseTimer != nil {
+		t.pauseTimer.Stop()
+		t.pauseTimer = nil
+	}
 	if sess != nil {
 		sess.SetOutputPaused(want)
+	}
+}
+
+// stallPausedClients bounds any TCOOFF output pause to flowStall even when
+// readLoop is already blocked inside sess.Read waiting for new PTY output and
+// never loops back to waitReaders.
+func (t *terminal) stallPausedClients(gen uint64) {
+	t.pauseMu.Lock()
+	defer t.pauseMu.Unlock()
+	if !t.outputPaused.Load() || t.pauseGen != gen {
+		return
+	}
+	t.mu.Lock()
+	sess := t.session()
+	if t.allStoppedLocked() {
+		for c := range t.clients {
+			if c.flow && !c.gone {
+				c.stalled = true
+			}
+		}
+		t.signalReaderLocked()
+	}
+	t.outputPaused.Store(false)
+	t.mu.Unlock()
+	if t.pauseTimer != nil {
+		t.pauseTimer.Stop()
+		t.pauseTimer = nil
+	}
+	if sess != nil {
+		sess.SetOutputPaused(false)
 	}
 }
 
@@ -642,7 +757,9 @@ func (t *terminal) waitReaders() {
 		}
 		if !now.Before(deadline) {
 			for c := range t.clients {
-				c.stalled = true
+				if c.flow && !c.gone {
+					c.stalled = true
+				}
 			}
 			break
 		}
@@ -669,7 +786,7 @@ func (t *terminal) waitReaders() {
 // flow control (older peers) and stalled ones do not hold the PTY: they
 // get gaps instead.
 func (t *terminal) allStoppedLocked() bool {
-	if t.closedClients {
+	if t.closedClients || t.closing.Load() || t.hangingUp.Load() || t.outputDone || t.outputError != "" {
 		return false
 	}
 	stopped := false

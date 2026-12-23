@@ -2,8 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +16,149 @@ import (
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 )
+
+// Exercise the real handler with two copies of a thread, stopping a permitted
+// launch at AgentEnv before it needs a PTY.
+func TestContinueTaskKeepsRecordedSession(t *testing.T) {
+	for _, which := range []string{
+		"other-home", "other-dir", "other-command", "other-profile", "other-alias",
+		"symlink", "link-parent", "outside-link", "legacy", "stricter-history",
+		"codex-model", "claude-model", "invalid-model",
+		"worktree", "removed-worktree", "removed-during-prepare", "recreated-during-prepare", "changed-branch", "redirected-dir",
+	} {
+		t.Run(which, func(t *testing.T) {
+			engine, homeKey, flag := "codex", "CODEX_HOME", "-m"
+			if which == "claude-model" {
+				engine, homeKey, flag = "claude", "CLAUDE_CONFIG_DIR", "--model"
+			}
+			f := newResumeOriginFixture(t, engine)
+			s, m := f.server, f.old
+			s.Exe = "/bin/false"
+			m.Leader = false
+			m.Profile.NativeHome = ""
+			wantModel := "profile-model"
+			m.Profile.Args = []string{flag, wantModel}
+			cfg, err := json.Marshal(map[string]any{"profiles": []model.Profile{m.Profile}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "loom", "config.json"), string(cfg))
+			ended, alias := time.Now().UTC(), false
+			task := providers.TaskMeta{ID: "finished", Profile: m.Profile.Name, Engine: m.Profile.Engine, CLI: m.Profile.Command,
+				ProfileAlias: &alias, SessionID: m.RootSessionID, NativeHome: m.NativeHome, Autonomy: providers.AutonomyReadonly,
+				Workdir: m.CWD, Status: providers.TaskDone, Created: ended, Finished: &ended}
+			home, refused := m.NativeHome, true
+			switch which {
+			case "claude-model", "codex-model":
+				task.Model, refused = "task-model", false
+				wantModel = task.Model
+			case "invalid-model":
+				task.Model = "--bad-model"
+			case "other-home":
+				home = t.TempDir()
+				b, err := os.ReadFile(m.Transcript)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, err := filepath.Rel(m.NativeHome, m.Transcript)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(t, filepath.Join(home, rel), string(b))
+			case "other-dir":
+				task.Workdir = t.TempDir()
+			case "redirected-dir":
+				if err := os.Rename(m.CWD, m.CWD+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), m.CWD); err != nil {
+					t.Fatal(err)
+				}
+			case "worktree", "removed-worktree", "removed-during-prepare", "recreated-during-prepare", "changed-branch":
+				repo := t.TempDir()
+				git(t, repo, "init", "-q")
+				git(t, repo, "commit", "--allow-empty", "-qm", "base")
+				git(t, repo, "worktree", "add", "-qb", "original", m.CWD)
+				task.Worktree = &providers.TaskWorktree{Repo: repo, Path: m.CWD, Branch: "original"}
+				refused = which != "worktree"
+				if which == "removed-worktree" {
+					task.Worktree.RemovedAt = &ended
+				} else if which == "changed-branch" {
+					git(t, m.CWD, "checkout", "-qb", "other")
+				}
+			case "other-command":
+				task.CLI = "was-another-command"
+			case "other-profile":
+				task.Profile = task.CLI // would match the current command as a fallback
+			case "other-alias":
+				alias = true
+			case "symlink":
+				task.NativeHome, refused = filepath.Join(t.TempDir(), "same-home"), false
+				if err := os.Symlink(home, task.NativeHome); err != nil {
+					t.Fatal(err)
+				}
+			case "link-parent", "outside-link":
+				parent, target := t.TempDir(), m.CWD
+				if which == "outside-link" {
+					parent, target = target, parent
+				}
+				child := filepath.Join(target, "child")
+				if err := os.Mkdir(child, 0700); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(parent, "link")
+				if err := os.Symlink(child, link); err != nil {
+					t.Fatal(err)
+				}
+				task.Workdir, refused = link+"/..", which == "outside-link"
+			case "legacy":
+				task.NativeHome, task.ProfileAlias, refused = "", nil, false
+			case "stricter-history":
+				task.Autonomy, m.Autonomy, refused = providers.AutonomyFull, providers.AutonomyReadonly, false
+			}
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			putTaskMeta(t, task)
+			calls := 0
+			s.LoginEnv = func() ([]string, error) {
+				calls++
+				if which == "removed-during-prepare" || which == "recreated-during-prepare" {
+					// Removal and recreation can finish while resolving the session.
+					git(t, task.Worktree.Repo, "worktree", "remove", m.CWD)
+					if which == "removed-during-prepare" {
+						if _, err := providers.MarkWorktreeRemoved(m.CWD); err != nil {
+							t.Fatal(err)
+						}
+					}
+					git(t, task.Worktree.Repo, "worktree", "add", "-q", m.CWD, task.Worktree.Branch)
+				}
+				return []string{"PATH=" + os.Getenv("PATH"), homeKey + "=" + home}, nil
+			}
+			var got model.Manifest
+			s.AgentEnv = func(launch model.Manifest) ([]string, error) {
+				got = launch
+				return nil, errors.New("stop before PTY")
+			}
+			req := httptest.NewRequest(http.MethodPost, "/continue", strings.NewReader(`{"ws":"`+f.request.WS+`"}`))
+			req.SetPathValue("id", task.ID)
+			w := httptest.NewRecorder()
+			s.continueTask(w, req)
+			if refused {
+				runs, err := store.List()
+				if err != nil || len(runs) != 1 || got.ID != "" || w.Code != http.StatusBadRequest {
+					t.Errorf("task fork crossed %s: runs=%d err=%v status=%d %s", which, len(runs), err, w.Code, w.Body)
+				}
+			} else if got.Autonomy != providers.AutonomyReadonly || got.NativeHome != m.NativeHome || got.ForkSourceID != task.SessionID || calls != 1 {
+				t.Errorf("task fork failed to preserve launch settings: level=%s home=%q login calls=%d %s", got.Autonomy, got.NativeHome, calls, w.Body)
+			} else if got.WorkspaceID != m.WorkspaceID || !task.MatchesWorkdir(got.CWD) || !task.MatchesProfile(got.Profile) {
+				t.Errorf("continued in workspace %q, cwd %q, profile %q", got.WorkspaceID, got.CWD, got.Profile.Name)
+			} else if !slices.Equal(got.Profile.Args, []string{flag, wantModel}) {
+				t.Errorf("continued with %q, want %s %s", got.Profile.Args, flag, wantModel)
+			}
+		})
+	}
+}
 
 func putTaskMeta(t *testing.T, meta providers.TaskMeta) {
 	t.Helper()
