@@ -15,7 +15,7 @@ import { inNativeShell } from './bridge.js';
 import { activeSlot, storageSlot } from './host-storage.js';
 import { buildTree, rootKey, allContexts, searchContexts, focusPaths, focusFilter as treeFocus, contextDetail, repoHintFolders, repoHintText, directoryRows, switcherContexts, switcherKey, CTX_MRU_KEY } from './contexts.js';
 import { modal, pickFolder, contextMenu, confirmDialog, toast, promptDialog, toastError } from './ui.js';
-import { agentsByContext, renameAgentDialog } from './agents.js';
+import { agentsByContext, renameAgentDialog, syncBackgroundHostAgents } from './agents.js';
 import { openPlan } from './agentplan.js';
 import { showError } from './error-detail.js';
 import { gitOpBadge } from './git-op.js';
@@ -91,27 +91,50 @@ export function setStatusFilter(next) {
   return statusFilter;
 }
 let markingSeen = false;
+const agentsByWsFor = (hostID = activeHostID(), focused = hostFocused(hostID)) => (
+  typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : (focused ? app.agentsByWs : null)
+);
+function sidebarHostLists(views = hostViews()) {
+  const lists = views.map((view) => {
+    const focused = view.id === activeHostID();
+    const cat = focused ? { projects: app.projects, workspaces: app.workspaces, projectLayout: app.projectLayout } : catalogOf(view.id);
+    const layout = focused ? app.projectLayout : (cat?.projectLayout || { groups: [], pinnedProjects: [], pinnedWorkspaces: [] });
+    return { view, focused, cat, projects: cat?.projects || [], workspaces: cat?.workspaces || [], layout };
+  });
+  if (!lists.some((l) => l.view.id === activeHostID())) {
+    lists.unshift({
+      view: { id: activeHostID(), name: '本地', kind: 'local', state: 'online', online: true },
+      focused: true, cat: null, projects: app.projects, workspaces: app.workspaces, layout: app.projectLayout,
+    });
+  }
+  return lists;
+}
 // Persona sidebar treats finished-unseen managed Agents as `unread-done`
 // indefinitely (without attention()'s 30-minute UNREAD_FOR expiry).
 const isUnseenDoneCard = (a) => !!a && agentDisplayStatus(a) === 'done' && a.unread === true
   && !(a.backgroundCommands > 0) && !asking(a) && !wakeupOf(a);
-function unseenFocusedCards(terminals = agentTerminals()) {
-  const byWs = new Map();
-  for (const t of terminals || []) {
-    if (!t || !t.alive || !t.ws) continue;
-    if (!t.agent?.run && !t.unmanaged?.engine) continue;
-    let list = byWs.get(t.ws);
-    if (!list) { list = []; byWs.set(t.ws, list); }
-    list.push(t);
-  }
+function unseenFocusedCards(lists = sidebarHostLists()) {
   const candidates = [];
-  for (const ws of app.workspaces || []) {
-    if (!ws?.id) continue;
-    const managed = app.agentsByWs.get(ws.id) || [];
-    const terms = byWs.get(ws.id) || [];
-    if (!managed.length && !terms.length) continue;
-    for (const r of agentRows(ws.id, managed, terms)) {
-      if (r.managed && r.agent?.run && sidebarRowIndicator(r) === 'unread-done') candidates.push(r.agent);
+  for (const l of lists) {
+    if (!l.focused && !l.view?.online) continue;
+    const byWsMap = agentsByWsFor(l.view.id, l.focused);
+    const hostTerms = l.focused ? agentTerminals() : (agentTerminalCache.bound(l.view.id).get('all') || []);
+    const byWs = new Map();
+    for (const t of hostTerms || []) {
+      if (!t || !t.alive || !t.ws) continue;
+      if (!t.agent?.run && !t.unmanaged?.engine) continue;
+      let list = byWs.get(t.ws);
+      if (!list) { list = []; byWs.set(t.ws, list); }
+      list.push(t);
+    }
+    for (const ws of l.workspaces || []) {
+      if (!ws?.id) continue;
+      const managed = byWsMap?.get(ws.id) || [];
+      const terms = byWs.get(ws.id) || [];
+      if (!managed.length && !terms.length) continue;
+      for (const r of agentRows(ws.id, managed, terms)) {
+        if (r.managed && r.agent?.run && sidebarRowIndicator(r) === 'unread-done') candidates.push(r.agent);
+      }
     }
   }
   if (typeof unseenIn === 'function') return unseenIn(candidates, { match: isUnseenDoneCard });
@@ -204,15 +227,18 @@ function invalidateRowCache(x) {
     if (card._sidebarGroup) groups.delete(card._sidebarGroup);
   }
 }
+const rowFocusKey = (r) => (r?.dataset?.host && r.dataset.kind === 'agent' ? `${r.dataset.host}|${r.dataset.id}` : r?.dataset?.id || null);
 function ownerAgentRow(target) {
   const sub = target?.closest?.('.subagent-row') ? target.closest('.agent-sublist') : null;
   if (!sub?.dataset?.sublistFor || !treeEl) return null;
-  return treeEl.querySelector(`[data-id="${CSS.escape('agent:' + sub.dataset.sublistFor)}"]`);
+  const scope = sub.closest?.('.ws-card') || treeEl;
+  return scope.querySelector(`[data-id="${CSS.escape('agent:' + sub.dataset.sublistFor)}"]`);
 }
 function pressSelect(e) {
   const r = e.target.closest('.t-row') || ownerAgentRow(e.target);
   if (!r || !r.matches('.agent-row, .ws-row') || !selectsOnPress(e) || e.target.closest('.row-actions, button, input, a, .tw')) return;
-  if (r.classList.contains('ws-row') && r.dataset.ws === app.wsId) return; // its click changes no current row
+  const sameHost = !r.dataset.host || r.dataset.host === activeHostID();
+  if (r.classList.contains('ws-row') && sameHost && r.dataset.ws === app.wsId) return; // its click changes no current row
   unpress();
   const all = rows();
   const changed = [];
@@ -232,7 +258,7 @@ function pressSelect(e) {
   const was = changed;
   // B5: 点侧栏 Agent 行默认只选中、不跳转主视图（设置「侧栏点击跟随」默认关）；
   // 显式开启后才恢复自动跟随切换到该 Agent 终端。
-  const undo = app.settings.sidebarFollowOnPress && r.dataset.kind === 'agent' && r.dataset.ws === app.wsId ? showOnPress(r.dataset.id.slice('agent:'.length)) : null;
+  const undo = app.settings.sidebarFollowOnPress && r.dataset.kind === 'agent' && sameHost && r.dataset.ws === app.wsId ? showOnPress(r.dataset.id.slice('agent:'.length)) : null;
   pressed = { row: r, was, undo, renderSeq };
 }
 function unpress() {
@@ -298,11 +324,12 @@ function releaseHold() {
   hold = null;
   if (moved) renderSoon();
 }
-function holdRows(wsId, items) {
+const holdKeyOf = (hostID, wsId) => `${hostID || activeHostID()}|${wsId}`;
+function holdRows(holdKey, items) {
   if (!hold) return items;
-  const next = heldOrder(items, hold.order.get(wsId));
+  const next = heldOrder(items, hold.order.get(holdKey));
   if (next.some((it, i) => it !== items[i])) hold.moved = true;
-  hold.order.set(wsId, next.map((it) => it.terminalId));
+  hold.order.set(holdKey, next.map((it) => it.terminalId));
   return next;
 }
 // The order on screen when the pointer arrives is the one to keep, even if
@@ -310,8 +337,10 @@ function holdRows(wsId, items) {
 function startHold() {
   const order = new Map();
   for (const r of treeEl.querySelectorAll('.agent-row[data-kind="agent"]')) {
-    if (!order.has(r.dataset.ws)) order.set(r.dataset.ws, []);
-    order.get(r.dataset.ws).push(r.dataset.id.slice('agent:'.length));
+    const host = r.dataset.host || r.closest?.('[data-ws-card-host]')?.dataset.wsCardHost || activeHostID();
+    const key = holdKeyOf(host, r.dataset.ws);
+    if (!order.has(key)) order.set(key, []);
+    order.get(key).push(r.dataset.id.slice('agent:'.length));
   }
   return { order, moved: false };
 }
@@ -375,7 +404,7 @@ export function initSidebar(node, hk) {
   treeEl.addEventListener('pointerdown', (e) => {
     pressSelect(e);
     const r = e.target.closest('.agent-row[data-kind="agent"]');
-    if (r) startRowDrag(e, r, r.dataset.id.slice('agent:'.length), { onDrag: unpress });
+    if (r && (!r.dataset.host || r.dataset.host === activeHostID())) startRowDrag(e, r, r.dataset.id.slice('agent:'.length), { onDrag: unpress });
   });
   treeEl.addEventListener('click', (e) => {
     // The pressed row's own click (or its nested subagent row) keeps what the press showed.
@@ -401,7 +430,7 @@ export function initSidebar(node, hk) {
   treeEl.addEventListener('focusin', (e) => {
     const r = e.target.closest('.t-row');
     if (r) {
-      focusKey = r.dataset.id;
+      focusKey = rowFocusKey(r);
       tabStopRow = r;
       tabStopFocusKey = focusKey;
       for (const x of rows()) {
@@ -545,6 +574,7 @@ export function initSidebar(node, hk) {
   bus.on('workspace-updated', hints);
   bus.on('hosts-removed', ids => {
     for (const id of ids) {
+      bgTerminalReads.delete(id);
       repoHints.bound(id).clear();
       agentTerminalCache.bound(id).clear();
       seenRows.bound(id).clear();
@@ -570,8 +600,7 @@ export function initSidebar(node, hk) {
   // Apply it in place so the sidebar row changes at once, without a fetch and
   // without waiting for the 20 s fallback refresh.
   bus.on('terminal-title', ({ hostID, id, title, pinned }) => {
-    if (!hostFocused(hostID)) return;
-    const list = agentTerminalCache.get('all');
+    const list = agentTerminalCache.bound(hostID || activeHostID()).get('all');
     const t = (list || []).find((x) => x.id === id);
     if (!t) return;
     t.title = title;
@@ -584,16 +613,19 @@ export function initSidebar(node, hk) {
     const list = agentTerminalCache.bound(hostID).get('all');
     const t = (list || []).find((x) => x.id === id);
     const u = t?.unmanaged;
+    let mutated = false;
     if (u?.state === 'waiting') {
       acknowledgeWaiting(u, waitingIDs);
       delete list._etag;
       delete list._json;
+      mutated = true;
     } else if (u && u.state !== 'working') {
       u.unread = false;
       delete list._etag;
       delete list._json;
+      mutated = true;
     }
-    if (hostFocused(hostID)) renderSoon();
+    if (mutated || hostFocused(hostID)) renderSoon();
   });
   bus.on('agent-seen', ({ hostID, run, waitingIDs, state, stateStartedAt, errorAt }) => {
     const list = agentTerminalCache.bound(hostID).get('all');
@@ -613,9 +645,15 @@ export function initSidebar(node, hk) {
       delete list._etag;
       delete list._json;
     }
-    if (hostFocused(hostID)) renderSoon();
+    if (mutated || hostFocused(hostID)) renderSoon();
   });
-  setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+  setInterval(() => {
+    if (document.hidden) return;
+    refresh();
+    for (const v of hostViews()) {
+      if (v.online && v.id !== activeHostID()) void refreshBackgroundHostTerminals(v.id);
+    }
+  }, 20000);
   // Manual CLIs have no run events. One shared read keeps their headers,
   // tabs, sidebar and counts current, including input from another client.
   // Ordinary shells retain the slower lifecycle fallback above. Stop the
@@ -638,6 +676,13 @@ export function initSidebar(node, hk) {
   bus.on('ssh-drops', () => renderSoon());
   bus.on('restore-pending', () => renderSoon());
   bus.on('bgtasks', () => { if (app.settings.workspaceMode !== 'session') renderSoon(); });
+  bus.on('agents-host', () => renderSoon());
+  bus.on('hosts', () => hydrateBackgroundHosts());
+  bus.on('host', () => hydrateBackgroundHosts());
+  bus.on('hosts-catalog', (hostID) => hydrateBackgroundHosts(typeof hostID === 'string' ? hostID : null));
+  bus.on('remote-terminal-closed', ({ hostID } = {}) => {
+    if (hostID && !hostFocused(hostID)) void refreshBackgroundHostTerminals(hostID);
+  });
   initBgTasks();
 }
 export const focusFilter = () => { searchEl?.focus(); searchEl?.select(); };
@@ -652,6 +697,60 @@ export function focusTree() {
   return true;
 }
 export function setLoadError(message, retry = null, { silent = false } = {}) { loadError = message ? { message, retry } : null; if (!silent) render(); }
+
+const bgTerminalReads = new Map(); // hostID -> { pending, promise }
+async function refreshBackgroundHostTerminals(hostID) {
+  if (!hostID || hostFocused(hostID) || document.hidden) return;
+  if (!hostViews().some((v) => v.id === hostID && v.online)) return;
+  const existing = bgTerminalReads.get(hostID);
+  if (existing) { existing.pending = true; return existing.promise; }
+  const read = { pending: false };
+  bgTerminalReads.set(hostID, read);
+  read.promise = (async () => {
+    do {
+      read.pending = false;
+      try {
+        const cache = agentTerminalCache.bound(hostID);
+        const prev = cache.get('all');
+        const sentEtag = prev?._etag || '';
+        const startedAt = Date.now();
+        const res = await apiFor(hostID).allTerminals({ quiet: true, conditional: { etag: sentEtag } });
+        if (bgTerminalReads.get(hostID) !== read) return;
+        if (res?.notModified) {
+          if (sentEtag && prev && prev._etag !== sentEtag) { read.pending = true; continue; }
+          if (res.etag && prev && prev._etag !== res.etag) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+          continue;
+        }
+        const list = res && 'notModified' in res ? res.data : res;
+        if (!Array.isArray(list)) return;
+        const observed = stampHost(list, hostID);
+        if (res?.etag) Object.defineProperty(observed, '_etag', { value: res.etag, configurable: true });
+        const nextJson = JSON.stringify(observed);
+        const prevJson = prev?._json ?? JSON.stringify(prev);
+        if (prevJson === nextJson) {
+          if (res?.etag && prev) Object.defineProperty(prev, '_etag', { value: res.etag, configurable: true });
+          if (prev && !prev._json) Object.defineProperty(prev, '_json', { value: nextJson, configurable: true });
+          continue;
+        }
+        Object.defineProperty(observed, '_json', { value: nextJson, configurable: true });
+        Object.defineProperty(observed, '_startedAt', { value: startedAt, configurable: true });
+        cache.set('all', observed);
+        bus.emit('agent-terminals', observed, hostID);
+        if (treeEl) renderSoon();
+      } catch { /* retried on next catalog/periodic tick */ }
+    } while (read.pending && bgTerminalReads.get(hostID) === read && !document.hidden && !hostFocused(hostID));
+  })();
+  try { await read.promise; } finally { if (bgTerminalReads.get(hostID) === read) bgTerminalReads.delete(hostID); }
+}
+function hydrateBackgroundHosts(targetHostID = null) {
+  if (document.hidden) return;
+  for (const v of hostViews()) {
+    if (!v.online || v.id === activeHostID()) continue;
+    if (targetHostID && v.id !== targetHostID) continue;
+    if (!agentTerminalCache.bound(v.id).has('all')) void refreshBackgroundHostTerminals(v.id);
+    if (typeof syncBackgroundHostAgents === 'function') void syncBackgroundHostAgents(v.id);
+  }
+}
 
 // GET /api/terminals without ws returns every workspace's terminal, including
 // managed agent metadata and recognised unmanaged CLIs. A failed read keeps
@@ -747,8 +846,8 @@ const navExtraItemSig = (it, wsId = '') => {
 // or ended): an open activity list repaints its rows.
 export const refreshAgentExtras = () => bus.emit('agent-extras');
 
-function activity(ws, terminals = agentTerminals()) {
-  const managed = app.agentsByWs.get(ws.id) || [];
+function activity(ws, terminals = agentTerminals(), hostID = ws.hostID || activeHostID(), focused = hostFocused(hostID)) {
+  const managed = agentsByWsFor(hostID, focused)?.get(ws.id) || [];
   const extra = unmanagedAgents(terminals, managed, ws.id);
   const extraTerms = extra.length ? new Set(extra.map((a) => a.terminal)) : null;
   const list = [...(extraTerms ? managed.filter((a) => !extraTerms.has(a?.terminal)) : managed), ...extra];
@@ -903,21 +1002,21 @@ function captureTreeScroll(scroller) {
         if (typeof inner.getBoundingClientRect !== 'function') continue;
         const ir = inner.getBoundingClientRect();
         if (ir.bottom > box.top && ir.top < box.bottom && inner.dataset?.id) {
-          return { scroller, scrollTop, atBottom, anchorId: inner.dataset.id, anchorCard: null, top: ir.top };
+          return { scroller, scrollTop, atBottom, anchorId: inner.dataset.id, anchorHost: inner.dataset.host || child.dataset.wsCardHost || null, anchorCard: null, top: ir.top };
         }
       }
-      return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: `${child.dataset.wsCardHost || ''}|${child.dataset.wsCard}`, top: cr.top };
+      return { scroller, scrollTop, atBottom, anchorId: null, anchorHost: null, anchorCard: `${child.dataset.wsCardHost || ''}|${child.dataset.wsCard}`, top: cr.top };
     }
     if (child.dataset?.id) {
-      return { scroller, scrollTop, atBottom, anchorId: child.dataset.id, anchorCard: null, top: cr.top };
+      return { scroller, scrollTop, atBottom, anchorId: child.dataset.id, anchorHost: child.dataset.host || null, anchorCard: null, top: cr.top };
     }
   }
-  return { scroller, scrollTop, atBottom, anchorId: null, anchorCard: null, top: 0 };
+  return { scroller, scrollTop, atBottom, anchorId: null, anchorHost: null, anchorCard: null, top: 0 };
 }
 
 function restoreTreeScroll(saved) {
   if (!saved) return;
-  const { scroller, scrollTop, atBottom, anchorId, anchorCard, top } = saved;
+  const { scroller, scrollTop, atBottom, anchorId, anchorHost, anchorCard, top } = saved;
   const clientHeight = scroller.clientHeight || 0;
   const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - clientHeight);
   if (atBottom && clientHeight > 0) {
@@ -926,7 +1025,11 @@ function restoreTreeScroll(saved) {
   }
   let node = null;
   if (anchorId) {
-    node = scroller.querySelector(`[data-id="${CSS.escape(anchorId)}"]`);
+    node = anchorHost
+      ? (scroller.querySelector(`[data-host="${CSS.escape(anchorHost)}"][data-id="${CSS.escape(anchorId)}"]`)
+        || scroller.querySelector(`[data-ws-card-host="${CSS.escape(anchorHost)}"] [data-id="${CSS.escape(anchorId)}"]`)
+        || scroller.querySelector(`[data-id="${CSS.escape(anchorId)}"]`))
+      : scroller.querySelector(`[data-id="${CSS.escape(anchorId)}"]`);
   } else if (anchorCard) {
     const sep = anchorCard.indexOf('|');
     const host = anchorCard.slice(0, sep), ws = anchorCard.slice(sep + 1);
@@ -978,23 +1081,26 @@ export function render() {
     const mh = String(multi);
     if (el.dataset.multiHost !== mh) el.dataset.multiHost = mh;
   }
-  const terms = agentTerminals();
-  const counts = summarizeSidebarCounts(app.workspaces, app.agentsByWs, terms);
-  const liveProjects = new Set(app.projects.map((p) => p.id));
-  const liveWorkspaces = new Set(app.workspaces.map((w) => w.id));
-  const pinnedCount = new Set((app.projectLayout?.pinnedProjects || []).filter((id) => liveProjects.has(id))).size
-    + new Set((app.projectLayout?.pinnedWorkspaces || []).filter((id) => liveWorkspaces.has(id))).size;
-  syncTriageBars(counts, pinnedCount, counts.unseen > 0 ? unseenFocusedCards(terms).length : 0);
-  const lists = views.map((view) => {
-    const focused = view.id === activeHostID();
-    const cat = focused ? { projects: app.projects, workspaces: app.workspaces } : catalogOf(view.id);
-    return { view, focused, cat, projects: cat?.projects || [], workspaces: cat?.workspaces || [] };
-  });
-  if (!lists.some((l) => l.view.id === activeHostID())) lists.unshift({ view: { id: activeHostID(), name: '本地', kind: 'local', state: 'online', online: true }, focused: true, cat: null, projects: app.projects, workspaces: app.workspaces });
+  const lists = sidebarHostLists(views);
+  const counts = { unseen: 0, working: 0, attention: 0 };
+  let pinnedCount = 0;
+  for (const l of lists) {
+    const hostTerms = l.focused ? agentTerminals() : (agentTerminalCache.bound(l.view.id).get('all') || []);
+    const byWs = agentsByWsFor(l.view.id, l.focused);
+    const c = summarizeSidebarCounts(l.workspaces, byWs || new Map(), hostTerms);
+    counts.unseen += c.unseen;
+    counts.working += c.working;
+    counts.attention += c.attention;
+    const liveProjects = new Set(l.projects.map((p) => p.id));
+    const liveWorkspaces = new Set(l.workspaces.map((w) => w.id));
+    pinnedCount += new Set((l.layout?.pinnedProjects || []).filter((id) => liveProjects.has(id))).size
+      + new Set((l.layout?.pinnedWorkspaces || []).filter((id) => liveWorkspaces.has(id))).size;
+  }
+  syncTriageBars(counts, pinnedCount, counts.unseen > 0 ? unseenFocusedCards(lists).length : 0);
   // Exactly one sidebar row is current: the Agent being viewed, or its
   // Workspace when the view shows no Agent. Identity comes from the visible
   // terminal, so an Agent event or a repaint recomputes the same answer.
-  const currentAgent = pickedAgent?.host === activeHostID() ? pickedAgent.id : app.wsId ? landingOn() || currentTerminalId() : null;
+  const currentAgent = pickedAgent ? (sameHostID(pickedAgent.host, activeHostID()) ? pickedAgent.id : null) : app.wsId ? landingOn() || currentTerminalId() : null;
   const cards = new Map(), headings = new Map();
   for (const node of treeEl.children) {
     if (node.dataset.wsCard) cards.set(`${node.dataset.wsCardHost}|${node.dataset.wsCard}`, node);
@@ -1056,7 +1162,7 @@ export function render() {
         if (c.classList?.contains('t-row')) rs.push(c);
       }
     }
-    keep = rs.find((r) => r.dataset.id === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0] || null;
+    keep = rs.find((r) => rowFocusKey(r) === focusKey) || rs.find((r) => r.getAttribute('aria-selected') === 'true') || rs[0] || null;
     for (const r of rs) {
       const want = r === keep ? 0 : -1;
       if (r.tabIndex !== want) r.tabIndex = want;
@@ -1160,10 +1266,9 @@ function hostStatusRow({ view, cat, focused, projects }) {
 // or counts. Its rows have distinct DOM ids; selection stays on the original row.
 // Only pinned records enter this forest, so an unpinned parent/child never adds
 // an extra row here. Pinned descendants still indent and collapse by lineage.
-function renderPinned({ view, focused, workspaces }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage }) {
-  if (!focused) return;
+function renderPinned({ view, focused, workspaces, layout }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage }) {
   const projectOf = (id) => projectMap.get(id);
-  const items = pinnedItems(workspaces, app.projectLayout.pinnedWorkspaces).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
+  const items = pinnedItems(workspaces, layout?.pinnedWorkspaces || []).filter((ws) => !needle || ws.name.toLocaleLowerCase().includes(needle) || (projectOf(ws.projectId)?.name || '').toLocaleLowerCase().includes(needle));
   if (!items.length) return;
   const shown = visibleLineage(cachedWorkspaceLineage(items, `pinned:${view.id}`, nextLineage), collapsedWorkspaces(view.id), !!needle);
   out.push(stamp(h('div.pinned-head', { 'aria-hidden': 'true' }, icon('pin'), h('span', '已固定')), view.name));
@@ -1172,25 +1277,28 @@ function renderPinned({ view, focused, workspaces }, { projectMap, multi, needle
     const status = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : null;
     const open = !collapsedWorkspaces(view.id).has(ws.id) || !!needle;
     const pinnedRow = row({
-      sig: ['pinned', view.id, wsSigOf(ws), project?.name || '', entry.depth, entry.childIds, open],
+      sig: ['pinned', view.id, focused, wsSigOf(ws), project?.name || '', entry.depth, entry.childIds, open],
       id: multi ? `pinned-ws:${view.id}:${ws.id}` : `pinned-ws:${ws.id}`, host: multi ? view.id : null, ws: ws.id, lvl: 1 + entry.depth, cls: 'ws-row pinned-ws-row' + (entry.hasChildren ? ' has-children' : ''), expanded: entry.hasChildren ? open : undefined,
       label: [ws.name, multi && view.name, ws.status && `人工状态 ${workspaceStatusLabel(ws.status)}`, '已固定', entry.hasChildren && `${entry.childIds.length} 个直接子工作区`, project?.name].filter(Boolean).join('，'),
       title: `${ws.name}${multi ? `\n${view.name}` : ''}\n已固定到顶部${project ? `\n${project.name}` : ''}`,
       kids: [statusEl(status || 'idle'), icon('pin', 'ic'), h('div.ws-identity', workspaceName(ws, view.id)), workspaceStatusMark(ws), project ? h('span.br', project.name) : null],
       onClick: (e) => { hooks.pick(ws.id, null, view.id, { focus: !!e?.detail }); },
       onToggle: entry.hasChildren ? () => toggleWorkspace(ws.id, view.id) : null,
-      menu: (x, y) => wsMenu(x, y, liveWs(ws)),
+      menu: focused ? (x, y) => wsMenu(x, y, liveWs(ws)) : null,
     });
     pinnedRow.dataset.lineageDepth = String(entry.depth);
     out.push(pinnedRow);
   }
 }
 
-// The projects of one host with their workspaces. The focused host also shows
-// its Agents and what needs the user; another host's rows are what its catalog
-// last said, and opening one moves the page to that host first.
-function renderProjects({ view, focused, projects, workspaces }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
+// The projects of one host with their workspaces. Every host keeps its own
+// expanded projects, workspaces, pinned items and session rows across host
+// switches; opening one on another host moves the page to that host first.
+function renderProjects({ view, focused, projects, workspaces, layout }, { multi, needle, activeFilter, out, currentAgent, nextGroups, nextLineage, drawnItems, cards }) {
   const hostID = view.id;
+  const hostLayout = layout || (focused ? app.projectLayout : null) || { groups: [], pinnedProjects: [], pinnedWorkspaces: [] };
+  const pickedOnHost = !!(pickedAgent && sameHostID(pickedAgent.host, hostID));
+  const hostCurrentAgent = pickedAgent ? (pickedOnHost ? pickedAgent.id : null) : (focused ? currentAgent : null);
   const sessionMode = app.settings?.workspaceMode === 'session';
   const showDelegates = !sessionMode;
   const filtering = !!needle || activeFilter !== 'all';
@@ -1198,31 +1306,28 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const showHost = multi || view.kind === 'remote';
   const rid = (kind, id) => (multi ? `${kind}:${hostID}:${id}` : `${kind}:${id}`);
-  const zeroActivity = { waiting: 0, active: 0, errors: 0, queued: 0 };
   const terminalsByWs = new Map();
   const orphanUnmanaged = [];
-  if (focused) {
-    for (const t of agentTerminals()) {
-      if (!t || !t.alive) continue;
-      if (t.ws) {
-        let bucket = terminalsByWs.get(t.ws);
-        if (!bucket) { bucket = []; terminalsByWs.set(t.ws, bucket); }
-        bucket.push(t);
-      } else if (!t.agent && t.unmanaged?.engine) {
-        orphanUnmanaged.push(t);
-      }
+  const hostTerminals = focused ? agentTerminals() : (agentTerminalCache.bound(hostID).get('all') || []);
+  for (const t of hostTerminals) {
+    if (!t || !t.alive) continue;
+    if (t.ws) {
+      let bucket = terminalsByWs.get(t.ws);
+      if (!bucket) { bucket = []; terminalsByWs.set(t.ws, bucket); }
+      bucket.push(t);
+    } else if (!t.agent && t.unmanaged?.engine) {
+      orphanUnmanaged.push(t);
     }
   }
   const activityCache = new Map();
   const activityOf = (ws) => {
-    if (!focused) return zeroActivity;
     let a = activityCache.get(ws.id);
     if (!a) {
       const wsTerms = terminalsByWs.get(ws.id);
       const actTerms = orphanUnmanaged.length
         ? (wsTerms ? [...wsTerms, ...orphanUnmanaged] : orphanUnmanaged)
         : (wsTerms || []);
-      a = activity(ws, actTerms);
+      a = activity(ws, actTerms, hostID, focused);
       activityCache.set(ws.id, a);
     }
     return a;
@@ -1243,7 +1348,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     }
     return sig;
   };
-  const pinnedProjects = new Set(focused ? (app.projectLayout.pinnedProjects || []) : []);
+  const pinnedProjects = new Set(hostLayout.pinnedProjects || []);
   const projectSigOf = (project) => [
     project.id, project.name || '', project.path || '',
     pinnedProjects.has(project.id),
@@ -1252,9 +1357,9 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
   const liveWs = (ws) => app.workspaces.find((w) => w.id === ws.id) || ws;
   const liveProject = (project) => app.projects.find((p) => p.id === project.id) || project;
   if (activeFilter === 'all') {
-    renderPinned({ view, focused, workspaces }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage });
+    renderPinned({ view, focused, workspaces, layout: hostLayout }, { projectMap, multi, needle, out, activityOf, wsSigOf, liveWs, nextLineage });
   }
-  const pinned = new Set(focused ? app.projectLayout.pinnedWorkspaces : []);
+  const pinned = new Set(hostLayout.pinnedWorkspaces || []);
   const lineage = cachedWorkspaceLineage(workspaces, `projects:${hostID}`, nextLineage);
   const ownByProject = new Map(), lineageByProject = new Map();
   for (const ws of workspaces) {
@@ -1266,7 +1371,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     if (list) list.push(entry); else lineageByProject.set(entry.rootProjectId, [entry]);
   }
   // Keep pinned projects first, then saved display order while removing the old group layer entirely.
-  for (const project of orderedProjects(projects, focused ? app.projectLayout.groups : [], focused ? app.projectLayout.pinnedProjects : [])) {
+  for (const project of orderedProjects(projects, hostLayout.groups || [], hostLayout.pinnedProjects || [])) {
     const ownMembers = ownByProject.get(project.id) || [];
     const members = lineageByProject.get(project.id) || [];
     const isProjectPinned = pinnedProjects.has(project.id);
@@ -1317,7 +1422,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
     const collapsed = collapsedWorkspaces(hostID);
     const decorate = (entry) => {
       const ws = entry.ws;
-      const items = focused ? holdRows(ws.id, agentItems(ws, terminalsByWs.get(ws.id) || [])) : [];
+      const items = holdRows(holdKeyOf(hostID, ws.id), agentItems(ws, terminalsByWs.get(ws.id) || [], hostID, focused));
       const wsHit = !needle || ws.name.toLocaleLowerCase().includes(needle);
       const statusMatched = statusFiltering ? items.filter((it) => matchesStatusFilter(it, activeFilter)) : items;
       const query = !projectHit && !wsHit ? needle : '';
@@ -1340,7 +1445,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         if (curEntry && collapsed.has(curEntry.ws.id)) {
           const curDec = decorate(curEntry);
           preDecorated.set(curEntry.ws.id, curDec);
-          if (justStarted(seenRows.get(curEntry.ws.id), curDec.items)) {
+          if (justStarted(seenRows.bound(hostID).get(curEntry.ws.id), curDec.items)) {
             collapsed.delete(curEntry.ws.id); saveCollapsedWorkspaces(hostID);
             visibleEntries = visibleLineage(members, collapsed, false);
           }
@@ -1358,7 +1463,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       // Finish automatic expansion before deriving visibility or cache keys:
       // both the project and its cards must describe the state actually drawn.
       const current = focused && open && matched.find((d) => d.ws.id === app.wsId);
-      if (current && collapsed.has(current.ws.id) && visibleLineage([current.entry], collapsed, true).length && justStarted(seenRows.get(current.ws.id), current.items)) {
+      if (current && collapsed.has(current.ws.id) && visibleLineage([current.entry], collapsed, true).length && justStarted(seenRows.bound(hostID).get(current.ws.id), current.items)) {
         collapsed.delete(current.ws.id); saveCollapsedWorkspaces(hostID);
       }
       const visibleIDs = new Set(visibleLineage(matched.map((d) => d.entry), collapsed, true).map((entry) => entry.id));
@@ -1367,11 +1472,11 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       if ((statusFiltering || (!projectHit && !pinnedProjectMatch)) && !shown.length) continue;
     }
     const containsActive = focused && members.some((entry) => entry.ws.id === app.wsId);
-    const containsPicked = focused && members.some((entry) => entry.ws.id === pickedAgent?.ws);
+    const containsPicked = pickedOnHost && members.some((entry) => entry.ws.id === pickedAgent.ws);
     // Navigation selection is an input only where its Workspace is drawn. The
     // active Project also reads whether an Agent elsewhere suppresses its row.
     const navigationSig = containsActive || containsPicked
-      ? [containsActive ? app.wsId : null, currentAgent, pickedAgent?.ws || null]
+      ? [containsActive ? app.wsId : null, hostCurrentAgent, pickedOnHost ? pickedAgent.ws : (pickedAgent ? '*' : null)]
       : [null, null, null];
     // W8: a project whose rows would come out the same keeps last render's
     // nodes without building them again. The key is everything the rows below
@@ -1454,7 +1559,8 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       // shown as one compact "add repository" action on the selected row.
       const focus = focusPaths(ws);
       const unfocused = focus.length === 0;
-      seenRows.bound(hostID).set(ws.id, new Set(items.map((it) => it.terminalId)));
+      const hostAgentsHydrated = focused || items.length > 0 || agentTerminalCache.bound(hostID).has('all') || !!agentsByWsFor(hostID, false)?.has(ws.id);
+      if (hostAgentsHydrated) seenRows.bound(hostID).set(ws.id, new Set(items.map((it) => it.terminalId)));
       const workspaceOpen = !collapsedWorkspaces(hostID).has(ws.id) || filtering;
       const agentOpen = items.length > 0 && workspaceOpen;
       const visible = statusFiltering || (needle && !projectHit && !wsHit) ? hits : items;
@@ -1466,7 +1572,7 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
         if (agentOpen) drawnItems.push(...visible);
         out.push(previous); count('patch.sidebarWorkspaceKept'); continue;
       }
-      const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!currentAgent && visible.some((it) => it.terminalId === currentAgent);
+      const agentCurrent = agentOpen && focused && ws.id === app.wsId && !!hostCurrentAgent && visible.some((it) => it.terminalId === hostCurrentAgent);
       const itemInd = (it) => rowMeta?.get(it)?.ind ?? sidebarRowIndicator(it);
       const wsStatus = a.waiting ? 'waiting' : a.errors ? 'error' : a.active ? 'working' : a.queued ? 'queued' : items.some((it) => itemInd(it) === 'unread-done') ? 'unread-done' : items.some((it) => it.status === 'done') ? 'seen' : null;
       // FT30-01: git status is read for the current workspace only.
@@ -1534,10 +1640,10 @@ function renderProjects({ view, focused, projects, workspaces }, { multi, needle
       const previousSublists = showDelegates ? new Map([...(previous?.querySelectorAll('.agent-sublist') || [])].map((n) => [n.dataset.sublistFor, n])) : null;
       if (agentOpen) for (const item of visible) {
         drawnItems.push(item);
-        const selected = focused && (pickedAgent?.ws === ws.id || ws.id === app.wsId) && item.terminalId === currentAgent;
+        const selected = (pickedOnHost ? pickedAgent.ws === ws.id : (focused && ws.id === app.wsId)) && item.terminalId === hostCurrentAgent;
         const preview = showDelegates && delegatePreview(item, item.run && tasks.get(item.run), filtering);
         const badge = item.agent?.leader ? preview?.total || 0 : 0;
-        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge));
+        cardRows.push(agentRowEl(ws, item, 2 + entry.depth, selected, previousRows.get(`agent:${item.terminalId}`), rowMeta?.get(item), badge, multi ? hostID : null));
         if (!preview) continue;
         const { view, visible, total } = preview;
         const count = badge ? 0 : total;
@@ -1642,11 +1748,12 @@ function sshDropRows(ws) {
   })];
 }
 
-function agentItems(ws, terminals = agentTerminals()) {
-  const rows = agentRows(ws.id, app.agentsByWs.get(ws.id) || [], terminals);
+function agentItems(ws, terminals = agentTerminals(), hostID = ws.hostID || activeHostID(), focused = hostFocused(hostID)) {
+  const managed = agentsByWsFor(hostID, focused)?.get(ws.id) || [];
+  const rows = agentRows(ws.id, managed, terminals);
   const tags = agentNameTags(ws.id, rows, { cli: cliLabel, clock: startClock });
   for (const r of rows) r.nameTag = tags.get(r.terminalId) || '';
-  setRunTags(ws.id, tagsByRun(rows, tags));
+  if (focused) setRunTags(ws.id, tagsByRun(rows, tags));
   return rows;
 }
 const agentTitle = (item) => rowTitle(item, cliLabel);
@@ -1660,7 +1767,7 @@ const SIDEBAR_MODELS = {
   'claude-sonnet-4-6': 'sonnet 4.6', 'claude-sonnet-5-5': 'sonnet 5.5',
   'claude-haiku-4-5': 'haiku 4.5',
 };
-function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0) {
+function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null, total = 0, host = null) {
   const sessionMode = app.settings?.workspaceMode === 'session';
   const showDelegates = !sessionMode;
   const gi = pre ? pre.gi : sidebarGroupItem(item, { showDelegates });
@@ -1670,7 +1777,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const indicator = pre ? pre.ind : sidebarRowIndicator(item);
   const trailing = pre ? pre.tr : rowTrailingSignal({ word, cache, indicator, age });
   const nx = pre ? pre.nx : navExtraItemSig(item, ws.id);
-  const key = groupSig([ws.id, ws.hostID || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
+  const key = groupSig([ws.id, ws.hostID || '', host || '', showDelegates, gi, lvl, selected, total, cache, word?.text || '', age, indicator, trailing?.text || '', trailing?.tone || '', nx]);
   if (key !== null && previous?._sidebarKey === key) { count('patch.sidebarAgentKept'); return previous; }
   const title = agentTitle(item);
   const parts = titleParts(title);
@@ -1700,6 +1807,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   const leadTitle = total && total !== lead?.count ? `共 ${total} 项，侧栏显示前 ${VISIBLE_TASKS} 项，查看完整列表` : lead?.title;
   // Keep the existing detail formatters, without competing with the name.
   const hasBg = (item.status === 'done' || item.status === 'interrupted') && bgCount > 0;
+  const hostByWs = ws.hostID && typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(ws.hostID) : undefined;
   const details = [
     cache, hasBg ? `后台 ${bgCount} 个命令` : '',
     item.handed ? handedText(item.agent.handedTo) : '', riskyTip(item.agent?.risky),
@@ -1707,7 +1815,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
     terminalContinueText(item.terminalContinue),
     managed && asking(item.agent) ? item.agent.endsAsking : '',
     managed && wakeupOf(item.agent) ? stateLabel(item.agent) : '',
-    plan && chipLabel(plan), continueChip(item.agent?.continue || liveCard(item.run)?.continue),
+    plan && chipLabel(plan), continueChip(item.agent?.continue || liveCard(item.run, hostByWs)?.continue),
     ...extra.map((x) => x.label),
   ].map((x) => typeof x === 'string' ? x : x?.title || x?.textContent).filter(Boolean);
   const status = [item.stateText || '状态未知', word?.text, age && `状态已持续 ${age}`].filter(Boolean).join('，');
@@ -1722,7 +1830,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
   }, ws.hostID) : null;
   const trailingTitle = trailing ? (age && trailing.tone !== 'age' ? `${trailing.text} · ${age}` : trailing.text) : '';
   const node = row({
-    sig: agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
+    sig: host ? [host, agentRowSig(ws.id, item)] : agentRowSig(ws.id, item), id: `agent:${item.terminalId}`, host, ws: ws.id, kind: 'agent', lvl, cls: 'agent-row' + (managed ? '' : ' unmanaged') + (item.terminalContinue ? ' has-terminal-continue' : '') + (item.unread ? ' unread' : '') + (indicator === 'unread-done' ? ' is-unread-done' : '') + (item.handed ? ' handed' : '') + (item.status === 'working' || indicator === 'background' ? ' is-working' : ''),
     selected,
     label: aria,
     title: [taggedName(title, tag), `${engine} · ${model || '模型未知'}`, leadTitle, status, ...details, ...(showDelegates ? childRunLines(managed ? item.agent : item) : []), said?.text, managed ? '' : askText(item.ask), hook && `${HOOK_FAILURE_TEXT}\n${hookFailureTitle(hook, fullText)}`, end?.long, managed ? '' : '手动启动', stamp].filter(Boolean).join('\n'),
@@ -1739,7 +1847,7 @@ function agentRowEl(ws, item, lvl, selected = false, previous = null, pre = null
       ...extra.map((x) => x.node)],
     onClick: (e) => {
       if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
-        pickedAgent = { host: activeHostID(), ws: ws.id, id: item.terminalId };
+        pickedAgent = { host: ws.hostID || (typeof activeHostID === 'function' ? activeHostID() : ''), ws: ws.id, id: item.terminalId };
         render();
         return;
       }
@@ -1836,7 +1944,7 @@ function agentSublistEl(ws, item, previous, view, total) {
       if (!e.target?.closest?.('.subagent-row') || rowDragEnded()) return;
       navSeq++;
       if (!app.settings.sidebarFollowOnPress && e?.detail === 1) {
-        pickedAgent = { host: activeHostID(), ws: ws.id, id: item.terminalId };
+        pickedAgent = { host: ws.hostID || (typeof activeHostID === 'function' ? activeHostID() : ''), ws: ws.id, id: item.terminalId };
         render();
         return;
       }
@@ -1855,13 +1963,15 @@ function agentSublistEl(ws, item, previous, view, total) {
 // ST-03: what the Agent's tab menu offers, from its sidebar row, rename
 // included (FT130-01 supersedes U137's tab-only rename).
 function agentMenu(x, y, ws, item, title) {
-  const card = item.managed ? liveCard(item.run) || item.agent : null;
+  const hostID = ws.hostID || activeHostID();
+  const hostByWs = agentsByWsFor(hostID);
+  const card = item.managed ? (hostByWs ? liveCard(item.run, hostByWs) : null) || item.agent : null;
   const plan = planOf({ plan: card?.plan });
   const there = async (fn) => {
-    if (app.wsId !== ws.id) {
-      try { await hooks.pick(ws.id, item.context || null); }
+    if (!isFocusedWs(ws)) {
+      try { await hooks.pick(ws.id, item.context || null, hostID); }
       catch (e) { toastError('打开工作区失败：', e); return; }
-      if (app.wsId !== ws.id) return;
+      if (!isFocusedWs(ws)) return;
     }
     fn();
   };
@@ -1870,19 +1980,19 @@ function agentMenu(x, y, ws, item, title) {
     { label: '打开', icon: 'terminal', onClick: () => openAgentRow(ws, item) },
     card && earlyEnd(card) ? { label: RETRY_FORK, icon: 'branch', onClick: () => bus.emit('fork-retry', { card }) } : null,
     card ? { label: '查看会话信息', icon: 'agents', onClick: () => there(() => bus.emit('open-agent', item.run)) } : null,
-    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: item.run, hostID: ws.hostID || activeHostID(), wsID: ws.id }) } : null,
+    card ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: item.run, hostID, wsID: ws.id }) } : null,
     card ? interruptItem(card) : null,
     // A failed status hook has its own restart entry (FT68-01, below); one
     // restart per menu.
     card && !card.hookFailure ? restartItem(card) : null,
     card?.hookFailure ? { label: RESTART_LABEL, icon: 'refresh', title: HOOK_FAILURE_TEXT, onClick: () => there(() => bus.emit('agent-restart-keep', item.run)) } : null,
-    ...(answerable(card) ? answerMenuItems({ run: item.run, hostID: ws.hostID || activeHostID(), ws: ws.id, crossWorkspace: ws.id !== app.wsId, terminal: item.terminalId, ctx: item.context }) : []),
-    { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(item, card, title) },
+    ...(answerable(card) ? answerMenuItems({ run: item.run, hostID, ws: ws.id, crossWorkspace: !isFocusedWs(ws), terminal: item.terminalId, ctx: item.context }) : []),
+    { label: '重命名…', icon: 'edit', onClick: () => renameAgentRow(ws, item, card, title) },
     // UN-L: the row's plan chip is not a Tab stop; this is its keyboard way in.
-    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => liveCard(item.run)?.plan, { fallbackAnchor: () => document.querySelector(`.t-row[data-ws="${CSS.escape(ws.id)}"][data-id="${CSS.escape('agent:' + item.terminalId)}"]`) }) } : null,
+    plan ? { label: `查看计划（${chipText(plan)}）`, icon: 'task', onClick: () => openPlan(['row:' + item.run], () => (hostByWs ? liveCard(item.run, hostByWs) : null)?.plan || card?.plan, { fallbackAnchor: () => document.querySelector(`.ws-card[data-ws-card-host="${CSS.escape(hostID)}"] .t-row[data-ws="${CSS.escape(ws.id)}"][data-id="${CSS.escape('agent:' + item.terminalId)}"]`) || document.querySelector(`.t-row[data-ws="${CSS.escape(ws.id)}"][data-id="${CSS.escape('agent:' + item.terminalId)}"]`) }) } : null,
     { label: '复制标题', icon: 'copy', onClick: () => copy(title, '已复制标题') },
-    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id, { hostID: ws.hostID || activeHostID(), card })] : []),
-    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID: ws.hostID || activeHostID(), ws: ws.id, card })] : []),
+    ...(item.managed ? ['-', ...agentNotifyItems(item.run, ws.id, { hostID, card })] : []),
+    ...(item.managed ? ['-', ...agentBudgetItems(item.run, { x, y, hostID, ws: ws.id, card })] : []),
     ...(item.run ? ext.agentMenu.flatMap((fn) => fn(ws, item, title) || []) : []),
     '-',
     { label: '关闭终端', icon: 'x', danger: true, onClick: () => closeAgentTerminal(ws, item, title) },
@@ -1890,8 +2000,8 @@ function agentMenu(x, y, ws, item, title) {
 }
 // A managed Agent is renamed (PUT /api/agents/{run}), like its tab; a
 // hand-started CLI row shows its terminal's title, so that is what changes.
-async function renameAgentRow(item, card, title) {
-  const hostID = activeHostID(), hostApi = apiFor(hostID);
+async function renameAgentRow(ws, item, card, title) {
+  const hostID = ws?.hostID || activeHostID(), hostApi = apiFor(hostID);
   if (card) { if (await renameAgentDialog(card)) render(); return; }
   const next = await promptDialog('重命名', { value: title, label: '标题（留空恢复自动标题）' });
   if (next == null) return;
@@ -1952,6 +2062,7 @@ async function openAgentRow(ws, item) {
 }
 // N5: what hovering row `r` would prefetch, or null (this workspace, other rows).
 function prefetchTarget(r) {
+  if (r?.dataset.host && r.dataset.host !== activeHostID()) return null;
   const ws = r?.dataset.ws, id = r?.dataset.id || '';
   if (!ws || ws === app.wsId) return null;
   if (id.startsWith('agent:')) return { key: id, ws, terminal: id.slice('agent:'.length) };
@@ -2013,16 +2124,16 @@ function onTreeKey(e) {
     case 'End': go(rs[rs.length - 1]); break;
     case 'ArrowRight':
       e.preventDefault();
-      if (exp === 'false') { focusKey = r.dataset.id; r._toggle?.(); } else if (exp === 'true') go(rs[i + 1]);
+      if (exp === 'false') { focusKey = rowFocusKey(r); r._toggle?.(); } else if (exp === 'true') go(rs[i + 1]);
       else go(r.querySelector('.agent-team-entry'));
       break;
     case 'ArrowLeft': {
       e.preventDefault();
-      if (exp === 'true') { focusKey = r.dataset.id; r._toggle?.(); break; }
+      if (exp === 'true') { focusKey = rowFocusKey(r); r._toggle?.(); break; }
       for (let j = i - 1; j >= 0; j--) if (+rs[j].getAttribute('aria-level') < lvl) { rs[j].focus(); break; }
       break;
     }
-    case 'Enter': case ' ': e.preventDefault(); focusKey = r.dataset.id; r.click(); break;
+    case 'Enter': case ' ': e.preventDefault(); focusKey = rowFocusKey(r); r.click(); break;
     case 'Escape': if (typeof statusFilter !== 'undefined' && statusFilter !== 'all') { e.preventDefault(); statusFilter = 'all'; render(); } break;
     case 'ContextMenu': case 'F10':
       keyContextMenu(e, r, r._menu);

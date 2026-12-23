@@ -390,7 +390,7 @@ function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false
   if (!hostFocused(hostID)) {
     // A background feed writes only its own host cache.
     cache.set(wsId, list);
-    bus.emit('agents-host', { hostID, wsID: wsId });
+    if (!batch) bus.emit('agents-host', { hostID, wsID: wsId });
     return;
   }
   cache.set(wsId, list);
@@ -456,10 +456,14 @@ async function refreshAllWorkspaces(wsIds, hostID) {
     applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', undefined, hostID, { batch: true });
     applied = true;
   }
-  if (applied && hostFocused(hostID)) {
-    updateBadge();
-    scheduleExpiry();
-    bus.emit('agents', { hostID });
+  if (applied) {
+    if (hostFocused(hostID)) {
+      updateBadge();
+      scheduleExpiry();
+      bus.emit('agents', { hostID });
+    } else {
+      bus.emit('agents-host', { hostID });
+    }
   }
   return applied;
 }
@@ -471,6 +475,15 @@ async function loadFollowDetail(run) {
   try { const d = await apiFor(hostID).agent(run); if (hostFocused(hostID)) follow(run, d); }
   catch { /* gone */ }
   finally { loading.delete(run); }
+}
+export function syncBackgroundHostAgents(hostID) {
+  if (!hostID || hostFocused(hostID) || closedAgentHosts.has(hostID)) return false;
+  const cat = catalogOf(hostID);
+  if (!cat?.workspaces?.length) return false;
+  const cache = app.agentsByWs.bound(hostID);
+  const wsIds = cat.workspaces.map((w) => w.id).filter(Boolean);
+  if (!wsIds.some((id) => !cache.has(id))) return false;
+  return refreshAllWorkspaces(wsIds, hostID);
 }
 // attention changes by time alone (done-unseen after 30 min, fresh contexts
 // after 60 s), and so do the pane-head cache hint (each minute, FT7-01), the

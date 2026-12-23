@@ -208,8 +208,30 @@ export function summarize(views) {
 // The snapshot is display data only; nothing is replayed from it.
 export const CATALOG_VERSION = 1;
 
-export function makeCatalog(hostID, projects, workspaces, fetchedAt = Date.now()) {
-  return { v: CATALOG_VERSION, hostID, fetchedAt, projects, workspaces };
+const cleanIds = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x !== '') : []);
+
+export function cleanProjectLayout(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const groups = Array.isArray(raw.groups)
+    ? raw.groups.filter((g) => g && typeof g === 'object').map((g) => ({
+        ...(typeof g.id === 'string' ? { id: g.id } : {}),
+        ...(typeof g.name === 'string' ? { name: g.name } : {}),
+        projects: cleanIds(g.projects),
+      }))
+    : [];
+  return {
+    groups,
+    pinnedProjects: cleanIds(raw.pinnedProjects),
+    pinnedWorkspaces: cleanIds(raw.pinnedWorkspaces),
+  };
+}
+
+export function makeCatalog(hostID, projects, workspaces, fetchedAt = Date.now(), projectLayout = null) {
+  const cleanLayout = cleanProjectLayout(projectLayout);
+  return {
+    v: CATALOG_VERSION, hostID, fetchedAt, projects, workspaces,
+    ...(cleanLayout ? { projectLayout: cleanLayout } : {}),
+  };
 }
 
 const rowOk = (row) => !!row && typeof row === 'object' && typeof row.id === 'string' && row.id !== '';
@@ -219,7 +241,11 @@ export function parseCatalog(value, hostID) {
   if (!Array.isArray(value.projects) || !Array.isArray(value.workspaces)) return null;
   const projects = value.projects.filter(rowOk);
   const workspaces = value.workspaces.filter(rowOk).filter((w) => Array.isArray(w.roots));
-  return { hostID, fetchedAt: Number.isFinite(value.fetchedAt) ? value.fetchedAt : 0, projects, workspaces };
+  const cleanLayout = cleanProjectLayout(value.projectLayout);
+  return {
+    hostID, fetchedAt: Number.isFinite(value.fetchedAt) ? value.fetchedAt : 0, projects, workspaces,
+    ...(cleanLayout ? { projectLayout: cleanLayout } : {}),
+  };
 }
 
 export function ageText(fetchedAt, now = Date.now()) {

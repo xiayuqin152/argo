@@ -1818,7 +1818,7 @@ async function readWorkspaces({ manual = false, background = false } = {}) {
           const nextWsIds = new Set(list.map((w) => w.id));
           for (const oldId of prevWsIds) if (!nextWsIds.has(oldId)) bus.emit('workspace-deleted', { hostID, wsID: oldId });
         }
-        noteCatalog(hostID, projects, list);
+        noteCatalog(hostID, projects, list, { projectLayout });
         bus.emit('workspace-lists');
         // Boot/offline recovery may have opened the Agent feed on an empty list.
         agents.syncWorkspaces();
@@ -2034,7 +2034,7 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   // A host removed from the shell's list has just had its page storage cleared
   // (F9); saving its layout or catalog now would write the keys back.
   if (leavingKnown && app.wsId) saveUiNow();
-  if (leavingKnown && listsRead.has(leaving)) noteCatalog(leaving, app.projects, app.workspaces, { fetchedAt: catalogOf(leaving)?.fetchedAt, clearIssue: false });
+  if (leavingKnown && listsRead.has(leaving)) noteCatalog(leaving, app.projects, app.workspaces, { fetchedAt: catalogOf(leaving)?.fetchedAt, clearIssue: false, projectLayout: app.projectLayout });
   // Retire everything of the host being left while it is still the active host:
   // its terminal and browser panes come down exactly as they do on a same-host
   // workspace switch, and each browser pane sends its invisible frame naming
@@ -2058,7 +2058,13 @@ async function moveToHost(hostID, { ws, ctx, focus, valid, intent }) {
   unsubscribeFeed('watch'); watched = null;
   connectUiEvents(null, uiHooks);
   const cat = catalogOf(hostID);
-  Object.assign(app, { projects: cat ? [...cat.projects] : [], workspaces: cat ? [...cat.workspaces] : [], projectLayout: { groups: [], pinnedWorkspaces: [] }, wsId: null, profiles: [], home: null });
+  const cachedLayout = cat?.projectLayout;
+  Object.assign(app, {
+    projects: cat ? [...cat.projects] : [],
+    workspaces: cat ? [...cat.workspaces] : [],
+    projectLayout: cachedLayout ? { groups: [...(cachedLayout.groups || [])], pinnedProjects: [...(cachedLayout.pinnedProjects || [])], pinnedWorkspaces: [...(cachedLayout.pinnedWorkspaces || [])] } : { groups: [], pinnedWorkspaces: [] },
+    wsId: null, profiles: [], home: null,
+  });
   app.ui = loadUi('-');
   app.git = new HostScopedMap();
   app.terms = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
@@ -2175,6 +2181,12 @@ bus.on('hosts-auth', (hostID) => {
   }
 });
 bus.on('hosts-catalog', () => { sidebar.renderSoon(); maybeAutoOpen(); });
+bus.on('workspace-layout', () => {
+  const h = activeHostID();
+  if (listsRead.has(h) && hostView(h)) {
+    noteCatalog(h, app.projects, app.workspaces, { fetchedAt: catalogOf(h)?.fetchedAt, clearIssue: false, projectLayout: app.projectLayout });
+  }
+});
 
 // While the user has not touched the page: open the workspace they were last in
 // as soon as it can be shown, or, with nothing open, the first workspace of the
@@ -2264,7 +2276,7 @@ const ready = (async () => {
     setActiveHost(restore.hostID);
     setCaps(hostView(restore.hostID)?.capabilities || []);
     const cat = catalogOf(restore.hostID);
-    Object.assign(app, { projects: [...cat.projects], workspaces: [...cat.workspaces], projectLayout: { groups: [], pinnedWorkspaces: [] } });
+    Object.assign(app, { projects: [...cat.projects], workspaces: [...cat.workspaces], projectLayout: cat.projectLayout || { groups: [], pinnedWorkspaces: [] } });
     wantWs = { hostID: restore.hostID, wsID: restore.wsID, ctx: null };
     bus.emit('host', restore.hostID);
   } else if (skipCatalog) {
