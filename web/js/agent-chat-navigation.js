@@ -360,6 +360,7 @@ export class ChatNavigation {
     const list = this.chat?.list;
     if (!list?.querySelectorAll) return;
     list.querySelectorAll('.chat-location').forEach(el => el.classList.remove('chat-location'));
+    list.querySelectorAll('.chat-math-hit').forEach(el => el.classList.remove('chat-math-hit'));
     const parents = new Set();
     list.querySelectorAll('mark[data-chat-find]').forEach((el) => {
       if (el.parentNode) parents.add(el.parentNode);
@@ -373,12 +374,17 @@ export class ChatNavigation {
     if (!query) return;
     const root = node.querySelector('.sv-text');
     if (!root) return;
+    const qLower = query.toLowerCase();
     const shouldSkipText = (t) => {
       for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
         if (cur.hidden) return true;
         const tag = String(cur.tagName || cur.localName || '').toLowerCase();
-        if (tag === 'svg' || tag === 'style' || tag === 'script') return true;
-        if (cur.classList?.contains?.('sv-mermaid-diagram') || cur.classList?.contains?.('sv-code-head')) return true;
+        if (tag === 'svg' || tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'style' || tag === 'script') return true;
+        if (cur.classList?.contains?.('sv-mermaid-diagram')
+          || cur.classList?.contains?.('sv-code-head')
+          || cur.classList?.contains?.('sv-math-block')
+          || cur.classList?.contains?.('sv-math-inline')
+          || cur.classList?.contains?.('sv-math-inline-display')) return true;
       }
       return false;
     };
@@ -386,11 +392,14 @@ export class ChatNavigation {
     while (walker.nextNode()) {
       if (!shouldSkipText(walker.currentNode)) texts.push(walker.currentNode);
     }
-    for (const text of texts) if (text.nodeValue.toLowerCase().includes(query.toLowerCase())) {
+    for (const text of texts) if (text.nodeValue.toLowerCase().includes(qLower)) {
       const nodes = markedText(text.nodeValue, query);
       for (const el of nodes) if (typeof el !== 'string') el.dataset.chatFind = '';
       text.replaceWith(...nodes);
     }
+    root.querySelectorAll?.('[data-tex]').forEach((el) => {
+      if (String(el.dataset?.tex || '').toLowerCase().includes(qLower)) el.classList.add('chat-math-hit');
+    });
   }
   dispose() {
     liveNavs.delete(this);

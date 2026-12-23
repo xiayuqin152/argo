@@ -22,6 +22,7 @@ func TestWebEmbeddedFilesAreReleaseAssets(t *testing.T) {
 		"web/vendor/code-editor/dist/patch.mjs",
 		"web/vendor/code-editor/LICENSES.txt",
 		"web/vendor/rich-markdown/rich-markdown.mjs",
+		"web/vendor/rich-markdown/katex.mjs",
 		"web/vendor/rich-markdown/diff3.mjs",
 		"web/vendor/rich-markdown/LICENSES.txt",
 	}
@@ -63,7 +64,7 @@ func TestWebEmbeddedFilesAreReleaseAssets(t *testing.T) {
 		}
 		name := path.Base(p)
 		switch name {
-		case "package.json", "package-lock.json", "build.mjs", "BUILD.md":
+		case "package.json", "package-lock.json", "build.mjs", "BUILD.md", "entry.js", "diff3.js", "katex.js":
 			return fmt.Errorf("build input embedded: %s", p)
 		}
 		if strings.Contains(name, ".test.") || strings.Contains(name, "_test.") || strings.HasSuffix(name, ".map") {

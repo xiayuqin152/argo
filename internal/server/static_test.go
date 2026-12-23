@@ -300,6 +300,9 @@ func TestTheEmbeddedPageBinds(t *testing.T) {
 		if strings.Contains(m, "rich-markdown.mjs") {
 			t.Errorf("lazy rich-markdown.mjs must not be modulepreloaded: %s", m)
 		}
+		if strings.Contains(m, "katex.mjs") {
+			t.Errorf("lazy katex.mjs must not be modulepreloaded: %s", m)
+		}
 		if strings.Contains(m, "appearance-boot.js") {
 			t.Errorf("classic appearance-boot.js must not be modulepreloaded: %s", m)
 		}

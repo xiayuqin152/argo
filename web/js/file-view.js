@@ -600,12 +600,23 @@ class FilePane {
     let matches = 0, first = null;
     if (this.markdown && !this.source) {
       this.plainView = null;
-      if (this.markdownView?.text !== this.text || this.markdownView?.root.parentNode !== this.body) {
+      if (this.markdownView?.text !== this.text || this.markdownView?.root.parentNode !== this.body || this.markdownView?.root.dataset?.mathFallbackReplaced === 'true') {
         const root = h('article.file-markdown', ...this.renderMarkdown());
         this.body.replaceChildren(root);
+        const skipMathText = (n) => {
+          for (let cur = n?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+            const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+            if (tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'svg' || tag === 'button') return true;
+            if (cur.classList?.contains?.('sv-math-block') || cur.classList?.contains?.('sv-math-inline') || cur.classList?.contains?.('sv-math-inline-display')) return true;
+          }
+          return false;
+        };
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
-        while (walker.nextNode()) texts.push(walker.currentNode);
-        this.markdownView = { text: this.text, root, texts, lowerTexts: null, highlighted: [] };
+        while (walker.nextNode()) {
+          if (!skipMathText(walker.currentNode)) texts.push(walker.currentNode);
+        }
+        const mathEls = [...(root.querySelectorAll?.('[data-tex]') || [])];
+        this.markdownView = { text: this.text, root, texts, lowerTexts: null, mathEls, highlighted: [], mathHits: [] };
       } else {
         const mv = this.markdownView;
         for (let k = 0; k < mv.highlighted.length; k++) {
@@ -616,6 +627,8 @@ class FilePane {
           }
         }
         mv.highlighted.length = 0;
+        for (let k = 0; k < mv.mathHits.length; k++) mv.mathHits[k].classList.remove('chat-math-hit');
+        mv.mathHits.length = 0;
       }
       if (query) {
         const mv = this.markdownView;
@@ -644,13 +657,27 @@ class FilePane {
             }
             index = lower.indexOf(query, index + qLen);
           }
-          if (parts) {
+          if (parts && original.parentNode) {
             if (from < text.length) parts.push(document.createTextNode(text.slice(from)));
             const fragment = document.createDocumentFragment();
             for (let p = 0; p < parts.length; p++) appendNode(fragment, parts[p]);
             original.replaceWith(fragment);
             mv.highlighted.push({ original, parts });
           }
+        }
+        for (let i = 0; i < mv.mathEls.length; i++) {
+          const mEl = mv.mathEls[i];
+          if (!mEl?.parentNode) continue;
+          const texLower = String(mEl.dataset?.tex || '').toLocaleLowerCase();
+          let idx = texLower.indexOf(query);
+          if (idx < 0) continue;
+          while (idx >= 0) {
+            matches++;
+            idx = texLower.indexOf(query, idx + qLen);
+          }
+          mEl.classList.add('chat-math-hit');
+          mv.mathHits.push(mEl);
+          first ||= mEl;
         }
       }
     } else {

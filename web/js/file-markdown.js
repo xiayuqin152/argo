@@ -8,12 +8,13 @@ import { h, icon } from './util.js';
 import { copyText } from './clipboard.js';
 import { parseMarkdown, extractFrontmatter, frontmatterRows, headingSlug } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
+import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
 const HL_CLASS = { kw: 'hl-kw', str: 'hl-str', num: 'hl-num', com: 'hl-com', tag: 'hl-tag', attr: 'hl-attr' };
 
 const inlineText = (nodes) => (nodes || []).map((n) => {
-  if (n.type === 'text' || n.type === 'code') return n.text;
+  if (n.type === 'text' || n.type === 'code' || n.type === 'math') return n.text;
   if (n.children) return inlineText(n.children);
   return '';
 }).join('');
@@ -50,6 +51,7 @@ function renderBlocks(blocks, opts) {
   return blocks.map((b) => {
     switch (b.type) {
       case 'code': return codeBlock(b);
+      case 'math': return typeof renderMathBlockNode === 'function' ? renderMathBlockNode(b.text, { unclosed: !!b.unclosed }) : h('div.sv-math-block', { dataset: { tex: b.text } }, h('pre.sv-math-raw', b.text));
       case 'heading': {
         const level = Math.min(b.level, 4);
         return h(`div.fmd-h.fmd-h${level}`, { role: 'heading', 'aria-level': String(b.level + 1), id: opts.anchor(b.inline) },
@@ -67,7 +69,7 @@ function renderBlocks(blocks, opts) {
   });
 }
 
-function codeBlock(b) {
+function buildPlainFileCodeBlock(b) {
   const copy = h('button.icon-btn.fmd-copy', { type: 'button', title: '复制代码', 'aria-label': '复制代码', onclick: () => copyText(b.text, '已复制代码') }, icon('copy'));
   const code = document.createElement('code');
   const useAppendChild = typeof code.appendChild === 'function';
@@ -88,10 +90,22 @@ function codeBlock(b) {
   return h('div.fmd-code', h('div.fmd-code-head', h('span.fmd-lang', b.lang || '代码'), copy), h('pre', code));
 }
 
+function codeBlock(b) {
+  if (typeof tryRenderFencedMathBlock === 'function') {
+    const mathNode = tryRenderFencedMathBlock(b, { buildFallbackCodeBlock: () => buildPlainFileCodeBlock(b) });
+    if (mathNode) return mathNode;
+  }
+  return buildPlainFileCodeBlock(b);
+}
+
 function inlineNodes(nodes, opts) {
   return (nodes || []).map((n) => {
     switch (n.type) {
       case 'code': return h('code', n.text);
+      case 'math':
+        return typeof renderMathInlineNode === 'function'
+          ? renderMathInlineNode(n.text, { display: !!n.display, inLink: !!opts?.inLink })
+          : h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code.sv-math-pending', n.text));
       case 'strong': return h('strong', ...inlineNodes(n.children, opts));
       case 'em': return h('em', ...inlineNodes(n.children, opts));
       case 'image': {
@@ -102,15 +116,16 @@ function inlineNodes(nodes, opts) {
         return img;
       }
       case 'link': {
+        const linkChildOpts = { ...opts, inLink: true };
         if (!n.relative) {
           return h('a', { href: n.href, rel: 'noopener noreferrer', target: '_blank', onclick: (e) => { e.preventDefault(); opts.onExternal(n.href); } },
-            ...inlineNodes(n.children, opts));
+            ...inlineNodes(n.children, linkChildOpts));
         }
         const target = opts.linkTarget(n.href);
         // A destination that leaves the context's folders is plain text: no
         // link exists that could open it.
-        if (!target) return h('span.fmd-link-off', ...inlineNodes(n.children, opts));
-        return h('a', { href: '#', onclick: (e) => { e.preventDefault(); opts.onOpenLink(target); } }, ...inlineNodes(n.children, opts));
+        if (!target) return h('span.fmd-link-off', ...inlineNodes(n.children, linkChildOpts));
+        return h('a', { href: '#', onclick: (e) => { e.preventDefault(); opts.onOpenLink(target); } }, ...inlineNodes(n.children, linkChildOpts));
       }
       default: return document.createTextNode(n.text);
     }

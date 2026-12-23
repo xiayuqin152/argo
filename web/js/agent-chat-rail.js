@@ -127,7 +127,7 @@ export function plainMarkdownExcerpt(raw, max = 220) {
     while (line) {
       const prev = line;
       while (line.startsWith('>')) line = line.slice(1).replace(/^[ \t]+/, '');
-      if (!line || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line)) {
+      if (!line || line === '$$' || line === '\\[' || line === '\\]' || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line)) {
         line = '';
         break;
       }

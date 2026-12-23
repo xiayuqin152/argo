@@ -7,6 +7,8 @@ import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
 import { isDiffLanguage, isMermaidLanguage, parseDiffLines, resolveTableColumnAlignments, isBoldSummaryRow } from './chat-code-model.js';
 import { renderChatMermaidBlock, openCodeZoomModal } from './chat-mermaid.js';
+import { estimateMathEmWidth } from './chat-math-model.js';
+import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
 import { chatSourceFile } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
@@ -66,6 +68,12 @@ export function inlineEmWidth(nodes, limit = Infinity) {
       const n = list[j];
       if (!n) continue;
       if (n.type === 'br' || n.type === 'image') return Infinity;
+      if (n.type === 'math') {
+        if (n.display) return Infinity;
+        w += typeof estimateMathEmWidth === 'function' ? estimateMathEmWidth(n.text, false) : (n.text?.length || 0) * 0.55;
+        if (!Number.isFinite(w) || w > bound) return w;
+        continue;
+      }
       if (n.type === 'strong' || n.type === 'em' || n.type === 'link') {
         w = walk(n.children, w);
         if (!Number.isFinite(w) || w > bound) return w;
@@ -93,11 +101,25 @@ export function inlineEmWidth(nodes, limit = Infinity) {
   return walk(nodes, 0);
 }
 
+function extractCellTSVText(node) {
+  if (!node) return '';
+  if (node.nodeType === 3) return node.nodeValue ?? node.data ?? node._text ?? '';
+  const tag = String(node.tagName || node.localName || '').toLowerCase();
+  if (tag === 'button') return '';
+  if (node.dataset?.tex !== undefined) return node.dataset.tex;
+  const kids = node.childNodes;
+  if (!kids || typeof kids.length !== 'number') return node.textContent || '';
+  if (kids.length === 0) return node._text ?? node.textContent ?? '';
+  let out = '';
+  for (let i = 0; i < kids.length; i++) out += extractCellTSVText(kids[i]);
+  return out;
+}
+
 function tableToTSV(table) {
   const rows = table.rows ? [...table.rows] : table.querySelectorAll('tr');
   return rows.map((tr) => {
     const cells = tr.cells ? [...tr.cells] : tr.querySelectorAll('th, td');
-    return cells.map((cell) => (cell.textContent || '').replace(/[\t\r\n]+/g, ' ').trim()).join('\t');
+    return cells.map((cell) => extractCellTSVText(cell).replace(/[\t\r\n]+/g, ' ').trim()).join('\t');
   }).join('\n');
 }
 
@@ -244,6 +266,12 @@ function inlineNodes(nodes, options) {
         }, n.text);
         return codeEl;
       }
+      case 'math': {
+        if (typeof renderMathInlineNode === 'function') {
+          return renderMathInlineNode(n.text, { display: !!n.display, inLink: !!options?.inLink, copyValue, flashMdCopied });
+        }
+        return h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code.sv-math-pending', n.text));
+      }
       case 'strong': return h('strong', ...inlineNodes(n.children, options));
       case 'em': return h('em', ...inlineNodes(n.children, options));
       case 'image': return markdownImageNode(n, options);
@@ -303,11 +331,8 @@ function buildHighlightedCodeNode(text, lang) {
   return h('code', src);
 }
 
-function codeBlock(b) {
+function buildPlainCodeBlock(b) {
   const lang = String(b.lang || '').trim();
-  if (typeof isMermaidLanguage === 'function' && isMermaidLanguage(lang) && typeof renderChatMermaidBlock === 'function') {
-    return renderChatMermaidBlock(b, { copyValue, flashMdCopied });
-  }
   const text = String(b.text ?? '');
   const copy = h('button.icon-btn.sv-copy', {
     type: 'button',
@@ -325,6 +350,18 @@ function codeBlock(b) {
   return h(isDiff ? 'div.sv-code.sv-code-diff' : 'div.sv-code',
     h('div.sv-code-head', h('span', lang || '代码'), zoom ? h('div.sv-code-actions', zoom, copy) : copy),
     h('pre', buildHighlightedCodeNode(text, lang)));
+}
+
+function codeBlock(b) {
+  const lang = String(b.lang || '').trim();
+  if (typeof isMermaidLanguage === 'function' && isMermaidLanguage(lang) && typeof renderChatMermaidBlock === 'function') {
+    return renderChatMermaidBlock(b, { copyValue, flashMdCopied });
+  }
+  if (typeof tryRenderFencedMathBlock === 'function') {
+    const mathNode = tryRenderFencedMathBlock(b, { copyValue, flashMdCopied, buildFallbackCodeBlock: () => buildPlainCodeBlock(b) });
+    if (mathNode) return mathNode;
+  }
+  return buildPlainCodeBlock(b);
 }
 
 const GFM_TASK_RE = /^\[([ xX])\]\s+/;
@@ -351,6 +388,10 @@ export function renderMarkdown(text, options) {
   const renderBlock = function block(b) {
     switch (b.type) {
       case 'code': return codeBlock(b);
+      case 'math':
+        return typeof renderMathBlockNode === 'function'
+          ? renderMathBlockNode(b.text, { unclosed: !!b.unclosed, copyValue, flashMdCopied })
+          : h('div.sv-math-block', { dataset: { tex: b.text } }, h('pre.sv-math-raw', b.text));
       case 'heading': return h(`div.sv-h.sv-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(b.level + 2) }, ...inline(b.inline));
       case 'list': {
         if (!b.ordered) {

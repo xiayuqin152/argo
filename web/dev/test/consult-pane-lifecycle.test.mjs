@@ -95,6 +95,11 @@ async function fixture(t, { hidden = false } = {}) {
     './code-context-model.js': synthetic({ joinCodeContexts: noop }),
     './markdown-model.js': synthetic(markdown),
     './highlight-model.js': synthetic(highlight),
+    './chat-math.js': synthetic({
+      renderMathBlockNode: (t) => util.h('div.sv-math-block', t),
+      renderMathInlineNode: (t) => util.h('span.sv-math-inline', t),
+      tryRenderFencedMathBlock: () => null,
+    }),
     './page-key.js': synthetic({ mediaURL: (u) => u, retryImageWithMediaKey: () => {} }),
   };
   async function load(file) {

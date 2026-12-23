@@ -356,13 +356,16 @@ KaTeX emits native MathML (no font/CDN requests). The Markdown editor reuses
 | katex | 0.19.1 | https://registry.npmjs.org/katex/-/katex-0.19.1.tgz | MIT |
 | node-diff3 | 3.2.1 | https://registry.npmjs.org/node-diff3/-/node-diff3-3.2.1.tgz | MIT |
 
-Bundle: 682109 bytes (205258 bytes gzip), SHA-256
-`ccf2eab6e3c0edb0061b5d1aca54277d9eaa0e5e4f84667e0256a85ad40cfa62`.
+Bundles:
+- `rich-markdown/rich-markdown.mjs`: 410451 bytes (126128 bytes gzip), SHA-256 `125c3b9469fed667e48a85c38dc717e6ef3a426410e46c37b464dc2e64d2567c`
+- `rich-markdown/katex.mjs`: 268166 bytes (76805 bytes gzip), SHA-256 `74eee47e9df07fca227d17395c9923904b78d23d7e61945475e2b2864bff82a4`
+- `rich-markdown/diff3.mjs`: 2718 bytes (1153 bytes gzip), SHA-256 `30706ff861602a4337148b7bf9ab077b54827351ac97cfd5200c89b0179f7d23`
+
 `rich-markdown/LICENSES.txt` includes the licenses of all 70 bundled packages.
 The `format` tarball links its MIT terms from Readme.md; that text was retrieved
 from https://sjs.mit-license.org/ with the tarball's 2010–2014 copyright notice.
 The exact dependency tree (source URLs and npm integrity), build input and
-reproduction commands are in `rich-markdown/{package-lock.json,entry.js,build.mjs,BUILD.md}`.
+reproduction commands are in `rich-markdown/{package-lock.json,entry.js,diff3.js,katex.js,build.mjs,BUILD.md}`.
 Downloads used the SG proxy wrapper; no node_modules is committed.
 
 Terminal search also consumes the retained `lineSpan` and `reflowRevision`

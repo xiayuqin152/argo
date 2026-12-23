@@ -2283,7 +2283,7 @@ export class AgentChat {
           }
           node.expandPrompt?.();
           this.navigation.highlight(node, location.query);
-          const hit = location.query && node.querySelector('mark[data-chat-find]');
+          const hit = location.query && node.querySelector('mark[data-chat-find], .chat-math-hit');
           const viewport = this.scroller.getBoundingClientRect();
           const top = node.getBoundingClientRect().top;
           const offset = hit && hit.getBoundingClientRect().top - top;
@@ -3046,7 +3046,7 @@ export class AgentChat {
         if (cur === fresh) { prefix++; continue; }
         if (cur.tagName !== fresh.tagName) break;
         if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
-          if (nextCache[prefix]) nextCache[prefix].node = cur;
+          if (nextCache && nextCache[prefix]) nextCache[prefix].node = cur;
           prefix++;
         } else break;
       }

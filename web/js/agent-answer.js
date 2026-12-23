@@ -14,6 +14,7 @@ import { inNativeShell, openExternal } from './bridge.js';
 import { handleTerminalLink, isLoopbackUrl, remoteLinkHint, terminalLinkHint } from './link-actions.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
 import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
+import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
 import { autoLabel } from './agentrail-model.js';
 import { answerable, pathSegments, processSummary, answerTables, turnCache, locateHit } from './agent-answer-model.js';
 import { tableView } from './table-view.js';
@@ -207,10 +208,21 @@ function clearHit() { globalThis.CSS?.highlights?.delete('answer-hit'); }
 // elements (a hit half in **bold**), or null.
 function textRange(el, term, caseSensitive) {
   const fold = (s) => (caseSensitive ? s : s.toLowerCase());
+  const skip = (n) => {
+    for (let cur = n?.parentNode; cur && cur !== el; cur = cur.parentNode) {
+      const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+      if (tag === 'annotation' || tag === 'annotation-xml' || tag === 'button') return true;
+    }
+    return false;
+  };
   const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   const nodes = [];
   let all = '';
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) { nodes.push({ n, at: all.length }); all += n.data; }
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    if (skip(n)) continue;
+    nodes.push({ n, at: all.length });
+    all += n.data;
+  }
   const start = fold(all).indexOf(fold(term));
   if (start < 0) return null;
   const end = start + term.length;
@@ -439,6 +451,10 @@ function inlineNodes(nodes, link, inLink = false) {
         if (codeUrl) return [answerExternalLink(codeUrl, [h('code', n.text)], link, 'chat-code-link')];
         return [h('code', ...withPaths(n.text, link))];
       }
+      case 'math':
+        return [typeof renderMathInlineNode === 'function'
+          ? renderMathInlineNode(n.text, { display: !!n.display, inLink })
+          : h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code', n.text))];
       case 'strong': return [h('strong', ...inlineNodes(n.children, link, inLink))];
       case 'em': return [h('em', ...inlineNodes(n.children, link, inLink))];
       case 'link': return [answerExternalLink(n.href, inlineNodes(n.children, link, true), link)];
@@ -450,7 +466,17 @@ function inlineNodes(nodes, link, inLink = false) {
 function renderMarkdown(text, link) {
   return parseMarkdown(text).map(function block(b) {
     switch (b.type) {
-      case 'code': return h('pre.md-code', h('code', b.text));
+      case 'code': {
+        if (typeof tryRenderFencedMathBlock === 'function') {
+          const mathNode = tryRenderFencedMathBlock(b, { buildFallbackCodeBlock: () => h('pre.md-code', h('code', b.text)) });
+          if (mathNode) return mathNode;
+        }
+        return h('pre.md-code', h('code', b.text));
+      }
+      case 'math':
+        return typeof renderMathBlockNode === 'function'
+          ? renderMathBlockNode(b.text, { unclosed: !!b.unclosed })
+          : h('pre.md-code', h('code', b.text));
       case 'heading': return h(`div.md-h.md-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(Math.min(b.level + 2, 6)) }, ...inlineNodes(b.inline, link));
       case 'list': return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {}, ...b.items.map((it) => h('li', ...inlineNodes(it, link))));
       case 'quote': return h('blockquote', ...b.blocks.map(block));

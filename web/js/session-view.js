@@ -438,8 +438,12 @@ function markTerms(root, terms) {
     for (let cur = t?.parentNode; cur && cur !== root; cur = cur.parentNode) {
       if (cur.hidden) return true;
       const tag = String(cur.tagName || cur.localName || '').toLowerCase();
-      if (tag === 'svg' || tag === 'style' || tag === 'script') return true;
-      if (cur.classList?.contains?.('sv-mermaid-diagram') || cur.classList?.contains?.('sv-code-head')) return true;
+      if (tag === 'svg' || tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'style' || tag === 'script') return true;
+      if (cur.classList?.contains?.('sv-mermaid-diagram')
+        || cur.classList?.contains?.('sv-code-head')
+        || cur.classList?.contains?.('sv-math-block')
+        || cur.classList?.contains?.('sv-math-inline')
+        || cur.classList?.contains?.('sv-math-inline-display')) return true;
     }
     return false;
   };
@@ -461,4 +465,8 @@ function markTerms(root, terms) {
     if (at < node.data.length) frag.append(node.data.slice(at));
     node.replaceWith(frag);
   }
+  root.querySelectorAll?.('[data-tex]').forEach((el) => {
+    const tex = String(el.dataset?.tex || '').toLowerCase();
+    if (tex && terms.some((t) => tex.includes(String(t || '').toLowerCase()))) el.classList.add('chat-math-hit');
+  });
 }

@@ -1,14 +1,31 @@
-import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode, katex } from '../vendor/rich-markdown/rich-markdown.mjs';
+import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode } from '../vendor/rich-markdown/rich-markdown.mjs';
+import { katex } from '../vendor/rich-markdown/katex.mjs';
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
 import { bus, h } from './util.js';
 import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
+import { buildMathMLDOM, parseAndSanitizeMathML, sanitizeMathSource } from './chat-math-model.js';
 
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
 function mathPreview(el, text, displayMode) {
-  // KaTeX only emits MathML; trust is disabled, no document HTML is accepted.
-  el.innerHTML = katex.renderToString(text, { output: 'mathml', displayMode, throwOnError: false, trust: false, strict: 'error' });
+  const clean = sanitizeMathSource(text);
+  if (!clean.trim()) { el.replaceChildren(); return; }
+  try {
+    const markup = katex.renderToString(clean, {
+      output: 'mathml',
+      displayMode: !!displayMode,
+      throwOnError: true,
+      trust: false,
+      strict: 'ignore',
+      maxExpand: 200,
+      maxSize: 20,
+    });
+    const tree = parseAndSanitizeMathML(markup, { display: !!displayMode });
+    const node = tree && buildMathMLDOM(tree);
+    if (node) { el.replaceChildren(node); return; }
+  } catch { /* fall through to safe text fallback */ }
+  el.textContent = clean;
 }
 
 function codeView(initial) {

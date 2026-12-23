@@ -3,8 +3,8 @@ import { build } from 'esbuild';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const local = (name) => fileURLToPath(new URL(name, import.meta.url));
-// The shared edit model must not load ProseMirror for plain code.
-for (const [sourceName, outputName] of [['entry.js', 'rich-markdown.mjs'], ['diff3.js', 'diff3.mjs']]) {
+// The shared edit model and math renderer must not load ProseMirror unless editing Markdown.
+for (const [sourceName, outputName] of [['entry.js', 'rich-markdown.mjs'], ['diff3.js', 'diff3.mjs'], ['katex.js', 'katex.mjs']]) {
   await build({ entryPoints: [local(sourceName)], outfile: local(outputName), bundle: true, format: 'esm', platform: 'neutral', mainFields: ['module', 'main'], target: ['safari16', 'chrome110'], minify: true, legalComments: 'eof' });
   // Keep the public export statement on its own line for the repository's
   // native-ESM import checker. This only changes whitespace in the bundle.

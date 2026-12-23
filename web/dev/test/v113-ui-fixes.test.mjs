@@ -37,6 +37,11 @@ test('file-markdown.js: renderFileMarkdown attaches retryImageWithMediaKey on re
     './clipboard.js': { copyText() {} },
     './markdown-model.js': await import('../../js/markdown-model.js'),
     './highlight-model.js': await import('../../js/highlight-model.js'),
+    './chat-math.js': {
+      renderMathBlockNode: (t) => makeEl('div', {}, t),
+      renderMathInlineNode: (t) => makeEl('span', {}, t),
+      tryRenderFencedMathBlock: () => null,
+    },
     './page-key.js': {
       mediaURL: (u) => `${u}&mk=initial`,
       retryImageWithMediaKey: (img, rawSrc) => retried.push({ img, rawSrc }),

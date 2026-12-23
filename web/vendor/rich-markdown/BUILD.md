@@ -1,10 +1,10 @@
 Build in a throwaway directory (no node_modules in the repository):
 
     mkdir -p /tmp/argo-rich-markdown-build
-    cp web/vendor/rich-markdown/{entry.js,diff3.js,build.mjs,package.json,package-lock.json} /tmp/argo-rich-markdown-build/
+    cp web/vendor/rich-markdown/{entry.js,diff3.js,katex.js,build.mjs,package.json,package-lock.json} /tmp/argo-rich-markdown-build/
     npm ci --prefix /tmp/argo-rich-markdown-build
     node /tmp/argo-rich-markdown-build/build.mjs
-    cp /tmp/argo-rich-markdown-build/{rich-markdown.mjs,diff3.mjs} web/vendor/rich-markdown/
+    cp /tmp/argo-rich-markdown-build/{rich-markdown.mjs,diff3.mjs,katex.mjs} web/vendor/rich-markdown/
 
 The lockfile pins npm source URLs and integrity for the complete dependency tree.
 LICENSES.txt contains the licenses of the bundled packages. esbuild is a build tool,
