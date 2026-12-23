@@ -786,7 +786,7 @@ func (t *terminal) waitReaders() {
 // flow control (older peers) and stalled ones do not hold the PTY: they
 // get gaps instead.
 func (t *terminal) allStoppedLocked() bool {
-	if t.closedClients || t.closing.Load() || t.outputDone || t.outputError != "" {
+	if t.closedClients || t.closing.Load() || t.hangingUp.Load() || t.outputDone || t.outputError != "" {
 		return false
 	}
 	stopped := false

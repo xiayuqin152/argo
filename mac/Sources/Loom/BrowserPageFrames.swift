@@ -706,7 +706,14 @@ struct BrowserPageFrames: Sendable {
     func hasText(_ text: String) async throws -> Bool {
         try await refresh()
         for t in try await allTargets() {
-            if (try? await agent(t, "return __loomAgent.hasText(text, key)", ["text": text, "key": t.key])) as? Bool == true { return true }
+            do {
+                if try await agent(t, "return __loomAgent.hasText(text, key)", ["text": text, "key": t.key]) as? Bool == true {
+                    return true
+                }
+            } catch is BrowserFrameStale {
+                try check()
+                continue
+            }
         }
         return false
     }

@@ -122,22 +122,11 @@ func claudeProjectSubdirs(projectsRoot string, now time.Time) []string {
 }
 
 func claudeProjectDirHasFile(subDir, fileName string, now time.Time) bool {
-	claudeTranscriptCache.mu.Lock()
-	if claudeTranscriptCache.projDirs != nil {
-		if ent, ok := claudeTranscriptCache.projDirs[subDir]; ok && now.Sub(ent.checkedAt) < 2*time.Second {
-			_, has := ent.files[fileName]
-			claudeTranscriptCache.mu.Unlock()
-			if has {
-				_, err := os.Stat(filepath.Join(subDir, fileName))
-				return err == nil
-			}
-			return false
-		}
-	}
-	claudeTranscriptCache.mu.Unlock()
-
 	info, err := os.Stat(subDir)
 	if err != nil || !info.IsDir() {
+		claudeTranscriptCache.mu.Lock()
+		delete(claudeTranscriptCache.projDirs, subDir)
+		claudeTranscriptCache.mu.Unlock()
 		return false
 	}
 	// Freshly modified directories (e.g. active sessions or unit tests) are probed
@@ -155,7 +144,11 @@ func claudeProjectDirHasFile(subDir, fileName string, now time.Time) bool {
 			claudeTranscriptCache.projDirs[subDir] = ent
 			_, has := ent.files[fileName]
 			claudeTranscriptCache.mu.Unlock()
-			return has
+			if has {
+				_, ferr := os.Stat(filepath.Join(subDir, fileName))
+				return ferr == nil
+			}
+			return false
 		}
 	}
 	claudeTranscriptCache.mu.Unlock()

@@ -33,7 +33,9 @@ function targetOf(el) {
   return pane && pane.kind === 'terminal' ? { termId, host, pane } : null;
 }
 const nameOf = (p) => targetName({ agent: p.agent, unmanaged: p.info?.unmanaged, title: p.label() }, cliLabel);
-const wanted = (dt) => !!dt && (isRemoteDrag(dt.types) || hasFiles(dt.types) || isVscodeDrag(dt.types) || [...dt.types].includes('text/uri-list'));
+const hasUriList = (types) => [...(types || [])].some((t) => String(t).toLowerCase() === 'text/uri-list');
+const wanted = (dt) => !!dt && (isRemoteDrag(dt.types) || hasFiles(dt.types) || isVscodeDrag(dt.types) || hasUriList(dt.types));
+const mayBeRemote = (dt) => !!dt && (isRemoteDrag(dt.types) || (inNativeShell() && !hasFiles(dt.types) && !isVscodeDrag(dt.types) && hasUriList(dt.types)));
 const fileCount = (dt) => [...(dt.items || [])].filter((i) => i.kind === 'file').length;
 // The message composer stages file references in its own draft instead of
 // pasting them into the native CLI input. Remote transfers still use the pane.
@@ -66,23 +68,23 @@ function hideOverlay() {
 window.addEventListener('dragover', (e) => {
   if (!wanted(e.dataTransfer)) return;
   if (e.target instanceof Element && e.target.closest('.chat-composer')) return;
-  if (inComposer(e.target) && !isRemoteDrag(e.dataTransfer.types)) return;
+  if (inComposer(e.target) && !mayBeRemote(e.dataTransfer)) return;
   const t = targetOf(e.target);
   if (!t) { hideOverlay(); return; }
   e.preventDefault(); // accept the drop here
   e.dataTransfer.dropEffect = 'copy';
   showOverlay(t, hasFiles(e.dataTransfer.types) ? fileCount(e.dataTransfer) : 0);
 }, true);
-window.addEventListener('dragenter', (e) => { if (wanted(e.dataTransfer) && !inComposer(e.target) && targetOf(e.target)) e.preventDefault(); }, true);
+window.addEventListener('dragenter', (e) => { if (wanted(e.dataTransfer) && (!inComposer(e.target) || mayBeRemote(e.dataTransfer)) && targetOf(e.target)) e.preventDefault(); }, true);
 window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) hideOverlay(); }, true);
 window.addEventListener('dragend', hideOverlay, true);
 window.addEventListener('drop', (e) => {
   const dt = e.dataTransfer;
   if (!wanted(dt)) return;
   if (e.target instanceof Element && e.target.closest('.chat-composer')) return;
-  if (inComposer(e.target) && !isRemoteDrag(dt.types)) return; // delivery.js stages the reference
   const remote = isRemoteDrag(dt.types) || readRemoteDrag((k) => dt.getData(k));
-  if (!remote && !hasFiles(dt.types) && !isVscodeDrag(dt.types)) return;
+  if (inComposer(e.target) && !remote) { hideOverlay(); return; } // delivery.js stages the reference
+  if (!remote && !hasFiles(dt.types) && !isVscodeDrag(dt.types)) { hideOverlay(); return; }
   const t = targetOf(e.target);
   hideOverlay();
   if (!t) return;

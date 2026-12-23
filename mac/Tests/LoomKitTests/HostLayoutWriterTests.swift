@@ -592,4 +592,48 @@ final class HostLayoutWriterTests: XCTestCase {
         XCTAssertTrue(flush(w), "retiring the deleted host clears its failure state even if unlink fails")
     }
 
+    func testForgetEvictsPageStateCacheAndDeleteRemovesPageStateFile() throws {
+        let pageDir = dir.appendingPathComponent("PageState", isDirectory: true)
+        let pageStates = HostPageStateStore(directory: pageDir)
+        let w = HostLayoutWriter(store: store, pageStates: pageStates, queue: writerQueue, callbackQueue: callbacks,
+                                 onFailure: { XCTFail("unexpected layout failure") },
+                                 onPageStateFailure: { XCTFail("unexpected page state failure") })
+
+        w.save(hostID: host, snapshot: snapshot(["w1": (10, ui("root:/a"))], savedAt: 10), merge: true)
+        w.savePageState(hostID: host, key: "loom.settings", value: "{\"termFont\":15}", at: 10)
+        w.savePageState(hostID: other, key: "loom.settings", value: "{\"termFont\":16}", at: 10)
+        XCTAssertTrue(flush(w))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pageStates.fileURL(host).path))
+
+        // Calling forget(hostID:) evicts only `host` from HostPageStateStore.cache.
+        let readsBefore = pageStates.diskReads
+        let hitsBefore = pageStates.cacheHits
+        w.forget(hostID: host)
+        XCTAssertTrue(flush(w))
+        XCTAssertEqual(pageStates.entries(hostID: host)["loom.settings"]?.value, "{\"termFont\":15}")
+        XCTAssertEqual(pageStates.diskReads, readsBefore + 1, "forget(hostID:) must evict host from HostPageStateStore cache")
+        XCTAssertEqual(pageStates.cacheHits, hitsBefore)
+        XCTAssertEqual(pageStates.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}")
+        XCTAssertEqual(pageStates.cacheHits, hitsBefore + 1, "other host remains cached")
+
+        // Static deletePageState serializes deletion on the writer queue and removes PageState/<host>.json.
+        try HostLayoutWriter.deletePageState(hostID: host, from: pageStates, queue: writerQueue)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pageStates.fileURL(host).path))
+        XCTAssertEqual(pageStates.state(hostID: host), .absent)
+        XCTAssertEqual(pageStates.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}")
+
+        // Instance delete(hostID:) removes both Layouts/<host>.json and PageState/<host>.json.
+        w.save(hostID: host, snapshot: snapshot(["w2": (20, ui("root:/b"))], savedAt: 20), merge: true)
+        w.savePageState(hostID: host, key: "loom.settings", value: "{\"termFont\":17}", at: 20)
+        XCTAssertTrue(flush(w))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pageStates.fileURL(host).path))
+
+        try w.delete(hostID: host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pageStates.fileURL(host).path))
+        XCTAssertEqual(pageStates.state(hostID: host), .absent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pageStates.fileURL(other).path))
+    }
+
 }

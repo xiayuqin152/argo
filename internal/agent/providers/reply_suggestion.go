@@ -2653,14 +2653,15 @@ type Predictor struct {
 	now            func() time.Time
 	resolve        func(SuggestionRequest) (SuggestionEndpoint, bool)
 
-	mu       sync.Mutex
-	cacheGen uint64
-	lru      *list.List
-	entries  map[string]*list.Element
-	flights  map[string]*suggestionFlight
-	gateways map[string]*suggestionGatewayState
-	sf       singleflight.Group
-	modelsSF singleflight.Group
+	mu           sync.Mutex
+	cacheGen     uint64
+	lru          *list.List
+	entries      map[string]*list.Element
+	flights      map[string]*suggestionFlight
+	modelFlights map[string]*suggestionFlight
+	gateways     map[string]*suggestionGatewayState
+	sf           singleflight.Group
+	modelsSF     singleflight.Group
 }
 
 // ClearCache drops all cached reply suggestions and per-gateway discovered
@@ -2680,6 +2681,11 @@ func (p *Predictor) ClearCache() {
 		delete(p.flights, key)
 		p.sf.Forget(key)
 		fc.cancel()
+	}
+	for origin, mf := range p.modelFlights {
+		delete(p.modelFlights, origin)
+		p.modelsSF.Forget(origin)
+		mf.cancel()
 	}
 }
 
@@ -2716,6 +2722,7 @@ func NewPredictor(client *http.Client) *Predictor {
 		lru:            list.New(),
 		entries:        make(map[string]*list.Element),
 		flights:        make(map[string]*suggestionFlight),
+		modelFlights:   make(map[string]*suggestionFlight),
 		gateways:       make(map[string]*suggestionGatewayState),
 	}
 }
@@ -2796,26 +2803,40 @@ func (p *Predictor) discoverFastModel(ctx context.Context, ep SuggestionEndpoint
 		p.mu.Unlock()
 		return selected
 	}
-	p.mu.Unlock()
-
-	ch := p.modelsSF.DoChan(origin, func() (any, error) {
+	gen := p.cacheGen
+	if p.modelFlights == nil {
+		p.modelFlights = make(map[string]*suggestionFlight)
+	}
+	mf := p.modelFlights[origin]
+	if mf == nil {
 		timeout := p.modelsTimeout
 		if timeout <= 0 {
 			timeout = replySuggestionModelsTimeout
 		}
 		fetchCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-
-		fastModels := p.fetchGatewayFastModels(fetchCtx, modelsURL, ep)
+		mf = &suggestionFlight{ctx: fetchCtx, cancel: cancel}
+		p.modelFlights[origin] = mf
+	}
+	ch := p.modelsSF.DoChan(origin, func() (any, error) {
+		fastModels := p.fetchGatewayFastModels(mf.ctx, modelsURL, ep)
 		p.mu.Lock()
-		st := p.gatewayStateLocked(origin)
-		st.modelsCheckedAt = p.now()
-		st.fastModels = fastModels
-		st.unusableModels = nil
-		selected := pickUsableFastModel(st)
+		if p.modelFlights[origin] == mf {
+			delete(p.modelFlights, origin)
+			p.modelsSF.Forget(origin)
+		}
+		var selected string
+		if p.cacheGen == gen {
+			st := p.gatewayStateLocked(origin)
+			st.modelsCheckedAt = p.now()
+			st.fastModels = fastModels
+			st.unusableModels = nil
+			selected = pickUsableFastModel(st)
+		}
 		p.mu.Unlock()
+		mf.cancel()
 		return selected, nil
 	})
+	p.mu.Unlock()
 
 	select {
 	case res := <-ch:

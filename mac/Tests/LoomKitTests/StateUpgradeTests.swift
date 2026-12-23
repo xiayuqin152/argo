@@ -281,6 +281,49 @@ final class StateUpgradeTests: XCTestCase {
         XCTAssertEqual(store.state(hostID: host), .newer)
     }
 
+    func testPageStateStoreForgetCacheAndDelete() throws {
+        let store = pageStore()
+        let other = UUID()
+        XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":15}", 10)]))
+        XCTAssertTrue(store.apply(hostID: other, writes: [("loom.settings", "{\"termFont\":16}", 10)]))
+
+        // Warm hit before forgetCache.
+        let hitsBefore = store.cacheHits
+        let readsBefore = store.diskReads
+        XCTAssertEqual(store.entries(hostID: host)["loom.settings"]?.value, "{\"termFont\":15}")
+        XCTAssertEqual(store.cacheHits, hitsBefore + 1)
+        XCTAssertEqual(store.diskReads, readsBefore)
+
+        // forgetCache evicts only that host's cached entry without touching disk or other hosts.
+        store.forgetCache(hostID: host)
+        let readsAfterForget = store.diskReads
+        let hitsAfterForget = store.cacheHits
+        XCTAssertEqual(store.entries(hostID: host)["loom.settings"]?.value, "{\"termFont\":15}")
+        XCTAssertEqual(store.diskReads, readsAfterForget + 1, "forgetCache must evict cached entry")
+        XCTAssertEqual(store.cacheHits, hitsAfterForget)
+        XCTAssertEqual(store.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}")
+        XCTAssertEqual(store.cacheHits, hitsAfterForget + 1, "other host stays cached")
+
+        // delete removes only that host's file and clears its cache; deleting twice is harmless.
+        try store.delete(hostID: host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+        XCTAssertEqual(store.state(hostID: host), .absent)
+        XCTAssertTrue(store.entries(hostID: host).isEmpty)
+        try store.delete(hostID: host)
+        XCTAssertEqual(store.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}", "other host is untouched")
+
+        // Real I/O errors are propagated instead of swallowed.
+        XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":17}", 20)]))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: store.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.directory.path) }
+        guard !FileManager.default.isWritableFile(atPath: store.directory.path) else {
+            throw XCTSkip("目录仍可写（例如以 root 运行），无法构造删除失败")
+        }
+        XCTAssertThrowsError(try store.delete(hostID: host)) { error in
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+        }
+    }
+
     func testWriterAppliesPageStateInOrderBeforeABarrier() throws {
         let layouts = HostLayoutStore(directory: dir.appendingPathComponent("Layouts"))
         let pages = pageStore()

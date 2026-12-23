@@ -209,6 +209,7 @@ enum OpenInAppService {
         process.standardOutput = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         let errors = ErrorCollector()
+        var launched = false
         errorPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
@@ -217,9 +218,21 @@ enum OpenInAppService {
             }
             errors.append(chunk)
         }
-        defer { errorPipe.fileHandleForReading.readabilityHandler = nil }
+        defer {
+            if launched && process.isRunning {
+                errorPipe.fileHandleForReading.readabilityHandler = { handle in
+                    if handle.availableData.isEmpty {
+                        handle.readabilityHandler = nil
+                    }
+                }
+            } else {
+                errorPipe.fileHandleForReading.readabilityHandler = nil
+            }
+        }
         do {
             try process.run()
+            launched = true
+            try? errorPipe.fileHandleForWriting.close()
         } catch {
             errorPipe.fileHandleForReading.readabilityHandler = nil
             throw OpenInAppFailure(kind: .failed, message: "无法启动 \(plan.executable)：\(error.localizedDescription)")

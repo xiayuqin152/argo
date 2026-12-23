@@ -683,6 +683,7 @@ function build() {
     profiles = cachedProfiles(panelHost) || [];
     refreshProfilesSoon();
     rows = []; total = 0; nextOffset = 0; loadedOffset = 0; error = '';
+    scan = {}; rowScan = {}; resultQuery = ''; searchSetup = '';
     replacementPending = false;
     reload(); paintControls();
   } });
@@ -811,14 +812,46 @@ export function initAgentHistoryPanel(node) {
     refreshHostChoices();
     if (active && (panelHost !== before || followActiveHost())) reload();
   });
+  const currentSourceKey = (host = currentHost()) => {
+    const query = historyQuery({ ...effectiveFilters(), body: filters.body }, 0);
+    const source = { ...query };
+    delete source.offset;
+    return JSON.stringify([host, source]);
+  };
   const onWorkspace = soon(() => {
     if (!active) return;
     followActiveHost();
     refreshHostChoices();
-    rows = []; total = 0; nextOffset = 0; loadedOffset = 0;
-    replacementPending = false;
+    if ((loadedOnce || loading) && currentSourceKey() === rowQuery) {
+      paintControls();
+      return;
+    }
     reload();
   }, 80);
+  bus.on('host', () => {
+    closeExternal();
+    const changed = followActiveHost();
+    refreshHostChoices();
+    if (!changed) return;
+    profiles = cachedProfiles(currentHost()) || [];
+    refreshProfilesSoon();
+    suspendRead();
+    clearTimeout(searchTimer); searchTimer = 0;
+    rows = []; total = 0; nextOffset = 0; loadedOffset = 0; selectedKey = ''; rowQuery = ''; error = '';
+    scan = {}; rowScan = {}; resultQuery = ''; searchSetup = '';
+    loadedOnce = false; replacementPending = true;
+    if (active) {
+      if (visible()) {
+        loading = true;
+        paint();
+        loading = false;
+      } else {
+        listEl?.replaceChildren();
+        paintControls();
+      }
+      onWorkspace();
+    }
+  });
   bus.on('workspace', () => { closeExternal(); onWorkspace(); });
   const onHostWorkspaces = ({ hostID } = {}) => {
     if (!active) return;

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,4 +123,131 @@ func TestStoreDiscoversGitInitializedInSavedFolder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInspectCheckoutConcurrentAdminMutationReturnsConfirmedWithoutCaching(t *testing.T) {
+	newLinkedWorktree := func(t *testing.T) (mainDir, wtDir string) {
+		t.Helper()
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mainDir = filepath.Join(base, "repo", "main")
+		wtDir = filepath.Join(base, "repo", "worktrees", "wt-a")
+		if err := os.MkdirAll(mainDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, mainDir, "init", "-q", "-b", "main")
+		gitIn(t, mainDir, "commit", "-q", "--allow-empty", "-m", "init")
+		gitIn(t, mainDir, "worktree", "add", "-q", "-b", "feat-a", wtDir)
+		inspectMu.Lock()
+		delete(inspectCache, wtDir)
+		inspectMu.Unlock()
+		t.Cleanup(func() {
+			inspect = discover.Inspect
+			inspectMu.Lock()
+			delete(inspectCache, wtDir)
+			inspectMu.Unlock()
+		})
+		return mainDir, wtDir
+	}
+
+	t.Run("HEAD changed mid-inspection returns confirmed checkout without caching", func(t *testing.T) {
+		_, wtDir := newLinkedWorktree(t)
+		calls := 0
+		inspect = func(p string) (discover.Checkout, error) {
+			calls++
+			if calls == 2 && p == wtDir {
+				gitIn(t, wtDir, "checkout", "-q", "-b", "feat-b")
+			}
+			return discover.Inspect(p)
+		}
+
+		got, err := InspectCheckout(wtDir)
+		if err != nil || !got.Linked || got.Path != wtDir {
+			t.Fatalf("InspectCheckout after mid-inspection HEAD change = (%+v, %v), want valid linked checkout", got, err)
+		}
+		if calls != 2 {
+			t.Fatalf("inspect calls = %d, want 2", calls)
+		}
+		inspectMu.RLock()
+		_, cached := inspectCache[wtDir]
+		inspectMu.RUnlock()
+		if cached {
+			t.Fatal("mid-inspection HEAD mutation must not insert into inspectCache")
+		}
+
+		// A subsequent stable inspection should still succeed and populate the cache.
+		calls = 0
+		inspect = func(p string) (discover.Checkout, error) {
+			calls++
+			return discover.Inspect(p)
+		}
+		if got2, err := InspectCheckout(wtDir); err != nil || !got2.Linked {
+			t.Fatalf("stable InspectCheckout = (%+v, %v)", got2, err)
+		}
+		if calls != 2 {
+			t.Fatalf("stable inspect calls = %d, want 2", calls)
+		}
+		calls = 0
+		if got3, err := InspectCheckout(wtDir); err != nil || !got3.Linked || calls != 0 {
+			t.Fatalf("cached InspectCheckout = (%+v, %v, calls=%d), want cached hit", got3, err, calls)
+		}
+	})
+
+	t.Run("confirmed checkout differing from first inspection returns confirmed without caching", func(t *testing.T) {
+		_, wtDir := newLinkedWorktree(t)
+		calls := 0
+		var want discover.Checkout
+		inspect = func(p string) (discover.Checkout, error) {
+			calls++
+			c, err := discover.Inspect(p)
+			if calls == 2 && err == nil {
+				c.Primary = filepath.Join(filepath.Dir(wtDir), "updated-primary")
+				want = c
+			}
+			return c, err
+		}
+
+		got, err := InspectCheckout(wtDir)
+		if err != nil || got != want {
+			t.Fatalf("InspectCheckout with changed confirmed = (%+v, %v), want (%+v, nil)", got, err, want)
+		}
+		inspectMu.RLock()
+		_, cached := inspectCache[wtDir]
+		inspectMu.RUnlock()
+		if cached {
+			t.Fatal("mismatched confirmed checkout must not be cached")
+		}
+	})
+
+	t.Run("broken admin metadata still returns checkErr", func(t *testing.T) {
+		_, wtDir := newLinkedWorktree(t)
+		calls := 0
+		var gitDir string
+		inspect = func(p string) (discover.Checkout, error) {
+			calls++
+			if calls == 2 && gitDir != "" {
+				if err := os.Remove(filepath.Join(gitDir, "HEAD")); err != nil {
+					t.Fatalf("remove HEAD: %v", err)
+				}
+			}
+			c, err := discover.Inspect(p)
+			if calls == 1 && err == nil {
+				gitDir = c.GitDir
+			}
+			return c, err
+		}
+
+		_, err := InspectCheckout(wtDir)
+		if !errors.Is(err, discover.ErrNotCheckout) {
+			t.Fatalf("InspectCheckout with broken admin metadata err = %v, want ErrNotCheckout", err)
+		}
+		inspectMu.RLock()
+		_, cached := inspectCache[wtDir]
+		inspectMu.RUnlock()
+		if cached {
+			t.Fatal("failed confirmation must not be cached")
+		}
+	})
 }

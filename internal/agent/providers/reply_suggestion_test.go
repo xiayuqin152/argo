@@ -3082,3 +3082,211 @@ func (f suggestionRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, e
 	return f(req)
 }
 
+func TestPredictorClearCacheCancelsInFlightModelsProbeWithoutPoisoning(t *testing.T) {
+	t.Run("ClearCache cancels blocked /v1/models probe and allows immediate rediscovery", func(t *testing.T) {
+		clearSuggestionEnv(t)
+
+		firstProbeStarted := make(chan struct{})
+		firstProbeCanceled := make(chan struct{})
+		var firstProbeOnce sync.Once
+		var firstProbeCanceledOnce sync.Once
+		var modelsHits atomic.Int32
+		var mu sync.Mutex
+		var seenModels []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				modelsHits.Add(1)
+				if r.Header.Get("Authorization") == "Bearer tok-old-bad-123456" {
+					firstProbeOnce.Do(func() { close(firstProbeStarted) })
+					<-r.Context().Done()
+					firstProbeCanceledOnce.Do(func() { close(firstProbeCanceled) })
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"acme-flash-v1"},{"id":"flagship-pro-v1"}]}`))
+			case "/v1/messages":
+				var payload struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				seenModels = append(seenModels, payload.Model)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"继续跑回归测试"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		var epMu sync.Mutex
+		currentToken := "tok-old-bad-123456"
+
+		pred := NewPredictor(srv.Client())
+		pred.timeout = 5 * time.Second
+		pred.modelsTimeout = 5 * time.Second
+		pred.resolve = func(SuggestionRequest) (SuggestionEndpoint, bool) {
+			epMu.Lock()
+			tok := currentToken
+			epMu.Unlock()
+			return SuggestionEndpoint{
+				Kind:      "anthropic",
+				URL:       srv.URL + "/v1/messages",
+				Model:     "flagship-pro-v1",
+				AuthToken: tok,
+			}, true
+		}
+
+		turns := []SuggestionTurn{
+			{Role: "user", Text: "检查网关配置"},
+			{Role: "assistant", Text: "已排查完成，要继续跑回归测试吗？"},
+		}
+		req1 := SuggestionRequest{CacheKey: "t-clear|s1|1", Engine: "claude", Turns: turns}
+		done1 := make(chan string, 1)
+		go func() {
+			done1 <- pred.Suggest(context.Background(), req1)
+		}()
+
+		select {
+		case <-firstProbeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first /v1/models probe")
+		}
+
+		// Rotate credentials and clear cache while the pre-clear /v1/models probe is blocked.
+		epMu.Lock()
+		currentToken = "tok-new-good-123456"
+		epMu.Unlock()
+		pred.ClearCache()
+
+		select {
+		case <-done1:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ClearCache did not cancel the in-flight pre-clear Suggest/models probe")
+		}
+		select {
+		case <-firstProbeCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected ClearCache to cancel the in-flight /v1/models HTTP request")
+		}
+
+		req2 := SuggestionRequest{CacheKey: "t-clear|s1|2", Engine: "claude", Turns: turns}
+		if got := pred.Suggest(context.Background(), req2); got != "继续跑回归测试" {
+			t.Fatalf("post-ClearCache Suggest = %q, want %q", got, "继续跑回归测试")
+		}
+		if hits := modelsHits.Load(); hits != 2 {
+			t.Fatalf("/v1/models hits = %d, want 2 (pre-clear canceled + post-clear rediscovery)", hits)
+		}
+		mu.Lock()
+		gotModels := append([]string(nil), seenModels...)
+		mu.Unlock()
+		if len(gotModels) == 0 || gotModels[len(gotModels)-1] != "acme-flash-v1" {
+			t.Fatalf("post-ClearCache /v1/messages models = %v, want last model acme-flash-v1", gotModels)
+		}
+	})
+
+	t.Run("late pre-clear /v1/models failure does not poison cleared gateway cache", func(t *testing.T) {
+		clearSuggestionEnv(t)
+
+		firstProbeStarted := make(chan struct{})
+		releaseFirstProbe := make(chan struct{})
+		var firstProbeOnce sync.Once
+		var modelsHits atomic.Int32
+		var mu sync.Mutex
+		var seenModels []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				modelsHits.Add(1)
+				if r.Header.Get("Authorization") == "Bearer tok-old-late-123456" {
+					firstProbeOnce.Do(func() { close(firstProbeStarted) })
+					<-releaseFirstProbe
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"acme-flash-v1"},{"id":"flagship-pro-v1"}]}`))
+			case "/v1/messages":
+				var payload struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				seenModels = append(seenModels, payload.Model)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"继续跑回归测试"}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		pred := NewPredictor(srv.Client())
+		pred.timeout = 5 * time.Second
+		pred.modelsTimeout = 5 * time.Second
+		oldEP := SuggestionEndpoint{
+			Kind:      "anthropic",
+			URL:       srv.URL + "/v1/messages",
+			Model:     "flagship-pro-v1",
+			AuthToken: "tok-old-late-123456",
+		}
+		newEP := oldEP
+		newEP.AuthToken = "tok-new-late-123456"
+		pred.resolve = func(SuggestionRequest) (SuggestionEndpoint, bool) {
+			return newEP, true
+		}
+
+		// Start a pre-clear discoverFastModel directly, clear cache mid-flight, then
+		// let the pre-clear probe finish with failure and prove p.gateways stays unpoisoned.
+		doneProbe := make(chan string, 1)
+		go func() {
+			doneProbe <- pred.discoverFastModel(context.Background(), oldEP)
+		}()
+
+		select {
+		case <-firstProbeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late pre-clear probe to start")
+		}
+
+		pred.ClearCache()
+		close(releaseFirstProbe)
+
+		select {
+		case got := <-doneProbe:
+			if got != "" {
+				t.Fatalf("canceled pre-clear discoverFastModel = %q, want empty", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late pre-clear probe to finish")
+		}
+
+		req := SuggestionRequest{
+			CacheKey: "t-late|s1|1",
+			Engine:   "claude",
+			Turns: []SuggestionTurn{
+				{Role: "user", Text: "检查网关配置"},
+				{Role: "assistant", Text: "已排查完成，要继续跑回归测试吗？"},
+			},
+		}
+		if got := pred.Suggest(context.Background(), req); got != "继续跑回归测试" {
+			t.Fatalf("Suggest after late pre-clear failure = %q, want %q", got, "继续跑回归测试")
+		}
+		if hits := modelsHits.Load(); hits != 2 {
+			t.Fatalf("/v1/models hits = %d, want 2 (unpoisoned post-clear rediscovery)", hits)
+		}
+		mu.Lock()
+		gotModels := append([]string(nil), seenModels...)
+		mu.Unlock()
+		if len(gotModels) != 1 || gotModels[0] != "acme-flash-v1" {
+			t.Fatalf("seenModels = %v, want [acme-flash-v1]", gotModels)
+		}
+	})
+}
+

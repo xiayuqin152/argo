@@ -219,7 +219,16 @@ export class ChatDelegations {
     const rows = group.additional || [];
     group.extra.hidden = !rows.length;
     if (rows.length || group.extra.childElementCount) {
-      this.chat.syncNodes(group.extra, rows.slice(0, group.limit), row => {
+      const seenIds = new Set();
+      const entries = rows.slice(0, group.limit).map((row, idx) => {
+        const base = row.id || (row.tool?.id ? `tool:${row.tool.id}` : `row:${idx}`);
+        let id = base;
+        let dup = 1;
+        while (seenIds.has(id)) id = `${base}#${++dup}`;
+        seenIds.add(id);
+        return { id, row };
+      });
+      this.chat.syncNodes(group.extra, entries, ({ row }) => {
         const line = h('div.delegate-line', { dataset: { tone: row.tone } },
           h('span.delegate-dot', { 'aria-hidden': 'true' }),
           row.phase ? h('span.delegate-phase', row.phase) : null,
@@ -235,7 +244,10 @@ export class ChatDelegations {
           }, '↗'));
         line._row = row;
         return line;
-      });
+      }, null, false, ({ id, row }) => [
+        id, row.tone, row.phase, row.title, row.preview, row.model,
+        row.steps, row.state, row.started, row.ended, row.task,
+      ]);
     }
     const left = rows.length - group.limit;
     group.more.hidden = left <= 0;

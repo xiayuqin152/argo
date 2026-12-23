@@ -316,6 +316,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     /// The host's display name for this controller's native confirmations;
     /// one window shows every host, so a sheet must say which one it is about.
     var hostName: () -> String = { "远程" }
+    /// Opens an http/https URL in the system browser through the window's
+    /// remote-loopback egress policy rather than raw NSWorkspace.open.
+    var onOpenExternal: ((URL) -> Void)?
     var onUI: ((BrowserUIRequest) -> Void)?
     /// (tab, idle): a taken-over tab crossed the idle limit, or was used again
     /// after it (UD-04). The server hands an idle tab to an Agent that asks.
@@ -642,6 +645,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         guard !closed else { return }
         cancelGroupCloses()
         closed = true
+        onOpenExternal = nil
         stopDemo()
         failPendingTrackedUI(error: "浏览器窗口已关闭")
         darkMode.shutdown()
@@ -2862,7 +2866,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         case "reorder":
             if let tabs = body["tabs"] as? [String] { sendUI(action: "reorder", ws: ws, tabs: tabs) }
         case "openExternal":
-            if let url { NSWorkspace.shared.open(url) }
+            if let url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                onOpenExternal?(url)
+            }
         case "zoom":
             if let tab { userZoom(tab, body["action"]) }
         case "quote":

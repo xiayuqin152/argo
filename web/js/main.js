@@ -1244,14 +1244,16 @@ let switcherTerminalSeq = 0;
 async function focusSwitcherTerminal({ hostID, ws, context, terminal, requireAlive = false }) {
   const my = ++switcherTerminalSeq;
   if (activeHostID() !== hostID) return false;
+  const intent = typeof beginNavigation === 'function' ? beginNavigation() : () => true;
   if (!app.workspaces.some((w) => w.id === ws)) {
     term.forgetTerminal(terminal, hostID);
     toast('这个终端所在的工作区已经不存在了', 'warn');
     return false;
   }
-  try { await switchWorkspace(ws, context || null, { focus: false }); }
-  catch (e) { if (activeHostID() === hostID && my === switcherTerminalSeq) toastError('无法切换到终端：', e); return false; }
-  if (my !== switcherTerminalSeq || activeHostID() !== hostID || app.wsId !== ws) return false;
+  let ok;
+  try { ok = await switchWorkspace(ws, context || null, { focus: false, intent }); }
+  catch (e) { if (intent() && activeHostID() === hostID && my === switcherTerminalSeq) toastError('无法切换到终端：', e); return false; }
+  if (ok === false || !intent() || my !== switcherTerminalSeq || activeHostID() !== hostID || app.wsId !== ws) return false;
   if (term.workspaceStatus() !== 'ready') { toast('终端列表尚未读取成功，请重试', 'warn'); return false; }
   const info = app.terms.get(terminal);
   if (info && ((requireAlive && !info.alive) || info.ws !== ws || info.hostID !== hostID)) {
@@ -1260,7 +1262,7 @@ async function focusSwitcherTerminal({ hostID, ws, context, terminal, requireAli
     return false;
   }
   if (context && ((info && info.context !== context) || app.ui.ctx !== context)) { toast('这个终端的位置已改变，请重新选择', 'warn'); return false; }
-  return term.openTerminal(terminal, { hostID, ws, context, requireAlive, valid: () => my === switcherTerminalSeq });
+  return term.openTerminal(terminal, { hostID, ws, context, requireAlive, intent, valid: () => my === switcherTerminalSeq && intent() });
 }
 async function focusLastTerminal() {
   const prev = term.previousTerminal();

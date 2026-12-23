@@ -2664,6 +2664,8 @@ func taskByID(s *model.Snapshot, id string) *model.Task {
 	return nil
 }
 
+const maxBindingBytes = 1 << 20
+
 type cachedBinding struct {
 	stamp   string
 	binding Binding
@@ -2702,18 +2704,22 @@ func ReadBinding(run string) (Binding, error) {
 	explicitBindingCache.Unlock()
 
 	var observed Binding
-	_, err = store.ReadLimited(run, "binding.json", &observed, max(1, info.Size()))
-	explicitBindingCache.Lock()
-	if err == nil {
+	_, err = store.ReadLimited(run, "binding.json", &observed, maxBindingBytes)
+	if err != nil {
+		explicitBindingCache.Lock()
+		delete(explicitBindingCache.byPath, path)
+		explicitBindingCache.Unlock()
+		return observed, err
+	}
+	if after, afterErr := os.Lstat(path); afterErr == nil && after.Mode().IsRegular() && taskFileStamp(after) == stamp {
+		explicitBindingCache.Lock()
 		if len(explicitBindingCache.byPath) >= 32768 {
 			clear(explicitBindingCache.byPath)
 		}
 		explicitBindingCache.byPath[path] = cachedBinding{stamp: stamp, binding: observed}
-	} else {
-		delete(explicitBindingCache.byPath, path)
+		explicitBindingCache.Unlock()
 	}
-	explicitBindingCache.Unlock()
-	return observed, err
+	return observed, nil
 }
 
 func bindingReadForTeam(id, name string, value any) error {

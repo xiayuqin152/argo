@@ -348,4 +348,25 @@ final class OpenInAppTests: XCTestCase {
         XCTAssertTrue(enqueue.contains("Task.detached(priority: .userInitiated)"))
         XCTAssertTrue(enqueue.contains("guard let self, !self.closed else { return }"))
     }
+
+    func testOpenInAppRunKeepsDiscardOnlyStderrDrainForStillRunningChild() throws {
+        let service = try LoomSource.read("OpenInAppService.swift")
+        let run = try LoomSource.slice(service, from: "static func run(_ plan: OpenInAppLaunch)", to: "static func openApplication(")
+        XCTAssertTrue(run.contains("var launched = false"))
+        let launchTry = try LoomSource.slice(run, from: "do {", to: "} catch {")
+        let runIdx = try XCTUnwrap(launchTry.range(of: "try process.run()")).lowerBound
+        let launchedIdx = try XCTUnwrap(launchTry.range(of: "launched = true")).lowerBound
+        let closeWriteIdx = try XCTUnwrap(launchTry.range(of: "try? errorPipe.fileHandleForWriting.close()")).lowerBound
+        XCTAssertLessThan(runIdx, launchedIdx)
+        XCTAssertLessThan(launchedIdx, closeWriteIdx)
+
+        let deferBlock = try LoomSource.slice(run, from: "defer {", to: "do {\n            try process.run()")
+        let runningBranch = try LoomSource.slice(deferBlock, from: "if launched && process.isRunning {", to: "} else {")
+        XCTAssertTrue(runningBranch.contains("if handle.availableData.isEmpty"))
+        XCTAssertTrue(runningBranch.contains("handle.readabilityHandler = nil"))
+        XCTAssertFalse(runningBranch.contains("errors"), "discard-only stderr drain must not retain ErrorCollector")
+        XCTAssertFalse(runningBranch.contains("process.terminationStatus"), "discard-only stderr drain must not retain Process")
+        let stoppedBranch = try LoomSource.slice(deferBlock, from: "} else {", to: "        }\n")
+        XCTAssertTrue(stoppedBranch.contains("errorPipe.fileHandleForReading.readabilityHandler = nil"))
+    }
 }

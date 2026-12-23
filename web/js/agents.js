@@ -152,6 +152,45 @@ bus.on('agent-seen', ({ hostID, run } = {}) => {
   }
   if (hostFocused(targetHost)) updateBadge();
 });
+bus.on('seen-marked', ({ items } = {}) => {
+  if (!Array.isArray(items) || !items.length) return;
+  const touchedHosts = new Set();
+  for (const { run, hostID, at } of items) {
+    if (!run) continue;
+    const targetHost = hostID || activeHostID();
+    const cache = app.agentsByWs.bound(targetHost);
+    for (const [wsId, list] of cache) {
+      let hit = false;
+      for (const c of list || []) {
+        if (c?.run === run) {
+          hit = true;
+          if (c.state === 'done' && c.stateStartedAt === at) {
+            c.unread = false;
+            if (c.attention === 2) c.attention = 0;
+          }
+        }
+      }
+      if (hit) invalidateAgentListing(targetHost, wsId);
+    }
+    const agentMap = typeof app.agents?.bound === 'function'
+      ? app.agents.bound(targetHost)
+      : (hostFocused(targetHost) ? app.agents : null);
+    const liveCard = agentMap?.get?.(run);
+    if (liveCard && liveCard.state === 'done' && liveCard.stateStartedAt === at) {
+      liveCard.unread = false;
+      if (liveCard.attention === 2) liveCard.attention = 0;
+    }
+    touchedHosts.add(targetHost);
+  }
+  for (const targetHost of touchedHosts) {
+    if (hostFocused(targetHost)) {
+      updateBadge();
+      scheduleExpiry();
+    } else {
+      bus.emit('agents-host', { hostID: targetHost });
+    }
+  }
+});
 bus.on('seen-undone', ({ hostIDs } = {}) => {
   const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
   for (const h of targets) {
@@ -168,6 +207,8 @@ bus.on('seen-undone', ({ hostIDs } = {}) => {
     if (hostFocused(targetHost)) {
       updateBadge();
       scheduleExpiry();
+    } else {
+      bus.emit('agents-host', { hostID: targetHost });
     }
   }
 });
@@ -286,6 +327,10 @@ export function closeHost(hostID) {
   retireHost(hostID);
   const prefix = workspaceKey(hostID, '');
   for (const key of [...pendingRuns.keys()]) if (key.startsWith(prefix)) pendingRuns.delete(key);
+  for (const m of [workspaceReads._seqs, workspaceReads._applied]) {
+    if (!m) continue;
+    for (const key of [...m.keys()]) if (key.startsWith(prefix)) m.delete(key);
+  }
   app.agentsByWs?.bound?.(hostID)?.clear();
   app.agents?.bound?.(hostID)?.clear();
   for (const m of [followSeen, followSynced, followLoading, modelDrafts, autoLimitNotified]) m?.bound?.(hostID)?.clear();
@@ -329,9 +374,10 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
       let ok;
       do {
         const changed = read.runs;
+        const seq = seqs.get(key) || 0;
         read.runs = new Set();
         read.pending = false;
-        ok = await readWorkspaceAgents(wsId, changed, hostID);
+        ok = await readWorkspaceAgents(wsId, changed, hostID, seq, read);
         // An event received during this GET needs a read started after it.
         // Reusing the HTTP layer's in-flight promise would publish its old
         // snapshot twice and lose the final state until another event.
@@ -346,9 +392,10 @@ function hasAgentWorkspace(hostID, wsId) {
   const workspaces = hostFocused(hostID) ? app.workspaces : catalogOf(hostID)?.workspaces;
   return !workspaces || workspaces.some((w) => w.id === wsId);
 }
-async function readWorkspaceAgents(wsId, runs, hostID) {
+async function readWorkspaceAgents(wsId, runs, hostID, seq = 0, read = null) {
   const key = workspaceKey(hostID, wsId);
   const cache = app.agentsByWs.bound(hostID);
+  const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
   // Only validate against a representation the page actually holds. With no
   // local cache there is nothing to preserve, so send no If-None-Match and
   // force a full 200 (an empty listing is itself a valid cached representation).
@@ -357,10 +404,21 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
   try { res = await apiFor(hostID).agents(wsId, { conditional: { etag } }); } catch { return false; }
   // Workspace deletion wins over both the reply and a queued reread.
   if (!hasAgentWorkspace(hostID, wsId)) return false;
+  if (appliedMap && seq && (appliedMap.get(key) || 0) > seq) return cache.has(wsId);
   if (res?.notModified) {
     // Defense in depth: a 304 with no local representation cannot preserve
     // anything. Drop the validator so the next pass re-reads a full 200.
     if (!cache.has(wsId)) { agentsEtags.delete(key); return false; }
+    if ((etag && agentsEtags.get(key) !== etag) || (etag && res.etag === '')) {
+      agentsEtags.delete(key);
+      if (read) {
+        read.pending = true;
+        if (!runs) read.runs = undefined;
+        else if (read.runs) for (const r of runs) read.runs.add(r);
+      }
+      return false;
+    }
+    if (appliedMap && seq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, seq));
     if (hostFocused(hostID)) {
       if (wsId === app.wsId) {
         // The summary listing is unchanged, but members=summary carries no detail
@@ -377,6 +435,7 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
     }
     return true;
   }
+  if (appliedMap && seq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, seq));
   applyWorkspaceAgents(wsId, res.data, res.etag || '', runs, hostID);
   return true;
 }
@@ -427,6 +486,7 @@ async function refreshAllWorkspaces(wsIds, hostID) {
     return false;
   }
   const seqs = typeof workspaceReads !== 'undefined' ? (workspaceReads._seqs ||= new Map()) : null;
+  const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
   const started = new Map();
   if (seqs) {
     for (const wsId of list) {
@@ -452,7 +512,9 @@ async function refreshAllWorkspaces(wsIds, hostID) {
   for (const wsId of list) {
     if (!hasAgentWorkspace(hostID, wsId)) continue;
     const key = workspaceKey(hostID, wsId);
-    if (seqs && seqs.get(key) !== started.get(wsId)) continue;
+    const startedSeq = started.get(wsId) || 0;
+    if (seqs && seqs.get(key) !== startedSeq) continue;
+    if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
     applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', undefined, hostID, { batch: true });
     applied = true;
   }

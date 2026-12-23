@@ -635,11 +635,15 @@ async function loadCurrentHost(my, signal) {
       const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
       const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
       const terms304 = isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      const agentsBlanked = agents304 && !!prevAgentsEtag && agentsRes.etag === '';
+      const termsBlanked = terms304 && !!prevTermsEtag && termsRes.etag === '';
       return {
         agents304,
         terms304,
-        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
-        terminalsEtag: terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : ''),
+        agentsBlanked,
+        termsBlanked,
+        agentsEtag: agents304 ? (agentsBlanked ? '' : (agentsRes.etag || prevAgentsEtag)) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: terms304 ? (termsBlanked ? '' : (termsRes.etag || prevTermsEtag)) : (isEnv(termsRes) ? termsRes.etag || '' : ''),
         list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
         terminals: terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes),
       };
@@ -654,8 +658,25 @@ async function loadCurrentHost(my, signal) {
       return [env.list, env.terminals];
     });
     if (!hostResultCurrent({ gen: my, loadGen: seq, hostID, scope: HOST_SCOPE_CURRENT, activeHostID: activeHostID() })) return false;
+    const curPrev = hostResults.get(hostID);
+    const agentsInvalidated = envelope.agents304 && (envelope.agentsBlanked || (!!prevAgentsEtag && curPrev?.agentsEtag !== prevAgentsEtag));
+    const termsInvalidated = envelope.terms304 && (envelope.termsBlanked || (!!prevTermsEtag && curPrev?.terminalsEtag !== prevTermsEtag));
+    if (agentsInvalidated) envelope.agentsEtag = '';
+    if (termsInvalidated) envelope.terminalsEtag = '';
+    if (agentsInvalidated || termsInvalidated) {
+      if (typeof pending !== 'undefined') { pending = true; pendingForceAll = true; }
+    }
     const now = Date.now();
     if (envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      if (agentsInvalidated || termsInvalidated) {
+        if (curPrev) {
+          if (agentsInvalidated) curPrev.agentsEtag = '';
+          if (termsInvalidated) curPrev.terminalsEtag = '';
+          curPrev.fetchedAt = 0;
+        }
+        error = '';
+        return false;
+      }
       prev.agentsEtag = envelope.agentsEtag;
       prev.terminalsEtag = envelope.terminalsEtag;
       prev.fetchedAt = now;
@@ -676,7 +697,7 @@ async function loadCurrentHost(my, signal) {
     const capped = capHostCards([...activeManaged, ...extra].map((a) => ({ ...a, hostID })));
     hostResults.set(hostID, {
       status: 'ok', name: hostNameOf(hostID), error: '', agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
-      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: rawTerms, fetchedAt: now,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: rawTerms, fetchedAt: (agentsInvalidated || termsInvalidated) ? 0 : now,
     });
     error = '';
     return true;
@@ -720,12 +741,16 @@ async function loadOneHost(entry, my, hostIDs, signal) {
       const isEnv = (v) => !!v && typeof v === 'object' && 'notModified' in v;
       const agents304 = isEnv(agentsRes) && !!agentsRes.notModified && Array.isArray(prev?.agentsData);
       const terms304 = !partial && isEnv(termsRes) && !!termsRes.notModified && Array.isArray(prev?.terminalsData);
+      const agentsBlanked = agents304 && !!prevAgentsEtag && agentsRes.etag === '';
+      const termsBlanked = terms304 && !!prevTermsEtag && termsRes.etag === '';
       return {
         agents304,
         terms304,
+        agentsBlanked,
+        termsBlanked,
         partial,
-        agentsEtag: agents304 ? (agentsRes.etag || prevAgentsEtag) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
-        terminalsEtag: partial ? '' : (terms304 ? (termsRes.etag || prevTermsEtag) : (isEnv(termsRes) ? termsRes.etag || '' : '')),
+        agentsEtag: agents304 ? (agentsBlanked ? '' : (agentsRes.etag || prevAgentsEtag)) : (isEnv(agentsRes) ? agentsRes.etag || '' : ''),
+        terminalsEtag: partial ? '' : (terms304 ? (termsBlanked ? '' : (termsRes.etag || prevTermsEtag)) : (isEnv(termsRes) ? termsRes.etag || '' : '')),
         list: agents304 ? prev.agentsData : (isEnv(agentsRes) ? agentsRes.data : agentsRes),
         terminals: partial ? null : (terms304 ? prev.terminalsData : (isEnv(termsRes) ? termsRes.data : termsRes)),
       };
@@ -740,8 +765,24 @@ async function loadOneHost(entry, my, hostIDs, signal) {
       return [env.list, env.terminals];
     });
     if (!current()) return false;
+    const curPrev = hostResults.get(hostID);
+    const agentsInvalidated = envelope.agents304 && (envelope.agentsBlanked || (!!prevAgentsEtag && curPrev?.agentsEtag !== prevAgentsEtag));
+    const termsInvalidated = envelope.terms304 && (envelope.termsBlanked || (!!prevTermsEtag && curPrev?.terminalsEtag !== prevTermsEtag));
+    if (agentsInvalidated) envelope.agentsEtag = '';
+    if (termsInvalidated) envelope.terminalsEtag = '';
+    if (agentsInvalidated || termsInvalidated) {
+      if (typeof pending !== 'undefined') { pending = true; pendingForceAll = true; }
+    }
     const now = Date.now();
     if (!envelope.partial && envelope.agents304 && envelope.terms304 && prev?.status === 'ok') {
+      if (agentsInvalidated || termsInvalidated) {
+        if (curPrev) {
+          if (agentsInvalidated) curPrev.agentsEtag = '';
+          if (termsInvalidated) curPrev.terminalsEtag = '';
+          curPrev.fetchedAt = 0;
+        }
+        return false;
+      }
       prev.agentsEtag = envelope.agentsEtag;
       prev.terminalsEtag = envelope.terminalsEtag;
       prev.fetchedAt = now;
@@ -759,7 +800,7 @@ async function loadOneHost(entry, my, hostIDs, signal) {
     hostResults.set(hostID, {
       status: envelope.partial ? 'partial' : 'ok', name: entry.name, error: envelope.partial,
       agents: capped.agents, truncated: capped.dropped, total: activeManaged.length + extra.length,
-      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: envelope.partial ? null : rawTerms, fetchedAt: now,
+      agentsEtag: envelope.agentsEtag, agentsData: rawAgents, terminalsEtag: envelope.terminalsEtag, terminalsData: envelope.partial ? null : rawTerms, fetchedAt: (agentsInvalidated || termsInvalidated) ? 0 : now,
     });
     return true;
   } catch (e) {

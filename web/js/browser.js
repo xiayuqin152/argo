@@ -171,6 +171,7 @@ function applyTakeover(m) {
   if (!t) return;
   const was = !!t.takeover;
   t.takeover = !!m.active;
+  tabsSig = null;
   if (t.takeover && !was) for (const p of bpanes.values()) {
     if (p.ws === workspace && p.st.group === t.group && (p.st.autoBrowser || p.compact)) p.retain();
   }
@@ -990,7 +991,10 @@ class BrowserPane {
     if (!group || this.disposed || this.ws !== workspace || this.hostID !== workspaceHost) return;
     await apiFor(this.hostID).renameBrowserGroup(this.ws, group, name);
     if (this.disposed || this.ws !== workspace || this.hostID !== workspaceHost || this.st.group !== group) return;
-    if (this.group()) this.group().name = name;
+    if (this.group()) {
+      this.group().name = name;
+      tabsSig = null;
+    }
     this.st.name = name;
     saveUiNow();
     this.render();
@@ -2001,7 +2005,7 @@ class BrowserPane {
     if (!this.native) setHidden(this.inspectBtn, true);
     const rec = (!recording?.hostID || recording.hostID === this.hostID) && recording?.tab === t?.id && recording?.ws === this.ws;
     const item = typeof pendingDemos.bound === 'function' ? pendingDemos.bound(this.hostID).get(this.ws) : pendingDemos.get(this.ws);
-    const stopping = !!recording?.stopping && (!recording.hostID || recording.hostID === this.hostID);
+    const stopping = !!recording?.stopping && (!recording.hostID || recording.hostID === this.hostID) && (!recording.ws || recording.ws === this.ws);
     this.bar.classList.toggle('bw-recording', !!rec);
     if (!this.native) setHidden(this.recordBtn, true);
     this.recordBtn.disabled = !this.native || (!rec && !item && !M.isWebUrl(t?.url)) || stopping || !!item?.delivering || !!item?.reviewing;
@@ -2359,6 +2363,7 @@ function onTabs(ev) {
 function onHost(ev) {
   if (!ev?.host || (ev.ws && ev.ws !== workspace)) return false;
   host = ev.host;
+  tabsSig = null;
   if (!host.available) { histories.clear(); closeHistoryPopover(); }
   snapshots.set(workspace, { ...(snapshots.get(workspace) || {}), host });
   renderAll();
@@ -2508,7 +2513,13 @@ function onPick(ev) {
 function onDemo(ev) {
   const hostID = ev.hostID || workspaceHost || activeHostID();
   const onHost = hostID === (workspaceHost || activeHostID());
+  const curWs = typeof workspace !== 'undefined' ? workspace : app.wsId;
   if (ev.active) {
+    if (!onHost || !curWs || (ev.ws && ev.ws !== curWs)) {
+      if (ev.error && onHost) toast(ev.error, 'warn');
+      else if (typeof nativeAction === 'function') nativeAction({ type: 'browser', hostID, op: 'record', ws: ev.ws, tab: ev.tab, on: false });
+      return;
+    }
     if (!recording || recording.tab !== ev.tab || recording.hostID !== hostID) {
       const pane = findPane(p => p.st.tab === ev.tab && p.ws === ev.ws && p.frame().visible) || findPane(p => p.st.tab === ev.tab && p.ws === ev.ws);
       recording = { hostID, tab: ev.tab, ws: ev.ws, pane: pane?.key, count: 0, target: pickTarget(tabById(ev.tab)), title: tabById(ev.tab)?.title || '', steps: [], deleted: new Set() };
@@ -2521,7 +2532,7 @@ function onDemo(ev) {
     }
     liveSteps?.paint();
   } else {
-    const sameRec = recording && (!recording.hostID || recording.hostID === hostID) && (!ev.tab || recording.tab === ev.tab);
+    const sameRec = recording && (!recording.hostID || recording.hostID === hostID) && (!ev.ws || !recording.ws || recording.ws === ev.ws) && (!ev.tab || recording.tab === ev.tab);
     const stopKey = `${hostID}\0${ev.ws || ''}\0${ev.tab || ''}`;
     const stashed = !sameRec && typeof stoppingDemos !== 'undefined' ? stoppingDemos.get(stopKey) : null;
     if (stashed) stoppingDemos.delete(stopKey);
@@ -3399,12 +3410,8 @@ function onBrowserState(s) {
 function syncWorkspace() {
   if (workspace === app.wsId && workspaceHost === activeHostID()) return;
   if (typeof liveSteps !== 'undefined') liveSteps?.close();
-  if (workspaceHost && workspaceHost !== activeHostID()) {
-    if (typeof detachRecording === 'function') detachRecording(workspaceHost);
-    else stopRecording();
-  } else {
-    stopRecording();
-  }
+  if (typeof detachRecording === 'function') detachRecording(workspaceHost);
+  else stopRecording();
   resetBrowserControl();
   sock?.close(); sock = null;
   histories.clear(); zooms.clear(); actionCues.clear(); closeHistoryPopover();

@@ -555,3 +555,122 @@ func TestNewHistoryTurn(t *testing.T) {
 		t.Fatal("tool activity discarded the warm history snapshot")
 	}
 }
+
+func TestSessionVaultAndCleanupPlanTaskScopeFollowsTaskGrouping(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	fakeAgent(t, e)
+	a, b := e.repos()
+	wa := filepath.Join(e.home, "repos", "a", "worktrees", "sd-trace-a")
+	wb := filepath.Join(e.home, "wts", "sd-trace-b")
+	wc := filepath.Join(e.home, "wts", "old-task")
+	git(t, a, "worktree", "add", "-q", "-b", "trace/sd", wa)
+	git(t, b, "worktree", "add", "-q", "-b", "trace/sd", wb)
+	git(t, a, "worktree", "add", "-q", "-b", "feat/old", wc)
+
+	var v wsView
+	e.createProject("task-vault", []string{a, b}, &v)
+	e.s.StartLinkedWorktrees()
+
+	hasTaskRoots := func(name string, want ...string) bool {
+		sort.Strings(want)
+		for _, task := range e.wsRoots(v.ID).Tasks {
+			if task.Name != name {
+				continue
+			}
+			got := append([]string(nil), task.Roots...)
+			sort.Strings(got)
+			if len(got) != len(want) {
+				return false
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	eventually(t, "linked worktree task groups", func() bool {
+		return hasTaskRoots("sd", wa, wb) && hasTaskRoots("old-task", wc)
+	})
+
+	// Manually reassign wc from its directory task name ("old-task") to "reassigned-task".
+	if _, err := e.s.WS.SetTaskOf(v.ID, wc, "reassigned-task"); err != nil {
+		t.Fatalf("SetTaskOf: %v", err)
+	}
+	if !hasTaskRoots("reassigned-task", wc) {
+		t.Fatalf("reassigned-task missing wc after SetTaskOf: %+v", e.wsRoots(v.ID).Tasks)
+	}
+
+	writeClaudeSession(t, e.home, wa, "sess-branch-a", "branch prompt a", "Branch A")
+	writeClaudeSession(t, e.home, wb, "sess-branch-b", "branch prompt b", "Branch B")
+	writeClaudeSession(t, e.home, wc, "sess-reassigned", "reassigned prompt", "Reassigned")
+	if err := e.s.sessions.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	vaultIDs := func(task string) []string {
+		t.Helper()
+		var resp struct {
+			Sessions []vaultRow `json:"sessions"`
+			Total    int        `json:"total"`
+		}
+		e.api("GET", "/api/sessions/vault?ws="+url.QueryEscape(v.ID)+"&task="+url.QueryEscape(task), nil, &resp)
+		ids := make([]string, 0, len(resp.Sessions))
+		for _, row := range resp.Sessions {
+			ids = append(ids, row.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	cleanupIDs := func(task string) []string {
+		t.Helper()
+		var plan sessionCleanupPlanView
+		e.api("POST", "/api/sessions/cleanup-plans?ws="+url.QueryEscape(v.ID)+"&task="+url.QueryEscape(task)+"&hideEmpty=0", nil, &plan)
+		ids := make([]string, 0, len(plan.Entries))
+		for _, entry := range plan.Entries {
+			ids = append(ids, entry.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	equalStrings := func(got, want []string) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Branch-linked cross-repo task group ("sd") includes both wa and wb.
+	if got := vaultIDs("sd"); !equalStrings(got, []string{"sess-branch-a", "sess-branch-b"}) {
+		t.Fatalf("vault task=sd = %v, want [sess-branch-a sess-branch-b]", got)
+	}
+	if got := cleanupIDs("sd"); !equalStrings(got, []string{"sess-branch-a", "sess-branch-b"}) {
+		t.Fatalf("cleanup-plan task=sd = %v, want [sess-branch-a sess-branch-b]", got)
+	}
+
+	// Reassigned worktree appears under its new task and NOT under its old directory name.
+	if got := vaultIDs("reassigned-task"); !equalStrings(got, []string{"sess-reassigned"}) {
+		t.Fatalf("vault task=reassigned-task = %v, want [sess-reassigned]", got)
+	}
+	if got := cleanupIDs("reassigned-task"); !equalStrings(got, []string{"sess-reassigned"}) {
+		t.Fatalf("cleanup-plan task=reassigned-task = %v, want [sess-reassigned]", got)
+	}
+	if got := vaultIDs("old-task"); len(got) != 0 {
+		t.Fatalf("vault task=old-task = %v, want empty after reassignment", got)
+	}
+	if got := cleanupIDs("old-task"); len(got) != 0 {
+		t.Fatalf("cleanup-plan task=old-task = %v, want empty after reassignment", got)
+	}
+}

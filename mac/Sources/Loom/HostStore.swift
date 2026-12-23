@@ -7,6 +7,7 @@ final class HostStore: ObservableObject {
     static let shared = HostStore()
     private let archive = HostArchive(defaults: .standard)
     private let layouts = HostLayoutStore()
+    private let pageStates = HostPageStateStore()
 
     /// Every saved host's tunnel ports are the authority no channel may reach
     /// or take (BG107-01), whether or not that host is connected.
@@ -183,6 +184,7 @@ final class HostStore: ObservableObject {
         MacCapCenter.shared.forget(id)
         attempt("Mac 能力审计日志") { try MacCapCenter.shared.audit.remove(host: id.uuidString) }
         attempt("布局文件") { try HostLayoutWriter.delete(hostID: id, from: layouts) }
+        attempt("页面状态副本") { try HostLayoutWriter.deletePageState(hostID: id, from: pageStates) }
         attempt("页面挂起记录") { try PageHangStore().delete(hostID: id) }
         attempt("域名清理记录") {
             try DomainCleanupJournal(file: DomainCleanupJournal.file(host: id)).delete()

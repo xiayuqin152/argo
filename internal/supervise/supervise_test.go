@@ -1801,3 +1801,92 @@ func TestRecordRolledBackPreservesUnreadableHistory(t *testing.T) {
 		t.Fatalf("history changed: %q, %v", got, err)
 	}
 }
+
+func TestRunWatchPTYDContextCancelsAndDrainsBeforeLogClose(t *testing.T) {
+	ptydProc, _ := sleeper(t)
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	logPath := filepath.Join(dir, "loomd.log")
+	logWriter, err := logrotate.Open(logPath, logrotate.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logWriter.Close() })
+
+	var pingCalls atomic.Int32
+	pingBlocked := make(chan struct{})
+	var pingExited atomic.Bool
+
+	f := newFixture(t, "ok")
+	f.state = stateDir
+	f.o.StateDir = stateDir
+	f.o.Log = logWriter
+	f.o.PTYDEvery = 5 * time.Millisecond
+	f.o.PTYDPing = nil
+	f.o.PTYDPingContext = func(ctx context.Context) (int, error) {
+		n := pingCalls.Add(1)
+		if n == 1 {
+			// Record a live PID first so any unguarded post-cancel error would
+			// attempt to log/record a ptyd timeout or exit event.
+			return ptydProc.Pid, nil
+		}
+		if n == 2 {
+			close(pingBlocked)
+		}
+		<-ctx.Done()
+		pingExited.Store(true)
+		return 0, ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(ctx, f.o)
+	}()
+
+	select {
+	case <-pingBlocked:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("watchPTYD did not enter blocking PTYDPingContext")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not exit promptly after context cancel")
+	}
+
+	// watchPTYD must have already exited before Run returned.
+	if !pingExited.Load() {
+		t.Fatal("Run returned before watchPTYD goroutine exited (goroutine leak)")
+	}
+
+	// Immediately closing o.Log (as cmd/loomd/supervise.go defer log.Close() does)
+	// must not race with any stray watchPTYD write or emit KindLogError / KindPTYDExit.
+	if err := logWriter.Close(); err != nil {
+		t.Fatalf("log close: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	events, err := ReadEvents(stateDir, 50)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadEvents: %v", err)
+	}
+	for _, ev := range events {
+		if ev.Kind == KindLogError || ev.Kind == KindPTYDExit {
+			t.Fatalf("unexpected post-shutdown event: %+v", ev)
+		}
+	}
+	if logBytes, err := os.ReadFile(logPath); err == nil {
+		text := string(logBytes)
+		if strings.Contains(text, "暂未响应") || strings.Contains(text, "已退出") {
+			t.Fatalf("unexpected watchPTYD shutdown log line:\n%s", text)
+		}
+	}
+}

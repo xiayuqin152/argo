@@ -63,7 +63,7 @@ struct RegularFileStat: Equatable {
 /// is told through `hostLayoutStatus`). A file that does not parse is moved
 /// aside to `<file>.corrupt-<time>` before anything replaces it. One unusable
 /// workspace record in a stored file is skipped, not the whole layout.
-public final class HostLayoutStore {
+public final class HostLayoutStore: @unchecked Sendable {
     public static let version = 1
     /// N → N+1, pure. None yet: version 1 is the first shell format.
     static let steps: [Int: ([String: Any]) -> [String: Any]?] = [:]
@@ -75,8 +75,10 @@ public final class HostLayoutStore {
     public let directory: URL
     private let manager: FileManager
     private let diagnostics: ShellDiagnostics
+    private let lock = NSLock()
     /// Full file reads performed by `read` (tests inspect this to verify lstat-validated writes skip re-reads).
-    private(set) var diskReads = 0
+    private var _diskReads = 0
+    var diskReads: Int { lock.withLock { _diskReads } }
 
     public init(directory: URL? = nil, fileManager: FileManager = .default, diagnostics: ShellDiagnostics = .shared) {
         self.manager = fileManager
@@ -96,13 +98,18 @@ public final class HostLayoutStore {
 
     /// The stored file at the current version (steps applied), or why there is none.
     func read(_ hostID: UUID) -> (FileState, [String: Any]?) {
+        lock.withLock { readUnlocked(hostID) }
+    }
+
+    /// Caller must hold `lock`.
+    private func readUnlocked(_ hostID: UUID) -> (FileState, [String: Any]?) {
         let url = fileURL(hostID)
         guard manager.fileExists(atPath: url.path) else { return (.absent, nil) }
-        diskReads += 1
+        _diskReads += 1
         guard let data = try? Data(contentsOf: url) else { return (.unreadable, nil) }
         guard let object = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? [String: Any],
               let version = HostLayoutSanitizer.int(object["version"]), version >= 1 else {
-            return quarantine(url) ? (.absent, nil) : (.unreadable, nil)
+            return quarantineUnlocked(url) ? (.absent, nil) : (.unreadable, nil)
         }
         if version > Self.version { return (.newer, nil) }
         var doc = object
@@ -116,7 +123,7 @@ public final class HostLayoutStore {
         return (.current, doc)
     }
 
-    private func quarantine(_ url: URL) -> Bool {
+    private func quarantineUnlocked(_ url: URL) -> Bool {
         let aside = url.deletingLastPathComponent()
             .appendingPathComponent(url.lastPathComponent + ".corrupt-\(Int(Date().timeIntervalSince1970))")
         do { try manager.moveItem(at: url, to: aside) } catch { return false }
@@ -125,12 +132,18 @@ public final class HostLayoutStore {
         return true
     }
 
-    public func fileState(hostID: UUID) -> FileState { read(hostID).0 }
+    public func fileState(hostID: UUID) -> FileState {
+        lock.withLock { readUnlocked(hostID).0 }
+    }
 
     /// The last valid record for this host, or nil before the first save (and
     /// for a newer or unreadable file).
     public func record(hostID: UUID) -> [String: Any]? {
-        guard case (.current, let doc?) = read(hostID) else { return nil }
+        lock.withLock { recordUnlocked(hostID: hostID) }
+    }
+
+    private func recordUnlocked(hostID: UUID) -> [String: Any]? {
+        guard case (.current, let doc?) = readUnlocked(hostID) else { return nil }
         return HostLayoutSanitizer.snapshot(doc, hostID: hostID.uuidString.lowercased(), lenient: true)
     }
 
@@ -140,7 +153,7 @@ public final class HostLayoutStore {
     @discardableResult
     public func save(hostID: UUID, snapshot: [String: Any]) -> Bool {
         guard let clean = HostLayoutSanitizer.snapshot(snapshot, hostID: hostID.uuidString.lowercased()) else { return false }
-        return write(clean, hostID: hostID)
+        return lock.withLock { writeUnlocked(clean, hostID: hostID) }
     }
 
     /// Persist a snapshot the sanitizer has already accepted (or merged).
@@ -149,6 +162,10 @@ public final class HostLayoutStore {
     /// already verified the file as `.current` on a serial queue, a matching
     /// `lstat` avoids re-reading and re-parsing the full file from disk.
     func write(_ clean: [String: Any], hostID: UUID, validatedStat: RegularFileStat? = nil) -> Bool {
+        lock.withLock { writeUnlocked(clean, hostID: hostID, validatedStat: validatedStat) }
+    }
+
+    private func writeUnlocked(_ clean: [String: Any], hostID: UUID, validatedStat: RegularFileStat? = nil) -> Bool {
         // A newer or unreadable file is never replaced.
         let url = fileURL(hostID)
         let statMatches: Bool
@@ -158,7 +175,7 @@ public final class HostLayoutStore {
             statMatches = false
         }
         if !statMatches {
-            let state = read(hostID).0
+            let state = readUnlocked(hostID).0
             guard state == .absent || state == .current else { return false }
         }
         guard let data = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]),
@@ -177,18 +194,20 @@ public final class HostLayoutStore {
     /// Forgets this host's saved layout. A missing file is already the desired
     /// state; every other error is returned so the caller can tell the user.
     public func delete(hostID: UUID) throws {
-        do {
-            try manager.removeItem(at: fileURL(hostID))
-        } catch let error as NSError where error.domain == NSCocoaErrorDomain
-            && error.code == NSFileNoSuchFileError {
-            return
+        try lock.withLock {
+            do {
+                try manager.removeItem(at: fileURL(hostID))
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain
+                && error.code == NSFileNoSuchFileError {
+                return
+            }
         }
     }
 
     /// JSON for the document-start bootstrap. `null` means there is no record
     /// yet (a first upgrade), so the page keeps its existing localStorage.
     public func bootstrapJSON(hostID: UUID) -> String {
-        guard let record = record(hostID: hostID),
+        guard let record = lock.withLock({ recordUnlocked(hostID: hostID) }),
               let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else {
             return "null"
         }
@@ -208,10 +227,14 @@ public final class HostLayoutStore {
     /// Reads each unique host's layout file once to collect both its file state
     /// and sanitized bootstrap JSON for the document-start script.
     public func bootstrapBundle(hostIDs: [UUID]) -> BootstrapBundle {
+        lock.withLock { bootstrapBundleUnlocked(hostIDs: hostIDs) }
+    }
+
+    private func bootstrapBundleUnlocked(hostIDs: [UUID]) -> BootstrapBundle {
         var layouts: [UUID: String] = [:]
         var states: [UUID: FileState] = [:]
         for id in hostIDs where states[id] == nil {
-            let (state, doc) = read(id)
+            let (state, doc) = readUnlocked(id)
             states[id] = state
             if state == .current, let doc,
                let clean = HostLayoutSanitizer.snapshot(doc, hostID: id.uuidString.lowercased(), lenient: true),

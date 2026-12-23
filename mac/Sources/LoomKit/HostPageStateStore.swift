@@ -53,7 +53,7 @@ public enum PageStateKeys {
 /// moved aside to `<file>.corrupt-<time>` (bytes kept) and noted in 性能诊断;
 /// if even that fails the store stays read-only. Entries this version does not
 /// understand are kept verbatim when another key is written.
-public final class HostPageStateStore {
+public final class HostPageStateStore: @unchecked Sendable {
     public static let version = 1
     /// N → N+1, pure. None yet: version 1 is the first.
     static let steps: [Int: ([String: Any]) -> [String: Any]?] = [:]
@@ -149,6 +149,27 @@ public final class HostPageStateStore {
     public func state(hostID: UUID) -> State {
         lock.lock(); defer { lock.unlock() }
         return load(hostID).0
+    }
+
+    /// Evicts any cached page-state document for `hostID`.
+    public func forgetCache(hostID: UUID) {
+        lock.withLock {
+            cache[hostID] = nil
+        }
+    }
+
+    /// Forgets this host's saved page state. A missing file is already the desired
+    /// state; every other error is returned so the caller can tell the user.
+    public func delete(hostID: UUID) throws {
+        try lock.withLock {
+            cache[hostID] = nil
+            do {
+                try manager.removeItem(at: fileURL(hostID))
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain
+                && error.code == NSFileNoSuchFileError {
+                return
+            }
+        }
     }
 
     /// The usable entries, each checked on its own.

@@ -142,18 +142,39 @@ public final class HostLayoutWriter: @unchecked Sendable {
     }
 
     /// Retires queued writes for `hostID`, clears its draft, cache and failure
-    /// state on `queue`, and removes its layout file on `queue` after any
-    /// in-flight batch completes so `Layouts/<hostID>.json` cannot resurrect.
+    /// state on `queue`, and removes its layout and page-state files on `queue`
+    /// after any in-flight batch completes so deleted files cannot resurrect.
     public func delete(hostID: UUID) throws {
         forget(hostID: hostID)
         try queue.sync {
-            try store.delete(hostID: hostID)
+            var firstError: Error?
+            do {
+                try store.delete(hostID: hostID)
+            } catch {
+                firstError = error
+            }
+            if let pageStates {
+                do {
+                    try pageStates.delete(hostID: hostID)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+            }
+            if let firstError { throw firstError }
         }
     }
 
     /// Serializes `HostLayoutStore.delete(hostID:)` onto the process-wide
     /// layout writer queue so host deletion cannot race an in-flight drain.
     public static func delete(hostID: UUID, from store: HostLayoutStore, queue: DispatchQueue = HostLayoutWriter.queue) throws {
+        try queue.sync {
+            try store.delete(hostID: hostID)
+        }
+    }
+
+    /// Serializes `HostPageStateStore.delete(hostID:)` onto the process-wide
+    /// layout writer queue so host deletion cannot race an in-flight drain.
+    public static func deletePageState(hostID: UUID, from store: HostPageStateStore, queue: DispatchQueue = HostLayoutWriter.queue) throws {
         try queue.sync {
             try store.delete(hostID: hostID)
         }
@@ -246,6 +267,7 @@ public final class HostLayoutWriter: @unchecked Sendable {
                 pageWrites[host] = nil
                 cached[host] = nil
                 failures[host] = nil
+                pageStates?.forgetCache(hostID: host)
             case .barrier(let completion):
                 flush()
                 let ok = failures.isEmpty

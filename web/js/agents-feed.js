@@ -37,9 +37,9 @@ export function agentEventsFeed(h) {
       if (!m || typeof m.ws !== 'string' || !known.has(m.ws)) return;
       if (m.terminalState) h.onTerminalState?.(m);
       else if (m.wakes) h.onWakes?.(m);
-      else if (m.launch) h.onLaunch(m);
-      else if (m.run) h.onEvent(m);
-      else if (m.terminal) h.onRename(m);
+      else if (m.launch) h.onLaunch?.(m);
+      else if (m.run) h.onEvent?.(m);
+      else if (m.terminal) h.onRename?.(m);
     },
   });
   return {

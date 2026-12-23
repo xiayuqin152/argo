@@ -31,22 +31,23 @@ const (
 )
 
 type trustObserver struct {
-	done    atomic.Bool // fast-path once finished or closed: avoids acquiring mu in readLoop
-	mu      sync.Mutex
-	slot    *screenEmuSlot
-	emu     *termvt.Emulator
-	term    *terminal
-	path    string
-	run     string
-	cols    int
-	rows    int
-	phase   trustPhase
-	reason  string
-	feedEnd int64 // outputEnd of the last chunk actually fed into emu
-	seenAt  time.Time
-	closed  bool
-	timer   *time.Timer // startup/focus/composer lifecycle
-	refusal *time.Timer // native TrustDialog refusal window
+	done     atomic.Bool // fast-path once finished or closed: avoids acquiring mu in readLoop
+	mu       sync.Mutex
+	slot     *screenEmuSlot
+	emu      *termvt.Emulator
+	term     *terminal
+	path     string
+	run      string
+	cols     int
+	rows     int
+	phase    trustPhase
+	reason   string
+	feedEnd  int64 // outputEnd of the last chunk actually fed into emu
+	seenAt   time.Time
+	closed   bool
+	timer    *time.Timer // startup/focus/composer lifecycle
+	timerGen uint64      // generation of the active lifecycle timer
+	refusal  *time.Timer // native TrustDialog refusal window
 }
 
 func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd string, cols, rows int) (*trustObserver, error) {
@@ -84,12 +85,29 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 	// ~4.5 MiB emulator per launch.
 	slot := acquireScreenEmulator(cols, rows)
 	tr := &trustObserver{slot: slot, emu: slot.emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1}
-	tr.timer = time.AfterFunc(trustStartupWindow, tr.timeout)
+	tr.mu.Lock()
+	tr.armLocked(trustStartupWindow)
+	tr.mu.Unlock()
 	return tr, nil
 }
 
 func (t *trustObserver) timeout() {
 	t.mu.Lock()
+	t.timeoutLocked()
+}
+
+func (t *trustObserver) timeoutGen(gen uint64) {
+	t.mu.Lock()
+	if t.closed || t.timerGen != gen {
+		t.mu.Unlock()
+		return
+	}
+	t.timeoutLocked()
+}
+
+// timeoutLocked finishes the observer on lifecycle timeout; caller holds t.mu
+// and timeoutLocked releases it before returning the emulator slot to the pool.
+func (t *trustObserver) timeoutLocked() {
 	if t.closed {
 		t.mu.Unlock()
 		return
@@ -113,7 +131,11 @@ func (t *trustObserver) armLocked(d time.Duration) {
 	if t.timer != nil {
 		t.timer.Stop()
 	}
-	t.timer = time.AfterFunc(d, t.timeout)
+	t.timerGen++
+	gen := t.timerGen
+	t.timer = time.AfterFunc(d, func() {
+		t.timeoutGen(gen)
+	})
 }
 
 // native TrustDialog refuses input for 150ms after it opens. The dialog is
@@ -166,11 +188,14 @@ func (t *trustObserver) resizeLocked(cols, rows int) *screenEmuSlot {
 }
 
 func (t *trustObserver) stopTimersLocked() {
+	t.timerGen++
 	if t.timer != nil {
 		t.timer.Stop()
+		t.timer = nil
 	}
 	if t.refusal != nil {
 		t.refusal.Stop()
+		t.refusal = nil
 	}
 }
 

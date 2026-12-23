@@ -48,11 +48,17 @@ export const markSeen = (list, opts) => {
     say: toast,
     kept: { set: (run, at, a) => kept.bound(a?.hostID || hostID).set(run, at) },
     onMarked: (items) => {
-      bus.emit('seen-marked', { items: items.map((x) => ({ ...x, hostID: x.hostID || hostID })) });
+      const stamped = items.map((x) => ({ ...x, hostID: x.hostID || hostID }));
+      for (const x of stamped) kept.bound(x.hostID).delete(x.run);
+      bus.emit('seen-marked', { items: stamped });
     },
     onUndo: (restored) => {
-      const hostIDs = [...new Set(restored.map((a) => a?.hostID || hostID))];
-      bus.emit('seen-undone', { hostIDs });
+      const items = restored.map((a) => {
+        const targetHost = a?.hostID || hostID;
+        return { run: a?.run, hostID: targetHost, at: kept.bound(targetHost).get(a?.run) ?? a?.stateStartedAt };
+      });
+      const hostIDs = [...new Set(items.map((x) => x.hostID))];
+      bus.emit('seen-undone', { hostIDs, items });
     },
     match: opts?.match,
   });

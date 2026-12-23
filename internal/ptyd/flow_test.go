@@ -13,10 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"loom/internal/herdrcore"
+	"loom/internal/procid"
 	"loom/internal/testisolate"
 )
 
@@ -744,6 +747,262 @@ func TestPauseTimerSyncOutputPausedLinearized(t *testing.T) {
 			if paused || timer != nil || (len(events) > 0 && events[len(events)-1]) {
 				t.Fatalf("iter %d left PTY paused after concurrent attach: paused=%v timer=%v events=%v", i, paused, timer, events)
 			}
+		}
+	})
+}
+
+type hangupPauseSession struct {
+	pauseRecordSession
+	exitCh    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *hangupPauseSession) Read([]byte) (int, error) {
+	<-s.exitCh
+	return 0, io.EOF
+}
+
+func (s *hangupPauseSession) Wait() int {
+	<-s.exitCh
+	return 0
+}
+
+func (s *hangupPauseSession) Hangup(int, <-chan struct{}, <-chan struct{}) <-chan struct{} {
+	s.closeOnce.Do(func() { close(s.exitCh) })
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (s *hangupPauseSession) Close() error {
+	s.closeOnce.Do(func() { close(s.exitCh) })
+	return nil
+}
+
+func TestHangupWakesFlowPausedHCSessionTerminal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hcSession wakes readLoop and finishes remove promptly", func(t *testing.T) {
+		t.Parallel()
+
+		child := exec.Command("/bin/sh", "-c", "exec sleep 60")
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if child.Process != nil {
+				_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+			}
+		})
+
+		pid := child.Process.Pid
+		ht := herdrcore.Terminal{
+			Address:   "t-flow-kill",
+			PID:       &pid,
+			State:     "live",
+			CreatedMs: 99,
+			Cols:      80,
+			Rows:      24,
+			Labels:    buildHCLabels("inst-flow", sessionStartSpec{ID: "t-flow-kill"}),
+		}
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: ht}),
+			"terminal.get":    hcReply(ht),
+			"terminal.read":   hcReply(herdrcore.ReadResult{}),
+			"terminal.kill":   hcReply(ht),
+			"terminal.rm":     hcReply(herdrcore.RemoveResult{Removed: ht.Address}),
+			"doc.get":         hcReply(herdrcore.DocGetResult{}),
+			"doc.set":         hcReply(herdrcore.DocSetResult{Version: 1}),
+		}.peer(t)
+		peer.peers = make(chan net.Conn, 4)
+
+		b, _ := newHCPipeBackend(t, peer.dial(t))
+		t.Cleanup(b.CloseDetach)
+		s, err := b.attachSession(t.Context(), b.fc, &ht, 80, 24, hcResume, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		conn := peer.nextPeer(t)
+
+		term := newTestTerminal(nil, Info{
+			ID:       "t-flow-kill",
+			Alive:    true,
+			External: false,
+			PID:      pid,
+			Cols:     80,
+			Rows:     24,
+		}, ReplaySize)
+		term.sess = s
+		term.shellStart = procid.Start(pid)
+		term.readDone = make(chan struct{})
+		term.exited = make(chan struct{})
+		term.killDone = make(chan struct{})
+		s.BindTerminal(term)
+
+		removedCh := make(chan Event, 8)
+		srv := &Server{
+			terms: map[string]*terminal{term.meta.ID: term},
+			subs:  map[chan Event]net.Conn{removedCh: nil},
+		}
+		term.server = srv
+
+		// When SIGHUP ends the child, herdr-core delivers FrameClose on channel 1.
+		childErrCh := make(chan error, 1)
+		go func() {
+			err := child.Wait()
+			sendTestHC(t, conn, 1, herdrcore.FrameClose, `{"exit_code":129}`)
+			childErrCh <- err
+		}()
+
+		// Attach a blocked flow client so readLoop pauses output and parks in waitReaders().
+		blockedClient := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term.clients[blockedClient] = struct{}{}
+
+		go term.readLoop()
+		go term.waitLoop()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			term.mu.Lock()
+			waiting := term.readerWaiting
+			term.mu.Unlock()
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			s.pauseMu.Lock()
+			hcPaused := s.outputPaused
+			s.pauseMu.Unlock()
+			if waiting && term.outputPaused.Load() && timer != nil && hcPaused {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("readLoop did not park paused: waiting=%v termPaused=%v timer=%v hcPaused=%v",
+					waiting, term.outputPaused.Load(), timer != nil, hcPaused)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		killAt := time.Now()
+		if err := srv.remove(term); err != nil {
+			t.Fatalf("srv.remove: %v", err)
+		}
+
+		gotRemoved := false
+		waitDeadline := time.After(500 * time.Millisecond)
+		for !gotRemoved {
+			select {
+			case ev := <-removedCh:
+				if ev.Type == "removed" && ev.ID == term.meta.ID {
+					gotRemoved = true
+				}
+			case <-waitDeadline:
+				t.Fatalf("flow-paused hcSession remove stalled past 500ms (elapsed=%v)", time.Since(killAt))
+			}
+		}
+		if elapsed := time.Since(killAt); elapsed >= 500*time.Millisecond {
+			t.Fatalf("remove elapsed = %v, want < 500ms", elapsed)
+		}
+
+		select {
+		case <-term.readDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("readLoop did not exit promptly after hangup")
+		}
+
+		term.pauseMu.Lock()
+		timerAfter := term.pauseTimer
+		term.pauseMu.Unlock()
+		s.pauseMu.Lock()
+		hcPausedAfter := s.outputPaused
+		s.pauseMu.Unlock()
+		if term.outputPaused.Load() || timerAfter != nil || hcPausedAfter {
+			t.Fatalf("pause state not cleared after hangup: termPaused=%v timer=%v hcPaused=%v",
+				term.outputPaused.Load(), timerAfter != nil, hcPausedAfter)
+		}
+
+		if err := <-childErrCh; err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
+					t.Fatalf("child required SIGKILL instead of clean SIGHUP: %v", err)
+				}
+			}
+		}
+	})
+
+	t.Run("pauseRecordSession records clean [true false] on hangup", func(t *testing.T) {
+		t.Parallel()
+
+		sess := &hangupPauseSession{exitCh: make(chan struct{})}
+		term := newTestTerminal(nil, Info{ID: "t-flow-rec", Alive: true, Cols: 80, Rows: 24}, ReplaySize)
+		term.sess = sess
+		term.readDone = make(chan struct{})
+		term.exited = make(chan struct{})
+		term.killDone = make(chan struct{})
+
+		removedCh := make(chan Event, 8)
+		srv := &Server{
+			terms: map[string]*terminal{term.meta.ID: term},
+			subs:  map[chan Event]net.Conn{removedCh: nil},
+		}
+		term.server = srv
+
+		blockedClient := &client{flow: true, blocked: true, unacked: flowHigh, notify: make(chan struct{}, 1)}
+		term.clients[blockedClient] = struct{}{}
+
+		go term.readLoop()
+		go term.waitLoop()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			term.mu.Lock()
+			waiting := term.readerWaiting
+			term.mu.Unlock()
+			term.pauseMu.Lock()
+			timer := term.pauseTimer
+			term.pauseMu.Unlock()
+			if waiting && term.outputPaused.Load() && timer != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("readLoop did not park paused: waiting=%v paused=%v timer=%v",
+					waiting, term.outputPaused.Load(), timer != nil)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		killAt := time.Now()
+		if err := srv.remove(term); err != nil {
+			t.Fatalf("srv.remove: %v", err)
+		}
+
+		gotRemoved := false
+		waitDeadline := time.After(500 * time.Millisecond)
+		for !gotRemoved {
+			select {
+			case ev := <-removedCh:
+				if ev.Type == "removed" && ev.ID == term.meta.ID {
+					gotRemoved = true
+				}
+			case <-waitDeadline:
+				t.Fatalf("flow-paused remove stalled past 500ms (elapsed=%v)", time.Since(killAt))
+			}
+		}
+		select {
+		case <-term.readDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("readLoop did not finish after hangup")
+		}
+
+		term.pauseMu.Lock()
+		timerAfter := term.pauseTimer
+		term.pauseMu.Unlock()
+		if term.outputPaused.Load() || timerAfter != nil {
+			t.Fatalf("pause state not cleared: paused=%v timer=%v", term.outputPaused.Load(), timerAfter != nil)
+		}
+		if got := sess.snapshot(); len(got) != 2 || !got[0] || got[1] {
+			t.Fatalf("SetOutputPaused sequence = %v, want [true false]", got)
 		}
 	})
 }

@@ -222,12 +222,12 @@ export class RichMarkdownEditor {
   async inlineMath() {
     const value = await promptDialog('行内数学', { value: 'x^2', code: true });
     if (this.isDead()) return;
-    if (value) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('inline_math', { value }))); this.view.focus(); }
+    if (value) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('inline_math', { value }), false)); this.view.focus(); }
   }
   async image() {
     const src = await promptDialog('图片路径或 URL', { placeholder: 'images/diagram.png', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的图片 URL' });
     if (this.isDead()) return;
-    if (src) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('image', { src, alt: src.split('/').at(-1) }))); this.view.focus(); }
+    if (src) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('image', { src, alt: src.split('/').at(-1) }), false)); this.view.focus(); }
   }
   async link() {
     const href = await promptDialog('链接地址', { placeholder: 'docs/guide.md 或 https://…', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的链接 URL' });

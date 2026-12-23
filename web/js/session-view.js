@@ -145,7 +145,7 @@ class SessionPane {
     // failure leaves the flag clear, so an offline error never becomes polling.
     if (!this.session) { await this.load(null); return; }
     if (this.newer) return;
-    await this.more('after');
+    await this.more('after', { quiet: true });
   }
 
   hostClientApi() { return typeof apiFor === 'function' ? apiFor(this.answerHostID) : api; }
@@ -257,15 +257,17 @@ class SessionPane {
 
   // more adds the page before start (scroll up) or after end, keeping what
   // is on screen where it is.
-  async more(dir) {
+  async more(dir, { quiet = false } = {}) {
     if (this.loading || this.disposed) return;
     const seq = this.seq;
     const cursor = dir === 'before' ? this.start : this.end;
     let continuePaging = false;
     this.loading = true;
     const edge = dir === 'before' ? this.topEl : this.bottomEl;
-    edge.hidden = false;
-    edge.textContent = dir === 'before' ? '正在加载更早的内容…' : '正在加载后面的内容…';
+    if (!quiet) {
+      edge.hidden = false;
+      edge.textContent = dir === 'before' ? '正在加载更早的内容…' : '正在加载后面的内容…';
+    }
     try {
       const page = await this.hostClientApi().sessionTranscript(this.sid, this.query(dir === 'before' ? { before: this.start } : { after: this.end }));
       if (this.disposed || seq !== this.seq) return;
@@ -285,7 +287,17 @@ class SessionPane {
         for (const p of this.pages) for (const id of p.relayIds || []) kept.add(id);
         for (const id of dropped.relayIds) if (!kept.has(id)) this.relayIds.delete(id);
       };
-      if (dir === 'before') {
+      if (!nodes.length) {
+        if (dir === 'before') {
+          this.start = page.start;
+          this.older = page.older;
+          if (this.pages.length && page.start < this.pages[0].start) this.pages[0].start = page.start;
+        } else {
+          this.end = page.end;
+          this.newer = page.newer;
+          if (this.pages.length && page.end > this.pages[this.pages.length - 1].end) this.pages[this.pages.length - 1].end = page.end;
+        }
+      } else if (dir === 'before') {
         const from = this.body.scrollHeight - this.body.scrollTop;
         this.listEl.prepend(...nodes);
         this.pages.unshift({ start: page.start, end: page.end, nodes, relayIds: pageRelayIds });

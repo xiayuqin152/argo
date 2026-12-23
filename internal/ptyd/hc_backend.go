@@ -1815,6 +1815,34 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 
 const hcMaxRetainedReadBufCap = 64 << 10
 
+type hcQueuedEvent struct {
+	att *herdrcore.Attachment
+	ev  herdrcore.AttachEvent
+}
+
+var hcCanceledCtx = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
+func drainLeadingResizes(att *herdrcore.Attachment) (resizes [][2]int, peeked herdrcore.AttachEvent, hasPeeked bool) {
+	for att.HasQueued() {
+		ev, err := att.NextWithManualCredit(hcCanceledCtx)
+		if err != nil {
+			return resizes, herdrcore.AttachEvent{}, false
+		}
+		if ev.Kind == herdrcore.FrameResize {
+			if ev.Cols >= 2 && ev.Rows >= 1 {
+				resizes = append(resizes, [2]int{int(ev.Cols), int(ev.Rows)})
+			}
+			continue
+		}
+		return resizes, ev, true
+	}
+	return resizes, herdrcore.AttachEvent{}, false
+}
+
 type hcSession struct {
 	backend       *hcBackend
 	fc            *herdrcore.FramedClient
@@ -1833,9 +1861,16 @@ type hcSession struct {
 	reattachMu writeLock
 	display    *herdrcore.Display // guarded by reattachMu after the initial attach
 
+	// extResizeMu serializes external FrameResize application (s.extResizeGen +
+	// t.applyExternalResize) against hcSession.Resize generation sampling and
+	// post-write commit. Lock order: reattachMu -> extResizeMu -> pauseMu -> attMu;
+	// extResizeMu -> tr.mu -> t.mu (never held across network I/O).
+	extResizeMu sync.Mutex
+
 	attMu        sync.Mutex
 	att          *herdrcore.Attachment
 	draining     []*herdrcore.Attachment // frames received on previous channels, in order
+	peeked       []hcQueuedEvent         // first non-resize event popped while draining leading resizes
 	cols         int
 	rows         int
 	extResizeGen uint64
@@ -1964,6 +1999,34 @@ func (s *hcSession) currentAttachment() *herdrcore.Attachment {
 	return att
 }
 
+func (s *hcSession) hasPeekedLocked(att *herdrcore.Attachment) bool {
+	for i := range s.peeked {
+		if s.peeked[i].att == att {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *hcSession) hasQueuedLocked(att *herdrcore.Attachment) bool {
+	return s.hasPeekedLocked(att) || att.HasQueued()
+}
+
+func (s *hcSession) takePeeked(att *herdrcore.Attachment) (herdrcore.AttachEvent, bool) {
+	s.attMu.Lock()
+	defer s.attMu.Unlock()
+	for i := range s.peeked {
+		if s.peeked[i].att == att {
+			ev := s.peeked[i].ev
+			copy(s.peeked[i:], s.peeked[i+1:])
+			s.peeked[len(s.peeked)-1] = hcQueuedEvent{}
+			s.peeked = s.peeked[:len(s.peeked)-1]
+			return ev, true
+		}
+	}
+	return herdrcore.AttachEvent{}, false
+}
+
 // A writer can switch channels before Read has drained the previous one.
 // Detached channels receive no more frames, so retire them once empty.
 func (s *hcSession) readAttachment() *herdrcore.Attachment {
@@ -1971,7 +2034,7 @@ func (s *hcSession) readAttachment() *herdrcore.Attachment {
 	defer s.attMu.Unlock()
 	for len(s.draining) != 0 {
 		att := s.draining[0]
-		if att.HasQueued() {
+		if s.hasQueuedLocked(att) {
 			return att
 		}
 		s.draining[0] = nil
@@ -2103,26 +2166,48 @@ func (s *hcSession) reattach(ctx context.Context, failedAtt *herdrcore.Attachmen
 		return nil, errTerminalIdentityChanged
 	}
 	finished := s.finishAttach(newAtt)
+	leadingResizes, peekedEv, hasPeeked := drainLeadingResizes(newAtt)
 
 	// Stop new delivery before testing the queue. An idle reader wakes
 	// on EOF and, under reattachMu, picks up the new channel.
 	_ = cur.Detach()
+	s.extResizeMu.Lock()
 	s.pauseMu.Lock()
 	s.attMu.Lock()
 	if s.closed.Load() {
 		s.attMu.Unlock()
 		s.pauseMu.Unlock()
+		s.extResizeMu.Unlock()
+		if hasPeeked {
+			peekedEv.Release()
+		}
 		_ = newAtt.Close()
 		return nil, os.ErrClosed
 	}
-	if cur.HasQueued() {
+	if s.hasQueuedLocked(cur) {
 		s.draining = append(s.draining, cur)
+	}
+	if hasPeeked {
+		s.peeked = append(s.peeked, hcQueuedEvent{att: newAtt, ev: peekedEv})
 	}
 	s.att = newAtt
 	s.deferredCredit = 0
+	var applyTerm *terminal
+	if len(leadingResizes) > 0 {
+		last := leadingResizes[len(leadingResizes)-1]
+		s.cols, s.rows = last[0], last[1]
+		s.extResizeGen += uint64(len(leadingResizes))
+		applyTerm = s.term
+	}
 	s.signalReadRetry()
 	s.attMu.Unlock()
 	s.pauseMu.Unlock()
+	if applyTerm != nil {
+		for _, sz := range leadingResizes {
+			applyTerm.applyExternalResize(sz[0], sz[1])
+		}
+	}
+	s.extResizeMu.Unlock()
 	if finished {
 		return nil, nil
 	}
@@ -2221,11 +2306,16 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			s.eofReached = true
 			return 0, io.EOF
 		}
-		if !att.HasQueued() {
-			s.flushCredit(att)
+		var ev herdrcore.AttachEvent
+		var err error
+		if peeked, ok := s.takePeeked(att); ok {
+			ev = peeked
+		} else {
+			if !att.HasQueued() {
+				s.flushCredit(att)
+			}
+			ev, err = att.NextWithManualCredit(s.ctx)
 		}
-
-		ev, err := att.NextWithManualCredit(s.ctx)
 		if err == nil && ev.Kind == herdrcore.FrameClose {
 			if code, ok := exitCodeFromCloseInfo(ev.Close); ok {
 				// Serialize with the switch: the old observer can confirm the
@@ -2317,20 +2407,7 @@ func (s *hcSession) Read(p []byte) (int, error) {
 			return n, nil
 
 		case herdrcore.FrameResize:
-			if ev.Cols >= 2 && ev.Rows >= 1 {
-				s.attMu.Lock()
-				if att != s.att {
-					s.attMu.Unlock()
-					continue
-				}
-				s.cols, s.rows = int(ev.Cols), int(ev.Rows)
-				s.extResizeGen++
-				t := s.term
-				s.attMu.Unlock()
-				if t != nil {
-					t.applyExternalResize(int(ev.Cols), int(ev.Rows))
-				}
-			}
+			s.applyExternalResize(att, int(ev.Cols), int(ev.Rows))
 		}
 	}
 }
@@ -2744,11 +2821,42 @@ func (s *hcSession) setDisplay(d Display) error {
 	return err
 }
 
-func (s *hcSession) Resize(cols, rows int) error {
+func (s *hcSession) applyExternalResize(att *herdrcore.Attachment, cols, rows int) {
+	if cols < 2 || rows < 1 {
+		return
+	}
+	s.extResizeMu.Lock()
+	defer s.extResizeMu.Unlock()
+	s.attMu.Lock()
+	if att != s.att {
+		s.attMu.Unlock()
+		return
+	}
+	s.cols, s.rows = cols, rows
+	s.extResizeGen++
+	t := s.term
+	s.attMu.Unlock()
+	if t != nil {
+		t.applyExternalResize(cols, rows)
+	}
+}
+
+func (s *hcSession) sampleResizeGen() (*herdrcore.Attachment, uint64) {
+	s.extResizeMu.Lock()
+	defer s.extResizeMu.Unlock()
 	s.attMu.Lock()
 	att := s.att
 	gen := s.extResizeGen
+	term := s.term
 	s.attMu.Unlock()
+	if term != nil {
+		term.markResizeSend()
+	}
+	return att, gen
+}
+
+func (s *hcSession) Resize(cols, rows int) error {
+	att, gen := s.sampleResizeGen()
 	if s.closed.Load() || att == nil {
 		return os.ErrClosed
 	}
@@ -2761,23 +2869,22 @@ func (s *hcSession) Resize(cols, rows int) error {
 		if att == nil {
 			return errTerminalExited
 		}
-		s.attMu.Lock()
-		gen = s.extResizeGen
-		term := s.term
-		s.attMu.Unlock()
-		if term != nil {
-			term.markResizeSend()
+		att, gen = s.sampleResizeGen()
+		if s.closed.Load() || att == nil {
+			return os.ErrClosed
 		}
 		err = att.Resize(uint16(cols), uint16(rows))
 	}
 	if err != nil {
 		return err
 	}
+	s.extResizeMu.Lock()
 	s.attMu.Lock()
 	if s.att == att && s.extResizeGen == gen {
 		s.cols, s.rows = cols, rows
 	}
 	s.attMu.Unlock()
+	s.extResizeMu.Unlock()
 	return nil
 }
 
@@ -3021,7 +3128,12 @@ func (s *hcSession) Close() error {
 	s.att = nil
 	draining := s.draining
 	s.draining = nil
+	peeked := s.peeked
+	s.peeked = nil
 	s.attMu.Unlock()
+	for i := range peeked {
+		peeked[i].ev.Release()
+	}
 	for _, old := range draining {
 		_ = old.Close()
 	}

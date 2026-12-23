@@ -1723,6 +1723,7 @@ function composer(p, compact) {
   // and the message becomes @path plus one line. A failed upload leaves the
   // draft as it was; a failed send leaves the short note, whose retry does not
   // upload again. The draft is read-only while it uploads.
+  let uploadCtl = null;
   async function sendAsFile() {
     if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
     if (state.sending) return;
@@ -1730,19 +1731,30 @@ function composer(p, compact) {
     if (s.bytes <= M.TEXT_MAX) { showSize(); return; }
     setBusy(true); asFile.disabled = true; ta.readOnly = true;
     notice.textContent = '正在把正文存为附件…'; notice.dataset.kind = '';
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    uploadCtl = ctl;
     let path;
     try {
       const name = `message-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.txt`;
       const form = new FormData();
       form.append('file', new File([text], name, { type: 'text/plain' }), name);
-      path = (await hostApi.upload(form))?.[0]?.path;
+      path = (await hostApi.upload(form, ctl ? { signal: ctl.signal } : undefined))?.[0]?.path;
       if (!path) throw new Error('Argo 没有返回文件路径');
     } catch (e) {
+      if (ctl?.signal?.aborted || !composerAlive()) return;
       notice.textContent = '存为附件失败：' + e.message + '；正文没动，可以再试';
       notice.dataset.kind = 'err';
       return;
-    } finally { setBusy(false); asFile.disabled = false; ta.readOnly = false; }
-    if (!agentActive()) { closeComposer(id, { refocus: false, hostID }); return; }
+    } finally {
+      if (uploadCtl === ctl) uploadCtl = null;
+      setBusy(false); asFile.disabled = false; ta.readOnly = false;
+    }
+    if (ctl?.signal?.aborted || composers.bound(hostID).get(id)?.el !== el) return;
+    if (!agentActive()) {
+      if (activeHostID() === hostID && app.wsId === ws) closeComposer(id, { refocus: false, hostID });
+      return;
+    }
+    if (!composerAlive()) return;
     if (ta.value !== text) {
       // Changed while uploading (another add-on wrote the draft): keep it.
       notice.textContent = `已存为附件，但正文在上传时改了，没有发送：${path}`;
@@ -1752,7 +1764,7 @@ function composer(p, compact) {
     ta.value = M.attachmentNote(path, s);
     grow();
     notice.textContent = '';
-    await send(state.lastWhen);
+    await send('auto');
   }
   // AG-15: a queued (or scheduled) message comes back into the composer; a
   // message loomd already delivered cannot be withdrawn.
@@ -2175,7 +2187,7 @@ function composer(p, compact) {
   state.view = view;
   view.busy(state.sending);
   if (state.lastView) renderLast();
-  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { offGhostContext?.(); offCodeContext?.(); offGhostFocus?.(); if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onGhostVis); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
+  return { el, ta, run, ws: p.ws, draftOwner, notice, refreshLegacy, syncGhost, unmask: () => { uploadCtl?.abort(); uploadCtl = null; offGhostContext?.(); offCodeContext?.(); offGhostFocus?.(); if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onGhostVis); cancelGhostProbe(true); hideList(); resumeTyped.cancel?.(); showSizeSoon.cancel?.(); if (growFrame && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(growFrame); growFrame = 0; } pendingGrowEvent = undefined; if (blurTimer) { clearTimeout(blurTimer); blurTimer = 0; } slashSeq++; for (const stop of unmask) stop(); if (state.view === view) state.view = null; }, keepDraft, saveClosedDraft, compact, grow, insertText, sync, checkSteer, restored, addImages, resume };
 }
 
 register('agentComposer', {

@@ -316,12 +316,7 @@ func (s *Server) vaultTaskScope(q url.Values) (*sessionScope, error) {
 	if err != nil {
 		return nil, err
 	}
-	taskWS := workspace.Workspace{}
-	for _, root := range ws.Roots {
-		if root.Worktree == task {
-			taskWS.Roots = append(taskWS.Roots, root)
-		}
-	}
+	taskWS := workspace.Workspace{Roots: ws.TaskRoots(task)}
 	scope := newSessionScope(taskWS)
 	return &scope, nil
 }

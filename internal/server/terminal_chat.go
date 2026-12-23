@@ -1191,6 +1191,7 @@ func (c *chatImageCache) match(key chatImageKey, etag string) (chatImageTag, boo
 	if etag == "" {
 		return chatImageTag{}, false
 	}
+	key.origin.Started = key.origin.Started.UTC().Round(0)
 	c.mu.RLock()
 	tag, ok := c.tags[key]
 	c.mu.RUnlock()
@@ -1212,6 +1213,7 @@ func (c *chatImageCache) put(key chatImageKey, opened providers.TranscriptStamp,
 	if len(key.terminal)+len(key.item) > 1024 {
 		return
 	}
+	key.origin.Started = key.origin.Started.UTC().Round(0)
 	key.terminal = strings.Clone(key.terminal)
 	key.transcript = strings.Clone(key.transcript)
 	key.item = strings.Clone(key.item)
@@ -1327,7 +1329,9 @@ func (s *Server) serveChatImage(w http.ResponseWriter, r *http.Request, query ur
 		// A same-size edit in the current filesystem clock tick can keep
 		// both timestamps. Reuse only stable versions and wait on a fresh miss.
 		if stamp := chatImageStamp(transcriptPath); stamp.Size > 0 {
-			key = chatImageKey{origin: origin, terminal: r.PathValue("id"), transcript: transcriptPath,
+			originKey := origin
+			originKey.Started = originKey.Started.UTC().Round(0)
+			key = chatImageKey{origin: originKey, terminal: r.PathValue("id"), transcript: transcriptPath,
 				item: itemParam, offset: offset, index: imgIndex, stamp: stamp}
 			if stamp.Stable() {
 				if tag, ok := chatImages.match(key, r.Header.Get("If-None-Match")); ok {

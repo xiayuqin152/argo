@@ -312,26 +312,70 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
     return wrap;
   }
 
+  const withScrollerAnchor = (mutate) => {
+    if (!wrap.isConnected) { mutate(); return; }
+    const scroller = wrap.closest?.('.chat-scroll, .sv-body');
+    let stuck = false;
+    let anchor = null;
+    let anchorTop = 0;
+    if (scroller) {
+      const sh = scroller.scrollHeight || 0;
+      const st = scroller.scrollTop || 0;
+      const ch = scroller.clientHeight || 0;
+      stuck = ch > 0 && sh - st - ch <= 32;
+      if (!stuck && typeof scroller.getBoundingClientRect === 'function') {
+        const sTop = scroller.getBoundingClientRect().top;
+        const candidates = scroller.querySelectorAll?.('.sv-msg, .chat-process') || [];
+        for (const c of candidates) {
+          if (typeof c.getBoundingClientRect !== 'function') continue;
+          const r = c.getBoundingClientRect();
+          if (r.bottom > sTop + 4) {
+            anchor = c;
+            anchorTop = r.top;
+            break;
+          }
+        }
+      }
+    }
+    mutate();
+    if (!scroller?.isConnected) return;
+    if (!stuck && anchor?.isConnected && typeof anchor.getBoundingClientRect === 'function') {
+      const delta = anchor.getBoundingClientRect().top - anchorTop;
+      if (delta) scroller.scrollTop += delta;
+    } else if (stuck && typeof CustomEvent === 'function') {
+      const target = wrap.closest?.('.chat-list') || wrap;
+      if (typeof target?.dispatchEvent === 'function') {
+        target.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
+      }
+    }
+  };
+
   // Show source cleanly while async first-time render runs, then swap in SVG.
   diagramHost.hidden = true;
   sourcePre.hidden = false;
   void renderMermaidSVG(text, theme).then((svg) => {
+    if (!wrap.isConnected && !wrap.closest?.('.agent-chat')?.parentNode) return;
     if (!mountSanitizedSVG(diagramHost, namespaceMermaidSVGIds(svg, `blk-${++mermaidSeq}`))) throw new Error('图表 SVG 校验未通过');
     currentSVG = svg;
     errNote.hidden = true;
     zoomBtn.hidden = false;
     if (mode === 'diagram') {
-      diagramHost.hidden = false;
-      sourcePre.hidden = true;
+      withScrollerAnchor(() => {
+        diagramHost.hidden = false;
+        sourcePre.hidden = true;
+      });
     }
   }).catch((err) => {
+    if (!wrap.isConnected && !wrap.closest?.('.agent-chat')?.parentNode) return;
     currentSVG = '';
     diagramHost.hidden = true;
     sourcePre.hidden = false;
     zoomBtn.hidden = true;
     toggleBtn.hidden = true;
     errNote.textContent = `Mermaid 语法解析未通过，已展示原始源码（${err?.message || err}）`;
-    errNote.hidden = false;
+    withScrollerAnchor(() => {
+      errNote.hidden = false;
+    });
   });
 
   return wrap;

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"loom/internal/agent/providers"
 	"loom/internal/auth"
@@ -269,4 +270,82 @@ func BenchmarkTerminalChatImage(b *testing.B) {
 			serve(b, 0, http.StatusNotModified)
 		}
 	})
+}
+
+func TestTerminalChatImageCacheNormalizesOriginStarted(t *testing.T) {
+	chatImages.clear()
+	t.Cleanup(chatImages.clear)
+
+	s := &Server{}
+	dir := t.TempDir()
+	img := chatImagePNG(t, 8, 7)
+	path := filepath.Join(dir, "norm.jsonl")
+	write(t, path, chatImageLine(img))
+	stableImageTranscript(t, path)
+
+	utcTime := time.Date(2026, 12, 24, 10, 0, 0, 250000000, time.UTC)
+	plus8 := utcTime.In(time.FixedZone("UTC+8", 8*3600))
+	originPlus8 := terminalAgentIdentity{
+		Engine:  "claude",
+		PID:     777,
+		Start:   "987654",
+		Started: plus8,
+		Session: "s-norm",
+	}
+	originUTC := originPlus8
+	originUTC.Started = utcTime
+
+	if !originPlus8.Matches(originUTC) {
+		t.Fatalf("expected +08:00 and UTC terminalAgentIdentity to match")
+	}
+
+	const target = "/api/terminals/t-norm/chat/image?session=s-norm&offset=0&item=shot:0&index=0"
+	call := func(origin terminalAgentIdentity, ifNoneMatch string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.SetPathValue("id", "t-norm")
+		if ifNoneMatch != "" {
+			r.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		w := httptest.NewRecorder()
+		s.serveChatImage(w, r, r.URL.Query(), origin, path)
+		return w
+	}
+
+	w1 := call(originPlus8, "")
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first image fetch = %d, want 200", w1.Code)
+	}
+	tag := w1.Header().Get("ETag")
+	if tag == "" || chatImages.size() != 1 {
+		t.Fatalf("expected 1 cached validator with ETag, got tag=%q size=%d", tag, chatImages.size())
+	}
+
+	hitsBefore, putsBefore := chatImages.hits.Load(), chatImages.puts.Load()
+	w2 := call(originUTC, tag)
+	if w2.Code != http.StatusNotModified {
+		t.Fatalf("UTC revalidation = %d, want 304", w2.Code)
+	}
+	if chatImages.hits.Load() != hitsBefore+1 || chatImages.puts.Load() != putsBefore || chatImages.size() != 1 {
+		t.Fatalf("expected chatImages cache hit across timezone representations: hits %d->%d puts %d->%d size=%d",
+			hitsBefore, chatImages.hits.Load(), putsBefore, chatImages.puts.Load(), chatImages.size())
+	}
+
+	// Monotonic-bearing time.Now() stored via put must match stripped UTC/offset lookup.
+	chatImages.clear()
+	monoNow := time.Now()
+	stamp := chatImageStamp(path)
+	monoOrigin := originUTC
+	monoOrigin.Started = monoNow
+	offsetNoMonoOrigin := originUTC
+	offsetNoMonoOrigin.Started = monoNow.In(time.FixedZone("UTC+8", 8*3600)).Round(0)
+	if !monoOrigin.Matches(offsetNoMonoOrigin) {
+		t.Fatal("expected monotonic-bearing origin to match stripped offset origin")
+	}
+	putKey := chatImageKey{origin: monoOrigin, terminal: "t-mono", transcript: path, item: "shot:0", offset: 0, index: 0, stamp: stamp}
+	chatImages.put(putKey, stamp, chatImageTag{mime: "image/png", etag: tag})
+	lookupKey := putKey
+	lookupKey.origin = offsetNoMonoOrigin
+	if got, ok := chatImages.match(lookupKey, tag); !ok || got.etag != tag {
+		t.Fatalf("chatImages.match across monotonic vs offset = (%+v, %v), want hit", got, ok)
+	}
 }

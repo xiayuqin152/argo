@@ -248,3 +248,68 @@ func TestTrustObserverReleasesEmulatorAndDoneFastPath(t *testing.T) {
 	tr2.observe(nil, []byte("more"), 9)
 	tr2.mu.Unlock()
 }
+
+func TestTrustStaleTimerGenerationIsNoop(t *testing.T) {
+	t.Parallel()
+	cwd := t.TempDir()
+	meta, _ := json.Marshal(map[string]string{"run": "run-gen", "engine": "claude"})
+	spec := &TrustSpec{Kind: "claude-trust", Run: "run-gen", Engine: "claude", Path: cwd}
+	argv := []string{"/bin/argo", "_agent", "run-gen", "--", "claude"}
+
+	tr, err := newTrustObserver(spec, argv, meta, cwd, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.close()
+
+	// 1. Direct stale generation call after phase re-arm must be a complete no-op.
+	tr.mu.Lock()
+	staleGen := tr.timerGen
+	origSlot := tr.slot
+	if staleGen != 1 || origSlot == nil || tr.emu == nil {
+		tr.mu.Unlock()
+		t.Fatalf("initial state: gen=%d slot=%v emu=%v", staleGen, origSlot, tr.emu)
+	}
+	tr.phase = trustWaitFocus
+	tr.armLocked(trustFocusWait)
+	focusGen := tr.timerGen
+	tr.mu.Unlock()
+	if focusGen != staleGen+1 {
+		t.Fatalf("armLocked gen = %d, want %d", focusGen, staleGen+1)
+	}
+
+	tr.timeoutGen(staleGen)
+	tr.mu.Lock()
+	if tr.closed || tr.done.Load() || tr.phase != trustWaitFocus || tr.slot != origSlot || tr.emu != origSlot.emu || tr.reason != "" {
+		tr.mu.Unlock()
+		t.Fatalf("stale timeoutGen(%d) mutated active phase: closed=%v done=%v phase=%d slot=%v reason=%q",
+			staleGen, tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.reason)
+	}
+
+	// 2. Real time.AfterFunc firing while tr.mu is held across a phase transition
+	// must be ignored once it acquires tr.mu.
+	tr.armLocked(time.Millisecond)
+	time.Sleep(15 * time.Millisecond) // let the previous generation timer fire and block on tr.mu.Lock()
+	tr.phase = trustWaitComposer
+	tr.armLocked(trustAcceptWait)
+	composerGen := tr.timerGen
+	tr.mu.Unlock()
+
+	time.Sleep(20 * time.Millisecond)
+	tr.mu.Lock()
+	if tr.closed || tr.done.Load() || tr.phase != trustWaitComposer || tr.slot != origSlot || tr.emu != origSlot.emu {
+		tr.mu.Unlock()
+		t.Fatalf("raced stale AfterFunc aborted new phase: closed=%v done=%v phase=%d slot=%v reason=%q",
+			tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.reason)
+	}
+	tr.mu.Unlock()
+
+	// 3. Current generation timeout still closes observer and releases slot.
+	tr.timeoutGen(composerGen)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.closed || !tr.done.Load() || tr.phase != trustRejected || tr.slot != nil || tr.emu != nil {
+		t.Fatalf("current timeoutGen(%d) did not close observer: closed=%v done=%v phase=%d slot=%v emu=%v",
+			composerGen, tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.emu)
+	}
+}

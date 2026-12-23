@@ -5,6 +5,7 @@ import { toast } from './ui.js';
 import { copyText } from './clipboard.js';
 import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
+import { safeTSVCell } from './table-model.js';
 import { isDiffLanguage, isMermaidLanguage, parseDiffLines, resolveTableColumnAlignments, isBoldSummaryRow } from './chat-code-model.js';
 import { renderChatMermaidBlock, openCodeZoomModal } from './chat-mermaid.js';
 import { estimateMathEmWidth } from './chat-math-model.js';
@@ -115,11 +116,18 @@ function extractCellTSVText(node) {
   return out;
 }
 
+const TSV_EMPTY_CELL_RE = /^(?:|[-—–]|n\/?a|null)$/i;
+const TSV_NUMBER_CELL_RE = /^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:%|‰|pp|bp|[kmgt]i?b?|ns|us|µs|ms|s|min|h|万|亿|倍|x)?$/i;
+function escapeTSVCell(v) {
+  if (typeof safeTSVCell === 'function') return safeTSVCell(v);
+  return /^[=+\-@]/.test(v) && !TSV_NUMBER_CELL_RE.test(v.trim()) && !TSV_EMPTY_CELL_RE.test(v.trim()) ? "'" + v : v;
+}
+
 function tableToTSV(table) {
-  const rows = table.rows ? [...table.rows] : table.querySelectorAll('tr');
+  const rows = table.rows ? [...table.rows] : [...(table.querySelectorAll?.('tr') || [])];
   return rows.map((tr) => {
-    const cells = tr.cells ? [...tr.cells] : tr.querySelectorAll('th, td');
-    return cells.map((cell) => extractCellTSVText(cell).replace(/[\t\r\n]+/g, ' ').trim()).join('\t');
+    const cells = tr.cells ? [...tr.cells] : [...(tr.querySelectorAll?.('th, td') || [])];
+    return cells.map((cell) => escapeTSVCell(extractCellTSVText(cell).replace(/[\t\r\n]+/g, ' ').trim())).join('\t');
   }).join('\n');
 }
 

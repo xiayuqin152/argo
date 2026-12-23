@@ -1348,5 +1348,29 @@ final class BrowserEgressTests: XCTestCase {
         tracker.clearAll()
         XCTAssertTrue(tracker.isEmpty)
     }
+
+    func testBrowserTabsOpenExternalRoutesThroughWindowEgressPolicy() throws {
+        let tabs = try LoomSource.read("BrowserTabs.swift")
+        XCTAssertTrue(tabs.contains("var onOpenExternal: ((URL) -> Void)?"))
+        let openExt = try LoomSource.slice(tabs, from: "case \"openExternal\":", to: "case \"zoom\":")
+        XCTAssertTrue(openExt.contains("scheme == \"http\" || scheme == \"https\""),
+                      "BrowserTabs openExternal must restrict to http/https schemes")
+        XCTAssertTrue(openExt.contains("onOpenExternal?(url)"),
+                      "BrowserTabs openExternal must delegate to onOpenExternal")
+        XCTAssertFalse(openExt.contains("NSWorkspace.shared.open"),
+                       "BrowserTabs openExternal must never bypass BrowserEgress via raw NSWorkspace.open")
+
+        let window = try LoomSource.read("LoomWindow.swift")
+        let bind = try LoomSource.slice(window, from: "func bind(_ session: HostSession) {", to: "private func clearVisibleAgents()")
+        XCTAssertTrue(bind.contains("tabs.onOpenExternal = { [weak self] url in self?.openBrowserExternalURL(url, hostID: id) }"))
+        let helper = try LoomSource.slice(window, from: "private func openBrowserExternalURL(_ url: URL, hostID: UUID) {", to: "func webView(_ webView: WKWebView, didFinish")
+        XCTAssertTrue(helper.contains("guard !closed, let routed = bound[hostID] else { return }"))
+        XCTAssertTrue(helper.contains("BrowserEgress.systemOpen(url: url, remote: !routed.isLocal)"))
+        XCTAssertTrue(helper.contains("case .notRemoteLoopback:"))
+        XCTAssertTrue(helper.contains("case .forward(let target):"))
+        XCTAssertTrue(helper.contains("routed.openWorkspacePort(target.port, path: target.path, secure: target.secure)"))
+        XCTAssertTrue(helper.contains("case .refused(let reason):"))
+        XCTAssertTrue(helper.contains("reportSystemOpenRefusal(reason, hostID: routed.hostID, url: url)"))
+    }
 }
 

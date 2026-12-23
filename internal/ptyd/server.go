@@ -2384,33 +2384,34 @@ type terminal struct {
 	endedAgentRunCached string
 	endedMetaValid      bool
 	wsName              string
-	shellEnv        []string
-	shellStart      string
-	autoTitle       string
-	prevAutoTitle   string
-	agentOwnerPID   int
-	agentOwnerStart string
-	ownerWatchStop  chan struct{}
-	pinned          bool       // renamed by the user; OSC titles no longer apply
-	removing      bool       // guarded by server.mu
-	cond          *sync.Cond // on mu: awaitViewer state changes
-	readerWaiting bool       // readLoop waits for flow-controlled clients
-	readerNotify  chan struct{}
-	mayStop       atomic.Bool
-	replay        *ring
-	outputTimes   outputTimes
-	vt            *vt
-	titleSig      string   // the announced title without spinner glyphs
-	oscCwd        string   // the shell's latest OSC 7 directory
-	blocks        blockLog // command blocks (blocks.go)
-	clients        map[*client]struct{}
-	viewMu         sync.Mutex // orders focused resize/display through the backend write
-	resizeMu       sync.Mutex // lock order: viewMu -> resizeMu -> reattachMu/tr.mu -> t.mu
-	extResizeGen   uint64     // guarded by mu; bumped on every applyExternalResize
-	resizeStartGen uint64     // guarded by mu (written under resizeMu); extResizeGen when resize started
-	closedClients  bool
-	closing       atomic.Bool
-	detaching     atomic.Bool
+	shellEnv            []string
+	shellStart          string
+	autoTitle           string
+	prevAutoTitle       string
+	agentOwnerPID       int
+	agentOwnerStart     string
+	ownerWatchStop      chan struct{}
+	pinned              bool       // renamed by the user; OSC titles no longer apply
+	removing            bool       // guarded by server.mu
+	cond                *sync.Cond // on mu: awaitViewer state changes
+	readerWaiting       bool       // readLoop waits for flow-controlled clients
+	readerNotify        chan struct{}
+	mayStop             atomic.Bool
+	replay              *ring
+	outputTimes         outputTimes
+	vt                  *vt
+	titleSig            string   // the announced title without spinner glyphs
+	oscCwd              string   // the shell's latest OSC 7 directory
+	blocks              blockLog // command blocks (blocks.go)
+	clients             map[*client]struct{}
+	viewMu              sync.Mutex // orders focused resize/display through the backend write
+	resizeMu            sync.Mutex // lock order: viewMu -> resizeMu -> reattachMu/tr.mu -> t.mu
+	extResizeGen        uint64     // guarded by mu; bumped on every applyExternalResize
+	resizeStartGen      uint64     // guarded by mu (written under resizeMu); extResizeGen when resize started
+	closedClients       bool
+	closing             atomic.Bool
+	hangingUp           atomic.Bool
+	detaching           atomic.Bool
 
 	// Generic agent status signals (docs/api.md v1.21). They are estimates for
 	// agents without native hooks; claude/codex keep their precise state.
@@ -2427,14 +2428,14 @@ type terminal struct {
 	pauseTimer   *time.Timer // guarded by pauseMu
 	pauseGen     uint64      // guarded by pauseMu
 	loginShell   bool
-	ptmx        *os.File
-	cmd         *exec.Cmd
-	exited      chan struct{}
-	killDone    chan struct{}
-	readDone    chan struct{}
-	outputDone  bool   // guarded by mu; normal reader EOF, independently of Alive
-	outputError string // mutually exclusive with outputDone: abort or read failure
-	killOnce    sync.Once
+	ptmx         *os.File
+	cmd          *exec.Cmd
+	exited       chan struct{}
+	killDone     chan struct{}
+	readDone     chan struct{}
+	outputDone   bool   // guarded by mu; normal reader EOF, independently of Alive
+	outputError  string // mutually exclusive with outputDone: abort or read failure
+	killOnce     sync.Once
 
 	// writeMu orders complete messages. Startup confirmation only tries this
 	// lock: it must never wait for input while holding the trust observer lock.
@@ -2757,7 +2758,7 @@ func (t *terminal) readLoop() {
 			}
 			end := t.replay.End()
 			allStopped := false
-			if !t.closedClients {
+			if !t.closedClients && !t.hangingUp.Load() {
 				hasActiveFlow := false
 				hasStoppedFlow := false
 				for c := range t.clients {
@@ -2935,6 +2936,11 @@ func (t *terminal) endGroup() {
 func (t *terminal) hangup() {
 	t.cancelViewer() // closing must revoke startup before signalling the wrapper
 	t.killOnce.Do(func() {
+		t.hangingUp.Store(true)
+		t.mu.Lock()
+		t.signalReaderLocked()
+		t.mu.Unlock()
+		t.syncOutputPaused()
 		pid := t.meta.PID
 		select {
 		case <-t.exited:

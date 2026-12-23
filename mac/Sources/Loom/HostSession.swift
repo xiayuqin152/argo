@@ -594,6 +594,8 @@ final class HostSession {
             healthHello = hello
             core.transportOnline(port: ports.0, token: token,
                                  capabilities: health.capabilities ?? [])
+            if core.macRecovery.isExhausted || core.attentionRecovery.isExhausted { core.restartStreamsAfterExternalEvent(linkRecovered: true) }
+            onLinkRecovered?()
             bindRemoteDependents(port: ports.0, token: token, health: health, tunnel: tunnel)
             pushConnection()
             // Record the hello before the page loads,
@@ -752,44 +754,58 @@ final class HostSession {
                 let eventSeq = self.tunnelEventSeq
                 self.lastHello = hello
                 self.progress.linkUp()
+                // Initial/manual connect passes have core.token == nil until runRemote
+                // completes LoomdAPI checks, token fetch, and /api/health; only a
+                // reconnect hello for an already-established session runs here.
+                guard let token = self.core.token else { return }
                 // The desktop route was marked offline when the control stream
                 // dropped. A fresh hello is the reconnect boundary: declare the
                 // host again with the token that belongs to the daemon. When
                 // the daemon binary changed (e.g. after a remote update),
-                // re-probe /api/health before declaring online so capabilities
-                // and dependents reflect the new build without a double route.
-                if let token = self.core.token {
-                    let daemonChanged = self.healthHello.map { prev in
-                        prev.version != hello.version || prev.commit != hello.commit
-                            || (prev.build ?? 0) != (hello.build ?? 0)
-                    } ?? false
-                    if daemonChanged {
-                        if let refusal = LoomdAPI.refusal(hello: hello, hostName: self.displayName) {
-                            self.stopTunnel()
-                            self.core.needsUpgrade(reason: refusal)
-                            self.pushConnection()
-                            self.onStatus?(refusal, false, true)
-                            return
-                        }
-                        let port = self.localPort
-                        let refreshed = await Health.wait(port: port, token: token, timeout: 10)
-                        guard !self.stopped, tunnel === self.tunnel,
-                              self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
-                        if let health = refreshed {
-                            self.healthHello = hello
-                            self.core.transportOnline(port: port, token: token,
-                                                      capabilities: health.capabilities ?? [])
-                            self.bindRemoteDependents(port: port, token: token, health: health, tunnel: tunnel)
-                        } else {
-                            self.core.transportOnline(port: port, token: token,
-                                                      capabilities: self.core.capabilities)
-                        }
-                    } else {
-                        self.core.transportOnline(port: self.localPort, token: token,
-                                                  capabilities: self.core.capabilities)
+                // refresh the token and re-probe /api/health before declaring
+                // online so capabilities and dependents reflect the new build.
+                var activeToken = token
+                let daemonChanged = self.healthHello.map { prev in
+                    prev.version != hello.version || prev.commit != hello.commit
+                        || (prev.build ?? 0) != (hello.build ?? 0)
+                } ?? false
+                if daemonChanged {
+                    if let refusal = LoomdAPI.refusal(hello: hello, hostName: self.displayName) {
+                        self.stopTunnel()
+                        self.core.needsUpgrade(reason: refusal)
+                        self.pushConnection()
+                        self.onStatus?(refusal, false, true)
+                        return
                     }
-                    self.domainCleanupConsumer().drain(port: self.localPort, token: token)
+                    let port = self.localPort
+                    let fetchedToken = (try? await tunnel.loomdToken(timeout: 10)) ?? ""
+                    guard !self.stopped, tunnel === self.tunnel,
+                          self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
+                    let refreshed = fetchedToken.isEmpty ? nil : await Health.wait(port: port, token: fetchedToken, timeout: 10)
+                    guard !self.stopped, tunnel === self.tunnel,
+                          self.tunnelEventSeq == eventSeq, self.core.token == token else { return }
+                    guard let health = refreshed else {
+                        self.stopTunnel()
+                        let reason = "远程守护进程重启后健康检查未通过，请稍后重连"
+                        self.core.connectFailed(reason: reason, pairingRequired: false, retryable: true)
+                        self.pushConnection()
+                        self.onStatus?(reason, false, true)
+                        return
+                    }
+                    activeToken = fetchedToken
+                    if activeToken != token {
+                        self.browserHost?.stop(reason: "token")
+                        self.browserHost = nil
+                    }
+                    self.healthHello = hello
+                    self.core.transportOnline(port: port, token: activeToken,
+                                              capabilities: health.capabilities ?? [])
+                    self.bindRemoteDependents(port: port, token: activeToken, health: health, tunnel: tunnel)
+                } else {
+                    self.core.transportOnline(port: self.localPort, token: activeToken,
+                                              capabilities: self.core.capabilities)
                 }
+                self.domainCleanupConsumer().drain(port: self.localPort, token: activeToken)
                 self.core.markLinkUp()
                 self.pushConnection()
                 // A new control generation is the recovery boundary: a stream

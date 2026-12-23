@@ -1,7 +1,9 @@
 package ptyd
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -586,5 +588,268 @@ func TestHCSessionResizeDoesNotClobberConcurrentFrameResize(t *testing.T) {
 	info := term.info()
 	if info.Cols != 100 || info.Rows != 30 {
 		t.Fatalf("terminal geometry = %dx%d, want 100x30", info.Cols, info.Rows)
+	}
+}
+
+type delayedResizeHCSession struct {
+	*hcSession
+	beforeSend chan struct{}
+	proceed    chan struct{}
+	once       sync.Once
+}
+
+func (d *delayedResizeHCSession) Resize(cols, rows int) error {
+	d.once.Do(func() {
+		close(d.beforeSend)
+		<-d.proceed
+	})
+	return d.hcSession.Resize(cols, rows)
+}
+
+func encodeResizePayload(cols, rows uint16) string {
+	var payload [4]byte
+	binary.LittleEndian.PutUint16(payload[0:2], cols)
+	binary.LittleEndian.PutUint16(payload[2:4], rows)
+	return string(payload[:])
+}
+
+// Regression (ptyd-resize-gen-desync A): an external FrameResize arriving after
+// terminal.resize() sampled its initial generation and before hcSession.Resize()
+// sends att.Resize() must not split-brain s.cols/s.rows vs terminal/vt geometry.
+func TestHCSessionPreSendExternalResizeNoSplitBrain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deterministic pre-send window", func(t *testing.T) {
+		t.Parallel()
+
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+			"terminal.get":    hcReply(liveTestHC()),
+		}.peer(t)
+
+		s, term, conn := attachTestHC(t, peer)
+		beforeSend := make(chan struct{})
+		proceed := make(chan struct{})
+		term.sess = &delayedResizeHCSession{hcSession: s, beforeSend: beforeSend, proceed: proceed}
+		t.Cleanup(func() {
+			select {
+			case <-proceed:
+			default:
+				close(proceed)
+			}
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- term.resize(120, 40)
+		}()
+
+		awaitHC(t, beforeSend, "pre-send resize pause")
+
+		// Deliver and process an external FrameResize(100, 30) while terminal.resize
+		// is between its initial t.resizeStartGen sample and hcSession.Resize's send.
+		sendTestHC(t, conn, 1, herdrcore.FrameResize, encodeResizePayload(100, 30))
+		sendTestHC(t, conn, 1, herdrcore.FrameData, "ok")
+		var buf [8]byte
+		n, err := s.Read(buf[:])
+		if err != nil || string(buf[:n]) != "ok" {
+			t.Fatalf("s.Read = (%q, %v), want (\"ok\", nil)", buf[:n], err)
+		}
+
+		// Now let hcSession.Resize send att.Resize(120, 40): sampleResizeGen must
+		// advance term.resizeStartGen atomically with s.extResizeGen so both
+		// hcSession and terminal commit 120x40 together (no split-brain).
+		close(proceed)
+		if err := awaitHC(t, errCh, "term.resize completion"); err != nil {
+			t.Fatalf("term.resize failed: %v", err)
+		}
+
+		s.attMu.Lock()
+		scols, srows := s.cols, s.rows
+		s.attMu.Unlock()
+		info := term.info()
+		term.mu.Lock()
+		g, _ := term.vt.GeometryFrom(term.replay.End())
+		term.mu.Unlock()
+		if scols != 120 || srows != 40 || info.Cols != 120 || info.Rows != 40 || g.Cols != 120 || g.Rows != 40 {
+			t.Fatalf("split-brain after pre-send external resize: session=%dx%d term=%dx%d vt=%dx%d, want 120x40",
+				scols, srows, info.Cols, info.Rows, g.Cols, g.Rows)
+		}
+	})
+
+	t.Run("concurrent resize and FrameResize never split-brain", func(t *testing.T) {
+		t.Parallel()
+
+		peer := hcRPCScript{
+			"terminal.attach": hcReply(herdrcore.AttachResult{Channel: 1, Terminal: liveTestHC()}),
+			"terminal.get":    hcReply(liveTestHC()),
+		}.peer(t)
+		s, term, conn := attachTestHC(t, peer)
+		term.readDone = make(chan struct{})
+		go term.readLoop()
+		t.Cleanup(func() {
+			term.close()
+			waitOutputEndReader(t, term)
+		})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range 60 {
+				_ = term.resize(80+i%30, 24+i%10)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := range 60 {
+				sendTestHC(t, conn, 1, herdrcore.FrameResize, encodeResizePayload(uint16(90+i%25), uint16(25+i%15)))
+			}
+		}()
+		wg.Wait()
+
+		// Send a trailing data marker and wait until readLoop has drained all prior
+		// FrameResize frames before checking agreement between session and terminal.
+		sendTestHC(t, conn, 1, herdrcore.FrameData, "SYNC-END")
+		deadline := time.Now().Add(3 * time.Second)
+		for !bytes.Contains(term.replay.Bytes(), []byte("SYNC-END")) {
+			if time.Now().After(deadline) {
+				t.Fatal("readLoop did not drain SYNC-END marker")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		s.attMu.Lock()
+		scols, srows := s.cols, s.rows
+		s.attMu.Unlock()
+		info := term.info()
+		term.mu.Lock()
+		g, _ := term.vt.GeometryFrom(term.replay.End())
+		term.mu.Unlock()
+		if scols != info.Cols || srows != info.Rows || g.Cols != info.Cols || g.Rows != info.Rows {
+			t.Fatalf("split-brain after concurrent resize storm: session=%dx%d term=%dx%d vt=%dx%d",
+				scols, srows, info.Cols, info.Rows, g.Cols, g.Rows)
+		}
+	})
+}
+
+// Regression (ptyd-resize-gen-desync B): stashed initial FrameResize frames
+// queued during terminal.attach on reattach must be drained and applied
+// synchronously before Resize sends att.Resize(), so readLoop cannot drain a
+// stale pre-resize FrameResize concurrently and clobber the user's resize,
+// while preserving wire order for any stashed FrameData.
+func TestHCSessionReattachDrainsStashedFrameResizeBeforeResize(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		mode hcAttachMode
+	}{
+		{name: "observer_activate", mode: hcObserve},
+		{name: "disconnect_resume", mode: hcResume},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var opens atomic.Uint32
+			var resizes atomic.Uint32
+			attach2Started := make(chan struct{})
+			attach2Reply := make(chan struct{})
+			peer := hcRPCScript{
+				"terminal.get": hcReply(liveTestHC()),
+				"terminal.attach": func(json.RawMessage) any {
+					ch := opens.Add(1)
+					if ch == 2 {
+						close(attach2Started)
+						<-attach2Reply
+					}
+					return herdrcore.AttachResult{Channel: ch, Terminal: liveTestHC()}
+				},
+			}.peer(t)
+			peer.frame = func(ch uint32, kind byte, data []byte) {
+				if ch == 2 && kind == herdrcore.FrameResize {
+					if binary.LittleEndian.Uint16(data[0:2]) != 120 || binary.LittleEndian.Uint16(data[2:4]) != 40 {
+						t.Errorf("unexpected ch2 FrameResize: %x", data)
+					}
+					resizes.Add(1)
+				}
+			}
+
+			s, term, conn := attachTestHCMode(t, peer, tc.mode)
+			term.readDone = make(chan struct{})
+			go term.readLoop()
+			t.Cleanup(func() {
+				select {
+				case <-attach2Reply:
+				default:
+					close(attach2Reply)
+				}
+				term.close()
+				waitOutputEndReader(t, term)
+			})
+
+			sendTestHC(t, conn, 1, herdrcore.FrameData, "before-")
+			deadline := time.Now().Add(3 * time.Second)
+			for !bytes.Contains(term.replay.Bytes(), []byte("before-")) {
+				if time.Now().After(deadline) {
+					t.Fatal("readLoop did not receive initial data")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			nextConn := conn
+			if tc.mode == hcResume {
+				// Force channel-1 disconnect so Resize triggers reattach on channel 2.
+				_ = conn.Close()
+				nextConn = peer.nextPeer(t)
+			}
+
+			resizeErrCh := make(chan error, 1)
+			go func() {
+				resizeErrCh <- term.resize(120, 40)
+			}()
+
+			awaitHC(t, attach2Started, "reattach terminal.attach")
+
+			// Deliver stashed initial FrameResize frames followed by stashed FrameData
+			// BEFORE returning the terminal.attach RPC reply so herdrcore queues all of
+			// them on newAtt prior to Attach() returning.
+			sendTestHC(t, nextConn, 2, herdrcore.FrameResize, encodeResizePayload(90, 30))
+			sendTestHC(t, nextConn, 2, herdrcore.FrameResize, encodeResizePayload(80, 24))
+			sendTestHC(t, nextConn, 2, herdrcore.FrameData, "after-1-")
+			sendTestHC(t, nextConn, 2, herdrcore.FrameData, "after-2")
+			close(attach2Reply)
+
+			if err := awaitHC(t, resizeErrCh, "term.resize after reattach"); err != nil {
+				t.Fatalf("term.resize failed: %v", err)
+			}
+
+			// Wait for readLoop to deliver the stashed FrameData in exact wire order.
+			const wantReplay = "before-after-1-after-2"
+			deadline = time.Now().Add(3 * time.Second)
+			for string(term.replay.Bytes()) != wantReplay {
+				if time.Now().After(deadline) {
+					t.Fatalf("replay = %q, want %q", string(term.replay.Bytes()), wantReplay)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			waitForMockHCWrites(t, s)
+			if resizes.Load() != 1 {
+				t.Fatalf("channel-2 FrameResize count = %d, want 1", resizes.Load())
+			}
+
+			s.attMu.Lock()
+			scols, srows := s.cols, s.rows
+			s.attMu.Unlock()
+			info := term.info()
+			term.mu.Lock()
+			g, _ := term.vt.GeometryFrom(term.replay.End())
+			term.mu.Unlock()
+			if scols != 120 || srows != 40 || info.Cols != 120 || info.Rows != 40 || g.Cols != 120 || g.Rows != 40 {
+				t.Fatalf("stashed FrameResize clobbered user resize: session=%dx%d term=%dx%d vt=%dx%d, want 120x40",
+					scols, srows, info.Cols, info.Rows, g.Cols, g.Rows)
+			}
+		})
 	}
 }

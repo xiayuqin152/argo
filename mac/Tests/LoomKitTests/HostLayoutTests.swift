@@ -277,6 +277,63 @@ final class HostLayoutTests: XCTestCase {
         }
     }
 
+    func testConcurrentReadWriteBootstrapAndDeleteAreSynchronizedWithoutDeadlock() throws {
+        let store: HostLayoutStore = self.store
+        let hosts = [hostA, hostB, UUID()]
+        let snapA = snapshot(host: hosts[0], savedAt: 100, ctx: "root:/a")
+        let snapB = snapshot(host: hosts[1], savedAt: 200, ctx: "root:/b")
+        let snapC = snapshot(host: hosts[2], savedAt: 300, ctx: "root:/c")
+        XCTAssertTrue(store.save(hostID: hosts[0], snapshot: snapA))
+        XCTAssertTrue(store.save(hostID: hosts[1], snapshot: snapB))
+        XCTAssertTrue(store.save(hostID: hosts[2], snapshot: snapC))
+
+        // Stress all public entrypoints across concurrent worker queues to ensure
+        // NSLock protects diskReads and file operations without re-entrant deadlock.
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "host-layout-store-stress", attributes: .concurrent)
+        for worker in 0..<6 {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                for iter in 0..<40 {
+                    let target = hosts[(worker + iter) % hosts.count]
+                    switch (worker + iter) % 6 {
+                    case 0:
+                        let snap = [
+                            "version": 1,
+                            "hostID": target.uuidString.lowercased(),
+                            "savedAt": 100 + iter,
+                            "workspaces": ["w1": ["savedAt": 100 + iter, "ui": ["ctx": "root:/\(worker)-\(iter)", "contexts": [String: Any]()]] as [String: Any]] as [String: Any],
+                        ] as [String: Any]
+                        _ = store.save(hostID: target, snapshot: snap)
+                    case 1:
+                        _ = store.record(hostID: target)
+                    case 2:
+                        _ = store.fileState(hostID: target)
+                    case 3:
+                        _ = store.bootstrapJSON(hostID: target)
+                    case 4:
+                        let bundle = store.bootstrapBundle(hostIDs: hosts)
+                        XCTAssertEqual(bundle.states.count, hosts.count)
+                        _ = store.bootstrapJSONs(hostIDs: hosts)
+                    default:
+                        try? store.delete(hostID: target)
+                    }
+                    _ = store.diskReads
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success, "HostLayoutStore methods must not deadlock under concurrent access")
+        XCTAssertGreaterThan(store.diskReads, 0)
+
+        // After stress finishes, saving and reading back succeeds cleanly.
+        XCTAssertTrue(store.save(hostID: hostA, snapshot: snapA))
+        XCTAssertEqual(value(store.record(hostID: hostA), ["workspaces", "w1", "ui", "ctx"]) as? String, "root:/a")
+        let bundle = store.bootstrapBundle(hostIDs: [hostA])
+        XCTAssertEqual(bundle.states[hostA], .current)
+        XCTAssertNotNil(bundle.layouts[hostA])
+    }
+
     /// Mac checklist V03: every capability the page gates on (web/js/bridge.js
     /// SHELL_CAP) is one this shell announces. A name missing here makes the
     /// page show 「升级到新版本」 instead of the feature (agent.notify: the two

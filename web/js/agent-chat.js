@@ -1066,10 +1066,12 @@ export class AgentChat {
   }
   syncRun() {
     const curRun = this.p.agent?.run || '';
-    const identityChanged = !!this.identity && (this.identity.run || '') !== curRun;
+    const prevIdentity = this.identity;
+    const prevRun = prevIdentity?.run || this.unboundWritable?.run || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+    const identityChanged = !!prevIdentity && (prevIdentity.run || '') !== curRun;
     const unboundChanged = !!this.unboundWritable && (this.unboundWritable.run || '') !== curRun;
     const releasedChanged = !!this.lifecycle?.released && !!curRun && this.p.info?.alive !== false
-      && curRun !== (this.identity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
+      && curRun !== (prevIdentity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
     if (releasedChanged) {
       this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: !!this.p.info?.awaitingViewer, exitCode: null };
       this.renderLifecycleBanner();
@@ -1078,7 +1080,31 @@ export class AgentChat {
       this.lastIdentity = null;
     }
     if (identityChanged || unboundChanged || releasedChanged) {
+      if (!curRun && prevRun && (this.input?.value || this.attachments?.length)) this.draftRun = prevRun;
       this.invalidateSession('session');
+    }
+    if (prevRun && curRun && prevRun !== curRun) {
+      if (this.resumedDraft?.session !== 'unbound'
+        && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+        const storeKey = this.draftStoreKey;
+        const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+        const drafts = loadDrafts(store, storeKey);
+        if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+      }
+      this.draftRun = curRun;
+      this.draftCaret = null;
+      const hadDraft = !!(this.input?.value || this.attachments?.length);
+      if (this.input?.value) {
+        this.input.value = '';
+        if (this.el) this.resizeInput?.();
+      }
+      if (Array.isArray(this.attachments) && this.attachments.length) {
+        this.attachments = [];
+        if (this.attachmentsEl) this.renderAttachments?.();
+      }
+      if (hadDraft) this.syncDraftPresence?.();
+    } else if (curRun && !prevRun) {
+      this.draftRun = curRun;
     }
   }
   resetSessionActions() {
@@ -1631,6 +1657,7 @@ export class AgentChat {
     const curSession = this.identity?.session || 'unbound';
     const resumed = this.resumedDraft?.session === curSession ? this.resumedDraft : null;
     const d = resumed || loadDrafts(store, this.draftStoreKey).get(this.draftID);
+    this.draftRun = this.identity?.run || this.unboundWritable?.run || this.p?.agent?.run || '';
     this.input.value = d?.text || '';
     this.attachments = d?.refs || []; this.renderAttachments();
     this.draftCaret = Math.min(d?.caret || 0, this.input.value.length);
@@ -1924,6 +1951,8 @@ export class AgentChat {
   applyWaitingPage(page) {
     this.applyLifecycle(page);
     if (this.isDead()) {
+      const deadRun = this.identity?.run || this.unboundWritable?.run || this.lastIdentity?.run || this.lifecycle?.releasedRun || '';
+      if (deadRun && (this.input?.value || this.attachments?.length)) this.draftRun = deadRun;
       const wasUnboundWritable = !!this.unboundWritable;
       this.unboundWritable = null;
       if (this.identity) {
@@ -1939,7 +1968,9 @@ export class AgentChat {
           }
         }
         this.claimedEchoRows?.clear?.();
+        const hadPreviews = !!this.attachmentPreviews?.size;
         this.pruneAttachmentPreviews(true);
+        if (hadPreviews && this.attachments?.length) this.renderAttachments?.();
         this.identityKey = null; this.identity = null; this.source = '';
         this.earlier.hidden = this.next.hidden = true;
         this.renderPending();
@@ -1962,16 +1993,39 @@ export class AgentChat {
       const prevUnboundRun = this.unboundWritable?.run || '';
       const wasUnboundWritable = !!this.unboundWritable;
       const nextRun = page.run || this.p?.agent?.run || '';
+      const prevRun = prevIdentity?.run || prevUnboundRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+      const crossRun = !!(prevRun && nextRun && prevRun !== nextRun);
       if (prevIdentity) {
         this.clearDeliveredSlashReceipts(prevIdentity);
         this.invalidateSession('session');
       } else if (wasUnboundWritable && prevUnboundRun !== nextRun) {
         this.invalidateSession('session');
       }
+      if (crossRun) {
+        if (this.resumedDraft?.session !== 'unbound'
+          && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+          const storeKey = this.draftStoreKey;
+          const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+          const drafts = loadDrafts(store, storeKey);
+          if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+        }
+        this.draftCaret = null;
+        const hadDraft = !!(this.input?.value || this.attachments?.length);
+        if (this.input?.value) {
+          this.input.value = '';
+          if (this.el) this.resizeInput?.();
+        }
+        if (Array.isArray(this.attachments) && this.attachments.length) {
+          this.attachments = [];
+          if (this.attachmentsEl) this.renderAttachments?.();
+        }
+        if (hadDraft) this.syncDraftPresence?.();
+      }
       this.unboundWritable = { engine: 'codex', run: nextRun };
+      if (nextRun) this.draftRun = nextRun;
       this.waiting = false;
       if (this.input.disabled !== false) this.input.disabled = false;
-      if (!wasUnboundWritable && !this.input?.value && !this.attachments?.length) this.restoreDraft();
+      if ((!wasUnboundWritable || crossRun) && !this.input?.value && !this.attachments?.length) this.restoreDraft();
       if (this.clearedBar) {
         if (this.clearedBanner) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
         else { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
@@ -1984,6 +2038,8 @@ export class AgentChat {
       this.rail?.syncVisibility?.();
       return;
     }
+    const waitPrevRun = this.identity?.run || this.unboundWritable?.run || '';
+    if (waitPrevRun && (this.input?.value || this.attachments?.length)) this.draftRun = waitPrevRun;
     const wasUnboundWritable = !!this.unboundWritable;
     if (this.identity || wasUnboundWritable) this.invalidateSession('session');
     else { this.source = ''; this.renderModel(); }
@@ -2100,6 +2156,7 @@ export class AgentChat {
         dir = 'latest';
         location = null;
       }
+      const prevUnboundRun = this.unboundWritable?.run || '';
       const wasUnboundWritable = !!this.unboundWritable;
       this.unboundWritable = null;
       if (identityChanged) {
@@ -2113,12 +2170,22 @@ export class AgentChat {
           this.invalidateReceipts(prior.identity, 'cursor');
           this.renderPending();
         }
-        const carryUnboundDraft = !prevIdentity && wasUnboundWritable && (!!this.input?.value || !!this.attachments?.length);
+        const nextBoundRun = page.identity?.run || '';
+        const prevOwnerRun = prevIdentity?.run || prevUnboundRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+        const crossBoundRun = !!(prevOwnerRun && nextBoundRun && prevOwnerRun !== nextBoundRun);
+        const carryUnboundDraft = !prevIdentity && wasUnboundWritable && !crossBoundRun && (!!this.input?.value || !!this.attachments?.length);
         const prevDraftID = carryUnboundDraft ? this.draftID : '';
         const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
         const hadEditingComment = !!this.editingComment;
         this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
         if (!carryUnboundDraft) this.saveDraft();
+        if (crossBoundRun && this.resumedDraft?.session !== 'unbound'
+          && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+          const storeKey = this.draftStoreKey;
+          const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+          const drafts = loadDrafts(store, storeKey);
+          if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+        }
         if (prevIdentity && (JSON.stringify(prevIdentity) !== identityKey || source !== (this.source || ''))) this.clearUploadState();
         if (prevIdentity) {
           this.clearDeliveredSlashReceipts(prevIdentity);
@@ -2161,6 +2228,7 @@ export class AgentChat {
         hydratingHere = true;
         this.hydratingTranscript = true;
         this.identity = page.identity; this.lastIdentity = page.identity; this.identityKey = identityKey; this.source = source; this.resetSessionActions();
+        if (page.identity?.run) this.draftRun = page.identity.run;
         this.resetWindow();
         if (carryUnboundDraft) {
           const drafts = loadDrafts(store, prevStoreKey);
@@ -2387,7 +2455,9 @@ export class AgentChat {
       this.invalidateReceipts(prevIdentity, reason);
     }
     this.claimedEchoRows?.clear?.();
+    const hadPreviews = !!this.attachmentPreviews?.size;
     this.pruneAttachmentPreviews(true);
+    if (hadPreviews && this.attachments?.length) this.renderAttachments?.();
     this.identityKey = null; this.identity = null; this.source = ''; this.unboundWritable = null;
     this.hydratingTranscript = false;
     this.renderPending();
@@ -3083,8 +3153,14 @@ export class AgentChat {
   }
   syncNodes(parent, items, make, update, transcript = false, keyOf = null) {
     const existing = new Map();
+    const stale = [];
     const curChildren = parent.children;
-    for (let i = 0; i < curChildren.length; i++) existing.set(curChildren[i].dataset.id, curChildren[i]);
+    for (let i = 0; i < curChildren.length; i++) {
+      const child = curChildren[i];
+      const prev = existing.get(child.dataset.id);
+      if (prev) stale.push(prev);
+      existing.set(child.dataset.id, child);
+    }
     const ordered = [];
     let sameOrder = curChildren.length === items.length;
     for (let idx = 0; idx < items.length; idx++) {
@@ -3143,8 +3219,12 @@ export class AgentChat {
       ordered.push(fresh);
       existing.delete(it.id);
     }
-    if (existing.size) {
+    if (stale.length || existing.size) {
       sameOrder = false;
+      for (const el of stale) {
+        if (el.expandPrompt) this.promptObserver.unobserve(el._msgBody);
+        el.remove();
+      }
       for (const el of existing.values()) {
         if (el.expandPrompt) this.promptObserver.unobserve(el._msgBody);
         el.remove();
@@ -3155,6 +3235,9 @@ export class AgentChat {
         for (let i = 0; i < ordered.length; i++) {
           const node = ordered[i];
           if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
+        }
+        while (parent.children.length > ordered.length) {
+          parent.children[parent.children.length - 1].remove();
         }
       } else if (typeof parent.replaceChildren === 'function') {
         parent.replaceChildren(...ordered);

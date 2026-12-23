@@ -34,12 +34,18 @@ final class LayoutWriterWiringTests: XCTestCase {
                           "unbind must retire layoutWriter state even if the host was not currently bound")
 
         let store = try LoomSource.read("HostStore.swift")
+        XCTAssertTrue(store.contains("private let pageStates = HostPageStateStore()"))
         let deleteBody = try LoomSource.slice(store, from: "func delete(_ id: UUID, completion:", to: "/// Local ports")
         let removeHost = try XCTUnwrap(deleteBody.range(of: "hosts.removeAll { $0.id == id }"))
         let deleteLayout = try XCTUnwrap(deleteBody.range(of: "try HostLayoutWriter.delete(hostID: id, from: layouts)"))
+        let deletePageState = try XCTUnwrap(deleteBody.range(of: "try HostLayoutWriter.deletePageState(hostID: id, from: pageStates)"))
         XCTAssertLessThan(removeHost.lowerBound, deleteLayout.lowerBound,
                           "HostStore.delete must remove the host before deleting its layout on HostLayoutWriter.queue")
+        XCTAssertLessThan(removeHost.lowerBound, deletePageState.lowerBound,
+                          "HostStore.delete must remove the host before deleting its page state on HostLayoutWriter.queue")
         XCTAssertFalse(deleteBody.contains("layouts.delete(hostID:"),
                        "HostStore.delete must not unlink Layouts/<id>.json directly off HostLayoutWriter.queue")
+        XCTAssertFalse(deleteBody.contains("pageStates.delete(hostID:"),
+                       "HostStore.delete must not unlink PageState/<id>.json directly off HostLayoutWriter.queue")
     }
 }

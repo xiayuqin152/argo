@@ -210,8 +210,10 @@ let pickedAgent = null; // a sidebar selection independent from the visible term
 // The Agent an Agent-row click is taking the view to: the tree shows it as
 // the current row until the focus lands (any focus event ends it), so the
 // row pressed (N7) does not hand the mark to its workspace for the switch.
-let landing = null; // { ws, id, seq }
-const landingOn = () => (landing && landing.seq === navSeq && landing.ws === app.wsId ? landing.id : null);
+let landing = null; // { hostID, ws, id, seq }
+const landingOn = () => (landing && landing.seq === navSeq && landing.ws === app.wsId
+  && (typeof sameHostID === 'function' ? sameHostID(landing.hostID || activeHostID(), activeHostID()) : (!landing.hostID || landing.hostID === activeHostID()))
+  ? landing.id : null);
 // N7: a left press on a Workspace or Agent row selects it in the press's own
 // frame and an Agent row of the context on screen shows its pane
 // (showOnPress); the click then runs the row's action, whose render takes
@@ -647,6 +649,60 @@ export function initSidebar(node, hk) {
       delete list._json;
     }
     if (mutated || hostFocused(hostID)) renderSoon();
+  });
+  bus.on('seen-marked', ({ items } = {}) => {
+    if (!Array.isArray(items) || !items.length) return;
+    let mutated = false;
+    for (const { run, hostID, at } of items) {
+      if (!run) continue;
+      const list = agentTerminalCache.bound(hostID || activeHostID()).get('all');
+      let listMutated = false;
+      for (const t of list || []) {
+        if (t.agent?.run === run && t.agent.state === 'done' && t.agent.stateStartedAt === at && t.agent.unread) {
+          t.agent.unread = false;
+          if (t.agent.attention === 2) t.agent.attention = 0;
+          listMutated = true;
+        }
+      }
+      if (listMutated && list) {
+        delete list._etag;
+        delete list._json;
+        mutated = true;
+      }
+    }
+    if (mutated) renderSoon();
+  });
+  bus.on('seen-undone', ({ hostIDs, items } = {}) => {
+    let mutated = false;
+    if (Array.isArray(items) && items.length) {
+      for (const { run, hostID, at } of items) {
+        if (!run) continue;
+        const list = agentTerminalCache.bound(hostID || activeHostID()).get('all');
+        let listMutated = false;
+        for (const t of list || []) {
+          if (t.agent?.run === run && t.agent.state === 'done' && t.agent.stateStartedAt === at && !t.agent.unread) {
+            t.agent.unread = true;
+            if (!t.agent.attention) t.agent.attention = 2;
+            listMutated = true;
+          }
+        }
+        if (listMutated && list) {
+          delete list._etag;
+          delete list._json;
+          mutated = true;
+        }
+      }
+    } else {
+      for (const h of Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()]) {
+        const list = agentTerminalCache.bound(h || activeHostID()).get('all');
+        if (list) {
+          delete list._etag;
+          delete list._json;
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) renderSoon();
   });
   setInterval(() => {
     if (document.hidden) return;
@@ -2039,22 +2095,25 @@ export async function closeAgentTerminal(ws, item, title) {
 }
 async function openAgentRow(ws, item) {
   const seq = ++navSeq;
-  landing = { ws: ws.id, id: item.terminalId, seq };
+  if (typeof beginNavigation === 'function') beginNavigation();
+  landing = { hostID: ws.hostID || activeHostID(), ws: ws.id, id: item.terminalId, seq };
   let landed = false;
   const existingPane = typeof paneOf === 'function' ? paneOf(item.terminalId, ws.hostID) : null;
   const wantLatest = !!(item.unread || existingPane?.unread?.() || existingPane?.chat?.tailEnd !== undefined);
   try {
     const local = sameHostID(ws.hostID || activeHostID(), activeHostID());
     const nav = hooks.pick(ws.id, item.context || null, ws.hostID);
+    const intent = typeof navigationIntent === 'function' ? navigationIntent() : () => true;
     // N4: a revisited workspace is drawn with its live panes before the list
     // read ends; the Agent's terminal takes the keyboard now.
-    const early = isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId, { revealLatest: wantLatest });
+    const early = seq === navSeq && isFocusedWs(ws) && workspaceSettling() && focusTerminal(item.terminalId, { intent, revealLatest: wantLatest });
     const ui = local ? app.ui : null, ctx = app.ui.ctx;
-    try { await nav; }
+    let ok;
+    try { ok = await nav; }
     catch (e) { toastError('打开 Agent 失败：', e); return; }
-    if (seq !== navSeq || !isFocusedWs(ws) || (ui && (app.ui !== ui || app.ui.ctx !== ctx))) return;
+    if (ok === false || !intent() || seq !== navSeq || !isFocusedWs(ws) || (ui && (app.ui !== ui || app.ui.ctx !== ctx))) return;
     // The existing terminal is the destination; never open a new session page.
-    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, valid: () => seq === navSeq, revealLatest: wantLatest });
+    landed = early ? !!paneOf(item.terminalId) : await openTerminal(item.terminalId, { hostID: ws.hostID, ws: ws.id, intent, valid: () => seq === navSeq && intent(), revealLatest: wantLatest });
   } finally {
     // Not landed (failed, gone, or overtaken): the tree stops showing this
     // Agent as the destination.
@@ -2375,12 +2434,16 @@ export async function openActivities(ws) {
         'aria-label': `${a.title || a.profile}，${typeof agentDisplayText === 'function' ? agentDisplayText(a) : stateLabel(a)}${extra.map((x) => '，' + x.label).join('')}`,
         onclick: async () => {
           ctl.close(null);
+          if (typeof beginNavigation === 'function') beginNavigation();
           const seq = ++navSeq;
           const targetWs = a.ws || ws.id;
-          try { await hooks.pick(targetWs, ctx); }
+          const nav = hooks.pick(targetWs, ctx);
+          const intent = typeof navigationIntent === 'function' ? navigationIntent() : () => true;
+          let ok;
+          try { ok = await nav; }
           catch (e) { toastError('打开会话失败：', e); return; }
-          if (seq !== navSeq || !hostFocused(ws.hostID || activeHostID()) || app.wsId !== targetWs || app.ui.ctx !== ctx) return;
-          await openTerminal(a.terminal, { hostID: ws.hostID, ws: targetWs, valid: () => seq === navSeq });
+          if (ok === false || !intent() || seq !== navSeq || !hostFocused(ws.hostID || activeHostID()) || app.wsId !== targetWs || app.ui.ctx !== ctx) return;
+          await openTerminal(a.terminal, { hostID: ws.hostID, ws: targetWs, intent, valid: () => seq === navSeq && intent() });
         } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a), { sm: true })), ...extra.map((x) => x.node)));
     }
     for (const { a } of unique.filter(({ a }) => a.background)) {

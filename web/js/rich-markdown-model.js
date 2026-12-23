@@ -75,8 +75,9 @@ function phrasing(node) {
     }
     for (const mark of [...child.marks].reverse()) {
       const type = { em: 'emphasis', strong: 'strong', strike: 'delete', link: 'link', code: 'inlineCode' }[mark.type.name];
-      if (type === 'inlineCode') a = { type, value: child.text };
-      else a = { type, children: [a], ...(type === 'link' ? { url: mark.attrs.href, title: mark.attrs.title } : {}) };
+      if (type === 'inlineCode') {
+        if (child.isText) a = { type, value: child.text };
+      } else a = { type, children: [a], ...(type === 'link' ? { url: mark.attrs.href, title: mark.attrs.title } : {}) };
     }
     // Merge adjacent identical mark wrappers (e.g. text on both sides of an image).
     const prev = out.at(-1);

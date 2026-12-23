@@ -6772,7 +6772,7 @@ export function showVisited(id) {
   const cached = visited.get(id);
   const list = revisitList({ cached, contexts: app.ui.contexts, present: presentFor(cached || []) });
   const infos = list && list.map(pooledInfo).filter(Boolean);
-  if (!list || !infos.length || !showWorkspace(infos)) return false;
+  if (!list || !infos.length || !showWorkspace(infos, { sweepStale: false })) return false;
   settling = true;
   settlingIds = new Set(list.map((t) => t.id));
   return true;
@@ -6782,7 +6782,7 @@ export function showVisited(id) {
 // and correct in place when the switch's own read answers, as a revisit does.
 // The visible panes connect now and take the prefetched io streams.
 export function showPrefetched(list, { save = true, prune = true } = {}) {
-  if (!showWorkspace(list, { save, prune })) return false;
+  if (!showWorkspace(list, { save, prune, sweepStale: false })) return false;
   settling = true;
   settlingIds = new Set(list.map((t) => t.id));
   return true;
@@ -6817,7 +6817,7 @@ export function beginWorkspace({ state = 'loading', message = '', retry = null, 
 }
 
 // Called only with a successful, well-formed terminal list for app.wsId.
-export function showWorkspace(list, { save = true, prune = true, startedAt } = {}) {
+export function showWorkspace(list, { save = true, prune = true, sweepStale = true, startedAt } = {}) {
   const valid = validTerminalList(list, app.wsId);
   if (!valid) return false;
   carryFloatingLayout();
@@ -6853,7 +6853,15 @@ export function showWorkspace(list, { save = true, prune = true, startedAt } = {
   }
   if (observations.dirtyTabs) renderTabs();
   if (observations.changed) bus.emit('terminals-changed');
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if ((p.released || p.gone) && panes.bound(p.hostID).get(p.key) !== p && !isFloating(p)) p.dispose({ closed: !!p.gone }); }
+  const eqHost = typeof sameHostID === 'function' ? sameHostID : (a, b) => a === b;
+  for (const id of [...pool.panes.keys()]) {
+    const p = pool.get(id);
+    const floatingPane = typeof isFloating === 'function' && isFloating(p);
+    const staleInWs = prune && sweepStale && !!app.wsId && eqHost(p.hostID || hostID, hostID) && p.ws === app.wsId;
+    if ((p.released || p.gone || staleInWs) && panes.bound(p.hostID).get(p.key) !== p && !floatingPane) {
+      p.dispose({ closed: !!(p.gone || staleInWs) });
+    }
+  }
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
     if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
@@ -6944,22 +6952,46 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   for (const p of removedPanes) {
     if (pool.get(poolKey(p.id, p.hostID)) === p) p.dispose({ closed: true });
   }
-  // Pool-only released panes never mounted a view this settle (LRU evicted, no
-  // socket to learn the delete off-screen). Symmetric with showWorkspace's
-  // sweep; the removedPanes pass above already covered any that were mounted.
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if ((p.released || p.gone) && panes.bound(p.hostID).get(p.key) !== p && !isFloating(p)) p.dispose({ closed: !!p.gone }); }
+  // Pool-only released or deleted panes never mounted a view this settle (LRU
+  // evicted or omitted from showVisited/showPrefetched, no socket to learn the
+  // delete off-screen). Symmetric with showWorkspace's sweep; the removedPanes
+  // pass above already covered any that were mounted.
+  const eqHost = typeof sameHostID === 'function' ? sameHostID : (a, b) => a === b;
+  for (const id of [...pool.panes.keys()]) {
+    const p = pool.get(id);
+    const floatingPane = typeof isFloating === 'function' && isFloating(p);
+    const staleInWs = prune && !!app.wsId && eqHost(p.hostID || hostID, hostID) && p.ws === app.wsId;
+    if ((p.released || p.gone || staleInWs) && panes.bound(p.hostID).get(p.key) !== p && !floatingPane) {
+      p.dispose({ closed: !!(p.gone || staleInWs) });
+    }
+  }
   for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
     applyBroadcast(tab);
     reconcileBroadcast(tab);
   }
+  const liveNonTermKeys = new Set();
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
-    if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
+    if (leaf.k === 'terminal') continue;
+    const key = paneKey(leaf);
+    if (panes.has(key)) { liveNonTermKeys.add(key); continue; }
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
-    if (p) panes.set(p.key, p); else if (prune) tab.tree = removeLeaf(tab.tree, paneKey(leaf));
+    if (p) { panes.set(p.key, p); liveNonTermKeys.add(p.key); }
+    else if (prune) tab.tree = removeLeaf(tab.tree, key);
+  }
+  const staleNonTerms = [];
+  for (const [key, p] of [...panes.entries()]) {
+    if (p.kind !== 'terminal' && !liveNonTermKeys.has(key)) {
+      panes.delete(key);
+      staleNonTerms.push(p);
+    }
   }
   tidyTabs();
   const owner = document.activeElement;
   const ownerInArea = !!owner && !!bodyEl?.contains(owner);
+  for (const p of staleNonTerms) {
+    p.el?.remove?.();
+    p.dispose?.();
+  }
   let changed = observations.changed || before.size !== Object.keys(app.ui.contexts).length;
   for (const [ctx, c] of Object.entries(app.ui.contexts)) {
     const was = before.get(ctx);

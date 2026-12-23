@@ -133,22 +133,22 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	return supervise.Run(ctx, supervise.Options{
-		Backup:         map[string]string{"state": stateRoot, "config": configRoot},
-		Skip:           rollbackSkipDirs(),
-		Exe:            exe,
-		Args:           append([]string{"serve"}, v.serveFlags()...),
-		Dir:            home,
-		StateDir:       dir,
-		Link:           v.link,
-		Log:            log,
-		LogOptions:     loomdLog,
-		Health:         supervisorHealth(v.serveOptions, token),
-		PTYDPing:       pty.Ping,
-		Preflight:      handoverPreflight,
-		BeforeRollback: rollbackPutBack,
-		Report:         supervise.Report,
-		Notify:         supervise.Notify,
-		UpgradeGrace:   v.upgradeGrace,
+		Backup:          map[string]string{"state": stateRoot, "config": configRoot},
+		Skip:            rollbackSkipDirs(),
+		Exe:             exe,
+		Args:            append([]string{"serve"}, v.serveFlags()...),
+		Dir:             home,
+		StateDir:        dir,
+		Link:            v.link,
+		Log:             log,
+		LogOptions:      loomdLog,
+		Health:          supervisorHealth(v.serveOptions, token),
+		PTYDPingContext: pty.PingContext,
+		Preflight:       handoverPreflight,
+		BeforeRollback:  rollbackPutBack,
+		Report:          supervise.Report,
+		Notify:          supervise.Notify,
+		UpgradeGrace:    v.upgradeGrace,
 	})
 }
 

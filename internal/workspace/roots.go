@@ -396,7 +396,7 @@ func InspectCheckout(real string) (discover.Checkout, error) {
 			return confirmed, checkErr
 		}
 		if c != confirmed || !admin.unchanged() {
-			return confirmed, discover.ErrNotCheckout
+			return confirmed, nil // metadata changed mid-inspection; return fresh result without caching
 		}
 	}
 	if err != nil && stamp.exists && stamp.mode&unix.S_IFMT == unix.S_IFREG {

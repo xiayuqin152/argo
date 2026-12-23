@@ -140,8 +140,11 @@ type Options struct {
 	// LogOptions are the rotation bounds of Log (for reading its tail).
 	LogOptions logrotate.Options
 	Health     func(ctx context.Context, pid int) error // pid of the child being checked
-	// PTYDPing returns ptyd's pid; nil does not watch ptyd.
+	// PTYDPing returns ptyd's pid; nil does not watch ptyd (unless PTYDPingContext is set).
 	PTYDPing func() (int, error)
+	// PTYDPingContext is the cancellable form of PTYDPing; when set, watchPTYD
+	// uses it instead of PTYDPing so shutdown cancels any in-flight ping.
+	PTYDPingContext func(ctx context.Context) (int, error)
 	// Preflight admits the binary of an upgrade handover (D68) with the
 	// confirmation code serve recorded; an error keeps the current binary.
 	Preflight func(exe, confirm string) error
@@ -329,8 +332,12 @@ func Run(ctx context.Context, o Options) error {
 		stopWatch()
 		s.flushWG.Wait()
 	}()
-	if o.PTYDPing != nil {
-		go s.watchPTYD(watch)
+	if o.PTYDPingContext != nil || o.PTYDPing != nil {
+		s.flushWG.Add(1)
+		go func() {
+			defer s.flushWG.Done()
+			s.watchPTYD(watch)
+		}()
 	}
 	exe := o.Exe
 	var prev previousBinary
@@ -1137,11 +1144,26 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 	if aliveOf == nil {
 		aliveOf = defaultProcAlive
 	}
+	ping := s.o.PTYDPingContext
+	if ping == nil {
+		if s.o.PTYDPing == nil {
+			return
+		}
+		ping = func(context.Context) (int, error) {
+			return s.o.PTYDPing()
+		}
+	}
 	last := 0
 	lastStart := ""
 	unresponsive := false
 	for {
-		pid, err := s.o.PTYDPing()
+		if ctx.Err() != nil {
+			return
+		}
+		pid, err := ping(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			pid = 0
 		}
@@ -1192,10 +1214,12 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 			s.status.PTYD = pid
 			s.mu.Unlock()
 		}
+		timer := time.NewTimer(s.o.PTYDEvery)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(s.o.PTYDEvery):
+		case <-timer.C:
 		}
 	}
 }

@@ -559,6 +559,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         bound[id] = session
         let tabs = BrowserTabsController(hostID: id, page: webView, sheetPrompts: sheetPrompts)
         tabs.hostName = { [weak self] in self?.hostName(id) ?? "远程" }
+        tabs.onOpenExternal = { [weak self] url in self?.openBrowserExternalURL(url, hostID: id) }
         tabs.attach(container: content)
         browsers[id] = tabs
         installCallbacks(session, isPage: id == hostID)
@@ -2344,6 +2345,20 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// page (a toast), never open this Mac's port (N1/N2).
     private func reportSystemOpenRefusal(_ reason: String, hostID: UUID, url: URL) {
         evaluate(NativeBridge.loopbackRefusal("这个远程本地地址无法经隧道打开：\(reason)", hostID: hostID, url: url.absoluteString))
+    }
+
+    /// System-browser open from a host's browser tab toolbar: enforce the same
+    /// remote-loopback forwarding and refusal boundary as page links.
+    private func openBrowserExternalURL(_ url: URL, hostID: UUID) {
+        guard !closed, let routed = bound[hostID] else { return }
+        switch BrowserEgress.systemOpen(url: url, remote: !routed.isLocal) {
+        case .notRemoteLoopback:
+            NSWorkspace.shared.open(url)
+        case .forward(let target):
+            routed.openWorkspacePort(target.port, path: target.path, secure: target.secure)
+        case .refused(let reason):
+            reportSystemOpenRefusal(reason, hostID: routed.hostID, url: url)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

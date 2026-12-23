@@ -848,4 +848,95 @@ extension TunnelWiringTests {
         XCTAssertEqual(host.status, "已停止（3/3）")
         XCTAssertTrue(host.recovery.isExhausted)
     }
+
+    func testOnHelloGuardsInitialConnectAndRefreshesDaemonTokenBeforeOnline() throws {
+        let host = read(relative: "Sources/Loom/HostSession.swift")
+        let hello = try LoomSource.slice(host, from: "tunnel.onHello = {", to: "tunnel.onRTT = {")
+        let lastHello = try XCTUnwrap(hello.range(of: "self.lastHello = hello")).lowerBound
+        let linkUpProgress = try XCTUnwrap(hello.range(of: "self.progress.linkUp()")).lowerBound
+        let tokenGuard = try XCTUnwrap(hello.range(of: "guard let token = self.core.token else { return }")).lowerBound
+        let markLinkUp = try XCTUnwrap(hello.range(of: "self.core.markLinkUp()")).lowerBound
+        let restartStreams = try XCTUnwrap(hello.range(of: "self.core.restartStreamsAfterExternalEvent(linkRecovered: true)")).lowerBound
+        let onLinkRec = try XCTUnwrap(hello.range(of: "self.onLinkRecovered?()")).lowerBound
+        let startBrowser = try XCTUnwrap(hello.range(of: "self.startBrowserHost()")).lowerBound
+        let onHelloCb = try XCTUnwrap(hello.range(of: "self.onHello?(hello)")).lowerBound
+
+        XCTAssertLessThan(lastHello, tokenGuard)
+        XCTAssertLessThan(linkUpProgress, tokenGuard)
+        XCTAssertLessThan(tokenGuard, markLinkUp, "initial connect without core.token must return before markLinkUp")
+        XCTAssertLessThan(tokenGuard, restartStreams, "initial connect must not burn the 30 s stream recovery gate")
+        XCTAssertLessThan(tokenGuard, onLinkRec)
+        XCTAssertLessThan(tokenGuard, startBrowser)
+        XCTAssertLessThan(tokenGuard, onHelloCb)
+
+        let daemonBranch = try LoomSource.slice(hello, from: "if daemonChanged {", to: "} else {")
+        let fetchToken = try XCTUnwrap(daemonBranch.range(of: "let fetchedToken = (try? await tunnel.loomdToken(timeout: 10)) ?? \"\"")).lowerBound
+        let healthWait = try XCTUnwrap(daemonBranch.range(of: "let refreshed = fetchedToken.isEmpty ? nil : await Health.wait(port: port, token: fetchedToken, timeout: 10)")).lowerBound
+        let healthGuard = try XCTUnwrap(daemonBranch.range(of: "guard let health = refreshed else {")).lowerBound
+        let onlineCall = try XCTUnwrap(daemonBranch.range(of: "self.core.transportOnline(port: port, token: activeToken,")).lowerBound
+        let bindDeps = try XCTUnwrap(daemonBranch.range(of: "self.bindRemoteDependents(port: port, token: activeToken, health: health, tunnel: tunnel)")).lowerBound
+
+        XCTAssertLessThan(fetchToken, healthWait)
+        XCTAssertLessThan(healthWait, healthGuard)
+        XCTAssertLessThan(healthGuard, onlineCall)
+        XCTAssertLessThan(onlineCall, bindDeps)
+        XCTAssertEqual(
+            daemonBranch.components(separatedBy: "self.tunnelEventSeq == eventSeq, self.core.token == token").count - 1,
+            2,
+            "daemonChanged must re-check eventSeq and token after both loomdToken and Health.wait"
+        )
+
+        let failedBranch = try LoomSource.slice(daemonBranch, from: "guard let health = refreshed else {", to: "activeToken = fetchedToken")
+        XCTAssertTrue(failedBranch.contains("self.stopTunnel()"))
+        XCTAssertTrue(failedBranch.contains("self.core.connectFailed(reason: reason, pairingRequired: false, retryable: true)"))
+        XCTAssertTrue(failedBranch.contains("self.pushConnection()"))
+        XCTAssertTrue(failedBranch.contains("self.onStatus?(reason, false, true)"))
+        XCTAssertFalse(failedBranch.contains("transportOnline"))
+        XCTAssertFalse(failedBranch.contains("markLinkUp"))
+
+        XCTAssertTrue(hello.contains("self.domainCleanupConsumer().drain(port: self.localPort, token: activeToken)"))
+
+        let remote = try LoomSource.slice(host, from: "private func runRemote(seq: Int) async {", to: "private func runLocal(seq: Int) async {")
+        let remoteOnline = try XCTUnwrap(remote.range(of: "core.transportOnline(port: ports.0, token: token,")).lowerBound
+        let remoteReset = try XCTUnwrap(remote.range(of: "if core.macRecovery.isExhausted || core.attentionRecovery.isExhausted { core.restartStreamsAfterExternalEvent(linkRecovered: true) }")).lowerBound
+        let remoteLinkRec = try XCTUnwrap(remote.range(of: "onLinkRecovered?()")).lowerBound
+        let remoteBind = try XCTUnwrap(remote.range(of: "bindRemoteDependents(port: ports.0, token: token, health: health, tunnel: tunnel)")).lowerBound
+        XCTAssertLessThan(remoteOnline, remoteReset)
+        XCTAssertLessThan(remoteReset, remoteBind)
+        XCTAssertLessThan(remoteOnline, remoteLinkRec)
+    }
+
+    @MainActor
+    func testInitialConnectPreservesStreamGateWhileExhaustedRecoveryResetsAndHealthFailureFailsCore() {
+        let core = HostSessionCore(hostID: UUID(), kind: .remote, name: "remote-box")
+        XCTAssertTrue(core.beginConnect(manual: false))
+        XCTAssertNil(core.token, "initial connect starts with nil token")
+
+        // When neither stream is exhausted on clean initial connect, skipping
+        // restartStreamsAfterExternalEvent preserves the 30 s external-recovery gate.
+        XCTAssertFalse(core.macRecovery.isExhausted)
+        XCTAssertFalse(core.attentionRecovery.isExhausted)
+        core.transportOnline(port: 18080, token: "tok-1", capabilities: ["agents.attention"])
+        XCTAssertEqual(core.state, .online)
+        XCTAssertEqual(core.token, "tok-1")
+
+        // Exhaust macRecovery, then simulate a subsequent non-manual connect pass succeeding.
+        for _ in 0..<3 { _ = core.macRecovery.failed() }
+        XCTAssertTrue(core.macRecovery.isExhausted)
+        XCTAssertTrue(core.beginConnect(manual: false))
+        core.transportOnline(port: 18080, token: "tok-2", capabilities: ["agents.attention"])
+        if core.macRecovery.isExhausted || core.attentionRecovery.isExhausted {
+            core.restartStreamsAfterExternalEvent(linkRecovered: true)
+        }
+        XCTAssertFalse(core.macRecovery.isExhausted, "exhausted stream must recover on successful connect")
+
+        // Simulate daemonChanged reconnect where refreshed Health.wait returns nil:
+        // connectFailed transitions out of online and allows external recovery.
+        core.transportExited(message: "eof", attempt: 1, max: 3)
+        XCTAssertEqual(core.token, "tok-2")
+        core.connectFailed(reason: "远程守护进程重启后健康检查未通过，请稍后重连", pairingRequired: false, retryable: true)
+        XCTAssertEqual(core.state, .failed(reason: "远程守护进程重启后健康检查未通过，请稍后重连"))
+        XCTAssertNil(core.token)
+        XCTAssertTrue(core.canStartExternalRound)
+    }
 }
