@@ -625,3 +625,102 @@ public struct BrowserDarkFetchCache<Value> {
         }
     }
 }
+
+/// Bounded per-`(pageHost, cssURL)` sliding-window burst limiter for
+/// `BrowserDarkModeController.fetchCrossOriginResource`. Stops pathological
+/// stylesheet re-insertion loops from repeatedly invoking the cross-origin
+/// fetch relay (even on cache hits) and pumping unbounded CSS payloads across XPC IPC.
+public struct BrowserDarkFetchBurstGuard: Equatable, Sendable {
+    public static let defaultMaxRequests = 8
+    public static let defaultWindowNs: UInt64 = 10_000_000_000
+    public static let defaultMaxKeys = 256
+
+    private struct Key: Hashable, Sendable {
+        let pageHost: String
+        let cssURL: String
+    }
+
+    private struct Bucket: Equatable, Sendable {
+        var timestamps: [UInt64]
+        var lastSeen: UInt64
+        var order: UInt64
+    }
+
+    public let maxRequests: Int
+    public let windowNs: UInt64
+    public let maxKeys: Int
+    private var buckets: [Key: Bucket] = [:]
+    private var nextOrder: UInt64 = 0
+
+    public init(
+        maxRequests: Int = Self.defaultMaxRequests,
+        windowNs: UInt64 = Self.defaultWindowNs,
+        maxKeys: Int = Self.defaultMaxKeys
+    ) {
+        self.maxRequests = max(1, maxRequests)
+        self.windowNs = max(1, windowNs)
+        self.maxKeys = max(1, maxKeys)
+    }
+
+    public var count: Int { buckets.count }
+
+    public mutating func allow(pageURL: URL, url: URL, now: UInt64) -> Bool {
+        let host = BrowserDarkMode.site(of: pageURL) ?? pageURL.host?.lowercased() ?? ""
+        return allow(pageHost: host, cssURL: url.absoluteString, now: now)
+    }
+
+    public mutating func allow(pageHost: String, cssURL: String, now: UInt64) -> Bool {
+        let key = Key(pageHost: pageHost.lowercased(), cssURL: cssURL)
+        nextOrder &+= 1
+        if var bucket = buckets[key] {
+            bucket.timestamps.removeAll { !isWithinWindow($0, now: now) }
+            bucket.lastSeen = now
+            bucket.order = nextOrder
+            guard bucket.timestamps.count < maxRequests else {
+                buckets[key] = bucket
+                return false
+            }
+            bucket.timestamps.append(now)
+            buckets[key] = bucket
+            return true
+        }
+        if buckets.count >= maxKeys {
+            pruneExpired(now: now)
+            while buckets.count >= maxKeys, let victim = oldestKey() {
+                buckets.removeValue(forKey: victim)
+            }
+        }
+        buckets[key] = Bucket(timestamps: [now], lastSeen: now, order: nextOrder)
+        return true
+    }
+
+    public mutating func pruneExpired(now: UInt64) {
+        let expiredKeys = buckets.compactMap { key, bucket -> Key? in
+            bucket.timestamps.contains(where: { isWithinWindow($0, now: now) }) ? nil : key
+        }
+        for key in expiredKeys {
+            buckets.removeValue(forKey: key)
+        }
+        if buckets.isEmpty {
+            buckets.removeAll(keepingCapacity: false)
+        }
+    }
+
+    public mutating func removeAll() {
+        buckets.removeAll(keepingCapacity: false)
+    }
+
+    private func isWithinWindow(_ ts: UInt64, now: UInt64) -> Bool {
+        if ts > now { return true }
+        return (now - ts) < windowNs
+    }
+
+    private func oldestKey() -> Key? {
+        buckets.min(by: {
+            if $0.value.lastSeen != $1.value.lastSeen { return $0.value.lastSeen < $1.value.lastSeen }
+            if $0.value.order != $1.value.order { return $0.value.order < $1.value.order }
+            if $0.key.pageHost != $1.key.pageHost { return $0.key.pageHost < $1.key.pageHost }
+            return $0.key.cssURL < $1.key.cssURL
+        })?.key
+    }
+}

@@ -360,12 +360,107 @@ final class BrowserMemoryWatchdogTests: XCTestCase {
             XCTAssertTrue(asyncWrapper.contains(fn), "BrowserWebViewAsync missing \(fn)")
         }
 
-        // SSO async window.open popup support with per-tab burst rate limiting.
+        // SSO async window.open popup support with per-tab burst rate limiting and per-tab WKProcessPool isolation.
         let tabCfg = try LoomSource.slice(tabs, from: "private func configuration() -> WKWebViewConfiguration {", to: "private func makeView(")
+        XCTAssertTrue(tabCfg.contains("config.websiteDataStore = store"))
+        XCTAssertTrue(tabCfg.contains("config.processPool = WKProcessPool()"))
         XCTAssertTrue(tabCfg.contains("config.preferences.javaScriptCanOpenWindowsAutomatically = true"))
+        let makeViewSrc = try LoomSource.slice(tabs, from: "private func makeView(tabID: String, configuration: WKWebViewConfiguration? = nil)", to: "func webView(for id: String, load: Bool = true)")
+        XCTAssertTrue(makeViewSrc.contains("let config = configuration ?? self.configuration()"))
+        XCTAssertFalse(makeViewSrc.contains("processPool ="), "popup WKWebViewConfiguration passed from WebKit must keep its opener processPool")
+        let offscreenMake = try LoomSource.slice(tabs, from: "func makeOffscreenCaptureView(", to: "func releaseOffscreenCaptureView(")
+        XCTAssertTrue(offscreenMake.contains("config.websiteDataStore = store"))
+        XCTAssertTrue(offscreenMake.contains("config.processPool = WKProcessPool()"))
         let createPopup = try LoomSource.slice(tabs, from: "func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,", to: "func webViewDidClose(")
         XCTAssertTrue(createPopup.contains("BrowserPopupRateGate.classify(action.request.url)"))
         XCTAssertTrue(createPopup.contains("popupRateGate.allow("))
+        XCTAssertFalse(createPopup.contains("processPool ="), "createWebViewWith must pass WebKit's popup configuration untouched")
+
+        // Strict-aliasing pointer hygiene for proc_pid_rusage in BrowserMemoryWatchdog.
+        let watchdogSrc = try LoomSource.read("BrowserMemoryWatchdog.swift", target: "LoomKit")
+        let footprintFn = try LoomSource.slice(watchdogSrc, from: "public static func physicalFootprint(pid: Int32) -> UInt64? {", to: "/// Reads process UID and start timestamp")
+        XCTAssertTrue(footprintFn.contains("withUnsafeMutablePointer(to: &info)"))
+        XCTAssertTrue(footprintFn.contains("withMemoryRebound(to: rusage_info_t?.self, capacity: 1)"))
+        XCTAssertTrue(footprintFn.contains("proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)"))
+        XCTAssertFalse(footprintFn.contains("assumingMemoryBound"))
+
+        // Per-(pageHost, cssURL) burst guard in BrowserDarkModeController runs after URL validation and before cache hits.
+        let dark = try LoomSource.read("BrowserDarkMode.swift")
+        XCTAssertTrue(dark.contains("private var fetchBurstGuard = BrowserDarkFetchBurstGuard()"))
+        let fetch = try LoomSource.slice(dark, from: "func fetchCrossOriginResource(", to: "private func storeCache(")
+        let validatedIdx = try XCTUnwrap(fetch.range(of: "BrowserDarkFetchPolicy.validatedURL(")).lowerBound
+        let guardIdx = try XCTUnwrap(fetch.range(of: "guard fetchBurstGuard.allow(pageURL: pageURL, url: url, now: now) else")).lowerBound
+        let guardErrIdx = try XCTUnwrap(fetch.range(of: "return [\"ok\": false, \"error\": \"fetch throttled\"]")).lowerBound
+        let cacheGetIdx = try XCTUnwrap(fetch.range(of: "fetchCache.get(cacheKey, now: now)")).lowerBound
+        XCTAssertLessThan(validatedIdx, guardIdx, "burst guard runs after URL validation")
+        XCTAssertLessThan(guardIdx, guardErrIdx)
+        XCTAssertLessThan(guardErrIdx, cacheGetIdx, "burst guard must gate cache hits too so runaway stylesheet loops cannot pump strings across XPC IPC")
+        let clearCache = try LoomSource.slice(dark, from: "func clearFetchCache() {", to: "func install(")
+        XCTAssertTrue(clearCache.contains("fetchBurstGuard.pruneExpired("))
+        let darkShutdown = try LoomSource.slice(dark, from: "func shutdown() {", to: "func update(")
+        XCTAssertTrue(darkShutdown.contains("fetchBurstGuard.removeAll()"))
+    }
+
+    func testDarkFetchBurstGuardBoundsPerHostURLBurstsAndMemory() throws {
+        XCTAssertEqual(BrowserDarkFetchBurstGuard.defaultMaxRequests, 8)
+        XCTAssertEqual(BrowserDarkFetchBurstGuard.defaultWindowNs, 10_000_000_000)
+        XCTAssertEqual(BrowserDarkFetchBurstGuard.defaultMaxKeys, 256)
+
+        let sec: UInt64 = 1_000_000_000
+        var limiter = BrowserDarkFetchBurstGuard()
+        let page1 = try XCTUnwrap(URL(string: "https://App.Example.com/doc/1"))
+        let page2 = try XCTUnwrap(URL(string: "https://app.example.com/doc/2"))
+        let otherHostPage = try XCTUnwrap(URL(string: "https://other.example.com/doc/1"))
+        let cssA = try XCTUnwrap(URL(string: "https://cdn.example.com/assets/theme.css"))
+        let cssB = try XCTUnwrap(URL(string: "https://cdn.example.com/assets/extra.css"))
+
+        // Safe at now == 0 (no unsigned underflow) and case-insensitive across page paths on the same host.
+        for i in 0..<8 {
+            let page = (i % 2 == 0) ? page1 : page2
+            XCTAssertTrue(limiter.allow(pageURL: page, url: cssA, now: UInt64(i) * sec), "request #\(i + 1) should be allowed")
+        }
+        // 9th request within 10s window is blocked.
+        XCTAssertFalse(limiter.allow(pageURL: page1, url: cssA, now: 8 * sec))
+        XCTAssertFalse(limiter.allow(pageURL: page2, url: cssA, now: 10 * sec - 1))
+
+        // Different pageHost or different cssURL remains unaffected.
+        XCTAssertTrue(limiter.allow(pageURL: otherHostPage, url: cssA, now: 8 * sec))
+        XCTAssertTrue(limiter.allow(pageURL: page1, url: cssB, now: 8 * sec))
+
+        // Sliding window expires exact 10s after the earliest allowed request (t = 0).
+        XCTAssertTrue(limiter.allow(pageURL: page1, url: cssA, now: 10 * sec))
+        // Immediately hitting again at 10.5s still has 8 active timestamps [1..7, 10] -> blocked.
+        XCTAssertFalse(limiter.allow(pageURL: page1, url: cssA, now: 10 * sec + 500_000_000))
+
+        // Bounded key count: expired keys are pruned first, and actively hammered rate-limited keys
+        // are retained over older idle keys.
+        var bounded = BrowserDarkFetchBurstGuard(maxRequests: 2, windowNs: 10 * sec, maxKeys: 3)
+        XCTAssertTrue(bounded.allow(pageHost: "idle.example.com", cssURL: "https://cdn.example.com/idle.css", now: 1 * sec))
+        XCTAssertTrue(bounded.allow(pageHost: "loop.example.com", cssURL: "https://cdn.example.com/loop.css", now: 2 * sec))
+        XCTAssertTrue(bounded.allow(pageHost: "loop.example.com", cssURL: "https://cdn.example.com/loop.css", now: 3 * sec))
+        XCTAssertTrue(bounded.allow(pageHost: "mid.example.com", cssURL: "https://cdn.example.com/mid.css", now: 4 * sec))
+        XCTAssertEqual(bounded.count, 3)
+
+        // Hammer the looping key so its lastSeen stays newer than idle.example.com.
+        XCTAssertFalse(bounded.allow(pageHost: "loop.example.com", cssURL: "https://cdn.example.com/loop.css", now: 5 * sec))
+        // Adding a 4th distinct key evicts the oldest idle key, keeping maxKeys == 3 and keeping loop.example.com blocked.
+        XCTAssertTrue(bounded.allow(pageHost: "new.example.com", cssURL: "https://cdn.example.com/new.css", now: 6 * sec))
+        XCTAssertEqual(bounded.count, 3)
+        XCTAssertFalse(bounded.allow(pageHost: "loop.example.com", cssURL: "https://cdn.example.com/loop.css", now: 7 * sec))
+
+        // pruneExpired drops expired buckets and preserves active ones.
+        bounded.pruneExpired(now: 15 * sec)
+        XCTAssertEqual(bounded.count, 1) // only new.example.com (t = 6s, expires at 16s) remains
+        bounded.pruneExpired(now: 16 * sec)
+        XCTAssertEqual(bounded.count, 0)
+
+        // Safe near UInt64.max (no overflow) and removeAll resets state.
+        let nearMax = UInt64.max - 5
+        XCTAssertTrue(bounded.allow(pageHost: "max.example.com", cssURL: "https://cdn.example.com/m.css", now: nearMax))
+        XCTAssertTrue(bounded.allow(pageHost: "max.example.com", cssURL: "https://cdn.example.com/m.css", now: UInt64.max))
+        XCTAssertFalse(bounded.allow(pageHost: "max.example.com", cssURL: "https://cdn.example.com/m.css", now: UInt64.max))
+        bounded.removeAll()
+        XCTAssertEqual(bounded.count, 0)
     }
 
     func testPopupRateGateSupportsAsyncSSOPopupsAndBlocksPopupStorms() throws {

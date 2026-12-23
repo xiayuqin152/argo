@@ -8,9 +8,46 @@
 
   const nativeDarkFetch = globalThis.webkit?.messageHandlers?.argoDarkFetch;
   const inflightFetches = new Map();
+  const FETCH_CACHE_MAX_ENTRIES = 32;
+  const FETCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+  const fetchedTexts = new Map();
+  let fetchedTextBytes = 0;
   const FAILED_FETCH_TTL_MS = 60_000;
   const FAILED_FETCH_MAX = 256;
   const failedFetches = new Map();
+
+  function getCachedFetchedText(key) {
+    const entry = fetchedTexts.get(key);
+    if (!entry) return null;
+    fetchedTexts.delete(key);
+    fetchedTexts.set(key, entry);
+    return entry.text;
+  }
+
+  function rememberFetchedText(key, text) {
+    const bytes = text.length * 2;
+    if (bytes > FETCH_CACHE_MAX_BYTES) return;
+    if (fetchedTexts.has(key)) {
+      fetchedTextBytes -= fetchedTexts.get(key).bytes;
+      fetchedTexts.delete(key);
+    }
+    while (
+      fetchedTexts.size >= FETCH_CACHE_MAX_ENTRIES ||
+      fetchedTextBytes + bytes > FETCH_CACHE_MAX_BYTES
+    ) {
+      const oldest = fetchedTexts.keys().next().value;
+      if (oldest === undefined) break;
+      fetchedTextBytes -= fetchedTexts.get(oldest).bytes;
+      fetchedTexts.delete(oldest);
+    }
+    fetchedTexts.set(key, { text, bytes });
+    fetchedTextBytes += bytes;
+  }
+
+  function clearFetchedTexts() {
+    fetchedTexts.clear();
+    fetchedTextBytes = 0;
+  }
 
   function rememberFailedFetch(key, message) {
     if (failedFetches.has(key)) failedFetches.delete(key);
@@ -28,6 +65,10 @@
     }
     const resolved = new URL(String(url), location.href).href;
     const key = `${responseType}\0${resolved}`;
+    if (responseType === 'text') {
+      const cached = getCachedFetchedText(key);
+      if (cached !== null) return cached;
+    }
     const failed = failedFetches.get(key);
     if (failed) {
       if (Date.now() < failed.expiresAt) throw new Error(failed.message);
@@ -47,7 +88,11 @@
     })();
     inflightFetches.set(key, task);
     try {
-      return await task;
+      const text = await task;
+      if (responseType === 'text') {
+        rememberFetchedText(key, text);
+      }
+      return text;
     } catch (err) {
       rememberFailedFetch(key, err?.message || `dark fetch failed: ${resolved}`);
       throw err;
@@ -85,6 +130,7 @@
     detector.stopDarkThemeDetector();
     nativeDark = null;
     if (!wanted()) {
+      clearFetchedTexts();
       DarkReader.disable();
       return;
     }

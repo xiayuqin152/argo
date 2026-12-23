@@ -36,6 +36,7 @@ final class BrowserDarkModeController {
     private var fetchSession: URLSession?
     private var currentMode: PerformanceMode
     private var fetchCache: BrowserDarkFetchCache<[String: Any]>
+    private var fetchBurstGuard = BrowserDarkFetchBurstGuard()
     private var networkGeneration: UInt64 = 0
     private var isShutdown = false
 
@@ -53,6 +54,7 @@ final class BrowserDarkModeController {
 
     func clearFetchCache() {
         fetchCache = BrowserDarkFetchCache(mode: currentMode)
+        fetchBurstGuard.pruneExpired(now: DispatchTime.now().uptimeNanoseconds)
     }
 
     func install(into configuration: WKWebViewConfiguration) {
@@ -77,6 +79,7 @@ final class BrowserDarkModeController {
         fetchSession?.invalidateAndCancel()
         fetchSession = nil
         fetchCache.removeAll()
+        fetchBurstGuard.removeAll()
     }
 
     func shutdown() {
@@ -85,6 +88,7 @@ final class BrowserDarkModeController {
         fetchSession?.invalidateAndCancel()
         fetchSession = nil
         fetchCache.removeAll()
+        fetchBurstGuard.removeAll()
     }
 
     func update(_ next: BrowserDarkModeConfiguration, views: [LoomBrowserView], persist: Bool) {
@@ -101,6 +105,7 @@ final class BrowserDarkModeController {
             fetchSession?.invalidateAndCancel()
             fetchSession = nil
             fetchCache = BrowserDarkFetchCache(mode: currentMode)
+            fetchBurstGuard.removeAll()
         }
         guard repaint else { return }
         var controllers: [WKUserContentController] = []
@@ -154,8 +159,11 @@ final class BrowserDarkModeController {
         ) else {
             return ["ok": false, "error": "blocked url"]
         }
-        let cacheKey = BrowserDarkFetchPolicy.cacheKey(url: url, responseType: responseType, pageURL: pageURL)
         let now = DispatchTime.now().uptimeNanoseconds
+        guard fetchBurstGuard.allow(pageURL: pageURL, url: url, now: now) else {
+            return ["ok": false, "error": "fetch throttled"]
+        }
+        let cacheKey = BrowserDarkFetchPolicy.cacheKey(url: url, responseType: responseType, pageURL: pageURL)
         if let cached = fetchCache.get(cacheKey, now: now) {
             return cached
         }

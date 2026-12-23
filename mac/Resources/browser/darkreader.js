@@ -572,6 +572,7 @@
     }
 
     let anchor;
+    const MAX_PARSED_URL_CACHE_SIZE = 1024;
     const parsedURLCache = new Map();
     function fixBaseURL($url) {
         if (!anchor) {
@@ -587,11 +588,21 @@
         }
         if ($base) {
             const parsedURL = new URL($url, fixBaseURL($base));
-            parsedURLCache.set(key, parsedURL);
+            setBoundedMapEntry(
+                parsedURLCache,
+                key,
+                parsedURL,
+                MAX_PARSED_URL_CACHE_SIZE
+            );
             return parsedURL;
         }
         const parsedURL = new URL(fixBaseURL($url));
-        parsedURLCache.set($url, parsedURL);
+        setBoundedMapEntry(
+            parsedURLCache,
+            key,
+            parsedURL,
+            MAX_PARSED_URL_CACHE_SIZE
+        );
         return parsedURL;
     }
     function getAbsoluteURL($base, $relative) {
@@ -966,6 +977,12 @@
     function clearColorCache() {
         hslaParseCache.clear();
         rgbaParseCache.clear();
+        if (canvas$1) {
+            canvas$1.width = 0;
+            canvas$1.height = 0;
+            canvas$1 = null;
+            context$1 = null;
+        }
     }
     function hslToRGB({h, s, l, a = 1}) {
         if (s === 0) {
@@ -2150,7 +2167,9 @@
                 shorthandVarDepPropRegexps.forEach(([prop, regexp]) => {
                     const match = cssText.match(regexp);
                     if (match && match[1]) {
-                        const val = match[1].trim();
+                        const val = match[1]
+                            .replace(/\s*!important\s*$/i, "")
+                            .trim();
                         if (val.includes("var(")) {
                             iterate(prop, val);
                         }
@@ -2193,6 +2212,9 @@
             const sourceCSSText =
                 parentRule.parentStyleSheet?.ownerNode?.textContent;
             if (sourceCSSText) {
+                if (sourceCSSText.length > 32768) {
+                    return;
+                }
                 let escapedSelector = escapeRegExpSpecialChars(
                     parentRule.selectorText
                 );
@@ -3032,15 +3054,26 @@
                         (await loadImage(dataURL));
                 }
                 imageManager.addTask(() => {
-                    const analysis = analyzeImage(image);
-                    resolve({
-                        src: url,
-                        dataURL: analysis.isLarge ? "" : dataURL,
-                        width: image.width,
-                        height: image.height,
-                        useViewBox,
-                        ...analysis
-                    });
+                    try {
+                        const analysis = analyzeImage(image);
+                        resolve({
+                            src: url,
+                            dataURL: analysis.isLarge ? "" : dataURL,
+                            width: image.width,
+                            height: image.height,
+                            useViewBox,
+                            ...analysis
+                        });
+                    } catch (err) {
+                        reject(err);
+                    } finally {
+                        if (
+                            typeof ImageBitmap !== "undefined" &&
+                            image instanceof ImageBitmap
+                        ) {
+                            image.close();
+                        }
+                    }
                 });
             } catch (error) {
                 reject(error);
@@ -3088,24 +3121,23 @@
     const MAX_ANALYSIS_PIXELS_COUNT = 32 * 32;
     let canvas;
     let context;
-    function createCanvas() {
-        const maxWidth = MAX_ANALYSIS_PIXELS_COUNT;
-        const maxHeight = MAX_ANALYSIS_PIXELS_COUNT;
+    function createCanvas(width, height) {
         canvas = document.createElement("canvas");
-        canvas.width = maxWidth;
-        canvas.height = maxHeight;
+        canvas.width = width;
+        canvas.height = height;
         context = canvas.getContext("2d", {willReadFrequently: true});
         context.imageSmoothingEnabled = false;
     }
     function removeCanvas() {
+        if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
         canvas = null;
         context = null;
     }
     const LARGE_IMAGE_PIXELS_COUNT = 512 * 512;
     function analyzeImage(image) {
-        if (!canvas) {
-            createCanvas();
-        }
         let sw;
         let sh;
         if (image instanceof HTMLImageElement) {
@@ -3133,9 +3165,22 @@
         );
         const width = Math.ceil(sw * k);
         const height = Math.ceil(sh * k);
-        context.clearRect(0, 0, width, height);
-        context.drawImage(image, 0, 0, sw, sh, 0, 0, width, height);
-        const imageData = context.getImageData(0, 0, width, height);
+        if (!canvas) {
+            createCanvas(width, height);
+        } else {
+            canvas.width = width;
+            canvas.height = height;
+            context.imageSmoothingEnabled = false;
+        }
+        let imageData;
+        try {
+            context.clearRect(0, 0, width, height);
+            context.drawImage(image, 0, 0, sw, sh, 0, 0, width, height);
+            imageData = context.getImageData(0, 0, width, height);
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
         const d = imageData.data;
         const TRANSPARENT_ALPHA_THRESHOLD = 0.05;
         const DARK_LIGHTNESS_THRESHOLD = 0.4;
@@ -3720,11 +3765,11 @@
     const awaitingForImageLoading = new Map();
     let didTryLoadCache = false;
     function shouldIgnoreImage(selectorText, selectors) {
-        if (!selectorText || selectors.length === 0) {
-            return false;
-        }
-        if (selectors.some((s) => s === "*")) {
+        if (Array.isArray(selectors) && selectors.some((s) => s === "*")) {
             return true;
+        }
+        if (!selectorText || !selectors || selectors.length === 0) {
+            return false;
         }
         const ruleSelectors = selectorText.split(/,\s*/g);
         for (let i = 0; i < selectors.length; i++) {
@@ -5914,7 +5959,7 @@
                 : [...node.adoptedStyleSheets];
             for (let i = newSheets.length - 1; i >= 0; i--) {
                 const sheet = newSheets[i];
-                if (overrides$1.has(sheet)) {
+                if (overrides$1.has(sheet) || isDarkReaderSheet(sheet)) {
                     newSheets.splice(i, 1);
                 }
             }
@@ -6399,11 +6444,15 @@
         }
         const treeObserver = createOptimizedTreeObserver(root, {
             onMinorMutations: (_root, {additions, deletions}) => {
+                if (deletions.size > 0) {
+                    checkDisconnectedTeardowns();
+                }
                 deletions.forEach((deleted) => cleanDeletedNodes(deleted));
                 additions.forEach((added) => discoverNodes(added));
                 variablesStore.matchVariablesAndDependents();
             },
             onHugeMutations: () => {
+                checkDisconnectedTeardowns();
                 sweepDisconnectedInlineCleaners();
                 discoverNodes(root);
                 variablesStore.matchVariablesAndDependents();
@@ -6605,32 +6654,51 @@
         }
         propCache.set(cssVal, value);
     }
-    const MAX_LOOP_TEARDOWNS = 10;
+    const MAX_LOOP_TEARDOWNS = 4;
     const inlineStyleParents = new Map();
     let parentTeardownCounts = new WeakMap();
+    let teardownCheckTimer = null;
+    function recordParentTeardown(parent) {
+        const count = (parentTeardownCounts.get(parent) ?? 0) + 1;
+        parentTeardownCounts.set(parent, count);
+        if (count === MAX_LOOP_TEARDOWNS) {
+            logWarn(
+                "Inline style change causes DOM teardown. Suspending changes for the container",
+                parent
+            );
+        }
+    }
     function trackInlineStyleTeardown(element) {
         const parent = element.parentNode;
         if (!parent) {
             return;
         }
-        if (inlineStyleParents.size === 0) {
-            queueMicrotask(checkForTeardown);
+        if (teardownCheckTimer == null) {
+            teardownCheckTimer = setTimeout(checkForTeardown, 0);
         }
         inlineStyleParents.set(element, parent);
     }
+    function checkDisconnectedTeardowns() {
+        if (inlineStyleParents.size === 0) {
+            return;
+        }
+        inlineStyleParents.forEach((parent, element) => {
+            if (element.isConnected) {
+                return;
+            }
+            inlineStyleParents.delete(element);
+            if (parent.isConnected) {
+                recordParentTeardown(parent);
+            }
+        });
+    }
     function checkForTeardown() {
+        teardownCheckTimer = null;
         inlineStyleParents.forEach((parent, element) => {
             if (element.isConnected || !parent.isConnected) {
                 return;
             }
-            const count = (parentTeardownCounts.get(parent) ?? 0) + 1;
-            parentTeardownCounts.set(parent, count);
-            if (count === MAX_LOOP_TEARDOWNS) {
-                logWarn(
-                    "Inline style change causes DOM teardown. Suspending changes for the container",
-                    parent
-                );
-            }
+            recordParentTeardown(parent);
         });
         inlineStyleParents.clear();
     }
@@ -6642,6 +6710,10 @@
         return (parentTeardownCounts.get(parent) ?? 0) >= MAX_LOOP_TEARDOWNS;
     }
     function resetInlineStyleLoopDetection() {
+        if (teardownCheckTimer != null) {
+            clearTimeout(teardownCheckTimer);
+            teardownCheckTimer = null;
+        }
         inlineStyleParents.clear();
         parentTeardownCounts = new WeakMap();
     }
@@ -6660,6 +6732,20 @@
             return;
         }
         if (element.parentElement?.dataset.nodeViewContent) {
+            return;
+        }
+        if (
+            element !== document.body &&
+            element !== document.documentElement &&
+            element.style?.pointerEvents === "none" &&
+            (element.style?.position === "fixed" ||
+                element.style?.position === "absolute") &&
+            (Boolean(
+                element.style?.backgroundImage &&
+                    element.style.backgroundImage !== "none"
+            ) ||
+                String(element.getAttribute("style") || "").includes("url("))
+        ) {
             return;
         }
         const cacheKey = getInlineStyleCacheKey(element, theme);
@@ -6707,6 +6793,13 @@
                 const {customProp, dataAttr} =
                     overrides[targetCSSProp] ??
                     shorthandOverrides[targetCSSProp];
+                if (
+                    unparsableColors.has(String(value).toLowerCase()) &&
+                    !element.hasAttribute(dataAttr) &&
+                    !element.style.getPropertyValue(customProp)
+                ) {
+                    return;
+                }
                 element.style.setProperty(customProp, value);
                 if (!element.hasAttribute(dataAttr)) {
                     element.setAttribute(dataAttr, "");
@@ -6775,7 +6868,9 @@
         if (ignoreInlineSelectors.length > 0) {
             if (shouldIgnoreInlineStyle(element, ignoreInlineSelectors)) {
                 unsetProps.forEach((cssProp) => {
-                    element.removeAttribute(overrides[cssProp].dataAttr);
+                    if (element.hasAttribute(overrides[cssProp].dataAttr)) {
+                        element.removeAttribute(overrides[cssProp].dataAttr);
+                    }
                 });
                 return;
             }
@@ -6785,7 +6880,12 @@
             ? (element.ownerSVGElement ??
               (element instanceof SVGSVGElement ? element : null))
             : null;
-        if (isSVGElement && theme.mode === 1 && svg) {
+        if (
+            isSVGElement &&
+            theme.mode === 1 &&
+            svg &&
+            !shouldIgnoreImage(undefined, ignoreImageSelectors)
+        ) {
             if (svgInversionCache.has(svg)) {
                 return;
             }
@@ -6993,7 +7093,9 @@
             variablesStore.addInlineStyleForMatching(element.style);
         }
         forEach(unsetProps, (cssProp) => {
-            element.removeAttribute(overrides[cssProp].dataAttr);
+            if (element.hasAttribute(overrides[cssProp].dataAttr)) {
+                element.removeAttribute(overrides[cssProp].dataAttr);
+            }
         });
         inlineStyleCache.set(element, getInlineStyleCacheKey(element, theme));
     }
@@ -7548,6 +7650,10 @@
                         const corsCopy = new CSSStyleSheet();
                         corsCopy.replaceSync(fullCSSText);
                         corsCopies.set(element, corsCopy);
+                        corsCopiesTextLengths.set(
+                            element,
+                            fullCSSText.length
+                        );
                     }
                 } catch (err) {
                     logWarn(err);
@@ -8295,6 +8401,7 @@
     const definedCustomElements = new Set();
     const undefinedGroups = new Map();
     let elementsDefinitionCallback;
+    let isCustomElementTrackingEnabled = true;
     function isCustomElement(element) {
         if (element.tagName.includes("-") || element.getAttribute("is")) {
             return true;
@@ -8302,6 +8409,9 @@
         return false;
     }
     function recordUndefinedElement(element) {
+        if (!isCustomElementTrackingEnabled) {
+            return;
+        }
         let tag = element.tagName.toLowerCase();
         if (!tag.includes("-")) {
             const extendedTag = element.getAttribute("is");
@@ -8324,7 +8434,7 @@
         undefinedGroups.get(tag).add(element);
     }
     function collectUndefinedElements(root) {
-        if (!isDefinedSelectorSupported) {
+        if (!isCustomElementTrackingEnabled || !isDefinedSelectorSupported) {
             return;
         }
         forEach(
@@ -8424,9 +8534,13 @@
     function watchForStylePositions(
         currentStyles,
         update,
-        shadowRootDiscovered
+        shadowRootDiscovered,
+        enableCustomElementRegistryProxy = true
     ) {
         stopWatchingForStylePositions();
+        isCustomElementTrackingEnabled = Boolean(
+            enableCustomElementRegistryProxy
+        );
         const prevStylesByRoot = new WeakMap();
         const getPrevStyles = (root) => {
             if (!prevStylesByRoot.has(root)) {
@@ -8517,7 +8631,9 @@
                     potentialHosts.add(n.previousElementSibling);
                 }
                 deepObserve(n);
-                collectUndefinedElements(n);
+                if (enableCustomElementRegistryProxy) {
+                    collectUndefinedElements(n);
+                }
             });
             potentialHosts.forEach((el) => {
                 if (el.shadowRoot && !observedRoots.has(el)) {
@@ -8525,9 +8641,12 @@
                     deepObserve(el.shadowRoot);
                 }
             });
-            additions.forEach(
-                (node) => isCustomElement(node) && recordUndefinedElement(node)
-            );
+            if (enableCustomElementRegistryProxy) {
+                additions.forEach(
+                    (node) =>
+                        isCustomElement(node) && recordUndefinedElement(node)
+                );
+            }
             additions.forEach((node) => checkImageSelectors(node));
         }
         function handleHugeTreeMutations(root) {
@@ -8561,7 +8680,9 @@
                 movedStyles
             });
             deepObserve(root);
-            collectUndefinedElements(root);
+            if (enableCustomElementRegistryProxy) {
+                collectUndefinedElements(root);
+            }
             checkImageSelectors(root);
         }
         function handleAttributeMutations(mutations) {
@@ -8618,26 +8739,36 @@
         }
         observe(document);
         deepObserve(document.documentElement);
-        watchWhenCustomElementsDefined((hosts) => {
-            hosts = hosts.filter((node) => !handledShadowHosts.has(node));
-            const newStyles = [];
-            hosts.forEach((host) =>
-                push(newStyles, getManageableStyles(host.shadowRoot))
-            );
-            update({created: newStyles, updated: [], removed: [], moved: []});
-            hosts.forEach((host) => {
-                const {shadowRoot} = host;
-                if (shadowRoot == null) {
-                    return;
-                }
-                subscribeForShadowRootChanges(host);
-                deepObserve(shadowRoot);
-                collectUndefinedElements(shadowRoot);
+        if (enableCustomElementRegistryProxy) {
+            watchWhenCustomElementsDefined((hosts) => {
+                hosts = hosts.filter((node) => !handledShadowHosts.has(node));
+                const newStyles = [];
+                hosts.forEach((host) =>
+                    push(newStyles, getManageableStyles(host.shadowRoot))
+                );
+                update({
+                    created: newStyles,
+                    updated: [],
+                    removed: [],
+                    moved: []
+                });
+                hosts.forEach((host) => {
+                    const {shadowRoot} = host;
+                    if (shadowRoot == null) {
+                        return;
+                    }
+                    subscribeForShadowRootChanges(host);
+                    deepObserve(shadowRoot);
+                    collectUndefinedElements(shadowRoot);
+                });
+                hosts.forEach((node) => handledShadowHosts.add(node));
             });
-            hosts.forEach((node) => handledShadowHosts.add(node));
-        });
-        document.addEventListener("__darkreader__isDefined", handleIsDefined);
-        collectUndefinedElements(document);
+            document.addEventListener(
+                "__darkreader__isDefined",
+                handleIsDefined
+            );
+            collectUndefinedElements(document);
+        }
         addDOMReadyListener(() => {
             forEach(document.body.children, (el) => {
                 if (el.shadowRoot && !observedRoots.has(el)) {
@@ -8658,8 +8789,18 @@
         unsubscribeFromDefineCustomElements();
     }
 
-    function watchForStyleChanges(currentStyles, update, shadowRootDiscovered) {
-        watchForStylePositions(currentStyles, update, shadowRootDiscovered);
+    function watchForStyleChanges(
+        currentStyles,
+        update,
+        shadowRootDiscovered,
+        enableCustomElementRegistryProxy = true
+    ) {
+        watchForStylePositions(
+            currentStyles,
+            update,
+            shadowRootDiscovered,
+            enableCustomElementRegistryProxy
+        );
     }
     function stopWatchingForStyleChanges() {
         stopWatchingForStylePositions();
@@ -9235,6 +9376,9 @@
     }
     function watchForUpdates() {
         const managedStyles = Array.from(styleManagers.keys());
+        const enableCustomElementRegistryProxy = !(
+            fixes && fixes.disableCustomElementRegistryProxy
+        );
         watchForStyleChanges(
             managedStyles,
             ({created, updated, removed, moved}) => {
@@ -9268,7 +9412,8 @@
             (shadowRoot) => {
                 createShadowStaticStyleOverrides(shadowRoot);
                 handleAdoptedStyleSheets(shadowRoot);
-            }
+            },
+            enableCustomElementRegistryProxy
         );
         watchForInlineStyles(
             (element) => {

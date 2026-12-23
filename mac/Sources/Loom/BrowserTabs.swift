@@ -1057,6 +1057,13 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
     private func configuration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
+        // Isolate each tab's WebProcessPool while sharing `websiteDataStore` so cookies,
+        // localStorage, IndexedDB, and SSO sessions remain shared, but WebKit's
+        // WebProcessCache / BackForwardCache never hands a bloated WebContent process
+        // from an earlier closed or redirected tab to a newly created tab.
+        // Popups bypass `configuration()` via `makeView(..., configuration:)` so WebKit's
+        // `_relatedWebView` opener configuration remains intact.
+        config.processPool = WKProcessPool()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences.isElementFullscreenEnabled = true
         // B-06: 「检查元素」 in the context menu and a docked Web Inspector.
@@ -1218,8 +1225,9 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     /// Allocates an ephemeral WKWebView sharing this host's WKWebsiteDataStore
     /// (preserving login cookies, localStorage, IndexedDB, and SOCKS5 egress)
-    /// mounted below Argo's opaque page at `size`, with `pageZoom = 1.0`,
-    /// `magnification = 1.0`, and `inactiveSchedulingPolicy = .none`.
+    /// with its own isolated `WKProcessPool` so it never shares a WebContent
+    /// process pool with live tabs, mounted below Argo's opaque page at `size`,
+    /// with `pageZoom = 1.0`, `magnification = 1.0`, and `inactiveSchedulingPolicy = .none`.
     /// Never registered in `views`, `provisional`, `catalog`, `sleepBook`, or
     /// KVO `observers`, and never runs `scheduleFit`, so the user's visible
     /// split-pane tab stays untouched.
@@ -1240,6 +1248,7 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
+        config.processPool = WKProcessPool()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.preferences.inactiveSchedulingPolicy = .none
         Self.installBaseScripts(config.userContentController)

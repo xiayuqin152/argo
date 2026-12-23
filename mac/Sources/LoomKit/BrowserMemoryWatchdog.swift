@@ -26,9 +26,10 @@ public enum BrowserProcessMemory {
         #if canImport(Darwin)
         guard pid > 1 else { return nil }
         var info = rusage_info_v4()
-        let rc = withUnsafeMutableBytes(of: &info) { raw -> Int32 in
-            guard let base = raw.baseAddress else { return -1 }
-            return proc_pid_rusage(pid, RUSAGE_INFO_V4, base.assumingMemoryBound(to: rusage_info_t?.self))
+        let rc = withUnsafeMutablePointer(to: &info) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
         }
         guard rc == 0 else { return nil }
         return info.ri_phys_footprint
