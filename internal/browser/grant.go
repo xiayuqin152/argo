@@ -132,7 +132,7 @@ func (h *Hub) sendGrantPrompt(ctx context.Context, hs *host, req *grantRequest) 
 	defer hs.outMu.Unlock()
 
 	h.mu.Lock()
-	if h.host != hs || h.grantReqs[req.ws] != req || req.sentAgents >= len(req.agents) {
+	if h.host != hs || h.grantReqs[req.ws] != req || hs.granting.covers(req.ws) || req.sentAgents >= len(req.agents) {
 		h.mu.Unlock()
 		return nil
 	}

@@ -25,7 +25,6 @@ import { allPanes, termPool, downloadText } from './terminals.js';
 import { hostResources } from './hostres.js';
 import * as clickTiming from './clicktiming.js';
 import { SAMPLE_MS, TIMER_MS, NATIVE_PING_MS, buildReport, resultOf, terminalBufferSnapshot } from './perfdiag-model.js';
-import { editorTiming } from './vscode.js';
 import { pageIdentity } from './page-identity.js';
 
 let running = null;
@@ -128,7 +127,6 @@ async function sampleReport({ ms = SAMPLE_MS } = {}) {
   window.removeEventListener('loom:native', onNative);
   observer?.disconnect();
   const clickReport = clicks.stop();
-  const editor = editorTiming.stop();
 
   const mem = performance.memory;
   const report = buildReport({
@@ -156,15 +154,10 @@ async function sampleReport({ ms = SAMPLE_MS } = {}) {
     terminalBuffers: terminalBuffersNow(),
     clicks: clickReport,
   });
-  report.editor = editor;
   return report;
 }
 
-export async function sample(options) {
-  editorTiming.start();
-  try { return await sampleReport(options); }
-  finally { editorTiming.stop(); }
-}
+export const sample = sampleReport;
 
 // The result dialog. `text` is the file loomd stored (server part included);
 // both buttons use it as it is, so a report pruned on the dev machine after
@@ -203,6 +196,6 @@ export function run({ ms = SAMPLE_MS } = {}) {
       else toastError('性能诊断失败：', e);
       return null;
     })
-    .finally(() => { editorTiming.stop(); running = null; });
+    .finally(() => { running = null; });
   return running;
 }

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"loom/internal/redact"
 )
 
 // Format and Version identify an export file.
@@ -43,6 +46,29 @@ type Entry struct {
 	// Paths must all exist on the importing host (project, repository,
 	// directory or CLI paths).
 	Paths []string `json:"paths,omitempty"`
+	// Secret marks a host-side current entry whose value carries a credential
+	// and must never be disclosed in preview JSON; SecretDigest hashes its
+	// canonical JSON with SHA-256 for Token conflict detection.
+	Secret       bool   `json:"-"`
+	SecretDigest []byte `json:"-"`
+}
+
+// SecretCurrentReason is shown on a preview item whose matching host entry
+// carries a credential and therefore has its current value redacted.
+const SecretCurrentReason = "本地项包含凭据，内容已隐藏"
+
+// SecretEntry builds a host-side current Entry representing a credential-bearing
+// item without retaining raw secret bytes in Value. SecretDigest hashes the
+// canonical JSON of raw so Token and PlanWithToken detect edits on disk.
+func SecretEntry(key, label string, raw json.RawMessage, paths ...string) Entry {
+	sum := sha256.Sum256(Canonical(raw))
+	return Entry{
+		Key:          key,
+		Label:        label,
+		Paths:        paths,
+		Secret:       true,
+		SecretDigest: sum[:],
+	}
 }
 
 // Omitted is an item the export left out because it carries a credential.
@@ -181,6 +207,11 @@ func Plan(incoming, current []Entry, exists func(string) bool, skip func(Entry) 
 				if runs != nil {
 					it.Runs = runs(e)
 				}
+			case cur.Secret:
+				it.Status, it.Reason = StatusDiffers, SecretCurrentReason
+				if runs != nil {
+					it.Runs = runs(e)
+				}
 			case bytes.Equal(cur.Value, e.Value) || bytes.Equal(Canonical(cur.Value), Canonical(e.Value)):
 				it.Status = StatusSame
 			default:
@@ -207,19 +238,18 @@ func PlanWithToken(incoming, current []Entry, exists func(string) bool, skip fun
 	list := make([]canonEntry, len(current))
 	have := make(map[string]canonEntry, len(current))
 	for i, e := range current {
-		ce := canonEntry{entry: e, canon: Canonical(e.Value)}
+		var canon []byte
+		if !e.Secret || len(e.SecretDigest) == 0 {
+			canon = Canonical(e.Value)
+		}
+		ce := canonEntry{entry: e, canon: canon}
 		list[i] = ce
 		have[e.Key] = ce
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].entry.Key < list[j].entry.Key })
 	h := sha256.New()
 	for _, ce := range list {
-		h.Write([]byte(ce.entry.Key))
-		h.Write([]byte{0})
-		h.Write(ce.canon)
-		h.Write([]byte{0})
-		h.Write([]byte(strings.Join(ce.entry.Paths, "\x00")))
-		h.Write([]byte{1})
+		writeEntryToken(h, ce.entry, ce.canon)
 	}
 	token := hex.EncodeToString(h.Sum(nil))[:24]
 
@@ -242,6 +272,11 @@ func PlanWithToken(incoming, current []Entry, exists func(string) bool, skip fun
 			switch {
 			case !ok:
 				it.Status = StatusNew
+				if detail && runs != nil {
+					it.Runs = runs(e)
+				}
+			case cur.entry.Secret:
+				it.Status, it.Reason = StatusDiffers, SecretCurrentReason
 				if detail && runs != nil {
 					it.Runs = runs(e)
 				}
@@ -332,6 +367,25 @@ func Chosen(items []Item, overwrite bool) map[string]bool {
 	return out
 }
 
+func writeEntryToken(h hash.Hash, e Entry, canon []byte) {
+	h.Write([]byte(e.Key))
+	h.Write([]byte{0})
+	if e.Secret {
+		h.Write([]byte{2})
+		if len(e.SecretDigest) > 0 {
+			h.Write(e.SecretDigest)
+		} else {
+			sum := sha256.Sum256(canon)
+			h.Write(sum[:])
+		}
+	} else {
+		h.Write(canon)
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(strings.Join(e.Paths, "\x00")))
+	h.Write([]byte{1})
+}
+
 // Token identifies a section's current entries. The preview hands it out;
 // an import whose token no longer matches the host is refused, so nothing
 // changed between the preview the user confirmed and the write.
@@ -340,12 +394,11 @@ func Token(current []Entry) string {
 	sort.Slice(list, func(i, j int) bool { return list[i].Key < list[j].Key })
 	h := sha256.New()
 	for _, e := range list {
-		h.Write([]byte(e.Key))
-		h.Write([]byte{0})
-		h.Write(Canonical(e.Value))
-		h.Write([]byte{0})
-		h.Write([]byte(strings.Join(e.Paths, "\x00")))
-		h.Write([]byte{1})
+		var canon []byte
+		if !e.Secret || len(e.SecretDigest) == 0 {
+			canon = Canonical(e.Value)
+		}
+		writeEntryToken(h, e, canon)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
@@ -360,13 +413,15 @@ var (
 
 // SecretText reports text that looks like it carries a credential: an
 // assignment to a credential-named variable, a bearer header, a known token
-// shape, or a URL with a password.
+// shape, a URL with a password, or anything redact.Contains flags.
 func SecretText(s string) bool {
-	return secretAssign.MatchString(s) || secretShape.MatchString(s)
+	return secretAssign.MatchString(s) || secretShape.MatchString(s) || redact.Contains(s)
 }
 
 // SecretArgs reports an argv carrying a credential: a credential-named flag
-// (`--api-key`, `-token`) or any argument SecretText flags.
+// (`--api-key`, `-token`), any argument SecretText flags, or a multi-argument
+// CLI credential form (such as `-u user:pass` or `redis-cli -a secret`) that
+// redact.Contains flags.
 func SecretArgs(args []string) bool {
 	for _, a := range args {
 		name, _, _ := strings.Cut(a, "=")
@@ -374,7 +429,7 @@ func SecretArgs(args []string) bool {
 			return true
 		}
 	}
-	return false
+	return len(args) > 0 && redact.Contains(" "+strings.Join(args, " "))
 }
 
 // secretQueryWords names a query parameter segment that carries a credential

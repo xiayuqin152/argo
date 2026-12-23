@@ -242,7 +242,11 @@ func testTaskGroupMembershipAtSignalPrivate(t *testing.T, sig syscall.Signal) {
 				return realSignal(pgid, sig)
 			}
 			sent, signalErr := cleanup.signalGroup(meta, sig)
-			memberIn.Close()
+			// EOF also lets the helper exit cleanly. Only detached members
+			// need it; a current member must exit from the group signal.
+			if timing != "same_group" || signalErr != nil || !sent {
+				memberIn.Close()
+			}
 			waitErr := member.Wait()
 			waited = true
 			gotSignal := member.ProcessState.Sys().(syscall.WaitStatus).Signal()

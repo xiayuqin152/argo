@@ -11,7 +11,7 @@ import (
 // winning Sub.Close releases the root without touching h.fs (nil).
 func syntheticHubSub() (*Hub, *Sub) {
 	h := NewHub()
-	r := &root{path: "/r", real: "/r", refs: 1, ignored: map[string]bool{}, ready: make(chan struct{}), files: map[string]struct{}{}}
+	r := &root{path: "/r", real: "/r", refs: 1, ready: make(chan struct{}), files: map[string]struct{}{}}
 	close(r.ready)
 	h.roots[r.path] = r
 	c := make(chan Event, 64)
@@ -40,8 +40,28 @@ func assertClosedOnce(t *testing.T, h *Hub, s *Sub) {
 	if len(h.subs) != 0 || len(h.roots) != 0 || len(h.gitDirs) != 0 || len(h.dirs) != 0 || len(h.recent) != 0 {
 		t.Fatalf("cleanup left state: subs=%d roots=%d dirs=%d gitDirs=%d recent=%d", len(h.subs), len(h.roots), len(h.dirs), len(h.gitDirs), len(h.recent))
 	}
-	if !closed(h.done) {
+	if !closed(h.ctx.Done()) {
 		t.Fatal("hub done channel is still open")
+	}
+}
+
+func TestHubCloseJoinsRunningBatch(t *testing.T) {
+	h, s := syntheticHubSub()
+	entered, exited := make(chan struct{}), make(chan struct{})
+	h.OnFiles = func(string, []string) {
+		close(entered)
+		<-h.ctx.Done()
+		close(exited)
+	}
+	h.mu.Lock()
+	h.fileChangedLocked(s.roots["/r"], "/r/edit.go")
+	h.mu.Unlock()
+	<-entered
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !closed(exited) {
+		t.Fatal("Close returned before the active file batch exited")
 	}
 }
 
@@ -53,6 +73,13 @@ func TestHubAndSubCloseRaceCompletes(t *testing.T) {
 	const rounds = 500
 	for i := 0; i < rounds; i++ {
 		h, s := syntheticHubSub()
+		if i%2 != 0 {
+			// Alternate the direct close and the case where a blocked
+			// sender owns the channel and has more pending refreshes.
+			for range cap(s.C) + 2 {
+				h.NotifyWorktrees("/common")
+			}
+		}
 		start := make(chan struct{})
 		done := make(chan struct{}, 2)
 		go func() { <-start; _ = h.Close(); done <- struct{}{} }()
@@ -65,6 +92,19 @@ func TestHubAndSubCloseRaceCompletes(t *testing.T) {
 			case <-timer.C:
 				timer.Stop()
 				t.Fatalf("round %d: Hub.Close and Sub.Close did not finish", i)
+			}
+		}
+		if i%2 != 0 {
+		drain:
+			for {
+				select {
+				case _, ok := <-s.C:
+					if !ok {
+						break drain
+					}
+				case <-timer.C:
+					t.Fatalf("round %d: blocked sender did not close", i)
+				}
 			}
 		}
 		timer.Stop()
@@ -100,19 +140,17 @@ func TestSubAndHubCloseAreIdempotent(t *testing.T) {
 // open one; the hub clears its retention list and never sends on the closed
 // channel during teardown.
 func TestHubCloseClosesRetainedRecentSubscription(t *testing.T) {
-	h := NewHub()
-	r := &root{path: "/r", real: "/r", refs: 1, ignored: map[string]bool{}, ready: make(chan struct{}), files: map[string]struct{}{}}
-	close(r.ready)
-	h.roots[r.path] = r
-	c := make(chan Event, 64)
-	s := &Sub{C: c, c: c, hub: h, roots: map[string]*root{r.path: r}, keep: true, used: 1}
-	s.closed = true // retained: Sub.Close already ran
+	h, s := syntheticHubSub()
+	// Seed the retained state that Sub.Close leaves behind.
+	delete(h.subs, s)
+	s.keep = true
+	s.closed = true
 	close(s.c)
 	h.recent = []*Sub{s}
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(h.recent) != 0 || len(h.roots) != 0 || !closed(h.done) {
+	if len(h.recent) != 0 || len(h.roots) != 0 || !closed(h.ctx.Done()) {
 		t.Fatal("hub did not release the retained recent subscription")
 	}
 	if _, ok := <-s.C; ok {

@@ -60,6 +60,10 @@ type Options struct {
 	Layout    Layout
 	Workspace func(string) error
 	Resolve   func(context.Context, control.Caller, string) (string, error)
+	// ExternalWS resolves a live external hosted Agent peer (e.g. a Claude Code
+	// or Codex CLI running in local tmux) to its verified workspace ID. Non-hosted
+	// callers return ("", false).
+	ExternalWS func(peer int) (ws string, ok bool)
 	// Copy puts a successfully captured screenshot on the native Mac
 	// clipboard through the existing Mac capability grant/audit path.
 	Copy func(context.Context, []byte) error
@@ -201,11 +205,17 @@ type Hub struct {
 	openLocks map[string]*sessionOpen
 	state     catalog
 	saved     []byte
-	subs      map[*subscription]struct{}
-	host      *host
-	nextID    int64
-	closed    bool
-	asks      map[string]bool
+	// Async coalesced tabs.json persistence for non-structural URL/title churn.
+	stateDirtySeq  uint64
+	stateSavedSeq  uint64
+	stateCommitGen uint64
+	stateFlushStop func()
+	stateFlushing  *stateFlush
+	subs           map[*subscription]struct{}
+	host           *host
+	nextID         int64
+	closed         bool
+	asks           map[string]bool
 	// askMu guards the Agent-facing view of pending ask-user requests (B-01),
 	// by tab. It is never held with mu, so Agent views can read it under
 	// their own locks.
@@ -335,9 +345,32 @@ func (h *Hub) RegisterControl(s *control.Server) {
 		if h.opts.Resolve == nil {
 			return nil, usage("workspace resolver 未就绪")
 		}
-		ws, err := h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal}, p.WS)
-		if err != nil {
-			return nil, resolveFault(err)
+		var ws string
+		var err error
+		if r.Run == "" && r.Terminal == "" && r.TaskRun == "" {
+			if r.Task == "" && h.opts.ExternalWS != nil && r.Peer > 0 {
+				if extWS, ok := h.opts.ExternalWS(r.Peer); ok {
+					if extWS == "" {
+						return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+					}
+					if p.WS != "" && p.WS != extWS {
+						return nil, fault(403, "scope_mismatch", "workspace 与可信 caller 元数据不一致")
+					}
+					ws, err = h.opts.Resolve(ctx, control.Caller{}, extWS)
+					if err != nil {
+						return nil, resolveFault(err)
+					}
+				}
+			}
+			if ws == "" && r.Agent {
+				return nil, fault(403, "scope_mismatch", "后台任务或受管 Agent 没有可信的工作区绑定")
+			}
+		}
+		if ws == "" {
+			ws, err = h.opts.Resolve(ctx, control.Caller{Run: r.Run, Terminal: r.Terminal, TaskRun: r.TaskRun}, p.WS)
+			if err != nil {
+				return nil, resolveFault(err)
+			}
 		}
 		v, err := h.Do(ctx, Caller{WS: ws, Run: r.Run, Terminal: r.Terminal, Session: r.Session}, p)
 		if err != nil {
@@ -407,12 +440,7 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.Op == "find" && a["scroll"] == true {
-		spec.readOnly = false
-	}
-	if p.Op == "screenshot" && screenshotMutates(a) {
-		spec.readOnly = false
-	}
+	spec.readOnly = commandReadOnly(p.Op, a)
 	if p.Op == "tabs" {
 		h.mu.Lock()
 		v := h.callerTabsStateLocked(c)
@@ -429,16 +457,11 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			// A tab filter must not reveal another session's or the user's
 			// downloads; without a tab the workspace-wide list is unchanged.
 			h.mu.Lock()
-			t := h.findLocked(tab)
-			if t == nil || t.WS != c.WS {
-				h.mu.Unlock()
-				return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-			}
-			if !h.canOperateLocked(c, t) {
-				h.mu.Unlock()
-				return nil, foreignPageFault()
-			}
+			_, err := h.commandPageLocked(c, tab, p.Op)
 			h.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 		}
 		return h.listDownloads(ctx, c.WS, tab, a)
 	}
@@ -448,17 +471,13 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			return nil, usage("标签 id 应形如 t1")
 		}
 		h.mu.Lock()
-		t := h.findLocked(id)
-		if t == nil || t.WS != c.WS {
+		t, err := h.commandPageLocked(c, id, p.Op)
+		if err != nil {
 			h.mu.Unlock()
-			return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-		}
-		if !h.canOperateLocked(c, t) {
-			h.mu.Unlock()
-			return nil, foreignPageFault()
+			return nil, err
 		}
 		changed := h.activateLocked(c, t)
-		err := h.saveLocked()
+		err = h.saveLocked()
 		tab := *t
 		h.mu.Unlock()
 		if err != nil {
@@ -537,18 +556,10 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			return nil, usage("标签 id 应形如 t1")
 		}
 	}
-	t := h.findLocked(id)
-	if t == nil || t.WS != c.WS {
+	t, err := h.commandPageLocked(c, id, p.Op)
+	if err != nil {
 		h.mu.Unlock()
-		return nil, fault(404, "tab_not_found", "找不到本 workspace 的标签")
-	}
-	if !h.canOperateLocked(c, t) {
-		h.mu.Unlock()
-		return nil, foreignPageFault()
-	}
-	if !c.User && c.owner() != "user" && p.Op == "close" && t.Owner != c.owner() {
-		h.mu.Unlock()
-		return nil, fault(403, "forbidden", "只能关闭你自己打开的标签")
+		return nil, err
 	}
 	if p.Op == "ask-user" && h.asks[id] {
 		h.mu.Unlock()
@@ -650,6 +661,29 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	return obj, nil
 }
 
+// A page hand-off allows operation but not closing another owner's page.
+func (h *Hub) commandPageLocked(c Caller, id, op string) (*Tab, error) {
+	t := h.findLocked(id)
+	if t == nil || t.WS != c.WS {
+		return nil, faultFor("tab_not_found", "找不到本 workspace 的标签")
+	}
+	if !h.canOperateLocked(c, t) {
+		return nil, foreignPageFault()
+	}
+	if op == "close" && !c.User {
+		if owner := c.owner(); owner != "user" && t.Owner != owner {
+			return nil, faultFor("forbidden", "只能关闭你自己打开的标签")
+		}
+	}
+	return t, nil
+}
+
+// Apply the same takeover rules before and during dispatch.
+func commandReadOnly(op string, args map[string]any) bool {
+	return ops[op].readOnly && !(op == "find" && args["scroll"] == true) &&
+		!(op == "screenshot" && screenshotMutates(args))
+}
+
 // commandTimeout covers the operation's own wait and the work before its reply.
 // TimeoutMS remains an explicit overall deadline override, including when it is
 // shorter than args.timeout; no non-ask command may exceed MaxTimeout.
@@ -720,12 +754,12 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	// used longest ago, and a group whose current page is gone moves its most
 	// recently used one, instead of opening more pages.
 	reason := ""
-	if tab == "" && !c.User {
+	if !c.User {
 		if fresh {
 			if t, why := h.navTargetLocked(c, true); t != nil {
-				tab, fresh, reason = t.ID, false, why
+				tab, fresh, explicitTab, reason = t.ID, false, false, why
 			}
-		} else if g != nil && h.findLocked(g.Current) == nil {
+		} else if tab == "" && g != nil && h.findLocked(g.Current) == nil {
 			if t := h.mostRecentLocked(h.ownPagesLocked(c)); t != nil {
 				tab = t.ID
 			}
@@ -753,8 +787,19 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 		}
 		h.mu.Lock()
 		t := h.findLocked(tab)
-		if t == nil || h.callerGroupLocked(c) == nil {
+		if t == nil || t.WS != c.WS {
 			h.mu.Unlock()
+			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
+		}
+		if g := h.groupLocked(t.Group); g == nil || g.WS != c.WS {
+			h.mu.Unlock()
+			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
+		}
+		if !h.canOperateLocked(c, t) {
+			h.mu.Unlock()
+			if explicitTab {
+				return nil, foreignPageFault()
+			}
 			return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
 		}
 		h.selectTabLocked(c, t)
@@ -797,7 +842,7 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	if timeout, ok := a["timeout"]; ok {
 		openArgs["timeout"] = timeout
 	}
-	res, commandID, err := h.callHost(ctx, c, hs, token, id, c.WS, "open", openArgs, commandTimeout(p, a), rev, &pending)
+	res, commandID, err := h.callHost(ctx, c, hs, token, id, "open", openArgs, commandTimeout(p, a), rev, &pending)
 	if err != nil {
 		h.rollbackOpen(hs, commandID, id, "revoked")
 		return nil, err
@@ -834,10 +879,15 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 		h.rollbackOpen(hs, commandID, id, "closed")
 		return nil, faultFor("tab_not_found", "浏览器 tab 已关闭；请重试 open")
 	}
-	if h.groupLocked(group.ID) == nil {
-		h.state.Groups = append(h.state.Groups, group)
-	}
 	t := pending
+	if h.groupLocked(group.ID) == nil {
+		if existing := h.callerGroupLocked(c); existing != nil {
+			group = *existing
+			t.Group = group.ID
+		} else {
+			h.state.Groups = append(h.state.Groups, group)
+		}
+	}
 	t.Order = len(h.state.Tabs)
 	t.URL = st.URL
 	t.Title = truncateText(st.Title, 4096)
@@ -887,17 +937,20 @@ func (h *Hub) activity(c Caller, tab, op string) { h.activityClaim(c, tab, op, "
 // carries the claim token the page that opened the link holds.
 func (h *Hub) activityClaim(c Caller, tab, op, claim string) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
 	group := ""
 	if t := h.findLocked(tab); t != nil {
 		group = t.Group
-		h.used[tab] = h.now()
+		h.used[tab] = now
 	}
-	h.mu.Unlock()
-	ev := map[string]any{"type": "browserActivity", "run": c.Run, "terminal": c.Terminal, "session": c.key(), "group": group, "tab": tab, "op": op, "at": h.now().UTC().Format(time.RFC3339Nano)}
-	if claim != "" {
-		ev["claim"] = claim
-	}
-	h.publishEvent(c.WS, ev)
+	h.publishWSLocked(c.WS, func() []byte {
+		ev := map[string]any{"type": "browserActivity", "run": c.Run, "terminal": c.Terminal, "session": c.key(), "group": group, "tab": tab, "op": op, "at": now.UTC().Format(time.RFC3339Nano)}
+		if claim != "" {
+			ev["claim"] = claim
+		}
+		return eventBytes(c.WS, ev)
+	})
 }
 
 func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[string]any, dur time.Duration) (map[string]any, *host, string, int64, error) {
@@ -909,7 +962,7 @@ func (h *Hub) command(ctx context.Context, c Caller, tab, op string, args map[st
 	}
 	rev := h.state.Revision
 	h.mu.Unlock()
-	res, id, err := h.callHost(ctx, c, hs, token, tab, c.WS, op, args, dur, rev, nil)
+	res, id, err := h.callHost(ctx, c, hs, token, tab, op, args, dur, rev, nil)
 	return res.obj, hs, token, id, err
 }
 
@@ -955,9 +1008,15 @@ func (h *Hub) Close() {
 		return
 	}
 	h.closed = true
-	h.unhookGuides()
+	if h.unhookGuides != nil {
+		h.unhookGuides()
+	}
 	if h.stopReap != nil {
 		h.stopReap()
+	}
+	if h.stateFlushStop != nil {
+		h.stateFlushStop()
+		h.stateFlushStop = nil
 	}
 	var dead *host
 	if hs := h.host; hs != nil {
@@ -970,6 +1029,7 @@ func (h *Hub) Close() {
 	}
 	h.subs = map[*subscription]struct{}{}
 	h.mu.Unlock()
+	h.flushState()
 	h.flushDownloads()
 	h.flushAudit()
 	if dead != nil {

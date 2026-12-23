@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,6 +131,17 @@ func TestDisconnectRecordIsCleaned(t *testing.T) {
 	e := d.newestFirst()[0]
 	if e.Reason != "other" || e.Cause != "" || e.SleptMs != 1000 || !strings.HasPrefix(e.Detail, "a b [31m长") || len([]rune(e.Detail)) != 201 {
 		t.Fatalf("cleaned %+v", e)
+	}
+}
+
+func TestDisconnectDurationLimit(t *testing.T) {
+	d := loadDisconnects(t.TempDir(), t.Logf)
+	now := time.Now()
+	for _, ms := range []int64{maxOffline.Milliseconds(), maxOffline.Milliseconds() + 1, math.MaxInt64} {
+		d.add(Device{ID: "d1"}, &macDisconnect{At: 1, OfflineMs: ms}, now, 0)
+	}
+	if got := d.newestFirst(); len(got) != 1 || got[0].OfflineMs != maxOffline.Milliseconds() {
+		t.Fatalf("invalid duration replaced the last disconnect: %+v", got)
 	}
 }
 

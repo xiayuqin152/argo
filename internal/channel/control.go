@@ -132,24 +132,30 @@ func (m *Manager) enableADB(ctx context.Context, s Spec, compare, start bool) (P
 		}
 		local = v
 	}
-	info, err := m.Open(ctx, s)
+	info, created, err := m.openWithLive(ctx, s)
 	if err != nil {
 		return PhoneStatus{}, err
 	}
 	if start {
 		if err := m.opts.Mac.Request(ctx, "phone.start", map[string]any{}); err != nil {
-			m.Close(ctx, ADBName)
+			m.rollbackCreated(ctx, ADBName, created)
 			return PhoneStatus{}, err
 		}
 	}
 	remote, err := ServerVersion(ctx, info.Socket)
 	if err != nil {
-		m.Close(ctx, ADBName)
-		return PhoneStatus{}, &control.Error{Msg: "Mac 上的 adb server 没有响应（" + err.Error() + "）；已关闭手机通道", Code: control.CodeFailed}
+		msg := "Mac 上的 adb server 没有响应（" + err.Error() + "）"
+		if m.rollbackCreated(ctx, ADBName, created) {
+			msg += "；已关闭手机通道"
+		}
+		return PhoneStatus{}, &control.Error{Msg: msg, Code: control.CodeFailed}
 	}
 	if compare && local != 0 && remote != local {
-		m.Close(ctx, ADBName)
-		return PhoneStatus{}, &control.Error{Msg: fmt.Sprintf("adb 版本不一致：远程 %d，Mac %d；先把两端的 platform-tools 升到同一版本（远程 argo adb install），已关闭手机通道", local, remote), Code: control.CodeFailed}
+		msg := fmt.Sprintf("adb 版本不一致：远程 %d，Mac %d；先把两端的 platform-tools 升到同一版本（远程 argo adb install）", local, remote)
+		if m.rollbackCreated(ctx, ADBName, created) {
+			msg += "，已关闭手机通道"
+		}
+		return PhoneStatus{}, &control.Error{Msg: msg, Code: control.CodeFailed}
 	}
 	return PhoneStatus{Channel: info, Local: local, Remote: remote}, nil
 }

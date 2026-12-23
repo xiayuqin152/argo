@@ -43,7 +43,7 @@ function createSkills(leaf, ctx) {
 
   function updateProfiles() {
     const before = profile.value;
-    profile.replaceChildren(h('option', { value: '' }, '默认 CLI 目录'), ...profiles.filter((p) => p.engine === cli.value).map((p) => h('option', { value: p.name }, p.name)));
+    profile.replaceChildren(h('option', { value: '' }, '默认 CLI 目录'), ...profiles.filter((p) => (p.skillCLI || p.engine) === cli.value).map((p) => h('option', { value: p.name }, p.name)));
     if ([...profile.options].some((o) => o.value === before)) profile.value = before;
     profile.hidden = scope.value !== 'global' || cli.value === 'agents';
   }

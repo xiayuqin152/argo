@@ -15,8 +15,8 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const util = fs.readFileSync(new URL('../../js/util.js', import.meta.url), 'utf8');
 const domSource = util.slice(util.indexOf('export function h('), util.indexOf('// ---------- icons')).replace(/^export /gm, '');
 const pressSource = fs.readFileSync(new URL('../../js/press.js', import.meta.url), 'utf8').replace(/^export /gm, '');
-const paneSource = source.slice(source.indexOf('class AgentSessionPane {'), source.indexOf("registerPaneType('agent-session'"));
-const teamSource = source.slice(source.indexOf('function renderTeamView('), source.indexOf('// FT4-03:', source.indexOf('function renderTeamView(')));
+const paneSource = source.slice(source.indexOf('class SessionInfo {'), source.indexOf("setAgentRename((p, title)"));
+const teamSource = source.slice(source.indexOf('function renderSessionView('), source.indexOf('// FT4-03:', source.indexOf('function renderSessionView(')));
 const memberSource = source.slice(source.indexOf('function renderMemberView('), source.indexOf('// AG-07:'));
 const saidSource = source.slice(source.indexOf('// FT97-01'), source.indexOf('// FT70-01')).replace(/^export /gm, '');
 const liveStatusStart = source.indexOf('function liveStatus(');
@@ -150,9 +150,9 @@ function fixture() {
     continueBlock: () => null, saidParts, memberExtras: [], searchNote: () => null, currentStep: () => null, planOf: () => null,
     failLine: () => '', terminalAlive: () => false, sessionNotices: [], usageBlock: () => null,
     fallbackText: () => '', stuckBlock: () => null, wakeupOf: () => null, resumeRow: () => null,
-    askRiskClass: () => '', timeTag: () => null, hasCap: () => false, CAP: {},
+    askRiskClass: () => '', timeTag: () => null, drawerExtras: [],
   };
-  vm.runInNewContext(`${domSource}\nglobalThis.deferRender = (() => { ${pressSource}\nreturn deferRender; })();\n${saidSource}\n${memberSaidSource}\n${clipboardSource}\n${liveStatusSource}\n${paneSource}\n${teamSource}\n${memberSource}\n${source.slice(start, end)}\nglobalThis.Pane = AgentSessionPane;`, context);
+  vm.runInNewContext(`${domSource}\nglobalThis.deferRender = (() => { ${pressSource}\nreturn deferRender; })();\n${saidSource}\n${memberSaidSource}\n${clipboardSource}\n${liveStatusSource}\n${paneSource}\n${teamSource}\n${memberSource}\n${source.slice(start, end)}\nglobalThis.Pane = SessionInfo;`, context);
   const p = Object.assign(Object.create(context.Pane.prototype), {
     body: context.h('div.agent-session-body'), el: context.h('div'), run: 'run', detail: null,
     selected: null, memberSeq: 0, seq: 0, disposed: false, updateHeader() {},

@@ -1,11 +1,11 @@
-// node --test web/dev/test/ — 「切换默认 CLI」 (status-bar account switch,
+// node --test web/dev/test/ — 「切换默认 CLI」 (new Agent menu,
 // web/js/profile-switch-model.js): which engines offer a switch, what the
 // default is, and which running Agents a switch leaves behind.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupProfiles, rememberCLI } from '../../js/clis.js';
 import {
-  switchGroups, runningCounts, barState, pickRows, switchRows, plan,
+  switchGroups, runningCounts, pickRows, switchRows, plan,
   affectedHeader, actionLabel, confirmHeader, confirmLabel,
 } from '../../js/profile-switch-model.js';
 import { batchText } from '../../js/restart-model.js';
@@ -39,17 +39,6 @@ test('the default is the CLI the ＋ menu leads its group with, and switching is
   // The default is never a CLI that cannot start.
   const broken = [P('claude', 'claude', { available: false, source: 'config' }), P('dscc', 'claude'), P('third', 'claude')];
   assert.equal(switchGroups(broken, ['claude'])[0].current.name, 'dscc');
-});
-
-test('the status bar item names each switchable engine\'s default and hides when there is none', () => {
-  const label = (name) => ({ claude: 'Claude Code' }[name] || name);
-  const one = barState(switchGroups(CATALOG, ['dscc']), label);
-  assert.equal(one.text, 'dscc');
-  assert.deepEqual(one.items, [{ engine: 'claude', name: 'dscc', text: 'dscc' }]);
-  assert.equal(one.title, '新建 Agent 默认用的 CLI（点击切换）\nClaude 系：dscc');
-  const two = barState(switchGroups([...CATALOG, P('codex-alt', 'codex')], []), label);
-  assert.equal(two.text, 'Claude Code · codex');
-  assert.equal(barState([], label), null);
 });
 
 test('running Agents are counted per CLI; closed terminals do not count', () => {

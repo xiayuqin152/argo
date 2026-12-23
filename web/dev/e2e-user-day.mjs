@@ -133,6 +133,7 @@ function startProxy(targetPort) {
 // ----------------------------------------------------------- fake webhook
 const received = [];
 const webhook = http.createServer((req, res) => {
+  if (req.url !== '/argo-notify') { res.writeHead(404); res.end(); return; }
   let body = '';
   req.setEncoding('utf8');
   req.on('data', (c) => { body += c; });
@@ -269,7 +270,7 @@ const byText = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(se
 // ------------------------------------------------------- shared samplers
 // What the sidebar shows for each agent terminal: the status dot class and the
 // state label from the row's aria-label.
-const uiAgentRows = () => ev(`[...document.querySelectorAll('.t-row.agent-row:not(.bg-row)')].map((r) => ({ terminal: r.dataset.id.replace(/^agent:/, ''), dot: [...r.querySelector('.st').classList].filter((c) => !['st', 'sm'].includes(c)).join(''), label: r.getAttribute('aria-label') }))`);
+const uiAgentRows = () => ev(`[...document.querySelectorAll('.t-row.agent-row:not(.bg-row)')].map((r) => ({ terminal: r.dataset.id.replace(/^agent:/, ''), dot: [...r.querySelector('.st').classList].filter((c) => !['st', 'sm', 'unread-done'].includes(c)).map((c) => c === 'seen' ? 'complete' : c).join(''), label: r.getAttribute('aria-label') }))`);
 // The status dot class a card state must render as (docs/api.md「Agent 状态」).
 // A done card without a start time (a relaunched CLI nobody has talked to yet) is drawn as idle (web/js/agentstate.js uiStatus).
 const dotOf = (card) => card.interrupted ? 'interrupted' : card.state === 'done' && !(Date.parse(card.stateStartedAt) > Date.UTC(2000, 0, 1)) ? 'idle' : ({ working: 'active', waiting: 'waiting', error: 'error', done: 'complete' }[card.state] || 'idle');
@@ -278,14 +279,15 @@ const stateTextOf = (card) => card.stateText;
 // A key a source does not have is a value too (「无」), never a reason to skip the comparison.
 const pick = (obj, keys) => Object.fromEntries(keys.map((k) => [k, k in obj ? obj[k] : '（无）']));
 const PROC = { '排队中': 'queued', '启动中': 'starting', '运行中': 'running', '已完成': 'done', '失败': 'failed', '已取消': 'cancelled', '崩溃': 'crashed' };
-const paneObj = (run) => `__loom.term.allPanes().find((p) => p.kind === 'agent-session' && p.run === ${JSON.stringify(run)})`;
-const paneOf = (run) => paneObj(run) + '.el';
-const uiTaskStates = async () => Object.fromEntries((await ev(`[...${paneOf(leaderRun)}.querySelectorAll('.task-card')].map((c) => ({ id: c.querySelector('.tc-badge[title="任务 id"]')?.textContent, proc: c.querySelector('.tc-badge[title="进程状态"]')?.textContent.replace('进程：', '') }))`)).map((c) => [c.id, PROC[c.proc] || c.proc]));
+const sessionInfo = `document.querySelector('.session-info .agent-session-body')`;
+const reloadSession = run => ev(`__loom.agents.closeDrawer(); __loom.agents.openDrawer(${JSON.stringify(run)})`);
+const uiTaskStates = async () => Object.fromEntries((await ev(`[...${sessionInfo}.querySelectorAll('.task-card')].map((c) => ({ id: c.querySelector('.tc-badge[title="任务 id"]')?.textContent, proc: c.querySelector('.tc-badge[title="进程状态"]')?.textContent.replace('进程：', '') }))`)).map((c) => [c.id, PROC[c.proc] || c.proc]));
 const apiTaskStates = async () => Object.fromEntries((await api('GET', '/api/agents/' + leaderRun)).members.filter((m) => m.task).map((m) => [m.task.id, m.task.state]));
 const cliTaskStates = () => Object.fromEntries(listTasks().map((t) => [t.id, t.status]));
 
 // Bring a terminal's pane in front: switch to its context, focus it, and wait for its xterm.
 async function showTerminal(id, ctx) {
+  await ev(`__loom.agents.closeDrawer()`);
   if (await ev('__loom.app.ui.ctx') !== ctx) await ev(`__loom.switchContext(${JSON.stringify(ctx)})`);
   await untilUI(`!!document.querySelector('.pane[data-term="${id}"]')`, '终端窗格出现', 10000);
   await ev(`__loom.term.focusTerminal(${JSON.stringify(id)})`);
@@ -295,11 +297,12 @@ async function showTerminal(id, ctx) {
 async function openSession(run) {
   await ev(`__loom.agents.refreshWs(${JSON.stringify(ws.id)})`);
   await untilUI(`__loom.app.agents.has(${JSON.stringify(run)})`, '页面有这个 Agent 的卡片', 15000);
-  await ev(`__loom.agents.openAgentSession(${JSON.stringify(run)})`);
-  await untilUI(`!!${paneObj(run)}`, 'Agent 会话窗格出现', 10000);
+  await reloadSession(run);
+  await untilUI(`!!${sessionInfo}`, '当前会话信息打开', 10000);
 }
 // Start an Agent the way the user does: 「新 Agent」 in the page, in the given context.
 async function newAgentUI(profile, cwd, ctx, opts = {}) {
+  await ev(`__loom.agents.closeDrawer()`);
   if (await ev('__loom.app.ui.ctx') !== ctx) await ev(`__loom.switchContext(${JSON.stringify(ctx)})`);
   const before = new Set((await api('GET', `/api/terminals?ws=${ws.id}`)).map((t) => t.id));
   const added = await ev(`(async () => { const r = await __loom.term.newAgent(${JSON.stringify(profile)}, ${JSON.stringify(cwd)}, ${JSON.stringify(opts)}); return !!r; })()`);
@@ -326,7 +329,7 @@ const raceColExpr = (names) => `[...document.querySelector('.dialog.race-dialog 
 async function uiRaceStates(id = 'day-race') {
   const opened = await ev(`!!document.querySelector('.dialog.race-dialog')`);
   if (!opened) {
-    await ev(`${paneOf(leaderRun)}.querySelector('.team-group .race-group-head button')?.click()`);
+    await ev(`${sessionInfo}.querySelector('.team-group .race-group-head button')?.click()`);
     await untilUI(`document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length > 0`, '对比弹层', 10000);
   }
   const rows = await ev(`(() => { const s = ${raceColExpr('状态')}, k = ${raceColExpr('检查')};
@@ -423,7 +426,7 @@ try {
   page.on('Runtime.exceptionThrown', (p) => errors.push(`[${stepNo}] exception: ` + (p.exceptionDetails.exception?.description || p.exceptionDetails.text)));
   page.on('Runtime.consoleAPICalled', (p) => { if (p.type === 'error' || p.type === 'assert') errors.push(`[${stepNo}] console.${p.type}: ` + p.args.map((a) => a.value ?? a.description).join(' ')); });
   page.on('Log.entryAdded', (p) => {
-    if (p.entry.level !== 'error' || (p.entry.url || '').includes('/vscode/')) return;
+    if (p.entry.level !== 'error') return;
     const text = p.entry.text + ' ' + (p.entry.url || '');
     if (expectedErrors.some((re) => re.test(text))) return;
     // While loomd restarts or the network is cut, failed requests and sockets are the point.
@@ -498,7 +501,7 @@ try {
     ok(Object.values(T).every((id) => /\S/.test(id)), '六个任务都拿到了 id');
 
     await openSession(leaderRun);
-    await untilUI(`${paneOf(leaderRun)}.querySelector('.asp-title-row')`, '团队卡片打开');
+    await untilUI(`${sessionInfo}?.querySelector('.asp-actions')`, '团队卡片打开');
     const expected = { [T.t1]: 'running', [T.t2]: 'queued', [T.t3]: 'running', [T.t4]: 'done', [T.t5]: 'failed', [T.t6]: 'done' };
     await agree('6 个任务的进程状态（期望 / argo task list / API / 界面）', async () => ({
       script: expected,
@@ -540,7 +543,7 @@ try {
     RACE = Object.fromEntries(view.members.map((m) => [m.name, m.task]));
     RACE_MEMBERS = view.members;
     ok(Object.keys(RACE).sort().join() === 'fakecc,fakecd,fakecx', `race 三个成员：${JSON.stringify(RACE)}`);
-    await ev(`${paneObj(leaderRun)}.load()`);
+    await reloadSession(leaderRun);
     await agree('race 成员状态（argo task race status / API / 团队卡片里的对比弹层）', async () => ({
       cli: raceStates(raceStatusCLI()),
       api: raceStates(await api('GET', '/api/tasks/race/day-race')),
@@ -574,13 +577,13 @@ try {
       };
     }, { timeout: 30000 });
     await openSession(AGENTS.asker.run);
-    await untilUI(`${paneOf(AGENTS.asker.run)}.querySelector('.ask .opts button')`, '会话页出现回答按钮');
+    await untilUI(`${sessionInfo}?.querySelector('.ask .opts button')`, '会话页出现回答按钮');
     // FT76-02: an option button holds its label in .ask-opt-label and its
     // description (here equal to the label) in a separate note span; read the
     // label, not the button's whole text.
-    ok((await ev(`[...${paneOf(AGENTS.asker.run)}.querySelectorAll('.ask .opts button')].map((b) => b.querySelector('.ask-opt-label')?.textContent || b.textContent)`)).join() === 'CSV,JSON,去终端回答', '回答按钮：CSV / JSON / 去终端回答');
+    ok((await ev(`[...${sessionInfo}.querySelectorAll('.ask .opts button')].map((b) => b.querySelector('.ask-opt-label')?.textContent || b.textContent)`)).join() === 'CSV,JSON,去终端回答', '回答按钮：CSV / JSON / 去终端回答');
     await shot('04-asker-waiting');
-    await clickEl(`${paneOf(AGENTS.asker.run)}.querySelector('.ask .opts button')`);
+    await clickEl(`${sessionInfo}.querySelector('.ask .opts button')`);
     await agree('回答之后：Agent 继续并完成（API / 界面 / 磁盘 transcript 里的答案）', async () => {
       const card = (await agentCards()).find((c) => c.run === AGENTS.asker.run);
       const row = (await uiAgentRows()).find((r) => r.terminal === AGENTS.asker.term);
@@ -616,19 +619,19 @@ try {
       };
     }, { timeout: 30000 });
     await openSession(AGENTS.quota.run);
-    await untilUI(`${paneOf(AGENTS.quota.run)}.querySelector('.dr-resume button')`, '出错卡片有「续跑」');
+    await untilUI(`${sessionInfo}?.querySelector('.dr-resume button')`, '出错卡片有「续跑」');
     // The pane paints as soon as it opens and repaints when the page's Agent
     // list or the pane's own detail read catches up; under load the error
     // card can be painted before the usage block has the quota.
-    await untilUI(`${paneOf(AGENTS.quota.run)}.textContent.includes('5 小时额度100%')`, '会话页显示 5 小时额度 100%');
+    await untilUI(`${sessionInfo}?.textContent.includes('5 小时额度100%')`, '会话页显示 5 小时额度 100%');
     ok(true, '会话页显示 5 小时额度 100%');
-    const quotaValue = `${paneOf(AGENTS.quota.run)}.querySelector('.dr-usage') && [...${paneOf(AGENTS.quota.run)}.querySelectorAll('.dr-usage .ur')].find((r) => r.querySelector('.k')?.textContent === '5 小时额度')?.querySelector('.v')`;
+    const quotaValue = `${sessionInfo}?.querySelector('.dr-usage') && [...${sessionInfo}.querySelectorAll('.dr-usage .ur')].find((r) => r.querySelector('.k')?.textContent === '5 小时额度')?.querySelector('.v')`;
     await agree('额度耗尽标签直接显示本地跨天重置时间', async () => ({
       script: { text: '100% · 明天 08:05 重置', title: '100% · 明天 08:05 重置' },
       ui: await ev(`(() => { const e = ${quotaValue}; return { text: e?.textContent, title: e?.title }; })()`),
     }));
     await shot('04-quota-error');
-    await clickEl(`${paneOf(AGENTS.quota.run)}.querySelector('.dr-resume button')`);
+    await clickEl(`${sessionInfo}.querySelector('.dr-resume button')`);
     await agree('续跑之后：续跑句只写了一次，Agent 完成（transcript / API / 界面 / attention.json）', async () => {
       const card = (await agentCards()).find((c) => c.run === AGENTS.quota.run);
       const row = (await uiAgentRows()).find((r) => r.terminal === AGENTS.quota.term);
@@ -875,11 +878,11 @@ try {
     await shot('08-websocket-cut');
     // Session details reload on Agent events. Explicitly read during the outage,
     // as above for usage, instead of relying on an event arriving after the cut.
-    await ev(`__loom.term.allPanes().find(p => p.kind === 'agent-session' && p.run === ${JSON.stringify(leaderRun)}).load()`);
+    await reloadSession(leaderRun);
     // A failed team-card read clears task states and shows its connection error.
     await agree('断线期间团队卡片明说「无法连接 Argo」，不显示可能过期的任务状态', async () => ({
       script: { error: true, tasks: 0 },
-      ui: { error: (await ev(`${paneOf(leaderRun)}.textContent`)).includes('无法连接 Argo'), tasks: Object.keys(await uiTaskStates()).length },
+      ui: { error: (await ev(`${sessionInfo}?.textContent || ''`)).includes('无法连接 Argo'), tasks: Object.keys(await uiTaskStates()).length },
     }), { timeout: 15000 });
     // What the user sees on the terminal itself: a visible marker that says the link is down, nothing over the output.
     await showTerminal(AGENTS.planner.term, 'root:' + notes);
@@ -891,14 +894,20 @@ try {
     await sleep(Math.max(0, SLEEP_SECONDS * 1000 - (Date.now() - asleep)));
     proxy.restore();
     await sleep(3000);
-    const reconnect = `document.querySelector('.sb-item .conn-dot')?.closest('button')`;
+    const reconnect = `document.querySelector('.sb-item[data-key="reconnect"], .sb-item .conn-dot')?.closest('button')`;
     if (await ev(`!!(${reconnect})`)) await clickEl(reconnect);
-    await agree('醒来后手动或自动重连：状态栏回到已连接', async () => ({ script: { conn: '已连接' }, ui: { conn: await connText() } }), { timeout: 40000 });
+    await agree('醒来后手动或自动重连：状态栏回到已连接', async () => {
+      if (await ev(`!!document.querySelector('.sb-item.stopped[data-key="reconnect"]')`)) {
+        await clickEl(`document.querySelector('.sb-item.stopped[data-key="reconnect"]')`);
+      }
+      return { script: { conn: '已连接' }, ui: { conn: await connText() } };
+    }, { timeout: 40000 });
     outage = false;
     await agree('醒来后：状态栏「今日」不再停在读取失败，与用量接口一致（API / 界面）', async () => ({
       api: { label: await indicatorLabel((await api('GET', '/api/usage/summary?days=7')).today) },
       ui: { label: (await ev(`document.querySelector('.sb-item.usage')?.textContent || ''`)).trim() },
     }), { timeout: 15000 });
+    await openSession(leaderRun);
     await agree('醒来后：任务进程状态（argo task list / API / 团队卡片）', async () => ({
       cli: pick(cliTaskStates(), six),
       api: pick(await apiTaskStates(), six),
@@ -939,7 +948,8 @@ try {
   if (step('race：成员做完、检查出结果；选胜者先被后继任务挡住，修好后选定并合并')) {
     fs.writeFileSync(path.join(CTL, 'race'), '');
     await openSession(leaderRun);
-    await ev(`${paneOf(leaderRun)}.querySelector('.team-group .race-group-head button')?.click()`);
+    await untilUI(`!!${sessionInfo}?.querySelector('.team-group .race-group-head button')`, '对比按钮加载', 10000);
+    await ev(`${sessionInfo}.querySelector('.team-group .race-group-head button').click()`);
     await untilUI(`document.querySelectorAll('.dialog.race-dialog .race-table tbody tr').length === 3`, '对比弹层打开', 10000);
     const done = (check) => ({ state: 'done', outcome: 'reported_done', check });
     await agree('race 成员结束、检查出结果：cc、cd 通过，cx 没有它们的文件所以失败（race status / API / 对比弹层）', async () => ({
@@ -1035,7 +1045,10 @@ try {
   const topDialog = `[...document.querySelectorAll('.dialog')].pop()`;
   const dialogButton = (label) => `[...${topDialog}.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
   const focusPicker = async (extra) => {
-    await clickEl(`document.querySelector('button.ws-focus')`);
+    await ev(`__loom.agents.closeDrawer()`);
+    await rightClickEl(`document.querySelector('.ws-row[data-ws=${JSON.stringify(ws.id)}]')`);
+    await untilUI(`!!document.querySelector('.menu')`, '工作区菜单', 10000);
+    await clickEl(`[...document.querySelectorAll('.menu [role=menuitem]')].find((e) => /添加仓库|管理关注仓库/.test(e.textContent))`);
     await untilUI(`!!document.querySelector('.dialog .focus-row')`, '「关注仓库」对话框', 10000);
     for (const root of extra) await clickEl(`document.querySelector('.dialog .focus-row[data-root=${JSON.stringify(root)}] input')`);
     await clickEl(dialogButton('保存关注'));
@@ -1089,7 +1102,7 @@ try {
       disk: [...(storeFile().workspaces.find((w) => w.id === ws.id)?.focus || [])].sort(),
     }));
     fs.writeFileSync(path.join(taskRoots[0], 'wip.txt'), '还没提交\n');
-    await clickEl(`document.querySelector('button[title="选择工作目录"]')`);
+    await ev('void __loom.sidebar.openDirectories(__loom.app.ws)');
     await untilUI(`!!document.querySelector('.dialog .directory-entry')`, '「选择工作目录」窗口', 10000);
     const rowsOf = () => ev(`[...document.querySelectorAll('.dialog .directory-list .directory-entry')].map((e) => e.querySelector('.directory-label span')?.textContent + ' | ' + e.querySelector('.directory-label small')?.textContent)`);
     const taskRows = async () => Object.fromEntries((await rowsOf()).map((r) => r.split(' | ')).filter(([name, detail]) => name === 'revamp' || ['orders', 'billing'].includes(name) && detail === 'revamp'));

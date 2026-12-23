@@ -6,7 +6,7 @@ import {
 } from '../../js/termconnect-model.js';
 
 // A quiet page with a queue and free slots: everything allows a start.
-const idle = { now: 100000, queued: 5, inflight: 0, visiblePending: false, lastInputAt: -Infinity, lastOutputAt: -Infinity, deferFrom: 99000 };
+const idle = { now: 100000, queued: 1, inflight: 0, visiblePending: false, lastInputAt: -Infinity, lastOutputAt: -Infinity, deferFrom: 99000 };
 const full = (over = {}) => nextBackground({ ...idle, ...over });
 // start/wait only: most cases do not care about the hold origin
 const ask = (over = {}) => { const { start, wait } = full(over); return { start, wait }; };
@@ -56,6 +56,17 @@ test('a visible terminal that never goes quiet holds the queue for at most 2 s s
   assert.deepEqual(ask({ lastOutputAt: 100000 - 10, deferFrom: 100000 - 1000 }), { start: false, wait: 140 }, 'held 1 s so far');
   assert.deepEqual(ask({ lastOutputAt: 100000 - 10, deferFrom: 100000 - 1990 }), { start: false, wait: 10 }, 'the recheck lands on the cap');
   assert.deepEqual(ask({ lastOutputAt: 100000 - 10, deferFrom: 100000 - 2000 }), { start: true, wait: 0 }, 'at the cap one connection goes');
+});
+
+test('steady output shares the wait across the queue without bypassing foreground work', () => {
+  const busy = { lastOutputAt: 99998, queued: 10 };
+  assert.deepEqual(ask({ ...busy, deferFrom: 99801 }), { start: false, wait: 1 });
+  assert.deepEqual(ask({ ...busy, deferFrom: 99800 }), { start: true, wait: 0 });
+  assert.deepEqual(ask({ ...busy, queued: 100, deferFrom: 99851 }), { start: false, wait: 1 });
+  assert.equal(ask({ ...busy, lastInputAt: 99999 }).start, false);
+  assert.equal(ask({ ...busy, inflight: 2 }).start, false);
+  assert.equal(ask({ ...busy, visiblePending: true }).start, false);
+  assert.equal(ask({ ...busy, late: 50 }).start, false);
 });
 
 test('every wait is positive, so a recheck can never spin', () => {

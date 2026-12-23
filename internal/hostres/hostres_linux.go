@@ -50,10 +50,6 @@ func readProcFileRaw(path string) ([]byte, error) {
 // can inject transient kernel exit errors like syscall.ESRCH.
 var readStatmFile = readProcFileRaw
 
-func isProcGone(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
-}
-
 // readLoad parses /proc/loadavg: "0.50 0.25 0.10 2/345 6789".
 func readLoad(proc string) (Load, error) {
 	b, err := readProcFileRaw(filepath.Join(proc, "loadavg"))
@@ -136,106 +132,24 @@ func readTaskChildren(proc string, pid int) []int {
 	return kids
 }
 
-// readProcessTree returns the RSS (and process count) of pid, or of pid and
-// every descendant when tree is set. running is false when pid is gone.
-func readProcessTree(proc string, pid int, tree bool) (rss uint64, count int, running bool, err error) {
-	pages, err := readRSSPages(proc, pid)
-	if err != nil {
-		if isProcGone(err) {
-			return 0, 0, false, nil
-		}
-		return 0, 0, false, err
-	}
-	page := uint64(os.Getpagesize())
-	running, count = true, 1
-	rss = pages * page
-	if !tree {
-		return rss, count, running, nil
-	}
-	var nextChildren func(int) []int
-	if hasProcChildren(proc) {
-		nextChildren = func(cur int) []int { return readTaskChildren(proc, cur) }
-	} else {
-		children, err := readChildren(proc)
-		if err != nil {
-			return rss, count, running, nil // the root's number is still right
-		}
-		nextChildren = func(cur int) []int { return children[cur] }
-	}
-	seen := map[int]bool{pid: true}
-	queue := []int{pid}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, child := range nextChildren(cur) {
-			if seen[child] {
-				continue
-			}
-			seen[child] = true
-			queue = append(queue, child)
-			childPages, err := readRSSPages(proc, child)
-			if err != nil {
-				if isProcGone(err) {
-					continue // exited while we were walking
-				}
-				return rss, count, running, fmt.Errorf("读取子进程 %d 内存失败：%w", child, err)
-			}
-			rss += childPages * page
-			count++
-		}
-	}
-	return rss, count, running, nil
-}
-
-// readRSSPages reads the resident field of /proc/<pid>/statm (in pages).
-func readRSSPages(proc string, pid int) (uint64, error) {
+// readProcessRSS converts the resident pages in /proc/<pid>/statm to bytes.
+func readProcessRSS(proc string, pid int) (rss uint64, running bool, err error) {
 	b, err := readStatmFile(filepath.Join(proc, strconv.Itoa(pid), "statm"))
 	if err != nil {
-		return 0, err
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
 	f := strings.Fields(string(b))
 	if len(f) < 2 {
-		return 0, errors.New("statm 格式不对")
+		return 0, false, errors.New("statm 格式不对")
 	}
-	return strconv.ParseUint(f[1], 10, 64)
-}
-
-// readChildren maps parent pid to its direct children by scanning
-// /proc/<pid>/stat. The comm field is in parentheses and may contain spaces;
-// the fields after the closing parenthesis are state, ppid, pgrp, ...
-func readChildren(proc string) (map[int][]int, error) {
-	entries, err := os.ReadDir(proc)
+	pages, err := strconv.ParseUint(f[1], 10, 64)
 	if err != nil {
-		return nil, err
+		return 0, false, err
 	}
-	children := map[int][]int{}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		b, err := readProcFileRaw(filepath.Join(proc, e.Name(), "stat"))
-		if err != nil {
-			continue
-		}
-		end := strings.LastIndexByte(string(b), ')')
-		if end < 0 {
-			continue
-		}
-		f := strings.Fields(string(b[end+1:]))
-		if len(f) < 2 {
-			continue
-		}
-		ppid, err := strconv.Atoi(f[1])
-		if err != nil {
-			continue
-		}
-		children[ppid] = append(children[ppid], pid)
-	}
-	return children, nil
+	return pages * uint64(os.Getpagesize()), true, nil
 }
 
 // unsupported lists the Point fields this platform cannot measure.

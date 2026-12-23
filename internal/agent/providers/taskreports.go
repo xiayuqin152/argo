@@ -63,11 +63,11 @@ func ReadPreviousTaskReports(run, workspace, execution string) (PreviousTaskRepo
 		if errors.Is(err, os.ErrNotExist) {
 			return TaskMeta{}, problem("not_found", "执行元数据不存在")
 		}
+		if errors.Is(err, errTaskIDMismatch) {
+			return TaskMeta{}, problem("id_mismatch", "执行元数据的 ID 与请求不符")
+		}
 		if err != nil {
 			return TaskMeta{}, problem("unreadable", "执行元数据不可读")
-		}
-		if t.ID != id {
-			return TaskMeta{}, problem("id_mismatch", "执行元数据的 ID 与请求不符")
 		}
 		if !runs[t.Run] {
 			return TaskMeta{}, problem("run_mismatch", "执行不属于当前团队 run")

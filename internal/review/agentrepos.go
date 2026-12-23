@@ -2,6 +2,8 @@ package review
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,7 +30,7 @@ import (
 // AgentRepo is one repository of TouchedRepos.
 type AgentRepo struct {
 	Repo    string `json:"repo"`  // checkout top, resolved
-	Name    string `json:"name"`  // "pack/main", "style/exp", or the directory name
+	Name    string `json:"name"`  // "pack/main", "style/exp", or the full path on collision
 	Files   int    `json:"files"` // files of its Agent comparison there
 	Commits bool   `json:"commits,omitempty"`
 	Common  string `json:"-"`
@@ -46,18 +48,28 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 		return nil, invalid("读不到 Agent %s 的记录", run)
 	}
 	byRepo := map[string]*AgentRepo{}
+	nameCounts := map[string]int{}
+	// Reuse resolved roots only for labels, never for workspace checks.
+	nameRoots := make([]string, len(ws.Roots))
 	add := func(top string) *AgentRepo {
 		if r := byRepo[top]; r != nil {
 			return r
 		}
-		r := &AgentRepo{Repo: top, Name: repoName(ws, top)}
+		r := &AgentRepo{Repo: top, Name: repoName(ws, nameRoots, top)}
 		if _, common, ok := gitx.Dirs(top); ok {
 			r.Common = gitx.RealPath(common)
 		}
 		byRepo[top] = r
+		nameCounts[r.Name]++
 		return r
 	}
-	dirTop := map[string]string{}
+	// Check each edit directory once. Only a Git-confirmed checkout root
+	// can answer for sibling directories or a matching reflog below.
+	checked := map[string]*AgentRepo{}
+	cwd := m.CWD
+	if cwd != "" {
+		cwd = gitx.RealPath(cwd) // resolve before "..", as in agentPaths
+	}
 	for _, a := range snap.Agents {
 		for _, ch := range a.Changes {
 			p := ch.Path
@@ -65,42 +77,79 @@ func TouchedRepos(ctx context.Context, ws workspace.Workspace, run string) ([]Ag
 				continue
 			}
 			if !filepath.IsAbs(p) {
-				if m.CWD == "" {
+				if cwd == "" {
 					continue
 				}
-				p = filepath.Join(m.CWD, p)
+				p = filepath.Join(cwd, p)
 			}
 			dir := filepath.Dir(filepath.Clean(p))
-			top, seen := dirTop[dir]
-			if !seen {
-				top, _ = repoIn(ws, existingDir(dir))
-				dirTop[dir] = top
+			if _, seen := checked[dir]; seen {
+				continue
 			}
-			if top != "" {
-				add(top)
+			checked[dir] = nil
+			r, err := ws.Resolve(existingDir(dir))
+			if err != nil {
+				continue
+			}
+			hint := checkoutHint(r.Real, r.Root)
+			if checked[hint] != nil {
+				continue
+			}
+			top, err := repoInContext(ctx, ws, r.Real)
+			// Edits may be outside Git or this workspace. A Git failure
+			// inside the workspace is not an empty candidate list.
+			var gitErr *gitx.Error
+			if errors.As(err, &gitErr) {
+				return nil, fmt.Errorf("%s：%w", repoName(ws, nameRoots, gitErr.Dir), err)
+			}
+			// core.worktree can point at a different checkout inside ws.
+			if err == nil && withinRoot(r.Real, top) {
+				repo := add(top)
+				if top == hint {
+					checked[top] = repo
+				}
 			}
 		}
 	}
-	spans := runSpans(m, snap, true, time.Now())
-	for _, top := range wsCheckouts(ws) {
-		if byRepo[top] != nil && byRepo[top].Commits {
-			continue
-		}
-		if committedIn(ctx, top, spans) {
-			// Metadata discovery is only a prefilter. A matching commit still
-			// needs Git's authoritative worktree and workspace check (notably
-			// core.worktree); unrelated checkouts need no discovery subprocess.
-			if resolved, err := repoIn(ws, top); err == nil {
-				add(resolved).Commits = true
+	if spans := runSpans(m, snap, true, time.Now()); len(spans) > 0 {
+		for _, top := range wsCheckouts(ws) {
+			if !committedIn(ctx, top, spans) {
+				continue
+			}
+			// A matching commit still needs Git's core.worktree and workspace
+			// checks unless an edit already supplied them.
+			if r := checked[top]; r != nil {
+				r.Commits = true
+			} else if resolved, err := repoInContext(ctx, ws, top); err == nil && resolved == top {
+				add(top).Commits = true
 			}
 		}
 	}
 	out := make([]AgentRepo, 0, len(byRepo))
 	for _, r := range byRepo {
+		// As with workspace roots, use the checkout path for colliding labels.
+		if nameCounts[r.Name] > 1 {
+			r.Name = r.Repo
+		}
 		out = append(out, *r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Repo < out[j].Repo })
 	return out, nil
+}
+
+// A previously verified root also covers its descendants up to the next
+// .git (including gitfiles), possible bare repo (HEAD) or uncertain lookup.
+func checkoutHint(dir, root string) string {
+	for dir != root {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
+			break
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "HEAD")); !os.IsNotExist(err) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	return dir
 }
 
 // existingDir is dir or its nearest existing ancestor (a file the Agent
@@ -166,12 +215,12 @@ func committedIn(ctx context.Context, top string, spans []span) bool {
 	if !ok {
 		return false
 	}
-	read, err := readReflog(ctx, top, gitx.RealPath(gitDir))
+	read, err := readReflogSince(ctx, top, gitx.RealPath(gitDir), spans[0].from)
 	if err != nil {
 		return false
 	}
 	for _, e := range read.entries {
-		if covers(spans, e.at) {
+		if coversMerged(spans, e.at) {
 			return true
 		}
 	}
@@ -181,13 +230,12 @@ func committedIn(ctx context.Context, top string, spans []span) bool {
 // repoName is how the review names top: <repo>/main, <repo>/<worktree>
 // in the WorkspaceKit layout, else its path below the workspace root (its
 // directory name when it is the root).
-func repoName(ws workspace.Workspace, top string) string {
-	for _, root := range ws.Roots {
-		real := root.Path
-		if r, err := filepath.EvalSymlinks(root.Path); err == nil {
-			real = r
+func repoName(ws workspace.Workspace, roots []string, top string) string {
+	for i, root := range ws.Roots {
+		if roots[i] == "" {
+			roots[i] = resolvedPath(root.Path)
 		}
-		rel, err := filepath.Rel(real, top)
+		rel, err := filepath.Rel(roots[i], top)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 			continue
 		}
@@ -204,6 +252,19 @@ func repoName(ws workspace.Workspace, top string) string {
 		return filepath.ToSlash(rel)
 	}
 	return filepath.Base(top)
+}
+
+// Count the same paths as Files, including renames and excluding reverted
+// edits, without reading untracked contents or computing line statistics.
+func agentFileCount(ctx context.Context, repo, run string) (int, error) {
+	var idx worktreeIndexCache
+	defer idx.close()
+	c, err := resolveCompare(ctx, repo, Spec{Kind: KindAgent, Run: run}, &idx)
+	if err != nil || len(c.Paths) == 0 {
+		return 0, err
+	}
+	files, err := c.changedFiles(ctx, c.Paths, "-M")
+	return len(files), err
 }
 
 // httpAgentRepos is GET /api/review/agent-repos?ws&run: the candidates of
@@ -226,8 +287,10 @@ func (s *Service) httpAgentRepos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range list {
-		if c, err := Resolve(r.Context(), list[i].Repo, Spec{Kind: KindAgent, Run: run}); err == nil {
-			list[i].Files = len(c.Paths)
+		list[i].Files, err = agentFileCount(r.Context(), list[i].Repo, run)
+		if err != nil {
+			fail(w, fmt.Errorf("%s：%w", list[i].Name, err))
+			return
 		}
 	}
 	sort.SliceStable(list, func(i, j int) bool {

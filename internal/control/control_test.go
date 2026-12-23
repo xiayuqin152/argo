@@ -303,6 +303,217 @@ func TestAcceptSurvivesEMFILE(t *testing.T) {
 	}
 }
 
+type pauseAcceptListener struct {
+	net.Listener
+	accepted   chan struct{}
+	release    chan struct{}
+	closed     chan struct{}
+	acceptOnce sync.Once
+	closeOnce  sync.Once
+}
+
+func (l *pauseAcceptListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.acceptOnce.Do(func() {
+		close(l.accepted)
+		<-l.release
+	})
+	return c, nil
+}
+
+func (l *pauseAcceptListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() { close(l.closed) })
+	return err
+}
+
+func TestCloseSynchronizesWithAcceptAndServe(t *testing.T) {
+	t.Run("accept returning after Close starts does not race or invoke gate", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		s := NewServer()
+		var gated, handled atomic.Int32
+		s.SetGate(func(int, *Request) error {
+			gated.Add(1)
+			return nil
+		})
+		s.Handle("echo", func(context.Context, Request) (any, error) {
+			handled.Add(1)
+			return "ok", nil
+		})
+		path, err := SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := paths.PrivateSocketDir(filepath.Dir(path)); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped := &pauseAcceptListener{
+			Listener: ln,
+			accepted: make(chan struct{}),
+			release:  make(chan struct{}),
+			closed:   make(chan struct{}),
+		}
+		s.serveListener(wrapped)
+
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.Write([]byte(`{"id":1,"method":"echo"}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-wrapped.accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("listener did not accept connection")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- s.Close() }()
+
+		select {
+		case <-wrapped.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Close did not close listener")
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Server.Close returned before accept exited: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(wrapped.release)
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Server.Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Close hung after releasing accept")
+		}
+		if gated.Load() != 0 || handled.Load() != 0 {
+			t.Fatalf("shutdown connection reached gate=%d handler=%d", gated.Load(), handled.Load())
+		}
+	})
+
+	t.Run("Close waits for in-flight serve handler", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		s := NewServer()
+		entered := make(chan struct{})
+		canceled := make(chan struct{})
+		release := make(chan struct{})
+		s.Handle("hold", func(ctx context.Context, _ Request) (any, error) {
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return nil, ctx.Err()
+		})
+		path, err := SocketPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Listen(path); err != nil {
+			t.Fatal(err)
+		}
+		callDone := make(chan error, 1)
+		go func() { callDone <- Call(context.Background(), "hold", nil, nil) }()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not start")
+		}
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- s.Close() }()
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler context was not canceled by Close")
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned while serve handler was still running: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close hung after releasing handler")
+		}
+		<-callDone
+	})
+
+	t.Run("concurrent dials racing with Close", func(t *testing.T) {
+		for range 20 {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			s := NewServer()
+			s.Handle("ping", func(context.Context, Request) (any, error) { return "ok", nil })
+			path, err := SocketPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Listen(path); err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_ = Call(context.Background(), "ping", nil, nil)
+				}()
+			}
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			wg.Wait()
+		}
+	})
+}
+
+func TestCanceledCallAfterDial(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := callStream(ctx, client, "cli.request", nil, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("client cancellation before dispatch: %v", err)
+	}
+}
+
+func TestCancellationDuringGateSkipsHandler(t *testing.T) {
+	s := NewServer()
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.SetGate(func(int, *Request) error {
+		cancel()
+		return nil
+	})
+	s.Handle("cli.request", func(context.Context, Request) (any, error) {
+		t.Fatal("dispatched after cancellation in gate")
+		return nil, nil
+	})
+	peer := peercred.Process{PID: os.Getpid(), Start: procid.Start(os.Getpid())}
+	r := s.call(ctx, peer, Request{Method: "cli.request"})
+	if r.Code != CodeFailed || r.Error != context.Canceled.Error() {
+		t.Fatalf("canceled request: %+v", r)
+	}
+}
+
 func TestClientCancellationReachesHandler(t *testing.T) {
 	s := startServer(t)
 	entered, stopped := make(chan struct{}), make(chan struct{})
@@ -333,6 +544,34 @@ func TestClientCancellationReachesHandler(t *testing.T) {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("handler ignored disconnect")
+	}
+}
+
+func TestCallWithoutClaims(t *testing.T) {
+	s := startServer(t)
+	var got []Request
+	s.Handle("claims.check", func(_ context.Context, req Request) (any, error) {
+		got = append(got, req)
+		return map[string]bool{"ok": true}, nil
+	})
+	t.Setenv("LOOM_RUN_ID", "outer-run")
+	t.Setenv("LOOM_TERMINAL_ID", "outer-term")
+	t.Setenv("LOOM_TASK_ID", "outer-task")
+
+	if err := CallWithoutClaims(context.Background(), "claims.check", map[string]int{"n": 1}, nil); err != nil {
+		t.Fatalf("CallWithoutClaims: %v", err)
+	}
+	if err := Call(context.Background(), "claims.check", map[string]int{"n": 2}, nil); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d requests, want 2", len(got))
+	}
+	if got[0].Run != "" || got[0].Terminal != "" || got[0].Task != "" {
+		t.Fatalf("CallWithoutClaims attached caller env claims: %+v", got[0])
+	}
+	if got[1].Run != "outer-run" || got[1].Terminal != "outer-term" || got[1].Task != "outer-task" {
+		t.Fatalf("Call did not preserve caller env claims: %+v", got[1])
 	}
 }
 

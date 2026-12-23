@@ -8,6 +8,9 @@ const B = 'host-b';
 const agentsFile = new URL('../../js/agents.js', import.meta.url).pathname;
 const utilFile = new URL('../../js/util.js', import.meta.url).pathname;
 const hostFile = new URL('../../js/host-client.js', import.meta.url).pathname;
+// Sibling imports can link concurrently. Read first so both linkers see the
+// same cached host module (including its mutable active host).
+const hostSource = await fs.readFile(hostFile, 'utf8');
 const agentsSource = await fs.readFile(agentsFile, 'utf8');
 const utilSource = await fs.readFile(utilFile, 'utf8');
 const allSources = agentsSource + '\n' + utilSource;
@@ -57,9 +60,6 @@ const special = {
     // envelope with its own validator, so publication runs each window.
     apiFor: (hostID) => ({ agents: (wsID) => { reads.push({ hostID, wsID, at: now }); return Promise.resolve({ notModified: false, etag: `etag-${hostID}-${wsID}-${now}`, data: [{ run: `summary-${hostID}-${wsID}` }] }); } }),
   },
-  './terminals.js': {
-    allPanes: () => [{ kind: 'agent-session', onAgents: (runs) => paneRuns.push([...runs]) }],
-  },
   './notify-bridge-model.js': {
     createVisibleReporter: () => noop,
     createNotifySettingsSync: () => ({ start: noop, changed: noop, reply: noop }),
@@ -81,19 +81,22 @@ const special = {
 };
 function names(specifier) {
   const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = allSources.match(new RegExp(`import\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`));
-  return match ? match[1].split(',').map((name) => name.trim().split(/\s+as\s+/)[0]).filter(Boolean) : [];
+  const out = new Set();
+  for (const match of allSources.matchAll(new RegExp(`import\\s+\\{([^}]+)\\}\\s+from\\s+'${escaped}'`, 'g'))) {
+    for (const name of match[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean)) out.add(name);
+  }
+  return [...out];
 }
 const modules = new Map();
 async function load(specifier) {
   if (modules.has(specifier)) return modules.get(specifier);
   let module;
   if (specifier === './agents.js') {
-    module = new vm.SourceTextModule(agentsSource, { context, identifier: agentsFile });
+    module = new vm.SourceTextModule(agentsSource + "\nexport const observeInspector = p => { inspector = p; };", { context, identifier: agentsFile });
   } else if (specifier === './util.js') {
     module = new vm.SourceTextModule(utilSource, { context, identifier: utilFile });
   } else if (specifier === './host-client.js') {
-    module = new vm.SourceTextModule(await fs.readFile(hostFile, 'utf8'), { context, identifier: hostFile });
+    module = new vm.SourceTextModule(hostSource, { context, identifier: hostFile });
   } else if (specifier === './state.js') {
     module = new vm.SourceTextModule(stateSource, { context, identifier: 'state-test-double.js' });
   } else {
@@ -110,6 +113,7 @@ async function load(specifier) {
 }
 const agents = await load('./agents.js');
 await agents.evaluate();
+agents.namespace.observeInspector({ onAgents: runs => paneRuns.push([...runs]) });
 const host = modules.get('./host-client.js').namespace;
 host.setHostDirectory([{ id: A }, { id: B }]);
 const app = context.__app;

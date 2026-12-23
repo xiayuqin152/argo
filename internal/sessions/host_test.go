@@ -155,3 +155,47 @@ func TestHostWithoutTmuxExecutableKeepsNumericIdentity(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestExternalTmuxOwnerStopsAtPane(t *testing.T) {
+	ix, home, _ := newIndex(t)
+	// Both servers use pane %0. Neither CLI belongs to the outer job.
+	t.Setenv("PATH", t.TempDir())
+	old := processEnv
+	t.Cleanup(func() { processEnv = old })
+	processEnv = func(pid int, _ string, _ ...string) (map[string]string, bool) {
+		return map[string]string{"TMUX": fmt.Sprintf("/fixture/%d,1,0", pid), "TMUX_PANE": "%0"}, true
+	}
+	procs := fakeProcesses(t,
+		procid.Info{PID: 10, PPID: 1, Name: "argo", Argv: []string{"argo", "ptyd"}},
+		procid.Info{PID: 11, PPID: 10, Name: "bash", Session: 11},
+		procid.Info{PID: 12, PPID: 11, Name: "tmux: server"},
+		procid.Info{PID: 13, PPID: 12, Name: "claude", Session: 13, PGID: 13, TPGID: 13, Start: "s13"},
+		procid.Info{PID: 21, PPID: 1, Name: "argo", Argv: []string{"argo", "_agent"}},
+		procid.Info{PID: 22, PPID: 21, Name: "tmux: server"},
+		procid.Info{PID: 23, PPID: 22, Name: "claude", Session: 23, PGID: 23, TPGID: 23, Start: "s23"},
+	)
+	config := filepath.Join(home, ".claude")
+	register(t, config, 13, map[string]any{"sessionId": sidBusy, "procStart": "s13"})
+	register(t, config, 23, map[string]any{"sessionId": sidIdle, "procStart": "s23", "status": "idle"})
+	src := NewLive(ix)
+	defer src.Close()
+	rep, err := src.External(t.Context(), nil, time.Now())
+	rows := byID(rep)
+	if err != nil || rows[sidBusy].Status != "busy" || rows[sidIdle].Status != "idle" {
+		t.Errorf("lost independent pane states: %+v, %v", rows, err)
+	}
+	for id, pid := range map[string]int{sidBusy: 13, sidIdle: 23} {
+		if owner, ok := ix.SessionOwner("claude", id, nil); !ok || owner.PID != pid || owner.Where != providers.OwnerExternal || owner.Shell != 0 {
+			t.Errorf("pane %d inherited outer owner: %+v", pid, owner)
+		}
+	}
+	delete(procs, 13)
+	rep, err = src.External(t.Context(), nil, time.Now())
+	rows = byID(rep)
+	if err != nil || rows[sidBusy].EndedAt.IsZero() || !rows[sidIdle].Live || rows[sidBusy].Host != "tmux:0.%0" || rows[sidBusy].Host != rows[sidIdle].Host {
+		t.Errorf("exit crossed pane identities: %+v, %v", rows, err)
+	}
+	if _, ok := ix.SessionOwner("claude", sidBusy, nil); ok {
+		t.Error("exited pane still owns its session")
+	}
+}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -72,38 +73,45 @@ func (e *agentRun) acknowledgeWaiting(ids []string) error {
 	return nil
 }
 
+// Only a complete observation may retire earlier acknowledgements.
+func (s *Server) observeManualWaiting(ctx context.Context, info ptyd.Info, u *terminalUnmanaged, snap *model.Snapshot) bool {
+	current := s.manualWaitingIDs(ctx, info, u, signalOwner(u.ownerPID, u.ownerStart), snap)
+	if ctx.Err() != nil {
+		return false
+	}
+	u.waitingCurrent = current
+	u.WaitingIDs = s.terminalObservations.waiting(info.ID, current, nil)
+	u.Unread = len(u.WaitingIDs) > 0
+	return true
+}
+
 // A manual question belongs to this CLI process and native session, rather
 // than just its terminal or its text. Native call ids win over timestamps.
-func (s *Server) manualWaitingIDs(info ptyd.Info, u *terminalUnmanaged, owner string, snap *model.Snapshot) []string {
+func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *terminalUnmanaged, owner string, snap *model.Snapshot) []string {
 	ids := []string{}
 	u.waitingAsks = nil
 	if u.State != string(state.Waiting) {
 		return ids
 	}
-	session := ""
-	if u.Session != nil {
-		session = u.Session.ID
-	}
-	m := model.Manifest{ID: "unmanaged:" + info.ID, LaunchID: owner, RootSessionID: session}
+	m := model.Manifest{ID: "unmanaged:" + info.ID, LaunchID: owner, RootSessionID: u.Session.key()}
 	if snap != nil {
 		for _, a := range snap.Agents {
 			if a.Ask != nil && !a.Status.Ended() {
 				if id := questionIdentity(m, a); id != "" {
 					ask := a.Ask
 					if n := len(ask.Items); n > 1 {
-						pos, ok := s.dialogPosition(info.ID, u.Engine, ask.Items)
+						pos, ok := s.dialogPositionContext(ctx, info.ID, u.Engine, ask.Items)
 						if !ok {
 							// Unknown position is explicit and has its own identity;
 							// never show or acknowledge a guessed item.
 							id += ":unknown"
 							ask = &model.Ask{Kind: ask.Kind, Text: errScreenUnknown.Error(), At: ask.At}
+						} else if pos.Review {
+							id = itemID(id, n)
+							ask = reviewAsk(ask)
 						} else {
-							k := pos.Index
-							if pos.Review {
-								k = n - 1
-							}
-							id = itemID(id, k)
-							ask = itemAsk(ask, k)
+							id = itemID(id, pos.Index)
+							ask = itemAsk(ask, pos.Index)
 						}
 					}
 					u.waitingAsks = append(u.waitingAsks, askView{QuestionID: id, Agent: a.ID, Name: a.Name,
@@ -160,14 +168,16 @@ func (s *Server) terminalSeen(w http.ResponseWriter, r *http.Request) {
 			u.Attention = state.Attention(state.Waiting, u.Unread, u.StateAt, time.Now())
 		}
 		if s.agents != nil {
-			ws := view.WS
-			if ws == "" {
-				ws = info.WS
+			workspaces := s.terminalWorkspaces(info)
+			if len(workspaces) == 0 && view.WS != "" {
+				workspaces = []string{view.WS}
 			}
-			if ws == "" {
+			if len(workspaces) == 0 {
 				s.agents.publish(agentEvent{External: true})
 			} else {
-				s.agents.publish(agentEvent{WS: ws, Terminal: info.ID, TerminalState: true})
+				for _, ws := range workspaces {
+					s.agents.publish(agentEvent{WS: ws, Terminal: info.ID, TerminalState: true})
+				}
 			}
 		}
 	}

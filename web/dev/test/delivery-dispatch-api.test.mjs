@@ -227,13 +227,13 @@ test('chat retains the original unknown intent and never offers or accepts a sta
   const storage = { getItem: () => null, setItem() {} };
   const AgentChat = vm.runInNewContext(`${source}; setChatDelivery(deliver); AgentChat`, {
     window: { localStorage: storage }, document: { querySelector: () => true }, activeHostID: () => 'self',
-    cleanText: M.cleanText, loadDrafts: M.loadDrafts, setDraft: M.setDraft, capChatReceipts, chatReceiptStatus,
+    cleanText: M.cleanText, loadDrafts: M.loadDrafts, setDraft: M.setDraft, preview: M.preview, capChatReceipts, chatReceiptStatus,
     newAttemptID: () => 'private-attempt', LINK_WAIT_MS: 0, h, deliver: createDeliver(f.api),
   });
   const chat = Object.create(AgentChat.prototype);
   Object.assign(chat, { identity, p: { id: 'private-terminal', hostID: 'self', ws: 'private-ws', agent: { run: identity.run } },
     api: { terminalChat: async () => ({ identity }) }, input: { value: body }, sendBtn: { disabled: false }, attachments: [], pending: [],
-    notice: h(), receipts: h(), receiptStatus: h(), receiptCount: h(), receiptList: h(),
+    notice: h(), receipts: h(), receiptStatus: h(), receiptPreview: h(), receiptCount: h(), receiptList: h(),
     saveDraft() {}, renderAttachments() {}, resizeInput() {}, bottom() {}, focus() {}, poll() {},
     syncNodes(parent, items, make) { parent.children = items.map(make); } });
   Object.defineProperties(chat, { draftStoreKey: { value: 'private-key' }, draftID: { value: 'private-draft' } });

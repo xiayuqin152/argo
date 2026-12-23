@@ -38,7 +38,7 @@ test('search hit menu reveals the deepest existing root without preview, termina
   f.bus.emit('files-reveal', target);
   await resolveTree(f, '/fixture/repo-a/src', [entry('/fixture/repo-a/src/nested', { dir: true })]);
   await resolveTree(f, '/fixture/repo-a/src/nested', [entry('/fixture/repo-a/src/nested/foo.md')]);
-  await resolveTree(f, '/fixture/repo-a/src/nested/foo.md', []);
+  assert.ok(!trees(f).some(read => read.path === target.path));
   const row = f.list.querySelector('[data-path="/fixture/repo-a/src/nested/foo.md"]');
   assert.ok(row); assert.equal(row.scrolledIntoView, true); assert.equal(row.scrollBlock, 'nearest');
   assert.equal(f.root.querySelector('.files-root').value, '/fixture/repo-a/src');

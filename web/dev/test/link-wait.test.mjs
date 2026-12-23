@@ -4,6 +4,8 @@
 // node --test web/dev/test/link-wait.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { bus } from '../../js/util.js';
+import { activeHostID, setActiveHost, setHostDirectory } from '../../js/host-client.js';
 
 const listeners = [];
 globalThis.window = { addEventListener: (ev, fn) => { if (ev === 'loom:native') listeners.push(fn); }, loomNative: {} };
@@ -66,4 +68,78 @@ test('image program writes forward an explicit attempt to the existing HTTP head
     { method: 'POST', path: '/api/terminals/shell/input', attempt: 'image-paste-0001' },
     { method: 'POST', path: '/api/terminals/shell/input', attempt: undefined },
   ]);
+});
+
+test('a no-argument focused list wait is retired on host switch; an explicit background wait stays pinned', async () => {
+  const previous = activeHostID(), A = 'host-a', B = 'host-b';
+  setHostDirectory([{ id: A, kind: 'local' }, { id: B, kind: 'local' }]);
+  native({ type: 'connection', hostID: A, state: 'unknown', attempt: 1, max: 3 });
+  let backgroundSettled = false, focusedSettled = false;
+  const background = link.waitForLinkLive(A).then(() => { backgroundSettled = true; });
+  let focused = Promise.resolve();
+  try {
+    setActiveHost(B);
+    bus.emit('host', B);
+    await tick();
+    assert.equal(backgroundSettled, false, 'an unrelated focus change does not release a background host wait');
+
+    native({ type: 'connection', hostID: B, state: 'unknown', attempt: 1, max: 3 });
+    const linkListeners = bus.m.get('link')?.size || 0, hostListeners = bus.m.get('host')?.size || 0;
+    focused = link.waitForLinkLive().then(() => { focusedSettled = true; });
+    assert.equal(bus.m.get('link')?.size || 0, linkListeners + 1);
+
+    // main.js commits setActiveHost(new), emits host, then bumps wsListSeq. The
+    // old list loader's wait must settle so its stale sequence can return and
+    // release the bus listener even if B never recovers or is removed.
+    setActiveHost(A);
+    bus.emit('host', A);
+    await tick();
+    assert.equal(focusedSettled, true, 'leaving the focused host retires its stale list-loader wait');
+    assert.equal(backgroundSettled, false, 'the explicit background host wait remains pinned');
+    assert.equal(bus.m.get('link')?.size || 0, linkListeners, 'the retired link listener is removed');
+    assert.equal(bus.m.get('host')?.size || 0, hostListeners, 'the retired host listener is removed');
+  } finally {
+    native({ type: 'connection', hostID: A, state: 'live' });
+    native({ type: 'connection', hostID: B, state: 'live' });
+    await Promise.all([background, focused]);
+    setActiveHost(previous);
+    setHostDirectory([]);
+  }
+});
+
+test('an explicit wait stays pinned beside a no-argument list wait on the same host', async () => {
+  const previous = activeHostID(), A = 'host-a', B = 'host-b';
+  setHostDirectory([{ id: A, kind: 'local' }, { id: B, kind: 'local' }]);
+  setActiveHost(A);
+  native({ type: 'connection', hostID: A, state: 'unknown', attempt: 1, max: 3 });
+  const linkListeners = bus.m.get('link')?.size || 0, hostListeners = bus.m.get('host')?.size || 0;
+  let listSettled = false, explicitSettled = false;
+  const list = link.waitForLinkLive().then(() => { listSettled = true; });
+  const explicit = link.waitForLinkLive(A).then(() => { explicitSettled = true; });
+  try {
+    setActiveHost(B);
+    bus.emit('host', B);
+    await tick();
+    assert.equal(listSettled, true, 'the no-argument list wait follows focus away from A');
+    assert.equal(explicitSettled, false, 'the explicit A consumer stays bound even while A was focused');
+
+    native({ type: 'connection', hostID: B, state: 'unknown', attempt: 1, max: 3 });
+    native({ type: 'connection', hostID: B, state: 'live' });
+    await tick();
+    assert.equal(explicitSettled, false, 'another host\'s recovery does not wake the explicit A consumer');
+    assert.equal(bus.m.get('link')?.size || 0, linkListeners + 1, 'only the explicit link listener remains');
+    assert.equal(bus.m.get('host')?.size || 0, hostListeners, 'the explicit consumer never subscribes to focus');
+
+    native({ type: 'connection', hostID: A, state: 'live' });
+    await explicit;
+    assert.equal(explicitSettled, true, 'A\'s own live event releases the explicit consumer');
+    assert.equal(bus.m.get('link')?.size || 0, linkListeners, 'normal recovery removes the explicit link listener');
+    assert.equal(bus.m.get('host')?.size || 0, hostListeners, 'normal recovery leaves no host listener');
+  } finally {
+    native({ type: 'connection', hostID: A, state: 'live' });
+    native({ type: 'connection', hostID: B, state: 'live' });
+    await Promise.all([list, explicit]);
+    setActiveHost(previous);
+    setHostDirectory([]);
+  }
 });

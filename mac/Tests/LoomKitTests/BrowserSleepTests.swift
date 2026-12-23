@@ -142,6 +142,29 @@ final class BrowserSleepTests: XCTestCase {
         XCTAssertTrue(script.contains(#""type":"browserSleep","enabled":false"#))
         XCTAssertTrue(script.contains(#"n.browserSleep={enabled:m.enabled}"#), "window.loomNative carries the state")
     }
+
+    func testForgetClearsAsleepFrameAndPendingOrHiddenState() throws {
+        var book = BrowserSleepBook()
+        let framed = BrowserSleep.Record(url: "https://example.test/framed", title: "Framed", scrollX: 4, scrollY: 80, frame: Data([0xff, 0xd8, 0xff, 0xd9]))
+        book.hidden("sleeping-tab", now: 0)
+        let sleptTicket = try XCTUnwrap(book.begin("sleeping-tab", now: limit))
+        XCTAssertEqual(book.commit(sleptTicket, hold: nil, record: framed, now: limit), .slept)
+        XCTAssertEqual(book.record("sleeping-tab")?.frame, framed.frame)
+
+        book.hidden("pending-tab", now: 0)
+        let pendingTicket = try XCTUnwrap(book.begin("pending-tab", now: limit))
+
+        book.forget("sleeping-tab")
+        XCTAssertFalse(book.isAsleep("sleeping-tab"))
+        XCTAssertNil(book.record("sleeping-tab"))
+        XCTAssertNil(book.wake("sleeping-tab"))
+        XCTAssertEqual(book.sleeping, [])
+
+        book.forget("pending-tab")
+        XCTAssertEqual(book.commit(pendingTicket, hold: nil, record: page, now: limit + 1), .stale)
+        XCTAssertFalse(book.hasHidden)
+        XCTAssertEqual(book.due(now: 10 * limit), [])
+    }
 }
 
 /// The AppKit call sites that turn the model into behaviour (not compiled on Linux).
@@ -172,7 +195,7 @@ final class BrowserSleepWiringTests: XCTestCase {
         let facts = try LoomSource.slice(tabs(), from: "    private func sleepFacts(", to: "    private func sleepCheck()")
         for needle in ["sleepSettings.enabled", "BrowserGrant.scope(observedWorkspace", "actors.agentRecent", "takeover",
                        "demo?.tab == id || pick?.tab == id", "view.reveal.active", "downloads?.running(tab: id)",
-                       "view.modals > 0", "dialogs.pending(id)", "remoteChoosers", "userObserved.contains(id)"] {
+                       "view.modals > 0", "dialogs.pending(id)", "uploadReservations.isReserved(id)", "remoteChoosers", "userObserved.contains(id)"] {
             XCTAssertTrue(facts.contains(needle), needle)
         }
         // Every page dialog and chooser counts while it is open.
@@ -211,5 +234,73 @@ final class BrowserSleepWiringTests: XCTestCase {
         let dispatch = try LoomSource.slice(window, from: "private func routeBrowser(", to: "// MARK: WKNavigationDelegate")
         XCTAssertTrue(dispatch.contains("guard let host, let tabs = browsers[host] else { return }"), "settings reach only the named host's browser")
         XCTAssertTrue(dispatch.contains("tabs.handlePage(type, body)"))
+    }
+
+    func testUploadStagingAndSleepingTabBookkeepingAreCleanedAcrossSleepCloseAndShutdown() throws {
+        let text = try tabs()
+
+        // 1) Sleeping a tab deletes its staged upload dirs once commit == .slept.
+        let sleep = try LoomSource.slice(text, from: "    private func putToSleep(", to: "    private static func sleepFrame(")
+        XCTAssertTrue(sleep.contains("!pendingClose.contains(id)"), "putToSleep must not sleep a tab awaiting closedAck")
+        let commitRange = try XCTUnwrap(sleep.range(of: "sleepBook.commit(ticket, hold: hold, record: record, now: Self.uptimeSeconds()) == .slept"))
+        let removeUploadRange = try XCTUnwrap(sleep.range(of: "removeUploadDirs(for: id)"))
+        let releaseRange = try XCTUnwrap(sleep.range(of: "release(view)"))
+        XCTAssertLessThan(commitRange.lowerBound, removeUploadRange.lowerBound)
+        XCTAssertLessThan(removeUploadRange.lowerBound, releaseRange.lowerBound,
+                          "putToSleep must clean staged uploadDirs once sleep commits and WKWebView is released")
+
+        // 2) Shared non-view cleanup helper covers sleepBook, sleepCovers, armedUploads, uploadDirs, and per-tab state.
+        let forget = try LoomSource.slice(text, from: "    private func forgetTabState(_ id: String) {", to: "    private func refresh(")
+        for needle in ["sleepBook.forget(id)", "sleepCovers.removeValue(forKey: id)?.removeFromSuperview()",
+                       "armedUploads.removeValue(forKey: id)", "uploadReservations.forget(id)", "removeUploadDirs(for: id)",
+                       "history.clear(id)", "userObserved.remove(id)", "shownProblems[id] = nil",
+                       "observeBuffers[id] = nil", "dialogs.take(id)", "remoteChoosers",
+                       "actors.forget(id)", "crashNotes.forget(id)",
+                       "stateTrailing.removeValue(forKey: id)?.cancel()", "stateCoalescer.forget(tab: id)",
+                       "lastState[id] = nil", "stateSeq[id] = nil", "pendingClose.remove(id)",
+                       "closingInfo[id] = nil", "takeoverReleases.forget(id)",
+                       "takeoverIdle.forget(id)", "idleReported.remove(id)", "syncSleepTimer()"] {
+            XCTAssertTrue(forget.contains(needle), "forgetTabState missing: \(needle)")
+        }
+        let removeHelper = try LoomSource.slice(text, from: "    private func removeUploadDirs(for id: String) {", to: "    private func refresh(")
+        XCTAssertTrue(removeHelper.contains("for dir in uploadDirs.removeValue(forKey: id) ?? []"))
+        XCTAssertTrue(removeHelper.contains("removeStaging(dir)"))
+
+        // 3) Live view drop uses removeUploadDirs and clears uploadReservations.
+        let drop = try LoomSource.slice(text, from: "    private func drop(_ view: LoomBrowserView) {", to: "    private func release(")
+        XCTAssertTrue(drop.contains("uploadReservations.forget(view.tabID)"))
+        XCTAssertTrue(drop.contains("removeUploadDirs(for: view.tabID)"))
+
+        // 4) applyCatalog cleans sleeping tabs and sweeps any orphaned non-view upload/sleep/armed entries.
+        let apply = try LoomSource.slice(text, from: "    func applyCatalog(", to: "    private func updateTab(")
+        let sleepingLoop = try LoomSource.slice(apply, from: "for id in sleepBook.sleeping where !incoming.contains(id)", to: "var merged:")
+        XCTAssertTrue(sleepingLoop.contains("forgetTabState(id)"), "applyCatalog sleeping loop must forget all sleeping tab state and uploadDirs")
+        XCTAssertTrue(sleepingLoop.contains("Set(uploadDirs.keys).union(sleepCovers.keys).union(armedUploads.keys).union(uploadReservations.tabs)"),
+                      "applyCatalog must sweep any remaining non-view uploadDirs/sleepCovers/armedUploads/uploadReservations for vanished tabs")
+
+        // 5) closedAck cleans sleeping tab state before removing the tab from catalog.
+        let ack = try LoomSource.slice(text, from: "    func closedAck(tab: String, ok: Bool", to: "    private func showNativeError(")
+        let forgetInAck = try XCTUnwrap(ack.range(of: "forgetTabState(tab)"))
+        let removeCatalog = try XCTUnwrap(ack.range(of: "catalog.tabs.removeAll { $0.id == tab }"))
+        XCTAssertLessThan(forgetInAck.lowerBound, removeCatalog.lowerBound,
+                          "closedAck must forget sleeping tab state and uploadDirs before removing catalog metadata")
+        XCTAssertTrue(ack.contains("takeoverIdle.forget(tab)"))
+        XCTAssertTrue(ack.contains("idleReported.remove(tab)"))
+
+        // 6) closeAgentTab / closeUncommitted (also used by offline confirmGroupClosed) clean sleeping tabs.
+        let agentClose = try LoomSource.slice(text, from: "    func closeAgentTab(_ id: String) {", to: "    func state(for id: String)")
+        XCTAssertEqual(agentClose.components(separatedBy: "forgetTabState(id)").count - 1, 2,
+                       "both closeAgentTab and closeUncommitted must forget non-view tab state")
+
+        // 7) shutdown() (window close, app quit, host deletion via unbind) drains sleeping tabs, sleepCovers, armedUploads, and uploadDirs.
+        let shutdown = try LoomSource.slice(text, from: "    func shutdown() {", to: "// No `closed` frame here")
+        XCTAssertTrue(shutdown.contains("for id in Array(sleepBook.sleeping) { forgetTabState(id) }"))
+        XCTAssertTrue(shutdown.contains("sleepBook = BrowserSleepBook()"))
+        XCTAssertTrue(shutdown.contains("for cover in sleepCovers.values { cover.removeFromSuperview() }"))
+        XCTAssertTrue(shutdown.contains("sleepCovers.removeAll()"))
+        XCTAssertTrue(shutdown.contains("for armed in armedUploads.values where armed.outcome == nil"))
+        XCTAssertTrue(shutdown.contains("armedUploads.removeAll()"))
+        XCTAssertTrue(shutdown.contains("uploadReservations.clearAll()"))
+        XCTAssertTrue(shutdown.contains("for id in Array(uploadDirs.keys) { removeUploadDirs(for: id) }"))
     }
 }

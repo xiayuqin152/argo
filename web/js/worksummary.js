@@ -4,7 +4,8 @@
 // shows it in an editable preview and copies what the user left there.
 // The text only goes to loomd, which sent its data; no model is asked.
 import { h } from './util.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
+import { focusRef, stillFocused } from './state.js';
 import { modal, toast } from './ui.js';
 import { summaryMarkdown } from './worksummary-model.js';
 
@@ -13,16 +14,22 @@ let opening = false;
 export async function openWorkSummary(p) {
   const a = p?.agent;
   if (!a || opening) return;
+  const focus = focusRef();
+  const hostID = p.hostID || a.hostID || focus.hostID;
+  const hostApi = apiFor(hostID);
+  const valid = () => !p.disposed && stillFocused(focus);
   opening = true;
   let markdown, masked;
   try {
     // A fresh read: the pane's copy may be a refresh behind the last turn.
-    const detail = await api.agent(a.run);
+    const detail = await hostApi.agent(a.run);
+    if (!valid()) return;
     // The whole text in one piece, before anything shortens it. Without
     // redaction there is no preview: the raw text is never shown.
-    ({ text: markdown, masked } = await api.redact(summaryMarkdown({ title: a.title || detail?.title, detail, plan: detail?.plan || a.plan })));
+    ({ text: markdown, masked } = await hostApi.redact(summaryMarkdown({ title: a.title || detail?.title, detail, plan: detail?.plan || a.plan })));
+    if (!valid()) return;
   } catch (e) {
-    toast('生成摘要失败：' + (e?.message || e), 'err');
+    if (valid()) toast('生成摘要失败：' + (e?.message || e), 'err');
     return;
   } finally {
     opening = false;

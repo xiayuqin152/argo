@@ -3,20 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { projectChat } from '../../js/agent-chat-tools-model.js';
+import { annotateTurnChanges, toolEdits } from '../../js/agent-chat-changes.js';
+import { chatDiffCounts } from '../../js/agent-chat-model.js';
 import { ChatWindow } from '../../js/agent-chat-window.js';
 
 const source = fs.readFileSync(new URL('../../js/agent-chat.js', import.meta.url), 'utf8');
 const from = source.indexOf('  renderItems(replace) {'), to = source.indexOf('  renderTurn(', from);
 const runFrom = source.indexOf('  renderRun(card) {'), runTo = source.indexOf('  async interrupt()', runFrom);
-const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession()', resetFrom);
+const resetFrom = source.indexOf('  resetWindow() {'), resetTo = source.indexOf('  invalidateSession(', resetFrom);
+const turnStateFrom = source.indexOf('function processTurnRunning(card) {'), turnStateTo = source.indexOf('function foldTurnProcessRows', turnStateFrom);
 assert.ok(from >= 0 && to > from && runFrom >= 0 && runTo > runFrom);
+assert.ok(turnStateFrom >= 0 && turnStateTo > turnStateFrom);
 function harness(project = projectChat) {
   let projections = 0, renders = 0, clears = 0;
-  const Chat = vm.runInNewContext(`class Chat {${source.slice(from, to)}${source.slice(runFrom, runTo)}${source.slice(resetFrom, resetTo)}}; Chat`, {
+  const Chat = vm.runInNewContext(`${source.slice(turnStateFrom, turnStateTo)}class Chat {${source.slice(from, to)}${source.slice(runFrom, runTo)}${source.slice(resetFrom, resetTo)}}; Chat`, {
     projectChat: (rows, previous) => { projections++; return project(rows, previous); }, chatElapsed: () => '1 秒',
   });
   const chat = new Chat();
-  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
+  Object.assign(chat, { items: new Map(), windowPage: { clear() {} }, list: { replaceChildren: () => { clears++; } }, empty: {}, emptyTitle: {}, emptyText: {}, earlier: {}, next: {}, agentLabel: 'Claude', syncStopControl() {}, renderPerformance() {}, runStatus: {}, sendBtn: {}, runText: {}, syncNodes: () => { renders++; } });
   return { chat, stats: () => ({ projections, renders, clears }) };
 }
 const message = (id, text, role = 'assistant') => ({ id, type: 'message', role, text });
@@ -114,7 +118,7 @@ function measuredProjection() {
   } };
   const model = fs.readFileSync(new URL('../../js/agent-chat-tools-model.js', import.meta.url), 'utf8')
     .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
-  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json });
+  const project = vm.runInNewContext(`${model}; projectChat`, { JSON: json, annotateTurnChanges, toolEdits, chatDiffCounts });
   const { chat } = harness(project);
   const a = source.indexOf('  syncNodes('), b = source.indexOf('  itemNode(', a);
   const Sync = vm.runInNewContext(`class Sync {${source.slice(a, b)}}; Sync`, { JSON: json }), sync = new Sync();

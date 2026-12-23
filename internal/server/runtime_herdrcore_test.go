@@ -266,8 +266,11 @@ sleep 120
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	hcGet := func(addr string) (*herdrcore.Terminal, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return hcClient.TerminalGet(ctx, addr)
+	}
 
 	const (
 		sidInWS    = "33333333-0000-4000-8000-000000000001"
@@ -298,7 +301,9 @@ sleep 120
 		}
 
 		// Spawn unowned terminal in herdr-core (no argo.owned label!), running claude --resume <sid>.
-		ht, err := hcClient.TerminalRun(ctx, herdrcore.RunParams{
+		runCtx, runCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer runCancel()
+		ht, err := hcClient.TerminalRun(runCtx, herdrcore.RunParams{
 			Cwd:      realDir,
 			Argv:     []string{fakeClaude, "--resume", sid},
 			NoParent: true,
@@ -383,18 +388,18 @@ sleep 120
 	}
 	e.api("DELETE", "/api/workspaces/"+ws.ID+"?close=1", nil, nil)
 
-	gotAfterWSDelete, err := hcClient.TerminalGet(ctx, htInWS.Address)
+	gotAfterWSDelete, err := hcGet(htInWS.Address)
 	if err != nil || gotAfterWSDelete.State != "live" {
 		t.Fatalf("deleting workspace killed external Persona terminal: %+v err=%v", gotAfterWSDelete, err)
 	}
 
 	// 5. Explicit DELETE /api/terminals/{id} DOES close that specific terminal when requested by the user!
 	e.api("DELETE", "/api/terminals/"+wantTermID, nil, nil)
-	if _, gerr := hcClient.TerminalGet(ctx, htInWS.Address); !herdrcore.IsKind(gerr, "not_found") {
+	if _, gerr := hcGet(htInWS.Address); !herdrcore.IsKind(gerr, "not_found") {
 		// Wait briefly for async remove() completion.
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, gerr = hcClient.TerminalGet(ctx, htInWS.Address); herdrcore.IsKind(gerr, "not_found") {
+			if _, gerr = hcGet(htInWS.Address); herdrcore.IsKind(gerr, "not_found") {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
@@ -404,7 +409,7 @@ sleep 120
 		}
 	}
 	// Meanwhile htOutside is untouched!
-	if gotOut, err := hcClient.TerminalGet(ctx, htOutside.Address); err != nil || gotOut.State != "live" {
+	if gotOut, err := hcGet(htOutside.Address); err != nil || gotOut.State != "live" {
 		t.Fatalf("outside Herdr terminal was disturbed: %+v err=%v", gotOut, err)
 	}
 }

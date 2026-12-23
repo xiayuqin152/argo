@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
 
@@ -103,7 +104,7 @@ func TestReportExportEmptyAndMultiPageTranscript(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := httptest.NewRecorder()
-		s.writeExport(w, httptest.NewRequest(http.MethodGet, "/synthetic-export", nil), exportView{Engine: "claude"}, path)
+		s.writeExport(w, httptest.NewRequest(http.MethodGet, "/synthetic-export", nil), exportView{Engine: "claude"}, sessions.Session{Engine: "claude", Transcript: path})
 		var view exportView
 		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || w.Code != http.StatusOK || view.Earlier != 0 || view.Skipped != 0 {
 			t.Fatalf("transcript export: status=%d bytes=%d err=%v", w.Code, w.Body.Len(), err)

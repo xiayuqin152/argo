@@ -310,3 +310,44 @@ func TestReadChatPageAroundPreservesTargetOverQueuedDuplicate(t *testing.T) {
 		t.Fatalf("seek to queued record qOff=%d: seenQueued=%d seenUser=%d records=%+v", qOff, seenQueued, seenUser, pQueued.Records)
 	}
 }
+
+func TestReadPageCodexSkipsCompactionOutputAndKeepsNegativeControl(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "codex-compaction-page.jsonl")
+	handoffHeader := "## Handoff Summary\n### Completed\n- Audited module\n### Next Steps\n- Deploy fix\n"
+	compactionBody := handoffHeader + "COMPACTION_PAGE_HIDDEN " + strings.Repeat("h", 7956-len(handoffHeader)-len("COMPACTION_PAGE_HIDDEN "))
+	visibleHandoff := handoffHeader + "USER_HANDOFF_PAGE_VISIBLE"
+
+	writeFile(t, path, claudeJSONL(t,
+		map[string]any{"type": "session_meta", "timestamp": "2026-12-08T04:00:00.000Z", "payload": map[string]any{"id": "cx-cmp", "cwd": "/work/proj"}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:01.000Z", "payload": map[string]any{"type": "message", "id": "u1", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Refactor worker pool"}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:02.000Z", "payload": map[string]any{"type": "message", "id": "a1", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Inspecting current queue."}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:03.000Z", "payload": map[string]any{"type": "function_call", "id": "fc1", "call_id": "c1", "name": "exec_command", "arguments": `{"cmd":"go test ./worker"}`}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:04.000Z", "metadata": map[string]any{"compaction_output": true}, "payload": map[string]any{"type": "reasoning", "id": "r1", "summary": []any{map[string]any{"type": "summary_text", "text": "COMPACTION_PAGE_HIDDEN reasoning"}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:04.005Z", "metadata": map[string]any{"compaction_output": true}, "payload": map[string]any{"type": "message", "id": "cmp-summary", "role": "assistant", "phase": "final_answer", "content": []any{map[string]any{"type": "output_text", "text": compactionBody}}}},
+		map[string]any{"type": "compacted", "timestamp": "2026-12-08T04:00:04.016Z", "payload": map[string]any{"id": "cmp-raw", "replacement_history": []any{map[string]any{"text": "COMPACTION_PAGE_HIDDEN history"}}}},
+		map[string]any{"type": "event_msg", "timestamp": "2026-12-08T04:00:04.022Z", "payload": map[string]any{"type": "item_completed", "item": map[string]any{"type": "ContextCompaction", "id": "cmp-ev"}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:05.000Z", "payload": map[string]any{"type": "function_call", "id": "fc2", "call_id": "c2", "name": "exec_command", "arguments": `{"cmd":"go vet ./worker"}`}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:06.000Z", "payload": map[string]any{"type": "message", "id": "a2", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Resuming after compaction."}}}},
+		// Negative control: user asks for handoff doc with same headings, NO compaction_output.
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:10.000Z", "payload": map[string]any{"type": "message", "id": "u2", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "Write a handoff doc"}}}},
+		map[string]any{"type": "response_item", "timestamp": "2026-12-08T04:00:11.000Z", "payload": map[string]any{"type": "message", "id": "a3", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": visibleHandoff}}}},
+	))
+
+	p, err := ReadPage(context.Background(), "codex", path, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, steps := p.Entries()
+	got := pageTexts(p)
+	for _, text := range got {
+		if strings.Contains(text, "COMPACTION_PAGE_HIDDEN") {
+			t.Fatalf("ReadPage leaked compaction_output into history transcript: %q", text)
+		}
+	}
+	if len(entries) != 5 || got[0] != "Refactor worker pool" || got[1] != "Inspecting current queue." || got[2] != "Resuming after compaction." || got[3] != "Write a handoff doc" || !strings.Contains(got[4], "USER_HANDOFF_PAGE_VISIBLE") {
+		t.Fatalf("ReadPage codex entries = %q", got)
+	}
+	if len(steps) != 2 {
+		t.Fatalf("ReadPage codex steps = %+v, want 2 tool steps", steps)
+	}
+}

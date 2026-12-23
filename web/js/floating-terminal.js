@@ -58,7 +58,8 @@ export class FloatingTerminal {
     const mainEl = this.mainEl?.isConnected ? this.mainEl : (this.mainEl = document.getElementById('main'));
     const side = this.sideEl?.isConnected ? this.sideEl : (this.sideEl = document.getElementById('sidebar'));
     const main = mainEl.getBoundingClientRect();
-    const left = side?.offsetWidth ? side.getBoundingClientRect().right : main.left;
+    const compact = !!(mainEl.classList?.contains?.('compact-panels'));
+    const left = !compact && side?.offsetWidth ? side.getBoundingClientRect().right : main.left;
     return { x: left + 8, y: main.top + 8, width: Math.max(1, main.right - left - 16), height: Math.max(1, main.height - 16) };
   }
   save() { this.env.save(this.state); }
@@ -127,6 +128,7 @@ export class FloatingTerminal {
     if (!this.state.collapsed) { pane.ensureOpen(); pane.refit(); if (focus) pane.focus(); }
     else if (!pane.sock) pane.connect();
     if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
+    this.env.visibilityChanged?.();
   }
   open(pane) {
     if (!pane || pane.kind !== 'terminal') return false;
@@ -135,8 +137,8 @@ export class FloatingTerminal {
     this.serial++;
     this.state = { hostID: pane.hostID, ws: pane.ws, id: pane.id, ctx: pane.ctx,
       collapsed: false, rect: floatingRect(null, this.bounds()) };
-    this.attach(pane);
     this.save();
+    this.attach(pane);
     return true;
   }
   async restore(raw) {
@@ -186,14 +188,17 @@ export class FloatingTerminal {
     this.pane?.ensureOpen();
     this.pane?.focus();
     this.save();
+    this.env.visibilityChanged?.();
     return true;
   }
   collapse() {
     if (!this.state) return false;
+    this.pane?.chat?.parkScrollState?.();
     this.state.collapsed = true;
     this.paint();
     this.trigger.focus();
     this.save();
+    this.env.visibilityChanged?.();
     return true;
   }
   noteOutput(pane) {
@@ -222,6 +227,7 @@ export class FloatingTerminal {
         this.placeholder.replaceWith(pane.el);
         if (chatScroll) pane.chat?.restoreScrollState?.(chatScroll);
       } else {
+        pane.chat?.parkScrollState?.();
         pane.el.remove(); // parked; showWorkspace will reuse the pooled pane
       }
       this.env.returnPane(pane, state, focus);
@@ -232,6 +238,7 @@ export class FloatingTerminal {
     this.paint();
     this.save();
     if (focus && (!pane || !pane.host.offsetWidth)) this.env.focus();
+    this.env.visibilityChanged?.();
     return true;
   }
   forget(pane) { if (this.owns(pane)) this.close({ focus: false }); }

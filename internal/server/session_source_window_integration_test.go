@@ -51,7 +51,7 @@ func TestVaultSourceBodyWindowIntersection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		markAutoMatches(&oracle)
+		markAutoMatches(&oracle, new(canonicalHomes))
 		got := decodeVaultBody(t, vaultBodyRequest(s, fmt.Sprintf("/api/sessions/vault?body=1&q=BODYNEEDLE&offset=%d&limit=%d", step.offset, step.limit)))
 		if got.Total != 238 || got.Offset != step.offset || got.NextOffset != oracle.NextOffset || len(got.Sessions) != len(oracle.Sessions) || rgCalls(t, counts) != step.calls {
 			t.Fatalf("page %+v: %+v calls=%d", step, got, rgCalls(t, counts))

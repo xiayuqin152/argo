@@ -133,12 +133,44 @@ func TestTerminalChatImageModeAEmbedded(t *testing.T) {
 	if etag == "" {
 		t.Fatal("missing ETag on Mode A response")
 	}
-	// If-None-Match -> 304 Not Modified.
+	// If-None-Match -> 304 Not Modified without decoding the image again.
+	hitsBefore, putsBefore := chatImages.hits.Load(), chatImages.puts.Load()
 	rec304 := e.do(http.MethodGet, uURL, nil, bearer, func(r *http.Request) {
 		r.Header.Set("If-None-Match", etag)
 	})
-	if rec304.Code != http.StatusNotModified {
-		t.Fatalf("If-None-Match status = %d, want 304", rec304.Code)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 ||
+		chatImages.hits.Load() != hitsBefore+1 || chatImages.puts.Load() != putsBefore {
+		t.Fatalf("expected cached 304 without decoding again: code=%d len=%d hits=%d->%d puts=%d->%d",
+			rec304.Code, rec304.Body.Len(), hitsBefore, chatImages.hits.Load(), putsBefore, chatImages.puts.Load())
+	}
+	conflict := e.do(http.MethodGet, uURL, nil, bearer, func(r *http.Request) {
+		r.Header.Set("If-Match", `"stale"`)
+		r.Header.Set("If-None-Match", "W/"+etag)
+	})
+	if conflict.Code != http.StatusPreconditionFailed {
+		t.Fatalf("If-Match must take precedence: %d", conflict.Code)
+	}
+	// Validators are bound to an exact block and file version, including
+	// an immediate same-inode edit with the original mtime restored.
+	conditional := func(r *http.Request) { r.Header.Set("If-None-Match", etag) }
+	if wrong := e.do(http.MethodGet, strings.Replace(uURL, "index=0", "index=1", 1), nil, bearer, conditional); wrong.Code != http.StatusNotFound {
+		t.Fatalf("validator matched a different image: %d", wrong.Code)
+	}
+	other := serverTestPNG(t, 3, 4)
+	otherB64 := base64.StdEncoding.EncodeToString(other)
+	if len(otherB64) != len(pngB64) {
+		t.Fatal("same-size replacement fixture changed")
+	}
+	info, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, transcript, strings.Replace(sb.String(), pngB64, otherB64, 1))
+	if err := os.Chtimes(transcript, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if changed := e.do(http.MethodGet, uURL, nil, bearer, conditional); changed.Code != http.StatusOK || !bytes.Equal(changed.Body.Bytes(), other) {
+		t.Fatalf("stale image after edit: %d", changed.Code)
 	}
 
 	// Serve tool_result image index 1 (JPEG).
@@ -555,7 +587,7 @@ func TestUnmanagedFingerprintTracksUserTurnChanges(t *testing.T) {
 	info := ptyd.Info{ID: "term-u", WS: "ws1", Alive: true, PID: 1234, CwdNow: "/repo"}
 
 	u1 := *base
-	tr.observeWith(h, []ptyd.Info{info}, t0, map[string]*terminalUnmanaged{"term-u": &u1}, nil)
+	tr.observeWith(t.Context(), h, []ptyd.Info{info}, t0, map[string]*terminalUnmanaged{"term-u": &u1}, nil)
 	select {
 	case ev := <-sub.C:
 		t.Fatalf("initial seed should not emit event: %+v", ev)
@@ -565,7 +597,7 @@ func TestUnmanagedFingerprintTracksUserTurnChanges(t *testing.T) {
 	u2 := *base
 	u2.userTurns = 2
 	u2.lastUserTurnID = "u2"
-	tr.observeWith(h, []ptyd.Info{info}, t0.Add(time.Second), map[string]*terminalUnmanaged{"term-u": &u2}, nil)
+	tr.observeWith(t.Context(), h, []ptyd.Info{info}, t0.Add(time.Second), map[string]*terminalUnmanaged{"term-u": &u2}, nil)
 	select {
 	case ev := <-sub.C:
 		if ev.WS != "ws1" || ev.Terminal != "term-u" || !ev.TerminalState {
@@ -1183,6 +1215,42 @@ func TestTerminalChatUserTurnsResponseCacheAndInvalidation(t *testing.T) {
 	})
 	if wAuto.Code != http.StatusOK || !strings.Contains(wAuto.Body.String(), `"by":"argo"`) || scans.Load() != 5 {
 		t.Fatalf("auto_inputs mutation did not invalidate cache: code=%d scans=%d body=%s", wAuto.Code, scans.Load(), wAuto.Body)
+	}
+
+	mtime := time.Unix(1700000000, 0)
+	tag := wAuto.Header().Get("ETag")
+	dir, err := store.Dir(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auto := filepath.Join(dir, store.AutoInputsFile)
+	raw, err := os.ReadFile(auto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"504", "502"} {
+		write(t, auto, strings.Replace(string(raw), "503", code, 1))
+		if err := os.Chtimes(auto, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		w := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) { r.Header.Set("If-None-Match", tag) })
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"error":"`+code+`"`) {
+			t.Fatalf("stale auto-input: %d %s", w.Code, w.Body)
+		}
+		tag = w.Header().Get("ETag")
+	}
+	for _, text := range []string{"edit-1", "edit-2", "edit-3", "longer after truncate"} {
+		write(t, transcript, line1+strings.Replace(line2, "second", text, 1))
+		if err := os.Chtimes(transcript, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		w := e.do(http.MethodGet, reqURL, nil, bearer, func(r *http.Request) {
+			r.Header.Set("If-None-Match", tag)
+		})
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), text) {
+			t.Fatalf("stale user turns after %s: %d %s", text, w.Code, w.Body)
+		}
+		tag = w.Header().Get("ETag")
 	}
 }
 

@@ -47,3 +47,12 @@ func Tiny(t *testing.T, size string) string {
 	t.Cleanup(func() { syscall.Unmount(dir, syscall.MNT_DETACH) })
 	return dir
 }
+
+// RemountReadOnly switches an existing tmpfs fixture in the test mount
+// namespace to read-only, skipping if the kernel denies remounting.
+func RemountReadOnly(t *testing.T, dir string) {
+	t.Helper()
+	if err := syscall.Mount("", dir, "", syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+		t.Skipf("cannot remount read-only: %v", err)
+	}
+}

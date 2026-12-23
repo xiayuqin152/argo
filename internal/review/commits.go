@@ -89,6 +89,8 @@ type reflogRead struct {
 	entries []reflogEntry
 	more    bool
 	next    time.Time
+	// If set, this is only a bound: all commits precede this time.
+	before time.Time
 }
 
 const (
@@ -132,55 +134,68 @@ func reflogAction(gs string) (string, bool) {
 	return "", false
 }
 
-// Most workspace checkouts have only their creation/reset in HEAD's reflog.
-// Asking git for each of those evicts useful entries from the bounded reflog
-// cache on every refresh. Only rule out a small log with no commit actions;
-// candidates, longer logs and read errors still use readReflog's Git parser.
-// A log of at most maxReflog records has no Earlier tail. Keep no negative
-// cache: a newly appended commit is visible on the very next read.
-func reflogMayContainCommit(gitDir string) bool {
+// Check small logs before spawning Git. A creation/reset-only log stays
+// out of the cache. During repository discovery we can also rule out old
+// commits, but that answer is only valid from the given time onward.
+// Leave possible matches, long logs (Earlier) and uncertain reads to Git.
+func scanReflog(gitDir string, since time.Time) (read reflogRead, needGit bool) {
 	path := filepath.Join(gitDir, "logs", "HEAD")
 	info, err := os.Stat(path)
 	if err != nil {
-		return !os.IsNotExist(err)
+		return read, !os.IsNotExist(err)
 	}
 	if !info.Mode().IsRegular() {
-		return true
+		return read, true
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return true
+		return read, true
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	for n := 0; scanner.Scan(); n++ {
 		if n >= maxReflog {
-			return true
+			return read, true
 		}
-		_, message, ok := strings.Cut(scanner.Text(), "\t")
+		header, message, ok := strings.Cut(scanner.Text(), "\t")
 		if !ok { // Git also writes entries with no reflog message.
 			continue
 		}
 		if strings.Contains(message, "\t") {
-			return true // an ambiguous separator: leave parsing to Git
+			return read, true // an ambiguous separator: leave parsing to Git
 		}
-		if _, ok := reflogAction(message); ok {
-			return true
+		if _, ok := reflogAction(message); !ok {
+			continue
 		}
+		// Check every commit: reflog timestamps can go backwards.
+		// Git writes "<old> <new> <name> <email> <unix> <tz>".
+		_, date, ok := strings.Cut(header, "> ")
+		stamp, zone, _ := strings.Cut(date, " ")
+		sec, err := strconv.ParseInt(stamp, 10, 64)
+		if !ok || len(zone) != 5 || err != nil || sec < 0 || !time.Unix(sec, 0).Before(since) {
+			return read, true
+		}
+		read.before = since
 	}
-	return scanner.Err() != nil
+	return read, scanner.Err() != nil
 }
 
 // readReflog is the newest maxReflog HEAD reflog entries of the work tree at
 // repo whose git directory is gitDir, read-only (gitx: --no-optional-locks).
 // An unchanged logs/HEAD answers from the cache without git.
 func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
+	return readReflogSince(ctx, repo, gitDir, time.Time{})
+}
+
+// Discovery only needs to know about commits at or after since. A full
+// read (zero since) cannot reuse a result that skipped older commits.
+func readReflogSince(ctx context.Context, repo, gitDir string, since time.Time) (reflogRead, error) {
 	logFile := filepath.Join(gitDir, "logs", "HEAD")
 	info, statErr := os.Stat(logFile)
 	if statErr == nil {
 		reflogs.Lock()
 		c, ok := reflogs.by[logFile]
-		if ok && c.mod == info.ModTime().UnixNano() && c.size == info.Size() {
+		if ok && c.mod == info.ModTime().UnixNano() && c.size == info.Size() && !since.Before(c.log.before) {
 			reflogs.order.MoveToFront(c.elem)
 			log := c.log
 			reflogs.Unlock()
@@ -190,8 +205,11 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 	} else if os.IsNotExist(statErr) {
 		return reflogRead{}, nil // no reflog (core.logAllRefUpdates off, or no commit yet)
 	}
-	if !reflogMayContainCommit(gitDir) {
-		return reflogRead{}, nil
+	if summary, needGit := scanReflog(gitDir, since); !needGit {
+		if !summary.before.IsZero() {
+			cacheReflog(logFile, info, summary)
+		}
+		return summary, nil
 	}
 	raw, err := git(ctx, repo, "log", "-g", "-n", strconv.Itoa(maxReflog+1), "-z", "--date=unix", "--format=%H%x1f%gd%x1f%gs%x1f%P%x1f%s", "HEAD", "--")
 	if err != nil {
@@ -226,7 +244,12 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 		}
 		read.entries = append(read.entries, e)
 	}
-	if statErr == nil {
+	cacheReflog(logFile, info, read)
+	return read, nil
+}
+
+func cacheReflog(logFile string, info os.FileInfo, read reflogRead) {
+	if info != nil {
 		reflogs.Lock()
 		if existing, ok := reflogs.by[logFile]; ok {
 			existing.mod = info.ModTime().UnixNano()
@@ -258,7 +281,6 @@ func readReflog(ctx context.Context, repo, gitDir string) (reflogRead, error) {
 		}
 		reflogs.Unlock()
 	}
-	return read, nil
 }
 
 // RunCommits lists run m's commits in its checkout (the work tree at repo,
