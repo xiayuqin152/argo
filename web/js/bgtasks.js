@@ -14,7 +14,8 @@ let current = null;
 let seq = 0;
 const matches = (wsId) => current?.host === app.hostId && current?.ws === wsId;
 
-export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : []);
+const EMPTY_TASKS = Object.freeze([]);
+export const bgTasks = (wsId) => (matches(wsId) ? current.data.tasks : EMPTY_TASKS);
 export const hasRunTasks = (host, ws, run) => !!run && app.hostId === host && matches(ws) && current.runs.has(run);
 // FT89-01: the machine-wide task limits that came with the list.
 export const bgCapacity = () => matches(app.wsId) ? current.data.capacity || null : null;

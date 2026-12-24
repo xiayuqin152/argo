@@ -327,26 +327,102 @@ export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
       if (!stuck && typeof scroller.getBoundingClientRect === 'function') {
         const sTop = scroller.getBoundingClientRect().top;
         const candidates = scroller.querySelectorAll?.('.sv-msg, .chat-process') || [];
+        let target = null;
+        let targetRect = null;
         for (const c of candidates) {
           if (typeof c.getBoundingClientRect !== 'function') continue;
           const r = c.getBoundingClientRect();
           if (r.bottom > sTop + 4) {
-            anchor = c;
-            anchorTop = r.top;
+            target = c;
+            targetRect = r;
             break;
           }
+        }
+        if (target && targetRect.top < sTop && target.open && (target._procBody || target.classList?.contains?.('chat-process'))) {
+          const procBody = target._procBody || target.querySelector?.('.chat-process-body');
+          for (const step of procBody?.children || []) {
+            if (typeof step.getBoundingClientRect !== 'function') continue;
+            const sr = step.getBoundingClientRect();
+            if (sr.bottom > sTop + 4) {
+              target = step;
+              targetRect = sr;
+              break;
+            }
+          }
+        }
+        if (target && targetRect.top < sTop && (target._msgBody || target.classList?.contains?.('sv-msg'))) {
+          const body = target._msgBody || target.querySelector?.('.sv-text');
+          const bodyParent = body?.parentElement || body?.parentNode;
+          const promptClip = bodyParent?.classList?.contains?.('chat-prompt-clip') ? bodyParent : null;
+          const promptBtn = promptClip
+            ? (promptClip.nextElementSibling || target.querySelector?.('.chat-prompt-more'))
+            : null;
+          const promptFoldEnabled = typeof document === 'undefined' || document.documentElement?.dataset?.chatFoldPrompts !== 'false';
+          const bodyClipped = Boolean(
+            target.classList?.contains?.('folded')
+            || (promptFoldEnabled && promptBtn && !promptBtn.hidden && promptBtn.getAttribute?.('aria-expanded') === 'false')
+          );
+          let matchedChild = null;
+          let matchedTop = 0;
+          let skipExtras = false;
+          if (bodyClipped) {
+            const clipEl = promptClip || body;
+            const clipBottom = typeof clipEl?.getBoundingClientRect === 'function' ? clipEl.getBoundingClientRect().bottom : targetRect.bottom;
+            if (clipBottom > sTop + 4) skipExtras = true;
+          } else {
+            for (const child of body?.children || []) {
+              if (typeof child.getBoundingClientRect !== 'function') continue;
+              const cr = child.getBoundingClientRect();
+              if (cr.bottom > sTop + 4 && cr.top < targetRect.bottom) {
+                matchedChild = child;
+                matchedTop = cr.top;
+                break;
+              }
+            }
+          }
+          if (!matchedChild && !skipExtras) {
+            const extras = [
+              target._msgImagesBar || target.querySelector?.('.chat-message-images'),
+              bodyClipped ? (promptBtn || target.querySelector?.('.sv-unfold')) : null,
+              target._msgActions || target.querySelector?.('.chat-message-actions'),
+            ];
+            for (const ex of extras) {
+              if (!ex || ex.hidden || typeof ex.getBoundingClientRect !== 'function') continue;
+              const er = ex.getBoundingClientRect();
+              if (er.bottom > sTop + 4) {
+                matchedChild = ex;
+                matchedTop = er.top;
+                break;
+              }
+            }
+          }
+          if (matchedChild) {
+            anchor = matchedChild;
+            anchorTop = matchedTop;
+          } else {
+            anchor = target;
+            anchorTop = targetRect.top;
+          }
+        } else if (target) {
+          anchor = target;
+          anchorTop = targetRect.top;
         }
       }
     }
     mutate();
     if (!scroller?.isConnected) return;
+    const settleTarget = wrap.closest?.('.chat-list') || wrap;
     if (!stuck && anchor?.isConnected && typeof anchor.getBoundingClientRect === 'function') {
       const delta = anchor.getBoundingClientRect().top - anchorTop;
       if (delta) scroller.scrollTop += delta;
+      if (typeof CustomEvent === 'function' && typeof settleTarget?.dispatchEvent === 'function') {
+        settleTarget.dispatchEvent(new CustomEvent('chat-layout-settle', { bubbles: true }));
+      }
+    } else if (!stuck && typeof CustomEvent === 'function' && typeof settleTarget?.dispatchEvent === 'function') {
+      settleTarget.dispatchEvent(new CustomEvent('chat-layout-settle', { bubbles: true }));
     } else if (stuck && typeof CustomEvent === 'function') {
-      const target = wrap.closest?.('.chat-list') || wrap;
-      if (typeof target?.dispatchEvent === 'function') {
-        target.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
+      if (typeof settleTarget?.dispatchEvent === 'function') {
+        settleTarget.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
       }
     }
   };

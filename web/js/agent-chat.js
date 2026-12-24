@@ -560,6 +560,7 @@ export class AgentChat {
     this.attachmentList = bindChatImageStrip(h('div.chat-attachments', { 'aria-label': '待发附件' }));
     this.draftWarning = h('div.chat-draft-warning', { role: 'status', hidden: true });
     this.basePlaceholder = '描述目标，或输入 / 使用命令…';
+    this.latestTranscriptEnd = 0;
     this.ghostSuggestion = '';
     this.ghostStintKey = '';
     this.ghostProbeDoneKey = '';
@@ -746,13 +747,29 @@ export class AgentChat {
         }
         return;
       }
+      const rawTop = this.scroller.scrollTop;
+      const rawTopNum = rawTop || 0;
       this.stuck = this.mode === 'latest' && nearChatBottom(this.scroller);
       if (!wasStuck && this.stuck) this.userScrollAwayUntil = 0;
+      if (this.earlier?.dataset?.holdSpace === 'true') {
+        const maxScroll = Math.max(0, (this.scroller.scrollHeight || 0) - (this.scroller.clientHeight || 0));
+        if (rawTopNum >= 60 || (maxScroll < 60 && nearChatBottom(this.scroller))) {
+          const rectH = typeof this.earlier.getBoundingClientRect === 'function'
+            ? (this.earlier.getBoundingClientRect()?.height || 0)
+            : 28;
+          const releaseH = rectH > 0 ? rectH + 16 : 0;
+          const threshold = Math.max(60, releaseH);
+          if (rawTopNum >= threshold || (maxScroll < threshold && rawTopNum >= releaseH && nearChatBottom(this.scroller))) {
+            delete this.earlier.dataset.holdSpace;
+            if (releaseH > 0) this.scroller.scrollTop = Math.max(0, rawTopNum - releaseH);
+          }
+        }
+      }
       this.recordScrollGeom();
       const jumpHidden = this.stuck && this.mode === 'latest';
       if (this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
-      if (!geomChanged && this.hasRecentUserScrollIntent() && this.scroller.scrollTop !== prevTop) {
-        this.approachEdge(this.scroller.scrollTop < prevTop);
+      if (!geomChanged && this.hasRecentUserScrollIntent() && rawTop !== prevTop) {
+        this.approachEdge(rawTop < prevTop);
       }
       if (!wasStuck && this.stuck && this.mode === 'latest' && this.tailEnd !== undefined && !this.loading) {
         this.schedulePoll(0);
@@ -761,11 +778,14 @@ export class AgentChat {
     this.imageBottomPending = false;
     const onImageSettle = (e) => {
       if (e?.target?.tagName !== 'IMG') return;
-      this.scheduleImageSettle();
+      this.scheduleImageSettle(e.target);
     };
     this.list.addEventListener('load', onImageSettle, true);
     this.list.addEventListener('error', onImageSettle, true);
-    this.list.addEventListener('chat-image-settle', () => this.scheduleImageSettle(), true);
+    this.list.addEventListener('chat-image-settle', (e) => this.scheduleImageSettle(e?.target && e.target !== this.list ? e.target : null), true);
+    this.list.addEventListener('chat-layout-settle', () => {
+      if (!this.disposed && this.active && this.visible && !this.stuck) this.recordScrollGeom();
+    }, true);
     this.list.addEventListener('click', (e) => {
       if (e?.defaultPrevented) return;
       const target = e?.target?.nodeType === 1 ? e.target : e?.target?.parentElement;
@@ -1429,7 +1449,7 @@ export class AgentChat {
       const secDisabled = !canSend || sec.disabled;
       if (this.interjectBtn.disabled !== secDisabled) this.interjectBtn.disabled = secDisabled;
       if (this.interjectBtn.title !== sec.title) this.interjectBtn.title = sec.title;
-      if (this.interjectBtn.dataset) this.interjectBtn.dataset.when = sec.when;
+      if (this.interjectBtn.dataset && this.interjectBtn.dataset.when !== sec.when) this.interjectBtn.dataset.when = sec.when;
     }
     if (this.interruptSendBtn) {
       const intr = decision.interrupt;
@@ -1688,8 +1708,8 @@ export class AgentChat {
     this.syncRun();
     const engine = this.p.agent?.engine || this.p.info?.unmanaged?.engine || (this.p.info?.alive === false ? this.p.info?.unmanagedExited?.engine : '');
     const available = engine === 'claude' || engine === 'codex';
-    this.toggle.hidden = !available;
-    if (!available && this.navigation?.actions) this.navigation.actions.hidden = true;
+    if (this.toggle.hidden !== !available) this.toggle.hidden = !available;
+    if (!available && this.navigation?.actions && !this.navigation.actions.hidden) this.navigation.actions.hidden = true;
     if (!available) {
       this.clearPreference();
       if (this.active) this.setActive(false);
@@ -1984,6 +2004,7 @@ export class AgentChat {
         this.pruneAttachmentPreviews(true);
         if (hadPreviews && this.attachments?.length) this.renderAttachments?.();
         this.identityKey = null; this.identity = null; this.source = '';
+        if (this.earlier?.dataset?.holdSpace) delete this.earlier.dataset.holdSpace;
         this.earlier.hidden = this.next.hidden = true;
         this.renderPending();
         this.renderModel();
@@ -2077,21 +2098,28 @@ export class AgentChat {
   get continuousHistory() {
     return this.sessionMode && app.settings.chatContinuous !== false;
   }
+  edgeWithinLimit(up) {
+    const s = this.scroller;
+    if (!s) return false;
+    const ch = s.clientHeight || 0;
+    const maxScroll = Math.max(0, (s.scrollHeight || 0) - ch);
+    const gap = up ? s.scrollTop : maxScroll - s.scrollTop;
+    const rawLimit = Math.min(Math.max(480, Math.round(ch * 0.8)), 720);
+    const bothEdges = !this.earlier.hidden && !this.next.hidden && maxScroll > 0;
+    const limit = maxScroll > 0
+      ? Math.min(rawLimit, Math.max(32, Math.floor(maxScroll * (bothEdges ? 0.22 : 0.35))))
+      : rawLimit;
+    return gap <= limit;
+  }
   approachEdge(up) {
     if (!this.continuousHistory || !this.canPoll() || (up ? this.earlier : this.next).hidden) {
       if (this.edgeReadDir === (up ? 'before' : 'after')) this.cancelEdgeRead();
       return;
     }
-    const s = this.scroller;
-    const maxScroll = Math.max(0, (s.scrollHeight || 0) - (s.clientHeight || 0));
-    const gap = up ? s.scrollTop : maxScroll - s.scrollTop;
-    const rawLimit = Math.min(220, (s.clientHeight || 0) / 3);
-    const bothEdges = !this.earlier.hidden && !this.next.hidden && maxScroll > 0;
-    const limit = bothEdges ? Math.min(rawLimit, Math.max(32, Math.floor(maxScroll * 0.22))) : rawLimit;
     const dir = up ? 'before' : 'after';
-    if (gap <= limit) {
+    if (this.edgeWithinLimit(up)) {
       if (typeof requestAnimationFrame !== 'function') {
-        void this.readEdge(dir);
+        void this.readEdge(dir, { auto: true });
         return;
       }
       if (this.edgeReadFrame && this.edgeReadDir === dir) return;
@@ -2101,21 +2129,26 @@ export class AgentChat {
         this.edgeReadFrame = 0;
         const nextDir = this.edgeReadDir;
         this.edgeReadDir = null;
-        if (!this.disposed && this.continuousHistory && this.canPoll() && !(nextDir === 'before' ? this.earlier : this.next).hidden) {
-          void this.readEdge(nextDir);
+        const wantUp = nextDir === 'before';
+        if (!this.disposed && this.continuousHistory && this.canPoll() && !(wantUp ? this.earlier : this.next).hidden && this.edgeWithinLimit(wantUp)) {
+          void this.readEdge(nextDir, { auto: true });
         }
       });
-    } else if (this.edgeReadDir && this.edgeReadDir !== dir) {
+    } else if (this.edgeReadDir) {
       this.cancelEdgeRead();
     }
   }
-  async readEdge(dir) {
+  async readEdge(dir, { auto = false } = {}) {
     if (this.loading && this.loadingDir !== 'tail') return;
     const button = dir === 'before' ? this.earlier : this.next;
     if (button.hasAttribute('aria-busy')) return;
+    if (auto && button.dataset) button.dataset.autoBusy = 'true';
     button.setAttribute('aria-busy', 'true');
     try { await this.load(dir); }
-    finally { button.removeAttribute('aria-busy'); }
+    finally {
+      if (button.dataset?.autoBusy) delete button.dataset.autoBusy;
+      button.removeAttribute('aria-busy');
+    }
   }
   windowReadOpts() {
     return this.continuousHistory && (this.scroller?.clientHeight || 0) > 0
@@ -2296,7 +2329,7 @@ export class AgentChat {
       const disabled = this.isDead();
       if (this.input.disabled !== disabled) this.input.disabled = disabled;
       const settledEnd = Math.max(this.end || 0, this.tailEnd || 0);
-      if (!hydratingHere && !page.cleared && (dir === 'tail' || (dir === 'latest' && this.stuck))
+      if (!hydratingHere && !page.cleared && ((dir === 'tail' && page.items?.length > 0) || (dir === 'latest' && this.stuck))
         && Number.isFinite(page.end) && page.end !== settledEnd) {
         hydratingHere = true;
         this.hydratingTranscript = true;
@@ -2308,10 +2341,12 @@ export class AgentChat {
       if (dir === 'latest' && !this.stuck) {
         // Latest is not a sequential page from the displayed cursor. Keep that
         // window and the detached scan cursor without skipping pending records.
-        if (identityChanged && !page.cleared && Number.isFinite(page.end)) this.tailEnd = page.end;
-        else this.tailEnd ??= this.end;
+        if (identityChanged && !page.cleared && Number.isFinite(page.end)) {
+          this.tailEnd = page.end;
+          this.noteTranscriptEnd(page.end, page.items?.length > 0 || this.windowPage.items.length > 0);
+        } else this.tailEnd ??= this.end;
         if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
-        this.jump.hidden = false;
+        if (this.jump.hidden !== false) this.jump.hidden = false;
         this.syncGhostSuggestionProbe?.();
         this.syncGhostOverlay?.();
         return;
@@ -2319,13 +2354,16 @@ export class AgentChat {
       if (dir === 'tail' && !this.stuck && (page.items.length || this.tailEnd !== undefined)) {
         // Keep checking the native session without downloading the same pending
         // records. The displayed cursor stays put until following resumes.
-        this.tailEnd = page.end; this.jump.hidden = false;
+        this.tailEnd = page.end;
+        if (!page.cleared) this.noteTranscriptEnd(page.end, page.items.length > 0 || this.windowPage.items.length > 0);
+        if (this.jump.hidden !== false) this.jump.hidden = false;
         if (hydratingHere) { this.hydratingTranscript = false; hydratingHere = false; }
         if (this.jumpLabel && page.items.length) {
           const message = page.items.some(it => it.type === 'message' || isUserNotice(it));
           if (message || !this.jump.dataset.unseen) {
-            this.jumpLabel.textContent = message ? '有新消息' : '有新进展';
-            this.jump.dataset.unseen = 'true';
+            const nextJumpLabel = message ? '有新消息' : '有新进展';
+            if (this.jumpLabel.textContent !== nextJumpLabel) this.jumpLabel.textContent = nextJumpLabel;
+            if (this.jump.dataset && this.jump.dataset.unseen !== 'true') this.jump.dataset.unseen = 'true';
           }
         }
         if (page.items.length && this.reconcilePending(page.items)) this.renderPending();
@@ -2345,7 +2383,9 @@ export class AgentChat {
       if (dir === 'tail' && !page.cleared && q.after !== this.end) {
         // The user reached the bottom while a scanned-cursor request was in
         // flight. Read from the displayed cursor on the next poll to fill gaps.
-        this.tailEnd = page.end; nextPollMs = 0; return;
+        this.tailEnd = page.end;
+        this.noteTranscriptEnd(page.end, page.items?.length > 0 || this.windowPage.items.length > 0);
+        nextPollMs = 0; return;
       }
       const replace = dir !== 'tail';
       let changed = true;
@@ -2384,6 +2424,7 @@ export class AgentChat {
         this.jump.hidden = true;
       }
       if (dir === 'around' || location) this.recordScrollGeom();
+      if (location) this.rail?.updateCurrentFromScroll?.();
     } catch (e) {
       const locationCanceled = !!(locationSignal?.aborted || (location?.valid && !location.valid()));
       if (ctl.signal.aborted || this.disposed || seq !== this.seq || locationCanceled) {
@@ -2437,6 +2478,7 @@ export class AgentChat {
   resetWindow() {
     this.clearUnread();
     this.sourceProber?.clearPending?.();
+    this._pendingPromptFolds = null;
     this.promptObserver?.disconnect();
     this.delegations?.reset();
     this.navigation?.reset();
@@ -2463,9 +2505,10 @@ export class AgentChat {
     for (const proc of this.latestProcessNodes || []) proc._procSetLive?.(false);
     this.latestProcessNodes = [];
     this.latestProcessTurnID = '';
-    this.start = this.end = 0; this.mode = 'latest'; this.stuck = true;
+    this.start = this.end = this.latestTranscriptEnd = 0; this.mode = 'latest'; this.stuck = true;
     this.latestPerformance = null;
     this.renderPerformance(null);
+    if (this.earlier?.dataset?.holdSpace) delete this.earlier.dataset.holdSpace;
     this.earlier.hidden = this.next.hidden = true;
   }
   clearUnread() {
@@ -2514,6 +2557,11 @@ export class AgentChat {
       signal: opts?.signal || null,
     });
   }
+  noteTranscriptEnd(end, hasItems = this.windowPage?.items?.length > 0) {
+    if (!this.clearedSession && Number.isFinite(end) && (hasItems || this.latestTranscriptEnd > 0)) {
+      this.latestTranscriptEnd = Math.max(this.latestTranscriptEnd || 0, end);
+    }
+  }
   showWindow(dir, replace, changed = true, fill = false) {
     this.clearUnread();
     if (dir === 'tail' && !changed) {
@@ -2521,6 +2569,7 @@ export class AgentChat {
       const prevEnd = this.end;
       const wasHydrating = !!this.hydratingTranscript;
       this.end = this.windowPage.end;
+      this.noteTranscriptEnd(this.windowPage.end);
       this.hydratingTranscript = false;
       const nextHidden = !this.windowPage.later;
       if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
@@ -2560,9 +2609,27 @@ export class AgentChat {
     const prevEnd = this.end;
     const wasHydrating = !!this.hydratingTranscript;
     this.start = this.windowPage.start; this.end = this.windowPage.end;
+    if (!this.clearedSession && Number.isFinite(this.windowPage.end) && (this.windowPage.items.length > 0 || this.latestTranscriptEnd > 0)) {
+      this.latestTranscriptEnd = dir === 'latest' && !this.windowPage.later
+        ? this.windowPage.end
+        : Math.max(this.latestTranscriptEnd || 0, this.windowPage.end);
+    }
     this.hydratingTranscript = false;
-    this.earlier.hidden = !this.windowPage.older;
-    this.next.hidden = !this.windowPage.later;
+    const wasEarlierVisible = !this.earlier.hidden;
+    const earlierHidden = !this.windowPage.older;
+    const nextHidden = !this.windowPage.later;
+    if (this.earlier.hidden !== earlierHidden) this.earlier.hidden = earlierHidden;
+    if (this.next.hidden !== nextHidden) this.next.hidden = nextHidden;
+    if (this.earlier?.dataset) {
+      if (!fill && !keepLatest && scroll && dir === 'before' && this.continuousHistory
+        && wasEarlierVisible && earlierHidden
+        && this.scroller?.isConnected && (this.scroller.clientHeight || 0) > 0
+        && (this.scroller.scrollTop || 0) < 44) {
+        this.earlier.dataset.holdSpace = 'true';
+      } else if (this.earlier.dataset.holdSpace) {
+        delete this.earlier.dataset.holdSpace;
+      }
+    }
     if (dir === 'before' || dir === 'after' || dir === 'around') this.mode = this.windowPage.later ? 'history' : 'latest';
     else if (dir === 'latest') this.mode = 'latest';
     this.renderPerformance(this.mode === 'history' ? null : this.latestPerformance);
@@ -2581,9 +2648,24 @@ export class AgentChat {
         if (this.jump && this.jump.hidden !== jumpHidden) this.jump.hidden = jumpHidden;
       }
       this.recordScrollGeom();
-    } else if (scroll) this.restoreScrollState(scroll);
-    else if (replace && dir !== 'latest') { this.cancelLayoutPin(); this.pendingScrollRestore = null; this.scroller.scrollTop = 0; this.stuck = false; this.jump.hidden = false; this.recordScrollGeom(); }
-    else if (!this.stuck) { this.jump.hidden = false; this.recordScrollGeom(); }
+    } else if (scroll) {
+      this.restoreScrollState(scroll);
+      if (this.earlier?.dataset?.holdSpace === 'true') {
+        const rectH = typeof this.earlier.getBoundingClientRect === 'function'
+          ? (this.earlier.getBoundingClientRect()?.height || 0)
+          : 28;
+        const releaseH = rectH > 0 ? rectH + 16 : 0;
+        const curTop = this.scroller?.scrollTop || 0;
+        const maxScroll = Math.max(0, (this.scroller?.scrollHeight || 0) - (this.scroller?.clientHeight || 0));
+        if (releaseH === 0 || curTop >= releaseH || maxScroll < 60) {
+          delete this.earlier.dataset.holdSpace;
+          if (releaseH > 0 && curTop > 0) this.scroller.scrollTop = Math.max(0, curTop - releaseH);
+          this.recordScrollGeom();
+        }
+      }
+    }
+    else if (replace && dir !== 'latest') { this.cancelLayoutPin(); this.pendingScrollRestore = null; this.scroller.scrollTop = 0; this.stuck = false; if (this.jump.hidden !== false) this.jump.hidden = false; this.recordScrollGeom(); }
+    else if (!this.stuck) { if (this.jump.hidden !== false) this.jump.hidden = false; this.recordScrollGeom(); }
     else this.recordScrollGeom();
     this.rail?.onItemsChanged?.(dir);
     this.selectionBar?.onItemsChanged?.();
@@ -2646,6 +2728,7 @@ export class AgentChat {
       if (!nextLatest.includes(proc)) proc._procSetLive?.(false);
     }
     this.latestProcessNodes = nextLatest;
+    this.syncPromptFolds?.();
     this.recordScrollGeom?.();
   }
   projection() {
@@ -2768,8 +2851,17 @@ export class AgentChat {
         if (lastMsgIdx >= 0 && lastImageRowIdx >= 0) break;
       }
       const at = lastMsgIdx > lastImageRowIdx ? lastMsgIdx : displayRows.length;
+      const keySet = new Set(turnImages.map((e) => e.key));
+      let preservedTurnImagesId = '';
+      for (const existing of parent?.children || []) {
+        if (existing?.dataset?.id?.startsWith('turn-images:') && Array.isArray(existing._turnImagesKeys)
+          && existing._turnImagesKeys.some((k) => keySet.has(k))) {
+          preservedTurnImagesId = existing.dataset.id;
+          break;
+        }
+      }
       displayRows.splice(at, 0, {
-        id: `turn-images:${children[0]?.id || 'turn'}`,
+        id: preservedTurnImagesId || `turn-images:${children[0]?.id || 'turn'}`,
         kind: 'turn-images',
         images: turnImages,
         key: turnImages.map((e) => e.key).join('\0'),
@@ -2807,6 +2899,7 @@ export class AgentChat {
         const strip = bindChatImageStrip(h('div.chat-turn-images', { role: 'group', 'aria-label': '本轮查看的图片' },
           ...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 }))));
         strip._turnImagesKey = it.key;
+        strip._turnImagesKeys = it.images.map((e) => e.key);
         return strip;
       }
       const streamingMsg = Boolean(lastAssistantRow && it === lastAssistantRow);
@@ -2833,6 +2926,7 @@ export class AgentChat {
       if (it.kind === 'turn-images') {
         if (node._turnImagesKey === it.key) return true;
         node._turnImagesKey = it.key;
+        node._turnImagesKeys = it.images.map((e) => e.key);
         const { gallery, indexOf } = this.buildImageGallery(it.images);
         node.replaceChildren(...it.images.map((e) => this.makeImageTile(e, { className: 'chat-image-thumb chat-turn-image', compact: true, gallery, index: indexOf.get(e) ?? 0 })));
         return true;
@@ -3114,9 +3208,11 @@ export class AgentChat {
       if (node.dataset.failed !== failed) node.dataset.failed = failed;
       if (node._noticeFailure) node._noticeFailure.hidden = !it.failed;
     }
-    const effectiveCwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
-    const needStreamingSettle = !!(node._mdStreamingDirty && !streamingMsg);
-    if ((node._msgRawPrompt ?? node._msgText) === it.text && node._msgCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images) && !needStreamingSettle) {
+    const prevCwd = node._msgCwd;
+    const effectiveCwd = it.cwd || prevCwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
+    const wasStreamingDirty = !!node._mdStreamingDirty;
+    const needStreamingSettle = !!(wasStreamingDirty && !streamingMsg);
+    if ((node._msgRawPrompt ?? node._msgText) === it.text && prevCwd === effectiveCwd && this.sameTranscriptValue(node._msgRawImages, it.images) && !needStreamingSettle) {
       node._mdStreaming = streamingMsg;
       return true;
     }
@@ -3134,8 +3230,7 @@ export class AgentChat {
     const cacheKey = `${effectiveCwd}\0${it.offset ?? ''}\0${this.source || ''}\0${this.hostHome()}\0${this.p.hostID}\0${this.p.ws}\0${this.p.ctx || ''}\0${this.p.id}`;
     const prevCache = node._mdCache;
     const curKids = body.childNodes;
-    let canReuse = !needStreamingSettle
-      && Array.isArray(prevCache) && prevCache.length > 0
+    let canReuse = Array.isArray(prevCache) && prevCache.length > 0
       && node._mdCacheKey === cacheKey
       && prevCache.length === curKids.length
       && !body.querySelector?.('mark[data-chat-find]');
@@ -3145,10 +3240,11 @@ export class AgentChat {
       }
     }
     const nextCache = keepMdCache ? [] : null;
-    const streamOut = streamingMsg ? { repaired: false } : null;
+    const streamOut = streamingMsg ? { repaired: false, heldBackPath: false } : null;
     const rawText = it.text || '';
     const normText = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
     const freshBlocks = renderMarkdown(normText, this.assistantMarkdownOpts(it, inlinePaths, gallery, {
+      cwd: effectiveCwd,
       reuse: canReuse ? prevCache : null,
       prevText: canReuse ? (node._mdPrevText || '') : '',
       streaming: streamingMsg,
@@ -3156,7 +3252,7 @@ export class AgentChat {
       ...(nextCache ? { cacheOut: nextCache } : {}),
     }));
     node._mdStreaming = streamingMsg;
-    node._mdStreamingDirty = Boolean(streamingMsg && (streamOut?.repaired || this.ensureSourceProber()?.canProbe?.()));
+    node._mdStreamingDirty = Boolean(streamingMsg && (streamOut?.repaired || streamOut?.heldBackPath));
     if (nextCache) {
       node._mdCache = nextCache;
       node._mdCacheKey = cacheKey;
@@ -3171,10 +3267,11 @@ export class AgentChat {
     let prefix = 0;
     const limit = Math.min(curKids.length, freshBlocks.length);
     while (prefix < limit && curKids[prefix] === freshBlocks[prefix]) prefix++;
-    if (!needStreamingSettle && prefix < limit && typeof curKids[prefix]?.outerHTML === 'string') {
+    if (!needStreamingSettle && !(wasStreamingDirty && !canReuse) && prevCwd === effectiveCwd && prefix < limit && typeof curKids[prefix]?.outerHTML === 'string') {
       while (prefix < limit) {
         const cur = curKids[prefix], fresh = freshBlocks[prefix];
         if (cur === fresh) { prefix++; continue; }
+        if (canReuse && typeof prevCache[prefix]?.raw !== 'string') break;
         if (cur.tagName !== fresh.tagName) break;
         if (cur.outerHTML === fresh.outerHTML || (cur.outerHTML.includes(' data-copied="true"') && cur.outerHTML.replace(/ data-copied="true"/g, '') === fresh.outerHTML)) {
           if (nextCache && nextCache[prefix]) nextCache[prefix].node = cur;
@@ -3332,20 +3429,62 @@ export class AgentChat {
   // changes and narrow splits can all change whether there is more to read.
   foldPrompt(article, content, body) {
     this.promptObserver ??= new ResizeObserver(entries => {
+      if (this.disposed || typeof getComputedStyle !== 'function') return;
       const updates = [];
       for (const { target, contentRect } of entries) {
         if (!contentRect.width) continue;
         const btn = target.parentElement?.nextElementSibling;
         if (!btn) continue;
-        const limit = 12 * parseFloat(getComputedStyle(target).lineHeight);
-        updates.push([btn, contentRect.height <= limit + 1]);
+        const lh = parseFloat(getComputedStyle(target).lineHeight);
+        if (!Number.isFinite(lh) || lh <= 0) continue;
+        const hide = contentRect.height <= 12 * lh + 1;
+        if (btn.hidden !== hide) updates.push([btn, hide]);
+      }
+      if (!updates.length) return;
+      let anchor = null;
+      let beforeTop = 0;
+      if (!this.stuck && this.active && this.scroller?.isConnected && (this.scroller.clientHeight || 0) > 0
+        && typeof this.scroller.getBoundingClientRect === 'function' && this.list) {
+        const sr = this.scroller.getBoundingClientRect();
+        if (sr && Number.isFinite(sr.top)) {
+          for (const child of this.list.children || []) {
+            if (typeof child.getBoundingClientRect !== 'function') continue;
+            const cr = child.getBoundingClientRect();
+            if (cr && cr.bottom > sr.top) {
+              anchor = child;
+              beforeTop = cr.top - sr.top;
+              break;
+            }
+          }
+        }
       }
       for (const [btn, hide] of updates) {
-        if (btn.hidden !== hide) btn.hidden = hide;
+        btn.hidden = hide;
       }
+      if (!this.active || !this.scroller?.isConnected || !((this.scroller.clientHeight || 0) > 0)) return;
+      if (this.stuck && this.mode === 'latest') {
+        const gap = (this.scroller.scrollHeight || 0) - (this.scroller.clientHeight || 0) - (this.scroller.scrollTop || 0);
+        if (this.visible && !this.hasRecentUserScrollAwayIntent() && gap > 1) {
+          this.bottom();
+        } else if (!(typeof nearChatBottom === 'function' && !nearChatBottom(this.scroller))) {
+          this.recordScrollGeom();
+        }
+        return;
+      }
+      if (anchor?.isConnected) {
+        const sr = this.scroller.getBoundingClientRect();
+        const ar = anchor.getBoundingClientRect();
+        if (sr && ar && Number.isFinite(sr.top) && Number.isFinite(ar.top)) {
+          const delta = (ar.top - sr.top) - beforeTop;
+          if (Math.abs(delta) > 0.5) {
+            this.scroller.scrollTop = Math.max(0, (this.scroller.scrollTop || 0) + delta);
+          }
+        }
+      }
+      this.recordScrollGeom();
     });
     const clip = h('div.chat-prompt-clip', body);
-    const toggle = h('button.chat-prompt-more', { type: 'button' });
+    const toggle = h('button.chat-prompt-more', { type: 'button', hidden: true }, '展开全文');
     const expand = (open) => {
       toggle.setAttribute('aria-expanded', String(open));
       toggle.textContent = open ? '收起全文' : '展开全文';
@@ -3361,7 +3500,29 @@ export class AgentChat {
     clip.addEventListener('focusin', article.expandPrompt);
     expand(false);
     content.append(clip, toggle);
+    (this._pendingPromptFolds ||= []).push(body);
     this.promptObserver.observe(body);
+  }
+  syncPromptFolds() {
+    const bodies = this._pendingPromptFolds;
+    this._pendingPromptFolds = null;
+    if (!bodies?.length || typeof getComputedStyle !== 'function' || !this.scroller?.isConnected || !((this.scroller.clientHeight || 0) > 0)) return;
+    const updates = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const body = bodies[i];
+      if (!body?.isConnected || typeof body.getBoundingClientRect !== 'function') continue;
+      const btn = body.parentElement?.nextElementSibling;
+      if (!btn) continue;
+      const rect = body.getBoundingClientRect();
+      if (!rect || !(rect.width > 0)) continue;
+      const lh = parseFloat(getComputedStyle(body).lineHeight);
+      if (!Number.isFinite(lh) || lh <= 0) continue;
+      const hide = rect.height <= 12 * lh + 1;
+      if (btn.hidden !== hide) updates.push([btn, hide]);
+    }
+    for (let i = 0; i < updates.length; i++) {
+      updates[i][0].hidden = updates[i][1];
+    }
   }
   itemNode(rawIt, previous, keepMdCache = false, streamingMsg = false) {
     const userNotice = isUserNotice(rawIt);
@@ -3385,7 +3546,7 @@ export class AgentChat {
       const msgGallery = [];
       let mdCache = null;
       let mdPrevText = '';
-      const streamOut = !isUser && streamingMsg ? { repaired: false } : null;
+      const streamOut = !isUser && streamingMsg ? { repaired: false, heldBackPath: false } : null;
       if (isUser) {
         const media = this.userBubbleMedia(it);
         imageEntries = media.entries;
@@ -3451,7 +3612,7 @@ export class AgentChat {
       article._msgImagesBar = imagesBar;
       if (!isUser) {
         article._mdStreaming = streamingMsg;
-        article._mdStreamingDirty = Boolean(streamingMsg && (streamOut?.repaired || this.ensureSourceProber()?.canProbe?.()));
+        article._mdStreamingDirty = Boolean(streamingMsg && (streamOut?.repaired || streamOut?.heldBackPath));
       }
       if (!isUser && mdCache) {
         article._mdCache = mdCache;
@@ -3610,7 +3771,7 @@ export class AgentChat {
         else this.openChatImage(file);
       },
     }, img);
-    const settle = () => this.scheduleImageSettle();
+    const settle = () => this.scheduleImageSettle(btn);
     const onFail = () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
@@ -3745,6 +3906,20 @@ export class AgentChat {
       container: () => this.list,
       root: () => this.scroller,
       extraContains: (el) => !!(this.delegations?.dock?.contains?.(el) || this.cards?.contains?.(el)),
+      aroundMutate: (mutate) => {
+        const s = this.scroller;
+        const canAnchor = !this.disposed && this.active && this.visible && s?.isConnected && (s.clientHeight || 0) > 0 && !this.hasRecentUserScrollIntent();
+        if (!canAnchor) { mutate(); return; }
+        const prevH = s.scrollHeight;
+        if (!this.stuck) {
+          const saved = this.captureScrollState({ reading: true });
+          mutate();
+          if (saved && s.scrollHeight !== prevH) this.restoreScrollState(saved);
+        } else {
+          mutate();
+          if (this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent() && s.scrollHeight !== prevH) this.bottom();
+        }
+      },
     });
     return this.sourceProber;
   }
@@ -3763,7 +3938,7 @@ export class AgentChat {
     };
   }
   assistantMarkdownOpts(it, inlinePaths, gallery = null, memo = null) {
-    const cwd = it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
+    const cwd = memo?.cwd || it.cwd || this.p?.info?.cwdNow || this.p?.info?.cwd || '';
     const home = this.hostHome();
     const opts = this.markdownBaseOpts(cwd);
     let activeBlockPaths = null;
@@ -3785,16 +3960,20 @@ export class AgentChat {
     if (Number.isInteger(it.offset) && it.offset >= 0 && typeof chatImageURL === 'function') {
       if (Array.isArray(gallery)) opts.gallery = gallery;
       opts.imageURL = (src, alt) => {
-        const abs = resolveLocalImagePath(src, it.cwd || '', home);
+        const abs = resolveLocalImagePath(src, cwd, home);
         if (!abs) return null;
         inlinePaths?.add(abs);
         if (activeBlockPaths) activeBlockPaths.push(abs);
         const entry = this.buildChatImageEntry({ offset: it.offset, path: abs, name: alt || abs.split('/').pop() });
         if (!entry?.url) return null;
-        return { url: entry.url, leafUrl: entry.leafUrl, name: entry.name, path: entry.path, hostID: this.p.hostID, ctx: this.p.ctx, terminal: this.p.id };
+        return {
+          url: entry.url, leafUrl: entry.leafUrl, name: entry.name, path: entry.path,
+          ...(entry.width > 0 && entry.height > 0 ? { width: entry.width, height: entry.height } : {}),
+          hostID: this.p.hostID, ctx: this.p.ctx, terminal: this.p.id,
+        };
       };
       opts.openImage = (file, viewOpts) => this.openChatImage(file, viewOpts);
-      opts.onImageSettle = () => this.scheduleImageSettle();
+      opts.onImageSettle = (el) => this.scheduleImageSettle(el);
     }
     return opts;
   }
@@ -5200,12 +5379,13 @@ export class AgentChat {
     if (this.sendBtn.title !== title) this.sendBtn.title = title;
     const proj = this.projection();
     if (compacting) {
-      if (this.runTime) this.runTime.textContent = '';
+      if (this.runTime && this.runTime.textContent !== '') this.runTime.textContent = '';
       const since = card.compactingAt || '';
       const elapsed = since ? chatElapsed(since) : '';
-      this.runText.textContent = elapsed && elapsed !== '计时中'
+      const compactText = elapsed && elapsed !== '计时中'
         ? `正在压缩上下文… · 已用时 ${elapsed}`
         : '正在压缩上下文…';
+      if (this.runText.textContent !== compactText) this.runText.textContent = compactText;
       this.syncRunTick?.(!!since && elapsed !== '计时中');
       return;
     }
@@ -6099,20 +6279,62 @@ export class AgentChat {
     }
     if (this.selectionBar?.open) this.selectionBar.onResize?.();
   }
-  scheduleImageSettle() {
-    if (this.imageBottomPending) return;
-    if (this.disposed || !this.active || !this.visible || !this.stuck || this.mode !== 'latest'
-      || this.hasRecentUserScrollAwayIntent()
-      || !((this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0)) return;
-    this.imageBottomPending = true;
-    Promise.resolve().then(() => {
-      this.imageBottomPending = false;
-      if (!this.disposed && this.active && this.visible && this.stuck && this.mode === 'latest'
-        && !this.hasRecentUserScrollAwayIntent()
-        && (this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0) {
-        this.bottom();
+  scheduleImageSettle(target = null) {
+    if (this.disposed || !this.active || !this.visible) return;
+    if (!((this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0)) return;
+    if (this.stuck && this.mode === 'latest' && !this.hasRecentUserScrollAwayIntent()) {
+      if (this.imageBottomPending) return;
+      this.imageBottomPending = true;
+      Promise.resolve().then(() => {
+        this.imageBottomPending = false;
+        if (!this.disposed && this.active && this.visible && this.stuck && this.mode === 'latest'
+          && !this.hasRecentUserScrollAwayIntent()
+          && (this.scroller?.clientHeight || 0) > 0 && (this.el?.clientWidth || 0) > 0) {
+          this.bottom();
+        }
+      });
+      return;
+    }
+    if (this.stuck || this.hasRecentUserScrollAwayIntent()) {
+      this.recordScrollGeom();
+      return;
+    }
+    const cw = this.scroller.clientWidth || 0;
+    const ch = this.scroller.clientHeight || 0;
+    const sh = this.scroller.scrollHeight || 0;
+    const prev = this.lastScrollGeom;
+    if (prev && prev.w === cw && prev.h === ch && Number.isFinite(sh) && Number.isFinite(prev.sh)) {
+      const delta = sh - prev.sh;
+      if (delta !== 0 && target && target !== this.list && target !== this.scroller
+        && target.isConnected && (!this.list?.contains || this.list.contains(target))
+        && (target.tagName === 'IMG' || target.tagName === 'BUTTON')
+        && !target.closest?.('.chat-image-thumb:not(.chat-tool-image)')
+        && typeof target.getBoundingClientRect === 'function' && typeof this.scroller.getBoundingClientRect === 'function') {
+        const box = target.closest?.('.chat-md-image, .chat-tool-image') || target;
+        const sr = this.scroller.getBoundingClientRect();
+        const tr = box.getBoundingClientRect();
+        const hasBox = (Number.isFinite(tr?.width) && tr.width > 0) || (Number.isFinite(tr?.height) && tr.height > 0);
+        const curH = Number.isFinite(tr?.height) ? tr.height : (Number.isFinite(tr?.bottom) && Number.isFinite(tr?.top) ? Math.max(0, tr.bottom - tr.top) : NaN);
+        let adj = delta;
+        if (Number.isFinite(box._prevSettleH) && box._prevSettleW === cw && Number.isFinite(curH)) {
+          const ownDelta = curH - box._prevSettleH;
+          adj = (ownDelta !== 0 && Math.sign(delta) === Math.sign(ownDelta))
+            ? Math.sign(delta) * Math.min(Math.abs(delta), Math.abs(ownDelta))
+            : 0;
+        } else if (delta > 0 && Number.isFinite(curH)) {
+          adj = Math.min(delta, curH);
+        }
+        if (Number.isFinite(curH)) {
+          box._prevSettleH = curH;
+          box._prevSettleW = cw;
+        }
+        if (sr && tr && hasBox && adj !== 0 && Number.isFinite(sr.top) && Number.isFinite(tr.top) && tr.top < sr.top
+          && (!Number.isFinite(tr.bottom) || (tr.bottom - Math.max(0, adj)) <= sr.top)) {
+          this.scroller.scrollTop = Math.max(0, (this.scroller.scrollTop || 0) + adj);
+        }
       }
-    });
+    }
+    this.recordScrollGeom();
   }
   cancelLayoutPin({ keepPendingRestore = false } = {}) {
     if (!keepPendingRestore) this.pendingScrollRestore = null;
@@ -6332,7 +6554,6 @@ export class AgentChat {
     }
     this.cancelLayoutPin({ keepPendingRestore: true });
     this.stuck = false;
-    if (this.jump && this.jump.hidden !== false) this.jump.hidden = false;
     const applyAnchor = () => {
       if (this.disposed || !this.active || !this.scroller) return;
       if (!this.scroller.isConnected || !((this.scroller.clientHeight || 0) > 0)) {
@@ -6480,6 +6701,7 @@ export class AgentChat {
       applyAnchor();
     } else {
       this.pendingScrollRestore = saved;
+      if (this.jump && this.jump.hidden !== false) this.jump.hidden = false;
       if (this.scroller.isConnected && typeof requestAnimationFrame === 'function') {
         const seq = (this.scrollPinSeq = (this.scrollPinSeq || 0) + 1);
         this.scrollPinFrame = requestAnimationFrame(() => {
@@ -7234,7 +7456,7 @@ export class AgentChat {
   isGhostVisible(card = this.currentCard()) {
     const plainTextWaiting = card?.state === 'waiting' && this.isPlainTextAsk?.(card) && !this.screenDialog;
     return !!(
-      this.active && !this.disposed && this.ghostOverlay
+      this.active && !this.disposed && !this.ghostUnsupported && this.ghostOverlay
       && this.ghostSuggestion && this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey
       && this.isComposerReady()
       && !this.uploading && !this.composerReplying && !this.editingComment && !(this.sending?.size > 0)
@@ -7252,7 +7474,10 @@ export class AgentChat {
     const show = this.isGhostVisible(card);
     const text = show ? this.ghostSuggestion : '';
     if (this.ghostTextEl.textContent !== text) this.ghostTextEl.textContent = text;
-    if (this.ghostBadgeEl) this.ghostBadgeEl.title = show ? `点击或按 Tab / → 填入：${text}` : '';
+    if (this.ghostBadgeEl) {
+      const badgeTitle = show ? `点击或按 Tab / → 填入：${text}` : '';
+      if (this.ghostBadgeEl.title !== badgeTitle) this.ghostBadgeEl.title = badgeTitle;
+    }
     if (this.ghostOverlay.hidden !== !show) this.ghostOverlay.hidden = !show;
     const baseHint = this.basePlaceholder || '描述目标，或输入 / 使用命令…';
     const wantPlaceholder = show ? '' : baseHint;
@@ -7268,14 +7493,14 @@ export class AgentChat {
       this.ghostStintKey = '';
       this.ghostProbeDoneKey = '';
       this.ghostConsumedKey = '';
-    } else if (this.ghostStintKey && !this.ghostSuggestion && this.ghostConsumedKey !== this.ghostStintKey && this.ghostProbeDoneKey !== this.ghostStintKey) {
+    } else if (this.ghostStintKey && this.ghostConsumedKey !== this.ghostStintKey && this.ghostProbeDoneKey !== this.ghostStintKey) {
       // Allow probing to resume if eligibility was transiently interrupted before exhausting retries.
       this.ghostStintKey = '';
     }
   }
   computeGhostStintKey(card = this.currentCard()) {
     if (!this.p?.id) return '';
-    const end = this.identity ? Math.max(this.end || 0, this.tailEnd || 0) : 0;
+    const end = this.identity ? Math.max(this.latestTranscriptEnd || 0, this.end || 0, this.tailEnd || 0) : 0;
     const rev = this.identity && end > 0
       ? `e:${end}`
       : `s:${card?.stateStartedAt || card?.stateAt || ''}`;
@@ -7462,16 +7687,19 @@ export class AgentChat {
     this.cancelGhostProbe({ clearState: false });
     this.ghostStintKey = stintKey;
     if (this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey) return;
-    this.ghostSuggestion = '';
+    if (this.ghostSuggestion) {
+      this.ghostSuggestion = '';
+      this.syncGhostOverlay(card);
+    }
     const delays = [700, 1800, 3500];
     let attempt = 0;
     const context = this.sessionContext();
     const runProbe = () => {
       this.ghostRetryTimer = null;
       if (this.disposed || !this.active || this.visible === false || this.ghostUnsupported || this.ghostStintKey !== stintKey
-        || this.ghostConsumedKey === stintKey || this.ghostSuggestion || !this.sameSession(context)
+        || this.ghostConsumedKey === stintKey || this.ghostProbeDoneKey === stintKey || !this.sameSession(context)
         || (this.sending?.size > 0) || (typeof document !== 'undefined' && document.hidden)) {
-        if (!this.ghostSuggestion && this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
+        if (this.ghostConsumedKey !== stintKey && this.ghostProbeDoneKey !== stintKey) this.ghostStintKey = '';
         return;
       }
       const ctl = this.ghostProbe = typeof AbortController === 'function' ? new AbortController() : { signal: null, abort() {} };
@@ -7490,11 +7718,20 @@ export class AgentChat {
           this.ghostRetryTimer = setTimeout(runProbe, delays[attempt++]);
         } else {
           this.ghostProbeDoneKey = stintKey;
+          if (this.ghostSuggestion) {
+            this.ghostSuggestion = '';
+            this.syncGhostOverlay();
+          }
         }
       }, (err) => {
         if (this.ghostProbe === ctl) this.ghostProbe = null;
-        if (err?.status === 404) { this.ghostUnsupported = true; return; }
-        if (!this.ghostSuggestion && this.ghostStintKey === stintKey) this.ghostStintKey = '';
+        if (err?.status === 404) {
+          this.ghostUnsupported = true;
+          this.cancelGhostProbe({ clearState: true });
+          this.syncGhostOverlay();
+          return;
+        }
+        if (this.ghostProbeDoneKey !== stintKey && this.ghostStintKey === stintKey) this.ghostStintKey = '';
       });
     };
     if (typeof setTimeout === 'function') {
@@ -7514,6 +7751,7 @@ export class AgentChat {
   acceptGhostSuggestion() {
     if (!this.isGhostVisible()) return false;
     const text = this.ghostSuggestion;
+    this.ghostSuggestion = '';
     this.ghostConsumedKey = this.ghostStintKey;
     this.cancelGhostProbe({ clearState: false });
     this.input.value = text;

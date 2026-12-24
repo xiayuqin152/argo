@@ -133,7 +133,12 @@ export class ChatNavigation {
     this.el.addEventListener('keydown', onEscape);
     this.actions.addEventListener('keydown', onEscape);
   }
-  updateReady(ready) { this.searchBtn.disabled = this.outlineBtn.disabled = !ready; if (ready) this.resume(); }
+  updateReady(ready) {
+    const disabled = !ready;
+    if (this.searchBtn.disabled !== disabled) this.searchBtn.disabled = disabled;
+    if (this.outlineBtn.disabled !== disabled) this.outlineBtn.disabled = disabled;
+    if (ready) this.resume();
+  }
   toggleFocusReading() {
     if (this.focusReading) this.exitFocusReading({ restorePanel: true });
     else this.enterFocusReading();

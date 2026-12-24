@@ -1366,6 +1366,7 @@ class TerminalPane {
     if (!(this.chat?.active && this.chat?.visible)) this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
+    this._observedOnce = false;
     this.host.textContent = '';
     this.setNewOutput(false);
     this.setTopNote(false);
@@ -1381,6 +1382,8 @@ class TerminalPane {
   revive() {
     if (!this.released) return;
     this.makeTerm();
+    this._observedOnce = false;
+    if (this.info) this.applySetupSummary?.({ update: false });
     this.connect();
   }
   get ctx() { return isFloating(this) ? floating.state.ctx : termCtx.bound(this.hostID).get(this.id); }
@@ -2484,6 +2487,14 @@ class TerminalPane {
     // Keep its owner check effective even if the transport finishes after abort.
     this.refreshing?.abort();
     this.refreshing = null;
+    const infoSnap = (info) => JSON.stringify([
+      info.alive, info.exitCode ?? null, !!info.awaitingViewer,
+      info.cwd || '', info.cwdNow || '', info.title || '', !!info.pinned,
+      info.command || null, info.agent || null, info.unmanaged || null,
+      info.unmanagedExited || null, info.remote || null, info.remoteEnded || null,
+      info.setup || null, info.scheduled || null, info.creator || null,
+    ]);
+    const beforeInfo = infoSnap(this.info);
     const before = unmanagedSignature(this.info.unmanaged);
     const beforeState = this.info.unmanaged?.state || '';
     const wasAlive = this.info.alive;
@@ -2527,6 +2538,7 @@ class TerminalPane {
     );
     if (keepWsTitle) this.info.title = this.wsTitle.title;
     else if (t.agent || this.info.pinned || wasPinned) this.wsTitle = null;
+    const infoChanged = infoSnap(this.info) !== beforeInfo;
     if (current) app.terms.set(this.id, this.info);
     // A complete list installs every pane's identity before any observation
     // renders or reconciles the group. Single-terminal observations run now.
@@ -2539,28 +2551,34 @@ class TerminalPane {
         this.inputHold.drop();
       }
       if (this.info.agent) this.mountPanePlugins?.();
-      this.syncRail?.();
-      this.applySetupSummary({ update: false });
-      const isVisible = typeof visiblePane !== 'function'
-        || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
-        || !!this.chat?.active;
-      if (isVisible) {
-        this._updateDirty = false;
-        this.update(batch ? { dedupe: false } : undefined);
-        if (batch) {
-          const view = this.el?.closest?.('.term-tabview');
-          if (view?._tab) (batch.dirtyDedupeTabs ||= new Set()).add(view._tab);
+      const wasObserved = !!this._observedOnce;
+      if (infoChanged || !wasObserved) {
+        this.syncRail?.();
+        this.applySetupSummary({ update: false });
+        this._observedOnce = true;
+      }
+      if (infoChanged || this._updateDirty || !wasObserved) {
+        const isVisible = typeof visiblePane !== 'function'
+          || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
+          || !!this.chat?.active;
+        if (isVisible) {
+          this._updateDirty = false;
+          this.update(batch ? { dedupe: false } : undefined);
+          if (batch) {
+            const view = this.el?.closest?.('.term-tabview');
+            if (view?._tab) (batch.dirtyDedupeTabs ||= new Set()).add(view._tab);
+          }
+        } else {
+          this._updateDirty = true;
+          if (infoChanged || !wasObserved) this.updateSshDrop?.();
         }
-      } else {
-        this._updateDirty = true;
-        this.updateSshDrop?.();
       }
       const nextRun = this.info.agent?.run || '';
       if (this.chat?.active && (wasAlive !== this.info.alive || wasAwaitingViewer !== !!this.info.awaitingViewer || (keptExitCode ?? null) !== (this.info.exitCode ?? null) || wasAgent !== !!this.info.agent || prevRun !== nextRun)) {
         this.chat.onLifecycleChange?.();
       }
       if (typeof syncRemotePoller === 'function') syncRemotePoller();
-      if (isFloating(this)) floating.paint();
+      if (infoChanged && isFloating(this)) floating.paint();
       const nextState = this.info.unmanaged?.state || '';
       if (nextState && nextState !== beforeState) this.notifyGenericState(this.info.unmanaged);
       if (!current) return;
@@ -4839,7 +4857,7 @@ export function initTerminals(area) {
     focus: () => { if (!focusActive()) addBtn?.focus(); },
     dragEnded: () => resizeGate.dragEnded(),
     returnPane: (p, state, focus) => {
-      if (p.hostID !== activeHostID() || p.ws !== app.wsId) return;
+      if (p.hostID !== activeHostID() || p.ws !== app.wsId) { p._observedOnce = false; return; }
       termCtx.set(p.id, state.ctx);
       if (spaces.has(state.ctx)) renderContext(state.ctx);
       const tab = tabOf(state.ctx, p.key);
@@ -5920,10 +5938,14 @@ function dedupeHeads(tab) {
       gitOp: !x.gitOpEl.hidden,
       badge: !!x.head?.querySelector('.bw-busy, .mc-busy'),
     });
-    x.nameEl.hidden = state.hideName;
-    x.dirEl.hidden = state.hideDir && x.dirEl.parentNode === x.head;
-    if (x.el.classList.contains('headless') !== state.headless && x.linkCurrent) relink = true;
-    x.el.classList.toggle('headless', state.headless);
+    if (x.nameEl.hidden !== state.hideName) x.nameEl.hidden = state.hideName;
+    const dirHidden = state.hideDir && x.dirEl.parentNode === x.head;
+    if (x.dirEl.hidden !== dirHidden) x.dirEl.hidden = dirHidden;
+    const wasHeadless = x.el.classList.contains('headless');
+    if (wasHeadless !== state.headless) {
+      if (x.linkCurrent) relink = true;
+      x.el.classList.toggle('headless', state.headless);
+    }
     prevDir = x.dirEl.textContent;
   }
   if (relink) renderTabs(); // the link marker moves between the header and the tab
@@ -6653,7 +6675,7 @@ function clearWorkspaceView() {
   pendingNewTabs.clear();
   pendingNewTab = null;
   if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
-  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
+  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   for (const s of spaces.values()) s.el.remove();
   panes.clear(); spaces.clear(); termCtx.clear();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
@@ -6676,7 +6698,7 @@ export function retireHost(hostID) {
     ownSplits.clear();
   }
   const own = panes.bound(hostID);
-  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
   own.clear();
   spaces.bound(hostID).clear();

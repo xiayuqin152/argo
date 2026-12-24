@@ -74,49 +74,65 @@ export function sumCounts(files) {
 
 // Compaction and progress notices can split one assistant turn into several
 // visual groups. Attach one summary to its last group, before the next prompt.
-export function annotateTurnChanges(groups, { older, later } = {}) {
-  let last, files, seen, partial = !!older;
+export function annotateTurnChanges(groups, { older, later } = {}, previousChanges = null) {
+  const cache = new Map();
+  let last = null, editTools = [], partialStart = !!older;
   function finish(clipped) {
-    if (files?.size) {
-      const list = [...files.values()];
-      const incomplete = partial || !!clipped;
-      last.changes = { files: list, partial: incomplete, counts: incomplete ? null : sumCounts(list) };
+    if (last && editTools.length) {
+      const partialEdge = partialStart || !!clipped;
+      const prev = previousChanges?.get(editTools[0]);
+      if (prev && prev.partialEdge === partialEdge && prev.tools.length === editTools.length
+        && editTools.every((t, i) => t === prev.tools[i])) {
+        last.changes = prev.changes;
+        cache.set(editTools[0], prev);
+      } else {
+        const files = new Map(), seen = new Set();
+        let partial = partialEdge;
+        for (const tool of editTools) {
+          if (tool.call) {
+            if (seen.has(tool.call)) continue;
+            seen.add(tool.call);
+          }
+          for (const edit of tool.editFiles) {
+            const { path, oldPath, status, counts, open } = edit;
+            let file = files.get(oldPath || path);
+            if (oldPath && file) files.delete(oldPath);
+            if (!file) {
+              file = { path, oldPath, open, status, counts, edits: [edit] };
+            } else {
+              // Consecutive edits can overlap. Keep each patch and omit a net
+              // count unless the exact net difference is known.
+              file.path = path;
+              file.open = open;
+              if (oldPath) file.oldPath ||= oldPath;
+              file.status = status === 'D' ? 'D' : file.oldPath ? 'R' : file.status === 'A' ? 'A' : 'M';
+              file.counts = null;
+              file.edits.push(edit);
+            }
+            files.set(path, file);
+            partial ||= !!edit.truncated;
+          }
+        }
+        if (files.size) {
+          const list = [...files.values()];
+          const changes = { files: list, partial, counts: partial ? null : sumCounts(list) };
+          last.changes = changes;
+          cache.set(editTools[0], { tools: editTools, partialEdge, changes });
+        }
+      }
     }
-    files = seen = last = null;
-    partial = false;
+    editTools = [];
+    last = null;
+    partialStart = false;
   }
   for (const group of groups) {
     if (group.kind === 'user') { finish(false); continue; }
     if (group.kind !== 'assistant') continue;
     last = group;
     for (const tool of group.children) {
-      if (!tool.editFiles?.length) continue;
-      files ??= new Map();
-      seen ??= new Set();
-      if (tool.call) {
-        if (seen.has(tool.call)) continue;
-        seen.add(tool.call);
-      }
-      for (const edit of tool.editFiles) {
-        const { path, oldPath, status, counts, open } = edit;
-        let file = files.get(oldPath || path);
-        if (oldPath && file) files.delete(oldPath);
-        if (!file) {
-          file = { path, oldPath, open, status, counts, edits: [edit] };
-        } else {
-          // Consecutive edits can overlap. Keep each patch and omit a net
-          // count unless the exact net difference is known.
-          file.path = path;
-          file.open = open;
-          if (oldPath) file.oldPath ||= oldPath;
-          file.status = status === 'D' ? 'D' : file.oldPath ? 'R' : file.status === 'A' ? 'A' : 'M';
-          file.counts = null;
-          file.edits.push(edit);
-        }
-        files.set(path, file);
-        partial ||= edit.truncated;
-      }
+      if (tool.editFiles?.length) editTools.push(tool);
     }
   }
   finish(later);
+  return cache;
 }

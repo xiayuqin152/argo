@@ -97,17 +97,31 @@ export function agentApprovalCard(hostID, item, valid) {
     const decision = stateOf(hostID).decisions.get(next.id) || {};
     if (decision.item && decision.item.status !== 'pending') next = decision.item;
     current = next;
-    body.dataset.status = next.status;
-    body.setAttribute('aria-busy', String(!!decision.busy));
-    status.textContent = decision.busy && next.status === 'pending'
+    if (body.dataset.status !== next.status) body.dataset.status = next.status;
+    const busyStr = String(!!decision.busy);
+    if (body.getAttribute?.('aria-busy') !== busyStr) body.setAttribute('aria-busy', busyStr);
+    const nextStatusText = decision.busy && next.status === 'pending'
       ? decision.reading ? '正在核实状态…' : '正在提交决定…'
       : decision.uncertain ? '状态待核实' : { pending: '待确认', approved: '已确认 · 执行中', executed: '已执行', rejected: '已拒绝', failed: '执行失败', expired: '已过期' }[next.status];
-    error.textContent = decision.error || (next.status === 'failed' ? next.error || next.result?.error || `HTTP ${next.httpStatus}` : '');
-    error.hidden = !error.textContent;
-    feedback.textContent = next.feedbackError || ''; feedback.hidden = !next.feedbackError;
-    accept.hidden = reject.hidden = next.status !== 'pending';
-    accept.disabled = reject.disabled = !!decision.busy || !!decision.uncertain || next.status !== 'pending';
-    verify.hidden = !decision.uncertain && next.status !== 'approved'; verify.disabled = !!decision.busy;
+    if (status.textContent !== nextStatusText) status.textContent = nextStatusText;
+    const nextErrorText = decision.error || (next.status === 'failed' ? next.error || next.result?.error || `HTTP ${next.httpStatus}` : '');
+    if (error.textContent !== nextErrorText) error.textContent = nextErrorText;
+    const errHidden = !nextErrorText;
+    if (error.hidden !== errHidden) error.hidden = errHidden;
+    const fbText = next.feedbackError || '';
+    if (feedback.textContent !== fbText) feedback.textContent = fbText;
+    const fbHidden = !fbText;
+    if (feedback.hidden !== fbHidden) feedback.hidden = fbHidden;
+    const actHidden = next.status !== 'pending';
+    if (accept.hidden !== actHidden) accept.hidden = actHidden;
+    if (reject.hidden !== actHidden) reject.hidden = actHidden;
+    const actDisabled = !!decision.busy || !!decision.uncertain || next.status !== 'pending';
+    if (accept.disabled !== actDisabled) accept.disabled = actDisabled;
+    if (reject.disabled !== actDisabled) reject.disabled = actDisabled;
+    const verHidden = !decision.uncertain && next.status !== 'approved';
+    if (verify.hidden !== verHidden) verify.hidden = verHidden;
+    const verDisabled = !!decision.busy;
+    if (verify.disabled !== verDisabled) verify.disabled = verDisabled;
   };
   body.updateApproval(item);
   return body;

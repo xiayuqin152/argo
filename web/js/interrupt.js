@@ -92,8 +92,13 @@ export function interruptChip(el, run, hostID = activeHostID()) {
   const key = run ? markKey(hostID, run) : '';
   const mark = run ? liveMark(marks.get(key), cardOf(run, hostID)) : null;
   if (!mark && run) marks.delete(key);
-  el.hidden = !mark;
-  if (!mark) { el.replaceChildren(); return; }
+  const nextHidden = !mark;
+  if (el.hidden !== nextHidden) el.hidden = nextHidden;
+  if (!mark) {
+    el._mark = null;
+    if (!el.childNodes || el.childNodes.length > 0) el.replaceChildren();
+    return;
+  }
   if (el._mark === mark) return; // same mark: keep focus on its buttons
   el._mark = mark;
   el.replaceChildren(h('span', '已打断 · '),

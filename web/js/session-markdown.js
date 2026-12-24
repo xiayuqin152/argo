@@ -36,7 +36,10 @@ function markdownImageNode(n, options) {
   const gallery = options?._gallery;
   const idx = Array.isArray(gallery) ? gallery.length : -1;
   if (Array.isArray(gallery)) gallery.push(info);
-  const img = h('img', { src: typeof mediaURL === 'function' ? mediaURL(url) : url, alt, loading: 'lazy', decoding: 'async' });
+  const knownDims = typeof resolved === 'object' && resolved && resolved.width > 0 && resolved.height > 0
+    ? { width: String(resolved.width), height: String(resolved.height) }
+    : {};
+  const img = h('img', { src: typeof mediaURL === 'function' ? mediaURL(url) : url, alt, loading: 'lazy', decoding: 'async', ...knownDims });
   const btn = h('button.chat-md-image', {
     type: 'button',
     title: name,
@@ -422,6 +425,10 @@ function inlineNodes(nodes, options) {
           && (typeof options?.checkProseSourceFile === 'function' || typeof options?.onProseSourceCandidate === 'function')) {
           const scanSlice = options.streaming && typeof settledPathScanText === 'function' ? settledPathScanText(txt) : txt;
           const cands = scanSlice ? findProsePathCandidates(scanSlice, options.source) : [];
+          if (scanSlice !== txt && typeof options._onHeldBackPath === 'function') {
+            const fullCands = findProsePathCandidates(txt, options.source);
+            if (fullCands.length > cands.length) options._onHeldBackPath();
+          }
           if (cands.length) {
             const outParts = [];
             let pendingRun = [];
@@ -571,7 +578,18 @@ export function renderMarkdown(text, options) {
   const renderOpts = typeof options?.imageURL === 'function'
     ? { ...options, _gallery: gallery }
     : options;
-  const inline = (nodes) => inlineNodes(nodes, renderOpts);
+  let blockHeldBackPath = false;
+  let activeInlineOpts = renderOpts;
+  const nonStreamingOpts = options?.streaming ? { ...renderOpts, streaming: false } : renderOpts;
+  const tailStreamingOpts = options?.streaming ? {
+    ...renderOpts,
+    streaming: true,
+    _onHeldBackPath: () => {
+      blockHeldBackPath = true;
+      if (options.streamingOut) options.streamingOut.heldBackPath = true;
+    },
+  } : renderOpts;
+  const inline = (nodes) => inlineNodes(nodes, activeInlineOpts);
   const cacheOut = Array.isArray(options?.cacheOut) ? options.cacheOut : null;
   const reuse = Array.isArray(options?.reuse) && options.reuse.length ? options.reuse : null;
   const parseOpts = {
@@ -640,7 +658,8 @@ export function renderMarkdown(text, options) {
       default: return h('p', ...inline(b.inline));
     }
   };
-  return parseMarkdown(text, parseOpts).map((b) => {
+  const blocks = parseMarkdown(text, parseOpts);
+  return blocks.map((b, bIdx) => {
     if (b.type === 'reused' && reuse) {
       const prev = reuse[b.index];
       if (prev) {
@@ -653,17 +672,20 @@ export function renderMarkdown(text, options) {
     const gStart = gallery ? gallery.length : 0;
     const blockPaths = cacheOut && typeof options?._setBlockPaths === 'function' ? [] : null;
     if (blockPaths) options._setBlockPaths(blockPaths);
+    blockHeldBackPath = false;
+    activeInlineOpts = options?.streaming && bIdx === blocks.length - 1 ? tailStreamingOpts : nonStreamingOpts;
     let node;
     try {
       node = renderBlock(b);
     } finally {
+      activeInlineOpts = renderOpts;
       if (blockPaths) options._setBlockPaths(null);
     }
     if (cacheOut) {
       cacheOut.push({
-        raw: b.raw,
+        raw: blockHeldBackPath ? null : b.raw,
         type: b.type,
-        sealedEnd: b.sealedEnd || 0,
+        sealedEnd: blockHeldBackPath ? 0 : (b.sealedEnd || 0),
         node,
         galleryItems: gallery && gallery.length > gStart ? gallery.slice(gStart) : null,
         inlinePaths: blockPaths && blockPaths.length ? blockPaths : null,

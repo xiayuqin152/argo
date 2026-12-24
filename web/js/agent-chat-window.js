@@ -35,6 +35,8 @@ function sameWindowValue(a, b) {
 // 400-step tool turns never evict surrounding user and assistant messages.
 const budget = CHAT_WINDOW * 3;
 const MAX_FOLDED_SPAN = CHAT_WINDOW * 12;
+const FOLDED_BUDGET = budget * 2;
+const FOLDED_MAX_SPAN = MAX_FOLDED_SPAN * 2;
 function walk(rows, edge, direction, remaining, foldedProcess = false, maxSteps = Infinity) {
   let steps = 0;
   while (direction < 0 ? edge > 0 : edge < rows.length) {
@@ -108,17 +110,18 @@ export class ChatWindow {
   }
   slide(dir, edge, opts = null) {
     const folded = Boolean(opts?.foldedProcess);
-    const maxSpan = folded ? MAX_FOLDED_SPAN : Infinity;
-    const halfSpan = folded ? Math.floor(MAX_FOLDED_SPAN / 2) : Infinity;
+    const winBudget = folded ? FOLDED_BUDGET : budget;
+    const maxSpan = folded ? FOLDED_MAX_SPAN : Infinity;
+    const halfSpan = folded ? Math.floor(FOLDED_MAX_SPAN / 2) : Infinity;
     if (dir === 'before') {
-      this.from = walk(this.items, edge, -1, budget / 2, folded, halfSpan);
-      this.to = walk(this.items, this.from, 1, budget, folded, maxSpan);
+      this.from = walk(this.items, edge, -1, winBudget / 2, folded, halfSpan);
+      this.to = walk(this.items, this.from, 1, winBudget, folded, maxSpan);
     } else {
-      this.to = walk(this.items, edge, 1, budget / 2, folded, halfSpan);
-      this.from = walk(this.items, this.to, -1, budget, folded, maxSpan);
+      this.to = walk(this.items, edge, 1, winBudget / 2, folded, halfSpan);
+      this.from = walk(this.items, this.to, -1, winBudget, folded, maxSpan);
     }
   }
-  merge(rows, dedupe, offsets) {
+  merge(rows, dedupe, offsets, preferIncomingOnEqual = false) {
     let applied = false;
     for (const [i, it] of rows.entries()) {
       const promptBase = userPromptBaseId(it);
@@ -130,23 +133,27 @@ export class ChatWindow {
       if (idx !== undefined) {
         const slot = idx - this.base;
         const prev = this.items[slot];
-        const prevBase = userPromptBaseId(prev);
-        this.items[slot] = sameWindowValue(prev, it) ? prev : it;
-        if (prevBase !== promptBase) {
-          if (prevBase) {
-            const oldSeen = this.userPromptBases.get(prevBase);
-            if (oldSeen) {
-              oldSeen.count--;
-              if (oldSeen.count <= 0) this.userPromptBases.delete(prevBase);
+        if (!sameWindowValue(prev, it)) {
+          const prevBase = userPromptBaseId(prev);
+          this.items[slot] = it;
+          if (prevBase !== promptBase) {
+            if (prevBase) {
+              const oldSeen = this.userPromptBases.get(prevBase);
+              if (oldSeen) {
+                oldSeen.count--;
+                if (oldSeen.count <= 0) this.userPromptBases.delete(prevBase);
+              }
+            }
+            if (promptBase) {
+              const seen = this.userPromptBases.get(promptBase);
+              if (seen) seen.count++;
+              else this.userPromptBases.set(promptBase, { offset: it.offset, count: 1 });
             }
           }
-          if (promptBase) {
-            const seen = this.userPromptBases.get(promptBase);
-            if (seen) seen.count++;
-            else this.userPromptBases.set(promptBase, { offset: it.offset, count: 1 });
-          }
+          applied = true;
+        } else if (preferIncomingOnEqual && prev !== it) {
+          this.items[slot] = it;
         }
-        applied = true;
       } else {
         this.byId.set(it.id, this.base + this.items.length);
         this.items.push(it);
@@ -163,9 +170,10 @@ export class ChatWindow {
   }
   read(page, dir, continuous = false, opts = null) {
     const folded = Boolean(opts?.foldedProcess);
-    const maxSpan = folded ? MAX_FOLDED_SPAN : Infinity;
     const tail = dir === 'tail';
     const fill = dir === 'fill';
+    const maxSpan = folded ? (tail ? FOLDED_MAX_SPAN : MAX_FOLDED_SPAN) : Infinity;
+    const winBudget = folded && tail ? FOLDED_BUDGET : budget;
     const prepend = fill || (continuous && dir === 'before');
     const append = continuous && dir === 'after';
     const previous = prepend && { items: this.items, offsets: this.slotOffsets, end: this.end, newer: this.newer };
@@ -184,7 +192,7 @@ export class ChatWindow {
     if (tail && !applied) return false;
     if (prepend) {
       edge = this.items.length;
-      this.merge(previous.items, true, previous.offsets);
+      this.merge(previous.items, true, previous.offsets, true);
       this.end = previous.end;
       this.newer = previous.newer;
     }
@@ -193,7 +201,7 @@ export class ChatWindow {
     } else {
       this.to = dir === 'after' ? Math.min(this.items.length, CHAT_WINDOW) : this.items.length;
       this.from = continuous && dir !== 'after'
-        ? walk(this.items, this.to, -1, budget, folded, maxSpan) : Math.max(0, this.to - CHAT_WINDOW);
+        ? walk(this.items, this.to, -1, winBudget, folded, maxSpan) : Math.max(0, this.to - CHAT_WINDOW);
     }
     // Evict only complete records at the far edge. The next request in the
     // opposite direction resumes at the first byte of the discarded record.

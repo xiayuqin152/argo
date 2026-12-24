@@ -264,6 +264,7 @@ export class ChatRail {
     this.jumpScrollTop = undefined;
     this.lastJumpScrollTop = undefined;
     this._ticksRev = 0;
+    this._railWidth = 0;
     this._markSig = '';
     this._markTurnsRef = null;
     this._markTurnsLen = -1;
@@ -432,8 +433,7 @@ export class ChatRail {
     this.visible = next;
     if (next) {
       if (!this.remoteLoaded) this.applyTurns(this.turnsFromChat(), false);
-      this.renderTicks();
-      this.updateCurrentFromScroll();
+      else this.syncTicksAndCurrent();
       if ((!this.remoteLoaded || this.turnsStale) && typeof this.chat.api?.terminalUserTurns === 'function') {
         this.clearLoadTimer();
         void this.loadTurns();
@@ -456,13 +456,19 @@ export class ChatRail {
       }
       this.close();
       this._excerptCache?.clear?.();
+      this._railWidth = 0;
       this.el.hidden = true;
       this.el.dataset.state = 'hidden';
     }
   }
 
   onResize() {
-    if (this.disposed || !this.visible) return;
+    if (this.disposed) return;
+    if (!this.visible) {
+      this._railWidth = 0;
+      return;
+    }
+    this._railWidth = this.el?.clientWidth || 0;
     this.updateMarkStyles();
     if (!this.preview.hidden) this.positionPreview();
   }
@@ -505,6 +511,7 @@ export class ChatRail {
     this.activeIndex = null;
     this.currentIndex = null;
     this.navIndex = null;
+    this._railWidth = 0;
     this._markSig = '';
     this._markTurnsRef = null;
     this._markTurnsLen = -1;
@@ -523,6 +530,17 @@ export class ChatRail {
 
   onItemsChanged(dir = '') {
     if (this.disposed) return;
+    if (this.jumping === 0 && (dir === 'latest' || dir === 'around')) {
+      this.navIndex = null;
+      if (this.jumpLock) {
+        this.jumpLock = false;
+        this.jumpScrollTop = undefined;
+        if (this.jumpUnlockFrame && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.jumpUnlockFrame);
+          this.jumpUnlockFrame = 0;
+        }
+      }
+    }
     const isHistory = dir === 'before' || dir === 'after' || dir === 'around'
       || this.chat.mode === 'history' || !!this.chat.windowPage?.later;
     if (!this.remoteLoaded) {
@@ -639,7 +657,14 @@ export class ChatRail {
     if (remote) this.remoteLoaded = true;
     const bounded = next.length > MAX_CHAT_TICKS ? next.slice(-MAX_CHAT_TICKS) : next;
     if (sameChatTurns(this.turns, bounded)) {
-      if (this.visible) this.renderTicks();
+      if (this.visible) {
+        const expectedState = this.turns.length ? 'available' : 'empty';
+        const domReady = this.el.dataset.state === expectedState
+          && this.el.hidden === !this.turns.length
+          && this.shown.length === this.turns.length
+          && this.track.children.length === this.turns.length;
+        if (!domReady) this.syncTicksAndCurrent();
+      }
       return;
     }
     const remap = (i) => {
@@ -654,10 +679,7 @@ export class ChatRail {
     this.currentIndex = remap(this.currentIndex);
     this.navIndex = remap(this.navIndex);
     this.turns = bounded;
-    if (this.visible) {
-      this.renderTicks();
-      this.updateCurrentFromScroll();
-    }
+    if (this.visible) this.syncTicksAndCurrent();
   }
 
   async loadTurns() {
@@ -740,7 +762,7 @@ export class ChatRail {
     const previewPos = this.activeIndex !== null ? this.shown.indexOf(this.activeIndex) : -1;
     const cur = currentPos >= 0 ? currentPos : null;
     const prev = previewPos >= 0 ? previewPos : null;
-    const railW = this.el.clientWidth || 0;
+    const railW = this._railWidth || (this.chat.el?.clientWidth > 0 && this.chat.el.clientWidth <= 560 ? 22 : 36);
     const maxPeak = railW > 0 && railW < 30 ? Math.max(12, railW - 4) : null;
     const sig = `${this._ticksRev}:${n}:${cur ?? ''}:${prev ?? ''}:${maxPeak ?? ''}`;
     if (!force && this._markSig === sig && this._markTurnsRef === this.turns && this._markTurnsLen === this.turns.length) return;
@@ -754,34 +776,68 @@ export class ChatRail {
       const bar = btn.children?.[0];
       if (!bar) continue;
       const mark = navRailMark(pos, n, cur, prev, { isArgo: turn?.by === 'argo', maxPeak });
-      const w = `${mark.width}px`;
-      const ht = `${mark.height}px`;
+      const sx = Number((mark.width / 16).toFixed(4));
+      const tf = `scaleX(${sx})`;
       const op = String(mark.opacity);
-      if (bar.style.width !== w) bar.style.width = w;
-      if (bar.style.height !== ht) bar.style.height = ht;
-      if (bar.style.opacity !== op) bar.style.opacity = op;
+      if (bar.style.transform !== tf) bar.style.transform = tf;
+      if (bar._barOpacity !== op) {
+        bar._barOpacity = op;
+        bar.style.setProperty?.('--bar-opacity', op);
+      }
       if (bar.dataset.navMark !== mark.state) bar.dataset.navMark = mark.state;
     }
   }
 
-  revealTick(index) {
-    if (index === null || index === undefined || index < 0) return;
+  computeRevealScrollTop(index) {
+    if (index === null || index === undefined || index < 0) return null;
     const track = this.track;
-    if (!track) return;
+    if (!track) return null;
     const viewH = track.clientHeight || 0;
     const scrollH = track.scrollHeight || 0;
-    if (!viewH || scrollH <= viewH + 1) return;
+    if (!viewH || scrollH <= viewH + 1) return null;
     const btn = this.tickEl(index);
-    const top = btn ? (btn.offsetTop || index * TICK_PITCH) : index * TICK_PITCH;
+    let top;
+    if (btn && Number.isFinite(btn.offsetTop) && (btn.offsetTop > 0 || (index === 0 && Number.isFinite(btn.offsetHeight) && btn.offsetHeight > 0))) {
+      if (btn.offsetParent === track) top = btn.offsetTop;
+      else if (btn.offsetParent && btn.offsetParent === track.offsetParent && Number.isFinite(track.offsetTop)) top = Math.max(0, btn.offsetTop - track.offsetTop);
+      else top = index * TICK_PITCH;
+    } else {
+      top = index * TICK_PITCH;
+    }
     const hPx = btn?.offsetHeight || TICK_PITCH;
     const bottom = top + hPx;
-    if (top < track.scrollTop) track.scrollTop = top;
-    else if (bottom > track.scrollTop + viewH) track.scrollTop = bottom - viewH;
+    const maxScroll = Math.max(0, scrollH - viewH);
+    const targetTop = index === 0 ? 0 : top;
+    const targetBottom = index === this.turns.length - 1 ? scrollH : bottom;
+    if (targetTop < track.scrollTop) return Math.max(0, targetTop);
+    if (targetBottom > track.scrollTop + viewH) return Math.min(maxScroll, targetBottom - viewH);
+    return null;
+  }
+
+  revealTick(index) {
+    const nextScrollTop = this.computeRevealScrollTop(index);
+    if (nextScrollTop !== null) this.track.scrollTop = nextScrollTop;
+  }
+
+  syncTicksAndCurrent() {
+    const res = this.resolveCurrentIndex();
+    if (res.resolved) this.currentIndex = res.index;
+    if (!this._railWidth && !this.el.hidden) this._railWidth = this.el?.clientWidth || 0;
+    this.renderTicks();
+    if (!this._railWidth && !this.el.hidden) {
+      this._railWidth = this.el?.clientWidth || 0;
+      if (this._railWidth && this.activeIndex !== null) this.updateMarkStyles();
+    }
+    if (res.resolved && this.currentIndex !== null
+      && !this.hovered && !this.drag && this.focusIndex === null && Date.now() >= this.wheelUntil) {
+      this.revealTick(this.currentIndex);
+    }
   }
 
   renderTicks() {
     if (this.disposed) return;
     if (!this.visible) {
+      this._railWidth = 0;
       this.el.hidden = true;
       this.el.dataset.state = 'hidden';
       this.shown = [];
@@ -791,6 +847,7 @@ export class ChatRail {
     if (!this.turns.length) {
       this.track.replaceChildren();
       this.close();
+      this._railWidth = 0;
       this.el.hidden = true;
       this.el.dataset.state = 'empty';
       setAttr(this.el, 'aria-label', '没有用户消息');
@@ -840,12 +897,12 @@ export class ChatRail {
         else this.track.append(node);
       }
     }
+    this._ticksRev++;
+    this.updateMarkStyles();
     this.el.hidden = false;
     setAttr(this.el, 'data-state', 'available');
     setAttr(this.el, 'tabindex', '0');
     setAttr(this.el, 'aria-label', `用户消息 ${this.turns.length} 条`);
-    this._ticksRev++;
-    this.updateMarkStyles();
     if (this.activeIndex !== null) this.renderPreview(this.activeIndex);
   }
 
@@ -854,6 +911,8 @@ export class ChatRail {
   setCurrentIndex(next) {
     if (next === this.currentIndex) return;
     const prev = this.currentIndex;
+    const shouldReveal = next !== null && !this.hovered && !this.drag && this.focusIndex === null && Date.now() >= this.wheelUntil;
+    const nextScrollTop = shouldReveal ? this.computeRevealScrollTop(next) : null;
     this.currentIndex = next;
     if (prev !== null) {
       const prevEl = this.tickEl(prev);
@@ -866,9 +925,7 @@ export class ChatRail {
       if (nextEl) setAttr(nextEl, 'aria-current', 'true');
     }
     this.updateMarkStyles();
-    if (next !== null && !this.hovered && !this.drag && this.focusIndex === null && Date.now() >= this.wheelUntil) {
-      this.revealTick(next);
-    }
+    if (nextScrollTop !== null) this.track.scrollTop = nextScrollTop;
   }
 
   _ensureTurnIndexes() {
@@ -914,14 +971,21 @@ export class ChatRail {
     return -1;
   }
 
-  updateCurrentFromScroll() {
+  resolveCurrentIndex() {
     if (this.disposed || !this.visible || !this.turns.length) {
-      this.setCurrentIndex(null);
-      return;
+      return { resolved: true, index: null };
+    }
+    if (this.jumping > 0 || this.jumpLock) {
+      return { resolved: false, index: this.currentIndex };
+    }
+    if (this.navIndex !== null && this.navIndex >= 0 && this.navIndex < this.turns.length) {
+      return { resolved: true, index: this.navIndex };
     }
     const list = this.chat.list;
     const scroller = this.chat.scroller;
-    if (!list || !scroller || typeof scroller.getBoundingClientRect !== 'function') return;
+    if (!list || !scroller || typeof scroller.getBoundingClientRect !== 'function') {
+      return { resolved: false, index: this.currentIndex };
+    }
     const kids = list.children;
     const userNodes = [];
     for (let i = 0; i < kids.length; i++) {
@@ -947,12 +1011,10 @@ export class ChatRail {
           }
         }
         if (bestIdx >= 0) {
-          this.setCurrentIndex(bestIdx);
-          return;
+          return { resolved: true, index: bestIdx };
         }
       }
-      this.setCurrentIndex(null);
-      return;
+      return { resolved: true, index: null };
     }
     const threshold = scroller.getBoundingClientRect().top + 48;
     const lastIdx = userNodes.length - 1;
@@ -960,7 +1022,20 @@ export class ChatRail {
     if (userNodes[lastIdx].getBoundingClientRect().top <= threshold) {
       best = userNodes[lastIdx];
     } else if (lastIdx === 0 || userNodes[0].getBoundingClientRect().top > threshold) {
-      best = userNodes[0];
+      const idx = this.findTurnIndexForNode(userNodes[0]);
+      let hasPrevTurn = false;
+      if (idx > 0) {
+        for (let i = 0; i < kids.length && kids[i] !== userNodes[0]; i++) {
+          if (kids[i].classList?.contains?.('chat-turn')) {
+            hasPrevTurn = true;
+            break;
+          }
+        }
+      }
+      return {
+        resolved: true,
+        index: hasPrevTurn ? idx - 1 : (idx >= 0 ? idx : null),
+      };
     } else {
       let lo = 0, hi = lastIdx - 1;
       while (lo < hi) {
@@ -971,7 +1046,12 @@ export class ChatRail {
       best = userNodes[lo];
     }
     const idx = this.findTurnIndexForNode(best);
-    this.setCurrentIndex(idx >= 0 ? idx : null);
+    return { resolved: true, index: idx >= 0 ? idx : null };
+  }
+
+  updateCurrentFromScroll() {
+    const res = this.resolveCurrentIndex();
+    if (res.resolved) this.setCurrentIndex(res.index);
   }
 
   // ---- Hover preview, answer excerpt & actions ----------------------------
@@ -1111,7 +1191,9 @@ export class ChatRail {
       }
     }
     if (!Number.isFinite(y)) {
-      y = (this.track.offsetTop || 0) + (btn.offsetTop || 0) - (this.track.scrollTop || 0) + (btn.offsetHeight || TICK_PITCH) / 2;
+      const btnTop = Number.isFinite(btn.offsetTop) ? btn.offsetTop : 0;
+      const trackTop = (btn.offsetParent && btn.offsetParent === this.track.offsetParent) ? 0 : (this.track.offsetTop || 0);
+      y = trackTop + btnTop - (this.track.scrollTop || 0) + (btn.offsetHeight || TICK_PITCH) / 2;
     }
     const maxW = Math.max(120, chatWidth - elLeft - elWidth - 14);
     const pw = Math.min(316, maxW);
@@ -1167,8 +1249,11 @@ export class ChatRail {
     if (requireGeometry && (!Number.isFinite(clientY) || rect.height === 400 && rect.top === 0 && clientY === 0)) return;
     const localY = Math.max(0, Math.min(rect.height - 1, clientY - rect.top));
     const scrollTop = this.track.scrollTop || 0;
-    const pitch = this.track.children[0]?.offsetHeight || TICK_PITCH;
-    const pos = Math.max(0, Math.min(this.shown.length - 1, Math.floor((localY + scrollTop) / pitch)));
+    const firstTick = this.track.children[0];
+    const pitch = firstTick?.offsetHeight || TICK_PITCH;
+    const padTop = firstTick?.offsetParent === this.track ? (firstTick.offsetTop || 0) : 0;
+    const contentY = Math.max(0, localY - padTop + scrollTop);
+    const pos = Math.max(0, Math.min(this.shown.length - 1, Math.floor(contentY / pitch)));
     const turnIdx = this.shown[pos];
     if (turnIdx !== undefined) this.hover(turnIdx, false);
   }

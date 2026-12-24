@@ -117,10 +117,14 @@ export function createChatStatusFloat(chat) {
     });
   }
 
+  let lastPaintKey = '';
   function paint() {
     const owner = computeOwnerMode(activeCount);
     const show = owner === 'float';
-    el.hidden = !show;
+    const key = show ? `${edge}\0${collapsed ? 1 : 0}\0${activeCount}\0${headline}` : 'hidden';
+    if (key === lastPaintKey) return;
+    lastPaintKey = key;
+    if (el.hidden !== !show) el.hidden = !show;
     if (!show) return;
     if (el.dataset) {
       el.dataset.edge = edge;

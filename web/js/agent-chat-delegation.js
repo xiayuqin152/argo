@@ -173,6 +173,7 @@ export class ChatDelegations {
     this.standalone = new Map();
     this.calls = [];
     this.activeCount = 0;
+    this.isLatest = null;
     this.unsubPanel = null;
     this.timing = false;
     this.off = bus.on('bgtasks', () => this.sync());
@@ -307,16 +308,19 @@ export class ChatDelegations {
     const chat = this.chat;
     if (!chat.canPoll() || !chat.renderedProjection) return;
     const changed = this.projection !== chat.renderedProjection;
-    const live = chat.mode === 'latest' && !chat.p.exited && chat.p.hostID === app.hostId && chat.p.ws === app.wsId;
+    const isLatest = chat.mode === 'latest';
+    const live = !chat.p.exited && chat.p.hostID === app.hostId && chat.p.ws === app.wsId;
     const run = live ? chat.p.agent?.run || '' : '';
     if (!live || card?.run !== chat.p.agent?.run || card?.ws && card.ws !== chat.p.ws) card = null;
     const tasks = run ? bgTasks(chat.p.ws) : null;
     const sameRoster = this.run === run && this.members === card?.members && this.tasks === tasks;
-    if (!changed && sameRoster) return;
+    const sameMode = this.isLatest === isLatest;
+    if (!changed && sameRoster && sameMode) return;
     if (!sameRoster) this.roster = sessionDelegates(card || (run ? { run } : null), tasks || []);
     this.run = run;
     this.members = card?.members;
     this.tasks = tasks;
+    this.isLatest = isLatest;
     if (changed) {
       this.projection = chat.renderedProjection;
       const slots = Array.from(chat.list.querySelectorAll('.delegate-slot'));
@@ -331,7 +335,9 @@ export class ChatDelegations {
       this.rows = rows;
     }
     const threads = this.rows.map(row => row.el.chatItem.children);
-    const projected = projectDelegations(threads.map(calls => calls.at(-1)), card, tasks || [], run);
+    const projected = isLatest
+      ? projectDelegations(threads.map(calls => calls.at(-1)), card, tasks || [], run)
+      : projectDelegations(threads.map(calls => calls.at(-1)), null, [], '');
     this.rows.forEach((row, i) => {
       const entry = projected[i], first = threads[i][0].delegate;
       if (threads[i].length > 1) {
@@ -340,8 +346,10 @@ export class ChatDelegations {
       }
       row.update(entry);
     });
-    const linked = new Set(projected.filter(row => row.id).map(row => row.task ? row.id : 'native:' + row.id));
-    const batches = delegateBatches(this.roster, linked, this.projection.groups);
+    const linked = isLatest
+      ? new Set(projected.filter(row => row.id).map(row => row.task ? row.id : 'native:' + row.id))
+      : new Set();
+    const batches = delegateBatches(this.roster, linked, isLatest ? this.projection.groups : []);
     const orderedGroups = [...this.calls];
     const groups = new Set(this.calls);
     for (const group of this.calls) group.additional = [];
@@ -372,7 +380,7 @@ export class ChatDelegations {
     for (const group of orderedGroups) {
       const rows = Array.from(group.roster.children, el => el.entry.row).concat(group.additional);
       const { active } = this.renderGroupSummary(group, rows);
-      if (live && active > 0) activeGroups.push(group);
+      if (live && active > 0 && (isLatest || (!group._homeSlot && !group._homeTurnId))) activeGroups.push(group);
       else this.placeHome(group);
       if (group.open) this.showExtra(group);
     }
@@ -465,7 +473,7 @@ export class ChatDelegations {
   }
   applyDockVisibility() {
     if (!this.activeCount) {
-      this.dock.hidden = true;
+      if (this.dock.hidden !== true) this.dock.hidden = true;
       return;
     }
     const rawPanel = app?.settings?.rightPanel;
@@ -474,7 +482,8 @@ export class ChatDelegations {
       : (this.chat?.p?.floating || this.chat?.navigation?.focusReading || !rawPanel || rawPanel === 'none')
         ? 'dock'
         : rawPanel === 'delegates' ? 'panel' : 'float';
-    this.dock.hidden = owner === 'panel' || (owner === 'float' && !!this.chat?.statusFloat);
+    const hide = owner === 'panel' || (owner === 'float' && !!this.chat?.statusFloat);
+    if (this.dock.hidden !== hide) this.dock.hidden = hide;
   }
   pause() {
     this.timing = false;
@@ -486,7 +495,7 @@ export class ChatDelegations {
     this.groups.clear();
     this.rows = [];
     this.roster = [];
-    this.members = this.tasks = this.run = null;
+    this.members = this.tasks = this.run = this.isLatest = null;
     for (const group of this.standalone.values()) group.remove();
     this.standalone.clear();
     for (const child of [...this.dock.children]) {

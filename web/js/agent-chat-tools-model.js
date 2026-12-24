@@ -627,10 +627,15 @@ export function projectChat(rows, previous, edges) {
   }
   // Keep only this window's native identities. A replacement with the same
   // ID still needs a fresh view, including when only its result changed.
-  const tools = new Map(), reads = new Map(), users = new Map(), userBlocks = new Map();
+  const tools = new Map(), reads = new Map(), readsByMember = new Map(), users = new Map(), userBlocks = new Map();
   const events = new Map(), eventBlocks = new Map();
   for (const group of previous?.groups || []) for (const child of group.children || []) {
-    if (child.kind === 'reads') reads.set(child.children[0], child);
+    if (child.kind === 'reads') {
+      reads.set(child.children[0], child);
+      for (const sub of child.children || []) {
+        if (sub?.id && !readsByMember.has(sub.id)) readsByMember.set(sub.id, child.id);
+      }
+    }
   }
   const groups = []; let group, lastReply, dispatches;
   // A compact or command event splits assistant blocks, not the user's
@@ -866,15 +871,61 @@ export function projectChat(rows, previous, edges) {
     } else group.children.push(item);
   }
   finishReply();
+  const claimedReads = new Set();
+  const resolvedReads = new Set();
   for (const group of groups) for (const [index, child] of (group.children || []).entries()) {
     if (child.kind !== 'reads') continue;
     const before = reads.get(child.children[0]);
-    if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
+    if (before && !claimedReads.has(before.id) && before.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) {
+      group.children[index] = before;
+      resolvedReads.add(before);
+      claimedReads.add(before.id);
+    }
   }
-  annotateTurnChanges(groups, edges);
+  if (readsByMember.size || claimedReads.size) {
+    for (const group of groups) for (const child of group.children || []) {
+      if (child.kind !== 'reads' || resolvedReads.has(child)) continue;
+      if (!claimedReads.has(child.id) && (child.children || []).some((sub) => sub?.id && readsByMember.get(sub.id) === child.id)) {
+        resolvedReads.add(child);
+        claimedReads.add(child.id);
+      }
+    }
+    for (const group of groups) for (const child of group.children || []) {
+      if (child.kind !== 'reads' || resolvedReads.has(child)) continue;
+      let assigned = false;
+      for (const sub of child.children || []) {
+        const prevId = sub?.id ? readsByMember.get(sub.id) : '';
+        if (prevId && !claimedReads.has(prevId)) {
+          child.id = prevId;
+          assigned = true;
+          break;
+        }
+      }
+      if (!assigned && claimedReads.has(child.id)) {
+        let fallback = '';
+        for (const sub of child.children || []) {
+          const candidate = sub?.id ? `reads:${sub.id}` : '';
+          if (candidate && !claimedReads.has(candidate)) {
+            fallback = candidate;
+            break;
+          }
+        }
+        if (fallback) {
+          child.id = fallback;
+        } else {
+          const base = child.id;
+          let suffix = 2;
+          while (claimedReads.has(`${base}#${suffix}`)) suffix++;
+          child.id = `${base}#${suffix}`;
+        }
+      }
+      claimedReads.add(child.id);
+    }
+  }
+  const changes = annotateTurnChanges(groups, edges, previous?.changes);
   let orphans = 0;
   for (const id of results.keys()) if (!calls.has(id)) orphans++;
-  return { groups, tools, users, userBlocks, events, eventBlocks, orphans };
+  return { groups, tools, users, userBlocks, events, eventBlocks, changes, orphans };
 }
 
 export function readRunLabel(items) {

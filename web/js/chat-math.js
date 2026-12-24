@@ -24,6 +24,33 @@ export function setKatexForTesting(katexInstance) {
   mathCache.clear();
 }
 
+function preloadCoreKatexFonts() {
+  if (typeof document === 'undefined' || typeof document.fonts?.load !== 'function') {
+    return Promise.resolve();
+  }
+  const faces = [
+    '1em KaTeX_Main',
+    'italic 1em KaTeX_Math',
+    '1em KaTeX_Size1',
+    '1em KaTeX_Size2',
+  ];
+  const loads = Promise.allSettled(faces.map((f) => {
+    try { return document.fonts.load(f); } catch { return Promise.resolve(); }
+  }));
+  if (typeof setTimeout !== 'function') return loads.then(() => {});
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer && typeof clearTimeout === 'function') clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, 400);
+    loads.then(finish, finish);
+  });
+}
+
 function ensureKatexStylesheetLoaded() {
   if (typeof document === 'undefined' || !document.head || typeof ensureStylesheet !== 'function' || typeof asset !== 'function') {
     return Promise.resolve();
@@ -32,17 +59,17 @@ function ensureKatexStylesheetLoaded() {
   if (existing?.dataset?.failed === 'true') existing.remove?.();
   const link = ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
   if (!link || link.sheet || link.dataset?.loaded === 'true' || link.dataset?.failed === 'true' || link.isConnected === false) {
-    return Promise.resolve();
+    return preloadCoreKatexFonts();
   }
   const isRealLink = typeof HTMLLinkElement === 'function' && link instanceof HTMLLinkElement;
-  if (!isRealLink || typeof link.addEventListener !== 'function') return Promise.resolve();
+  if (!isRealLink || typeof link.addEventListener !== 'function') return preloadCoreKatexFonts();
   if (!link._katexWait) {
     link._katexWait = new Promise((resolve) => {
       let timer = 0;
       const onLoad = () => {
         if (link.dataset) link.dataset.loaded = 'true';
         cleanup();
-        resolve();
+        preloadCoreKatexFonts().then(resolve, resolve);
       };
       const onError = () => {
         if (link.dataset) link.dataset.failed = 'true';
@@ -185,7 +212,7 @@ function handleMathClipboardCopy(e, wrapper, rawTex, display) {
   }
 }
 
-function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock = null, strict = false } = {}) {
+function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock = null, strict = false, onReplace = null } = {}) {
   if (typeof document !== 'undefined' && document.head && typeof ensureStylesheet === 'function' && typeof asset === 'function') {
     ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
   }
@@ -209,6 +236,7 @@ function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock 
       const mdRoot = wrapper.closest?.('.file-markdown');
       if (mdRoot?.dataset) mdRoot.dataset.mathFallbackReplaced = 'true';
       wrapper.replaceWith(replacement);
+      if (typeof onReplace === 'function') onReplace(wrapper, replacement);
       return true;
     }
   }
@@ -216,6 +244,77 @@ function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock 
   if (compiled.error) wrapper.title = `公式语法提示：${compiled.error}`;
   slot.replaceChildren(h('code.sv-math-fallback', rawTex));
   return true;
+}
+
+function pickVisibleScrollerAnchor(scroller) {
+  if (!scroller || typeof scroller.getBoundingClientRect !== 'function') return { anchor: null, anchorTop: 0 };
+  const sTop = scroller.getBoundingClientRect().top;
+  const candidates = scroller.querySelectorAll?.('.sv-msg, .chat-process') || [];
+  let target = null;
+  let targetRect = null;
+  for (const c of candidates) {
+    if (typeof c.getBoundingClientRect !== 'function') continue;
+    const r = c.getBoundingClientRect();
+    if (r.bottom > sTop + 4) {
+      target = c;
+      targetRect = r;
+      break;
+    }
+  }
+  if (!target) return { anchor: null, anchorTop: 0 };
+  if (targetRect.top < sTop && target.open && (target._procBody || target.classList?.contains?.('chat-process'))) {
+    const procBody = target._procBody || target.querySelector?.('.chat-process-body');
+    for (const step of procBody?.children || []) {
+      if (typeof step.getBoundingClientRect !== 'function') continue;
+      const sr = step.getBoundingClientRect();
+      if (sr.bottom > sTop + 4) {
+        target = step;
+        targetRect = sr;
+        break;
+      }
+    }
+  }
+  if (targetRect.top < sTop && (target._msgBody || target.classList?.contains?.('sv-msg'))) {
+    const body = target._msgBody || target.querySelector?.('.sv-text');
+    const bodyParent = body?.parentElement || body?.parentNode;
+    const promptClip = bodyParent?.classList?.contains?.('chat-prompt-clip') ? bodyParent : null;
+    const promptBtn = promptClip
+      ? (promptClip.nextElementSibling || target.querySelector?.('.chat-prompt-more'))
+      : null;
+    const promptFoldEnabled = typeof document === 'undefined' || document.documentElement?.dataset?.chatFoldPrompts !== 'false';
+    const bodyClipped = Boolean(
+      target.classList?.contains?.('folded')
+      || (promptFoldEnabled && promptBtn && !promptBtn.hidden && promptBtn.getAttribute?.('aria-expanded') === 'false')
+    );
+    if (bodyClipped) {
+      const clipEl = promptClip || body;
+      const clipBottom = typeof clipEl?.getBoundingClientRect === 'function' ? clipEl.getBoundingClientRect().bottom : targetRect.bottom;
+      if (clipBottom > sTop + 4) {
+        return { anchor: target, anchorTop: targetRect.top };
+      }
+    } else {
+      for (const child of body?.children || []) {
+        if (typeof child.getBoundingClientRect !== 'function') continue;
+        const cr = child.getBoundingClientRect();
+        if (cr.bottom > sTop + 4 && cr.top < targetRect.bottom) {
+          return { anchor: child, anchorTop: cr.top };
+        }
+      }
+    }
+    const extras = [
+      target._msgImagesBar || target.querySelector?.('.chat-message-images'),
+      bodyClipped ? (promptBtn || target.querySelector?.('.sv-unfold')) : null,
+      target._msgActions || target.querySelector?.('.chat-message-actions'),
+    ];
+    for (const ex of extras) {
+      if (!ex || ex.hidden || typeof ex.getBoundingClientRect !== 'function') continue;
+      const er = ex.getBoundingClientRect();
+      if (er.bottom > sTop + 4) {
+        return { anchor: ex, anchorTop: er.top };
+      }
+    }
+  }
+  return { anchor: target, anchorTop: targetRect.top };
 }
 
 function flushPendingHydrations() {
@@ -234,40 +333,83 @@ function flushPendingHydrations() {
       const st = scroller.scrollTop || 0;
       const ch = scroller.clientHeight || 0;
       const stuck = ch > 0 && sh - st - ch <= 32;
-      let anchor = null;
-      let anchorTop = 0;
-      if (!stuck && typeof scroller.getBoundingClientRect === 'function') {
-        const sTop = scroller.getBoundingClientRect().top;
-        const candidates = scroller.querySelectorAll?.('.sv-msg, .chat-process') || [];
-        for (const c of candidates) {
-          if (typeof c.getBoundingClientRect !== 'function') continue;
-          const r = c.getBoundingClientRect();
-          if (r.bottom > sTop + 4) {
-            anchor = c;
-            anchorTop = r.top;
-            break;
-          }
-        }
-      }
+      const { anchor, anchorTop } = !stuck ? pickVisibleScrollerAnchor(scroller) : { anchor: null, anchorTop: 0 };
       scrollerStates.set(scroller, { stuck, anchor, anchorTop, settleTarget: wrap.closest?.('.chat-list') || wrap });
     }
   }
 
+  const onReplace = (oldEl, newEl) => {
+    for (const st of scrollerStates.values()) {
+      if (st.anchor === oldEl) st.anchor = newEl;
+      if (st.settleTarget === oldEl) st.settleTarget = newEl;
+    }
+  };
   for (let i = 0; i < batch.length; i++) {
     const { slot, wrapper, rawTex, display, fallbackAsCodeBlock, strict } = batch[i];
     if (!wrapper?.isConnected) continue;
-    populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock, strict });
+    populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock, strict, onReplace });
   }
 
   for (const [scroller, st] of scrollerStates) {
     if (!scroller.isConnected) continue;
+    const target = (st.settleTarget?.isConnected && st.settleTarget) || scroller.querySelector?.('.chat-list') || scroller;
     if (!st.stuck && st.anchor?.isConnected && typeof st.anchor.getBoundingClientRect === 'function') {
       const delta = st.anchor.getBoundingClientRect().top - st.anchorTop;
       if (delta) scroller.scrollTop += delta;
+      if (typeof CustomEvent === 'function' && typeof target?.dispatchEvent === 'function') {
+        target.dispatchEvent(new CustomEvent('chat-layout-settle', { bubbles: true }));
+      }
+    } else if (!st.stuck && typeof CustomEvent === 'function' && typeof target?.dispatchEvent === 'function') {
+      target.dispatchEvent(new CustomEvent('chat-layout-settle', { bubbles: true }));
     } else if (st.stuck && typeof CustomEvent === 'function') {
-      const target = (st.settleTarget?.isConnected && st.settleTarget) || scroller.querySelector?.('.chat-list') || scroller;
-      if (typeof target.dispatchEvent === 'function') {
+      if (typeof target?.dispatchEvent === 'function') {
         target.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
+      }
+    }
+  }
+
+  if (typeof document !== 'undefined' && document.fonts?.status === 'loading' && typeof document.fonts.ready?.then === 'function') {
+    for (const [scroller, st] of scrollerStates) {
+      if (!scroller.isConnected) continue;
+      if (st.stuck) {
+        document.fonts.ready.then(() => {
+          if (!scroller.isConnected || typeof CustomEvent !== 'function') return;
+          const target = (st.settleTarget?.isConnected && st.settleTarget) || scroller.querySelector?.('.chat-list') || scroller;
+          target?.dispatchEvent?.(new CustomEvent('chat-image-settle', { bubbles: true }));
+        }, () => {});
+      } else {
+        if (!((scroller.clientHeight || 0) > 0)) continue;
+        const { anchor: postAnchor, anchorTop: postAnchorTop } = pickVisibleScrollerAnchor(scroller);
+        if (!postAnchor) continue;
+        const postSR = scroller.getBoundingClientRect();
+        const postOffset0 = postAnchorTop - postSR?.top;
+        if (!Number.isFinite(postOffset0)) continue;
+        const scrollTop0 = scroller.scrollTop;
+        let userScrolled = false;
+        const onScroll = () => {
+          if (scroller.scrollTop !== scrollTop0) {
+            userScrolled = true;
+            scroller.removeEventListener?.('scroll', onScroll);
+          }
+        };
+        scroller.addEventListener?.('scroll', onScroll, { passive: true });
+        document.fonts.ready.then(() => {
+          scroller.removeEventListener?.('scroll', onScroll);
+          if (!scroller.isConnected || !((scroller.clientHeight || 0) > 0) || userScrolled || scroller.scrollTop !== scrollTop0 || !postAnchor.isConnected) return;
+          if (typeof postAnchor.getClientRects === 'function' && postAnchor.getClientRects().length === 0) return;
+          const curSR = scroller.getBoundingClientRect();
+          const curAR = postAnchor.getBoundingClientRect();
+          if (!Number.isFinite(curSR?.top) || !Number.isFinite(curAR?.top)) return;
+          if (curAR.width === 0 && curAR.height === 0) return;
+          const delta = (curAR.top - curSR.top) - postOffset0;
+          if (Math.abs(delta) > 0.5) scroller.scrollTop = Math.max(0, (scroller.scrollTop || 0) + delta);
+          if (typeof CustomEvent === 'function') {
+            const target = (st.settleTarget?.isConnected && st.settleTarget) || scroller.querySelector?.('.chat-list') || scroller;
+            target?.dispatchEvent?.(new CustomEvent('chat-layout-settle', { bubbles: true }));
+          }
+        }, () => {
+          scroller.removeEventListener?.('scroll', onScroll);
+        });
       }
     }
   }

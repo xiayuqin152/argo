@@ -1132,13 +1132,13 @@ test('Persona NavRail upgrade: navRailMark Gaussian wave, clean titles, 3-tier a
   assert.equal(rail.preview.querySelector('.chat-rail-card-title').textContent, '修复图片缩略图');
   assert.equal(rail.preview.querySelector('.chat-rail-card-excerpt').textContent, '已修复 更新了 agent-chat.css 里的 specificity 规则。');
 
-  // Gaussian bell-curve inline styles applied to .bar elements (current+hovered = 28px).
+  // Gaussian bell-curve GPU scaleX styles applied to .bar elements (current+hovered = 28px -> scaleX(1.75)).
   const bars = [...rail.track.querySelectorAll('.agent-rail-tick .bar')];
-  assert.equal(bars[2].style.width, '28px');
-  assert.equal(bars[2].style.height, '2.5px');
+  const barScaleX = (el) => parseFloat(el.style.transform.match(/scaleX\(([^)]+)\)/)[1]);
+  assert.equal(bars[2].style.transform, 'scaleX(1.75)');
   assert.equal(bars[2].dataset.navMark, 'preview');
-  assert.equal(bars[1].style.width, bars[3].style.width);
-  assert.ok(parseFloat(bars[1].style.width) > parseFloat(bars[0].style.width));
+  assert.equal(bars[1].style.transform, bars[3].style.transform);
+  assert.ok(barScaleX(bars[1]) > barScaleX(bars[0]));
 
   // Tier 2: off-page turn falls back to server turn.answer.
   rail.hover(0, false);
@@ -1165,11 +1165,11 @@ test('Persona NavRail upgrade: navRailMark Gaussian wave, clean titles, 3-tier a
   rail.preview.querySelector('.chat-rail-card').click();
   assert.deepEqual(jumped, [2], 'clicking card surface jumps to that turn');
 
-  // Closing preview resets bars back to idle (7px) and current (16px).
+  // Closing preview resets bars back to idle (7px -> scaleX(0.4375)) and current (16px -> scaleX(1)).
   rail.close();
-  assert.equal(bars[2].style.width, '16px');
+  assert.equal(bars[2].style.transform, 'scaleX(1)');
   assert.equal(bars[2].dataset.navMark, 'current');
-  assert.equal(bars[0].style.width, '7px');
+  assert.equal(bars[0].style.transform, 'scaleX(0.4375)');
   assert.equal(bars[0].dataset.navMark, 'idle');
 
   // Pointer drag-scrubbing scrubs across ticks on pointermove and activates once on pointerup.

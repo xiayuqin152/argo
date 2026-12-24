@@ -28,6 +28,7 @@ export function createSourceLinkProber({
   container = () => null,
   root = () => null,
   extraContains = null,
+  aroundMutate = null,
 } = {}) {
   const cache = new Map(); // key -> { verdict: boolean, matchedPath: string, exp: number }
   const pendingByKey = new Map(); // key -> { file, codeTargets: [], proseTargets: [] }
@@ -37,6 +38,25 @@ export function createSourceLinkProber({
   let inflight = false;
   let disposed = false;
   let epoch = 0;
+  let mutateDepth = 0;
+  let pendingBatch = null;
+
+  const withMutate = (fn) => {
+    if (pendingBatch) {
+      pendingBatch.push(fn);
+      return;
+    }
+    if (mutateDepth > 0 || typeof aroundMutate !== 'function') {
+      fn();
+      return;
+    }
+    mutateDepth++;
+    try {
+      aroundMutate(fn);
+    } finally {
+      mutateDepth--;
+    }
+  };
 
   const canProbe = () => {
     if (disposed || typeof probeLocalPaths !== 'function') return false;
@@ -98,15 +118,31 @@ export function createSourceLinkProber({
     if (observer || typeof IntersectionObserver !== 'function') return observer;
     observer = new IntersectionObserver((entries) => {
       if (disposed) return;
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const el = entry.target;
-        observer?.unobserve?.(el);
-        const callbacks = observedMeta.get(el);
-        if (callbacks) {
-          observedMeta.delete(el);
-          for (const cb of callbacks) cb();
+      const callEpoch = epoch;
+      const batch = [];
+      const prevBatch = pendingBatch;
+      pendingBatch = batch;
+      try {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          observer?.unobserve?.(el);
+          const callbacks = observedMeta.get(el);
+          if (callbacks) {
+            observedMeta.delete(el);
+            for (const cb of callbacks) cb();
+          }
         }
+      } finally {
+        pendingBatch = prevBatch;
+      }
+      if (batch.length && !disposed && callEpoch === epoch) {
+        withMutate(() => {
+          for (const op of batch) {
+            if (disposed || callEpoch !== epoch) break;
+            op();
+          }
+        });
       }
     }, { root: root() || null, rootMargin: '300px 0px' });
     return observer;
@@ -165,8 +201,13 @@ export function createSourceLinkProber({
     if (!key) return;
     const hit = getCached(key);
     if (hit !== undefined) {
-      if (hit.verdict) {
-        actions?.promoteToLink?.(hit.matchedPath ? { ...file, path: hit.matchedPath } : file);
+      if (hit.verdict && isAttached(codeEl)) {
+        const apply = () => {
+          if (!disposed && isAttached(codeEl)) {
+            actions?.promoteToLink?.(hit.matchedPath ? { ...file, path: hit.matchedPath } : file);
+          }
+        };
+        withMutate(apply);
       }
       return;
     }
@@ -224,12 +265,13 @@ export function createSourceLinkProber({
     });
 
     if (group.remaining === 0) {
-      if (group.verified.size > 0) {
-        queueMicrotask(() => {
+      if (group.verified.size > 0 && !disposed && textNode.parentNode && isAttached(textNode.parentNode)) {
+        const apply = () => {
           if (!disposed && textNode.parentNode && isAttached(textNode.parentNode)) {
             upgradeFn(group.verified);
           }
-        });
+        };
+        withMutate(apply);
       }
     } else {
       scheduleFlush();
@@ -250,27 +292,30 @@ export function createSourceLinkProber({
       const results = await probeLocalPaths(entries.map(([, b]) => b.file));
       if (disposed || !Array.isArray(results)) return;
       const now = Date.now();
-      for (let i = 0; i < entries.length; i++) {
-        const [key, bucket] = entries[i];
-        const r = results[i];
-        if (!r) continue;
-        if (r.matchedPath) {
-          putCached(key, { verdict: true, matchedPath: r.matchedPath, exp: now + HIT_TTL_MS });
-          for (const t of bucket.codeTargets) {
-            if (isAttached(t.codeEl)) {
-              t.actions?.promoteToLink?.({ ...t.file, path: r.matchedPath });
+      const applyBatch = () => {
+        for (let i = 0; i < entries.length; i++) {
+          const [key, bucket] = entries[i];
+          const r = results[i];
+          if (!r) continue;
+          if (r.matchedPath) {
+            putCached(key, { verdict: true, matchedPath: r.matchedPath, exp: now + HIT_TTL_MS });
+            for (const t of bucket.codeTargets) {
+              if (isAttached(t.codeEl)) {
+                t.actions?.promoteToLink?.({ ...t.file, path: r.matchedPath });
+              }
             }
+            for (const pt of bucket.proseTargets) pt.onResult(r.matchedPath);
+          } else {
+            // Only cache definitive misses (`{ demote: true }`); `{ unknown: true }`
+            // means the file's workspace/host was inactive or transient and must stay uncached.
+            if (r.demote === true) {
+              putCached(key, { verdict: false, matchedPath: '', exp: now + MISS_TTL_MS });
+            }
+            for (const pt of bucket.proseTargets) pt.onResult('');
           }
-          for (const pt of bucket.proseTargets) pt.onResult(r.matchedPath);
-        } else {
-          // Only cache definitive misses (`{ demote: true }`); `{ unknown: true }`
-          // means the file's workspace/host was inactive or transient and must stay uncached.
-          if (r.demote === true) {
-            putCached(key, { verdict: false, matchedPath: '', exp: now + MISS_TTL_MS });
-          }
-          for (const pt of bucket.proseTargets) pt.onResult('');
         }
-      }
+      };
+      withMutate(applyBatch);
     } finally {
       inflight = false;
       if (!disposed && pendingByKey.size) scheduleFlush();

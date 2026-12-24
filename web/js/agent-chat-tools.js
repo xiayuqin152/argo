@@ -257,12 +257,18 @@ function buildToolImages(it, pane, opts) {
         openImage?.(item.file, { images: toolGallery, index: item.index });
       },
     }, img);
+    const notifySettle = () => {
+      if (typeof CustomEvent === 'function' && typeof btn.dispatchEvent === 'function') {
+        btn.dispatchEvent(new CustomEvent('chat-image-settle', { bubbles: true }));
+      }
+    };
     const onFail = () => {
       btn.classList.add('chat-image-failed');
       btn.title = '图片无法读取或已过期';
       btn.replaceChildren(h('span.chat-image-failed-label', '图片无法读取或已过期'));
+      notifySettle();
     };
-    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail);
+    if (typeof retryImageWithMediaKey === 'function') retryImageWithMediaKey(img, entry.url, onFail, notifySettle);
     else img.addEventListener('error', onFail, { once: true });
     return btn;
   });

@@ -1394,29 +1394,29 @@ button.agent-background-state { background: transparent; cursor: pointer; }
    WebKit's pane size container isolates the rail's z-index. Lift the terminal
    body above the column sash while keeping internal split handles above panes. */
 .term-body.has-agent-rail { z-index: 6; }
-.agent-rail { position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+.agent-rail:not(.chat-rail) { position: absolute; left: 0; top: 50%; transform: translateY(-50%);
   width: 4px; padding: 8px 0; box-sizing: border-box; z-index: 6; pointer-events: none;
   display: flex; flex-direction: column; align-items: flex-start; outline: none; }
-.agent-rail[hidden] { display: none; }
-.agent-rail:focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; border-radius: var(--radius-xs); }
-.agent-rail .agent-rail-tick { position: relative; flex: none; width: 4px; height: 12px; margin: 0; padding: 0;
+.agent-rail:not(.chat-rail)[hidden] { display: none; }
+.agent-rail:not(.chat-rail):focus-visible { outline: var(--ring-w) solid var(--ring); outline-offset: -2px; border-radius: var(--radius-xs); }
+.agent-rail:not(.chat-rail) .agent-rail-tick { position: relative; flex: none; width: 4px; height: 12px; margin: 0; padding: 0;
   border: 0; background: transparent; display: flex; align-items: center;
   pointer-events: auto; cursor: pointer; }
-.agent-rail .agent-rail-tick .bar { display: block; flex: none; width: 2px; height: 3px; margin-left: 0; border-radius: 1px;
+.agent-rail:not(.chat-rail) .agent-rail-tick .bar { display: block; flex: none; width: 2px; height: 3px; margin-left: 0; border-radius: 1px;
   background: color-mix(in srgb, var(--foreground) 38%, transparent);
   transition: width .12s var(--ease, ease), height .12s var(--ease, ease), background-color .12s var(--ease, ease); }
-.agent-rail .agent-rail-tick.noloc .bar { width: 2px; background: color-mix(in srgb, var(--foreground) 22%, transparent); }
-.agent-rail .agent-rail-tick:hover .bar, .agent-rail .agent-rail-tick.on .bar {
+.agent-rail:not(.chat-rail) .agent-rail-tick.noloc .bar { width: 2px; background: color-mix(in srgb, var(--foreground) 22%, transparent); }
+.agent-rail:not(.chat-rail) .agent-rail-tick:hover .bar, .agent-rail:not(.chat-rail) .agent-rail-tick.on .bar {
   width: 4px; height: 5px; background: color-mix(in srgb, var(--foreground) 92%, transparent); }
-.agent-rail .agent-rail-tick.noloc:hover .bar, .agent-rail .agent-rail-tick.noloc.on .bar {
+.agent-rail:not(.chat-rail) .agent-rail-tick.noloc:hover .bar, .agent-rail:not(.chat-rail) .agent-rail-tick.noloc.on .bar {
   background: color-mix(in srgb, var(--foreground) 55%, transparent); }
 /* FT50-01: a 「继续」 Argo typed is a short grey tick, never a user mark. */
-.agent-rail .agent-rail-tick.argo .bar { width: 1px; background: color-mix(in srgb, var(--muted-foreground) 45%, transparent); }
-.agent-rail .agent-rail-tick.argo:hover .bar, .agent-rail .agent-rail-tick.argo.on .bar { width: 3px; background: var(--muted-foreground); }
+.agent-rail:not(.chat-rail) .agent-rail-tick.argo .bar { width: 1px; background: color-mix(in srgb, var(--muted-foreground) 45%, transparent); }
+.agent-rail:not(.chat-rail) .agent-rail-tick.argo:hover .bar, .agent-rail:not(.chat-rail) .agent-rail-tick.argo.on .bar { width: 3px; background: var(--muted-foreground); }
 .argo-tag { display: inline-block; padding: 0 4px; border: 1px solid var(--border); border-radius: var(--radius-xs);
   font-size: var(--fs-xs); line-height: 15px; color: var(--muted-foreground); white-space: nowrap; }
-.agent-rail .agent-rail-tick:focus-visible { outline: none; }
-.agent-rail .agent-rail-tick:focus-visible .bar { box-shadow: 0 0 0 2px var(--pane), 0 0 0 4px var(--ring); }
+.agent-rail:not(.chat-rail) .agent-rail-tick:focus-visible { outline: none; }
+.agent-rail:not(.chat-rail) .agent-rail-tick:focus-visible .bar { box-shadow: 0 0 0 2px var(--pane), 0 0 0 4px var(--ring); }
 .agent-rail-preview { position: absolute; left: 10px; z-index: 6; box-sizing: border-box;
   background: var(--popover); border: 1px solid var(--border); border-radius: var(--radius-md);
   box-shadow: var(--shadow-floating); padding: 6px 8px; color: var(--foreground);
@@ -1436,7 +1436,7 @@ button.agent-background-state { background: transparent; cursor: pointer; }
   background: color-mix(in srgb, var(--mark-prompt) 46%, transparent);
   box-shadow: inset 3px 0 0 var(--mark-prompt);
 }
-@media (prefers-reduced-motion: reduce) { .agent-rail .agent-rail-tick .bar { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .agent-rail:not(.chat-rail) .agent-rail-tick .bar { transition: none; } }
 /* FT66-02: a dropped ssh session, on top of the terminal (no reflow of its rows). */
 .pane-ssh-drop { position: absolute; top: calc(var(--pane-head-h) + 6px); left: 6px; z-index: 3; display: flex; align-items: center; gap: 4px; max-width: calc(100% - 12px);
   padding: 3px 4px 3px 8px; border: 1px solid color-mix(in srgb, var(--status-warn) 45%, var(--border)); border-radius: var(--radius-md);

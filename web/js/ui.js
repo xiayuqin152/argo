@@ -1023,7 +1023,10 @@ export function ctxMeter() {
   return h('span.ctx-meter', { 'aria-hidden': 'true', hidden: true }, h('i'));
 }
 export function paintCtxMeter(el, percent, level) {
-  el.hidden = percent === null;
-  el.firstChild.style.width = `${percent ?? 0}%`;
-  el.dataset.level = level || '';
+  const hidden = percent === null;
+  if (el.hidden !== hidden) el.hidden = hidden;
+  const width = `${percent ?? 0}%`;
+  if (el.firstChild.style.width !== width) el.firstChild.style.width = width;
+  const nextLevel = level || '';
+  if (el.dataset.level !== nextLevel) el.dataset.level = nextLevel;
 }
