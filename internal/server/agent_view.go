@@ -137,6 +137,8 @@ type askView struct {
 	Options    []string `json:"options"`
 	// OptionNotes follows Options: the description under each option.
 	OptionNotes []string `json:"optionNotes,omitempty"`
+	// OptionPreviews follows Options: the multi-line preview for each option.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	Multi       bool     `json:"multi,omitempty"` // multiSelect: answered in the terminal
 	Risk        string   `json:"risk,omitempty"`  // "external" or "destructive" (FT4-01)
 	Plan        string   `json:"plan,omitempty"`  // ExitPlanMode call id: GET /api/agents/{run}/plan?id= (FT76-01)
@@ -1276,7 +1278,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		if a.Ask == nil {
 			continue
 		}
-		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
+		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, OptionPreviews: a.Ask.OptionPreviews, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
 		ask.ownsRunner = a.OwnsRunner()
 		if a.ParentID != "" {
 			ask.Agent = a.ID

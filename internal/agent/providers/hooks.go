@@ -131,6 +131,8 @@ type HookEvent struct {
 	Preview bool     `json:"preview,omitempty"`
 	// OptionNotes: the description under each option (FT76-02).
 	OptionNotes []string `json:"option_notes,omitempty"`
+	// OptionPreviews: the multi-line preview for each option.
+	OptionPreviews []string `json:"option_previews,omitempty"`
 	// Items: every question of a request that asks several (FT76-04).
 	Items     []model.AskItem `json:"items,omitempty"`
 	Questions int             `json:"questions,omitempty"`
@@ -926,7 +928,11 @@ func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
 		}
 		if e.Tool == "AskUserQuestion" {
 			if ask := claudeAsk(decodeHookObject(w.ToolInput), e.Received); ask != nil {
-				e.Message, e.Options, e.OptionNotes, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, ask.Multi, ask.Preview, ask.Questions
+				previews := ask.OptionPreviews
+				if len(ask.Items) > 0 {
+					previews = nil
+				}
+				e.Message, e.Options, e.OptionNotes, e.OptionPreviews, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, previews, ask.Multi, ask.Preview, ask.Questions
 				e.Items = ask.Items
 			}
 		}
@@ -1018,7 +1024,11 @@ func recordHook(m model.Manifest, dir string, raw object) error {
 		}
 		if e.Tool == "AskUserQuestion" {
 			if ask := claudeAsk(obj(raw["tool_input"]), e.Received); ask != nil {
-				e.Message, e.Options, e.OptionNotes, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, ask.Multi, ask.Preview, ask.Questions
+				previews := ask.OptionPreviews
+				if len(ask.Items) > 0 {
+					previews = nil
+				}
+				e.Message, e.Options, e.OptionNotes, e.OptionPreviews, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, previews, ask.Multi, ask.Preview, ask.Questions
 				e.Items = ask.Items
 			}
 		}
@@ -2020,8 +2030,12 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 						Expect: time.Duration(e.Expect) * time.Second, Sleep: time.Duration(e.Sleep) * time.Second})
 				}
 				if e.Tool == "AskUserQuestion" && e.Message != "" && target.Ask == nil {
+					previews := e.OptionPreviews
+					if len(previews) == 0 && len(e.Items) > 0 {
+						previews = e.Items[0].OptionPreviews
+					}
 					upsertHookAsk(asks, e.AgentID, hookAsk{
-						ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
+						ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, OptionPreviews: previews, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
 						tool:   e.Tool,
 						callID: e.ToolUseID,
 					})

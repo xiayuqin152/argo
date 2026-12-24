@@ -25,6 +25,10 @@ func TestMarkdownContentRevisionAndScope(t *testing.T) {
 	testContentRevisionAndScope(t, "/api/files/content", ".md")
 }
 
+func TestMDXContentRevisionAndScope(t *testing.T) {
+	testContentRevisionAndScope(t, "/api/files/content", ".mdx")
+}
+
 func TestTextContentRevisionAndScope(t *testing.T) {
 	testContentRevisionAndScope(t, "/api/files/text", ".go")
 }

@@ -9,7 +9,7 @@ import { createPaneCloseButton } from './pane-close.js';
 import { readRange } from './file-read.js';
 import { isImage, fileURL } from './images-model.js';
 import { ensureMediaKey, mediaKey, mediaURL, pageKey, retryImageWithMediaKey } from './page-key.js';
-import { renderFileMarkdown } from './file-markdown.js';
+import { renderFileMarkdown, extractMarkdownHeadings, renderFileInlineNodes } from './file-markdown.js';
 import { resolveDocPath } from './file-markdown-model.js';
 import { prepareHTMLPreview } from './html-preview.js';
 import { noteRecentFile } from './quick-open-model.js';
@@ -19,7 +19,7 @@ import { downloadFile } from './path-menu.js';
 import { copyText } from './clipboard.js';
 import { toast, confirmDialog } from './ui.js';
 
-const MAX_BYTES = 1 << 20, MAX_LINES = 10000, MAX_HTML_MIB = 20;
+const MAX_BYTES = 1 << 20, MAX_LINES = 10000, MAX_HTML_MIB = 20, MAX_NOTEBOOK_MIB = 20;
 const MAX_HIGHLIGHTS = 2000;
 const CHUNK_LINES = 100;
 const appendNode = (parent, child) => (parent.appendChild ? parent.appendChild(child) : parent.append(child));
@@ -127,11 +127,16 @@ class FilePane {
       this.applySourceInput = parked.applySourceInput;
       if (parked.textEtag) this.textEtag = parked.textEtag;
     }
-    this.markdown = !leaf.skill && /\.(md|markdown)$/i.test(leaf.path); this.html = !leaf.skill && /\.html?$/i.test(leaf.path); this.source = !this.html;
+    this.markdown = !leaf.skill && /\.(md|markdown|mdx)$/i.test(leaf.path);
+    this.html = !leaf.skill && /\.html?$/i.test(leaf.path);
+    this.notebook = !leaf.skill && /\.ipynb$/i.test(leaf.path);
+    this.mermaid = !leaf.skill && /\.(mmd|mermaid)$/i.test(leaf.path);
+    this.source = !this.html && !this.notebook && !this.mermaid;
     this.codeFile = !leaf.skill && !this.markdown && !isImage(leaf.path) && !PDF(leaf.path);
     this.text = ''; this.targetLine = 0; this.disposed = false;
     this.stamp = null; this.probing = false; this.note = parked?.saveNote || ''; this.noteTimer = 0;
     this.matchStatus = ''; this.plainView = null; this.markdownView = null; this.loadedLines = null;
+    this.tocOpen = true; this.tocText = null;
     this.statusEl = h('span.file-status', { role: 'status' });
     const onFindInput = debounce(() => { if (!this.disposed) { this.edit ? this.findInDraft() : this.render(); } }, 120);
     this.cancelFindInput = () => onFindInput.cancel();
@@ -139,7 +144,8 @@ class FilePane {
     this.replace = h('input.text.file-replace', { placeholder: '替换为…', 'aria-label': '替换为', hidden: true });
     this.replaceButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(false) }, '替换');
     this.replaceAllButton = h('button.btn.sm', { hidden: true, onclick: () => this.replaceDraft(true) }, '全部替换');
-    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html, onclick: () => this.showSource(!this.source) }, '查看源文');
+    this.tocButton = h('button.btn.sm.file-toc-toggle', { type: 'button', hidden: true, 'aria-pressed': 'true', title: '显示或隐藏文档目录', onclick: () => { this.tocOpen = !this.tocOpen; this.syncMarkdownTOC(); } }, '目录');
+    this.sourceButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown && !this.html && !this.notebook && !this.mermaid, onclick: () => this.showSource(!this.source) }, '查看源文');
     this.richButton = h('button.btn.sm', { type: 'button', hidden: !this.markdown, disabled: true, onclick: () => { this.rich = !this.rich; this.source = true; this.render(); } }, '所见即所得');
     this.saveButton = h('button.btn.sm.primary', { type: 'button', hidden: true, disabled: true, onclick: () => this.save() }, '保存');
     this.readonlyEl = h('span.file-readonly', '只读');
@@ -148,15 +154,17 @@ class FilePane {
       h('button.btn.sm', { onclick: () => this.overwriteDraft() }, '覆盖磁盘'),
       h('button.btn.sm', { onclick: () => this.discardDraft() }, '放弃草稿'));
     this.body = h('div.file-body', { tabindex: '0', 'aria-label': `文件 ${basename(leaf.path)}` });
+    this.tocPanel = h('aside.file-toc', { hidden: true, 'aria-label': '文档目录' });
+    this.bodySplit = h('div.file-body-split', this.body, this.tocPanel);
     const location = leaf.skill ? `${leaf.skill.review ? '待安装版本' : '技能文件'} / ${leaf.skill.file}` : leaf.path;
     this.el = h('div.file-view-pane', { dataset: { file: leaf.path } },
       h('div.file-bar', h('span.file-location', { title: location }, location), this.readonlyEl,
-        h('div.file-actions', this.richButton, this.sourceButton, this.saveButton,
+        h('div.file-actions', this.tocButton, this.richButton, this.sourceButton, this.saveButton,
           h('button.icon-btn', { type: 'button', title: '重新读取文件', 'aria-label': '重新读取文件', onclick: () => this.load() }, icon('refresh')),
           h('button.icon-btn', { type: 'button', title: '复制文件路径', 'aria-label': '复制文件路径', onclick: () => copyText(leaf.skill?.file || leaf.path, '已复制路径') }, icon('copy')),
           !leaf.skill ? h('button.icon-btn', { type: 'button', title: '下载文件', 'aria-label': '下载文件', onclick: () => downloadFile(this.file) }, icon('download')) : null),
         createPaneCloseButton(() => closePane(this.key))),
-      h('div.file-find-row', this.find, this.replace, this.replaceButton, this.replaceAllButton, this.statusEl), this.conflictBar, this.body);
+      h('div.file-find-row', this.find, this.replace, this.replaceButton, this.replaceAllButton, this.statusEl), this.conflictBar, this.bodySplit);
     this.el.addEventListener('focusin', () => notePaneFocus(this.key));
     this.el.addEventListener('mousedown', () => notePaneFocus(this.key));
     this.el.addEventListener('keydown', (e) => {
@@ -226,6 +234,40 @@ class FilePane {
     this.blob = null;
     this.richEditor = null;
     this.htmlText = undefined;
+    this.notebookText = undefined;
+    this.mermaidText = undefined;
+  }
+  previewToggleLabel() {
+    if (!this.source) return '查看源文';
+    if (this.html) return '预览 HTML';
+    if (this.notebook) return '预览 Notebook';
+    if (this.mermaid) return '预览流程图';
+    return '预览 Markdown';
+  }
+  syncMarkdownTOC() {
+    const showForMd = !!(this.markdown && !this.source && !this.rich && typeof extractMarkdownHeadings === 'function');
+    if (!showForMd) {
+      if (this.tocButton) this.tocButton.hidden = true;
+      if (this.tocPanel) this.tocPanel.hidden = true;
+      return;
+    }
+    if (this.tocText !== this.text) {
+      const headings = extractMarkdownHeadings(this.text || '');
+      const list = h('nav.file-toc-list',
+        h('div.file-toc-head', '目录'),
+        ...headings.map((hd) => h(`button.file-toc-item.file-toc-l${hd.level}`, {
+          type: 'button',
+          title: hd.text,
+          onclick: () => this.scrollToAnchor(hd.id),
+        }, ...(typeof renderFileInlineNodes === 'function' ? renderFileInlineNodes(hd.inline, { inLink: true, plainImages: true }) : [hd.text]))));
+      this.tocPanel.replaceChildren(list);
+      this.tocHeadings = headings;
+      this.tocText = this.text;
+    }
+    const hasHeadings = Array.isArray(this.tocHeadings) && this.tocHeadings.length > 0;
+    this.tocButton.hidden = !hasHeadings;
+    this.tocButton.setAttribute('aria-pressed', String(!!this.tocOpen));
+    this.tocPanel.hidden = !hasHeadings || !this.tocOpen;
   }
   syncSelectedLine() {
     const pv = this.plainView;
@@ -239,10 +281,12 @@ class FilePane {
   showSource(source) {
     this.rich = false;
     this.source = source;
-    if (this.html && source && !this.edit && !this.readonlyText) {
-      this.sourceButton.textContent = '预览 HTML';
+    if ((this.html || this.notebook || this.mermaid) && source && !this.edit && !this.readonlyText) {
+      this.sourceButton.textContent = this.previewToggleLabel();
       // An in-flight document read will honour the latest mode when it returns.
-      if (this.htmlText !== undefined) this.load({ fromPreview: true });
+      if (this.htmlText !== undefined || this.notebookText !== undefined || this.mermaidText !== undefined) {
+        this.load({ fromPreview: true });
+      }
       return;
     }
     this.render();
@@ -318,6 +362,8 @@ class FilePane {
     this.clearHTMLPreview();
     if (!fromPreview) {
       if (this.html) this.htmlText = undefined;
+      if (this.notebook) this.notebookText = undefined;
+      if (this.mermaid) this.mermaidText = undefined;
       // A large file can be replaced with an editable one at the same path.
       this.readonlyText = false;
     }
@@ -344,7 +390,7 @@ class FilePane {
           this.text = this.edit.draft; this.partial = false; this.loadedLines = null; this.readOnlyCode = false;
           const modeMismatch = this.markdown
             ? (this.rich ? !this.richEditor : (this.source !== false ? !this.sourceInput : !this.markdownView))
-            : (this.source !== false ? !this.code : !this.htmlPreview);
+            : (this.source !== false ? !this.code : !(this.htmlPreview || this.notebookPreview || this.mermaidPreview));
           if (!hadOwnEdit || result === 'reloaded' || !this.body.firstChild || modeMismatch) {
             this.render(); this.scrollToLine(); if (keepScroll) this.body.scrollTop = top;
           } else {
@@ -393,8 +439,10 @@ class FilePane {
         this.blob = URL.createObjectURL(new Blob([data], { type: 'application/pdf' }));
         this.body.replaceChildren(h('iframe.file-pdf', { src: this.blob, title: this.label(), sandbox: '' })); this.statusEl.textContent = ''; this.refreshStamp(); return true;
       }
-      const r = await readRange(this.file, this.html ? MAX_HTML_MIB << 20 : MAX_BYTES,
-        { signal: ctl.signal, prefixBytes: this.html ? MAX_BYTES : undefined });
+      const fullDoc = this.html || this.notebook;
+      const maxReadBytes = this.html ? MAX_HTML_MIB << 20 : this.notebook ? MAX_NOTEBOOK_MIB << 20 : MAX_BYTES;
+      const r = await readRange(this.file, maxReadBytes,
+        { signal: ctl.signal, prefixBytes: fullDoc ? MAX_BYTES : undefined });
       if (this.disposed || ctl !== this.ctl) return false;
       if (r.binary && this.file.skill) {
         this.text = `二进制 · ${r.total} 字节 · 十六进制预览（前 4096 字节）\n${r.hex}`;
@@ -402,17 +450,22 @@ class FilePane {
         this.partial = r.total > 4096; this.render(); return true;
       }
       if (r.binary) throw new Error('此文件为二进制格式，可下载后查看');
-      // HTML is a document, not a sequence of complete records. A single
-      // line can hold the entire body, including all its embedded images.
+      // HTML and Jupyter Notebooks are structured documents, not line streams.
       if (this.html) {
         this.htmlText = r.complete ? r.text : null;
         if (!r.complete || r.prefix !== undefined) this.readonlyText = true;
+      } else if (this.notebook) {
+        this.notebookText = r.complete ? r.text : null;
+        if (!r.complete || r.prefix !== undefined) this.readonlyText = true;
+      } else if (this.mermaid) {
+        this.mermaidText = r.complete ? r.text : null;
+        if (!r.complete) this.readonlyText = true;
       }
       const all = (r.prefix ?? r.text).split(/\r?\n/, MAX_LINES + 2);
       if (all.at(-1) === '') all.pop();
       // Beyond the DOM line cap, keep the whole bounded source range.
       // Its read-only view mounts only the visible lines.
-      this.readOnlyCode = this.codeFile && !this.html && all.length > MAX_LINES;
+      this.readOnlyCode = this.codeFile && !this.html && !this.notebook && !this.mermaid && all.length > MAX_LINES;
       if (this.readOnlyCode) {
         this.text = r.text;
         this.loadedLines = null;
@@ -425,7 +478,7 @@ class FilePane {
       this.text = bounded.join('\n');
       this.loadedLines = bounded.length ? { text: this.text, lines: bounded } : null;
       this.partial = !r.complete || r.prefix !== undefined || all.length > MAX_LINES;
-      if (this.html && this.source && !this.readonlyText) return this.load({ fromPreview: true });
+      if ((this.html || this.notebook || this.mermaid) && this.source && !this.readonlyText) return this.load({ fromPreview: true });
       this.render(); this.scrollToLine();
       if (keepScroll) this.body.scrollTop = top;
       this.refreshStamp();
@@ -519,6 +572,17 @@ class FilePane {
       else if (this.htmlPreview) this.statusEl.textContent = [this.note, '静态预览（不执行脚本）', ...this.htmlPreview.warnings].filter(Boolean).join(' · ');
       return;
     }
+    if (this.notebook && !this.source) {
+      if (this.notebookText === null) this.statusEl.textContent = `Notebook 超过 ${MAX_NOTEBOOK_MIB} MiB 预览上限`;
+      else if (this.notebookPreview?.error) this.statusEl.textContent = this.notebookPreview.error;
+      else this.statusEl.textContent = [this.note, 'Notebook 只读预览'].filter(Boolean).join(' · ');
+      return;
+    }
+    if (this.mermaid && !this.source) {
+      if (this.mermaidText === null) this.statusEl.textContent = '流程图过大，请切换源文查看';
+      else this.statusEl.textContent = [this.note, '流程图预览'].filter(Boolean).join(' · ');
+      return;
+    }
     this.statusEl.textContent = [this.note, this.partial && !this.readOnlyCode ? '显示文件开头部分' : '', this.matchStatus].filter(Boolean).join(' · ');
   }
   flash(text) {
@@ -531,6 +595,78 @@ class FilePane {
   }
   clearHTMLPreview() {
     this.htmlPreview?.ctl.abort(); this.htmlPreview = null;
+    this.notebookPreview = null;
+    this.mermaidPreview = null;
+  }
+  async renderNotebook() {
+    if (this.notebookText === undefined) {
+      this.body.replaceChildren(h('div.file-empty', '读取中…'));
+      this.updateStatus();
+      return;
+    }
+    if (this.notebookText === null) {
+      this.body.replaceChildren(h('div.file-empty', `Notebook 超过 ${MAX_NOTEBOOK_MIB} MiB 预览上限，可查看源文开头或下载完整文件。`));
+      this.updateStatus();
+      return;
+    }
+    const generation = this.renderGeneration;
+    if (this.notebookPreview?.text === this.notebookText && this.notebookPreview.root?.parentNode === this.body) {
+      this.updateStatus();
+      return;
+    }
+    try {
+      const mod = this._loadNotebookModule ? await this._loadNotebookModule() : await import('./notebook-view.js');
+      if (this.disposed || generation !== this.renderGeneration || this.source) return;
+      const res = mod.renderNotebookPreview(this.notebookText, {
+        imageURL: (src) => {
+          if (/^https?:\/\//i.test(src)) return src;
+          const target = this.targetOf(src);
+          return target ? fileURL({ ...this.file, path: target.path }) : null;
+        },
+        linkTarget: (dest) => this.targetOf(dest),
+        onOpenLink: (target) => this.openTarget(target),
+        onExternal: (href) => openSystem(href, this.file.hostID),
+      });
+      this.notebookPreview = { text: this.notebookText, root: res.root, error: res.ok ? '' : res.error };
+      this.body.replaceChildren(res.root);
+    } catch (err) {
+      if (this.disposed || generation !== this.renderGeneration) return;
+      this.notebookPreview = { text: this.notebookText, root: null, error: err.message };
+      this.body.replaceChildren(h('div.file-empty', `Notebook 预览失败：${err.message}；可切换源文查看`));
+    }
+    this.updateStatus();
+  }
+  async renderMermaid() {
+    if (this.mermaidText === undefined) {
+      this.body.replaceChildren(h('div.file-empty', '读取中…'));
+      this.updateStatus();
+      return;
+    }
+    if (this.mermaidText === null) {
+      this.body.replaceChildren(h('div.file-empty', '流程图文件过大，请切换源文查看。'));
+      this.updateStatus();
+      return;
+    }
+    const generation = this.renderGeneration;
+    if (this.mermaidPreview?.text === this.mermaidText && this.mermaidPreview.root?.parentNode === this.body) {
+      this.updateStatus();
+      return;
+    }
+    try {
+      const mod = this._loadMermaidModule ? await this._loadMermaidModule() : await import('./chat-mermaid.js');
+      if (this.disposed || generation !== this.renderGeneration || this.source) return;
+      const diagram = mod.renderChatMermaidBlock({ text: this.mermaidText }, {
+        copyValue: (v, msg) => copyText(v, msg),
+        flashMdCopied: () => {},
+      });
+      const root = h('article.file-markdown.file-mermaid-preview', diagram);
+      this.mermaidPreview = { text: this.mermaidText, root };
+      this.body.replaceChildren(root);
+    } catch (err) {
+      if (this.disposed || generation !== this.renderGeneration) return;
+      this.body.replaceChildren(h('div.file-empty', `流程图渲染失败：${err.message}；可切换源文查看`));
+    }
+    this.updateStatus();
   }
   renderHTML() {
     if (this.htmlText === undefined) {
@@ -561,6 +697,92 @@ class FilePane {
     }
     this.updateStatus();
   }
+  mountAndHighlightMarkdown(rawQuery, caseSensitive = false) {
+    if (this.markdownView?.text !== this.text || this.markdownView?.root.parentNode !== this.body || this.markdownView?.root.dataset?.mathFallbackReplaced === 'true') {
+      const root = h('article.file-markdown', ...this.renderMarkdown());
+      this.body.replaceChildren(root);
+      const skipMathText = (n) => {
+        for (let cur = n?.parentNode; cur && cur !== root; cur = cur.parentNode) {
+          const tag = String(cur.tagName || cur.localName || '').toLowerCase();
+          if (tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'svg' || tag === 'button') return true;
+          if (cur.classList?.contains?.('sv-math-block') || cur.classList?.contains?.('sv-math-inline') || cur.classList?.contains?.('sv-math-inline-display')) return true;
+        }
+        return false;
+      };
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
+      while (walker.nextNode()) {
+        if (!skipMathText(walker.currentNode)) texts.push(walker.currentNode);
+      }
+      const mathEls = [...(root.querySelectorAll?.('[data-tex]') || [])];
+      this.markdownView = { text: this.text, root, texts, lowerTexts: null, mathEls, highlighted: [], mathHits: [] };
+    } else {
+      const mv = this.markdownView;
+      for (let k = 0; k < mv.highlighted.length; k++) {
+        const { original, parts } = mv.highlighted[k];
+        if (parts.length && parts[0].parentNode) {
+          parts[0].replaceWith(original);
+          for (let j = 1; j < parts.length; j++) removeNode(parts[j]);
+        }
+      }
+      mv.highlighted.length = 0;
+      for (let k = 0; k < mv.mathHits.length; k++) mv.mathHits[k].classList.remove('chat-math-hit');
+      mv.mathHits.length = 0;
+    }
+    const query = caseSensitive ? String(rawQuery || '') : String(rawQuery || '').trim().toLocaleLowerCase();
+    let matches = 0, first = null;
+    if (query) {
+      const mv = this.markdownView;
+      if (!caseSensitive && !mv.lowerTexts) {
+        const lower = new Array(mv.texts.length);
+        for (let i = 0; i < mv.texts.length; i++) lower[i] = mv.texts[i].data.toLocaleLowerCase();
+        mv.lowerTexts = lower;
+      }
+      const qLen = query.length;
+      for (let i = 0; i < mv.texts.length; i++) {
+        const original = mv.texts[i], text = original.data;
+        const hay = caseSensitive ? text : mv.lowerTexts[i];
+        let index = hay.indexOf(query);
+        if (index < 0) continue;
+        let from = 0, parts = null;
+        while (index >= 0) {
+          matches++;
+          if (matches <= MAX_HIGHLIGHTS) {
+            parts ||= [];
+            if (index > from) parts.push(document.createTextNode(text.slice(from, index)));
+            const mark = document.createElement('mark');
+            mark.textContent = text.slice(index, index + qLen);
+            parts.push(mark);
+            first ||= mark;
+            from = index + qLen;
+          }
+          index = hay.indexOf(query, index + qLen);
+        }
+        if (parts && original.parentNode) {
+          if (from < text.length) parts.push(document.createTextNode(text.slice(from)));
+          const fragment = document.createDocumentFragment();
+          for (let p = 0; p < parts.length; p++) appendNode(fragment, parts[p]);
+          original.replaceWith(fragment);
+          mv.highlighted.push({ original, parts });
+        }
+      }
+      for (let i = 0; i < mv.mathEls.length; i++) {
+        const mEl = mv.mathEls[i];
+        if (!mEl?.parentNode) continue;
+        const rawTex = String(mEl.dataset?.tex || '');
+        const texHay = caseSensitive ? rawTex : rawTex.toLocaleLowerCase();
+        let idx = texHay.indexOf(query);
+        if (idx < 0) continue;
+        while (idx >= 0) {
+          matches++;
+          idx = texHay.indexOf(query, idx + qLen);
+        }
+        mEl.classList.add('chat-math-hit');
+        mv.mathHits.push(mEl);
+        first ||= mEl;
+      }
+    }
+    return { matches, first };
+  }
   render() {
     if (this.disposed || !this.file.skill && (isImage(this.file.path) || PDF(this.file.path))) return;
     this.renderGeneration = (this.renderGeneration || 0) + 1;
@@ -568,6 +790,7 @@ class FilePane {
     const viewState = this.code?.snapshot();
     if (this.code) { this.code.destroy(); this.code = null; }
     if (this.readOnlyCode) {
+      this.syncMarkdownTOC();
       this.readonlyEl.textContent = this.partial ? '只读 · 前 1 MiB' : '只读';
       this.find.hidden = true;
       this.plainView = null;
@@ -577,109 +800,58 @@ class FilePane {
       return;
     }
     if (this.edit && !this.markdown) {
+      this.syncMarkdownTOC();
       this.text = this.edit.draft;
       this.updateEditUI();
-      if (this.source) { this.htmlText = undefined; this.clearHTMLPreview(); this.renderCode(viewState); }
-      else {
+      if (this.source) {
+        this.htmlText = undefined;
+        this.notebookText = undefined;
+        this.mermaidText = undefined;
+        this.clearHTMLPreview();
+        this.renderCode(viewState);
+      } else if (this.notebook) {
+        if (this.notebookText !== this.text) this.clearHTMLPreview();
+        this.notebookText = this.text;
+        void this.renderNotebook();
+      } else if (this.mermaid) {
+        if (this.mermaidText !== this.text) this.clearHTMLPreview();
+        this.mermaidText = this.text;
+        void this.renderMermaid();
+      } else {
         if (this.htmlText !== this.text) this.clearHTMLPreview();
         this.htmlText = this.text;
         this.renderHTML();
       }
       return;
     }
-    if (this.edit) { this.plainView = null; this.markdownView = null; this.loadedLines = null; this.renderEditor(); return; }
-    this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
+    if (this.edit) { this.plainView = null; this.loadedLines = null; this.renderEditor(); return; }
+    this.sourceButton.textContent = this.previewToggleLabel();
     this.readonlyEl.textContent = '只读';
-    this.find.hidden = this.html && !this.source;
+    this.find.hidden = (this.html || this.notebook || this.mermaid) && !this.source;
     if (this.html && !this.source) {
+      this.syncMarkdownTOC();
       this.plainView = null; this.markdownView = null; this.matchStatus = '';
       this.renderHTML(); return;
     }
+    if (this.notebook && !this.source) {
+      this.syncMarkdownTOC();
+      this.plainView = null; this.markdownView = null; this.matchStatus = '';
+      void this.renderNotebook(); return;
+    }
+    if (this.mermaid && !this.source) {
+      this.syncMarkdownTOC();
+      this.plainView = null; this.markdownView = null; this.matchStatus = '';
+      void this.renderMermaid(); return;
+    }
     this.clearHTMLPreview();
+    this.syncMarkdownTOC();
     const query = this.find.value.trim().toLocaleLowerCase();
     let matches = 0, first = null;
     if (this.markdown && !this.source) {
       this.plainView = null;
-      if (this.markdownView?.text !== this.text || this.markdownView?.root.parentNode !== this.body || this.markdownView?.root.dataset?.mathFallbackReplaced === 'true') {
-        const root = h('article.file-markdown', ...this.renderMarkdown());
-        this.body.replaceChildren(root);
-        const skipMathText = (n) => {
-          for (let cur = n?.parentNode; cur && cur !== root; cur = cur.parentNode) {
-            const tag = String(cur.tagName || cur.localName || '').toLowerCase();
-            if (tag === 'math' || tag === 'annotation' || tag === 'annotation-xml' || tag === 'svg' || tag === 'button') return true;
-            if (cur.classList?.contains?.('sv-math-block') || cur.classList?.contains?.('sv-math-inline') || cur.classList?.contains?.('sv-math-inline-display')) return true;
-          }
-          return false;
-        };
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
-        while (walker.nextNode()) {
-          if (!skipMathText(walker.currentNode)) texts.push(walker.currentNode);
-        }
-        const mathEls = [...(root.querySelectorAll?.('[data-tex]') || [])];
-        this.markdownView = { text: this.text, root, texts, lowerTexts: null, mathEls, highlighted: [], mathHits: [] };
-      } else {
-        const mv = this.markdownView;
-        for (let k = 0; k < mv.highlighted.length; k++) {
-          const { original, parts } = mv.highlighted[k];
-          if (parts.length && parts[0].parentNode) {
-            parts[0].replaceWith(original);
-            for (let j = 1; j < parts.length; j++) removeNode(parts[j]);
-          }
-        }
-        mv.highlighted.length = 0;
-        for (let k = 0; k < mv.mathHits.length; k++) mv.mathHits[k].classList.remove('chat-math-hit');
-        mv.mathHits.length = 0;
-      }
-      if (query) {
-        const mv = this.markdownView;
-        if (!mv.lowerTexts) {
-          const lower = new Array(mv.texts.length);
-          for (let i = 0; i < mv.texts.length; i++) lower[i] = mv.texts[i].data.toLocaleLowerCase();
-          mv.lowerTexts = lower;
-        }
-        const qLen = query.length;
-        for (let i = 0; i < mv.texts.length; i++) {
-          const lower = mv.lowerTexts[i];
-          let index = lower.indexOf(query);
-          if (index < 0) continue;
-          const original = mv.texts[i], text = original.data;
-          let from = 0, parts = null;
-          while (index >= 0) {
-            matches++;
-            if (matches <= MAX_HIGHLIGHTS) {
-              parts ||= [];
-              if (index > from) parts.push(document.createTextNode(text.slice(from, index)));
-              const mark = document.createElement('mark');
-              mark.textContent = text.slice(index, index + qLen);
-              parts.push(mark);
-              first ||= mark;
-              from = index + qLen;
-            }
-            index = lower.indexOf(query, index + qLen);
-          }
-          if (parts && original.parentNode) {
-            if (from < text.length) parts.push(document.createTextNode(text.slice(from)));
-            const fragment = document.createDocumentFragment();
-            for (let p = 0; p < parts.length; p++) appendNode(fragment, parts[p]);
-            original.replaceWith(fragment);
-            mv.highlighted.push({ original, parts });
-          }
-        }
-        for (let i = 0; i < mv.mathEls.length; i++) {
-          const mEl = mv.mathEls[i];
-          if (!mEl?.parentNode) continue;
-          const texLower = String(mEl.dataset?.tex || '').toLocaleLowerCase();
-          let idx = texLower.indexOf(query);
-          if (idx < 0) continue;
-          while (idx >= 0) {
-            matches++;
-            idx = texLower.indexOf(query, idx + qLen);
-          }
-          mEl.classList.add('chat-math-hit');
-          mv.mathHits.push(mEl);
-          first ||= mEl;
-        }
-      }
+      const res = this.mountAndHighlightMarkdown(query, false);
+      matches = res.matches;
+      first = res.first;
     } else {
       this.markdownView = null;
       if (this.plainView?.text !== this.text || this.plainView?.root.parentNode !== this.body) {
@@ -776,7 +948,7 @@ class FilePane {
       this.readonlyEl.hidden = true;
       this.find.hidden = true;
     }
-    this.sourceButton.textContent = this.source ? (this.html ? '预览 HTML' : '预览 Markdown') : '查看源文';
+    this.sourceButton.textContent = this.previewToggleLabel();
     this.saveButton.hidden = !this.markdown && (!!draft.remote || !draft.dirty && !draft.saving);
     this.saveButton.disabled = !!draft.saving || !draft.dirty || !!draft.remote || draft.blocked;
     this.saveButton.textContent = draft.saving ? '保存中…' : '保存';
@@ -841,7 +1013,9 @@ class FilePane {
   }
   async renderEditor() {
     this.text = this.edit.draft; this.find.hidden = false; this.updateEditUI();
+    this.syncMarkdownTOC();
     if (this.rich) {
+      this.markdownView = null;
       const generation = this.renderGeneration;
       this.body.replaceChildren(h('div.file-empty', '加载编辑器…'));
       try {
@@ -855,18 +1029,38 @@ class FilePane {
         this.body.replaceChildren(editor.el);
       } catch (e) { if (!this.disposed && generation === this.renderGeneration) this.body.replaceChildren(h('div.file-empty', `编辑器加载失败：${e.message}。草稿仍可在源文中编辑。`)); }
     } else if (this.source) {
+      this.markdownView = null;
       this.sourceInput = h('textarea.file-source-input', { 'aria-label': 'Markdown 源文', spellcheck: 'false', oninput: () => this.setDraft(this.applySourceInput(this.edit.draft, this.sourceInput.value)) });
       this.sourceInput.value = this.text; this.body.replaceChildren(this.sourceInput);
-    } else this.body.replaceChildren(h('article.file-markdown', ...this.renderMarkdown()));
+    } else {
+      const q = this.find.value.trim().toLocaleLowerCase();
+      const { matches, first } = this.mountAndHighlightMarkdown(q, false);
+      if (q) {
+        this.statusEl.textContent = matches > MAX_HIGHLIGHTS ? `共${matches}处，仅高亮前${MAX_HIGHLIGHTS}处` : `${matches} 处匹配`;
+        if (first) requestAnimationFrame(() => first.scrollIntoView({ block: 'center' }));
+      }
+    }
   }
   findInDraft() {
     const query = this.find.value;
+    if (this.markdown && !this.rich && !this.source) {
+      this.text = this.edit.draft;
+      this.updateEditUI();
+      const q = query.trim().toLocaleLowerCase();
+      const { matches, first } = this.mountAndHighlightMarkdown(q, false);
+      if (q) {
+        this.statusEl.textContent = matches > MAX_HIGHLIGHTS ? `共${matches}处，仅高亮前${MAX_HIGHLIGHTS}处` : `${matches} 处匹配`;
+        if (first) requestAnimationFrame(() => first.scrollIntoView({ block: 'center' }));
+      }
+      return;
+    }
     const count = query ? this.edit.draft.split(query).length - 1 : 0;
     this.updateEditUI();
     if (query) {
       this.statusEl.textContent = `${count} 处匹配（区分大小写）`;
       if (this.sourceInput && count) {
-        const index = this.edit.draft.indexOf(query); this.sourceInput.setSelectionRange(index, index + query.length);
+        const index = this.sourceInput.value.indexOf(query);
+        if (index >= 0) this.sourceInput.setSelectionRange(index, index + query.length);
       }
     }
     this.richEditor?.highlight(query);

@@ -16,7 +16,7 @@ test('terminal image tokens preserve quoted spaces, Unicode, locations and cell 
 
 test('artifact routing separates markdown, images, browser and Quick Look', () => {
   for (const p of ['a.png', 'A.JPEG', 'a.svg', 'a.gif', 'a.webp']) { assert.equal(isImage(p), true); assert.equal(previewKind(p), 'image'); }
-  for (const [p, kind] of [['r.md', 'markdown'], ['r.markdown', 'markdown'], ['r.pdf', 'browser'], ['r.html', 'browser'], ['r.htm', 'browser'], ['r.docx', 'office'], ['r.ppt', 'office'], ['r.xlsx', 'office']]) assert.equal(previewKind(p), kind);
+  for (const [p, kind] of [['r.md', 'markdown'], ['r.markdown', 'markdown'], ['r.mdx', 'markdown'], ['r.ipynb', 'notebook'], ['r.mmd', 'mermaid'], ['r.mermaid', 'mermaid'], ['r.pdf', 'browser'], ['r.html', 'browser'], ['r.htm', 'browser'], ['r.docx', 'office'], ['r.ppt', 'office'], ['r.xlsx', 'office']]) assert.equal(previewKind(p), kind);
   for (const p of ['a.csv', 'a.TSV', 'x.log', 'ad.union.pack.log.2026110612', 'notes.txt', 'resp.json', 'results.jsonl', 'ev.NDJSON']) assert.equal(previewKind(p), 'data', p);
   for (const p of ['r.js', 'r.png.exe', 'r', 'a.mp4', 'x.log.gz', 'x.logs']) assert.equal(previewKind(p), null, p);
 });

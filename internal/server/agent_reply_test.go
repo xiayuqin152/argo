@@ -1646,6 +1646,96 @@ func TestOptionNotesReachEveryEntry(t *testing.T) {
 	}
 }
 
+func TestOptionPreviewsReachEveryEntryAndOmitWhenAbsent(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Run("multi-line previews round-trip", func(t *testing.T) {
+		e := notificationEnv(t)
+		a, _ := e.repos()
+		ws := e.workspace(a)
+		_, m := notificationAgent(t, e, ws, a)
+		asciiPreview := "  +------+\n  | Grid |\n  +------+\n\tcols: 2"
+		codePreview := "```go\nfunc serve() {\n\treturn\n}\n```"
+		notificationHook(t, m, "PreToolUse", map[string]any{
+			"tool_use_id": "q-prev",
+			"tool_name":   "AskUserQuestion",
+			"tool_input": map[string]any{
+				"questions": []any{map[string]any{
+					"question": "选哪种布局？",
+					"options": []any{
+						map[string]any{"label": "网格", "preview": asciiPreview},
+						map[string]any{"label": "无预览"},
+						map[string]any{"label": "代码", "preview": codePreview},
+					},
+				}},
+			},
+		})
+		want := []string{asciiPreview, "", codePreview}
+		if q := waitingQuestion(t, e, m.ID); !reflect.DeepEqual(q.OptionPreviews, want) {
+			t.Fatalf("attention previews = %q, want %q", q.OptionPreviews, want)
+		}
+		if card := cardOf(t, e, ws, m.ID); card.Ask == nil || !card.Ask.Preview || !reflect.DeepEqual(card.Ask.OptionPreviews, want) {
+			t.Fatalf("card previews = %+v, want %q", card.Ask, want)
+		}
+		w := e.do(http.MethodGet, "/api/agents/"+m.ID, nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("team view: %d %s", w.Code, w.Body)
+		}
+		var detail struct {
+			Asks []askView `json:"asks"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil || len(detail.Asks) != 1 || !reflect.DeepEqual(detail.Asks[0].OptionPreviews, want) {
+			t.Fatalf("team view previews = %+v err=%v", detail.Asks, err)
+		}
+	})
+
+	t.Run("omitted from JSON when absent", func(t *testing.T) {
+		e := notificationEnv(t)
+		a, _ := e.repos()
+		ws := e.workspace(a)
+		_, m := notificationAgent(t, e, ws, a)
+		notificationHook(t, m, "PreToolUse", map[string]any{
+			"tool_use_id": "q-plain",
+			"tool_name":   "AskUserQuestion",
+			"tool_input": map[string]any{
+				"questions": []any{map[string]any{
+					"question": "继续吗？",
+					"options": []any{
+						map[string]any{"label": "是"},
+						map[string]any{"label": "否"},
+					},
+				}},
+			},
+		})
+		waitingQuestion(t, e, m.ID)
+		for _, path := range []string{"/api/attention", "/api/agents?ws=" + ws, "/api/agents/" + m.ID} {
+			w := e.do(http.MethodGet, path, nil, bearer)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s: %d %s", path, w.Code, w.Body)
+			}
+			if strings.Contains(w.Body.String(), "optionPreviews") {
+				t.Fatalf("GET %s unexpectedly included optionPreviews: %s", path, w.Body)
+			}
+		}
+	})
+
+	t.Run("itemAsk preserves OptionPreviews", func(t *testing.T) {
+		ask := &model.Ask{
+			ID:   "q-multi",
+			Kind: "question",
+			Items: []model.AskItem{
+				{Text: "一？", Options: []string{"A"}},
+				{Text: "二？", Options: []string{"X", "Y"}, OptionPreviews: []string{"line1\nline2", ""}, Preview: true},
+			},
+		}
+		got := itemAsk(ask, 1)
+		if !got.Preview || !reflect.DeepEqual(got.OptionPreviews, []string{"line1\nline2", ""}) {
+			t.Fatalf("itemAsk OptionPreviews = %+v", got)
+		}
+	})
+}
+
 // claudeDialog stands in for Claude Code's several-question dialog: it replays
 // the keys the fake CLI received like the real one (a number answers and
 // moves on, ← goes back, after the last question the review page, where 1

@@ -26,7 +26,7 @@ test('codePath: a whole code span with an optional line range', () => {
     ['web/js/usage.js:176', ['web/js/usage.js', 176, 176]],
     ['/仓库/中文 文件.go:12:3', ['/仓库/中文 文件.go', 12, 12]],
     ['README.md', ['README.md', 0, 0]],
-    ['a.go:5:3-9', null], ['a.go:9-3', null], ['go test ./...', null], ['README', null],
+    ['a.go:5:3-9', ['a.go', 5, 9]], ['a.go:5:3-2', null], ['a.go:9-3', null], ['go test ./...', null], ['README', null],
     ['https://h/a.go:3', null], ['//h/a.go', null], ['a.go\n:3', null], ['./', null],
   ]) {
     const p = codePath(text);

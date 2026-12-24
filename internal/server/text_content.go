@@ -58,7 +58,7 @@ func (e fileEditor) checkPath(p string) error {
 	}
 	if e.markdownOnly {
 		ext := strings.ToLower(filepath.Ext(p))
-		if ext != ".md" && ext != ".markdown" {
+		if ext != ".md" && ext != ".markdown" && ext != ".mdx" {
 			return invalid("只支持工作区内的 Markdown 文件")
 		}
 	}

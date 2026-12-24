@@ -1,4 +1,5 @@
 export { findPathTokens } from './path-tokens.js';
+import { hasHttpSchemeAt, safeAutoHref, scanUrlBoundary, trimBareUrl } from './url-tokens.js';
 
 export const PASTE_START = '\x1b[200~';
 export const PASTE_END = '\x1b[201~';
@@ -131,27 +132,47 @@ export function pickTarget(order) {
 // Full-width / CJK punctuation never belongs to a URL: “ ” ‘ ’ … — and the
 // CJK symbol, vertical, compatibility and full-width form blocks (，。：（）【】「」…).
 // CJK letters stay allowed (decoded IRIs such as zh.wikipedia.org/wiki/中文).
-const URL_RE = /\bhttps?:\/\/[^\s"'<>`\u2014\u2018-\u201f\u2026\u3000-\u303f\ufe10-\ufe1f\ufe30-\ufe6f\uff00-\uffef]+/gi;
-const CLOSE = { ')': '(', ']': '[', '}': '{' };
-
-// Trailing sentence punctuation is trimmed; a trailing closer only when it
-// has no opener inside the URL (keeps Wikipedia-style /wiki/Foo_(bar)).
-function trimUrl(url) {
-  for (;;) {
-    const t = url.replace(/[.,;:!?]+$/, '');
-    const last = t[t.length - 1], open = CLOSE[last];
-    if (open && t.split(last).length > t.split(open).length) url = t.slice(0, -1);
-    else return t;
-  }
-}
+const URL_RE = /https?:\/\/[^\s"'<>`\u2014\u2018-\u201f\u2026\u3000-\u303f\ufe10-\ufe1f\ufe30-\ufe6f\uff00-\uffef]+/gi;
 
 // http(s) URLs in terminal output. start/end delimit the visible link after
 // trimming; rawEnd preserves the match boundary for bounded line collectors.
 export function findUrls(text) {
+  const s = String(text || '');
   const out = [];
-  for (const m of text.matchAll(URL_RE)) {
-    const url = trimUrl(m[0]);
-    out.push({ url, start: m.index, end: m.index + url.length, rawEnd: m.index + m[0].length });
+  for (const m of s.matchAll(URL_RE)) {
+    if (m.index > 0 && /[A-Za-z0-9]/.test(s[m.index - 1])) continue;
+    const rawMatch = m[0];
+    let pos = 0;
+    while (pos < rawMatch.length) {
+      if (!hasHttpSchemeAt(rawMatch, pos)) break;
+      const { end: boundEnd, rawValid, splitBeforeNextUrl } = scanUrlBoundary(rawMatch, pos, () => true);
+      if (rawValid) {
+        const url = trimBareUrl(rawMatch.slice(pos, boundEnd));
+        if (url && safeAutoHref(url)) {
+          const remainder = rawMatch.slice(pos + url.length);
+          const hasAnotherUrl = splitBeforeNextUrl || /https?:\/\//i.test(remainder);
+          const rawEnd = hasAnotherUrl
+            ? m.index + boundEnd
+            : (/^[.,;:!?'"*_~)\]}]*$/.test(remainder) ? m.index + rawMatch.length : m.index + pos + url.length);
+          out.push({ url, start: m.index + pos, end: m.index + pos + url.length, rawEnd });
+        }
+      }
+      if (splitBeforeNextUrl) {
+        pos = boundEnd + 1;
+        continue;
+      }
+      const nextRe = /https?:\/\//gi;
+      nextRe.lastIndex = Math.max(boundEnd, pos + 1);
+      let nextPos = -1;
+      for (let nm = nextRe.exec(rawMatch); nm; nm = nextRe.exec(rawMatch)) {
+        if (nm.index === 0 || !/[A-Za-z0-9]/.test(rawMatch[nm.index - 1])) {
+          nextPos = nm.index;
+          break;
+        }
+      }
+      if (nextPos < 0) break;
+      pos = nextPos;
+    }
   }
   return out;
 }

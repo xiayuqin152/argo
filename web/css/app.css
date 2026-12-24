@@ -1684,6 +1684,7 @@ body.dragging { cursor: col-resize; user-select: none; }
 .effect-row .effect-failed { flex: none; font-size: var(--fs-sm); color: var(--status-bad); }
 .effects-more { margin: 4px 0 0 8px; }
 .ask .opts.with-notes { flex-direction: column; align-items: stretch; }
+.ask .ask-opt-row { display: flex; flex-direction: column; align-items: stretch; }
 .ask .opts.with-notes .ask-opt { height: auto; padding: 4px 8px; flex-direction: column; align-items: flex-start; text-align: left; white-space: normal; }
 .ask .ask-step { margin-left: 8px; font-size: var(--fs-sm); font-weight: normal; color: var(--muted-foreground); }
 .ask .ask-opt-note { font-size: var(--fs-sm); line-height: 1.4; color: var(--muted-foreground); font-weight: normal; }
@@ -3107,6 +3108,81 @@ body.tab-drag iframe { pointer-events: none; }
 .term-edits > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .term-edits > button > strong { flex: none; font-size: inherit; }
 .term-edits > button[aria-expanded="true"] { background: color-mix(in srgb, currentColor 12%, transparent); }
+
+/* GFM Callouts, strikethrough, WorkSummary preview tabs, and Ask option previews */
+:is(.sv-text, .file-markdown, .answer-body) del { color: var(--muted-foreground); text-decoration: line-through; }
+.md-callout {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--data-1);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--data-1) 8%, var(--card));
+}
+.md-callout > :last-child { margin-bottom: 0; }
+.md-callout-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  margin-bottom: 4px;
+  color: var(--data-1);
+}
+.md-callout-tip {
+  border-left-color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 8%, var(--card));
+}
+.md-callout-tip > .md-callout-title { color: var(--status-ok); }
+.md-callout-important {
+  border-left-color: var(--cli-agy);
+  background: color-mix(in srgb, var(--cli-agy) 8%, var(--card));
+}
+.md-callout-important > .md-callout-title { color: var(--cli-agy); }
+.md-callout-warning {
+  border-left-color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 8%, var(--card));
+}
+.md-callout-warning > .md-callout-title { color: var(--status-warn); }
+.md-callout-caution {
+  border-left-color: var(--status-bad);
+  background: color-mix(in srgb, var(--status-bad) 8%, var(--card));
+}
+.md-callout-caution > .md-callout-title { color: var(--status-bad); }
+
+.ws-summary-tabs { display: inline-flex; gap: 4px; margin-bottom: 8px; }
+.ws-summary-tabs button[aria-pressed="true"] { background: var(--secondary); color: var(--foreground); font-weight: 600; }
+.ws-summary-preview {
+  max-height: 56vh;
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+.ask-opt-preview {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 160px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--background);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  text-align: left;
+}
+.dr-result .dr-result-text.sv-text,
+.dr-fold .dr-result-text.sv-text,
+.tc-report-md.sv-text {
+  font-family: var(--app-font-family);
+  font-size: var(--fs-md);
+  line-height: 1.6;
+}
+.dr-said-text.is-open.sv-text {
+  display: block;
+  width: 100%;
+  font-family: var(--app-font-family);
+  font-size: var(--fs-md);
+  line-height: 1.6;
+}
 .term-edits > button:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
 
 /* Shared LaTeX / KaTeX formula styles across AgentChat, SessionPane, FilePreview,

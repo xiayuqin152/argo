@@ -1528,7 +1528,7 @@ retry:
 			if ok && pos.Review {
 				probe = &model.Ask{Items: ask.items, Async: ask.async}
 				ask.QuestionID, ask.Index, ask.Count = itemID(ask.QuestionID, n), n-1, n
-				ask.Text, ask.Options, ask.OptionNotes, ask.Multi, ask.Preview = reviewConfirmText, []string{reviewConfirmOption}, nil, false, false
+				ask.Text, ask.Options, ask.OptionNotes, ask.OptionPreviews, ask.Multi, ask.Preview = reviewConfirmText, []string{reviewConfirmOption}, nil, nil, false, false
 				v.Revision += ".r"
 			} else {
 				k := pos.Index
@@ -1538,7 +1538,7 @@ retry:
 				it := ask.items[k]
 				probe = &model.Ask{Multi: it.Multi, Preview: it.Preview, Items: ask.items, Async: ask.async}
 				ask.QuestionID, ask.Index, ask.Count = itemID(ask.QuestionID, k), k, n
-				ask.Text, ask.Options, ask.OptionNotes, ask.Multi, ask.Preview = model.Clean(it.Text), it.Options, it.OptionNotes, it.Multi, it.Preview
+				ask.Text, ask.Options, ask.OptionNotes, ask.OptionPreviews, ask.Multi, ask.Preview = model.Clean(it.Text), it.Options, it.OptionNotes, it.OptionPreviews, it.Multi, it.Preview
 				if ask.Options == nil {
 					ask.Options = []string{}
 				}

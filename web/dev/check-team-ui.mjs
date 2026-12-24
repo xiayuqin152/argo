@@ -153,7 +153,9 @@ const errors = new SourceTextModule(await readFile(new URL('../js/error-detail.j
 await errors.link((path) => path === './util.js' ? util : path === './error-model.js' ? synthetic(deps[path]) : assert.fail('unexpected dependency ' + path));
 await errors.evaluate();
 const comparison = new SourceTextModule(await readFile(new URL('../js/task-report-comparison.js', import.meta.url), 'utf8'), { context });
-await comparison.link((path) => path === './util.js' ? util : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
+await comparison.link((path) => path === './util.js' ? util
+  : path === './session-markdown.js' ? synthetic({ renderMarkdown: () => null })
+  : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
 await comparison.evaluate();
 const mod = new SourceTextModule(await readFile(new URL('../js/team.js', import.meta.url), 'utf8'), { context });
 await mod.link(async (path) => {

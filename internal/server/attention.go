@@ -46,6 +46,8 @@ type attentionQuestion struct {
 	At time.Time `json:"at,omitzero"`
 	// OptionNotes follows Options: the description under each option.
 	OptionNotes []string `json:"optionNotes,omitempty"`
+	// OptionPreviews follows Options: the multi-line preview for each option.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	// TerminalOnly is /reply's refusal for this question, when it has one:
 	// the shell then offers no remote reply (BG1-21).
 	TerminalOnly string `json:"terminalOnly,omitempty"`
@@ -223,9 +225,9 @@ func (s *Server) manualAttentionWithTitles(ctx context.Context, info ptyd.Info, 
 		if i < len(u.waitingAsks) {
 			ask := u.waitingAsks[i]
 			item.Agent, item.Name = ask.Agent, ask.Name
-			item.Kind, item.Question, item.Options, item.OptionNotes, item.At = ask.Kind, ask.Text, ask.Options, ask.OptionNotes, ask.At
+			item.Kind, item.Question, item.Options, item.OptionNotes, item.OptionPreviews, item.At = ask.Kind, ask.Text, ask.Options, ask.OptionNotes, ask.OptionPreviews, ask.At
 		} else if u.Ask != nil {
-			item.Kind, item.Question, item.Options = u.Ask.Kind, u.Ask.Text, u.Ask.Options
+			item.Kind, item.Question, item.Options, item.OptionPreviews = u.Ask.Kind, u.Ask.Text, u.Ask.Options, u.Ask.OptionPreviews
 		}
 		questions = append(questions, item)
 	}
@@ -700,7 +702,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 				QuestionID: ask.QuestionID,
 				Run:        run, Terminal: info.ID, WS: wsID, Workspace: name,
 				Title: v.Title, Agent: ask.Agent, Name: ask.Name, Kind: ask.Kind,
-				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, TerminalOnly: ask.TerminalOnly, At: ask.At, Tab: ask.Tab,
+				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, OptionPreviews: ask.OptionPreviews, TerminalOnly: ask.TerminalOnly, At: ask.At, Tab: ask.Tab,
 			})
 		}
 	}

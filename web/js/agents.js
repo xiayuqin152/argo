@@ -53,6 +53,8 @@ import { searchNote } from './websearch-model.js';
 import { keepUnread } from './seen-all.js';
 import { markAgentSeen } from './agent-seen.js';
 import { openWorkSummary } from './worksummary.js';
+import { renderMarkdown } from './session-markdown.js';
+import { plainMarkdownExcerpt } from './markdown-model.js';
 import { openSessionExport } from './session-export.js';
 import { saidParts, memberDuration, foldResult, TASK_LINES } from './agent-insight-model.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
@@ -720,9 +722,30 @@ export function saidNode(said, working, p, owner = 'team') {
     type: 'button', 'aria-expanded': String(open), 'aria-label': open ? '收起回复' : '展开回复全文', 'data-key': `said:${owner}:toggle`,
     onclick: () => { if (open) replies.delete(owner); else replies.set(owner, key); p.render(); },
   };
-  const text = open
-    ? h('span.dr-said-text.is-open', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, parts.text)
-    : h('button.dr-said-text.dr-said-toggle', toggleAttrs, parts.text);
+  const hasPrefix = parts.text.startsWith('说：');
+  const rawText = hasPrefix ? parts.text.slice(2) : parts.text;
+  let text;
+  if (open) {
+    const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(rawText) : null;
+    if (Array.isArray(mdNodes) && mdNodes.length) {
+      if (hasPrefix) {
+        const prefix = h('span.dr-said-prefix', '说：');
+        if (mdNodes[0]?.tagName === 'P') {
+          if (typeof mdNodes[0].prepend === 'function') mdNodes[0].prepend(prefix);
+          else if (typeof mdNodes[0].insertBefore === 'function') mdNodes[0].insertBefore(prefix, mdNodes[0].firstChild || mdNodes[0].childNodes?.[0] || null);
+        } else {
+          mdNodes.unshift(prefix);
+        }
+      }
+      text = h('div.dr-said-text.is-open.sv-text', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, ...mdNodes);
+    } else {
+      text = h('span.dr-said-text.is-open', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, parts.text);
+    }
+  } else {
+    const excerpt = typeof plainMarkdownExcerpt === 'function' ? plainMarkdownExcerpt(rawText, 200) : '';
+    const collapsedLabel = excerpt ? (hasPrefix ? `说：${excerpt}` : excerpt) : parts.text;
+    text = h('button.dr-said-text.dr-said-toggle', toggleAttrs, collapsedLabel);
+  }
   const toggle = open ? h('button.btn.sm.dr-said-toggle', toggleAttrs, '收起') : null;
   const copy = open ? h('button.btn.sm.dr-said-copy', { type: 'button', 'aria-label': '复制回复全文', 'data-key': `said:${owner}:copy`, onclick: () => copyText(parts.text, '已复制') }, icon('copy'), '复制') : null;
   return h('div.dr-said', { title: open ? null : parts.text }, text, toggle, copy, ago);
@@ -743,7 +766,11 @@ export function foldText(p, key, text, { label = '', limit = TASK_LINES } = {}) 
   const fold = foldResult(text, open, limit);
   const more = foldResult(text, false, limit).hidden;
   const copy = () => copyText(text, '已复制');
-  return h('div.dr-fold', h('pre.dr-result-text', { tabindex: '0', 'aria-label': label }, fold.text),
+  const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(fold.text) : null;
+  const contentNode = Array.isArray(mdNodes)
+    ? h('div.dr-result-text.sv-text', { tabindex: '0', 'aria-label': label }, ...mdNodes)
+    : h('pre.dr-result-text', { tabindex: '0', 'aria-label': label }, fold.text);
+  return h('div.dr-fold', contentNode,
     h('div.dr-fold-acts',
       more ? h('button.btn.sm', { type: 'button', 'aria-expanded': String(open), onclick: () => { if (open) p.foldOpen.delete(key); else p.foldOpen.add(key); p.render(); } }, open ? '收起' : `展开全部（另 ${more} 行）`) : null,
       h('button.btn.sm', { type: 'button', onclick: copy }, icon('copy'), '复制')));
@@ -1425,9 +1452,15 @@ function renderSessionView(p, body, { retainMember = false } = {}) {
         a.ask.changedSince > 0 ? h('div.ask-changed', `提问之后这个工作区有 ${a.ask.changedSince} 个文件被改过`) : null,
         // FT76-02: with notes the options stack as 「标题 / 灰字说明」 buttons;
         // BG124-02: each keeps its label as its morph key.
-        h('div.opts' + (choices.options.some((o) => o.note) ? '.with-notes' : ''),
-          ...(a.terminal ? choices.options.map((o) => h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null && !(a.ask?.count > 1)) { p.close(false); focusTerminal(a.terminal); } } },
-            h('span.ask-opt-label', o.label), o.note ? h('span.ask-opt-note', o.note) : null)) : []),
+        h('div.opts' + (choices.options.some((o) => o.note || o.preview) ? '.with-notes' : ''),
+          ...(a.terminal ? choices.options.map((o) => {
+            const btn = h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null && !(a.ask?.count > 1)) { p.close(false); focusTerminal(a.terminal); } } },
+              h('span.ask-opt-label', o.label),
+              o.note ? h('span.ask-opt-note', o.note) : null);
+            return typeof o.preview === 'string' && o.preview
+              ? h('div.ask-opt-row', { dataset: { key: 'ask-row:' + o.label } }, btn, h('pre.ask-opt-preview', null, o.preview))
+              : btn;
+          }) : []),
           choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, hostID: a.hostID || p.hostID || activeHostID(), ws: a.ws || p.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => p.toTerminal(a) }) }, icon('eye'), '查看计划') : null,
           a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
         a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a) : null));

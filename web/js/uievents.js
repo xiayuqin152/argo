@@ -156,6 +156,12 @@ async function handle(ev, hostID) {
 
 // The context for a path in workspace ws: the caller terminal's context when
 // it contains the path, else the deepest root containing it.
+function previewCtx(ev, path, ws = app.ws) {
+  const own = ev.context || (ev.terminal ? hooks.paneCtx?.(ev.terminal) : null);
+  if (own && contextRoots(ws, own).some((r) => within(path, r))) return own;
+  return contextOf(ws, path) || own || app.ui?.ctx || null;
+}
+
 function ctxFor(ev, path, ws = app.ws) {
   const own = ev.context || (ev.terminal ? hooks.paneCtx?.(ev.terminal) : null);
   if (own && contextRoots(ws, own).some((r) => within(path, r))) return own;
@@ -208,9 +214,11 @@ async function perform(ev, hostID) {
     if (!hostFocused(hostID) || where.ws !== app.wsId) throw new Error('工作区已切换，没有执行');
   }
   switch (ev.op) {
-    case 'preview':
-      if (previewKind(ev.path) === 'markdown') return hooks.file({ ws: app.wsId, path: ev.path, ctx: ctxFor(ev, ev.path), terminal: ev.terminal, hostID });
+    case 'preview': {
+      const pKind = previewKind(ev.path);
+      if (pKind === 'markdown' || pKind === 'notebook' || pKind === 'mermaid') return hooks.file({ ws: app.wsId, path: ev.path, ctx: previewCtx(ev, ev.path), terminal: ev.terminal, hostID });
       return previewArtifact({ ws: ev.ws || app.wsId, path: ev.path, terminal: ev.terminal, ctx: ev.terminal ? hooks.paneCtx?.(ev.terminal) : contextOf(app.ws, ev.path) });
+    }
     case 'review.open': {
       const ctx = ev.repo ? ctxFor(ev, ev.repo) : app.ui.ctx;
       return hooks.code({ hostID, ws: app.wsId, ctx, repo: ev.repo, title: ev.title, type: ev.op, review: ev.review });

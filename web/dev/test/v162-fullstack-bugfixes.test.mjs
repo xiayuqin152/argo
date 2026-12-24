@@ -836,8 +836,9 @@ test('WMH-05: markSeen after Undo clears kept map so keepUnread never resurrects
     emit(ev, payload) { events.push([ev, payload]); for (const fn of listeners.get(ev) || []) fn(payload); },
   };
   let undoAction = null;
+  const recentAt = new Date(Date.now() - 60_000).toISOString();
   const app = { agentsByWs: new HostScopedMap(), agents: new HostScopedMap() };
-  const card = { run: 'r-1', hostID: 'host-a', state: 'done', unread: true, attention: 2, stateStartedAt: '2026-12-24T01:00:00Z' };
+  const card = { run: 'r-1', hostID: 'host-a', state: 'done', unread: true, attention: 2, stateStartedAt: recentAt };
   app.agentsByWs.bound('host-a').set('w1', [card]);
   app.agents.bound('host-a').set('r-1', card);
 
@@ -864,7 +865,7 @@ test('WMH-05: markSeen after Undo clears kept map so keepUnread never resurrects
   const undonePayload = events.find(([e]) => e === 'seen-undone')?.[1];
   assert.deepEqual(JSON.parse(JSON.stringify(undonePayload)), {
     hostIDs: ['host-a'],
-    items: [{ run: 'r-1', hostID: 'host-a', at: '2026-12-24T01:00:00Z' }],
+    items: [{ run: 'r-1', hostID: 'host-a', at: recentAt }],
   });
   seenMod.keepUnread([card], 'host-a');
   assert.equal(card.unread, true, 'Undo restores unread via keepUnread');

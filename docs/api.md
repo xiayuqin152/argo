@@ -1089,7 +1089,7 @@ argo-cli 的 `session show` 返回会话详情；字节分页改用 `session tra
 - 分支已存在则检出，否则用 `git worktree add -b` 创建；branch/base 必须通过 `git check-ref-format --branch`，不以 `-` 开头。多仓库 Git 创建失败回滚本次已创建 worktree/分支；Git 创建、已用名称记录和 Project 保存的部分失败如实返回错误。
 - 根目录元数据为 `{path,name,repo,kind,worktree?}`；`worktree` 是任务名。删除 Workspace 或退役任务都不删除目录、worktree 或文件。
 - `GET /api/stat?ws=&path=` → `{path, dir, size, mtime}`，不存在 404，越界 403。
-- `GET /api/stats?ws=&path=…&path=…`（TM-14，1–64 个 path）→ `{items: [{path, dir, size, mtime} | null]}`，按请求顺序；不存在、越界或读不到的为 null（原因看单个的 `/api/stat`）。终端悬停一行时所有路径 token 只发这一次请求；可预览的文件仍对预览地址发 HEAD。
+- `GET /api/stats?ws=&path=…&path=…[&terminal=]`（TM-14，1–64 个 path）→ `{items: [{path, dir, size, mtime} | null]}`，按请求顺序；不存在、越界或读不到的为 null（原因看单个的 `/api/stat`）。传可选 `terminal` 且该终端属于 `ws` 时，工作区根目录外未命中的路径会按该终端的 `artifact.NewScope`（托管 Agent 创建时工作树 cwd、工作区浏览器下载/导出目录，以及该终端近期输出提到的临时文件）兜底，且工作区外只对普通文件返回 stat（目录仍返回 null）；`terminal` 缺失、不存在或跨工作区时安全回退为仅查工作区，不让批量 200 请求报错。终端悬停一行时所有路径 token 只发这一次请求；可预览的文件仍对预览地址发 HEAD。
 - `GET /api/files/writer?path=<绝对路径>` → `{run, cwd}`（FT85-01，只读）。返回最后写过这个文件的 run 和 Agent 的工作目录。只查 Argo 已载入且有终端的 run，比较路径时也解析目录软链接。没有记录返回 404，相对路径返回 400。
 - `GET /api/git/status?ws=` → `[{root, branch, ahead, behind, files: [{path, status, staged}]}]`，
   status 取 `M|A|D|R|U|?`，用 `git status --porcelain=v2 -z --branch`。

@@ -1,6 +1,17 @@
 // Native tool arguments are data, never evaluated (including Codex code mode).
 import { chatDiffCounts } from './agent-chat-model.js';
 import { annotateTurnChanges, toolEdits } from './agent-chat-changes.js';
+import { plainMarkdownExcerpt } from './markdown-model.js';
+
+export function thinkingSummaryText(raw, max = 64) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const firstBlock = s.split(/\r?\n\s*\r?\n/)[0] || s;
+  const excerpt = typeof plainMarkdownExcerpt === 'function'
+    ? plainMarkdownExcerpt(firstBlock, max)
+    : firstBlock.replace(/^\s*(?:#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return excerpt || '';
+}
 const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
@@ -451,8 +462,15 @@ export function toolPresentation(it, result) {
     info.detail = [path, pattern, a.offset ? `从第 ${a.offset} 行` : '', a.limit ? `最多 ${a.limit} 行` : ''].filter(Boolean).join(' · ');
   } else if (['askuserquestion', 'request_user_input', 'request_user_input_async'].includes(key)) {
     if (!Array.isArray(a.questions) || a.questions.some((q) => !q || typeof q !== 'object' || typeof (q.question || q.title) !== 'string'
-      || q.options && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string' && (!o || typeof o.label !== 'string'))))) return invalid();
+      || q.options && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string' && (!o || typeof o.label !== 'string'
+        || (o.description != null && typeof o.description !== 'string')
+        || (o.preview != null && typeof o.preview !== 'string')))))) return invalid();
     info.kind = 'question'; info.label = '询问你'; info.questions = a.questions;
+  } else if (key === 'exitplanmode' && typeof a.plan === 'string' && a.plan.trim()) {
+    info.kind = 'plan-doc';
+    info.label = '提交计划';
+    info.planText = a.plan;
+    info.planFilePath = typeof a.planFilePath === 'string' ? a.planFilePath : '';
   } else if (['todowrite', 'update_plan'].includes(key)) {
     info.kind = 'plan'; info.label = '更新计划'; info.steps = a.todos || a.plan || []; info.detail = a.explanation || '';
     if (!Array.isArray(info.steps) || info.steps.some((s) => !s || typeof s !== 'object' || typeof (s.step || s.content) !== 'string') || typeof info.detail !== 'string') return invalid();

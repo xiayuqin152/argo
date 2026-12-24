@@ -2019,6 +2019,16 @@ test('r32: unwrapPastedContent, stripNativeImagePlaceholders, Codex <image> dedu
   assert.equal(userNodes[3].querySelector('.chat-message-content').textContent.trim(), 'hello pasted world');
   assert.equal(userNodes[3]._msgText, 'hello pasted world');
 
+  // Persona dual delivery (native base64 + <attached_images> fallback path) renders ONLY 1 image tile and strips <attached_images>!
+  const personaMedia = f.chat.userBubbleMedia({
+    id: 'persona-dual-img', offset: 600, type: 'message', role: 'user', cwd: '/repo',
+    text: '[Image #15]\n\n<pasted_content id="ae9f">\n请看图片\n<attached_images>\npath:/home/tester/.persona/uploads/2026-12-24/shot.jpg\n</attached_images>\n</pasted_content id="ae9f">\n',
+    images: [{ index: 0, type: 'image/jpeg', width: 320, height: 180 }],
+  });
+  assert.equal(personaMedia.entries.length, 1);
+  assert.match(personaMedia.entries[0].url, /item=persona-dual-img&index=0/);
+  assert.equal(personaMedia.displayText, '请看图片');
+
   // 4. ChatRail cleanTurnText unwraps <pasted_content>, strips Codex <image>, and maps image-only [Image #N] to [图片].
   assert.deepEqual({ ...f.context.cleanTurnText('<pasted_content id="1">\n第一行\n第二行\n</pasted_content id="1">') }, { title: '第一行', rest: '第二行' });
   assert.deepEqual({ ...f.context.cleanTurnText('<image name=[Image #1] path="/tmp/a.png">\n</image>') }, { title: '[图片]', rest: '' });

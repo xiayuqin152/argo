@@ -4,10 +4,20 @@ import { app } from './state.js';
 import { activeHostID } from './host-client.js';
 import { bgTasks, openBgTask } from './bgtasks.js';
 import { chatElapsed } from './agent-chat-tools-model.js';
+import { renderMarkdown } from './session-markdown.js';
 import { delegationThreads, projectDelegations, delegationProgress, isOngoing, sessionDelegates, delegateBatches } from './agent-chat-delegation-model.js';
 
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
+}
+
+function setMarkdown(el, text, mdOpts) {
+  const s = String(text ?? '');
+  if (el._mdRaw === s) return;
+  el._mdRaw = s;
+  const rendered = typeof renderMarkdown === 'function' ? renderMarkdown(s, mdOpts || {}) : null;
+  if (Array.isArray(rendered)) el.replaceChildren(...rendered);
+  else el.textContent = s;
 }
 
 function rowElapsed(row) {
@@ -88,8 +98,8 @@ class DelegateRow {
     if (this.el.open) this.show();
   }
   build() {
-    this.instructions = h('p');
-    this.report = h('p');
+    this.instructions = h('div.delegate-md.sv-text');
+    this.report = h('div.delegate-md.sv-text');
     this.step = h('span');
     const task = h('section', { hidden: true }, h('span', '原任务'), this.instructions);
     this.compare = h('button.delegate-more.delegate-compare', { type: 'button', 'aria-pressed': 'false', onclick: () => {
@@ -124,9 +134,10 @@ class DelegateRow {
     const reply = waiting ? row.state : this.detail?.result?.text || this.detail?.task?.report?.summary || row.reply || this.detail?.said?.text || this.detail?.activity;
     const compare = this.compare.getAttribute('aria-pressed') === 'true';
     const pending = canRead && !this.detail && !this.error && (!reply || compare && !prompt || row.tone === 'done' && !row.tool.delegate.reply);
-    setText(this.instructions, prompt || this.error || (pending ? '正在读取…' : '未记录任务内容'));
+    const mdOpts = typeof this.chat?.markdownBaseOpts === 'function' ? this.chat.markdownBaseOpts() : {};
+    setMarkdown(this.instructions, prompt || this.error || (pending ? '正在读取…' : '未记录任务内容'), mdOpts);
     setText(this.step, row.tone === 'done' ? '执行结果' : row.tone === 'error' ? '失败原因' : '当前进展');
-    setText(this.report, reply || this.error || (pending ? '正在读取…' : row.tone === 'done' ? '未记录独立结果' : row.state));
+    setMarkdown(this.report, reply || this.error || (pending ? '正在读取…' : row.tone === 'done' ? '未记录独立结果' : row.state), mdOpts);
     this.retry.hidden = !this.error;
     this.compare.hidden = !prompt && !canRead;
     this.more.hidden = !canRead;

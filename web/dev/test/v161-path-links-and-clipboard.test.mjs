@@ -50,7 +50,8 @@ test('path-tokens & chatSourceFile reject bare extensions, git branches, and MIM
   // Real relative & absolute source paths (including extensionless repo files and subdir dotfiles) still resolve cleanly
   assert.equal(chatSourceFile('web/js/sidebar.js:120', SAMPLE_SOURCE, false)?.relPath, 'web/js/sidebar.js');
   assert.equal(chatSourceFile('src/Makefile', SAMPLE_SOURCE, false)?.relPath, 'src/Makefile');
-  assert.equal(chatSourceFile('cmd/argo', SAMPLE_SOURCE, false)?.relPath, 'cmd/argo');
+  assert.equal(chatSourceFile('./cmd/argo', SAMPLE_SOURCE, false)?.relPath, './cmd/argo');
+  assert.equal(chatSourceFile('cmd/argo', SAMPLE_SOURCE, false), null, 'ambiguous extensionless a/b without ./ or :line is rejected');
   assert.equal(chatSourceFile('src/.env', SAMPLE_SOURCE, false)?.relPath, 'src/.env');
   assert.equal(chatSourceFile('./scripts/build', SAMPLE_SOURCE, false)?.relPath, './scripts/build');
   assert.equal(chatSourceFile('internal/server/files:42', SAMPLE_SOURCE, false)?.line, 42);

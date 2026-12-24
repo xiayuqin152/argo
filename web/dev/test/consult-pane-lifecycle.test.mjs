@@ -95,6 +95,18 @@ async function fixture(t, { hidden = false } = {}) {
     './code-context-model.js': synthetic({ joinCodeContexts: noop }),
     './markdown-model.js': synthetic(markdown),
     './highlight-model.js': synthetic(highlight),
+    './table-model.js': synthetic({ safeTSVCell: (v) => String(v ?? '') }),
+    './chat-code-model.js': synthetic({
+      isDiffLanguage: () => false,
+      isMermaidLanguage: () => false,
+      parseDiffLines: () => [],
+      resolveTableColumnAlignments: () => [],
+      isBoldSummaryRow: () => false,
+    }),
+    './chat-mermaid.js': synthetic({
+      renderChatMermaidBlock: (t) => util.h('div.sv-mermaid', t),
+      openCodeZoomModal: () => {},
+    }),
     './chat-math.js': synthetic({
       renderMathBlockNode: (t) => util.h('div.sv-math-block', t),
       renderMathInlineNode: (t) => util.h('span.sv-math-inline', t),

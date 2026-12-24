@@ -176,7 +176,7 @@ func splitItemID(id string) (string, int) {
 func itemAsk(ask *model.Ask, k int) *model.Ask {
 	it := ask.Items[k]
 	return &model.Ask{ID: ask.ID, Kind: ask.Kind, Text: it.Text, Options: it.Options, OptionNotes: it.OptionNotes,
-		Multi: it.Multi, Preview: it.Preview, Questions: len(ask.Items), Items: ask.Items, Async: ask.Async, At: ask.At}
+		OptionPreviews: it.OptionPreviews, Multi: it.Multi, Preview: it.Preview, Questions: len(ask.Items), Items: ask.Items, Async: ask.Async, At: ask.At}
 }
 
 // remoteRefusal is why no remote answer may reach this run's terminal now,

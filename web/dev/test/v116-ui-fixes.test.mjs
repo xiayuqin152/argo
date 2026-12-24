@@ -247,6 +247,7 @@ test('agent-chat-delegation.js: active delegation groups stay pinned in bottom .
     './bgtasks.js': { bgTasks: () => tasks, openBgTask() {} },
     './agent-chat-tools-model.js': toolsModel,
     './agent-chat-delegation-model.js': delModel,
+    './session-markdown.js': { renderMarkdown: (t) => [h('p', t)] },
   };
   const mod = new vm.SourceTextModule(delSrc, { context: ctx });
   await mod.link((n) => syn(deps[n]));

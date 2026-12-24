@@ -423,6 +423,7 @@ async function sourceLinksChecks(page, terms, ws) {
   await until(() => answer.count(), `${t.label} source answer`);
   const local = [['Absolute', sourcePath, 3], [sourcePath + ':7-9', sourcePath, 7]];
   local.push(['Escaped', sourcePath, 4], ['Encoded', sourcePath, 5], ['Bareline', `${root}/example.go`, 2], ['Fragment', sourcePath, 8], ['source files/a (b).go:6', sourcePath, 6]);
+  await until(async () => (await answer.locator('a.chat-source-link').count()) === local.length, `${t.label}: relative and verified inline-code links resolve`);
   ok(await answer.locator('a.chat-source-link').count() === local.length, `${t.label}: relative links use the recorded or rendered session directory`);
   ok(await answer.locator('pre a, a[href^="file:"], a[href^="javascript:"], a[href^="//"]').count() === 0, `${t.label}: fences and unsafe URIs are never local source links`);
   ok(await answer.getByRole('link', { name: 'Web docs', exact: true }).getAttribute('href') === 'https://example.test/docs', `${t.label}: HTTP retains its external route`);

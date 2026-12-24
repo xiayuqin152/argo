@@ -1200,6 +1200,91 @@ func TestAskKeepsOptionNotes(t *testing.T) {
 	}
 }
 
+func TestAskKeepsOptionPreviews(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	at := time.Now()
+	codePreview := "  +-------+\r\n  | Box A |\n  +-------+\nfunc A() {\n\treturn 1\n}"
+	wantCode := "  +-------+\n  | Box A |\n  +-------+\nfunc A() {\n\treturn 1\n}"
+	dirtyPreview := "\x1b[31mred\x1b[0m\x00\x07\n\tindented"
+	wantDirty := "red\n\tindented"
+	longPreview := strings.Repeat("码", maxOptionPreview+200)
+	claude := object{"questions": []any{object{
+		"question": "选哪个实现？",
+		"options": []any{
+			object{"label": "方案 A", "preview": codePreview},
+			object{"label": "方案 B"},
+			object{"label": "方案 C", "preview": dirtyPreview},
+			object{"label": "方案 D", "preview": longPreview},
+		},
+	}}}
+	a := claudeAsk(claude, at)
+	if a == nil || !a.Preview || len(a.OptionPreviews) != 4 {
+		t.Fatalf("claude previews = %+v", a)
+	}
+	if a.OptionPreviews[0] != wantCode {
+		t.Fatalf("code preview = %q, want %q", a.OptionPreviews[0], wantCode)
+	}
+	if a.OptionPreviews[1] != "" {
+		t.Fatalf("missing preview slot = %q, want empty", a.OptionPreviews[1])
+	}
+	if a.OptionPreviews[2] != wantDirty {
+		t.Fatalf("sanitized preview = %q, want %q", a.OptionPreviews[2], wantDirty)
+	}
+	if n := len([]rune(a.OptionPreviews[3])); n > maxOptionPreview || !strings.HasSuffix(a.OptionPreviews[3], "…") {
+		t.Fatalf("long preview runes = %d (max %d)", n, maxOptionPreview)
+	}
+
+	// Empty / absent previews omit OptionPreviews completely while preserving Preview bool.
+	emptyPreview := object{"questions": []any{object{"question": "q?", "options": []any{
+		object{"label": "x", "preview": ""},
+		object{"label": "y", "preview": "   \n\t  "},
+	}}}}
+	if b := claudeAsk(emptyPreview, at); b == nil || !b.Preview || b.OptionPreviews != nil {
+		t.Fatalf("empty previews should keep Preview=true and OptionPreviews=nil: %+v", b)
+	}
+	plain := object{"questions": []any{object{"question": "q?", "options": []any{object{"label": "x"}}}}}
+	if b := claudeAsk(plain, at); b == nil || b.Preview || b.OptionPreviews != nil {
+		t.Fatalf("plain question should omit OptionPreviews: %+v", b)
+	}
+
+	// JSON omitempty check for both HookEvent and model.Ask.
+	noPrevEvent, err := json.Marshal(HookEvent{Event: "PreToolUse", Tool: "AskUserQuestion", Options: []string{"x"}})
+	if err != nil || strings.Contains(string(noPrevEvent), "option_previews") {
+		t.Fatalf("empty HookEvent should omit option_previews: %s err=%v", noPrevEvent, err)
+	}
+	withPrevEvent, err := json.Marshal(HookEvent{Event: "PreToolUse", Tool: "AskUserQuestion", Options: []string{"A"}, OptionPreviews: []string{wantCode}})
+	if err != nil || !strings.Contains(string(withPrevEvent), `"option_previews"`) {
+		t.Fatalf("HookEvent with previews missing option_previews: %s err=%v", withPrevEvent, err)
+	}
+	noPrevAsk, err := json.Marshal(model.Ask{Kind: "question", Text: "q?", Options: []string{"x"}})
+	if err != nil || strings.Contains(string(noPrevAsk), "optionPreviews") {
+		t.Fatalf("empty model.Ask should omit optionPreviews: %s err=%v", noPrevAsk, err)
+	}
+
+	// Clone deep-copies OptionPreviews on Ask and AskItem.
+	orig := model.Agent{Ask: &model.Ask{
+		Kind:           "question",
+		Options:        []string{"A"},
+		OptionPreviews: []string{"orig"},
+		Items:          []model.AskItem{{Text: "q1", Options: []string{"A"}, OptionPreviews: []string{"item-orig"}}},
+	}}
+	cloned := orig.Clone()
+	orig.Ask.OptionPreviews[0] = "mutated"
+	orig.Ask.Items[0].OptionPreviews[0] = "item-mutated"
+	if cloned.Ask.OptionPreviews[0] != "orig" || cloned.Ask.Items[0].OptionPreviews[0] != "item-orig" {
+		t.Fatalf("Clone did not isolate OptionPreviews: %+v", cloned.Ask)
+	}
+
+	// Hook persistence round-trips multi-line previews through events.jsonl.
+	m := hookRun(t, "previews")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": claude})
+	if h := team(m).Agents[0].Ask; h == nil || !h.Preview || len(h.OptionPreviews) != 4 || h.OptionPreviews[0] != wantCode || h.OptionPreviews[1] != "" || h.OptionPreviews[2] != wantDirty {
+		t.Fatalf("hook path previews = %+v", h)
+	}
+}
+
 // FT76-04: a request with several questions keeps every one of them, in
 // order, with its own options, notes, multiSelect and preview.
 func TestAskKeepsEveryQuestion(t *testing.T) {
@@ -1215,7 +1300,7 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 	want := []model.AskItem{
 		{Text: "改哪个模块？", Options: []string{"api", "web"}, OptionNotes: []string{"接口层", ""}},
 		{Text: "测试放哪？", Options: []string{"单测", "e2e"}, Multi: true},
-		{Text: "看哪个样式？", Options: []string{"A"}, Preview: true},
+		{Text: "看哪个样式？", Options: []string{"A"}, OptionPreviews: []string{"a"}, Preview: true},
 	}
 	if a := claudeAsk(in, at); a == nil || !reflect.DeepEqual(a.Items, want) || a.Text != "改哪个模块？（另有 2 个问题）" {
 		t.Fatalf("claude items = %+v", a)
@@ -1231,6 +1316,47 @@ func TestAskKeepsEveryQuestion(t *testing.T) {
 	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": in})
 	if h := team(m).Agents[0].Ask; h == nil || !reflect.DeepEqual(h.Items, want) {
 		t.Fatalf("hook path items = %+v", h)
+	}
+}
+
+func TestOptionPreviewsAggregateBoundsAndDeduplicatedHookPersistence(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	var manyOpts []any
+	bigChunk := strings.Repeat("预览", 3000) // > maxOptionPreview runes per option
+	for i := 0; i < 40; i++ {
+		manyOpts = append(manyOpts, object{"label": fmt.Sprintf("opt-%d", i), "preview": bigChunk})
+	}
+	in := object{"questions": []any{
+		object{"question": "第一问？", "options": manyOpts},
+		object{"question": "第二问？", "options": []any{object{"label": "B", "preview": "second-preview"}}},
+	}}
+	ask := claudeAsk(in, time.Now())
+	if ask == nil || len(ask.Options) != maxAskOptions {
+		t.Fatalf("expected options capped at %d, got %+v", maxAskOptions, ask)
+	}
+	totalRunes := 0
+	for _, it := range ask.Items {
+		for _, p := range it.OptionPreviews {
+			totalRunes += len([]rune(p))
+		}
+	}
+	if totalRunes > maxAskPreviewRunes {
+		t.Fatalf("aggregate OptionPreviews runes = %d, exceeds budget %d", totalRunes, maxAskPreviewRunes)
+	}
+
+	// Multi-question hook persistence stores Q0 previews only in items[0].optionPreviews (not duplicated at top-level),
+	// and readHooksWith restores ask.OptionPreviews from items[0].OptionPreviews.
+	m := hookRun(t, "bounded-previews")
+	hook(t, map[string]any{"hook_event_name": "PreToolUse", "session_id": "root", "tool_name": "AskUserQuestion", "tool_input": in})
+	evs := events(t, m)
+	if len(evs) != 1 || evs[0].OptionPreviews != nil || len(evs[0].Items) != 2 || len(evs[0].Items[0].OptionPreviews) == 0 {
+		t.Fatalf("unexpected persisted HookEvent: %+v", evs)
+	}
+	loaded := team(m).Agents[0].Ask
+	if loaded == nil || len(loaded.OptionPreviews) == 0 || loaded.OptionPreviews[0] != loaded.Items[0].OptionPreviews[0] {
+		t.Fatalf("loaded ask did not restore Q0 OptionPreviews from Items[0]: %+v", loaded)
 	}
 }
 

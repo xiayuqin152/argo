@@ -6,7 +6,7 @@
 // synchronously from an LRU cache thereafter.
 import { asset, ensureStylesheet, h, icon } from './util.js';
 import { copyText } from './clipboard.js';
-import { buildKaTeXDOM, isDocumentLevelLaTeX, isMathLanguage, parseAndSanitizeKaTeXHTML, sanitizeMathSource, stripOuterMathDelimiters } from './chat-math-model.js';
+import { MAX_MATH_TEX_LENGTH, buildKaTeXDOM, extractKaTeXErrorMessage, getKaTeXRenderOptions, isDocumentLevelLaTeX, isMathLanguage, parseAndSanitizeKaTeXHTML, sanitizeMathSource, stripOuterMathDelimiters } from './chat-math-model.js';
 
 const MATH_CACHE_MAX = 512;
 const mathCache = new Map(); // "${display ? 1 : 0}\0${cleanTex}" -> { ok: true, tree } | { ok: false, error }
@@ -31,11 +31,14 @@ function ensureKatexStylesheetLoaded() {
   const existing = document.querySelector?.('link[data-loom="katex"]');
   if (existing?.dataset?.failed === 'true') existing.remove?.();
   const link = ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
-  if (!link || link.sheet || link.dataset?.loaded === 'true') return Promise.resolve();
+  if (!link || link.sheet || link.dataset?.loaded === 'true' || link.dataset?.failed === 'true' || link.isConnected === false) {
+    return Promise.resolve();
+  }
   const isRealLink = typeof HTMLLinkElement === 'function' && link instanceof HTMLLinkElement;
   if (!isRealLink || typeof link.addEventListener !== 'function') return Promise.resolve();
   if (!link._katexWait) {
     link._katexWait = new Promise((resolve) => {
+      let timer = 0;
       const onLoad = () => {
         if (link.dataset) link.dataset.loaded = 'true';
         cleanup();
@@ -48,11 +51,21 @@ function ensureKatexStylesheetLoaded() {
         resolve();
       };
       const cleanup = () => {
+        if (timer && typeof clearTimeout === 'function') {
+          clearTimeout(timer);
+          timer = 0;
+        }
         link.removeEventListener('load', onLoad);
         link.removeEventListener('error', onError);
       };
       link.addEventListener('load', onLoad, { once: true });
       link.addEventListener('error', onError, { once: true });
+      if (typeof setTimeout === 'function') {
+        timer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, 5000);
+      }
     });
   }
   return link._katexWait;
@@ -101,26 +114,24 @@ function putCachedMath(key, val) {
   }
 }
 
-export function compileMathTree(rawTex, display = false) {
+export function compileMathTree(rawTex, display = false, { throwOnError = false } = {}) {
   if (!katexSync) return null;
   const clean = sanitizeMathSource(rawTex);
   if (!clean.trim()) return { ok: false, error: '空公式' };
-  const key = `${display ? 1 : 0}\0${clean}`;
+  if (clean.length > MAX_MATH_TEX_LENGTH) return { ok: false, error: '公式过长' };
+  const key = `${display ? 1 : 0}\0${throwOnError ? 1 : 0}\0${clean}`;
   const cached = getCachedMath(key);
   if (cached) return cached;
   let result;
   try {
-    const markup = katexSync.renderToString(clean, {
-      output: 'html',
-      displayMode: !!display,
-      throwOnError: true,
-      trust: false,
-      strict: 'ignore',
-      maxExpand: 200,
-      maxSize: 20,
-    });
+    const markup = katexSync.renderToString(clean, getKaTeXRenderOptions(display, { throwOnError }));
     const tree = parseAndSanitizeKaTeXHTML(markup);
-    result = tree ? { ok: true, tree } : { ok: false, error: '公式排版校验未通过' };
+    if (tree) {
+      result = { ok: true, tree };
+    } else {
+      const katexErr = extractKaTeXErrorMessage(markup);
+      result = { ok: false, error: katexErr || '公式排版校验未通过' };
+    }
   } catch (err) {
     const msg = String(err?.message || err || '公式语法错误').replace(/^KaTeX parse error:\s*/i, '');
     result = { ok: false, error: msg };
@@ -174,11 +185,11 @@ function handleMathClipboardCopy(e, wrapper, rawTex, display) {
   }
 }
 
-function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock = null } = {}) {
+function populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock = null, strict = false } = {}) {
   if (typeof document !== 'undefined' && document.head && typeof ensureStylesheet === 'function' && typeof asset === 'function') {
     ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
   }
-  const compiled = compileMathTree(rawTex, display);
+  const compiled = compileMathTree(rawTex, display, { throwOnError: !!strict });
   if (!compiled) return false;
   if (compiled.ok) {
     const mathEl = buildKaTeXDOM(compiled.tree);
@@ -243,9 +254,9 @@ function flushPendingHydrations() {
   }
 
   for (let i = 0; i < batch.length; i++) {
-    const { slot, wrapper, rawTex, display, fallbackAsCodeBlock } = batch[i];
+    const { slot, wrapper, rawTex, display, fallbackAsCodeBlock, strict } = batch[i];
     if (!wrapper?.isConnected) continue;
-    populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock });
+    populateMathSlot(slot, wrapper, rawTex, display, { fallbackAsCodeBlock, strict });
   }
 
   for (const [scroller, st] of scrollerStates) {
@@ -280,7 +291,7 @@ function makeCopyHintGlyph() {
     icon('check', 'copied-glyph'));
 }
 
-export function renderMathBlockNode(tex, { unclosed = false, copyValue = defaultCopyValue, flashMdCopied = defaultFlashCopied, fallbackAsCodeBlock = null } = {}) {
+export function renderMathBlockNode(tex, { unclosed = false, copyValue = defaultCopyValue, flashMdCopied = defaultFlashCopied, fallbackAsCodeBlock = null, strict = false } = {}) {
   const raw = String(tex ?? '');
   if (unclosed) {
     return h('div.sv-math-block.sv-math-streaming', { dataset: { tex: raw } },
@@ -304,10 +315,10 @@ export function renderMathBlockNode(tex, { unclosed = false, copyValue = default
   wrapper._defaultTitle = defaultTitle;
 
   if (katexSync) {
-    populateMathSlot(slot, wrapper, raw, true, { fallbackAsCodeBlock });
+    populateMathSlot(slot, wrapper, raw, true, { fallbackAsCodeBlock, strict });
   } else {
     slot.append(h('code.sv-math-pending', raw));
-    enqueueHydration({ slot, wrapper, rawTex: raw, display: true, fallbackAsCodeBlock });
+    enqueueHydration({ slot, wrapper, rawTex: raw, display: true, fallbackAsCodeBlock, strict });
   }
   return wrapper;
 }
@@ -357,13 +368,14 @@ export function tryRenderFencedMathBlock(block, { copyValue, flashMdCopied, buil
   if (!inner) return null;
   const isGenericLatex = lang === 'latex' || lang === 'tex';
   if (katexSync && isGenericLatex) {
-    const compiled = compileMathTree(inner, true);
+    const compiled = compileMathTree(inner, true, { throwOnError: true });
     if (compiled && !compiled.ok) return null;
   }
   return renderMathBlockNode(inner, {
     unclosed: false,
     copyValue,
     flashMdCopied,
+    strict: isGenericLatex,
     fallbackAsCodeBlock: isGenericLatex && typeof buildFallbackCodeBlock === 'function' ? buildFallbackCodeBlock : null,
   });
 }

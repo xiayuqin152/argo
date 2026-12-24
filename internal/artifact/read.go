@@ -113,11 +113,15 @@ func (sc Scope) Resolve(path string) (real string, owned bool, err error) {
 }
 
 // tempRoots are the canonical directories whose files a terminal's recent
-// output may grant: /tmp, $XDG_RUNTIME_DIR and the uploads directory.
+// output or verified transcript record may grant: /tmp, $XDG_RUNTIME_DIR,
+// Argo's uploads directory, and Persona's ~/.persona/uploads directory.
 func tempRoots() []string {
 	temps := []string{"/tmp", os.Getenv("XDG_RUNTIME_DIR")}
 	if uploads, err := paths.UploadsDir(); err == nil {
 		temps = append(temps, uploads) // POST /api/upload files (BG7-01)
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		temps = append(temps, filepath.Join(home, ".persona", "uploads"))
 	}
 	var out []string
 	for _, root := range temps {
@@ -328,11 +332,11 @@ func validateSnapshot(data []byte, expected string) error {
 func documentType(path string, b []byte) (string, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
-	case ".md", ".markdown", ".html", ".htm":
+	case ".md", ".markdown", ".mdx", ".html", ".htm":
 		if bytes.IndexByte(b, 0) >= 0 {
 			break
 		}
-		if ext == ".md" || ext == ".markdown" {
+		if ext == ".md" || ext == ".markdown" || ext == ".mdx" {
 			return "text/markdown; charset=utf-8", nil
 		}
 		return "text/html; charset=utf-8", nil

@@ -271,21 +271,34 @@ func analyzeMenuBelow(rest []string) menuFooterInfo {
 	}
 	if firstBox < 0 {
 		var parts []string
+		nonBlank := 0
+		sawStatus := false
 		for _, l := range rest {
 			trimmed := strings.TrimSpace(l)
 			if trimmed == "" {
 				continue
 			}
-			if isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
+			norm := normalizeDialogLine(l)
+			if isModelSwitchReceipt(norm) || isInterruptBanner(trimmed) || isComposerStatusRow(trimmed) ||
 				isClaudeTranscriptRow(l, trimmed) ||
 				promptRow("❯>", strings.TrimLeft(l, dialogTrimChars)) ||
 				hasClaudeUnnumberedSelectionRow(l) ||
 				isSelectionChoiceRow(l) {
 				return menuFooterInfo{}
 			}
-			if norm := normalizeDialogLine(l); norm != "" {
+			if !sawStatus && isDialogFooterContinuation(norm) {
+				nonBlank++
+				if nonBlank > 3 {
+					return menuFooterInfo{}
+				}
 				parts = append(parts, norm)
+				continue
 			}
+			if isClaudeBottomStatusRow(trimmed) {
+				sawStatus = true
+				continue
+			}
+			return menuFooterInfo{}
 		}
 		joined := strings.Join(parts, " ")
 		if isModelSwitchReceipt(joined) || isInterruptBanner(joined) {
@@ -510,17 +523,25 @@ func parseUnnumberedOptionBlock(lines []string, minStart, optEnd int) (optStart,
 	return optStart, highlighted, options, true
 }
 
+func isDialogHeadingLine(trimmed string) bool {
+	if strings.Contains(trimmed, "?") {
+		return true
+	}
+	return hasPrefixFoldASCII(trimmed, "warning: claude code") ||
+		hasPrefixFoldASCII(trimmed, "choose the text style")
+}
+
 func hasQuestionHeadingAbove(lines []string, menuStart int, prompt string) bool {
-	if strings.Contains(prompt, "?") {
+	if isDialogHeadingLine(prompt) {
 		return true
 	}
 	blanks := 0
-	for k := menuStart - 1; k >= max(0, menuStart-10); k-- {
+	for k := menuStart - 1; k >= max(0, menuStart-16); k-- {
 		raw := lines[k]
 		trimmed := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
 		if trimmed == "" {
 			blanks++
-			if blanks > 2 {
+			if blanks > 4 {
 				break
 			}
 			continue
@@ -529,7 +550,7 @@ func hasQuestionHeadingAbove(lines []string, menuStart int, prompt string) bool 
 			strings.HasPrefix(strings.TrimSpace(raw), "❯") || strings.HasPrefix(strings.TrimSpace(raw), "●") {
 			break
 		}
-		if strings.Contains(trimmed, "?") {
+		if isDialogHeadingLine(trimmed) {
 			return true
 		}
 	}
@@ -612,13 +633,24 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 	}
 
 	// Extract the prompt and optional detail block above menuStart.
-	var promptLines []string
+	var blocks [][]string
+	var curBlock []string
 	dividerIdx := -1
-	for k := menuStart - 1; k >= 0 && len(promptLines) < 6; k-- {
+	sawTopBorder := false
+	blanks := 0
+	for k := menuStart - 1; k >= max(0, menuStart-16); k-- {
 		raw := lines[k]
 		trimmed := strings.TrimSpace(strings.TrimLeft(raw, " │┃"))
 		if trimmed == "" {
-			if len(promptLines) > 0 {
+			if len(curBlock) > 0 {
+				blocks = append([][]string{curBlock}, blocks...)
+				curBlock = nil
+				if numbered {
+					break
+				}
+			}
+			blanks++
+			if blanks > 4 {
 				break
 			}
 			continue
@@ -627,12 +659,49 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 			dividerIdx = k
 			break
 		}
-		if isBoxBorder(raw) || isTopBoxBorder(raw) || strings.HasPrefix(strings.TrimSpace(raw), "❯") || strings.HasPrefix(strings.TrimSpace(raw), "●") {
+		if isBoxBorder(raw) || isTopBoxBorder(raw) {
+			sawTopBorder = true
 			break
 		}
-		promptLines = append([]string{trimmed}, promptLines...)
+		if strings.HasPrefix(strings.TrimSpace(raw), "❯") || strings.HasPrefix(strings.TrimSpace(raw), "●") {
+			break
+		}
+		if len(curBlock) < 6 {
+			curBlock = append([]string{trimmed}, curBlock...)
+		}
 	}
-	prompt := strings.Join(promptLines, " ")
+	if len(curBlock) > 0 {
+		blocks = append([][]string{curBlock}, blocks...)
+	}
+	var prompt string
+	var extraDetail string
+	if len(blocks) > 1 {
+		headingIdx := -1
+		if sawTopBorder && isDialogHeadingLine(strings.Join(blocks[0], " ")) {
+			headingIdx = 0
+		} else {
+			for i := len(blocks) - 1; i >= 0; i-- {
+				if isDialogHeadingLine(strings.Join(blocks[i], " ")) {
+					headingIdx = i
+					break
+				}
+			}
+		}
+		if headingIdx >= 0 {
+			prompt = strings.Join(blocks[headingIdx], " ")
+			if headingIdx+1 < len(blocks) {
+				var rest []string
+				for _, blk := range blocks[headingIdx+1:] {
+					rest = append(rest, strings.Join(blk, " "))
+				}
+				extraDetail = strings.Join(rest, "\n")
+			}
+		} else {
+			prompt = strings.Join(blocks[len(blocks)-1], " ")
+		}
+	} else if len(blocks) > 0 {
+		prompt = strings.Join(blocks[0], " ")
+	}
 	if !numbered && !hasQuestionHeadingAbove(lines, menuStart, prompt) {
 		return ClaudeMenu{}, false
 	}
@@ -655,6 +724,8 @@ func ClaudeDialogMenu(lines []string) (ClaudeMenu, bool) {
 			detailLines = append([]string{trimmed}, detailLines...)
 		}
 		detail = strings.Join(detailLines, "\n")
+	} else if extraDetail != "" {
+		detail = extraDetail
 	}
 	if hasControlRune(prompt) || hasControlRune(detail) {
 		return ClaudeMenu{}, false

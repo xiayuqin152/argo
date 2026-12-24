@@ -7,6 +7,7 @@ import { copyText } from './clipboard.js';
 import { previewText, autoLabel, normalizeUserTurns } from './agentrail-model.js';
 import { nearChatBottom } from './agent-chat-model.js';
 import { unwrapPastedContent, stripNativeImagePlaceholders } from './images-model.js';
+import { plainMarkdownExcerpt as astPlainMarkdownExcerpt } from './markdown-model.js';
 
 const TICK_PITCH = 9;
 const MAX_CHAT_TICKS = 200;
@@ -113,10 +114,11 @@ function isMarkdownTableSep(line) {
 }
 
 export function plainMarkdownExcerpt(raw, max = 220) {
+  if (typeof astPlainMarkdownExcerpt === 'function') return astPlainMarkdownExcerpt(raw, max);
   let s = String(raw || '');
   if (!s.trim()) return '';
   if (s.includes('<!--')) s = s.replace(MD_HTML_COMMENT_RE, ' ');
-  s = s.replace(/\r\n?/g, '\n');
+  s = s.replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, ' ');
   if (s.includes('[')) {
     if (s.includes('![')) s = s.replace(MD_IMAGE_RE, '$1');
     s = s.replace(MD_LINK_RE, '$1');
@@ -127,11 +129,11 @@ export function plainMarkdownExcerpt(raw, max = 220) {
     while (line) {
       const prev = line;
       while (line.startsWith('>')) line = line.slice(1).replace(/^[ \t]+/, '');
-      if (!line || line === '$$' || line === '\\[' || line === '\\]' || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line)) {
+      if (!line || /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.test(line) || line === '$$' || line === '\\[' || line === '\\]' || isMarkdownFenceLine(line) || isMarkdownHorizRule(line) || isMarkdownTableSep(line)) {
         line = '';
         break;
       }
-      line = line.replace(/^[-*+][ \t]+(?:\[[ xX]\][ \t]+)?/, '');
+      line = line.replace(/^(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, '');
       line = line.replace(/^#{1,6}(?:[ \t]+|$)/, '');
       line = line.trim();
       if (line === prev) break;
@@ -139,7 +141,7 @@ export function plainMarkdownExcerpt(raw, max = 220) {
     if (line) kept.push(line);
   }
   if (!kept.length) return '';
-  const joined = kept.join(' ').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+  const joined = kept.join(' ').replace(/~~/g, '').replace(/[*`]/g, '').replace(/(^|[\s\p{P}])_+|_+($|[\s\p{P}])/gu, '$1$2').replace(/\s+/g, ' ').trim();
   return joined ? previewText(joined, max) : '';
 }
 
@@ -278,6 +280,7 @@ export class ChatRail {
     this.preview = h('div.agent-rail-preview.chat-rail-preview', { hidden: true });
     this.el = h('div.agent-rail.chat-rail', {
       role: 'group', tabindex: '0', 'aria-label': '用户消息', 'aria-orientation': 'vertical',
+      title: '提问导航 · 悬停预览 / 点击或拖拽跳转',
     }, this.track, this.preview, this.status);
     this.el.hidden = true;
     this.el.dataset.state = 'hidden';
@@ -928,6 +931,26 @@ export class ChatRail {
       }
     }
     if (!userNodes.length) {
+      // When the visible window holds only assistant/process blocks of a long
+      // turn whose user bubble is above `this.chat.start`, keep `current` on
+      // the owning turn (latest turn within the visible slice upper bound).
+      const vis = this.chat.windowPage?.visible;
+      const visEnd = vis?.length ? vis[vis.length - 1]?.offset : null;
+      const windowEnd = Number.isFinite(visEnd) ? visEnd : (Number.isFinite(this.chat.end) ? this.chat.end : -1);
+      if (kids.length > 0 && windowEnd >= 0) {
+        let bestIdx = -1;
+        for (let i = this.turns.length - 1; i >= 0; i--) {
+          const off = this.turns[i]?.offset;
+          if (off !== null && off !== undefined && Number.isFinite(off) && off <= windowEnd) {
+            bestIdx = i;
+            break;
+          }
+        }
+        if (bestIdx >= 0) {
+          this.setCurrentIndex(bestIdx);
+          return;
+        }
+      }
       this.setCurrentIndex(null);
       return;
     }

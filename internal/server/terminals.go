@@ -183,10 +183,11 @@ type terminalUnmanaged struct {
 // unmanagedAsk is a hand-started CLI's open question, read-only: Loom does not
 // answer for a CLI it did not launch; the user answers in the terminal.
 type unmanagedAsk struct {
-	QuestionID string   `json:"questionID,omitempty"`
-	Kind       string   `json:"kind"` // question or permission
-	Text       string   `json:"text"`
-	Options    []string `json:"options,omitempty"`
+	QuestionID     string   `json:"questionID,omitempty"`
+	Kind           string   `json:"kind"` // question or permission
+	Text           string   `json:"text"`
+	Options        []string `json:"options,omitempty"`
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	// PlainText is true when the ask comes from a finished turn's plain-text
 	// trailing question (endsAsking), rather than an interactive tool/permission dialog.
 	PlainText bool `json:"plainText,omitempty"`

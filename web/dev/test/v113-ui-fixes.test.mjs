@@ -37,6 +37,12 @@ test('file-markdown.js: renderFileMarkdown attaches retryImageWithMediaKey on re
     './clipboard.js': { copyText() {} },
     './markdown-model.js': await import('../../js/markdown-model.js'),
     './highlight-model.js': await import('../../js/highlight-model.js'),
+    './table-model.js': await import('../../js/table-model.js'),
+    './chat-code-model.js': await import('../../js/chat-code-model.js'),
+    './chat-mermaid.js': {
+      renderChatMermaidBlock: (t) => makeEl('div', {}, t),
+      openCodeZoomModal: () => {},
+    },
     './chat-math.js': {
       renderMathBlockNode: (t) => makeEl('div', {}, t),
       renderMathInlineNode: (t) => makeEl('span', {}, t),

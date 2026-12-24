@@ -57,10 +57,89 @@ const maxPooledScreenCells = 65536
 // RIS (\x1bc) for a full terminal reset, and clears scrollback via ED 3.
 const screenPoolResetSeq = "\x18\x18\x18\x18\x1bc\x1b[3J"
 
+type emuOSCState struct {
+	state   ansiparser.State
+	utf8Rem uint8
+}
+
+func (s *emuOSCState) advance(b byte) (sanitize bool) {
+	if s.state == ansiparser.Utf8State {
+		if s.utf8Rem > 1 {
+			s.utf8Rem--
+		} else {
+			s.utf8Rem = 0
+			s.state = ansiparser.GroundState
+		}
+		return false
+	}
+	if s.state == ansiparser.OscStringState && b >= 0x80 {
+		// Rewriting b to '?' keeps x/ansi in OscStringState (PutAction) and
+		// prevents UTF-8 continuation byte 0x9C from acting as C1 ST.
+		return true
+	}
+	next, _ := ansiparser.Table.Transition(s.state, b)
+	s.state = next
+	if next == ansiparser.Utf8State {
+		switch {
+		case b <= 0xdf:
+			s.utf8Rem = 1
+		case b <= 0xef:
+			s.utf8Rem = 2
+		default:
+			s.utf8Rem = 3
+		}
+	}
+	return false
+}
+
 type screenEmuSlot struct {
 	emu      *termvt.Emulator
 	altUsed  bool
 	maxCells int
+	oscState emuOSCState
+}
+
+// sanitizeEmulatorOSC replaces non-ASCII bytes (>= 0x80) inside OSC payloads
+// (\x1b] / 0x9D ... \x07 or \x1b\\) with '?' before feeding charmbracelet/x/vt@v0.1.0,
+// tracking transitions with ansiparser.Table.Transition + UTF-8 continuation length
+// so ESC+C0, interrupted UTF-8 before \x1b], and C1 0x9D OSC stay in lockstep with x/vt.
+func sanitizeEmulatorOSC(p []byte, state *emuOSCState) []byte {
+	scan := *state
+	needCopy := false
+	for i := 0; i < len(p); i++ {
+		if scan.advance(p[i]) {
+			needCopy = true
+			break
+		}
+	}
+	if !needCopy {
+		*state = scan
+		return p
+	}
+	st := *state
+	out := make([]byte, len(p))
+	copy(out, p)
+	for i := 0; i < len(out); i++ {
+		if st.advance(out[i]) {
+			out[i] = '?'
+		}
+	}
+	*state = st
+	return out
+}
+
+func (s *screenEmuSlot) write(p []byte) error {
+	if s == nil {
+		return nil
+	}
+	return safeEmulatorWriteWithOSC(s.emu, p, &s.oscState)
+}
+
+func writeSlotOrEmu(slot *screenEmuSlot, emu *termvt.Emulator, p []byte) error {
+	if slot != nil {
+		return safeEmulatorWriteWithOSC(slot.emu, p, &slot.oscState)
+	}
+	return safeEmulatorWrite(emu, p)
 }
 
 func (s *screenEmuSlot) recordSize(cols, rows int) {
@@ -111,9 +190,11 @@ func releaseScreenEmulatorSlot(slot *screenEmuSlot) {
 	if slot == nil || slot.emu == nil || slot.altUsed || slot.emu.IsAltScreen() || slot.maxCells > maxPooledScreenCells {
 		return
 	}
-	if err := safeEmulatorWrite(slot.emu, []byte(screenPoolResetSeq)); err != nil {
+	slot.oscState = emuOSCState{}
+	if err := slot.write([]byte(screenPoolResetSeq)); err != nil {
 		return
 	}
+	slot.oscState = emuOSCState{}
 	if slot.altUsed || slot.emu.IsAltScreen() {
 		return
 	}
@@ -534,17 +615,23 @@ func newScreenEmulator(cols, rows int) *termvt.Emulator {
 
 // safeEmulatorWrite feeds p into emu, recovering any panic in the third-party
 // VT emulator so callers never crash ptyd or leave locks held.
-func safeEmulatorWrite(emu *termvt.Emulator, p []byte) (err error) {
+func safeEmulatorWrite(emu *termvt.Emulator, p []byte) error {
+	var oscState emuOSCState
+	return safeEmulatorWriteWithOSC(emu, p, &oscState)
+}
+
+func safeEmulatorWriteWithOSC(emu *termvt.Emulator, p []byte, oscState *emuOSCState) (err error) {
 	if emu == nil || len(p) == 0 {
 		return nil
 	}
+	clean := sanitizeEmulatorOSC(p, oscState)
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("ptyd: recovered VT emulator panic: %v\n%s", r, debug.Stack())
 			err = fmt.Errorf("vt emulator panic: %v", r)
 		}
 	}()
-	_, err = emu.Write(p)
+	_, err = emu.Write(clean)
 	return err
 }
 
@@ -1159,7 +1246,7 @@ func (t *terminal) screen() (result Screen) {
 			delta = t.replay.readAtLocked(readStart, readLen)
 		}
 		t.replay.RUnlock()
-		if err := safeEmulatorWrite(st.emu, delta); err != nil {
+		if err := writeSlotOrEmu(st.emuSlot, st.emu, delta); err != nil {
 			st.discardEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
@@ -1213,7 +1300,7 @@ func (t *terminal) screen() (result Screen) {
 		emu := slot.emu
 		var writeErr error
 		if len(prefix) > 0 {
-			writeErr = safeEmulatorWrite(emu, prefix)
+			writeErr = slot.write(prefix)
 		}
 		dataEnd := cp.off + int64(len(data))
 		curOff := cp.off
@@ -1223,7 +1310,7 @@ func (t *terminal) screen() (result Screen) {
 			}
 			segEnd := min(sz.Offset, dataEnd)
 			if segEnd > curOff {
-				writeErr = safeEmulatorWrite(emu, data[curOff-cp.off:segEnd-cp.off])
+				writeErr = slot.write(data[curOff-cp.off : segEnd-cp.off])
 				curOff = segEnd
 			}
 			if writeErr == nil && sz.Cols > 0 && sz.Rows > 0 {
@@ -1235,7 +1322,7 @@ func (t *terminal) screen() (result Screen) {
 			}
 		}
 		if writeErr == nil && curOff < dataEnd {
-			writeErr = safeEmulatorWrite(emu, data[curOff-cp.off:])
+			writeErr = slot.write(data[curOff-cp.off:])
 		}
 		if writeErr == nil {
 			targetCols, targetRows := max(cols, 1), max(rows, 1)
@@ -1267,7 +1354,7 @@ func (t *terminal) screen() (result Screen) {
 		}
 		// Acquire replacement before releasing old st.emuSlot so st.emu != oldEmu.
 		slot := acquireScreenEmulator(cols, rows)
-		if err := safeEmulatorWrite(slot.emu, full); err != nil {
+		if err := slot.write(full); err != nil {
 			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
@@ -1310,7 +1397,7 @@ func RenderScreen(out []byte, cols, rows int) Screen {
 		out = out[cut:]
 	}
 	slot := acquireScreenEmulator(cols, rows)
-	if err := safeEmulatorWrite(slot.emu, out); err != nil {
+	if err := slot.write(out); err != nil {
 		return fallbackScreen(cols, rows)
 	}
 	sc := snapshotEmulator(slot.emu, cols, rows)

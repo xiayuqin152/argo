@@ -136,6 +136,7 @@ async function fixture() {
   await workspace.evaluate();
   const comparison = new SourceTextModule(await source('task-report-comparison.js'), { context });
   await comparison.link((path) => path === './util.js' ? util : path === './team-model.js' ? model
+    : path === './session-markdown.js' ? synthetic({ renderMarkdown: () => null })
     : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
   await comparison.evaluate();
   const team = new SourceTextModule(await source('team.js'), { context });

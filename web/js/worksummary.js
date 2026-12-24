@@ -9,6 +9,7 @@ import { focusRef, stillFocused } from './state.js';
 import { modal, toast } from './ui.js';
 import { writeClipboard } from './clipboard.js';
 import { summaryMarkdown } from './worksummary-model.js';
+import { renderMarkdown } from './session-markdown.js';
 
 let opening = false;
 // p is the session pane; its agent card names the run.
@@ -37,9 +38,25 @@ export async function openWorkSummary(p) {
   }
   const text = h('textarea.text.ws-summary', { 'aria-label': '摘要 Markdown（可编辑）', spellcheck: 'false', rows: '18' });
   text.value = markdown;
+  const previewBox = h('div.ws-summary-preview.sv-text', { hidden: true, tabindex: '0', 'aria-label': '摘要预览' });
+  const editTab = h('button.btn.sm', { type: 'button', 'aria-pressed': 'true' }, '编辑');
+  const previewTab = h('button.btn.sm', { type: 'button', 'aria-pressed': 'false' }, '预览');
+  const setMode = (preview) => {
+    editTab.setAttribute('aria-pressed', String(!preview));
+    previewTab.setAttribute('aria-pressed', String(preview));
+    text.hidden = preview;
+    previewBox.hidden = !preview;
+    if (preview) {
+      const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(text.value) : null;
+      previewBox.replaceChildren(...(Array.isArray(mdNodes) ? mdNodes : [h('pre', text.value)]));
+    }
+  };
+  editTab.onclick = () => setMode(false);
+  previewTab.onclick = () => setMode(true);
+  const modeBar = h('div.ws-summary-tabs', { role: 'group', 'aria-label': '摘要视图' }, editTab, previewTab);
   await modal({
     title: '复制摘要',
-    body: h('div', text,
+    body: h('div', modeBar, text, previewBox,
       masked ? h('p.hint.ws-summary-masked', { role: 'note' }, '已隐去疑似凭据（token、密钥、Authorization 等），显示为 ***。') : null,
       h('p.hint', '只在本地生成，不调模型，不会发出去。复制前可以直接改。')),
     buttons: [

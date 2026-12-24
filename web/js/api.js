@@ -646,7 +646,7 @@ export function createApi(hostClient) {
   // TM-14: several paths in one request → {items: [{path, dir, size, mtime} | null]} in order
   // FT124-03: which parts of terminal lines internal/redact masks (UTF-16 ranges per line).
   redactSpans: (lines) => req('POST', '/api/redact/spans', { lines }, { quiet: true }),
-  stats: (ws, paths) => req('GET', `/api/stats?${qs({ ws, path: paths })}`, undefined, { quiet: true, ...SLOW_READ }),
+  stats: (ws, paths, terminal) => req('GET', `/api/stats?${qs({ ws, ...(terminal ? { terminal } : {}), path: paths })}`, undefined, { quiet: true, ...SLOW_READ }),
   gitStatus: (ws, roots, { signal = null } = {}) => req('GET', `/api/git/status?${qs({ ws, roots })}`, undefined, { quiet: true, signal, ...SLOW_READ }),
   abortPlan: (ws, root, kind) => req('GET', `/api/git/abort?${qs({ ws, root, kind })}`),
   abortGit: (ws, root, kind, backup) => req('POST', '/api/git/abort', { ws, root, kind, backup }),
@@ -746,7 +746,7 @@ export function createApi(hostClient) {
     const q = qs({ turn: turn || undefined, prompt: prompt || undefined, session: session || undefined });
     return req('GET', `/api/agents/${enc(run)}/answer${q ? '?' + q : ''}`);
   },
-  agentPlan: (run, id) => req('GET', `/api/agents/${enc(run)}/plan?id=${enc(id)}`),
+  agentPlan: (run, id, opts) => req('GET', `/api/agents/${enc(run)}/plan?id=${enc(id)}`, undefined, opts),
   // FT93-01 「记为结论」, kept in the run's Argo state.
   addConclusion: (run, body) => req('POST', `/api/agents/${enc(run)}/conclusions`, body),
   removeConclusion: (run, id) => req('DELETE', `/api/agents/${enc(run)}/conclusions/${enc(id)}`),

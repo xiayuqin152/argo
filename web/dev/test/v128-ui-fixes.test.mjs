@@ -156,6 +156,7 @@ test('agent-chat-delegation routes cross-workspace floating pane buttons through
     './host-client.js': { activeHostID: () => curHost },
     './bgtasks.js': { bgTasks: () => [], openBgTask: (t) => bgOpened.push(t) },
     './agent-chat-tools-model.js': { chatElapsed: () => '1s' },
+    './session-markdown.js': { renderMarkdown: (t) => [h('p', t)] },
   };
   const { cache } = await loadInVm('agent-chat-delegation.js', { stubs: stubMap, globals: { document: dom.document } });
   assert.ok(cache.size > 0);

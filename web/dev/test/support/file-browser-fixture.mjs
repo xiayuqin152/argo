@@ -197,7 +197,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'images-model.js': { isImage: p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p), fileURL: f => `${f.hostID}|${f.ws}|${f.path}` },
     'page-key.js': { mediaURL: (u) => u, retryImageWithMediaKey: () => {} },
     'html-preview.js': { prepareHTMLPreview: (text, file, roots, options) => request('html-preview', { text, file, roots, ...options }) },
-    'file-markdown.js': { renderFileMarkdown: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
+    'file-markdown.js': { renderFileMarkdown: () => [], extractMarkdownHeadings: () => [], renderFileInlineNodes: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
     'quick-open-model.js': { noteRecentFile: value => recent.push(value) }, 'file-links.js': { openLocalPath: noop },
     'bridge.js': { openExternal: noop }, 'link-actions.js': { openSystem: noop }, 'clipboard.js': { copyText: noop },
     'ui.js': { toast: (...a) => toasts.push(a), modal: modal || noop, confirmDialog: confirmDialog || noop },

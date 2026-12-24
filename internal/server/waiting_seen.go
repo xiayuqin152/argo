@@ -115,7 +115,7 @@ func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *termin
 						}
 					}
 					u.waitingAsks = append(u.waitingAsks, askView{QuestionID: id, Agent: a.ID, Name: a.Name,
-						Kind: ask.Kind, Text: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, At: ask.At})
+						Kind: ask.Kind, Text: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, OptionPreviews: ask.OptionPreviews, At: ask.At})
 					ids = append(ids, id)
 				}
 			}
@@ -123,7 +123,7 @@ func (s *Server) manualWaitingIDs(ctx context.Context, info ptyd.Info, u *termin
 	}
 	if len(u.waitingAsks) > 0 {
 		ask := u.waitingAsks[0]
-		u.Ask = &unmanagedAsk{QuestionID: ask.QuestionID, Kind: ask.Kind, Text: ask.Text, Options: ask.Options}
+		u.Ask = &unmanagedAsk{QuestionID: ask.QuestionID, Kind: ask.Kind, Text: ask.Text, Options: ask.Options, OptionPreviews: ask.OptionPreviews}
 	}
 	if len(ids) == 0 {
 		ids = append(ids, questionIdentity(m, model.Agent{Ask: &model.Ask{Kind: "question", At: u.StateAt}}))

@@ -2,6 +2,12 @@ import { nativeMembers, memberTasks } from './agent-members-model.js';
 import { memberModel } from './team-search-model.js';
 import { taskHeads, rowTone } from './bgtasks-model.js';
 import { memberLifecycle, stateEnded, taskAsk } from './team-model.js';
+import { plainMarkdownExcerpt } from './markdown-model.js';
+
+const cleanPreview = (s) => {
+  if (!s) return '';
+  return typeof plainMarkdownExcerpt === 'function' ? plainMarkdownExcerpt(s, 160) : String(s).replace(/\s+/g, ' ').trim();
+};
 
 const titles = {
   waiting: '等待主会话', error: '执行失败', active: '进行中', starting: '启动中', queued: '排队中',
@@ -48,7 +54,7 @@ export function projectDelegations(calls, card, tasks, run) {
     if (!call) continue;
     const tone = nativeTone(m);
     live.set(call, { id: m.id, model: modelLabel(m), started: m.started, ended: m.ended || '', steps: m.steps || 0,
-      phase: m.phase || '', tone, reply: m.activity, preview: tone === 'active' && m.activity || '' });
+      phase: m.phase || '', tone, reply: m.activity, preview: tone === 'active' && cleanPreview(m.activity) || '' });
   }
   if (run && calls.some(c => c.delegate.task)) {
     const heads = taskHeads(tasks.filter(t => t.run === run), memberTasks(card));
@@ -61,7 +67,7 @@ export function projectDelegations(calls, card, tasks, run) {
       live.set(call, { id: 'task:' + task.id, task: task.id, title: task.name, model: task.model || task.cli,
         started: task.started || task.created, ended: task.finished || member?.ended || '',
         steps: task.steps || member?.steps || 0, phase: task.phase || member?.phase || '',
-        tone, preview: tone === 'active' && task.progress || '',
+        tone, preview: tone === 'active' && cleanPreview(task.progress) || '',
         reply: task.progress || task.summary || task.errorSummary || task.queueMessage });
     }
   }
@@ -124,7 +130,7 @@ export function taskRoundRows(history, tasks) {
     return {
       id: 'task:' + record.id, title: `第 ${record.round} 轮`, model: modelLabel(null, task), tone, state: titles[tone],
       started: task.started || task.created, ended: task.finished,
-      preview: tone === 'active' ? task.progress : tone === 'done' ? task.summary : '',
+      preview: tone === 'active' ? cleanPreview(task.progress) : tone === 'done' ? cleanPreview(task.summary) : '',
     };
   });
 }
@@ -135,7 +141,7 @@ export function sessionDelegates(card, tasks, history = [], search = false) {
     const tone = nativeTone(m);
     return {
       id: 'native:' + m.id, title: m.name || '子代理', model: modelLabel(m),
-      tone, started: m.started, ended: m.ended, steps: m.steps || 0, preview: tone === 'active' && m.activity || '',
+      tone, started: m.started, ended: m.ended, steps: m.steps || 0, preview: tone === 'active' && cleanPreview(m.activity) || '',
       workflow: m.workflow, phase: m.phase,
     };
   });
@@ -159,7 +165,7 @@ export function sessionDelegates(card, tasks, history = [], search = false) {
         ...(record?.rounds > 1 && { family: record.taskID, rounds: record.rounds, round: record.round }),
         id: 'task:' + task.id, task: task.id, title: task.name || member?.name || 'Argo Task',
         model: modelLabel(member, task), steps: task.steps || member?.steps || 0,
-        tone, preview: tone === 'active' ? task.progress : search && tone === 'done' ? record?.summary : '', created: task.created,
+        tone, preview: tone === 'active' ? cleanPreview(task.progress) : search && tone === 'done' ? cleanPreview(record?.summary) : '', created: task.created,
         started: task.started || member?.started || task.created, ended: task.finished || member?.ended,
         workflow: member?.workflow || task.workflow, phase: member?.phase || task.phase,
       });

@@ -3,14 +3,14 @@ import { h, icon } from './util.js';
 import { openExternal } from './bridge.js';
 import { toast } from './ui.js';
 import { copyText } from './clipboard.js';
-import { parseMarkdown, safeCodeHttpUrl } from './markdown-model.js';
+import { parseMarkdown, parseInline, safeCodeHttpUrl } from './markdown-model.js';
 import { highlight } from './highlight-model.js';
 import { safeTSVCell } from './table-model.js';
 import { isDiffLanguage, isMermaidLanguage, parseDiffLines, resolveTableColumnAlignments, isBoldSummaryRow } from './chat-code-model.js';
 import { renderChatMermaidBlock, openCodeZoomModal } from './chat-mermaid.js';
 import { estimateMathEmWidth } from './chat-math-model.js';
 import { renderMathBlockNode, renderMathInlineNode, tryRenderFencedMathBlock } from './chat-math.js';
-import { chatSourceFile } from './chat-source-links-model.js';
+import { chatSourceFile, findProsePathCandidates, settledPathScanText } from './chat-source-links-model.js';
 import { viewImage } from './images.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 
@@ -75,7 +75,7 @@ export function inlineEmWidth(nodes, limit = Infinity) {
         if (!Number.isFinite(w) || w > bound) return w;
         continue;
       }
-      if (n.type === 'strong' || n.type === 'em' || n.type === 'link') {
+      if (n.type === 'strong' || n.type === 'em' || n.type === 'del' || n.type === 'link') {
         w = walk(n.children, w);
         if (!Number.isFinite(w) || w > bound) return w;
         continue;
@@ -107,6 +107,7 @@ function extractCellTSVText(node) {
   if (node.nodeType === 3) return node.nodeValue ?? node.data ?? node._text ?? '';
   const tag = String(node.tagName || node.localName || '').toLowerCase();
   if (tag === 'button') return '';
+  if (tag === 'br') return '\n';
   if (node.dataset?.tex !== undefined) return node.dataset.tex;
   const kids = node.childNodes;
   if (!kids || typeof kids.length !== 'number') return node.textContent || '';
@@ -179,20 +180,39 @@ function hasPointerSelectionOn(e, el) {
 // Pure http(s) URL inside an inline code span (e.g. `https://...`): treated
 // as an actionable link instead of copy-only so users can open it in Argo's
 // browser, the system browser, or copy it from the shared link menu.
+function hasCleanFallbackUrlTail(raw) {
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '(') paren++;
+    else if (ch === ')') { if (--paren < 0) return false; }
+    else if (ch === '[') bracket++;
+    else if (ch === ']') { if (--bracket < 0) return false; }
+  }
+  if (paren !== 0 || bracket !== 0) return false;
+  return !/[.,;:!?'"*_~]$/.test(raw);
+}
+
+function isValidFallbackHost(host) {
+  if (!host) return false;
+  if (/^\[[0-9a-f:.]+\]$/i.test(host)) return true;
+  const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
+  if (!trimmed || !/[a-z0-9]/i.test(trimmed)) return false;
+  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(trimmed);
+}
+
 function resolveCodeHttpUrl(text) {
   if (typeof safeCodeHttpUrl === 'function') return safeCodeHttpUrl(text);
   const raw = String(text || '').trim();
-  if (!raw || /[\s\x00-\x1f\x7f{}<>\\"`]/.test(raw) || !/^https?:\/\//i.test(raw)) return '';
+  if (!raw || !/^https?:\/\/[\x21-\x7e]+$/i.test(raw) || /["'<>\\`{}]/.test(raw)) return '';
+  if (/^https?:\/\/[^/?#]*@/i.test(raw) || !hasCleanFallbackUrlTail(raw)) return '';
   if (typeof URL === 'function') {
     try {
       const u = new URL(raw);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-      const host = u.hostname;
-      if (!host) return '';
-      if (!/^\[[0-9a-f:.]+\]$/i.test(host)) {
-        const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
-        if (!trimmed || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/i.test(trimmed)) return '';
-      }
+      if (u.username !== '' || u.password !== '') return '';
+      if (!isValidFallbackHost(u.hostname)) return '';
       return u.href;
     } catch { return ''; }
   }
@@ -201,11 +221,7 @@ function resolveCodeHttpUrl(text) {
   if (!(first?.type === 'link' && !first.relative && first.href)) return '';
   const m = first.href.match(/^https?:\/\/(\[[0-9a-f:.]+\]|[^/:?#]+)/i);
   const host = m ? m[1] : '';
-  if (!host) return '';
-  if (!/^\[[0-9a-f:.]+\]$/i.test(host)) {
-    const trimmed = host.endsWith('.') && host.length > 1 ? host.slice(0, -1) : host;
-    if (!trimmed || !/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/i.test(trimmed)) return '';
-  }
+  if (!isValidFallbackHost(host)) return '';
   return first.href;
 }
 
@@ -245,13 +261,74 @@ function makeExternalLink(href, children, options, cls = '') {
   return h(cls ? `a.${cls}` : 'a', attrs, ...children);
 }
 
+function replaceDomNodeWithMany(oldNode, replacementNodes) {
+  const parent = oldNode?.parentNode;
+  if (!parent || !replacementNodes.length) return;
+  if (typeof oldNode.replaceWith === 'function') {
+    oldNode.replaceWith(...replacementNodes);
+    return;
+  }
+  if (typeof parent.insertBefore === 'function') {
+    for (const r of replacementNodes) parent.insertBefore(r, oldNode);
+    oldNode.remove?.();
+    return;
+  }
+  if (Array.isArray(parent.childNodes)) {
+    const idx = parent.childNodes.indexOf(oldNode);
+    if (idx >= 0) {
+      for (const r of replacementNodes) r.parentNode = parent;
+      parent.childNodes.splice(idx, 1, ...replacementNodes);
+      oldNode.parentNode = null;
+    }
+  }
+}
+
+export function renderInlineNodes(nodes, options) {
+  return inlineNodes(nodes, options);
+}
+
+export function renderInlineRichText(text, options = null) {
+  const s = String(text ?? '');
+  if (!s) return [];
+  if (typeof parseInline !== 'function') return [s];
+  const tokens = parseInline(s, { relativeLinks: Boolean(options?.source), images: false });
+  const interactive = options?.interactive !== false;
+  const needsInteractiveTextPass = interactive && (
+    typeof options?.renderText === 'function'
+    || (!options?.inLink && Boolean(options?.openFile && options?.source)
+      && typeof findProsePathCandidates === 'function'
+      && (typeof options?.checkProseSourceFile === 'function' || typeof options?.onProseSourceCandidate === 'function'))
+  );
+  if (tokens.length === 1 && tokens[0].type === 'text' && !needsInteractiveTextPass) return [tokens[0].text];
+  if (!interactive) {
+    const renderInert = (list) => list.flatMap((n) => {
+      if (!n) return [];
+      switch (n.type) {
+        case 'br': return [h('br')];
+        case 'code': return [h('code', n.text)];
+        case 'math':
+          return [typeof renderMathInlineNode === 'function'
+            ? renderMathInlineNode(n.text, { display: Boolean(n.display), inLink: true })
+            : h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code.sv-math-pending', n.text))];
+        case 'strong': return [h('strong', ...renderInert(n.children))];
+        case 'em': return [h('em', ...renderInert(n.children))];
+        case 'del': return [h('del', ...renderInert(n.children))];
+        case 'link': return [h('span.chat-inline-url', ...renderInert(n.children))];
+        default: return [document.createTextNode(n.text || '')];
+      }
+    });
+    return renderInert(tokens);
+  }
+  return inlineNodes(tokens, options || {});
+}
+
 function inlineNodes(nodes, options) {
   const makeAnchor = (file, children) => {
     const labelPath = file ? (file.path || file.relPath || '') : '';
     return h('a.chat-source-link', { href: '#', title: `${labelPath}${file.line ? ':' + file.line : ''}`, onclick: (e) => { e.preventDefault(); options.openFile(file); } }, ...children);
   };
   const local = (text, children, markdown = false) => {
-    const file = options?.openFile && chatSourceFile(text, options.source, markdown);
+    const file = options?.openFile && typeof chatSourceFile === 'function' && chatSourceFile(text, options.source, markdown);
     return file ? makeAnchor(file, children) : null;
   };
   const makeCopyCodeEl = (rawText, chip) => {
@@ -268,59 +345,132 @@ function inlineNodes(nodes, options) {
     }, rawText);
     return codeEl;
   };
-  return nodes.map((n, idx) => {
+  return (nodes || []).flatMap((n, idx) => {
     switch (n.type) {
+      case 'br': return [h('br')];
       case 'code': {
         const chip = n.text.length > 0 && n.text.length <= 24 && !/\s/.test(n.text);
         if (!options?.inLink) {
-          const candidate = options?.openFile ? chatSourceFile(n.text, options.source, false) : null;
+          const candidate = options?.openFile && typeof chatSourceFile === 'function' ? chatSourceFile(n.text, options.source, false) : null;
           if (candidate) {
             const verdict = typeof options?.checkSourceFile === 'function' ? options.checkSourceFile(candidate) : true;
-            if (verdict !== false) {
+            if (verdict === true || (verdict && typeof verdict === 'object')) {
               const effectiveFile = verdict && typeof verdict === 'object' ? verdict : candidate;
-              let anchor = makeAnchor(effectiveFile, [n.text]);
-              const codeWrap = h('code', chip ? { dataset: { chip: '' } } : null, anchor);
-              if (verdict === undefined && typeof options?.onCodeSourceCandidate === 'function') {
-                options.onCodeSourceCandidate(candidate, codeWrap, {
-                  updateTarget: (resolved) => {
-                    if (!resolved || resolved === effectiveFile) return;
-                    const nextAnchor = makeAnchor(resolved, [n.text]);
-                    codeWrap.replaceChildren(nextAnchor);
-                    anchor = nextAnchor;
-                  },
-                  demoteToCopy: () => {
-                    codeWrap.replaceWith?.(makeCopyCodeEl(n.text, chip));
-                  },
-                });
-              }
-              return codeWrap;
+              return [h('code', chip ? { dataset: { chip: '' } } : null, makeAnchor(effectiveFile, [n.text]))];
+            }
+            if (verdict === undefined && typeof options?.onCodeSourceCandidate === 'function') {
+              const codeEl = makeCopyCodeEl(n.text, chip);
+              const promoteToLink = (resolved) => {
+                if (codeEl.querySelector?.('a.chat-source-link')) return;
+                delete codeEl.dataset.copyCode;
+                delete codeEl.dataset.copied;
+                codeEl.removeAttribute?.('data-copy-code');
+                codeEl.removeAttribute?.('title');
+                codeEl.removeEventListener?.('animationend', onCopyAnimEnd);
+                const targetFile = resolved && typeof resolved === 'object' ? resolved : candidate;
+                codeEl.replaceChildren(makeAnchor(targetFile, [n.text]));
+              };
+              options.onCodeSourceCandidate(candidate, codeEl, {
+                promoteToLink,
+                updateTarget: promoteToLink,
+                demoteToCopy: () => {},
+              });
+              return [codeEl];
             }
           }
           const codeUrl = resolveCodeHttpUrl(n.text);
-          if (codeUrl) return makeExternalLink(codeUrl, [h('code', chip ? { dataset: { chip: '' } } : null, n.text)], options, 'chat-code-link');
+          if (codeUrl) return [makeExternalLink(codeUrl, [h('code', chip ? { dataset: { chip: '' } } : null, n.text)], options, 'chat-code-link')];
+          if (typeof options?.renderCodeInner === 'function') {
+            const custom = options.renderCodeInner(n.text, { inLink: Boolean(options?.inLink) });
+            if (Array.isArray(custom) && custom.length) {
+              return [h('code', chip ? { dataset: { chip: '' } } : null, ...custom)];
+            }
+          }
         }
-        if (!n.text || options?.inLink) return h('code', chip ? { dataset: { chip: '' } } : null, n.text);
-        return makeCopyCodeEl(n.text, chip);
+        if (!n.text || options?.inLink) return [h('code', chip ? { dataset: { chip: '' } } : null, n.text)];
+        return [makeCopyCodeEl(n.text, chip)];
       }
       case 'math': {
         if (typeof renderMathInlineNode === 'function') {
-          return renderMathInlineNode(n.text, { display: !!n.display, inLink: !!options?.inLink, copyValue, flashMdCopied });
+          return [renderMathInlineNode(n.text, { display: !!n.display, inLink: !!options?.inLink, copyValue, flashMdCopied })];
         }
-        return h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code.sv-math-pending', n.text));
+        return [h(n.display ? 'span.sv-math-inline-display' : 'span.sv-math-inline', { dataset: { tex: n.text } }, h('code.sv-math-pending', n.text))];
       }
-      case 'strong': return h('strong', ...inlineNodes(n.children, options));
-      case 'em': return h('em', ...inlineNodes(n.children, options));
-      case 'image': return markdownImageNode(n, options);
+      case 'strong': return [h('strong', ...inlineNodes(n.children, options))];
+      case 'em': return [h('em', ...inlineNodes(n.children, options))];
+      case 'del': return [h('del', ...inlineNodes(n.children, options))];
+      case 'image':
+        return [typeof options?.renderImage === 'function' ? options.renderImage(n) : markdownImageNode(n, options)];
       case 'link': {
-        const children = inlineNodes(n.children, { inLink: true });
-        if (n.relative) return local(n.href, children, true) || h('span', { title: n.href }, ...children);
-        return makeExternalLink(n.href, children, options);
+        const children = inlineNodes(n.children, { ...options, inLink: true });
+        if (n.relative) {
+          if (typeof options?.renderRelativeLink === 'function') return [options.renderRelativeLink(n, children)];
+          return [local(n.href, children, true) || h('span', { title: n.href }, ...children)];
+        }
+        return [makeExternalLink(n.href, children, options)];
       }
       default: {
-        let txt = n.text;
-        if (idx > 0 && nodes[idx - 1]?.type === 'math' && nodes[idx - 1].display && txt.startsWith('\n')) txt = txt.slice(1);
+        let txt = n.text ?? '';
+        const prev = idx > 0 ? nodes[idx - 1] : null;
+        if (prev && (prev.type === 'br' || (prev.type === 'math' && prev.display)) && txt.startsWith('\n')) txt = txt.slice(1);
         if (idx + 1 < nodes.length && nodes[idx + 1]?.type === 'math' && nodes[idx + 1].display && txt.endsWith('\n')) txt = txt.slice(0, -1);
-        return document.createTextNode(txt);
+        if (typeof options?.renderText === 'function') {
+          return options.renderText(txt, { inLink: Boolean(options?.inLink) });
+        }
+        if (txt && !options?.inLink && options?.openFile && options?.source
+          && typeof findProsePathCandidates === 'function'
+          && (typeof options?.checkProseSourceFile === 'function' || typeof options?.onProseSourceCandidate === 'function')) {
+          const scanSlice = options.streaming && typeof settledPathScanText === 'function' ? settledPathScanText(txt) : txt;
+          const cands = scanSlice ? findProsePathCandidates(scanSlice, options.source) : [];
+          if (cands.length) {
+            const outParts = [];
+            let pendingRun = [];
+            let pendingStart = 0;
+
+            const flushPendingText = (endIdx) => {
+              const seg = txt.slice(pendingStart, endIdx);
+              if (!seg) { pendingRun = []; return; }
+              const tNode = document.createTextNode(seg);
+              if (pendingRun.length && typeof options?.onProseSourceCandidate === 'function') {
+                const localCands = pendingRun.map((c) => ({ ...c, start: c.start - pendingStart, end: c.end - pendingStart }));
+                options.onProseSourceCandidate(localCands, tNode, seg, (verifiedMap) => {
+                  const curVal = tNode.nodeValue ?? tNode.data ?? tNode._text ?? '';
+                  if (curVal !== seg || !tNode.parentNode) return;
+                  if (tNode.parentNode.closest?.('a, mark, code, pre')) return;
+                  const pieces = [];
+                  let pAt = 0;
+                  localCands.forEach((lc, cIdx) => {
+                    const hitFile = verifiedMap.get(cIdx);
+                    if (!hitFile) return;
+                    if (lc.start > pAt) pieces.push(document.createTextNode(seg.slice(pAt, lc.start)));
+                    pieces.push(makeAnchor(hitFile, [lc.text]));
+                    pAt = lc.end;
+                  });
+                  if (!pieces.length) return;
+                  if (pAt < seg.length) pieces.push(document.createTextNode(seg.slice(pAt)));
+                  replaceDomNodeWithMany(tNode, pieces);
+                });
+              }
+              outParts.push(tNode);
+              pendingRun = [];
+            };
+
+            for (let ci = 0; ci < cands.length; ci++) {
+              const cand = cands[ci];
+              const verdict = typeof options?.checkProseSourceFile === 'function' ? options.checkProseSourceFile(cand.file) : undefined;
+              if (verdict && typeof verdict === 'object') {
+                flushPendingText(cand.start);
+                outParts.push(makeAnchor(verdict, [cand.text]));
+                pendingStart = cand.end;
+              } else if (verdict === undefined) {
+                pendingRun.push(cand);
+              }
+            }
+            flushPendingText(txt.length);
+            if (outParts.length) return outParts;
+          }
+        }
+        return [document.createTextNode(txt)];
       }
     }
   });
@@ -406,6 +556,13 @@ function codeBlock(b) {
 }
 
 const GFM_TASK_RE = /^\[([ xX])\]\s+/;
+const CALLOUT_LABELS = {
+  note: '备注',
+  tip: '提示',
+  important: '重要',
+  warning: '警告',
+  caution: '注意',
+};
 
 export function renderMarkdown(text, options) {
   const gallery = typeof options?.imageURL === 'function'
@@ -418,14 +575,25 @@ export function renderMarkdown(text, options) {
   const cacheOut = Array.isArray(options?.cacheOut) ? options.cacheOut : null;
   const reuse = Array.isArray(options?.reuse) && options.reuse.length ? options.reuse : null;
   const parseOpts = {
-    relativeLinks: !!renderOpts?.source,
-    images: typeof renderOpts?.imageURL === 'function',
+    relativeLinks: options?.relativeLinks !== undefined ? Boolean(options.relativeLinks) : Boolean(renderOpts?.source),
+    images: options?.images !== undefined ? Boolean(options.images) : typeof renderOpts?.imageURL === 'function',
   };
+  if (options?.streaming) {
+    parseOpts.streaming = true;
+    if (options.streamingOut) parseOpts.streamingOut = options.streamingOut;
+  }
   if (reuse) {
     parseOpts.reuse = reuse;
     if (typeof options.prevText === 'string') parseOpts.prevText = options.prevText;
   }
   if (cacheOut) parseOpts.includeRaw = true;
+  const renderListItemChildren = (it, blockFn) => {
+    if (Array.isArray(it)) return inline(it);
+    if (it && Array.isArray(it.blocks)) {
+      return it.blocks.flatMap((child, idx) => (idx === 0 && child.type === 'para' ? inline(child.inline) : [blockFn(child)]));
+    }
+    return [];
+  };
   const renderBlock = function block(b) {
     switch (b.type) {
       case 'code': return codeBlock(b);
@@ -436,21 +604,35 @@ export function renderMarkdown(text, options) {
       case 'heading': return h(`div.sv-h.sv-h${Math.min(b.level, 4)}`, { role: 'heading', 'aria-level': String(b.level + 2) }, ...inline(b.inline));
       case 'list': {
         if (!b.ordered) {
-          const taskMatch = (it) => (it[0]?.type === 'text' ? GFM_TASK_RE.exec(it[0].text) : null);
+          const getLeadTokens = (it) => (Array.isArray(it) ? it : (it?.blocks?.[0]?.type === 'para' ? it.blocks[0].inline : null));
+          const taskMatch = (it) => {
+            const lead = getLeadTokens(it);
+            return lead?.[0]?.type === 'text' ? GFM_TASK_RE.exec(lead[0].text) : null;
+          };
           if (b.items.some((it) => !!taskMatch(it))) {
             return h('ul.sv-task-list', ...b.items.map((it) => {
               const m = taskMatch(it);
-              if (!m) return h('li', ...inline(it));
+              if (!m) return h('li', ...renderListItemChildren(it, block));
               const checked = m[1] !== ' ';
-              const restText = it[0].text.slice(m[0].length);
-              const tokens = restText ? [{ type: 'text', text: restText }, ...it.slice(1)] : it.slice(1);
+              const lead = getLeadTokens(it);
+              const restText = lead[0].text.slice(m[0].length);
+              const tokens = restText ? [{ type: 'text', text: restText }, ...lead.slice(1)] : lead.slice(1);
+              const extraBlocks = !Array.isArray(it) && Array.isArray(it?.blocks) ? it.blocks.slice(1).map(block) : [];
+              const bodyTag = extraBlocks.length ? 'div.sv-task-body' : 'span.sv-task-body';
               return h('li.sv-task', { dataset: { checked: String(checked) } },
                 h('span.sv-task-box', { role: 'img', 'aria-label': checked ? '已完成' : '未完成' }, checked ? icon('check') : null),
-                h('span.sv-task-body', ...inline(tokens)));
+                h(bodyTag, ...inline(tokens), ...extraBlocks));
             }));
           }
         }
-        return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {}, ...b.items.map((it) => h('li', ...inline(it))));
+        return h(b.ordered ? 'ol' : 'ul', b.ordered && b.start !== 1 ? { start: String(b.start) } : {},
+          ...b.items.map((it) => h('li', ...renderListItemChildren(it, block))));
+      }
+      case 'callout': {
+        const kind = b.kind || 'note';
+        return h(`aside.md-callout.md-callout-${kind}`, { dataset: { callout: kind } },
+          h('div.md-callout-title', CALLOUT_LABELS[kind] || kind.toUpperCase()),
+          ...b.blocks.map(block));
       }
       case 'quote': return h('blockquote', ...b.blocks.map(block));
       case 'table': return tableBlock(b, inline);

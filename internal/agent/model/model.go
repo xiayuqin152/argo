@@ -982,6 +982,9 @@ type Ask struct {
 	// OptionNotes is the description written under each option, in option
 	// order ("" where one has none); nil when no option has one.
 	OptionNotes []string
+	// OptionPreviews is the multi-line preview written for each option, in
+	// option order ("" where one has none); nil when no option has one.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	// Multi: the first question takes several options (Claude multiSelect).
 	// Preview: a single-select first question whose options carry a preview
 	// (Claude renders another dialog for it). Questions: how many questions
@@ -1010,11 +1013,12 @@ type Ask struct {
 
 // AskItem is one question of a request that asks several.
 type AskItem struct {
-	Text        string
-	Options     []string
-	OptionNotes []string
-	Multi       bool
-	Preview     bool
+	Text           string
+	Options        []string
+	OptionNotes    []string
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
+	Multi          bool
+	Preview        bool
 }
 
 // Usage is an agent's latest native token accounting.
@@ -1333,11 +1337,13 @@ func (a Agent) Clone() Agent {
 		ask := *a.Ask
 		ask.Options = slices.Clone(ask.Options)
 		ask.OptionNotes = slices.Clone(ask.OptionNotes)
+		ask.OptionPreviews = slices.Clone(ask.OptionPreviews)
 		if ask.Items != nil {
 			ask.Items = slices.Clone(ask.Items)
 			for i := range ask.Items {
 				ask.Items[i].Options = slices.Clone(ask.Items[i].Options)
 				ask.Items[i].OptionNotes = slices.Clone(ask.Items[i].OptionNotes)
+				ask.Items[i].OptionPreviews = slices.Clone(ask.Items[i].OptionPreviews)
 			}
 		}
 		a.Ask = &ask

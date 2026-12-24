@@ -39,6 +39,7 @@ function fileActions(file, first = []) {
 const size = (n) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`);
 
 export async function openDataPreview(file) {
+  if (/\.ipynb$/i.test(file.path)) { bus.emit('open-path', file); return; }
   if (/\.json$/i.test(file.path)) return openJSON(file);
   if (/\.(jsonl|ndjson)$/i.test(file.path)) return openRecords(file);
   const table = /\.(csv|tsv)$/i.test(file.path);

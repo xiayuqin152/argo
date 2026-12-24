@@ -918,8 +918,24 @@ export function asset(path) {
 export function ensureStylesheet(id, href) {
   if (typeof document === 'undefined' || !document.head) return null;
   const existing = document.querySelector?.(`link[data-loom="${id}"]`);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.dataset?.failed === 'true') existing.remove?.();
+    else return existing;
+  }
   const link = h('link', { rel: 'stylesheet', href, dataset: { loom: id } });
+  if (typeof link?.addEventListener === 'function') {
+    const onLoad = () => {
+      if (link.dataset) link.dataset.loaded = 'true';
+      link.removeEventListener?.('error', onError);
+    };
+    const onError = () => {
+      if (link.dataset) link.dataset.failed = 'true';
+      link.removeEventListener?.('load', onLoad);
+      link.remove?.();
+    };
+    link.addEventListener('load', onLoad, { once: true });
+    link.addEventListener('error', onError, { once: true });
+  }
   document.head.append(link);
   return link;
 }

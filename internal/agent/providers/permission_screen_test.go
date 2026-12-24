@@ -1,6 +1,9 @@
 package providers
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // BG86-01 / BG103-03: rows are the bottom of real Claude Code 2.1.289
 // screens rebuilt by ptyd's emulator (composer report r7 and r9, 80 and 50
@@ -981,3 +984,75 @@ func TestClaudeModelSwitchPromptUnnumberedSwitchModelConsent(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeDialogMenuCC21358TrustAndBypassDialogs(t *testing.T) {
+	t.Parallel()
+	rule := "────────────────────────────────────────────────────────────────────────"
+	trustLines := []string{
+		rule,
+		" Trust this repository and your home folder?",
+		"",
+		" /tmp",
+		" Opened from /tmp/work/ws",
+		"",
+		" Files here can run code without asking. Learn more",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this repository and my home folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}
+	m, ok := ClaudeDialogMenu(trustLines)
+	if !ok || m.Numbered || m.Highlighted != 0 || len(m.Options) != 2 ||
+		m.Prompt != "Trust this repository and your home folder?" ||
+		!strings.Contains(m.Detail, "/tmp") ||
+		m.Options[0] != "No, exit" ||
+		m.Options[1] != "Yes, I trust this repository and my home folder" {
+		t.Fatalf("ClaudeDialogMenu(trustLines) = (%+v, %v), want active 2-option trust menu", m, ok)
+	}
+
+	bypassLines := []string{
+		rule,
+		"  WARNING: Claude Code running in Bypass Permissions mode",
+		"",
+		"  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.",
+		"",
+		"  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
+		"",
+		"  https://code.claude.com/docs/en/security",
+		"",
+		"  ❯ No, exit",
+		"    Yes, I accept",
+		"",
+		"  enter to confirm · esc to cancel",
+	}
+	mb, ok := ClaudeDialogMenu(bypassLines)
+	if !ok || mb.Numbered || mb.Highlighted != 0 || len(mb.Options) != 2 ||
+		mb.Prompt != "WARNING: Claude Code running in Bypass Permissions mode" ||
+		mb.Options[0] != "No, exit" || mb.Options[1] != "Yes, I accept" {
+		t.Fatalf("ClaudeDialogMenu(bypassLines) = (%+v, %v), want active 2-option bypass menu", mb, ok)
+	}
+
+	// Unbordered trust/bypass dialogs (top horizontal rule scrolled off row 0) retain heading & target path.
+	unborderedTrust, ok := ClaudeDialogMenu(trustLines[1:])
+	if !ok || unborderedTrust.Prompt != "Trust this repository and your home folder?" || !strings.Contains(unborderedTrust.Detail, "/tmp") {
+		t.Fatalf("ClaudeDialogMenu(unbordered trust) = (%+v, %v), want heading & path preserved", unborderedTrust, ok)
+	}
+	unborderedBypass, ok := ClaudeDialogMenu(bypassLines[1:])
+	if !ok || unborderedBypass.Prompt != "WARNING: Claude Code running in Bypass Permissions mode" || !strings.Contains(unborderedBypass.Detail, "https://code.claude.com/docs/en/security") {
+		t.Fatalf("ClaudeDialogMenu(unbordered bypass) = (%+v, %v), want heading & detail preserved", unborderedBypass, ok)
+	}
+
+	// Numbered scrollback menus without a composer box followed by plain prose/output must be rejected.
+	staleScrollback := []string{
+		"Switch model?",
+		"❯ 1. Yes, switch to claude-sonnet-4-6",
+		"  2. No, go back",
+		"Enter to confirm · Esc to cancel",
+		"Added description to README.md",
+	}
+	if ms, ok := ClaudeDialogMenu(staleScrollback); ok {
+		t.Fatalf("stale numbered scrollback menu accepted: %+v", ms)
+	}
+}
+

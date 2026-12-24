@@ -59,6 +59,45 @@ func TestClaudeTrustMatcherFromNativeScreen(t *testing.T) {
 	if got := claudeTrustMatchText("Do you want to proceed?\n❯ 1. Yes", trustFixtureCwd); got.action != trustActionNone {
 		t.Fatalf("permission prompt = %+v", got)
 	}
+
+	// Claude Code 2.1.358 redesigned trust screen ("Trust this folder?" vs broadened "home folder?").
+	v2Folder := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Trust this folder?",
+		"",
+		" " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking. Learn more",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(v2Folder, trustFixtureCwd); got.action != trustActionDown {
+		t.Fatalf("v2 folder trust = %+v, want Down", got)
+	}
+	v2FocusedYes := strings.Replace(strings.Replace(v2Folder, "❯ No, exit", "  No, exit", 1), "  Yes, I trust this folder", "❯ Yes, I trust this folder", 1)
+	if got := claudeTrustMatchText(v2FocusedYes, trustFixtureCwd); got.action != trustActionEnter {
+		t.Fatalf("v2 focused Yes = %+v, want Enter", got)
+	}
+	v2BroadHome := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Trust this repository and your home folder?",
+		"",
+		" /tmp",
+		" Opened from " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking. Learn more",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this repository and my home folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(v2BroadHome, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("v2 broad home trust = %+v, want Reject", got)
+	}
 }
 
 func TestNewTrustObserverRequiresOwnedLaunch(t *testing.T) {
@@ -313,3 +352,71 @@ func TestTrustStaleTimerGenerationIsNoop(t *testing.T) {
 			composerGen, tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.emu)
 	}
 }
+
+func TestTrustRefusesSymlinkHomeRootAndWrappedUnsafeGrants(t *testing.T) {
+	fakeHomeReal := filepath.Join(t.TempDir(), "real-home")
+	if err := os.MkdirAll(fakeHomeReal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fakeHomeLink := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(fakeHomeReal, fakeHomeLink); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(t.TempDir(), "root-link")
+	if err := os.Symlink("/", rootLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHomeLink)
+
+	meta, _ := json.Marshal(map[string]string{"run": "run-sym", "engine": "claude"})
+	argv := []string{"/bin/argo", "_agent", "run-sym", "--", "claude"}
+	for _, badDir := range []string{fakeHomeLink, fakeHomeReal, rootLink} {
+		spec := &TrustSpec{Kind: "claude-trust", Run: "run-sym", Engine: "claude", Path: badDir}
+		if tr, err := newTrustObserver(spec, argv, meta, badDir, 80, 24); err == nil || tr != nil {
+			t.Fatalf("newTrustObserver(%q) accepted symlinked/canonical home or root: %v", badDir, err)
+		}
+		if trustPathMatches([]string{badDir}, badDir) || trustPathMatches([]string{fakeHomeReal}, badDir) || trustPathMatches([]string{"/"}, badDir) {
+			t.Fatalf("trustPathMatches(%q) accepted forbidden home or root", badDir)
+		}
+	}
+
+	// Narrow-pane wrapped unsafe-grant warnings and wrapped home-folder headings must reject.
+	wrappedUnsafeV2 := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Trust this folder?",
+		"",
+		" " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking.",
+		" Learn more",
+		" Project settings in this folder will apply",
+		" without asking.",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(wrappedUnsafeV2, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("wrapped unsafe V2 grant = %+v, want Reject", got)
+	}
+
+	wrappedHomeV2 := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Trust this repository and your",
+		" home folder?",
+		"",
+		" /tmp",
+		"",
+		" Files here can run code without asking.",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this repository",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(wrappedHomeV2, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("wrapped V2 home heading = %+v, want Reject", got)
+	}
+}
+

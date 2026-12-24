@@ -109,9 +109,11 @@ export function pathRoute(file) {
       return null;
     },
   );
+  const kind = previewKind(file.path);
+  const statBasedPreview = kind === 'markdown' || kind === 'notebook' || kind === 'mermaid';
   const raw = !previewsPath(file.path, inNativeShell()) ? stat()
-    : previewKind(file.path) === 'markdown' ? stat().then((r) => r && 'preview')
-      : clientFor(hostID).fetch(fileURL({ ...file, hostID }, previewKind(file.path) === 'data' ? 'download' : isImage(file.path), { leaf: true }), { method: 'HEAD', credentials: 'same-origin' })
+    : statBasedPreview ? stat().then((r) => r && 'preview')
+      : clientFor(hostID).fetch(fileURL({ ...file, hostID }, kind === 'data' ? 'download' : isImage(file.path), { leaf: true }), { method: 'HEAD', credentials: 'same-origin' })
         .then((r) => {
           if (r.ok) return true;
           if (r.status === 403 || r.status === 404) noteStatStatus(key, r.status);
@@ -147,7 +149,8 @@ export function pathRoutes(files) {
     const c = routes.get(key);
     if (c && now - c.at < 15000) { out[i] = c.p; return; }
     const preview = previewsPath(file.path, inNativeShell());
-    if (preview && previewKind(file.path) !== 'markdown') { out[i] = pathRoute(file); return; }
+    const kind = preview ? previewKind(file.path) : null;
+    if (preview && kind !== 'markdown' && kind !== 'notebook' && kind !== 'mermaid') { out[i] = pathRoute(file); return; }
     const group = JSON.stringify([hostID, file.ws]);
     if (!batch.has(group)) batch.set(group, []);
     batch.get(group).push({ i, key, path: file.path, preview, file });
@@ -182,18 +185,22 @@ export function pathRoutes(files) {
 export async function probeLocalPaths(files) {
   if (!Array.isArray(files) || !files.length) return [];
   const perFile = files.map((file) => {
-    if (!file || typeof file !== 'object') return { hostID: '', ws: '', cands: [], outsideCwd: false, onActiveWs: false };
+    if (!file || typeof file !== 'object') return { file: null, hostID: '', ws: '', terminal: '', cands: [], outsideCwd: false, onActiveWs: false };
     const hostID = file.hostID || activeHostID();
     const ws = file.ws || '';
     const onActiveWs = !!(app?.ws && hostID === activeHostID() && ws === app.wsId);
+    if (!onActiveWs) {
+      return { file, hostID, ws, terminal: '', cands: [], outsideCwd: false, onActiveWs: false };
+    }
     const seen = new Set();
     const cands = [];
-    const outsideCwd = !!(file.path && onActiveWs && isOutsideWorkspace(app.ws, file.path));
-    if (file.path && !outsideCwd) {
+    const outsideCwd = !!(file.path && isOutsideWorkspace(app.ws, file.path));
+    const termScope = outsideCwd && file.terminal ? String(file.terminal) : '';
+    if (file.path && (!outsideCwd || termScope)) {
       seen.add(file.path);
       cands.push(file.path);
     }
-    if (file.relPath && onActiveWs) {
+    if (file.relPath) {
       for (const rootPath of workspaceProbeRoots(app.ws, file.ctx)) {
         const joined = joinRootPath(file.relPath, rootPath);
         if (joined && !seen.has(joined)) {
@@ -202,51 +209,60 @@ export async function probeLocalPaths(files) {
         }
       }
     }
-    return { file, hostID, ws, cands, outsideCwd, onActiveWs };
+    return { file, hostID, ws, terminal: termScope, cands, outsideCwd, onActiveWs };
   });
 
   const groups = new Map(); // groupKey -> Set(path)
   for (const entry of perFile) {
-    if (!entry.ws || !entry.cands.length) continue;
-    const gKey = JSON.stringify([entry.hostID, entry.ws]);
+    if (!entry.onActiveWs || !entry.ws || !entry.cands.length) continue;
+    const gKey = JSON.stringify([entry.hostID, entry.ws, entry.terminal]);
     if (!groups.has(gKey)) groups.set(gKey, new Set());
     const set = groups.get(gKey);
     for (const p of entry.cands) set.add(p);
   }
 
   const found = new Map(); // `${gKey}\0${path}` -> stat item
+  const failedGroups = new Set();
+  let anySucceeded = false;
   for (const [gKey, pathSet] of groups) {
-    const [hostID, ws] = JSON.parse(gKey);
+    const [hostID, ws, terminal] = JSON.parse(gKey);
     const hostApi = apiFor(hostID);
-    if (typeof hostApi?.stats !== 'function') return null;
+    if (typeof hostApi?.stats !== 'function') {
+      failedGroups.add(gKey);
+      continue;
+    }
     const allPaths = [...pathSet];
     for (let k = 0; k < allPaths.length; k += STATS_MAX) {
       const slice = allPaths.slice(k, k + STATS_MAX);
       let items;
       try {
-        const res = await hostApi.stats(ws, slice);
+        const res = terminal ? await hostApi.stats(ws, slice, terminal) : await hostApi.stats(ws, slice);
         items = Array.isArray(res?.items) ? res.items : null;
       } catch {
-        return null;
+        items = null;
       }
-      if (!items) return null;
+      if (!items) {
+        failedGroups.add(gKey);
+        break;
+      }
+      anySucceeded = true;
       for (let j = 0; j < slice.length; j++) {
         if (items[j]) found.set(`${gKey}\0${slice[j]}`, items[j]);
       }
     }
   }
+  if (groups.size > 0 && !anySucceeded) return null;
 
-  return perFile.map(({ file, hostID, ws, cands, outsideCwd, onActiveWs }) => {
+  return perFile.map(({ file, hostID, ws, terminal, cands, outsideCwd, onActiveWs }) => {
     if (!file || !ws || !onActiveWs) return { unknown: true };
-    const gKey = JSON.stringify([hostID, ws]);
+    const gKey = JSON.stringify([hostID, ws, terminal]);
     for (const p of cands) {
-      if (found.has(`${gKey}\0${p}`)) {
-        return { matchedPath: p };
+      const item = found.get(`${gKey}\0${p}`);
+      if (item) {
+        return { matchedPath: p, dir: Boolean(item.dir) };
       }
     }
-    if (outsideCwd && file.terminal && (file.relPath?.includes('/') || file.line > 0)) {
-      return { unknown: true };
-    }
+    if (failedGroups.has(gKey)) return { unknown: true };
     return cands.length > 0 || outsideCwd ? { demote: true } : { unknown: true };
   });
 }
@@ -265,6 +281,20 @@ export async function openLocalPath(file, { intent = navigationIntent(), pin = f
     let primaryStatus = hasPrimaryStatus ? lastStatStatus.get(primaryStatKey) : null;
     if (primaryStatKey) lastStatStatus.delete(primaryStatKey);
     if (!intent()) return;
+    // Allow opening real files inside an Agent's creation-time out-of-workspace worktree (authorized via /api/download?terminal=...)
+    // before falling back to workspaceProbeRoots so worktree files take priority over same-named main-repo files.
+    if (route === null && file.path && file.terminal && (!sameActiveHost || isOutsideWorkspace(app.ws, file.path))
+      && typeof clientFor === 'function' && typeof fileURL === 'function') {
+      try {
+        const headRes = await clientFor(source.hostID).fetch(fileURL({ ...file, hostID: source.hostID }, 'download', { leaf: true }), { method: 'HEAD', credentials: 'same-origin' });
+        if (!intent()) return;
+        if (headRes?.ok) {
+          route = previewsPath(file.path, inNativeShell()) ? 'preview' : 'code';
+        } else if (headRes?.status === 404) {
+          primaryStatus = 404;
+        }
+      } catch { /* fall through */ }
+    }
     if (route === null && file.relPath && sameActiveHost) {
       const seenPaths = new Set(file.path ? [file.path] : []);
       const candidates = [];
@@ -283,19 +313,6 @@ export async function openLocalPath(file, { intent = navigationIntent(), pin = f
           route = probed[hitIdx];
         }
       }
-    }
-    // Allow opening real files inside an Agent's creation-time out-of-workspace worktree (authorized via /api/download?terminal=...).
-    if (route === null && file.path && file.terminal && (!sameActiveHost || isOutsideWorkspace(app.ws, file.path))
-      && typeof clientFor === 'function' && typeof fileURL === 'function') {
-      try {
-        const headRes = await clientFor(source.hostID).fetch(fileURL({ ...file, hostID: source.hostID }, 'download', { leaf: true }), { method: 'HEAD', credentials: 'same-origin' });
-        if (!intent()) return;
-        if (headRes?.ok) {
-          route = previewsPath(file.path, inNativeShell()) ? 'preview' : 'code';
-        } else if (headRes?.status === 404) {
-          primaryStatus = 404;
-        }
-      } catch { /* fall through */ }
     }
     if (route === 'preview' || route === 'code') (await import('./file-view.js')).openFileView(targetFile, { intent, pin });
     else if (route === 'dir') {

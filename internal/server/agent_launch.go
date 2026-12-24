@@ -772,8 +772,23 @@ func claudeStartupTrust(m model.Manifest) *ptyd.TrustSpec {
 	if clean == "/" {
 		return nil
 	}
-	if home, err := os.UserHomeDir(); err == nil && clean == filepath.Clean(home) {
+	realClean, err := filepath.EvalSymlinks(clean)
+	if err != nil {
 		return nil
+	}
+	realClean = filepath.Clean(realClean)
+	if realClean == "/" {
+		return nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		realHome := ""
+		if rh, err := filepath.EvalSymlinks(cleanHome); err == nil {
+			realHome = filepath.Clean(rh)
+		}
+		if clean == cleanHome || realClean == cleanHome || (realHome != "" && (clean == realHome || realClean == realHome)) {
+			return nil
+		}
 	}
 	return &ptyd.TrustSpec{Kind: "claude-trust", Run: m.ID, Engine: "claude", Path: clean}
 }

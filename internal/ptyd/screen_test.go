@@ -909,3 +909,59 @@ func TestDimRowsFocusedSoftwareCursorGhostSuggestion(t *testing.T) {
 		}
 	})
 }
+
+func TestUTF8Continuation0x9CInOSCDoesNotLeakIntoPromptCellGrid(t *testing.T) {
+	t.Parallel()
+	frame := []byte("\x1b[?1049h\x1b[2J\x1b[H" +
+		"\x1b[2;1H────────────────────────────────────────" +
+		"\x1b[3;1H❯ \x1b[7m \x1b[27m" +
+		"\x1b[4;1H────────────────────────────────────────" +
+		"\x1b[5;1H  ⏵⏵ auto mode on" +
+		"\x1b[3;3H\x1b]0;✳ Claude Code · 本轮会话\x07")
+	sc := RenderScreen(frame, 80, 8)
+	if strings.TrimSpace(sc.Lines[2]) != "❯" {
+		t.Fatalf("prompt row polluted by UTF-8 OSC title: got %q, want %q", sc.Lines[2], "❯")
+	}
+	if sc.CursorX != 2 || sc.CursorY != 2 {
+		t.Fatalf("cursor = (%d,%d), want (2,2)", sc.CursorX, sc.CursorY)
+	}
+
+	slot := acquireScreenEmulator(80, 8)
+	defer releaseScreenEmulatorSlot(slot)
+	splitAt := len(frame) - len("\x9c\xb3 Claude Code · 本轮会话\x07")
+	if err := slot.write(frame[:splitAt]); err != nil {
+		t.Fatal(err)
+	}
+	if err := slot.write(frame[splitAt:]); err != nil {
+		t.Fatal(err)
+	}
+	splitSc := snapshotEmulator(slot.emu, 80, 8)
+	if strings.TrimSpace(splitSc.Lines[2]) != "❯" {
+		t.Fatalf("split-chunk prompt row polluted by UTF-8 OSC title: got %q, want %q", splitSc.Lines[2], "❯")
+	}
+
+	// Edge cases: ESC+C0+], interrupted UTF-8 lead byte before \x1b], and raw C1 0x9D OSC.
+	t.Run("esc_c0_and_c1_0x9d_and_interrupted_utf8", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			osc  string
+		}{
+			{"esc_cr_osc", "\x1b\r]0;✳ Claude Code\x07"},
+			{"c1_0x9d_osc", "\x9d0;✳ Claude Code\x07"},
+		} {
+			raw := []byte("\x1b[?1049h\x1b[2J\x1b[H\x1b[3;1H❯ \x1b[3;3H" + tc.osc)
+			got := RenderScreen(raw, 80, 6)
+			if strings.TrimSpace(got.Lines[2]) != "❯" {
+				t.Fatalf("%s leaked OSC payload into prompt row: %q", tc.name, got.Lines[2])
+			}
+		}
+
+		// Interrupted UTF-8 lead byte \xe2 before \x1b] must NOT falsely enter OSC mode or corrupt CJK/❯ glyphs.
+		brokenUTF8 := []byte("\x1b[?1049h\x1b[2J\x1b[H\xe2\x1b]中文\r\n❯ hello")
+		gotBroken := RenderScreen(brokenUTF8, 80, 6)
+		if !strings.Contains(gotBroken.Lines[0], "中文") || !strings.Contains(gotBroken.Lines[1], "❯ hello") {
+			t.Fatalf("interrupted UTF-8 desynced OSC sanitizer: lines=%q", gotBroken.Lines)
+		}
+	})
+}
+

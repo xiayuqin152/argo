@@ -474,7 +474,7 @@ export async function previewArtifact(file) {
   if (!kind) throw new Error('不支持这个产物类型');
   // A document opens in Argo's own preview tab (the same tab the file panel
   // and path links use); the editor is only an explicit choice in its menu.
-  if (kind === 'markdown') { (await import('./file-view.js')).openFileView(file, { intent }); return; }
+  if (kind === 'markdown' || kind === 'notebook' || kind === 'mermaid') { (await import('./file-view.js')).openFileView(file, { intent }); return; }
   if (kind === 'data') { await openDataPreview(file); return; }
   if (kind === 'image' && (/\.svg$/i.test(file.path) || !inNativeShell())) {
     viewImage(file).catch((e) => toastError('', e)); return;

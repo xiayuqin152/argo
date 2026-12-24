@@ -78,7 +78,7 @@ function cellIsAllStrong(nodes) {
   if (!Array.isArray(nodes) || !nodes.length) return false;
   let sawStrong = false;
   for (const n of nodes) {
-    if (!n) continue;
+    if (!n || n.type === 'br') continue;
     if (n.type === 'strong' && cellHasContent(n.children)) {
       sawStrong = true;
       continue;

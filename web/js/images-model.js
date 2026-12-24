@@ -26,7 +26,9 @@ export function imagePathTokens(text) {
 }
 export function previewKind(path) {
   if (isImage(path)) return 'image';
-  if (/\.(md|markdown)$/i.test(path)) return 'markdown';
+  if (/\.(md|markdown|mdx)$/i.test(path)) return 'markdown';
+  if (/\.ipynb$/i.test(path)) return 'notebook';
+  if (/\.(mmd|mermaid)$/i.test(path)) return 'mermaid';
   if (/\.(pdf|html?)$/i.test(path)) return 'browser';
   if (/\.(docx?|xlsx?|pptx?)$/i.test(path)) return 'office';
   // FT3-04: tables and logs read by range; a rotated log keeps its number.
@@ -225,7 +227,7 @@ function matchInlineCodeSpanAt(text, pos, unmatched) {
   let q = pos;
   while (q < text.length && text[q] === '`') q++;
   const n = q - pos;
-  if (unmatched.has(n)) return q;
+  if (pos >= (unmatched.get(n) ?? Infinity)) return q;
   for (let j = q; j < text.length;) {
     const next = text.indexOf('`', j);
     if (next < 0) break;
@@ -234,7 +236,7 @@ function matchInlineCodeSpanAt(text, pos, unmatched) {
     if (k - next === n) return k;
     j = k;
   }
-  unmatched.add(n);
+  unmatched.set(n, Math.min(unmatched.get(n) ?? Infinity, pos));
   return q;
 }
 
@@ -251,13 +253,54 @@ function parsePastedOpenTagAt(text, pos) {
   return null;
 }
 
-function findPastedCloseTagAt(text, start, closeTag) {
-  if (text.indexOf(closeTag, start) < 0) return -1;
+function indexPastedCloseMaxPos(text) {
+  const maxPos = new Map();
+  let pos = text.indexOf(PASTED_CLOSE_PREFIX);
+  while (pos >= 0) {
+    const gt = text.indexOf('>', pos + PASTED_CLOSE_PREFIX.length);
+    if (gt < 0) break;
+    let valid = true;
+    for (let k = pos + PASTED_CLOSE_PREFIX.length; k < gt; k++) {
+      const c = text[k];
+      if (c === '<' || c === '\n' || c === '\r') { valid = false; break; }
+    }
+    if (valid) {
+      maxPos.set(text.slice(pos, gt + 1), pos);
+      pos = text.indexOf(PASTED_CLOSE_PREFIX, gt + 1);
+    } else {
+      pos = text.indexOf(PASTED_CLOSE_PREFIX, pos + 1);
+    }
+  }
+  return maxPos;
+}
+
+function findPastedCloseTagAt(text, start, closeTag, memo) {
+  const lastClose = memo?.maxPos.get(closeTag);
+  if (lastClose === undefined || lastClose < start) return -1;
+  let failedTrue = memo?.failedTrue.get(closeTag);
+  let failedFalse = memo?.failedFalse.get(closeTag);
+  const visitedTrue = [];
+  const visitedFalse = [];
+  const markFail = () => {
+    if (memo) {
+      if (visitedTrue.length) {
+        if (!failedTrue) { failedTrue = new Set(); memo.failedTrue.set(closeTag, failedTrue); }
+        for (let k = 0; k < visitedTrue.length; k++) failedTrue.add(visitedTrue[k]);
+      }
+      if (visitedFalse.length) {
+        if (!failedFalse) { failedFalse = new Set(); memo.failedFalse.set(closeTag, failedFalse); }
+        for (let k = 0; k < visitedFalse.length; k++) failedFalse.add(visitedFalse[k]);
+      }
+    }
+    return -1;
+  };
+
   let inFence = false;
   let fenceCh = '';
   let fenceLen = 0;
   let atLineStart = true;
-  const unmatched = new Set();
+  let unclosedFenceClose = -1;
+  const unmatched = memo?.unmatched || new Map();
   for (let i = start; i < text.length;) {
     if (inFence) {
       if (atLineStart) {
@@ -266,16 +309,22 @@ function findPastedCloseTagAt(text, start, closeTag) {
           i = end;
           inFence = false;
           atLineStart = true;
+          unclosedFenceClose = -1;
           continue;
         }
       }
       const nl = text.indexOf('\n', i);
-      if (nl < 0) return -1;
-      i = nl + 1;
+      const lineEnd = nl < 0 ? text.length : nl + 1;
+      const idx = text.slice(i, lineEnd).lastIndexOf(closeTag);
+      if (idx >= 0) unclosedFenceClose = i + idx;
+      if (nl < 0) break;
+      i = lineEnd;
       atLineStart = true;
       continue;
     }
     if (atLineStart) {
+      if (failedTrue?.has(i)) return markFail();
+      visitedTrue.push(i);
       const open = parseFenceOpenAt(text, i);
       if (open) {
         i = open.lineEnd;
@@ -283,8 +332,12 @@ function findPastedCloseTagAt(text, start, closeTag) {
         fenceCh = open.ch;
         fenceLen = open.length;
         atLineStart = true;
+        unclosedFenceClose = -1;
         continue;
       }
+    } else {
+      if (failedFalse?.has(i)) return markFail();
+      visitedFalse.push(i);
     }
     if (text[i] === '`') {
       i = matchInlineCodeSpanAt(text, i, unmatched);
@@ -296,19 +349,23 @@ function findPastedCloseTagAt(text, start, closeTag) {
     i++;
     atLineStart = ch === '\n';
   }
-  return -1;
+  if (inFence && unclosedFenceClose >= 0) return unclosedFenceClose;
+  return markFail();
 }
 
 export function unwrapPastedContent(text) {
   if (typeof text !== 'string') return '';
-  if (!text.includes(PASTED_OPEN_PREFIX)) return text;
+  if (!text.includes(PASTED_OPEN_PREFIX) || !text.includes(PASTED_CLOSE_PREFIX)) return text;
+  const maxPos = indexPastedCloseMaxPos(text);
+  if (!maxPos.size) return text;
+  const memo = { maxPos, failedTrue: new Map(), failedFalse: new Map(), unmatched: new Map() };
   let out = '';
   let unwrapped = false;
   let inFence = false;
   let fenceCh = '';
   let fenceLen = 0;
   let atLineStart = true;
-  const unmatched = new Set();
+  const unmatched = memo.unmatched;
   for (let i = 0; i < text.length;) {
     if (inFence) {
       if (atLineStart) {
@@ -355,10 +412,10 @@ export function unwrapPastedContent(text) {
       const open = parsePastedOpenTagAt(text, i);
       if (open) {
         let closeTag = `${PASTED_CLOSE_PREFIX}${open.attrs}>`;
-        let closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag);
-        if (closePos < 0 && !open.attrs.trim()) {
+        let closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag, memo);
+        if (closePos < 0 && open.attrs && !open.attrs.trim()) {
           closeTag = `${PASTED_CLOSE_PREFIX}>`;
-          closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag);
+          closePos = findPastedCloseTagAt(text, open.tagEnd, closeTag, memo);
         }
         if (closePos >= 0) {
           let inner = text.slice(open.tagEnd, closePos);
@@ -514,10 +571,12 @@ function replaceOutsideFences(text, fn) {
 
 export function extractChatImagePaths(text, cwd = '', home = '') {
   const rawText = String(text || '');
-  const paths = [], files = [];
+  const paths = [], attachedPaths = [], files = [];
   const seen = new Set();
-  const addPath = (abs) => {
+  const seenAttached = new Set();
+  const addPath = (abs, isAttached = false) => {
     if (abs && !seen.has(abs)) { seen.add(abs); paths.push(abs); }
+    if (isAttached && abs && !seenAttached.has(abs)) { seenAttached.add(abs); attachedPaths.push(abs); }
   };
   let strippedAny = false;
   const afterBlocks = replaceOutsideFences(rawText, (chunk) => chunk.replace(ATTACHED_IMAGES_RE, (full, inner) => {
@@ -540,7 +599,7 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
         cand = cand.slice(1, -1);
       }
       const abs = resolveChatImagePath(cand, cwd, home);
-      if (abs) { addPath(abs); blockExtracted++; }
+      if (abs) { addPath(abs, true); blockExtracted++; }
       else kept.push(line);
     }
     if (!blockExtracted) return full;
@@ -613,7 +672,9 @@ export function extractChatImagePaths(text, cwd = '', home = '') {
       .replace(/^\s*\n+|\n+\s*$/g, '');
     if (!displayText.trim()) displayText = '';
   }
-  return files.length ? { paths, displayText, files } : { paths, displayText };
+  const result = files.length ? { paths, displayText, files } : { paths, displayText };
+  Object.defineProperty(result, 'attachedPaths', { value: attachedPaths, enumerable: false });
+  return result;
 }
 
 export function chatImageURL({ hostID, terminal, session, offset, item, index, path } = {}, { leaf = false } = {}) {

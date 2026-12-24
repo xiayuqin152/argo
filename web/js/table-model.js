@@ -4,7 +4,9 @@
 // as markdown-model.js parses them ([{type:'text', text}] for plain text).
 
 // cellText is a cell's visible text, formatting dropped.
-export const cellText = (nodes) => (nodes || []).map((n) => (n.children ? cellText(n.children) : n.text || '')).join('');
+export const cellText = (nodes) => (nodes || []).map((n) => (n?.type === 'br' ? '\n' : n?.children ? cellText(n.children) : n?.text || '')).join('');
+
+const cellHasBr = (nodes) => Array.isArray(nodes) && nodes.some((n) => n && (n.type === 'br' || (n.children && cellHasBr(n.children))));
 
 // tableTSV is the table as tab-separated text, the shape a spreadsheet
 // (online sheets, Excel) pastes into cells. A tab or line break in a cell
@@ -24,7 +26,7 @@ export function tableTSV(t, rows = t.rows) {
 
 // A placeholder (—, -, N/A) is an empty cell for typing and sorting.
 const EMPTY = /^(?:|[-—–]|n\/?a|null)$/i;
-const NUMBER = /^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(%|‰|pp|bp|[kmgt]i?b?|ns|us|µs|ms|s|min|h|万|亿|倍|x)?$/i;
+const NUMBER = /^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[ \t]*(%|‰|pp|bp|[kmgt]i?b?|ns|us|µs|ms|s|min|h|万|亿|倍|x)?$/i;
 const value = (nodes) => cellText(nodes).trim();
 const toNumber = (s) => parseFloat(s.replace(/,/g, '').replace('−', '-'));
 // Units one column may mix, by dimension: a duration, a size, a count
@@ -50,7 +52,9 @@ export function numericColumns(t) {
   return t.head.map((_, i) => {
     let hasFilled = false;
     for (let r = 0; r < t.rows.length; r++) {
-      const v = value(t.rows[r][i]);
+      const cell = t.rows[r]?.[i];
+      if (cellHasBr(cell)) return false;
+      const v = value(cell);
       if (EMPTY.test(v)) continue;
       if (!NUMBER.test(v)) return false;
       hasFilled = true;
@@ -74,7 +78,9 @@ export function sortRows(t, col, dir) {
   let singleDim = null;
   for (let i = 0; i < nRows; i++) {
     const r = t.rows[i];
-    const v = value(r[col]);
+    const cell = r?.[col];
+    if (allNumeric && cellHasBr(cell)) allNumeric = false;
+    const v = value(cell);
     const empty = EMPTY.test(v);
     let n = 0;
     if (!empty) {

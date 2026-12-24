@@ -67,8 +67,23 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 	if clean == "/" {
 		return nil, errors.New("startup trust refuses the filesystem root")
 	}
-	if home, err := os.UserHomeDir(); err == nil && clean == filepath.Clean(home) {
-		return nil, errors.New("startup trust refuses home")
+	realClean, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return nil, errors.New("startup trust path cannot be resolved")
+	}
+	realClean = filepath.Clean(realClean)
+	if realClean == "/" {
+		return nil, errors.New("startup trust refuses the filesystem root")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		realHome := ""
+		if rh, err := filepath.EvalSymlinks(cleanHome); err == nil {
+			realHome = filepath.Clean(rh)
+		}
+		if clean == cleanHome || realClean == cleanHome || (realHome != "" && (clean == realHome || realClean == realHome)) {
+			return nil, errors.New("startup trust refuses home")
+		}
 	}
 	if len(argv) < 3 || argv[1] != "_agent" || argv[2] != spec.Run {
 		return nil, errors.New("startup trust is not this _agent launch")
@@ -249,7 +264,7 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 		t.mu.Unlock()
 		return
 	}
-	if err := safeEmulatorWrite(t.emu, chunk); err != nil {
+	if err := writeSlotOrEmu(t.slot, t.emu, chunk); err != nil {
 		// Discard a failed/panicked emulator instead of returning it to the pool.
 		t.slot = nil
 		t.finishLocked(trustRejected, "vt write failed")

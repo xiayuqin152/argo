@@ -124,6 +124,7 @@ test('Specs #3 & #4: delivery.js pins discuss readonly storage to pane.hostID an
     './ui.js': { modal: async () => { modals++; }, toast: noop },
     './clipboard.js': { writeClipboard: async () => {} },
     './worksummary-model.js': await import('../../js/worksummary-model.js'),
+    './session-markdown.js': { renderMarkdown: () => null },
   };
   const wsMod = new SourceTextModule(readJS('worksummary.js'), { context: ctx, identifier: 'worksummary.js' });
   await wsMod.link((spec) => synth(spec, wsStubs[spec]));

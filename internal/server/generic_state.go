@@ -329,7 +329,7 @@ func manualTerminalState(snap model.Snapshot, session providers.ManualSession, i
 		var ask *unmanagedAsk
 		for _, a := range snap.Agents {
 			if a.Ask != nil && !a.Status.Ended() {
-				ask = &unmanagedAsk{Kind: a.Ask.Kind, Text: a.Ask.Text, Options: a.Ask.Options}
+				ask = &unmanagedAsk{Kind: a.Ask.Kind, Text: a.Ask.Text, Options: a.Ask.Options, OptionPreviews: a.Ask.OptionPreviews}
 				break
 			}
 		}

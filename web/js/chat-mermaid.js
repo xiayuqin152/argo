@@ -250,9 +250,10 @@ export function openCodeZoomModal({ lang, text, buildCodeNode, copyValue }) {
 }
 
 export function renderChatMermaidBlock(b, { copyValue, flashMdCopied } = {}) {
-  const text = String(b.text || '');
+  const block = typeof b === 'string' ? { text: b } : (b || {});
+  const text = String(block.text || '');
   // Unclosed streaming fence: show live source without invoking Mermaid or offering a stale zoom snapshot.
-  if (b.unclosed) {
+  if (block.unclosed) {
     const copy = h('button.icon-btn.sv-copy', {
       type: 'button', title: '复制代码', 'aria-label': '复制代码',
       onclick: () => Promise.resolve(copyValue ? copyValue(text, '已复制代码') : copyText(text, '已复制代码')).then((ok) => { if (ok !== false) flashMdCopied?.(copy); }),

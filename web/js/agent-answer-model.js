@@ -2,7 +2,8 @@
 // can test them.
 import { whenText } from './time-text.js';
 import { findPathTokens, resolveTermPath } from './linkage.js';
-import { parseMarkdown } from './markdown-model.js';
+import { parseMarkdown, plainMarkdownExcerpt } from './markdown-model.js';
+import { chatSourceFile } from './chat-source-links-model.js';
 
 // Only Claude and Codex runs have the native transcript the answer is read from.
 export const answerable = (card) => !!card?.run && (card.engine === 'claude' || card.engine === 'codex');
@@ -31,13 +32,74 @@ export function processSummary(items) {
   return ['过程', messages && `${messages} 条消息`, steps && `${steps} 个工具调用`].filter(Boolean).join(' · ');
 }
 
+// extractAnswerPathCandidates collects unique resolved path candidates from
+// Markdown prose, inline code, and relative links while skipping fenced code
+// and math blocks so large code blocks never exhaust the probe budget.
+export function extractAnswerPathCandidates(text, cwd, home) {
+  const seen = new Set();
+  const addAbs = (abs) => {
+    if (abs && typeof abs === 'string') seen.add(abs);
+  };
+  const scanText = (raw) => {
+    for (const seg of pathSegments(raw, cwd, home)) {
+      if (seg.abs) addAbs(seg.abs);
+    }
+  };
+  const walkInline = (nodes) => {
+    for (const n of nodes || []) {
+      if (!n) continue;
+      if (n.type === 'text' || n.type === 'code') {
+        scanText(n.text);
+      } else if (n.type === 'link') {
+        if (n.relative && typeof chatSourceFile === 'function') {
+          const f = chatSourceFile(n.href, { hostID: '_', ws: '_', ctx: '_', cwd: cwd || '', home: home || '' }, true);
+          if (f?.path) addAbs(f.path);
+        }
+      } else if (Array.isArray(n.children)) {
+        walkInline(n.children);
+      }
+    }
+  };
+  const walkBlocks = (blocks) => {
+    for (const b of blocks || []) {
+      if (!b || b.type === 'code' || b.type === 'math' || b.type === 'rule') continue;
+      if (b.type === 'quote' || b.type === 'callout') {
+        walkBlocks(b.blocks);
+      } else if (b.type === 'list') {
+        for (const it of b.items || []) {
+          if (Array.isArray(it)) walkInline(it);
+          else if (it && Array.isArray(it.blocks)) walkBlocks(it.blocks);
+        }
+      } else if (b.type === 'table') {
+        for (const c of b.head || []) walkInline(c);
+        for (const r of b.rows || []) for (const c of r || []) walkInline(c);
+      } else if (Array.isArray(b.inline)) {
+        walkInline(b.inline);
+      }
+    }
+  };
+  walkBlocks(parseMarkdown(String(text || ''), { relativeLinks: true }));
+  return [...seen];
+}
+
 // ---------- tables in the answer (FT41-01) ----------
 
 // answerTables is every pipe table of an answer, in order, as the Markdown
 // parser reads it ({head, rows, source}); a table in a code fence is code.
 export function answerTables(text) {
   const out = [];
-  const walk = (blocks) => { for (const b of blocks) { if (b.type === 'table') out.push(b); else if (b.type === 'quote') walk(b.blocks); } };
+  const walk = (blocks) => {
+    for (const b of blocks || []) {
+      if (!b) continue;
+      if (b.type === 'table') out.push(b);
+      else if (b.type === 'quote' || b.type === 'callout') walk(b.blocks);
+      else if (b.type === 'list') {
+        for (const it of b.items || []) {
+          if (!Array.isArray(it) && Array.isArray(it?.blocks)) walk(it.blocks);
+        }
+      }
+    }
+  };
   walk(parseMarkdown(text));
   return out;
 }
@@ -59,7 +121,11 @@ export function conclusionsMarkdown(items) {
 
 // conclusionPreview is a conclusion's answer as one plain line for its list
 // row: Markdown marks dropped, the words kept.
-export const conclusionPreview = (text) => line(String(text || '').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/[*_`|]+/g, ''));
+export const conclusionPreview = (text) => (
+  typeof plainMarkdownExcerpt === 'function'
+    ? plainMarkdownExcerpt(text, Infinity)
+    : line(String(text || '').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/[*_`|]+/g, ''))
+);
 
 // conclusionClock is a conclusion's time in the list: HH:MM today, with the
 // date on other days.

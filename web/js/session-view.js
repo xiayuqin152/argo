@@ -16,6 +16,9 @@ import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
 import { openAnswer, checkAnswerSource } from './agent-answer.js';
 import { copyLater } from './clipboard.js';
 import { activeHostID } from './host-client.js';
+import { openLocalPath } from './file-links.js';
+import { createSourceLinkProber } from './source-link-prober.js';
+import { unwrapPastedContent } from './images-model.js';
 import { launchNativeSession } from './sessions.js';
 import { sessionCliChoice } from './sessions-model.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
@@ -122,6 +125,8 @@ class SessionPane {
   focus() { this.body.focus({ preventScroll: true }); notePaneFocus(this.key); }
   dispose() {
     this.disposed = true; this.seq++;
+    this.sourceProber?.dispose?.();
+    this.sourceProber = null;
     this.observer.disconnect(); this.unsubNative();
     document.removeEventListener('visibilitychange', this.onVisibility);
   }
@@ -172,6 +177,7 @@ class SessionPane {
       const page = await this.hostClientApi().sessionTranscript(this.sid, this.query(jump ? { around: jump.match.offset } : {}));
       if (this.disposed || seq !== this.seq) return;
       this.apply(page);
+      this.sourceProber?.clearPending?.();
       this.relayIds = new Set();
       const pageRelayIds = [];
       const nodes = page.items.map((it) => {
@@ -355,6 +361,16 @@ class SessionPane {
     this.bottomEl.textContent = '加载后面的内容';
   }
 
+  ensureSourceProber() {
+    if (this.sourceProber || typeof createSourceLinkProber !== 'function') return this.sourceProber || null;
+    this.sourceProber = createSourceLinkProber({
+      hostID: () => this.answerHostID,
+      container: () => this.listEl,
+      root: () => this.body,
+    });
+    return this.sourceProber;
+  }
+
   itemNode(it) {
     if (it.type === 'event' && it.name === 'persona_relay') {
       if (it.id) this.relayIds.add(it.id);
@@ -366,8 +382,19 @@ class SessionPane {
         h('summary', stepsSummary(steps)),
         h('ol', ...steps.map((s) => h('li', { title: s.Text || s.text || '' }, s.Text || s.text || ''))));
     }
-    const text = it.text || '';
+    const rawText = it.text || '';
+    const text = it.role === 'user' && typeof unwrapPastedContent === 'function' ? unwrapPastedContent(rawText) : rawText;
+    const effectiveCwd = it.cwd || this.session?.cwd || '';
+    const sameHost = typeof activeHostID !== 'function' || this.answerHostID === activeHostID();
+    const effectiveCtx = this.external ? (this.session?.context || '') : (this.session?.context || this.ctx);
+    const home = typeof activeHostID === 'function' && sameHost ? (app?.home || '') : '';
+    const canOpenLocal = typeof openLocalPath === 'function' && !!effectiveCtx && !!this.ws && this.ws === app?.wsId && sameHost;
     const linkOpts = {
+      ...(canOpenLocal ? {
+        source: { hostID: this.answerHostID, ws: this.ws, ctx: effectiveCtx, cwd: effectiveCwd, home },
+        openFile: openLocalPath,
+        ...(this.ensureSourceProber()?.opts() || {}),
+      } : {}),
       openLink: (url, ev) => handleTerminalLink(url, ev, {
         native: inNativeShell(), mac: isMac, swap: !!app.settings?.browserLinkSwap,
         ctx: this.ws === app.wsId ? this.ctx : undefined, key: this.ws === app.wsId ? this.key : undefined, hostID: this.answerHostID,

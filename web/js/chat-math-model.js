@@ -53,8 +53,16 @@ function hasUnescapedBracketClose(s) {
 const CTRL_CHARS_REPLACE_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const CTRL_CHARS_TEST_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
+const LATEX_TEXT_CMD_QUOTES_RE = /(\\(?:text|textrm|textit|textbf|texttt|textsf|mbox|hbox)\s*\{)([^{}]*)(\})/g;
+
 export function sanitizeMathSource(tex) {
-  return String(tex ?? '').replace(CTRL_CHARS_REPLACE_RE, '');
+  let clean = String(tex ?? '').replace(CTRL_CHARS_REPLACE_RE, '');
+  if (clean.includes('``') || clean.includes("''")) {
+    clean = clean.replace(LATEX_TEXT_CMD_QUOTES_RE, (_m, open, inner, close) => (
+      open + inner.replace(/``/g, '“').replace(/''/g, '”') + close
+    ));
+  }
+  return clean;
 }
 
 const ALLOWED_MATHML_TAGS = new Set([
@@ -318,8 +326,35 @@ export function buildMathMLDOM(tree, doc = typeof document !== 'undefined' ? doc
 
 // ---------- Strict KaTeX HTML + inline SVG allowlist parser & DOM builder ----------
 
+export const MAX_MATH_TEX_LENGTH = 10000;
+
+export function getKaTeXRenderOptions(displayMode = false, { throwOnError = false } = {}) {
+  return {
+    output: 'html',
+    displayMode: !!displayMode,
+    throwOnError: !!throwOnError,
+    trust: false,
+    strict: 'ignore',
+    maxExpand: 1000,
+    maxSize: 100,
+    errorColor: '#e05252',
+  };
+}
+
+export function extractKaTeXErrorMessage(markup) {
+  const src = String(markup || '').trim();
+  if (!src.startsWith('<span') || !/\bkatex-error\b/.test(src.slice(0, 120))) return '';
+  const gt = src.indexOf('>');
+  if (gt < 0) return '公式语法错误';
+  const m = /\btitle=(?:"([^"]*)"|'([^']*)')/i.exec(src.slice(0, gt));
+  const raw = decodeEntities(m ? (m[1] ?? m[2] ?? '') : '');
+  const cleaned = raw.replace(/^(?:ParseError:\s*)?(?:KaTeX parse error:\s*)?/i, '').trim();
+  return cleaned || '公式语法错误';
+}
+
 const KATEX_SPAN_CLASS_RE = /^[A-Za-z0-9_ -]{1,120}$/;
 const KATEX_DIM_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?$/;
+const KATEX_CALC_WIDTH_RE = /^calc\(100%[ \t]+-[ \t]+(?:\d+(?:\.\d+)?|\.\d+)em\)$/;
 const KATEX_MULTI_DIM_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?(?:[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|ex|px|%)?){0,3}$/;
 const KATEX_BORDER_STYLE_RE = /^(?:solid|dashed|dotted|none)(?:[ \t]+(?:solid|dashed|dotted|none)){0,3}$/;
 const KATEX_TEXT_SHADOW_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)[ \t]+-?(?:\d+(?:\.\d+)?|\.\d+)(?:em|px)$/;
@@ -344,7 +379,7 @@ function sanitizeKaTeXStyle(rawStyle) {
     const val = part.slice(colon + 1).trim();
     if (!val || val.length > 120 || CTRL_CHARS_TEST_RE.test(val)) return '';
     if (KATEX_DIM_PROPS.has(prop)) {
-      if (!KATEX_DIM_RE.test(val)) return '';
+      if (prop === 'width' ? !(KATEX_DIM_RE.test(val) || KATEX_CALC_WIDTH_RE.test(val)) : !KATEX_DIM_RE.test(val)) return '';
     } else if (prop === 'border-width' || prop === 'margin' || prop === 'padding') {
       if (!KATEX_MULTI_DIM_RE.test(val)) return '';
     } else if (prop === 'position') {
@@ -425,7 +460,8 @@ function parseKaTeXTagAttrs(attrSlice, tag) {
   return attrs;
 }
 
-const MAX_KATEX_NODES = 6000;
+const MAX_KATEX_DEPTH = 256;
+const MAX_KATEX_NODES = 24000;
 
 // Parses KaTeX `output: 'html'` markup into a strictly validated AST allowing ONLY
 // `span` (HTML) and `svg` / `path` / `line` (inside `<svg>`), rejecting any other tag.
@@ -508,7 +544,7 @@ export function parseAndSanitizeKaTeXHTML(markup) {
     }
 
     if (parent === rootHolder && rootHolder.children.length > 0) return null;
-    if (stack.length + 1 > MAX_MATH_DEPTH) return null;
+    if (stack.length + 1 > MAX_KATEX_DEPTH) return null;
     if (++nodeCount > MAX_KATEX_NODES) return null;
 
     const attrs = parseKaTeXTagAttrs(attrSlice, tag);
@@ -523,7 +559,7 @@ export function parseAndSanitizeKaTeXHTML(markup) {
   const root = rootHolder.children[0];
   if (root.tag !== 'span') return null;
   const cls = root.attrs.find(([k]) => k === 'class')?.[1] || '';
-  if (!/\bkatex(?:-display)?\b/.test(cls)) return null;
+  if (!/(?:^|\s)katex(?:-display)?(?:\s|$)/.test(cls)) return null;
   return root;
 }
 

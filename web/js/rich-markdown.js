@@ -5,23 +5,22 @@ import { asset, bus, ensureStylesheet, h } from './util.js';
 import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
 import { mediaURL, retryImageWithMediaKey } from './page-key.js';
 import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
-import { buildKaTeXDOM, parseAndSanitizeKaTeXHTML, sanitizeMathSource } from './chat-math-model.js';
+import { buildKaTeXDOM, parseAndSanitizeKaTeXHTML, sanitizeMathSource, MAX_MATH_TEX_LENGTH, getKaTeXRenderOptions } from './chat-math-model.js';
 
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
 function mathPreview(el, text, displayMode) {
   const clean = sanitizeMathSource(text);
   if (!clean.trim()) { el.replaceChildren(); return; }
+  if (typeof MAX_MATH_TEX_LENGTH === 'number' && clean.length > MAX_MATH_TEX_LENGTH) {
+    el.textContent = clean.slice(0, MAX_MATH_TEX_LENGTH);
+    return;
+  }
   ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
   try {
-    const markup = katex.renderToString(clean, {
-      output: 'html',
-      displayMode: !!displayMode,
-      throwOnError: true,
-      trust: false,
-      strict: 'ignore',
-      maxExpand: 200,
-      maxSize: 20,
-    });
+    const opts = typeof getKaTeXRenderOptions === 'function'
+      ? getKaTeXRenderOptions(!!displayMode)
+      : { output: 'html', displayMode: !!displayMode, throwOnError: true, trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 100 };
+    const markup = katex.renderToString(clean, opts);
     const tree = parseAndSanitizeKaTeXHTML(markup);
     const node = tree && buildKaTeXDOM(tree);
     if (node) { el.replaceChildren(node); return; }

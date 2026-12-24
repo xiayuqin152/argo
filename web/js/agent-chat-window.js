@@ -29,15 +29,27 @@ function sameWindowValue(a, b) {
 }
 
 // Scroll by half a window so the reader's current text stays mounted.
-// A folded step costs a third of a full message. Even a run made
-// entirely of tools retains at most three ordinary pages of visible blocks.
+// A folded step costs a third of a full message by default; when foldedProcess
+// is active in a real session viewport, result rows (which emit zero DOM) cost
+// 0 and folded tool/thinking steps cost 0.2 (bounded by MAX_FOLDED_SPAN) so
+// 400-step tool turns never evict surrounding user and assistant messages.
 const budget = CHAT_WINDOW * 3;
-function walk(rows, edge, direction, remaining) {
+const MAX_FOLDED_SPAN = CHAT_WINDOW * 12;
+function walk(rows, edge, direction, remaining, foldedProcess = false, maxSteps = Infinity) {
+  let steps = 0;
   while (direction < 0 ? edge > 0 : edge < rows.length) {
+    if (steps >= maxSteps) break;
     const type = rows[direction < 0 ? edge - 1 : edge].type;
-    remaining -= type === 'tool' || type === 'result' || type === 'thinking' ? 1 : 3;
+    let cost;
+    if (foldedProcess) {
+      cost = type === 'result' ? 0 : (type === 'tool' || type === 'thinking' ? 0.2 : 3);
+    } else {
+      cost = type === 'tool' || type === 'result' || type === 'thinking' ? 1 : 3;
+    }
+    remaining -= cost;
     if (remaining < 0) break;
     edge += direction;
+    steps++;
   }
   return edge;
 }
@@ -63,8 +75,13 @@ export class ChatWindow {
   // Don't fetch another record page if it would evict what we just showed.
   // Large image and tool payloads are still available by scrolling.
   get canFill() {
+    return this.canFillWith(null);
+  }
+  canFillWith(opts = null) {
+    const folded = Boolean(opts?.foldedProcess);
+    const maxSpan = folded ? MAX_FOLDED_SPAN : Infinity;
     return this.start > 0 && !this.from && !this.later && this.end - this.start < 4 * 1024 * 1024
-      && walk(this.items, this.to, -1, budget - CHAT_WINDOW / 3) === 0;
+      && walk(this.items, this.to, -1, budget - CHAT_WINDOW / 3, folded, maxSpan) === 0;
   }
   seek(id, offset) {
     const at = this.items.findIndex(it => it.id === id && it.offset === offset);
@@ -74,10 +91,10 @@ export class ChatWindow {
     if (from !== this.from || to !== this.to) { this.from = from; this.to = to; this.rev++; }
     return true;
   }
-  move(dir, continuous = false) {
+  move(dir, continuous = false, opts = null) {
     if (continuous) {
-      if (dir === 'before' && this.from > 0) this.slide(dir, this.from);
-      else if (dir === 'after' && this.to < this.items.length) this.slide(dir, this.to);
+      if (dir === 'before' && this.from > 0) this.slide(dir, this.from, opts);
+      else if (dir === 'after' && this.to < this.items.length) this.slide(dir, this.to, opts);
       else return false;
     } else if (dir === 'before' && this.from > 0) {
       this.to = this.from;
@@ -89,13 +106,16 @@ export class ChatWindow {
     this.rev++;
     return true;
   }
-  slide(dir, edge) {
+  slide(dir, edge, opts = null) {
+    const folded = Boolean(opts?.foldedProcess);
+    const maxSpan = folded ? MAX_FOLDED_SPAN : Infinity;
+    const halfSpan = folded ? Math.floor(MAX_FOLDED_SPAN / 2) : Infinity;
     if (dir === 'before') {
-      this.from = walk(this.items, edge, -1, budget / 2);
-      this.to = walk(this.items, this.from, 1, budget);
+      this.from = walk(this.items, edge, -1, budget / 2, folded, halfSpan);
+      this.to = walk(this.items, this.from, 1, budget, folded, maxSpan);
     } else {
-      this.to = walk(this.items, edge, 1, budget / 2);
-      this.from = walk(this.items, this.to, -1, budget);
+      this.to = walk(this.items, edge, 1, budget / 2, folded, halfSpan);
+      this.from = walk(this.items, this.to, -1, budget, folded, maxSpan);
     }
   }
   merge(rows, dedupe, offsets) {
@@ -141,7 +161,9 @@ export class ChatWindow {
     }
     return applied;
   }
-  read(page, dir, continuous = false) {
+  read(page, dir, continuous = false, opts = null) {
+    const folded = Boolean(opts?.foldedProcess);
+    const maxSpan = folded ? MAX_FOLDED_SPAN : Infinity;
     const tail = dir === 'tail';
     const fill = dir === 'fill';
     const prepend = fill || (continuous && dir === 'before');
@@ -167,11 +189,11 @@ export class ChatWindow {
       this.newer = previous.newer;
     }
     if ((prepend && !fill) || append) {
-      this.slide(dir, edge);
+      this.slide(dir, edge, opts);
     } else {
       this.to = dir === 'after' ? Math.min(this.items.length, CHAT_WINDOW) : this.items.length;
       this.from = continuous && dir !== 'after'
-        ? walk(this.items, this.to, -1, budget) : Math.max(0, this.to - CHAT_WINDOW);
+        ? walk(this.items, this.to, -1, budget, folded, maxSpan) : Math.max(0, this.to - CHAT_WINDOW);
     }
     // Evict only complete records at the far edge. The next request in the
     // opposite direction resumes at the first byte of the discarded record.
