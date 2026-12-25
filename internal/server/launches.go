@@ -32,10 +32,12 @@ const (
 	pendingLaunchFile    = "launch-pending.json"
 	pendingLaunchVersion = 1
 	// Older servers leave unsupported records untouched instead of silently
-	// dropping viewer intent (v2), images (v3) or checkout identity (v4).
+	// dropping viewer intent (v2), images (v3), checkout identity (v4), or
+	// an explicit launch model (v5).
 	pendingViewerVersion   = 2
 	pendingImagesVersion   = 3
 	pendingCheckoutVersion = 4
+	pendingModelVersion    = 5
 
 	launchWaiting   = "waiting"   // the initialisation is still running
 	launchBlocked   = "blocked"   // it failed, or the launch itself failed (Error)
@@ -170,7 +172,7 @@ func (h *launchHub) load() {
 		if err != nil {
 			continue
 		}
-		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingCheckoutVersion || rec.ID != e.Name() {
+		if err := json.Unmarshal(b, &rec); err != nil || rec.Version < pendingLaunchVersion || rec.Version > pendingModelVersion || rec.ID != e.Name() {
 			// Kept on disk untouched: a newer loomd may know it (D68).
 			log.Printf("pending launch %s: unreadable record left in place: %v", e.Name(), err)
 			continue
@@ -267,7 +269,7 @@ func (r *pendingLaunch) setup() (*pendingLaunch, worktreesetup.Status) {
 		return r, worktreesetup.Status{Worktree: r.Worktree, State: worktreesetup.StateUnknown, Error: "等待的初始化记录已丢失或回退，请恢复后重试"}
 	case legacy || st.Started.After(r.SetupStarted):
 		next := *r
-		next.Version, next.CheckoutID, next.SetupStarted = pendingCheckoutVersion, id, st.Started
+		next.Version, next.CheckoutID, next.SetupStarted = max(r.Version, pendingCheckoutVersion), id, st.Started
 		if next.GitDir == "" {
 			next.GitDir = c.GitDir
 		}
@@ -288,8 +290,12 @@ func (h *launchHub) add(w http.ResponseWriter, req agentRequest, launch resolved
 			return
 		}
 	}
+	version := pendingCheckoutVersion
+	if req.Model != "" {
+		version = pendingModelVersion
+	}
 	rec := &pendingLaunch{
-		Version: pendingCheckoutVersion, ID: store.NewID(), Created: time.Now().UTC(),
+		Version: version, ID: store.NewID(), Created: time.Now().UTC(),
 		Worktree: st.Worktree, GitDir: st.GitDir, CheckoutID: launch.checkoutID, SetupStarted: st.Started,
 		Request: req, Engine: launch.profile.Engine, Command: launch.profile.Command, State: launchWaiting,
 	}

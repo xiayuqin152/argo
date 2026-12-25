@@ -166,7 +166,7 @@ func (s *Server) terminalSuggestion(w http.ResponseWriter, r *http.Request) {
 		}
 		overrideEP = &ep
 	}
-	origin, path, lc, liveEngine, _, cleared, cerr := s.chatSourceFromTerminal(info, "")
+	origin, path, lc, liveEngine, _, cleared, _, cerr := s.chatSourceFromTerminal(info, "")
 	if cerr != nil || !lc.Alive || cleared || liveEngine == "" || !origin.Valid() || path == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"suggestion": ""})
 		return

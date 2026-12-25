@@ -31,6 +31,22 @@ func TestChatReadingPhase(t *testing.T) {
 	}
 }
 
+func TestChatCodexReasoningSummaryJoinsParagraphs(t *testing.T) {
+	raw := `{"type":"response_item","payload":{"type":"reasoning","id":"r","summary":[` +
+		`{"type":"summary_text","text":"first paragraph"},` +
+		`{"type":"summary_text","text":"second paragraph"},` +
+		`{"type":"summary_text","text":"  \n\t "}]}}`
+	var record map[string]any
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		t.Fatal(err)
+	}
+	items := ChatRecord("codex", record)
+	if len(items) != 1 || items[0].Type != "thinking" ||
+		items[0].Text != "first paragraph\n\nsecond paragraph" {
+		t.Fatalf("reasoning summary = %+v, want paragraphs separated by a blank line", items)
+	}
+}
+
 func TestChatNativeBlocks(t *testing.T) {
 	for _, tt := range []struct {
 		engine, raw string

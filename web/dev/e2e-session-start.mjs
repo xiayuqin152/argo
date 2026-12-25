@@ -1062,22 +1062,37 @@ try {
   ok(await ev(`testPane.chat.effortBtn.getAttribute('aria-label') === '推理强度 · xhigh'
     && testPane.chat.access.getAttribute('aria-label') === '启动权限 · 完全自主'`), '读屏可读出当前推理强度和权限');
   ok(await ev(`(() => {
-    const all = [...${progress}];
-    const last = all.at(-1), step = last.previousElementSibling;
-    const a = last.getBoundingClientRect(), b = step.getBoundingClientRect(), caret = step.querySelector('summary > .i');
-    return all.slice(0, -1).every(m => step.contains(m) && !m.checkVisibility()) && last.checkVisibility()
-      && a.width > 500 && a.y >= b.bottom && Math.abs(a.x - b.x) < 2 && !step.open
-      && /^已完成 27 步 · /.test(step.innerText) && caret.checkVisibility({visibilityProperty:true})
-      && Math.abs(a.right - caret.getBoundingClientRect().right) < 3;
-  })()`), '连续工作只保留一行已完成步骤和最新阶段进展，早期进展可按需展开');
+    const all = [...${progress}], body = all[0]?.closest('.chat-turn-body');
+    if (!body || all.length !== 6 || all.some(m => m.closest('.chat-process') || !m.checkVisibility())) return false;
+    const direct = [...body.children];
+    const order = direct.filter(el => el.matches('.chat-process, .chat-message[data-phase=commentary]'));
+    const steps = [5, 3, 6, 4, 5, 4];
+    if (order.length !== 13 || direct.at(-1) !== order[12]) return false;
+    for (let i = 0; i < 6; i++) {
+      const proc = order[i * 2], note = order[i * 2 + 1];
+      if (!proc.matches('.chat-process[data-failed=false][data-running=false]') || proc.open
+          || proc.querySelectorAll('.chat-tool').length === 0 || proc.querySelectorAll('.chat-message').length
+          || !new RegExp('^已完成 ' + steps[i] + ' 步').test(proc.querySelector('.chat-process-summary').textContent)) return false;
+      if (note !== all[i]) return false;
+      if (note.getBoundingClientRect().top < proc.getBoundingClientRect().bottom - 0.5) return false;
+      if (i && proc.getBoundingClientRect().top < order[i * 2 - 1].getBoundingClientRect().bottom - 0.5) return false;
+    }
+    const running = order[12];
+    return running.matches('.chat-process[data-running=true]') && !running.open
+      && running.querySelector('.chat-tool[data-id="progress-38"]')
+      && running.getBoundingClientRect().top >= all.at(-1).getBoundingClientRect().bottom - 0.5;
+  })()`), '六条阶段进展按时间顺序全程可见，步骤按阶段收拢且互不遮挡');
   ok(await ev(`(() => {
-    const first = ${progress}[0], step = first.closest('.chat-process');
+    const first = ${progress}[0], step = first.previousElementSibling;
+    if (!step?.matches('.chat-process') || step.open) return false;
     step.querySelector('summary').click();
-    const shown = step.open && first.checkVisibility() && first.innerText.includes('首屏加载') && step.querySelectorAll('.chat-message').length === 5;
+    const shown = step.open && step.querySelectorAll('.chat-tool').length > 0
+      && step.querySelectorAll('.chat-message').length === 0
+      && [...${progress}].every(m => m.checkVisibility() && !m.closest('.chat-process'));
     step.querySelector('summary').click();
     testPane.chat.bottom();
     return shown && !step.open;
-  })()`), '展开历史步骤可读全部阶段说明，再次收起不影响当前任务');
+  })()`), '展开历史步骤只读工具明细，阶段进展继续保持全部可见');
   await shot('running');
   await ev(`testPane.chat.renderPerformance(null); 0`);
   ok(await ev(checkFooter + ' && !testPane.chat.metaStats.checkVisibility()'), '没有速度数据时上下文自动靠右');
@@ -1124,8 +1139,9 @@ try {
   ok(await ev(`${addCommand}.getAttribute('aria-disabled') === 'true' && testPane.chat.input.value === savedDraft`), '非空草稿禁止插入会改变输入语义的斜杠命令');
   await ev(`(async () => (await import('/js/ui.js')).closeMenu('escape'))()`);
   await ev(`testPane.chat.locateMessage(samplePage.items.find(m => m.text.includes('同名目录会读到')), '同名目录会读到')`);
-  await until(`document.querySelector('.chat-process[open] .chat-message mark[data-chat-find]')?.checkVisibility()`, '搜索早期进展能展开步骤并定位原文');
-  await ev(`document.querySelector('.chat-process[open] > summary').click(); testPane.chat.revealLatest(); 0`);
+  await until(`document.querySelector('.chat-turn-body > .chat-message[data-phase=commentary] mark[data-chat-find]')?.checkVisibility()`, '搜索早期进展直接定位顶层原文');
+  ok(await ev(`!document.querySelector('.chat-process[open]')`), '定位早期阶段进展无需展开步骤');
+  await ev(`testPane.chat.revealLatest(); 0`);
   const openTools = `document.querySelector('.tabbar .workspace-tools').click(); 0`;
   await ev(openTools);
   await until(`['工作区文件','新建浏览器窗格','新建终端或 Agent…','向右拆分'].every(t => document.querySelector('.menu')?.innerText.includes(t))`, '合并的工作区菜单保留文件、浏览器、终端和拆分入口');
@@ -1218,7 +1234,7 @@ try {
     f.rows = Array.from({length:1200}, (_, i) => {
       const n = i % 300, id = 'scroll-' + i;
       const base = { id, offset:i*8, at:new Date(1763210000000+i*1500).toISOString() };
-      if (n % 13 === 0) return { ...base, type:'message', role:n%26 ? 'assistant' : 'user',
+      if (n % 3 !== 2) return { ...base, type:'message', role:n % 2 ? 'assistant' : 'user',
         text:'历史段落 ' + i + '，验证中英文和 emoji 🔎。' + '这段话应在加载前后保持原位。'.repeat(5) };
       return { ...base, type:'tool', name:'read_file', call:'r'+i, text:'{"path":"src/main.go"}', completed:true };
     });

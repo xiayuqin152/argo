@@ -296,7 +296,12 @@ func (s *Server) nativeForkManifest(source model.Manifest) (model.Manifest, erro
 // handedView: a run handed to a fork (FT34-04) has no finished turn waiting
 // for the user; anything else it shows (a question, an error) still counts.
 func handedView(v state.View, to *model.HandOff) state.View {
-	if to != nil && v.State == state.Done {
+	if to == nil || v.State != state.Done {
+		return v
+	}
+	// Suppress only the finished turn covered by the hand-off mark. A newer turn
+	// the user continued in the source run keeps its done-unread mark.
+	if to.At.IsZero() || !v.StateStartedAt.After(to.At) {
 		v.Attention, v.Unread = 0, false
 	}
 	return v

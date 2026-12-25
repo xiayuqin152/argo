@@ -800,6 +800,7 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
 .chat-model-chip-id { min-width: 0; font-family: var(--font-mono); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-model-chip:has(.chat-model-chip-label) .chat-model-chip-id { color: var(--muted-foreground); font-size: var(--fs-xs); }
 .chat-model-chip-src { flex-shrink: 0; padding: 0 5px; border-radius: 9999px; background: var(--secondary); color: var(--muted-foreground); font-size: var(--fs-xs); }
+.chat-model-chip[data-current="true"] { border-color: var(--argo-action); background: color-mix(in srgb, var(--argo-action) 10%, var(--card)); }
 .chat-model-profiles { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
 .chat-model-section-label { display: block; margin-bottom: 6px; color: var(--muted-foreground); font-size: var(--fs-sm); }
 .chat-model-profile-list { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1005,13 +1006,6 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
   & > :first-child { margin-top: 0; }
   & > :last-child { margin-bottom: 0; }
 }
-/* CLI transcripts without an explicit phase have an intermediate update
-   when more actions follow in the same turn. Never demote a final answer. */
-[data-workspace-mode="session"] .chat-process-body > .chat-message[data-phase="commentary"] {
-  padding-block: 6px;
-  & .chat-message-content { font-size: calc(var(--fs-reading) * .94); }
-  & .chat-message-actions { margin-bottom: -8px; }
-}
 [data-workspace-mode="session"] .chat-turn-body > .chat-message[data-role="assistant"]:not([data-notice]):is(
     [data-phase="commentary"], :not([data-phase]):has(~ .chat-process)) {
   & .chat-message-content {
@@ -1020,7 +1014,9 @@ svg.i.chat-event-compact-ico { flex-shrink: 0; width: 13px; height: 13px; opacit
     font-size: calc(var(--fs-reading) * .94);
     color: color-mix(in srgb, var(--foreground) 44%, var(--session-meta));
   }
-  & .chat-message-actions { margin: 0 0 -14px 12px; }
+  /* Pull the actions row into the turn gap without overlapping the next
+     commentary update or process. */
+  & .chat-message-actions { margin: 0 0 -8px 12px; }
 }
 [data-workspace-mode="session"] .chat-process {
   margin: 0;

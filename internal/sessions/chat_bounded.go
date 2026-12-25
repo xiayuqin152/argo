@@ -95,6 +95,8 @@ type BoundedChatPage struct {
 	Released       bool                        `json:"released,omitempty"`
 	AwaitingViewer bool                        `json:"awaitingViewer,omitempty"`
 	ExitCode       *int                        `json:"exitCode,omitempty"`
+	DefaultModel   string                      `json:"defaultModel,omitempty"`
+	ModelSelection string                      `json:"modelSelection,omitempty"`
 	Items          []BoundedChatItem           `json:"items"`
 	Start          string                      `json:"start"`
 	End            string                      `json:"end"`

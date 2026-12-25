@@ -794,8 +794,12 @@ export function createApi(hostClient) {
   restartAgent: (run, body) => pageLaunch(`/api/agents/${enc(run)}/restart`, body), // FT13-02
   toolDrift: () => req('GET', '/api/agents/tool-drift'), // FT52-02
   profileSwitch: (to) => req('GET', `/api/agents/profile-switch?to=${enc(to)}`), // which Agents a restart on `to` can continue
-  agentSeen: (run, waitingIDs = []) => req('POST', `/api/agents/${enc(run)}/seen`, { waitingIDs }, { quiet: true }),
-  terminalSeen: (id, waitingIDs) => req('POST', `/api/terminals/${enc(id)}/seen`, { waitingIDs }, { quiet: true }),
+  agentSeen: (run, waitingIDs = [], opts = {}) => req('POST', `/api/agents/${enc(run)}/seen`, {
+    waitingIDs, ...(opts?.stateStartedAt ? { stateStartedAt: opts.stateStartedAt } : {}),
+  }, { quiet: true }),
+  terminalSeen: (id, waitingIDs = [], opts = {}) => req('POST', `/api/terminals/${enc(id)}/seen`, {
+    waitingIDs, ...(opts?.stateStartedAt ? { stateStartedAt: opts.stateStartedAt } : {}),
+  }, { quiet: true }),
   trustNotice: (run) => req('GET', `/api/agents/${enc(run)}/trust-notice`),
   trustNoticeSeen: (run) => req('POST', `/api/agents/${enc(run)}/trust-notice/seen`, undefined, { quiet: true }),
   pasteImage,

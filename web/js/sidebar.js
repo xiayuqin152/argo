@@ -612,7 +612,7 @@ export function initSidebar(node, hk) {
     delete list._json;
     renderSoon();
   });
-  bus.on('terminal-seen', ({ hostID, id, waitingIDs }) => {
+  bus.on('terminal-seen', ({ hostID, id, waitingIDs, stateStartedAt = '' }) => {
     const list = agentTerminalCache.bound(hostID).get('all');
     const t = (list || []).find((x) => x.id === id);
     const u = t?.unmanaged;
@@ -622,7 +622,7 @@ export function initSidebar(node, hk) {
       delete list._etag;
       delete list._json;
       mutated = true;
-    } else if (u && u.state !== 'working') {
+    } else if (u && u.state !== 'working' && (u.stateAt || u.stateStartedAt || '') === stateStartedAt) {
       u.unread = false;
       delete list._etag;
       delete list._json;
@@ -708,7 +708,10 @@ export function initSidebar(node, hk) {
     if (document.hidden) return;
     refresh();
     for (const v of hostViews()) {
-      if (v.online && v.id !== activeHostID()) void refreshBackgroundHostTerminals(v.id);
+      if (v.online && v.id !== activeHostID()) {
+        void refreshBackgroundHostTerminals(v.id);
+        if (typeof syncBackgroundHostAgents === 'function') void syncBackgroundHostAgents(v.id);
+      }
     }
   }, 20000);
   // Manual CLIs have no run events. One shared read keeps their headers,
@@ -2430,6 +2433,13 @@ export async function openActivities(ws) {
     for (const { a, ctx } of managed) {
       const extra = agentExtras.map((fn) => fn(a)).filter(Boolean);
       for (const { node } of extra) if (node.matches('button, a, [role="button"]')) node.tabIndex = 0;
+      const baseStatus = typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a);
+      const bgCount = a.backgroundCommands || 0;
+      const activityStatus = (baseStatus === 'done' || baseStatus === 'interrupted') && bgCount > 0
+        ? 'background'
+        : baseStatus === 'waiting' || (typeof asking === 'function' && asking(a))
+          ? 'waiting'
+          : baseStatus === 'done' && a.unread === true ? 'unread-done' : baseStatus;
       list.append(h('div.directory-entry.activity-entry', { dataset: { run: a.run } }, h('button.directory-option', { type: 'button',
         'aria-label': `${a.title || a.profile}，${typeof agentDisplayText === 'function' ? agentDisplayText(a) : stateLabel(a)}${extra.map((x) => '，' + x.label).join('')}`,
         onclick: async () => {
@@ -2444,7 +2454,7 @@ export async function openActivities(ws) {
           catch (e) { toastError('打开会话失败：', e); return; }
           if (ok === false || !intent() || seq !== navSeq || !hostFocused(ws.hostID || activeHostID()) || app.wsId !== targetWs || app.ui.ctx !== ctx) return;
           await openTerminal(a.terminal, { hostID: ws.hostID, ws: targetWs, intent, valid: () => seq === navSeq && intent() });
-        } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a), { sm: true })), ...extra.map((x) => x.node)));
+        } }, icon('agents'), h('span.directory-label', a.title || a.profile), statusEl(activityStatus, { sm: true })), ...extra.map((x) => x.node)));
     }
     for (const { a } of unique.filter(({ a }) => a.background)) {
       const entry = backgroundRow(a, 0);

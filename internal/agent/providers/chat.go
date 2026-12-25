@@ -871,9 +871,11 @@ func chatRecord(engine string, record map[string]any, source func(int, string) [
 			case "reasoning":
 				var parts []string
 				for _, c := range arr(p["summary"]) {
-					parts = append(parts, str(obj(c)["text"]))
+					if text := str(obj(c)["text"]); strings.TrimSpace(text) != "" {
+						parts = append(parts, text)
+					}
 				}
-				add(id, "thinking", "assistant", strings.Join(parts, "\n"), "", "", "", nil)
+				add(id, "thinking", "assistant", strings.Join(parts, "\n\n"), "", "", "", nil)
 			case "function_call", "custom_tool_call":
 				name, args := str(p["name"]), firstNonEmpty(str(p["arguments"]), str(p["input"]))
 				if namespace := str(p["namespace"]); namespace != "" && !strings.Contains(name, ".") {

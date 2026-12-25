@@ -89,7 +89,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		return
 	}
 	expected := query.Get("session")
-	origin, path, lc, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfo(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -100,6 +100,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 	}
 	writeWaiting := func(message string) {
 		resp := map[string]any{"waiting": message, "items": []providers.ChatItem{}}
+		applyChatModelInfo(resp, mi)
 		lc.applyMap(resp)
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -115,6 +116,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			if runID != "" {
 				resp["run"] = runID
 			}
+			applyChatModelInfo(resp, mi)
 			lc.applyMap(resp)
 			writeJSON(w, http.StatusOK, resp)
 			return
@@ -190,6 +192,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		if isCleared {
 			resp["cleared"] = true
 		}
+		applyChatModelInfo(resp, mi)
 		lc.applyMap(resp)
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -244,6 +247,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			resp["performance"] = p
 		}
 	}
+	applyChatModelInfo(resp, mi)
 	lc.applyMap(resp)
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -269,7 +273,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	expected := query.Get("session")
-	origin, path, lc, liveEngine, runID, cleared, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfo(r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -280,6 +284,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 	}
 	waiting := func(message string) {
 		resp := map[string]any{"bounded": true, "byteLimit": sessions.BoundedChatBytes, "waiting": message, "items": []sessions.BoundedChatItem{}}
+		applyChatModelInfo(resp, mi)
 		lc.applyMap(resp)
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -297,6 +302,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 			if runID != "" {
 				resp["run"] = runID
 			}
+			applyChatModelInfo(resp, mi)
 			lc.applyMap(resp)
 			writeJSON(w, http.StatusOK, resp)
 			return
@@ -325,6 +331,8 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 			Released:       slc.Released,
 			AwaitingViewer: slc.AwaitingViewer,
 			ExitCode:       slc.ExitCode,
+			DefaultModel:   mi.DefaultModel,
+			ModelSelection: mi.ModelSelection,
 			Items:          []sessions.BoundedChatItem{},
 			Start:          "0:0",
 			End:            "0:0",
@@ -363,6 +371,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		fail(w, err)
 		return
 	}
+	page.DefaultModel, page.ModelSelection = mi.DefaultModel, mi.ModelSelection
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -626,38 +635,45 @@ func isActiveCodexTranscript(home, path string) bool {
 }
 
 func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, string, error) {
-	origin, path, _, _, _, _, err := s.chatSourceInfo(id, expectedSession)
+	origin, path, _, _, _, _, _, err := s.chatSourceInfo(id, expectedSession)
 	return origin, path, err
 }
 
-func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, err error) {
+func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
 	info, err := s.PTY.Get(id)
 	if err != nil {
-		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, err
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
 	}
 	return s.chatSourceFromTerminal(info, expectedSession)
 }
 
-func (s *Server) chatSourceFromTerminal(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, err error) {
+func (s *Server) chatSourceFromTerminal(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
 	if a := agentOf(info); a != nil {
 		runID = a.Run
 		m, err := s.agents.manifest(a.Run)
 		if err != nil {
-			return origin, "", s.chatLifecycleOf(info, ""), "", runID, false, err
+			return origin, "", s.chatLifecycleOf(info, ""), "", runID, false, chatModelInfo{}, err
 		}
 		liveEngine = m.Profile.Engine
 		origin, path = managedChatSource(m)
 		if origin.Engine == "codex" && origin.Session != "" {
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
-		return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, cleared, nil
+		mi = managedChatModelInfo(m, m.CWD)
+		return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, cleared, mi, nil
 	}
 	origin, path, liveEngine = s.unmanagedChatSource(info, expectedSession)
 	if liveEngine == "" {
 		origin, path, lc, runID = s.previousChatSource(info, expectedSession)
-		return origin, path, lc, "", runID, false, nil
+		if runID != "" {
+			if m, merr := store.ManifestReadOnly(runID); merr == nil {
+				mi = managedChatModelInfo(m, m.CWD)
+			}
+		}
+		return origin, path, lc, "", runID, false, mi, nil
 	}
-	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, false, nil
+	mi = s.unmanagedTerminalChatModelInfo(info, liveEngine, path)
+	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, false, mi, nil
 }
 
 func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (terminalAgentIdentity, string, string) {

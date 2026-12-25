@@ -415,6 +415,9 @@ type teamView struct {
 
 	// ModelSelection is the explicit launch choice; Usage.Model is observed.
 	ModelSelection string `json:"modelSelection,omitempty"`
+	// DefaultModel is the effective model a new session starts with when no
+	// explicit selection was made (selection itself when present).
+	DefaultModel string `json:"defaultModel,omitempty"`
 
 	// Session is the run's current native conversation (it follows /clear and
 	// /resume). The recently-closed terminal list resumes exactly this session
@@ -611,6 +614,8 @@ type agentCard struct {
 
 	// ModelSelection is the explicit launch choice; Usage.Model is observed.
 	ModelSelection string `json:"modelSelection,omitempty"`
+	// DefaultModel is the effective model a new session starts with.
+	DefaultModel string `json:"defaultModel,omitempty"`
 
 	// LatestTitle: see latestTitle (FT67-03).
 	LatestTitle string   `json:"latestTitle,omitempty"`
@@ -1158,6 +1163,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		MemberRetention: snap.MemberRetention,
 	}
 	v.ModelSelection = providers.ProfileModel(m.Profile)
+	v.DefaultModel = managedChatModelInfo(m, cwd).DefaultModel
 	v.Lanes = runLanes(snap)
 	if m.ForkRunID != "" {
 		v.Fork = &forkRef{Run: m.ForkRunID}
@@ -1605,6 +1611,7 @@ func summarize(v teamView) agentCard {
 	s.summaryMembers = v.summaryMembers
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
+	s.DefaultModel = v.DefaultModel
 	s.Compacting = v.Compacting
 	s.CompactingAt = compactingTime(v.Compacting, v.CompactingAt)
 	s.Effort = v.Effort

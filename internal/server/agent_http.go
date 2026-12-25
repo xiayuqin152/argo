@@ -370,15 +370,14 @@ func (s *Server) renameAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.syncManagedNativeTitle(m, oldTitle, title, gen)
 	s.agents.renamedSource(m.ID)
-	if info, terr := s.agentTerminal(m.ID); terr == nil && info.Alive {
-		syncTitle := m.Title
-		if syncTitle == "" {
-			if team, err := s.agents.team(m.ID, info.ID); err == nil {
-				syncTitle = team.Title
-			}
-		}
-		if syncTitle != "" {
-			_ = s.PTY.SyncTitle(info.ID, syncTitle)
+	if info, terr := s.agentTerminal(m.ID); terr == nil {
+		if m.Title != "" {
+			_ = s.PTY.SyncTitle(info.ID, m.Title)
+		} else if team, err := s.agents.team(m.ID, info.ID); err == nil && team.Title != "" {
+			// Only clear/update the herdr-app tab with a real fallback auto
+			// title; if the team view cannot be resolved, leave the label
+			// untouched rather than blanking it with an empty string.
+			_ = s.PTY.SyncTitle(info.ID, team.Title)
 		}
 	}
 	res := map[string]any{"run": m.ID, "title": m.Title}

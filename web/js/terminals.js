@@ -274,6 +274,7 @@ if (typeof document !== 'undefined') {
       }
       const fp = floating?.pane;
       if (fp?._updateDirty && (floating.visible(fp) || fp.chat?.active)) { fp._updateDirty = false; fp.update(); }
+      if (typeof refreshAgentState === 'function') refreshAgentState();
     }
   });
 }
@@ -965,7 +966,13 @@ class TerminalPane {
       if (target.closest('.agent-chat')) {
         if (typeof pool !== 'undefined' && typeof poolKey === 'function') pool.touch(poolKey(this.id, this.hostID));
         if (this.released && this.el?.isConnected) this.revive?.();
-        this.markSeen();
+        const hadPane = typeof panes !== 'undefined' && panes.has(this.key);
+        if (typeof onFocus === 'function') onFocus(this.key);
+        if (typeof windowActive !== 'function' || windowActive(this)) {
+          if (!hadPane || typeof onFocus !== 'function' || typeof this.unread !== 'function' || this.unread()) {
+            this.markSeen();
+          }
+        }
       } else if (!target.closest(TerminalPane.FOCUS_EXEMPT)) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
     });
     // The capture route is the single action route for terminal HTTP links.
@@ -2071,11 +2078,13 @@ class TerminalPane {
     const um = !this.agent && this.info.alive && this.info.unmanaged;
     const background = (st === 'done' || st === 'interrupted') && this.card()?.backgroundCommands > 0;
     const umBackground = !!um && st === 'done' && um.backgroundCommands > 0;
-    const indicator = (background || umBackground) ? 'background' : st;
+    const unreadDone = st === 'done' && !!this.unread?.();
+    const indicator = (background || umBackground) ? 'background' : unreadDone ? 'unread-done' : st;
     const stKey = `${st || ''}\0${indicator || ''}`;
     if (this._stIndicatorKey !== stKey) {
       this._stIndicatorKey = stKey;
-      this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '');
+      const extra = indicator === 'unread-done' ? ' unread-done' : indicator === 'background' ? ' background' : '';
+      this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '') + (indicator ? extra : '');
       this.st.hidden = !st;
       patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
     }
@@ -4115,9 +4124,27 @@ function markSeen(p) {
 }
 function onFocus(key) {
   const p = floating?.hasFocus() && floating.pane?.key === key ? floating.pane : panes.get(key);
+  const activeNow = typeof windowActive === 'function'
+    ? windowActive(p)
+    : (() => {
+        if (typeof document === 'undefined' || document.hidden) return false;
+        if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+        const isFloat = !!p && (
+          (typeof floating !== 'undefined' && floating?.pane === p)
+          || (typeof isFloating === 'function' && isFloating(p))
+          || (typeof floating !== 'undefined' && !!floating?.owns?.(p))
+          || p.floating === true
+        );
+        if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(p);
+        return !(typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+          const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+          if (o && o === m) return false;
+          return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+        })());
+      })();
   if (isFloating(p)) {
     p.el.classList.add('focused');
-    if (p.unread?.()) markSeen(p);
+    if (activeNow && p.unread?.()) markSeen(p);
     bus.emit('terminal-focus', key);
     return;
   }
@@ -4134,7 +4161,7 @@ function onFocus(key) {
   if (tab && tab.focus !== key) { tab.focus = key; (typeof saveUi === 'function' ? saveUi : saveUiNow)(); renderTabs(); }
   $$('.pane.focused', s.el).forEach((x) => x.classList.toggle('focused', x.dataset.pane === key));
   p.el.classList.add('focused');
-  if (p.unread?.()) markSeen(p);
+  if (activeNow && p.unread?.()) markSeen(p);
   bus.emit('terminal-focus', key);
 }
 
@@ -4153,10 +4180,30 @@ export function focusedPane() {
   return (tab && panes.get(tab.focus || leafKeys(tab.tree)[0])) || null;
 }
 export function centerOccluded() {
-  return typeof document !== 'undefined' && (
-    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
-    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  if (typeof document === 'undefined') return false;
+  const mainEl = document.getElementById?.('main');
+  const overviewEl = document.getElementById?.('overview');
+  // A fixture whose getElementById returns the same node for every id is not
+  // a real Overview layer over #center.
+  if (overviewEl && overviewEl === mainEl) return false;
+  return !!mainEl?.classList?.contains?.('settings-active') || !!(overviewEl && !overviewEl.hidden);
+}
+// Unified "this page is actively showing and visible" check for automatic
+// seen marking: visible page, focused window (or the Mac shell's key state),
+// and no Overview/Settings layer hiding #center. A visible floating pane sits
+// above Overview (z-index 18 > 15) and outside #center, so it is exempt from
+// that center occlusion.
+export function windowActive(pane = null) {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const focused = typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true);
+  if (!focused) return false;
+  const isFloat = !!pane && (
+    (typeof isFloating === 'function' && isFloating(pane))
+    || (typeof floating !== 'undefined' && !!floating?.owns?.(pane))
+    || pane.floating === true
   );
+  const floatVisible = isFloat && (typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(pane));
+  return isFloat ? floatVisible : !centerOccluded();
 }
 export function visibleFocusedPane() {
   if (floating?.hasFocus()) return floating.pane;
@@ -5246,10 +5293,12 @@ function tabState(tab) {
     if (!x) continue;
     ps.push(x);
     const a = x.attention?.() ?? -1;
+    const xu = x.unread?.();
     const xs = unknown ? null : x.status();
-    if (a > topAtt) { topAtt = a; top = x; topSt = xs; }
-    if (!firstSt && xs) firstSt = xs;
-    if (!unread && x.unread?.()) unread = true;
+    const shown = xs === 'done' && xu ? 'unread-done' : xs;
+    if (a > topAtt) { topAtt = a; top = x; topSt = shown; }
+    if (!firstSt && shown) firstSt = shown;
+    if (!unread && xu) unread = true;
   }
   const st = unknown ? 'unknown' : topSt || firstSt || null;
   const stText = top?.agent && st === (unknown ? top.status() : topSt)
@@ -6062,6 +6111,12 @@ function startForm(ctx, cwd, draft = null) {
   const valid = () => body.isConnected && !body.closest('[hidden]') && stillFocused(focus) && ctx === cur() && contextRoots(app.ws, ctx).some((p) => within(cwd, p));
   const start = sessionStart({
     ...focus, ctx, cwd, recent: recentCLIs(), valid,
+    loadModelCandidates: async () => {
+      try {
+        const res = await apiFor(focus.hostID).modelTiers();
+        return Array.isArray(res?.tiers) ? res.tiers : [];
+      } catch { return []; }
+    },
     configure: async () => {
       if (!valid()) return;
       const { addCliDialog } = await import('./add-cli.js');
@@ -6070,11 +6125,12 @@ function startForm(ctx, cwd, draft = null) {
         else { body.parentElement.remove(); renderEmpty(ctx); }
       }
     },
-    launch: async (profile, autonomy, text, openingImages) => {
+    launch: async (profile, autonomy, text, openingImages, model = '') => {
       let accepted = false;
       const brief = taskBrief(app.ws, cwd);
       const result = await newAgent(profile, cwd, {
         ctx, autonomy, valid, openingImages,
+        ...(model ? { model } : {}),
         prompt: brief && !text.trim() && openingImages.length ? brief.body : briefPrompt(brief, text),
         onAccepted: () => { accepted = true; },
       });
@@ -6118,11 +6174,13 @@ export function openSession() {
     id: 'draft-' + (++pendingNewSerial), hostID, ctx, cwd, selected: true, draft: true,
     el: h('div.term-tabview', { role: 'tabpanel', 'aria-label': '新会话' }, page),
     refresh() {
+      page.querySelector?.('.start-box')?._dispose?.();
       page.replaceChildren(startForm(ctx, cwd, draft));
       draft.input = page.querySelector('.start-input');
       draft.input.focus();
     },
     drop() {
+      page.querySelector?.('.start-box')?._dispose?.();
       own.delete(draft.id);
       draft.el.remove();
       if (pendingNewTab === draft) pendingNewTab = null;
@@ -6209,6 +6267,7 @@ function renderEmpty(ctx) {
   ]);
   if (prev?.dataset.signature === signature) return;
   const keepFocus = prev?.contains(document.activeElement);
+  prev?.querySelector?.('.start-box')?._dispose?.();
   prev?.remove();
   const open = (title, run, command, cls = '') => h('button.btn.start-link' + cls, { type: 'button', title, onclick: run },
     title, command ? h('kbd', shortcutOf(command)) : null);
@@ -6255,7 +6314,7 @@ function renderContext(ctx, changedTabs = null) {
 }
 
 function activate(tabId) {
-  const { revealLatest = false, suppressRevealKey = null } = arguments[1] || {};
+  const { revealLatest = false, suppressRevealKey = null, suppressSeen = false } = arguments[1] || {};
   const t = T();
   const tab = t.tabs.find((x) => x.id === tabId);
   if (tab && (t.active !== tabId || pendingNewTab?.selected && pendingNewTab.ctx === cur())) noteTabSwitch(tab, 'request');
@@ -6317,9 +6376,27 @@ function activate(tabId) {
   (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   renderTabs();
   if (tab) {
-    if (!document.hidden && document.hasFocus?.() && typeof panes !== 'undefined') {
+    if (!suppressSeen && typeof panes !== 'undefined') {
       const fp = panes.get(tab.focus || leafKeys(tab.tree)[0]);
-      if (fp?.unread?.()) markSeen(fp);
+      const activeNow = typeof windowActive === 'function'
+        ? windowActive(fp)
+        : (() => {
+            if (typeof document === 'undefined' || document.hidden) return false;
+            if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+            const isFloat = !!fp && (
+              (typeof floating !== 'undefined' && floating?.pane === fp)
+              || (typeof isFloating === 'function' && isFloating(fp))
+              || (typeof floating !== 'undefined' && !!floating?.owns?.(fp))
+              || fp.floating === true
+            );
+            if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(fp);
+            return !(typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+              const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+              if (o && o === m) return false;
+              return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+            })());
+          })();
+      if (activeNow && fp?.unread?.()) markSeen(fp);
     }
     bgPump(); // a hidden tab the queue has not reached connects first
   }
@@ -6480,7 +6557,7 @@ export function showOnPress(id) {
   if (!tab || t.active === tab.id) return null;
   const prev = t.active;
   const show = (tabId) => {
-    activate(tabId);
+    activate(tabId, { suppressSeen: true });
     for (const el of tabsEl.querySelectorAll('.tab[data-tab]')) el.setAttribute('aria-selected', String(el.dataset.tab === tabId));
   };
   show(tab.id);
@@ -7351,16 +7428,40 @@ export function refreshAgentState() {
   if (typeof dedupeHeads === 'function') for (const tab of dedupeTabs) dedupeHeads(tab);
   renderTabs();
   // the focused agent terminal is being looked at: its new output is seen
+  const focusedNow = typeof document !== 'undefined' && !document.hidden
+    && (typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true));
+  if (!focusedNow) return;
+  const occludedNow = typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+    if (typeof document === 'undefined') return false;
+    const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+    if (o && o === m) return false;
+    return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+  })();
+  const paneIsFloat = (pane) => !!pane && (
+    pane === fltRef?.pane
+    || (typeof isFloating === 'function' && isFloating(pane))
+    || (!!fltRef && !!fltRef.owns?.(pane))
+    || pane.floating === true
+  );
+  const paneFloatVisible = (pane) => paneIsFloat(pane) && (fltRef && typeof fltRef.visible === 'function' ? !!fltRef.visible(pane) : true);
+  const activeFor = (pane) => typeof windowActive === 'function'
+    ? windowActive(pane)
+    : (paneIsFloat(pane) ? paneFloatVisible(pane) : !occludedNow);
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
   const fp = a && ((fltRef?.hasFocus?.() && fltRef.pane?.key === a) ? fltRef.pane : panes.get(a));
-  if (fp?.unread?.() && document.hasFocus?.()) markSeen(fp);
-  if (document.hasFocus?.() && !document.hidden) {
-    const tab = typeof activeTab === 'function' ? activeTab() : null;
-    const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
-    if (ap && ap !== fp && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.()) markSeen(ap);
-    const flt = fltRef?.pane;
-    if (flt && flt !== fp && flt.chat?.active && fltRef.visible?.(flt) && flt.unread?.()) markSeen(flt);
-  }
+  if (fp?.unread?.() && activeFor(fp)) markSeen(fp);
+  const tab = typeof activeTab === 'function' ? activeTab() : null;
+  const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
+  const floatingFocused = !!fltRef?.hasFocus?.();
+  // In a split tab, another focused pane must not clear this one; the same
+  // goes for a focused floating pane. Only loose focus (e.g. body) or this
+  // pane owning focus may auto-mark the active tab's docked pane.
+  if (ap && ap !== fp && !fp && !floatingFocused && !paneIsFloat(ap) && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.() && activeFor(ap)) markSeen(ap);
+  const flt = fltRef?.pane;
+  // A floating pane is auto-marked only when it itself owns focus or the user
+  // is interacting inside it, never merely because the main window is focused.
+  const fltOwnFocus = !!flt && (floatingFocused || !!flt.el?.contains?.(document.activeElement));
+  if (flt && flt !== fp && fltOwnFocus && fltRef.visible?.(flt) && flt.unread?.() && activeFor(flt)) markSeen(flt);
 }
 export function visiblePane(key, targetHostID = activeHostID()) {
   if (document.hidden) return false;
@@ -7613,7 +7714,7 @@ export async function codexContextDialog({ initial = null, action = '保存', ti
 
 // An optional selection lifetime spans both the cold catalog and API preflight.
 // Task launches with an explicit ctx need not belong to the visible context.
-export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, valid = () => true, onAccepted, openingImages } = {}) {
+export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, model = '', valid = () => true, onAccepted, openingImages } = {}) {
   const focus = focusRef();
   const ws = focus.wsID;
   if (!ws || !ctx || !cwd || !valid()) return false;
@@ -7622,6 +7723,8 @@ export async function newAgent(profile, cwd = defaultRoot(), { leader = false, p
   // succeeded, loomd keeps the launch and starts it itself; a placeholder
   // tab stands in for the Agent until then (launches.js).
   const body = { ws, cwd, profile, context: ctx, leader, afterSetup: true, ...size() };
+  const modelChoice = typeof model === 'string' ? model.trim() : '';
+  if (modelChoice) body.model = modelChoice;
   if (autonomy !== 'full') body.autonomy = autonomy;
   if (budget && (budget.minutes > 0 || budget.tokens > 0 || budget.cost > 0)) body.budget = budget;
   if (prompt) body.prompt = prompt;
@@ -9099,11 +9202,12 @@ function reclaimDisplay() {
   for (const p of shownPanes()) p.sendDisplay(true);
   refitAll();
 }
-window.addEventListener('focus', reclaimDisplay);
+window.addEventListener('focus', () => { reclaimDisplay(); if (typeof refreshAgentState === 'function') refreshAgentState(); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     for (const p of shownPanes()) p.reattachWebgl?.();
     reclaimDisplay();
+    if (typeof refreshAgentState === 'function') refreshAgentState();
   } else {
     switchTimings.hidden();
     for (const p of [...webglPool.panes.values()]) p.dropWebgl?.();
@@ -9118,7 +9222,7 @@ window.addEventListener('loom:native', (e) => {
   const key = e.detail.key === true;
   if (nativeWindowKey === key) return;
   nativeWindowKey = key;
-  if (key) reclaimDisplay();
+  if (key) { reclaimDisplay(); if (typeof refreshAgentState === 'function') refreshAgentState(); }
 });
 // Force WebContent + xterm WebGL/DOM renderers to commit a fresh RemoteLayerTree
 // frame when a long-occluded macOS WKWebView becomes visible again (including

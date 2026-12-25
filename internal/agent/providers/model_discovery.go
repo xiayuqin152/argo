@@ -573,6 +573,7 @@ type claudeModelEntry struct {
 
 type claudeSettingsData struct {
 	Model                  string
+	DefaultEnvModel        string
 	HasAvailableModels     bool
 	AvailableModels        []claudeModelEntry
 	HasPickerOptions       bool
@@ -603,6 +604,10 @@ func readClaudeModelSettings(path string) (claudeSettingsData, bool) {
 	if !ok {
 		return claudeSettingsData{}, false
 	}
+	return parseClaudeModelSettings(b)
+}
+
+func parseClaudeModelSettings(b []byte) (claudeSettingsData, bool) {
 	var doc struct {
 		Model                  string          `json:"model"`
 		AvailableModels        json.RawMessage `json:"availableModels"`
@@ -674,6 +679,9 @@ func readClaudeModelSettings(path string) (claudeSettingsData, bool) {
 			if s, ok := doc.Env[k].(string); ok {
 				if id, valid := validDiscoveredModel(s); valid {
 					res.EnvModels = append(res.EnvModels, id)
+					if k == "ANTHROPIC_MODEL" && res.DefaultEnvModel == "" {
+						res.DefaultEnvModel = id
+					}
 				}
 			}
 		}
@@ -693,6 +701,13 @@ func wrapperStaticClaudeSettings(path, cwd, home string) (direct, templates []st
 	if !isScript || !keep || nodeShebang(shebang) {
 		return nil, nil
 	}
+	return wrapperStaticClaudeSettingsBytes(path, body, cwd, home)
+}
+
+// wrapperStaticClaudeSettingsBytes is wrapperStaticClaudeSettings on script
+// bytes already read (bounded by the caller), so callers that cache file reads
+// can avoid re-opening the script.
+func wrapperStaticClaudeSettingsBytes(path string, body []byte, cwd, home string) (direct, templates []string) {
 	text := body
 	if i := bytes.IndexByte(body, '\n'); i >= 0 {
 		text = body[i+1:]
@@ -858,6 +873,16 @@ func wrapperStaticClaudeSettings(path, cwd, home string) (direct, templates []st
 				continue
 			}
 			for _, tok := range seg {
+				backupRef := false
+				for _, name := range extractShellVarRefs(tok) {
+					if isBackupSettingsVarName(name) {
+						backupRef = true
+						break
+					}
+				}
+				if backupRef {
+					continue
+				}
 				for _, name := range extractShellVarRefs(tok) {
 					if settingsTargetVars[name] {
 						continue
@@ -886,7 +911,7 @@ func wrapperStaticClaudeSettings(path, cwd, home string) (direct, templates []st
 	// shell command segment (for example via an inline heredoc reading exported env).
 	if len(direct) == 0 && len(templates) == 0 {
 		for _, name := range jsonVarOrder {
-			if !settingsTargetVars[name] && isLikelySettingsVarName(name) {
+			if !settingsTargetVars[name] && !isBackupSettingsVarName(name) && isLikelySettingsVarName(name) {
 				addTemplate(jsonVars[name])
 			}
 		}
@@ -1016,6 +1041,19 @@ func tokensReferenceSettingsTarget(toks []string, targetVars, targetRaw map[stri
 			if targetVars[name] {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isBackupSettingsVarName recognizes variables used to save or restore the
+// user's main settings (for example MAIN_SETTINGS) rather than a wrapper
+// template. They must not become settings templates.
+func isBackupSettingsVarName(name string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToUpper(name), func(r rune) bool { return r < 'A' || r > 'Z' }) {
+		switch token {
+		case "MAIN", "BACKUP", "ORIG", "ORIGINAL", "RESTORE", "SAVE", "SAVED", "OLD":
+			return true
 		}
 	}
 	return false

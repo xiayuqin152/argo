@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
 )
@@ -178,13 +180,29 @@ func (s *Server) agentSeen(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
+	now := time.Now()
 	var body struct {
-		WaitingIDs []string `json:"waitingIDs"`
+		WaitingIDs     []string `json:"waitingIDs"`
+		StateStartedAt string   `json:"stateStartedAt"`
 	}
 	if !reset && r.ContentLength != 0 {
 		if err := decode(r, 64<<10, &body); err != nil {
 			fail(w, err)
 			return
+		}
+	}
+	var clientStarted *time.Time
+	if !reset {
+		if raw := strings.TrimSpace(body.StateStartedAt); raw != "" {
+			t, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				fail(w, invalid("stateStartedAt 格式错误：%v", err))
+				return
+			}
+			if t.After(now) {
+				t = now
+			}
+			clientStarted = &t
 		}
 	}
 	run := r.PathValue("run")
@@ -203,7 +221,7 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 		}
 		info = ptyd.Info{WS: ws}
 	}
-	if err := s.agents.mark(ctx, run, info.ID, reset, body.WaitingIDs); err != nil {
+	if err := s.agents.mark(ctx, run, info.ID, reset, body.WaitingIDs, clientStarted); err != nil {
 		agentFail(w, err)
 		return
 	}
@@ -221,7 +239,7 @@ func (s *Server) agentMark(w http.ResponseWriter, r *http.Request, reset bool) {
 
 // A slow view may outlive its cache entry. Save on the current entry, under
 // the same lock that a replacement uses to load its marks.
-func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, ids []string) error {
+func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, ids []string, clientStarted ...*time.Time) error {
 	seenAt := time.Now()
 	var viewed teamView
 	var launch agentLaunch
@@ -265,7 +283,26 @@ func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, i
 		return nil // the response will show the new launch, still unread
 	}
 	if seenAt.After(e.track.SeenAt) {
-		e.track.Seen(seenAt)
+		target := seenAt
+		var started *time.Time
+		if len(clientStarted) > 0 {
+			started = clientStarted[0]
+		}
+		// The client rendered stateStartedAt before this request. If the
+		// server already shows a newer finished/failed turn, acknowledge only
+		// up to the turn the client saw instead of swallowing the new one.
+		if started != nil {
+			client := *started
+			if client.After(seenAt) {
+				client = seenAt
+			}
+			if (viewed.View.State == state.Done || viewed.View.State == state.Error) && viewed.View.StateStartedAt.After(client) {
+				target = client
+			}
+		}
+		if target.After(e.track.SeenAt) {
+			e.track.Seen(target)
+		}
 	}
 	if e.waitingCurrent == nil {
 		// A historical entry can be evicted during every long read. Use

@@ -1617,7 +1617,38 @@ retry:
 		if gs.State != "" {
 			doneOffset = seen.status.DoneOffset
 			doneDaemon = seen.daemon
+			prev := v.View
 			v.View = state.View{State: gs.State, Text: gs.StateText, StateStartedAt: gs.StateAt, Attention: gs.Attention}
+			// Generic terminal signals replace the displayed state, but must not
+			// clear the tracker's done-unread reminder or its stuck attention.
+			if gs.State == state.Done {
+				unread := prev.Unread
+				if !unread && gs.StateText == "已完成" && !gs.StateAt.IsZero() && gs.StateAt.After(e.track.SeenAt) {
+					unread = true
+				}
+				v.View.Unread = unread
+				if unread {
+					v.View.Attention = state.Attention(state.Done, true, gs.StateAt, now)
+					if prev.State == state.Done && prev.Unread && prev.Attention > v.View.Attention {
+						v.View.Attention = prev.Attention
+					}
+				} else {
+					v.View.Attention = 0
+				}
+			} else if prev.State == gs.State {
+				v.View.Unread = prev.Unread
+				if prev.Attention > v.View.Attention {
+					v.View.Attention = prev.Attention
+				}
+				if gs.State == state.Working {
+					v.View.Unread = false
+				}
+			} else if gs.State == state.Working {
+				v.View.Unread = false
+			} else if gs.State == state.Error {
+				v.View.Attention = state.Attention(state.Error, false, gs.StateAt, now)
+			}
+			v.View = handedView(v.View, v.HandedTo)
 			v.observed = state.Result{State: gs.State, At: gs.StateAt}
 		}
 	}

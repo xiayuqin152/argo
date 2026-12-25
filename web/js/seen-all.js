@@ -34,10 +34,11 @@ export const markSeen = (list, opts) => {
   return markAllSeen(list, {
     live: (run, a) => live(run, a, hostID),
     seen: async (run, a) => {
-      const targetHost = a?.hostID || hostID;
-      const settle = waitingSeenReceipt(targetHost, [], a);
+      const cur = live(run, a, hostID) || a;
+      const targetHost = cur?.hostID || hostID;
+      const settle = waitingSeenReceipt(targetHost, [], cur);
       try {
-        await apiFor(targetHost).agentSeen(run);
+        await apiFor(targetHost).agentSeen(run, [], { stateStartedAt: cur?.stateStartedAt });
         settle(true);
       } catch (e) {
         settle(false);

@@ -52,6 +52,17 @@ type terminalObservation struct {
 	lastRepaint       time.Time
 	lastRepaintScreen *ptyd.Screen
 	waitingSeen       []string // current manual CLI questions acknowledged by the UI
+	// Done-turn unread tracking for a hand-started CLI: owning CLI process and
+	// native session, whether its first observation was seeded, when its
+	// latest done turn was acknowledged, the last real completed turn, and
+	// whether a real active turn was observed before it ended.
+	doneOwner         string
+	doneSessionID     string
+	doneSessionSource string
+	doneInit          bool
+	doneSeenAt        time.Time
+	doneUnseenAt      time.Time
+	doneArmed         bool
 }
 
 type screenFlight struct {

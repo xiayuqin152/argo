@@ -1502,4 +1502,64 @@ test('20. CSL-1: revealProcessReads(!programmatic) reconciles after lazy reads m
   }
 });
 
+test('21. Codex commentary phase updates stay visible with adjacent tools and final_answer across streaming and reload', async (t) => {
+  const f = fixture(t, 'codex');
+  const noted = (id, text, phase, offset) => ({ ...asstMsg(id, text, offset), phase });
+  const u1 = userMsg('u1', 'investigate codex progress', 10);
+  const t1 = toolCall('t1', 'exec_command', { cmd: 'git status' }, 20), r1 = toolRes('t1', 'clean', 25);
+  const c1 = noted('c1', 'First progress summary.', 'commentary', 30);
+  const t2 = toolCall('t2', 'exec_command', { cmd: 'go test ./...' }, 40), r2 = toolRes('t2', 'ok', 45);
+  const c2 = noted('c2', 'Second progress summary.', 'commentary', 50);
+  const c3 = noted('c3', 'Third progress summary.', 'commentary', 55);
+  const t3 = toolCall('t3', 'exec_command', { cmd: 'go vet ./...' }, 60), r3 = toolRes('t3', 'ok', 65);
+  const f1 = noted('f1', 'Final answer.', 'final_answer', 70);
+
+  // Streaming phase 1: first commentary is visible beside its collapsed process.
+  f.setPage([u1, t1, r1, c1]);
+  await f.chat.load('latest');
+  let turnBody = f.chat.list.querySelector('.chat-turn-body');
+  assert.deepEqual(turnBody.children.map((el) => el.dataset.id), ['process:t1', 'c1']);
+  assert.equal(turnBody.querySelector('.chat-process .chat-message'), null);
+  assert.equal(turnBody.querySelector('[data-id="c1"]').dataset.phase, 'commentary');
+  const c1Node = turnBody.children[1];
+
+  // Streaming phase 2: earlier commentary is kept in place; new process and commentary append visibly.
+  f.setPage([u1, t1, r1, c1, t2, r2, c2, c3]);
+  await f.chat.load('latest');
+  assert.deepEqual(turnBody.children.map((el) => el.dataset.id), ['process:t1', 'c1', 'process:t2', 'c2', 'c3']);
+  assert.equal(turnBody.children[1], c1Node, 'earlier commentary keeps its DOM node');
+  assert.equal(turnBody.querySelector('.chat-process .chat-message'), null);
+
+  // Final answer arrives: every commentary update plus the final answer stays readable in order.
+  f.setPage([u1, t1, r1, c1, t2, r2, c2, c3, t3, r3, f1]);
+  await f.chat.load('latest');
+  assert.deepEqual(
+    turnBody.children.map((el) => el.dataset.id),
+    ['process:t1', 'c1', 'process:t2', 'c2', 'c3', 'process:t3', 'f1'],
+    'all commentary updates and the final answer stay directly in .chat-turn-body',
+  );
+  assert.equal(turnBody.querySelector('.chat-process .chat-message'), null, 'commentary prose never folds into .chat-process');
+  assert.deepEqual(
+    turnBody.querySelectorAll('.chat-message[data-phase="commentary"]').map((el) => el.dataset.id),
+    ['c1', 'c2', 'c3'],
+  );
+  for (const proc of turnBody.querySelectorAll('.chat-process')) {
+    assert.equal(Boolean(proc.open), false, 'tool activity still starts collapsed');
+  }
+  assert.equal(turnBody.querySelector('[data-id="c1"]').dataset.phase, 'commentary');
+  assert.equal(turnBody.querySelector('[data-id="f1"]').dataset.phase, 'final_answer');
+  for (const [id, re] of [['c1', /First progress summary/], ['c2', /Second progress summary/], ['c3', /Third progress summary/], ['f1', /Final answer/]]) {
+    const node = turnBody.querySelector(`[data-id="${id}"]`);
+    assert.ok(node, id);
+    assert.equal(node.closest('.chat-process'), null, `${id} is top-level`);
+    assert.equal(node.classList.contains('chat-message'), true, id);
+    assert.match(node.textContent, re);
+  }
+
+  // Dead in-process commentary styling is removed and commentary actions cannot overlap the next row.
+  const css = fs.readFileSync(new URL('../../css/agent-chat.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.chat-process-body > \.chat-message\[data-phase="commentary"\]/);
+  assert.match(css, /\.chat-message-actions \{ margin: 0 0 -8px 12px; \}/);
+});
+
 

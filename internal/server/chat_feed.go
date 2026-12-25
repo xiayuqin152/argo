@@ -86,7 +86,7 @@ func (f chatFeed) watch(ctx context.Context, targets map[string]chatTarget, sink
 		if t.WS != info.WS {
 			continue
 		}
-		origin, path, lc, _, _, cleared, err := f.s.chatSourceFromTerminal(info, t.Session)
+		origin, path, lc, _, _, cleared, _, err := f.s.chatSourceFromTerminal(info, t.Session)
 		if err != nil || !lc.Alive || cleared || origin.Session != t.Session || !origin.Valid() {
 			continue
 		}

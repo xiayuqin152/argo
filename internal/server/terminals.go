@@ -51,6 +51,10 @@ type terminalAgent struct {
 	Source  string `json:"source,omitempty"`
 	Fork    string `json:"fork,omitempty"`
 	Leader  bool   `json:"leader"`
+	// ModelSelection is the explicit launch choice; DefaultModel is the
+	// statically resolved model a new session starts with.
+	ModelSelection string `json:"modelSelection,omitempty"`
+	DefaultModel   string `json:"defaultModel,omitempty"`
 	// Created is the run manifest's creation time (OR-006): the sidebar's
 	// stable order key while the summary socket is still connecting.
 	Created    time.Time    `json:"created"`
@@ -596,6 +600,13 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	gs, u.Ask = s.manualInputState(ctx, engine, info, gs, u.Ask, recorded)
 	if opts.pollOnly {
 		u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
+		done := s.terminalObservations.doneUnread(info.ID, u, now)
+		if gs.State == state.Done {
+			u.Unread = done
+			if done {
+				u.Attention = state.Attention(state.Done, true, gs.StateAt, now)
+			}
+		}
 		return u, proven
 	}
 	if recorded {
@@ -605,11 +616,13 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		}
 	}
 	u.State, u.StateText, u.StateAt, u.Attention = string(gs.State), gs.StateText, gs.StateAt, gs.Attention
-	if !s.observeManualWaiting(ctx, info, u, native) {
+	if !s.observeManualWaiting(ctx, info, u, native, now) {
 		return nil, nil
 	}
 	if gs.State == state.Waiting {
 		u.Attention = state.Attention(state.Waiting, u.Unread, gs.StateAt, now)
+	} else if gs.State == state.Done && u.Unread {
+		u.Attention = state.Attention(state.Done, true, gs.StateAt, now)
 	}
 	if s.wakes.hasHistory(info.ID) {
 		u.Continue = s.wakes.continueView(info.ID, u.identity, localRetryDestination(u, proven))
@@ -1045,11 +1058,16 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 		// authoritative (old launch metadata has no Leader); the launch-time
 		// metadata and the terminal's own creation time are the fallback when
 		// the run is unreadable.
-		if man, err := s.agents.manifestContext(ctx, m.Run); err == nil {
+		var man model.Manifest
+		hasMan := false
+		if manifest, err := s.agents.manifestContext(ctx, m.Run); err == nil {
+			man, hasMan = manifest, true
 			binding := providers.BindExplicit(man)
 			a.Session = binding.SessionID
 			a.Source = sessionSourceOf(man.Profile.Engine, binding)
 			a.Leader, a.Fork, a.Created = man.Leader, man.ForkRunID, man.Created
+			mi := managedChatModelInfo(man, v.CwdNow)
+			a.ModelSelection, a.DefaultModel = mi.ModelSelection, mi.DefaultModel
 			// Managed manual titles belong to the manifest, not the PTY pin,
 			// and must survive reads before the transcript has loaded.
 			v.Pinned = man.Title != ""
@@ -1068,6 +1086,10 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 			if len(team.Asks) > 0 {
 				ask := team.Asks[0]
 				a.Ask = &ask
+			}
+			if hasMan {
+				mi := managedChatModelInfo(man, team.CWD)
+				a.ModelSelection, a.DefaultModel = mi.ModelSelection, mi.DefaultModel
 			}
 		}
 		v.Agent = a

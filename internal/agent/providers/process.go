@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -319,6 +320,12 @@ func PeerDescendsFromAgentCLI(peerPID int) (string, bool) {
 	return "", false
 }
 
+// errCodexProcessUnobservable reports that the run's recorded Codex wrapper
+// process is no longer alive (or its PID was reused), so the live thread
+// cannot be inspected. It is not evidence that the saved binding changed:
+// callers keep the last proven binding instead of dropping it.
+var errCodexProcessUnobservable = errors.New("无法再观察 Codex 进程，请查看对应聊天窗口")
+
 // codexRootsOfProcess lists the Codex root rollout files the run's agent
 // process tree holds open, by thread ID. A previous wrapper can still own
 // a session, but it cannot supply a binding for the current launch.
@@ -334,7 +341,7 @@ func codexRootsOfProcess(m model.Manifest, currentLaunch bool) (roots map[string
 		return nil, false, nil
 	}
 	if !wrapperProcessAlive(runtime) {
-		return nil, false, fmt.Errorf("无法再观察 Codex 进程，请查看对应聊天窗口")
+		return nil, false, errCodexProcessUnobservable
 	}
 	home, err := filepath.EvalSymlinks(codexHome(m))
 	if err != nil {
@@ -461,7 +468,16 @@ func observeCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
 	// Only the first binding must prove the fork parent. A later /new
 	// belongs to this run even though it has a different lineage.
 	roots, mismatched, err := codexRootsOfProcess(m, true)
-	if err != nil || mismatched && bound == (Binding{}) {
+	if err != nil {
+		// A terminated/unobservable process is not an ambiguous live thread:
+		// keep the saved binding so ended runs still resolve their native
+		// session (title sync, history). Ambiguous live roots still fail closed.
+		if errors.Is(err, errCodexProcessUnobservable) {
+			return bound, false
+		}
+		return Binding{}, false
+	}
+	if mismatched && bound == (Binding{}) {
 		return Binding{}, false
 	}
 	if len(roots) == 0 {

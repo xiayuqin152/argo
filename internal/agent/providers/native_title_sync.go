@@ -3,19 +3,25 @@ package providers
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
+	"github.com/coder/websocket"
 	"golang.org/x/sys/unix"
 
 	"loom/internal/agent/model"
@@ -303,7 +309,43 @@ func writeClaudeNativeTitle(cleanHome, canonicalHome string, target NativeTitleT
 	return true, nil
 }
 
+// codexTitleOutcome distinguishes why writeCodexIndexTitle did or did not
+// change session_index.jsonl. Callers must not push a clear to the Codex
+// app-server when the PreviousTitle guard refused it.
+type codexTitleOutcome uint8
+
+const (
+	codexTitleGuardRefused codexTitleOutcome = iota // clear refused, missing index, or nothing written
+	codexTitleWritten
+	codexTitleAlreadyMatched // non-empty title already equals the native title
+)
+
 func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTarget, title string) (bool, error) {
+	// Serialize index write + app-server RPC per (home, sessionID) in-process so
+	// concurrent renames of the same thread never reach the daemon out of order,
+	// while still releasing the cross-process index flock before the RPC.
+	order := lockNativeTitlePath(filepath.Join(canonicalHome, "session_index.jsonl") + "\x00app-server\x00" + target.SessionID)
+	defer order()
+	outcome, err := writeCodexIndexTitle(cleanHome, canonicalHome, target, title)
+	if err != nil {
+		return false, err
+	}
+	// The session_index.jsonl write is authoritative for Argo and its lock is
+	// already released. Also tell a live Codex shared app-server (0.163+),
+	// whose in-memory title and state_5.sqlite threads.name override
+	// session_index.jsonl for Persona. Best-effort: a missing socket or a
+	// failed/slow RPC never fails or delays the index update. A guard-refused
+	// clear never reaches the app-server; a non-empty title already present in
+	// the index still converges the daemon.
+	if outcome == codexTitleWritten || (title != "" && outcome == codexTitleAlreadyMatched) {
+		_ = syncCodexAppServerTitle(canonicalHome, target.SessionID, title)
+	}
+	return outcome == codexTitleWritten, nil
+}
+
+// writeCodexIndexTitle appends or clears the Codex session_index.jsonl record
+// under its cross-process lock.
+func writeCodexIndexTitle(cleanHome, canonicalHome string, target NativeTitleTarget, title string) (codexTitleOutcome, error) {
 	indexPath := filepath.Join(canonicalHome, "session_index.jsonl")
 	unlock := lockNativeTitlePath(indexPath)
 	defer unlock()
@@ -311,9 +353,9 @@ func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTa
 	dirfd, err := openDirNoFollow(canonicalHome)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return false, ErrNativeTranscriptPending
+			return codexTitleGuardRefused, ErrNativeTranscriptPending
 		}
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	defer unix.Close(dirfd)
 
@@ -322,19 +364,19 @@ func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTa
 		if err := unix.Fstatat(dirfd, "session_index.jsonl", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				// Never create session_index.jsonl (or its lock file) just to evaluate a clear.
-				return false, nil
+				return codexTitleGuardRefused, nil
 			}
-			return false, err
+			return codexTitleGuardRefused, err
 		}
 		if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
-			return false, fmt.Errorf("codex session_index.jsonl is not a regular file")
+			return codexTitleGuardRefused, fmt.Errorf("codex session_index.jsonl is not a regular file")
 		}
 	}
 
 	lockPath := filepath.Join(canonicalHome, "session_index.jsonl.lock")
 	lockFile, err := openRegularAt(dirfd, "session_index.jsonl.lock", unix.O_RDWR|unix.O_CREAT, 0o600, lockPath)
 	if err != nil {
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	defer lockFile.Close()
 	for {
@@ -344,19 +386,19 @@ func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTa
 		}
 	}
 	if err != nil {
-		return false, fmt.Errorf("lock %s: %w", lockPath, err)
+		return codexTitleGuardRefused, fmt.Errorf("lock %s: %w", lockPath, err)
 	}
 	defer func() { _ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN) }()
 
 	if err := unix.Fstatat(dirfd, "session_index.jsonl", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if !errors.Is(err, unix.ENOENT) {
-			return false, err
+			return codexTitleGuardRefused, err
 		}
 		if title == "" {
-			return false, nil
+			return codexTitleGuardRefused, nil
 		}
 	} else if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("codex session_index.jsonl is not a regular file")
+		return codexTitleGuardRefused, fmt.Errorf("codex session_index.jsonl is not a regular file")
 	}
 
 	flags := unix.O_RDWR | unix.O_APPEND
@@ -368,34 +410,37 @@ func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTa
 	f, err := openRegularAt(dirfd, "session_index.jsonl", flags, mode, indexPath)
 	if err != nil {
 		if title == "" && errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return codexTitleGuardRefused, nil
 		}
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	defer f.Close()
 
 	curTitle, err := codexThreadTitleFromFile(f, target.SessionID)
 	if err != nil {
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	if !shouldWriteNativeTitle(curTitle, title, target) {
-		return false, nil
+		if title == "" {
+			return codexTitleGuardRefused, nil
+		}
+		return codexTitleAlreadyMatched, nil
 	}
 
 	if title == "" {
 		if _, err := checkNativeAppendPrefix(f); err != nil {
-			return false, err
+			return codexTitleGuardRefused, err
 		}
 		if err := rewriteCodexIndexWithoutSession(dirfd, canonicalHome, f, target.SessionID); err != nil {
-			return false, err
+			return codexTitleGuardRefused, err
 		}
 		invalidateCodexTitleCache(indexPath, filepath.Join(cleanHome, "session_index.jsonl"))
-		return true, nil
+		return codexTitleWritten, nil
 	}
 
 	prefix, err := checkNativeAppendPrefix(f)
 	if err != nil {
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	payload, err := json.Marshal(struct {
 		ID         string `json:"id"`
@@ -407,13 +452,174 @@ func writeCodexNativeTitle(cleanHome, canonicalHome string, target NativeTitleTa
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	if err := writeAtomicAppendLine(f, prefix, payload); err != nil {
-		return false, err
+		return codexTitleGuardRefused, err
 	}
 	invalidateCodexTitleCache(indexPath, filepath.Join(cleanHome, "session_index.jsonl"))
-	return true, nil
+	return codexTitleWritten, nil
+}
+
+// codexAppServerControlTimeout bounds the best-effort Codex app-server title
+// RPC so a stuck daemon never delays Argo's rename response or blocks other
+// native title writes.
+const codexAppServerControlTimeout = 800 * time.Millisecond
+
+// codexAppServerControlSocket returns the dialable Unix socket behind
+// <canonicalHome>/app-server-control/app-server-control.sock, resolving the
+// symlink Codex 0.163+ creates into /tmp/codex-daemon-<uid>/<hash>. It
+// returns "" when the socket is absent, dangling, not a socket, or not owned
+// by the current user.
+func codexAppServerControlSocket(canonicalHome string) string {
+	alias := filepath.Join(canonicalHome, "app-server-control", "app-server-control.sock")
+	st, err := os.Lstat(alias)
+	if err != nil {
+		return ""
+	}
+	path := alias
+	if st.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(alias)
+		if err != nil {
+			return ""
+		}
+		path = resolved
+		st, err = os.Lstat(path)
+		if err != nil {
+			return ""
+		}
+	}
+	if st.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || int(sys.Uid) != os.Geteuid() {
+		return ""
+	}
+	return path
+}
+
+type codexAppServerRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type codexAppServerError struct {
+	Method  string
+	Code    int
+	Message string
+}
+
+func (e *codexAppServerError) Error() string {
+	return fmt.Sprintf("codex app-server %s: %s (%d)", e.Method, e.Message, e.Code)
+}
+
+type codexAppServerResponse struct {
+	ID     json.RawMessage         `json:"id"`
+	Method string                  `json:"method"`
+	Error  *codexAppServerRPCError `json:"error"`
+}
+
+// syncCodexAppServerTitle updates a Codex thread's title in a running
+// app-server daemon so its memory and state_5.sqlite match
+// session_index.jsonl. The daemon's control socket speaks WebSocket-framed
+// JSON-RPC (initialize + initialized, then thread/name/set).
+func syncCodexAppServerTitle(canonicalHome, sessionID, title string) error {
+	socketPath := codexAppServerControlSocket(canonicalHome)
+	if socketPath == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), codexAppServerControlTimeout)
+	defer cancel()
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+		},
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+	conn, resp, err := websocket.Dial(ctx, "ws://localhost/", &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: transport},
+	})
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(1 << 20)
+
+	if err := codexAppServerCall(ctx, conn, 1, "initialize", map[string]any{
+		"clientInfo": map[string]any{"name": "argo", "title": "Argo", "version": "1"},
+	}); err != nil {
+		return err
+	}
+	if err := codexAppServerSend(ctx, conn, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "initialized",
+		"params":  map[string]any{},
+	}); err != nil {
+		return err
+	}
+	err = codexAppServerCall(ctx, conn, 2, "thread/name/set", map[string]any{
+		"threadId": sessionID,
+		"name":     title,
+	})
+	if title == "" && err != nil {
+		// Older app-servers reject an empty string as invalid params
+		// (-32602). Try the JSON null clearing shape once.
+		var rpcErr *codexAppServerError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
+			err = codexAppServerCall(ctx, conn, 3, "thread/name/set", map[string]any{
+				"threadId": sessionID,
+				"name":     nil,
+			})
+		}
+	}
+	return err
+}
+
+func codexAppServerSend(ctx context.Context, conn *websocket.Conn, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, b)
+}
+
+func codexAppServerCall(ctx context.Context, conn *websocket.Conn, id int, method string, params any) error {
+	if err := codexAppServerSend(ctx, conn, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		return err
+	}
+	wantID := strconv.Itoa(id)
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var msg codexAppServerResponse
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		// Skip notifications and server requests; wait for our own reply.
+		if msg.Method != "" || string(bytes.TrimSpace(msg.ID)) != wantID {
+			continue
+		}
+		if msg.Error != nil {
+			return &codexAppServerError{Method: method, Code: msg.Error.Code, Message: msg.Error.Message}
+		}
+		return nil
+	}
 }
 
 func rewriteCodexIndexWithoutSession(dirfd int, canonicalHome string, f *os.File, sessionID string) error {

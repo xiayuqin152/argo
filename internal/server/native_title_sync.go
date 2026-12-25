@@ -421,15 +421,31 @@ func (n *nativeTitleSyncer) watchRun(runID string) {
 }
 
 func (s *Server) syncUnmanagedNativeTitle(info ptyd.Info, oldTitle, newTitle string) {
-	if !info.Alive || info.PID <= 0 {
-		return
+	var ms providers.ManualSession
+	useHistory := true
+	if info.Alive && info.PID > 0 {
+		engine, _, _, bound, ok := s.bindUnmanagedSession(info, false)
+		if ok {
+			if bound.ProcessStart != "" && providers.ProcessStart(bound.PID) != bound.ProcessStart {
+				return
+			}
+			ms = bound
+			useHistory = false
+		} else if engine != "" {
+			// A live foreground CLI is present but not bound yet; never fall
+			// back to an older session while it is starting.
+			return
+		}
 	}
-	_, _, _, ms, ok := s.bindUnmanagedSession(info, false)
-	if !ok {
-		return
-	}
-	if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) != ms.ProcessStart {
-		return
+	if useHistory {
+		// No live CLI binding: the manual CLI exited (possibly the shell is
+		// still open). Use the preserved proven history so renaming or
+		// clearing the tab still updates the native title record.
+		history, ok := s.lastManualSession(info.ID)
+		if !ok || !history.follows(endedAgentOf(info)) {
+			return
+		}
+		ms = history.ManualSession
 	}
 	if (ms.Engine != "claude" && ms.Engine != "codex") || ms.ID == "" {
 		return

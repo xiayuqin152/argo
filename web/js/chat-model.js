@@ -129,6 +129,13 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
     ? (launch && agent.id === context.identity.session ? (agent.usage?.model || catalog?.current?.observed || '') : '')
     : (manualProven ? (cardNow?.usage?.model || catalog?.current?.observed || '') : '');
   const selected = launchProven ? (agent?.modelSelection || catalog?.current?.selection || '') : '';
+  const defaultCandidate = launchProven
+    ? (catalog?.current?.default || agent?.defaultModel || '')
+    : (!managed && (manualProven || !cardNow?.session)
+      ? (catalog?.current?.default || cardNow?.defaultModel || '')
+      : '');
+  const defaultModel = defaultCandidate && chatModelNameOK(defaultCandidate) ? defaultCandidate : '';
+  const showDefault = !!defaultModel && !observed && !selected;
   const effort = (launchProven || !managed) ? (agent?.effort || catalog?.current?.effort || cardNow?.effort || '') : '';
   const state = (managed ? (launchProven ? agent?.state : cardNow?.state) : cardNow?.state) || '';
   const canSwitchInPlace = (catalog?.canSwitchInPlace !== undefined ? !!catalog.canSwitchInPlace : engine === 'claude')
@@ -145,7 +152,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
   // Opening the model button afresh starts from the current launch selection.
   const sameAttempt = retry && retry === chat.failedModelSwitch && chat.sameSession(retry.context) && retry.context.identity === context.identity;
   const prefill = typeof opts?.prefill === 'string' && opts.prefill.trim() ? opts.prefill.trim() : '';
-  const initial = prefill || (retrying ? failed.model : (launchProven || !managed) && sameAttempt ? retry.model : selected || (!managed && engine === 'claude' ? observed : '') || '');
+  const initial = prefill || (retrying ? failed.model : (launchProven || !managed) && sameAttempt ? retry.model : selected || (!managed && engine === 'claude' ? observed : '') || (showDefault ? defaultModel : '') || '');
 
   const isClaude = engine === 'claude';
   const isCodex = engine === 'codex';
@@ -165,6 +172,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
         return h('option', { value: c.id }, lbl ? `${lbl} (${c.id})` : c.id);
       }))
     : null;
+  if (select && initial && candidates.some((c) => c.id === initial)) select.value = initial;
 
   const validate = (action) => {
     const name = input.value.trim();
@@ -268,12 +276,13 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
           ...uniqueBadges.map(b => h('span.chat-model-chip-src', b)),
         ];
         const title = lbl ? `${lbl} (${c.id})` : c.id;
+        const current = !!initial && c.id === initial;
         if (readOnlyPicker) {
-          return h('span.chat-model-chip', { dataset: { model: c.id }, title }, ...labelNodes);
+          return h('span.chat-model-chip', { dataset: { model: c.id, ...(current ? { current: 'true' } : {}) }, title }, ...labelNodes);
         }
         return h('button.btn.sm.chat-model-chip', {
           type: 'button',
-          dataset: { model: c.id },
+          dataset: { model: c.id, ...(current ? { current: 'true' } : {}) },
           title,
           onclick: () => {
             input.value = c.id;
@@ -300,7 +309,7 @@ export async function switchChatModel(chat, context, retry = null, opts = null) 
   const cliName = launchProven && agent?.profile
     ? agent.profile
     : (!managed && catalog?.profile ? catalog.profile : (context.identity?.engine || engine));
-  const summaryLine = `CLI：${cliName} · 最近报告模型：${observed || '尚未报告'}${selected ? ` · 启动选择：${selected}` : ''}${effort ? ` · 推理强度：${effort}` : ''}`;
+  const summaryLine = `CLI：${cliName} · 最近报告模型：${observed || '尚未报告'}${selected ? ` · 启动选择：${selected}` : ''}${showDefault ? ` · 默认配置模型：${defaultModel}` : ''}${effort ? ` · 推理强度：${effort}` : ''}`;
 
   // Keep one focus owner through loading, this dialog (including its discard
   // confirmation), and switch/restart. Decide before modal restores its opener.

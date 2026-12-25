@@ -6,7 +6,7 @@ import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
 import { registerDialog, menuOpen } from './ui.js';
-import { visiblePane } from './terminals.js';
+import { visiblePane, notePaneFocus, windowActive, centerOccluded } from './terminals.js';
 import { renderMarkdown, renderInlineRichText, renderPersonaRelay } from './session-markdown.js';
 import { inNativeShell } from './bridge.js';
 import { handleTerminalLink, terminalLinkHint } from './link-actions.js';
@@ -46,6 +46,32 @@ import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
 
+// A programmatic focus (updateComposer, restoreFocus) must not silently clear
+// an unseen finished turn while the window is unfocused, hidden, or occluded
+// by Overview/Settings. A visible floating pane sits above Overview and outside
+// #center, so its own interactions are not blocked by center occlusion.
+// In VM tests the terminals.js imports are absent; the fallback keeps the same
+// browser defaults (missing hasFocus means focused).
+function chatWindowActive(pane = null) {
+  if (typeof windowActive === 'function') return windowActive(pane);
+  if (typeof document === 'undefined' || document.hidden) return false;
+  if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+  const isFloat = !!pane && (
+    (typeof floating !== 'undefined' && floating?.pane === pane)
+    || (typeof isFloating === 'function' && isFloating(pane))
+    || (typeof floating !== 'undefined' && !!floating?.owns?.(pane))
+    || pane.floating === true
+  );
+  if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(pane);
+  const occluded = typeof centerOccluded === 'function'
+    ? centerOccluded()
+    : (typeof document.getElementById === 'function' && (() => {
+        const m = document.getElementById('main'), o = document.getElementById('overview');
+        if (o && o === m) return false;
+        return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+      })());
+  return !occluded;
+}
 let deliverMessage;
 let chatQueueActions = null;
 export function setChatDelivery(fn, extras = null) { deliverMessage = fn; chatQueueActions = extras || null; }
@@ -239,13 +265,12 @@ function foldTurnProcessRows(rows, turnId = '', turnLive = false, turnRunning = 
     });
     seg = [];
   };
-  // Only the CLI's explicit progress updates may be folded into a step.
-  // Keep the latest message, attachments and unclassified replies readable.
-  const lastMessage = rows.findLastIndex(isVisibleTurnMessage);
+  // Fold only contiguous tool/thinking activity into a process. Every
+  // non-empty prose message (including Codex commentary updates) stays
+  // directly in the turn body in chronological order.
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    if (isTurnActivity(row) || (i < lastMessage && row.type === 'message' && row.phase === 'commentary'
-      && !row.images?.length && (seg.length || isTurnActivity(rows[i + 1])))) {
+    if (isTurnActivity(row)) {
       seg.push(row);
       continue;
     }
@@ -406,6 +431,9 @@ export class AgentChat {
     this.queueExpanded = false;
     this.draftCaret = null;
     this.unboundWritable = null;
+    this.waitingDefaultModel = '';
+    this.waitingModelSelection = '';
+    this.waitingRun = '';
     this.clearedBanner = null;
     this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: false, exitCode: null };
     this.lifecycleRenderKey = '';
@@ -640,7 +668,7 @@ export class AgentChat {
     this.input.addEventListener('keydown', (e) => {
       e.stopPropagation();
       this.restoreDraftCaret();
-      this.p.markSeen();
+      if (chatWindowActive(this.p)) this.p.markSeen();
       if (this.ime.ownsKeyDown(e)) return;
       if (this.handleSlashKeyDown(e)) return;
       if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.defaultPrevented
@@ -678,9 +706,13 @@ export class AgentChat {
         }
       }
     });
-    this.input.addEventListener('pointerdown', () => { this.draftCaret = null; });
+    this.input.addEventListener('pointerdown', () => {
+      this.draftCaret = null;
+      if (typeof notePaneFocus === 'function') notePaneFocus(this.p.key);
+    });
     this.input.addEventListener('focus', () => {
-      this.p.markSeen();
+      if (typeof notePaneFocus === 'function') notePaneFocus(this.p.key);
+      if (chatWindowActive(this.p)) this.p.markSeen?.();
       if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       // WebKit applies its Tab caret after the focus event's default action.
       if (this.draftCaret != null) requestAnimationFrame(() => this.restoreDraftCaret());
@@ -691,7 +723,7 @@ export class AgentChat {
     this.draftCaretDirty = false;
     this.ignoreNextDockResize = false;
     this.minInputHeight = 0;
-    this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); this.syncSlashMenu(); });
+    this.input.addEventListener('input', (e) => { this.editDraft(); this.draftCaret = null; if (chatWindowActive(this.p)) this.p.markSeen(); this.syncDraftPresence(); this.scheduleSaveDraft(); this.scheduleResizeInput(e); this.updateComposer(); this.syncSlashMenu(); });
     this.input.addEventListener('select', () => { this.draftCaretDirty = true; if (document.activeElement === this.input) this.draftCaret = null; });
     this.input.addEventListener('blur', (e) => {
       if (!this.slashMenu?.contains?.(e?.relatedTarget)) this.closeSlashMenu();
@@ -822,7 +854,7 @@ export class AgentChat {
       }
     }, true);
     const onScrollInteract = (e) => {
-      if (this.active && !this.disposed && !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
+      if (this.active && !this.disposed && chatWindowActive(this.p)) {
         this.p.markSeen?.();
       }
       if (e?.type === 'wheel' && (!Number.isFinite(e.deltaY) || e.deltaY === 0 || e.ctrlKey)) return;
@@ -1802,7 +1834,7 @@ export class AgentChat {
       if (user || (this.visible && this.p.released)) this.p.ensureOpen?.({ refit: false });
       if (typeof document === 'undefined' || !document.hidden) this.p.restoreTerminalFocusReport?.();
       this.applyLifecycle(null);
-      if (user) this.p.markSeen?.();
+      if (user && chatWindowActive(this.p)) this.p.markSeen?.();
       const userEnterChat = !!(user && !wasActive);
       const willRevealLatest = userEnterChat && (this.mode === 'history' || this.tailEnd !== undefined || !this.identity || !this.stuck);
       const willPin = (this.stuck && this.mode === 'latest') || willRevealLatest;
@@ -1839,7 +1871,8 @@ export class AgentChat {
     }
   }
   focus() {
-    this.p.markSeen();
+    if (typeof notePaneFocus === 'function') notePaneFocus(this.p.key);
+    if (chatWindowActive(this.p)) this.p.markSeen();
     // A new run can be visible before its identity is ready. Keep keyboard
     // ownership on the composer only until the user focuses something else.
     if (this.input.disabled) this.composer.focus({ preventScroll: true });
@@ -1853,6 +1886,27 @@ export class AgentChat {
   // element later blurs back to the body while the request is pending.
   holdControlFocus(control, dialogs = new Set()) {
     let owned = document.activeElement === control;
+    const windowActiveNow = () => {
+      if (typeof chatWindowActive === 'function') return chatWindowActive(this.p);
+      if (typeof document === 'undefined' || document.hidden) return false;
+      if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+      const pane = this.p;
+      const isFloat = !!pane && (
+        (typeof floating !== 'undefined' && floating?.pane === pane)
+        || (typeof isFloating === 'function' && isFloating(pane))
+        || (typeof floating !== 'undefined' && !!floating?.owns?.(pane))
+        || pane.floating === true
+      );
+      if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(pane);
+      const occluded = typeof centerOccluded === 'function'
+        ? centerOccluded()
+        : (typeof document.getElementById === 'function' && (() => {
+            const m = document.getElementById('main'), o = document.getElementById('overview');
+            if (o && o === m) return false;
+            return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+          })());
+      return !occluded;
+    };
     const cancel = () => {
       owned = false;
       document.removeEventListener('focusin', moved, true);
@@ -1864,7 +1918,7 @@ export class AgentChat {
       window.addEventListener('blur', cancel);
     }
     const restoreFocus = (target) => {
-      const restore = owned && target && this.active && !this.disposed && !document.hidden && activeHostID() === this.p.hostID
+      const restore = owned && target && this.active && !this.disposed && windowActiveNow() && activeHostID() === this.p.hostID
         && (document.activeElement === control || document.activeElement === document.body)
         && !target.disabled && target.isConnected && target.getClientRects().length;
       cancel();
@@ -1981,6 +2035,14 @@ export class AgentChat {
     } else this.schedulePoll();
   }
   applyWaitingPage(page) {
+    const pageRun = typeof page?.run === 'string' ? page.run : '';
+    const nextWaitingDefaultModel = typeof page?.defaultModel === 'string' ? page.defaultModel.trim() : '';
+    const nextWaitingModelSelection = typeof page?.modelSelection === 'string' ? page.modelSelection.trim() : '';
+    const applyPageModel = () => {
+      this.waitingDefaultModel = nextWaitingDefaultModel;
+      this.waitingModelSelection = nextWaitingModelSelection;
+      this.waitingRun = pageRun;
+    };
     this.applyLifecycle(page);
     if (this.isDead()) {
       const deadRun = this.identity?.run || this.unboundWritable?.run || this.lastIdentity?.run || this.lifecycle?.releasedRun || '';
@@ -2007,12 +2069,13 @@ export class AgentChat {
         if (this.earlier?.dataset?.holdSpace) delete this.earlier.dataset.holdSpace;
         this.earlier.hidden = this.next.hidden = true;
         this.renderPending();
-        this.renderModel();
         this.resetSessionActions(); this.clearUploadState();
       } else {
         if (wasUnboundWritable) { this.resetSessionActions(); this.clearUploadState(); }
-        this.source = ''; this.renderModel();
+        this.source = '';
       }
+      applyPageModel();
+      this.renderModel(this.currentCard());
       this.notice.textContent = this.readNote = '';
       this.waiting = true;
       if (this.input) this.input.disabled = true;
@@ -2065,6 +2128,7 @@ export class AgentChat {
       }
       if (this.notice.textContent && this.notice.textContent === this.readNote) this.notice.textContent = '';
       this.readNote = '';
+      applyPageModel();
       this.renderModel(this.currentCard());
       this.updateComposer();
       if (this.receipts && this.pending?.length) this.renderPending();
@@ -2075,9 +2139,11 @@ export class AgentChat {
     if (waitPrevRun && (this.input?.value || this.attachments?.length)) this.draftRun = waitPrevRun;
     const wasUnboundWritable = !!this.unboundWritable;
     if (this.identity || wasUnboundWritable) this.invalidateSession('session');
-    else { this.source = ''; this.renderModel(); }
+    else this.source = '';
     this.unboundWritable = null;
+    applyPageModel();
     this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer();
+    this.renderModel(this.currentCard());
     if (this.receipts && this.pending?.length) this.renderPending();
     this.rail?.syncVisibility?.();
   }
@@ -2321,6 +2387,18 @@ export class AgentChat {
         this.clearedBoundary = 0;
         if (this.clearedBar) { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
       }
+      if (identityChanged || page.fresh || page.cleared) {
+        this.waitingDefaultModel = '';
+        this.waitingModelSelection = '';
+      }
+      this.waitingRun = '';
+      const pageRun = typeof page.run === 'string' ? page.run : '';
+      const pageEngine = typeof page.engine === 'string' ? page.engine : '';
+      if (!(pageRun && this.p?.agent?.run && pageRun !== this.p.agent.run)
+        && !(pageEngine && this.p?.agent?.engine && pageEngine !== this.p.agent.engine)) {
+        if (typeof page.defaultModel === 'string') this.waitingDefaultModel = page.defaultModel.trim();
+        if (typeof page.modelSelection === 'string') this.waitingModelSelection = page.modelSelection.trim();
+      }
       this.applyLifecycle(page);
       this.transcriptSize = page.size;
       this.freshTranscript = !!page.fresh;
@@ -2477,6 +2555,9 @@ export class AgentChat {
   }
   resetWindow() {
     this.clearUnread();
+    this.waitingDefaultModel = '';
+    this.waitingModelSelection = '';
+    this.waitingRun = '';
     this.sourceProber?.clearPending?.();
     this._pendingPromptFolds = null;
     this.promptObserver?.disconnect();
@@ -2533,6 +2614,9 @@ export class AgentChat {
     this.pruneAttachmentPreviews(true);
     if (hadPreviews && this.attachments?.length) this.renderAttachments?.();
     this.identityKey = null; this.identity = null; this.source = ''; this.unboundWritable = null;
+    this.waitingDefaultModel = '';
+    this.waitingModelSelection = '';
+    this.waitingRun = '';
     this.hydratingTranscript = false;
     this.renderPending();
     this.renderModel();
@@ -4755,10 +4839,22 @@ export class AgentChat {
     // A launch choice belongs to the terminal; an observation also needs the
     // snapshot's session, not the run's possibly newer current binding.
     const identity = this.identity;
-    const launch = identity?.session && identity.run && card?.engine === identity.engine
-      && card.run === identity.run && card.terminal === this.p.id;
-    const launchUnbound = !identity && this.unboundWritable && this.p?.agent?.run
-      && card?.run === this.p.agent.run && card?.engine === this.unboundWritable.engine && card?.terminal === this.p.id;
+    const paneAgent = this.p?.agent || null;
+    const waitingRun = typeof this.waitingRun === 'string' ? this.waitingRun : '';
+    const waitingRunMismatch = !!(waitingRun && paneAgent?.run && waitingRun !== paneAgent.run);
+    const launch = !waitingRunMismatch && !!(identity?.session && identity.run && card?.engine === identity.engine
+      && card?.run === identity.run && card?.terminal === this.p.id);
+    // A managed Claude/Codex session has no native transcript before its first
+    // turn. The pane's current launch metadata is owned by this terminal until
+    // the native identity binds; a different terminal's card is still rejected.
+    const launchUnbound = !waitingRunMismatch && !identity && (
+      (paneAgent?.run && card && card.run === paneAgent.run
+        && (!card.terminal || card.terminal === this.p.id)
+        && (!card.engine || !paneAgent.engine || card.engine === paneAgent.engine))
+      || (this.unboundWritable && paneAgent?.run && card
+        && card.run === paneAgent.run && card.engine === this.unboundWritable.engine
+        && card.terminal === this.p.id)
+    );
     // Manual observations also need the process incarnation and exact native
     // source. Resuming a copied ID in another home supplies neither by itself.
     const owner = card?.session?.identity;
@@ -4769,14 +4865,30 @@ export class AgentChat {
     const bound = launch && card.id === identity.session || manual;
     const observed = bound ? card?.usage?.model : '';
     const effort = bound ? card.effort || '' : '';
-    const selected = (launch || launchUnbound) ? card?.modelSelection : '';
+    const agentCurrent = !waitingRunMismatch && !!(paneAgent?.run
+      && (!identity?.run || identity.run === paneAgent.run)
+      && (!identity?.engine || !paneAgent.engine || identity.engine === paneAgent.engine));
+    const cardSelection = (launch || launchUnbound) ? card?.modelSelection || '' : '';
+    const agentSelection = agentCurrent ? paneAgent?.modelSelection || '' : '';
+    const waitingModelAllowed = !identity || !!identity.run || !!this.source;
+    const waitingSelection = waitingModelAllowed && typeof this.waitingModelSelection === 'string' ? this.waitingModelSelection : '';
+    const selected = cardSelection || agentSelection || waitingSelection;
+    // defaultModel is the CLI/profile default, not an observed session model.
+    // Accept it only from a card proven to this terminal/session and never from
+    // a snapshot with a different native session ID.
+    const cardDefaultProven = launchUnbound || manual
+      || (launch && (!card?.id || card.id === identity.session));
+    const cardDefault = cardDefaultProven ? card?.defaultModel || '' : '';
+    const agentDefault = agentCurrent ? paneAgent?.defaultModel || '' : '';
+    const waitingDefault = waitingModelAllowed && typeof this.waitingDefaultModel === 'string' ? this.waitingDefaultModel : '';
+    const defaultModel = cardDefault || agentDefault || waitingDefault;
     const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
-    const permission = (bound || launchUnbound) && card.permission || '';
-    const modelKey = `${observed || ''}\0${selected || ''}\0${effort}\0${permission}`;
+    const permission = (bound || launchUnbound) && card?.permission || '';
+    const modelKey = `${observed || ''}\0${selected || ''}\0${defaultModel || ''}\0${effort}\0${permission}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
-    const model = observed || (selected ? `预选 ${selected}` : '选择模型');
+    const model = observed || (selected ? `预选 ${selected}` : (defaultModel || '选择模型'));
     (this.modelLabel || this.modelBtn).textContent = model;
     if (this.effortBtn) {
       const badge = typeof resolveEffortBadge === 'function' ? resolveEffortBadge(effort, this.currentEngine()) : (effort ? { label: EFFORT_LABELS[effort] || effort, tone: effort === 'xhigh' || effort === 'max' ? 'ultra' : 'standard', title: `当前推理强度 · ${effort}`, ariaLabel: `推理强度 · ${EFFORT_LABELS[effort] || effort}` } : null);
@@ -4795,7 +4907,9 @@ export class AgentChat {
       this.access.setAttribute('aria-label', access ? `启动权限 · ${access.text}` : '启动权限');
       this.access.dataset.level = permission;
     }
-    const report = observed ? `最近使用 ${observed}` : 'CLI 尚未报告当前模型';
+    const report = observed
+      ? `最近使用 ${observed}`
+      : (defaultModel ? `默认配置模型：${defaultModel} · CLI 尚未报告` : 'CLI 尚未报告当前模型');
     this.modelBtn.title = [report, effort && `推理强度 ${effort}`, selected && `启动选择 ${selected}`, '切换后续请求的模型'].filter(Boolean).join(' · ');
     this.modelBtn.setAttribute('aria-label', this.modelBtn.title);
   }

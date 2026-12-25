@@ -18,6 +18,7 @@ import (
 type chatModelCurrent struct {
 	Observed  string `json:"observed,omitempty"`
 	Selection string `json:"selection,omitempty"`
+	Default   string `json:"default,omitempty"`
 	Effort    string `json:"effort,omitempty"`
 }
 
@@ -178,6 +179,12 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		canSwitchInPlace = engine == "claude" && proven != nil && u.identity.Valid()
 		nativeHome = providers.RunSessionHomeFor(model.Manifest{Profile: model.Profile{Engine: engine}}, b)
 		execPath = unmanagedExecutablePath(engine, u.Process, procs)
+		// The CLI's own foreground argv is the unmanaged launch selection; it
+		// also feeds model discovery and default-model resolution.
+		if proc, _, ok := unmanagedEngineProcess(engine, procs); ok {
+			profileArgs = append([]string(nil), proc.Argv...)
+			selection = providers.ProfileModel(model.Profile{Engine: engine, Args: profileArgs})
+		}
 	}
 
 	userHome, _ := os.UserHomeDir()
@@ -340,7 +347,21 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	obsClean, _ := cleanChatModelID(observed)
-	selClean, _ := cleanChatModelID(selection)
+	selClean := cleanChatModelValue(selection)
+	defaultModel := ""
+	if engine == "claude" || engine == "codex" {
+		p := model.Profile{Engine: engine, Args: profileArgs, Path: execPath}
+		if hasManagedTarget {
+			p = managedManifest.Profile
+			if p.Path == "" {
+				p.Path = execPath
+			}
+		}
+		if p.NativeHome == "" && nativeHome != "" {
+			p.NativeHome = nativeHome
+		}
+		defaultModel = cleanChatModelValue(providers.ResolveDefaultModelAt(p, cwd, p.Path).Model)
+	}
 	writeJSON(w, http.StatusOK, chatModelsResponse{
 		Engine:  engine,
 		Managed: managed,
@@ -348,6 +369,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		Current: chatModelCurrent{
 			Observed:  obsClean,
 			Selection: selClean,
+			Default:   defaultModel,
 			Effort:    effort,
 		},
 		CanSwitchInPlace: canSwitchInPlace,
@@ -355,6 +377,31 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		Candidates:       candidates,
 		Profiles:         profilesOut,
 	})
+}
+
+// cleanChatModelValue validates a model ID for wire output, returning "" when
+// it is empty or unsafe.
+func cleanChatModelValue(raw string) string {
+	if id, ok := providers.ValidDefaultModel(raw); ok {
+		return id
+	}
+	return ""
+}
+
+type chatModelInfo struct {
+	DefaultModel   string
+	ModelSelection string
+}
+
+// unmanagedEngineProcess returns the deepest foreground process classified as
+// engine (child CLI before any parent wrapper) together with its display name.
+func unmanagedEngineProcess(engine string, procs []providers.ForegroundProcess) (providers.ForegroundProcess, string, bool) {
+	for i := len(procs) - 1; i >= 0; i-- {
+		if e, name := providers.UnmanagedProcessEngine([]providers.ForegroundProcess{procs[i]}); e == engine {
+			return procs[i], name, true
+		}
+	}
+	return providers.ForegroundProcess{}, "", false
 }
 
 func hasRelativeSettingsArg(args []string) bool {

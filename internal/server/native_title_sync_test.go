@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/herdrcore"
 	"loom/internal/ptyd"
 )
 
@@ -1172,4 +1174,247 @@ func TestHerdrAppPlainShellTitleRacesAttachAgent(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("plain-shell doc title with non-agent sentinel did not publish agentEvent")
 	}
+}
+
+// TestNativeTitleSyncDeadManagedCodexRunWithStaleRuntime covers an ended
+// managed Codex run whose wrapper runtime was never marked exited (crash/PID
+// reuse): the saved verified binding must still be used for native title sync.
+func TestNativeTitleSyncDeadManagedCodexRunWithStaleRuntime(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnvWith(t, Timing{LoadEvery: time.Nanosecond, PollEvery: 10 * time.Millisecond})
+	root := sessionRoot(t, e, "dead-managed-codex")
+	ws := e.workspace(root)
+	home := filepath.Join(e.home, ".codex")
+	sid := "e9999999-2222-4333-8444-999999999991"
+	rollout := filepath.Join(home, "sessions", "2026", "12", "01", "rollout-"+sid+".jsonl")
+	write(t, rollout, `{"type":"session_meta","payload":{"id":"`+sid+`","cwd":"`+root+`"}}`+"\n")
+	indexPath := filepath.Join(home, "session_index.jsonl")
+
+	m := model.Manifest{
+		Version: 1, ID: store.NewID(), WorkspaceID: ws, CWD: root, LaunchID: "L1",
+		Created: time.Now().Add(-time.Minute), RootSessionID: sid, Transcript: rollout, NativeHome: home,
+		Profile: model.Profile{Name: "codex", Engine: "codex", Command: "codex"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: sid, Transcript: rollout}); err != nil {
+		t.Fatal(err)
+	}
+	// The launch wrapper is gone even though runtime.json lacks Exited.
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{LaunchID: "L1", PID: os.Getpid(), ProcessStart: "not-this-process", Started: time.Now().Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": "死托管 Codex 名"}, nil)
+	rec := lastJSONLine(t, indexPath)
+	if rec["id"] != sid || rec["thread_name"] != "死托管 Codex 名" {
+		t.Fatalf("dead managed codex rename did not sync session_index.jsonl: %+v", rec)
+	}
+	assertNativeTitleSyncerClean(t, e.s.nativeTitles, m.ID)
+
+	e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": ""}, nil)
+	raw, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), sid) {
+		t.Fatalf("dead managed codex clear left session %s in session_index.jsonl: %s", sid, string(raw))
+	}
+	assertNativeTitleSyncerClean(t, e.s.nativeTitles, m.ID)
+}
+
+// TestNativeTitleSyncExitedUnmanagedTerminalRename verifies that renaming or
+// clearing an exited manual CLI tab still updates its native title record
+// using the preserved proven binding.
+func TestNativeTitleSyncExitedUnmanagedTerminalRename(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	a, _ := e.repos()
+	ws := e.workspace(a)
+	bin := filepath.Join(e.home, "bin")
+
+	waitDead := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			info, err := e.s.PTY.Get(id)
+			if err == nil && !info.Alive {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("terminal %s did not exit: info=%+v err=%v", id, info, err)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	// --- Unmanaged Codex ---
+	codexSID := "01a191b3-fd10-7ea1-8ee9-e6ed61769988"
+	rollout := filepath.Join(e.home, ".codex", "sessions", "2026", "12", "01", "rollout-"+codexSID+".jsonl")
+	write(t, rollout, `{"type":"session_meta","payload":{"id":"`+codexSID+`","cwd":"`+a+`"}}`+"\n")
+	codexIdx := filepath.Join(e.home, ".codex", "session_index.jsonl")
+	write(t, codexIdx, `{"id":"`+codexSID+`","thread_name":"初始手动 Codex","updated_at":"2026-12-01T00:00:00Z"}`+"\n")
+	codexExit := filepath.Join(e.home, "exit-codex")
+	writeExec(t, filepath.Join(bin, "codex"), "#!/bin/sh\nexec 3>>\"$HOME/.codex/sessions/2026/12/01/rollout-$1.jsonl\"\nwhile [ ! -f \""+codexExit+"\" ]; do sleep 0.05; done\n")
+
+	var codexTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": a}, &codexTerm)
+	e.api(http.MethodPost, "/api/terminals/"+codexTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "codex") + " " + codexSID + "\n",
+	}, nil)
+	waitUnmanaged(t, e, codexTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "codex" && u.Session != nil && u.Session.ID == codexSID
+	})
+	write(t, codexExit, "")
+	waitNotUnmanaged(t, e, codexTerm.ID)
+
+	// The manual Codex exited while its shell is still open: rename must
+	// still sync the preserved native binding.
+	e.api(http.MethodPut, "/api/terminals/"+codexTerm.ID, map[string]any{"title": "退出后 Codex 新名"}, nil)
+	rec := lastJSONLine(t, codexIdx)
+	if rec["id"] != codexSID || rec["thread_name"] != "退出后 Codex 新名" {
+		t.Fatalf("exited unmanaged codex rename did not sync: %+v", rec)
+	}
+	// Close the shell too: clearing on a non-alive terminal must also sync.
+	e.api(http.MethodPost, "/api/terminals/"+codexTerm.ID+"/input", map[string]any{"data": "exit\n"}, nil)
+	waitDead(codexTerm.ID)
+	e.api(http.MethodPut, "/api/terminals/"+codexTerm.ID, map[string]any{"title": ""}, nil)
+	rawIdx, err := os.ReadFile(codexIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawIdx), codexSID) {
+		t.Fatalf("exited unmanaged codex clear left session %s: %s", codexSID, string(rawIdx))
+	}
+
+	// --- Unmanaged Claude ---
+	claudeSID := "d2222222-2222-4333-8444-888888888888"
+	claudeTr := writeClaudeSession(t, e.home, a, claudeSID, "手敲 claude 问题", "初始手动 Claude")
+	claudeExit := filepath.Join(e.home, "exit-claude")
+	writeExec(t, filepath.Join(bin, "claude"), "#!/bin/sh\nexec 3>>\""+claudeTr+"\"\nwhile [ ! -f \""+claudeExit+"\" ]; do sleep 0.05; done\n")
+
+	var claudeTerm terminalView
+	e.api(http.MethodPost, "/api/terminals", map[string]any{"ws": ws, "cwd": a}, &claudeTerm)
+	e.api(http.MethodPost, "/api/terminals/"+claudeTerm.ID+"/input", map[string]any{
+		"data": filepath.Join(bin, "claude") + "\n",
+	}, nil)
+	waitUnmanaged(t, e, claudeTerm.ID, func(u *terminalUnmanaged) bool {
+		return u.Engine == "claude" && u.Session != nil && u.Session.ID == claudeSID
+	})
+	write(t, claudeExit, "")
+	waitNotUnmanaged(t, e, claudeTerm.ID)
+
+	e.api(http.MethodPut, "/api/terminals/"+claudeTerm.ID, map[string]any{"title": "退出后 Claude 新名"}, nil)
+	rec = lastJSONLine(t, claudeTr)
+	if rec["type"] != "custom-title" || rec["customTitle"] != "退出后 Claude 新名" || rec["sessionId"] != claudeSID {
+		t.Fatalf("exited unmanaged claude rename did not sync: %+v", rec)
+	}
+	e.api(http.MethodPost, "/api/terminals/"+claudeTerm.ID+"/input", map[string]any{"data": "exit\n"}, nil)
+	waitDead(claudeTerm.ID)
+	e.api(http.MethodPut, "/api/terminals/"+claudeTerm.ID, map[string]any{"title": ""}, nil)
+	rec = lastJSONLine(t, claudeTr)
+	if rec["type"] != "custom-title" || rec["customTitle"] != "" || rec["sessionId"] != claudeSID {
+		t.Fatalf("exited unmanaged claude clear did not clear: %+v", rec)
+	}
+}
+
+// TestRenameAgentClearSyncsHerdrAppTabTitle verifies that clearing a managed
+// Agent's manual title still propagates the resolved title to the herdr-app /
+// Persona tab (renameAgent must call PTY.SyncTitle even for an empty fallback).
+func TestRenameAgentClearSyncsHerdrAppTabTitle(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := newEnv(t)
+	root := sessionRoot(t, e, "agent-clear-herdr")
+	var ws wsView
+	e.createProject("agent-herdr-clear", []string{root}, &ws)
+
+	m := model.Manifest{
+		Version: 1, ID: store.NewID(), WorkspaceID: ws.ID, CWD: root, LaunchID: "L1",
+		Profile: model.Profile{Name: "claude", Engine: "claude", Command: "claude"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(agentMeta{Run: m.ID, Launch: "L1", Profile: "claude", Engine: "claude"})
+	info, err := e.s.PTY.Create(ptyd.CreateSpec{
+		WS: ws.ID, CWD: root, Command: []string{"/bin/sh", "-c", "sleep 60"}, Agent: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for info.HCAddr == "" && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		if cur, err := e.s.PTY.Get(info.ID); err == nil {
+			info = cur
+		}
+	}
+	if info.HCAddr == "" {
+		t.Fatalf("managed terminal got no herdr-core address: %+v", info)
+	}
+
+	sock, isOwned, err := herdrcore.ResolveSocketReadOnly()
+	if err != nil || sock == "" {
+		t.Fatalf("ResolveSocketReadOnly: sock=%q err=%v", sock, err)
+	}
+	hcClient, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		Socket:    sock,
+		Owned:     &isOwned,
+		AutoStart: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tabTitle := func() (string, bool) {
+		doc, err := hcClient.DocGet(ctx, herdrcore.HerdrAppDocName)
+		if err != nil || doc == nil {
+			return "", false
+		}
+		title, ok := herdrcore.ExtractHerdrAppTabTitles(doc.Value)[info.HCAddr]
+		return title, ok
+	}
+	waitTitle := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if got, ok := tabTitle(); ok && got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				got, _ := tabTitle()
+				t.Fatalf("herdr-app tab title = %q, want %q", got, want)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := tabTitle(); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("herdr-app tab placement did not land for %s", info.HCAddr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": "Herdr 手动名"}, nil)
+	waitTitle("Herdr 手动名")
+
+	e.api(http.MethodPut, "/api/agents/"+m.ID, map[string]any{"title": ""}, nil)
+	var team teamView
+	e.api(http.MethodGet, "/api/agents/"+m.ID, nil, &team)
+	if team.Title == "" || team.Title == "Herdr 手动名" {
+		t.Fatalf("unexpected cleared team title: %q", team.Title)
+	}
+	waitTitle(team.Title)
 }

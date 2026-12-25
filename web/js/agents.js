@@ -544,9 +544,8 @@ export function syncBackgroundHostAgents(hostID) {
   if (!hostID || hostFocused(hostID) || closedAgentHosts.has(hostID)) return false;
   const cat = catalogOf(hostID);
   if (!cat?.workspaces?.length) return false;
-  const cache = app.agentsByWs.bound(hostID);
   const wsIds = cat.workspaces.map((w) => w.id).filter(Boolean);
-  if (!wsIds.some((id) => !cache.has(id))) return false;
+  if (!wsIds.length) return false;
   return refreshAllWorkspaces(wsIds, hostID);
 }
 // attention changes by time alone (done-unseen after 30 min, fresh contexts

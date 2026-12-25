@@ -464,6 +464,40 @@ func TestCodexWithoutProcessEvidenceKeepsTheBinding(t *testing.T) {
 	}
 }
 
+func TestCodexKeepsSavedBindingWhenWrapperProcessIsUnobservable(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	m, home := codexRebindRun(t, "unobservable-wrapper")
+	path, _ := codexRollout(t, home, "old")
+	bound := Binding{SessionID: "old", Transcript: path}
+	if err := store.Write(m.ID, "binding.json", bound); err != nil {
+		t.Fatal(err)
+	}
+	// The recorded launch wrapper is gone (PID reused by this test process).
+	if err := store.Write(m.ID, "runtime.json", model.Runtime{PID: os.Getpid(), ProcessStart: "not-this-process", Started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := discoverCodexProcess(m); err == nil {
+		t.Fatal("dead wrapper process was accepted for live discovery")
+	}
+	if got := LiveCodexBinding(m); got.SessionID != "old" || !sameFile(got.Transcript, path) {
+		t.Fatalf("LiveCodexBinding dropped saved binding: %+v", got)
+	}
+	if got := ObserveCodexBinding(m, bound); got.SessionID != "old" || !sameFile(got.Transcript, path) {
+		t.Fatalf("ObserveCodexBinding dropped saved binding: %+v", got)
+	}
+	// A binding from another home is still refused.
+	otherHome := t.TempDir()
+	other, _ := codexRollout(t, otherHome, "old")
+	if err := store.Write(m.ID, "binding.json", Binding{SessionID: "old", Transcript: other}); err != nil {
+		t.Fatal(err)
+	}
+	if got := LiveCodexThread(m); got != "" {
+		t.Fatalf("foreign binding routed native delivery to %q", got)
+	}
+}
+
 func TestLoadFollowsACodexNewThread(t *testing.T) {
 	if isolate(t) {
 		return

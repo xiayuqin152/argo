@@ -1225,12 +1225,17 @@ bus.on('settings-visibility', (open) => {
   mainEl.classList.toggle('settings-active', !!open);
   settingsEl.hidden = !open;
   if (open) { if (typeof syncCenterReveal === 'function') syncCenterReveal(); }
-  else { applyLayout(); requestAnimationFrame(() => term.refitAll()); }
+  else {
+    applyLayout(); requestAnimationFrame(() => term.refitAll());
+    // Returning to a focused pane under #center now clears its unseen turn.
+    if ((typeof overview === 'undefined' || !overview.overviewOpen()) && typeof term.refreshAgentState === 'function') term.refreshAgentState();
+  }
 });
 bus.on('overview-visibility', (open) => {
   if (open) dismissPanel();
   if (open && settings.settingsOpen()) settings.closeSettings({ focus: false });
   else if (!open && !settings.settingsOpen()) term.revealVisibleChats?.();
+  if (!open && !settings.settingsOpen() && typeof term.refreshAgentState === 'function') term.refreshAgentState();
 });
 settings.initSettings(settingsEl);
 // UX-C03 「回到上一个终端」: one key jumps between the two terminals focused

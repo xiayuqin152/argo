@@ -53,6 +53,9 @@ type profileView struct {
 	WebSearch *webSearchView `json:"webSearch,omitempty"`
 	// FallbackModels: --fallback-model of a Claude-engine CLI (FT150-01).
 	FallbackModels []string `json:"fallbackModels,omitempty"`
+	// DefaultModel is the model a new session starts with: the profile's
+	// explicit launch model, else the statically resolved CLI default.
+	DefaultModel string `json:"defaultModel,omitempty"`
 	// FixedPermission says why a lower permission level cannot be chosen for
 	// this CLI (FT8-03); empty when it can, or for engines without levels.
 	FixedPermission string `json:"fixedPermission,omitempty"`
@@ -84,6 +87,9 @@ func (s *Server) agentProfiles(w http.ResponseWriter, r *http.Request) {
 		v := profileView{Name: p.Name, Engine: p.Engine, SkillCLI: providers.SkillCLI(p.Profile), Command: p.Command, Path: p.Path, Version: p.Version, Available: p.Available, Source: p.Source, Hidden: p.Hidden, Alias: p.Alias, FallbackModels: p.FallbackModels}
 		v.Args, v.NativeHome, v.Models = p.Args, p.NativeHome, p.Models
 		v.SessionHome, v.SessionHomeSource = providers.EffectiveHome(p.Profile, login)
+		if p.Engine == "claude" || p.Engine == "codex" {
+			v.DefaultModel = providers.ResolveDefaultModel(p.Profile, "").Model
+		}
 		if p.Available && !p.Hidden && (p.Engine == "claude" || p.Engine == "codex") {
 			if _, err := providers.LaunchAutonomy(p.Profile, "", providers.AutonomyWorkspace); err != nil {
 				v.FixedPermission = err.Error()
@@ -205,6 +211,9 @@ type agentRequest struct {
 	// the terminal is visible and delivered once the CLI is ready.
 	Prompt string   `json:"prompt,omitempty"`
 	Images []string `json:"images,omitempty"`
+	// Model is an optional explicit launch model for a new session; it is
+	// injected into the launch profile as the model selection.
+	Model string `json:"model,omitempty"`
 	// Budget sets the run's soft guardrail at launch (BG budget). Zero or an
 	// absent budget starts with no guardrail; the card menu can add one
 	// later.
@@ -213,6 +222,22 @@ type agentRequest struct {
 
 func (r agentRequest) openingMessage() queueItem {
 	return queueItem{Text: r.Prompt, Images: r.Images, Submit: true, Source: "quick-command"}
+}
+
+// checkLaunchModel validates an optional explicit model for a new session.
+// Empty is valid (the CLI default). The rules match the model switch and model
+// tier validation so no unsafe value reaches the CLI argv.
+func checkLaunchModel(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if err := providers.ValidTaskModel(raw); err != nil {
+		return err
+	}
+	if id, ok := providers.ValidDefaultModel(raw); !ok || id != raw {
+		return errors.New("模型名需为完整名称，不含空白、控制字符、通配符或本地路径")
+	}
+	return nil
 }
 
 func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +258,10 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.agentRequest
+	if err := checkLaunchModel(req.Model); err != nil {
+		fail(w, invalid("模型名不合法：%s", err))
+		return
+	}
 	launch, err := s.resolveAgent(r.Context(), &req)
 	if err != nil {
 		fail(w, err)
@@ -324,6 +353,9 @@ func (launch resolvedAgent) currentSetup(cwd string) (worktreesetup.Status, erro
 // worktree initialisation: a launch that waits for it fails now, not minutes
 // later. The working directory and opening message are checked again on retry.
 func (s *Server) resolveAgent(ctx context.Context, req *agentRequest) (resolvedAgent, error) {
+	if err := checkLaunchModel(req.Model); err != nil {
+		return resolvedAgent{}, invalid("模型名不合法：%s", err)
+	}
 	if req.openingMessage().hasContent() {
 		images, err := checkQueueImages(req.Images)
 		if err != nil {
@@ -361,6 +393,11 @@ func (s *Server) resolveAgent(ctx context.Context, req *agentRequest) (resolvedA
 	p, err := findProfileIn(profiles, req.Profile)
 	if err != nil {
 		return resolvedAgent{}, err
+	}
+	if req.Model != "" {
+		if p, err = providers.WithModel(p, req.Model); err != nil {
+			return resolvedAgent{}, invalid("%s", err)
+		}
 	}
 	if req.Leader && p.Engine != "claude" && p.Engine != "codex" {
 		return resolvedAgent{}, invalid("%s 不支持团队 Leader（仅 Claude Code 与 Codex）", p.Name)

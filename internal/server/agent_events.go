@@ -1104,7 +1104,7 @@ func (tr *unmanagedTracker) observeWith(ctx context.Context, h *agentHub, list [
 					}
 				}
 			}
-			if !h.s.observeManualWaiting(ctx, info, u, snap) {
+			if !h.s.observeManualWaiting(ctx, info, u, snap, now) {
 				return
 			}
 		}
