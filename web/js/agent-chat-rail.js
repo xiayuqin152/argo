@@ -13,6 +13,8 @@ const TICK_PITCH = 9;
 const MAX_CHAT_TICKS = 200;
 const PAGE_STEP = 12;
 const FETCH_MS = 400;
+const STREAM_POLL_MS = 1200;
+const STREAM_STATES = new Set(['working', 'busy', 'running', 'streaming', 'compacting']);
 const PREVIEW_LEAVE_MS = 180;
 const WHEEL_HOLD_MS = 1200;
 const FIRST_TURN = '已经是第一条用户消息';
@@ -248,6 +250,9 @@ export class ChatRail {
     this.lastUserRev = '';
     this.lastEventRev = '';
     this.pendingEventRev = '';
+    this.lastActivitySig = '';
+    this.lastActivityBusy = false;
+    this.lastLoadAt = 0;
     this.maxTailEnd = 0;
     this.maxUserOffset = -1;
     this.leaveTimer = 0;
@@ -396,6 +401,12 @@ export class ChatRail {
     }
   }
 
+  nextStreamLoadDelay() {
+    if (!this.lastActivityBusy) return FETCH_MS;
+    const since = this.lastLoadAt > 0 ? Date.now() - this.lastLoadAt : Infinity;
+    return Math.max(FETCH_MS, STREAM_POLL_MS - since);
+  }
+
   scheduleLoad(ms = FETCH_MS, reset = false) {
     if (this.disposed || !this.visible) return;
     if (typeof this.chat.api?.terminalUserTurns !== 'function') return;
@@ -503,6 +514,9 @@ export class ChatRail {
     this.lastUserRev = '';
     this.lastEventRev = '';
     this.pendingEventRev = '';
+    this.lastActivitySig = '';
+    this.lastActivityBusy = false;
+    this.lastLoadAt = 0;
     this.maxTailEnd = 0;
     this.maxUserOffset = -1;
     this.turns = [];
@@ -543,12 +557,18 @@ export class ChatRail {
     }
     const isHistory = dir === 'before' || dir === 'after' || dir === 'around'
       || this.chat.mode === 'history' || !!this.chat.windowPage?.later;
+    let userTurnsChanged = false;
     if (!this.remoteLoaded) {
       this.applyTurns(this.turnsFromChat(), false);
       if (!isHistory) {
         const last = this.latestUserItem();
-        this.lastUserRev = this.userItemsRevision(last);
-        if (Number.isFinite(last?.offset) && last.offset > this.maxUserOffset) this.maxUserOffset = last.offset;
+        const rev = this.userItemsRevision(last);
+        if (rev !== this.lastUserRev) userTurnsChanged = true;
+        this.lastUserRev = rev;
+        if (Number.isFinite(last?.offset) && last.offset > this.maxUserOffset) {
+          this.maxUserOffset = last.offset;
+          userTurnsChanged = true;
+        }
         const tailEnd = Number.isFinite(this.chat.windowPage?.end) ? this.chat.windowPage.end : this.chat.end;
         if (Number.isFinite(tailEnd) && tailEnd > this.maxTailEnd) this.maxTailEnd = tailEnd;
       }
@@ -564,15 +584,19 @@ export class ChatRail {
         if (tailAdvanced) {
           this.lastUserRev = rev;
           this.turnsStale = true;
+          userTurnsChanged = true;
         }
       }
-      if (offset > this.maxUserOffset) this.maxUserOffset = offset;
+      if (offset > this.maxUserOffset) {
+        this.maxUserOffset = offset;
+        if (offset >= 0) userTurnsChanged = true;
+      }
       if (Number.isFinite(tailEnd) && tailEnd > this.maxTailEnd) this.maxTailEnd = tailEnd;
     }
     this.syncVisibility();
     if (this.visible) {
       if (this.turnsStale && typeof this.chat.api?.terminalUserTurns === 'function') {
-        this.scheduleLoad(FETCH_MS, false);
+        this.scheduleLoad(FETCH_MS, userTurnsChanged);
       }
       this.updateCurrentFromScroll();
       if (this.activeIndex !== null && !this.preview.hidden) this.renderPreview(this.activeIndex);
@@ -583,10 +607,20 @@ export class ChatRail {
     if (this.disposed) return;
     if (m?.revision && this.remoteLoaded && m.revision === this.lastEventRev) return;
     if (typeof m?.revision === 'string' && m.revision) this.pendingEventRev = m.revision;
+    const state = typeof m?.state === 'string' ? m.state : '';
+    const busy = STREAM_STATES.has(state);
+    const sig = [state, m?.unread ? 1 : 0, m?.attention ?? '', m?.stuck ? 1 : 0, m?.compacting ? 1 : 0].join('\0');
+    const transition = !busy || sig !== this.lastActivitySig;
+    this.lastActivitySig = sig;
+    this.lastActivityBusy = busy;
     this.turnsStale = true;
     if (!this.visible) return;
     if (typeof this.chat.api?.terminalUserTurns !== 'function') return;
-    this.scheduleLoad(FETCH_MS, true);
+    if (transition) {
+      this.scheduleLoad(FETCH_MS, true);
+      return;
+    }
+    this.scheduleLoad(this.nextStreamLoadDelay(), false);
   }
 
   // ---- Turn data loading & fallback ---------------------------------------
@@ -716,6 +750,7 @@ export class ChatRail {
     const dirty = this.reloadAfterLoad;
     this.reloadAfterLoad = false;
     const d = reply?.data ?? reply;
+    if (reply && !changed && !d?.waiting) this.lastLoadAt = Date.now();
     if (changed || d?.waiting) {
       this.etag = '';
       this.lastEventRev = '';
@@ -734,7 +769,7 @@ export class ChatRail {
     }
     if (dirty && this.visible && !this.disposed) {
       this.turnsStale = true;
-      this.scheduleLoad(FETCH_MS, false);
+      this.scheduleLoad(this.nextStreamLoadDelay(), false);
     }
   }
 

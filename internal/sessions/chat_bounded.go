@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,10 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/perfmode"
 )
 
 // BoundedChatBytes includes the complete JSON envelope and Encoder's newline.
@@ -28,16 +27,173 @@ const BoundedChatBytes = 1 << 20
 
 const boundedChatStringBytes = 64 << 10
 
-// Share one compact Claude projection. A validated image can have a
-// larger source line, but the retained index is always capped at maxRecord.
-var boundedChatCache atomic.Pointer[boundedChatCachedRecord]
+// Cache limits for the bounded chat projection LRU. Eco mode keeps fewer
+// sessions and less retained memory.
+const (
+	boundedChatCacheMaxEntries       = 32
+	boundedChatCacheMaxBytes   int64 = 32 << 20
+	boundedChatCacheEcoEntries       = 8
+	boundedChatCacheEcoBytes   int64 = 8 << 20
+)
 
+// Share compact Claude projections across transcripts. A validated image can
+// have a larger source line, but each retained index is always capped at
+// maxRecord. The key is the transcript path; file identity, stamps and record
+// digests still validate every reuse.
 type boundedChatCachedRecord struct {
 	snapshot   providers.TranscriptStamp
 	stable     bool
 	start, end int64
 	digest     [sha256.Size]byte
 	projection boundedChatRecord
+}
+
+type boundedChatCacheKey struct {
+	engine string
+	path   string
+}
+
+type boundedChatCacheEntry struct {
+	key        boundedChatCacheKey
+	record     *boundedChatCachedRecord
+	weight     int64
+	prev, next *boundedChatCacheEntry
+}
+
+// boundedChatCacheStore is a concurrency-safe bounded LRU. A single slot
+// made concurrent panes or tabs evict each other's pages on every request.
+type boundedChatCacheStore struct {
+	mu         sync.Mutex
+	entries    map[boundedChatCacheKey]*boundedChatCacheEntry
+	head, tail *boundedChatCacheEntry
+	totalBytes int64
+}
+
+var boundedChatCache = &boundedChatCacheStore{entries: make(map[boundedChatCacheKey]*boundedChatCacheEntry)}
+
+func boundedChatCacheKeyFor(engine, path string) boundedChatCacheKey {
+	return boundedChatCacheKey{engine: engine, path: filepath.Clean(path)}
+}
+
+func boundedChatCacheLimits() (int, int64) {
+	if perfmode.IsEco() {
+		return boundedChatCacheEcoEntries, boundedChatCacheEcoBytes
+	}
+	return boundedChatCacheMaxEntries, boundedChatCacheMaxBytes
+}
+
+func (c *boundedChatCacheStore) unlinkLocked(e *boundedChatCacheEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+func (c *boundedChatCacheStore) pushFrontLocked(e *boundedChatCacheEntry) {
+	e.prev = nil
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e
+	}
+	c.head = e
+}
+
+func (c *boundedChatCacheStore) moveToFrontLocked(e *boundedChatCacheEntry) {
+	if c.head == e {
+		return
+	}
+	c.unlinkLocked(e)
+	c.pushFrontLocked(e)
+}
+
+func (c *boundedChatCacheStore) removeLocked(key boundedChatCacheKey) {
+	e := c.entries[key]
+	if e == nil {
+		return
+	}
+	delete(c.entries, key)
+	c.unlinkLocked(e)
+	c.totalBytes -= e.weight
+}
+
+func (c *boundedChatCacheStore) trimLocked() {
+	maxEntries, maxBytes := boundedChatCacheLimits()
+	for (len(c.entries) > maxEntries || c.totalBytes > maxBytes) && c.tail != nil {
+		c.removeLocked(c.tail.key)
+	}
+}
+
+func (c *boundedChatCacheStore) lookup(key boundedChatCacheKey, info providers.TranscriptStamp, size int64) *boundedChatCachedRecord {
+	if key.engine != "claude" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil {
+		return nil
+	}
+	if e.record.snapshot.Identity != info.Identity {
+		c.removeLocked(key)
+		return nil
+	}
+	if e.record.end > size {
+		c.removeLocked(key)
+		return nil
+	}
+	c.moveToFrontLocked(e)
+	c.trimLocked()
+	return e.record
+}
+
+func (c *boundedChatCacheStore) refresh(key boundedChatCacheKey, old, updated *boundedChatCachedRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil || e.record != old {
+		return
+	}
+	e.record = updated
+	c.moveToFrontLocked(e)
+	c.trimLocked()
+}
+
+func (c *boundedChatCacheStore) put(key boundedChatCacheKey, record *boundedChatCachedRecord, weight int) {
+	if key.engine != "claude" || weight < 0 {
+		return
+	}
+	w := int64(weight)
+	if _, maxBytes := boundedChatCacheLimits(); w > maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeLocked(key)
+	e := &boundedChatCacheEntry{key: key, record: record, weight: w}
+	c.entries[key] = e
+	c.pushFrontLocked(e)
+	c.totalBytes += w
+	c.trimLocked()
+}
+
+// Load returns the most recently used cached projection, matching the
+// earlier single-slot observer.
+func (c *boundedChatCacheStore) Load() *boundedChatCachedRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.head == nil {
+		return nil
+	}
+	return c.head.record
 }
 
 var errChatIdentityTooLarge = errors.New("原生会话身份超出聊天响应字节上限")
@@ -156,8 +312,9 @@ func ReadBoundedChatPageWithLifecycle(ctx context.Context, engine, path, raw, di
 	if err := checkCursor(f, cursor.offset, size); err != nil {
 		return BoundedChatPage{}, err
 	}
-	reader := boundedChatReader{ctx: ctx, f: f, info: info, size: size, engine: engine, recordStart: -1}
-	if entry := boundedChatCache.Load(); engine == "claude" && entry != nil && entry.snapshot.Identity == info.Identity && entry.end <= size {
+	cacheKey := boundedChatCacheKeyFor(engine, path)
+	reader := boundedChatReader{ctx: ctx, f: f, info: info, size: size, engine: engine, recordStart: -1, cacheKey: cacheKey}
+	if entry := boundedChatCache.lookup(cacheKey, info, size); entry != nil {
 		reader.cached = entry
 	}
 	defer reader.release()
@@ -437,6 +594,7 @@ type boundedChatReader struct {
 	f                      *os.File
 	info                   providers.TranscriptStamp
 	cached                 *boundedChatCachedRecord
+	cacheKey               boundedChatCacheKey
 	size                   int64
 	engine                 string
 	bufPtr                 *[]byte
@@ -483,7 +641,8 @@ func (r *boundedChatReader) reuseRecord(c *boundedChatCachedRecord) (bool, error
 	}
 	updated := *c
 	updated.snapshot, updated.stable = r.info, stable
-	boundedChatCache.CompareAndSwap(c, &updated)
+	boundedChatCache.refresh(r.cacheKey, c, &updated)
+	r.cached = &updated
 	return true, nil
 }
 
@@ -661,14 +820,14 @@ func (r *boundedChatReader) record(start, end int64) (*boundedChatRecord, error)
 		// The first request already owns the decoded tools. Later requests
 		// read only the tools they visit from the validated file snapshot.
 		cached := *projection
-		ok, err := cached.compactForCache(r.ctx, line)
+		weight, ok, err := cached.compactForCache(r.ctx, line)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			boundedChatCache.Store(&boundedChatCachedRecord{
+			boundedChatCache.put(r.cacheKey, &boundedChatCachedRecord{
 				snapshot: r.info, stable: stable, start: start, end: end, digest: sha256.Sum256(line), projection: cached,
-			})
+			}, weight)
 		}
 	}
 	return projection, err
@@ -723,26 +882,34 @@ func chatFieldStart(line []byte, object int, field string) int {
 	return start
 }
 
+var (
+	boundedChatCachedRecordSize = int(reflect.TypeFor[boundedChatCachedRecord]().Size())
+	boundedChatImageSize        = int(reflect.TypeFor[providers.ChatImage]().Size())
+	boundedChatBlockSize        = int(reflect.TypeFor[boundedChatBlock]().Size())
+	boundedChatIntSize          = int(reflect.TypeFor[int]().Size())
+)
+
 // Keep scalar fields, validated image metadata and tool ranges. Neither the
-// raw line nor the decoded tool graph survives the request.
-func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (bool, error) {
-	size := int(reflect.TypeFor[boundedChatCachedRecord]().Size()) + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) +
+// raw line nor the decoded tool graph survives the request. weight estimates
+// the bytes retained by the compact projection for cache accounting.
+func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (weight int, ok bool, err error) {
+	size := boundedChatCachedRecordSize + len(r.role) + len(r.shared.ID) + len(r.shared.At) + len(r.shared.Cwd) +
 		len(r.toolKey.kind) + len(r.toolKey.id) + len(r.toolKey.call) + len(r.toolKey.session) + len(r.toolKey.parent) +
-		cap(r.indices)*int(reflect.TypeFor[int]().Size()) + len(r.indices)*int(reflect.TypeFor[boundedChatBlock]().Size())
+		cap(r.indices)*boundedChatIntSize + len(r.indices)*boundedChatBlockSize
 	if size > maxRecord {
-		return false, nil
+		return 0, false, nil
 	}
 	blocks := make([]boundedChatBlock, len(r.indices))
 	var next, pos, toolBytes int
 	for i, native := range r.indices {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return 0, false, err
 		}
 		b := &blocks[i]
 		switch raw := r.raw[native].(type) {
 		case *providers.ChatImage:
 			b.image = raw
-			size += int(reflect.TypeFor[providers.ChatImage]().Size()) + len(raw.Type)
+			size += boundedChatImageSize + len(raw.Type) + len(raw.Path)
 		case map[string]any:
 			kind := str(raw["type"])
 			if kind == "text" || kind == "thinking" {
@@ -769,7 +936,7 @@ func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (b
 			}
 		}
 		if size > maxRecord {
-			return false, nil
+			return 0, false, nil
 		}
 	}
 	packChatText(blocks)
@@ -784,9 +951,10 @@ func (r *boundedChatRecord) compactForCache(ctx context.Context, line []byte) (b
 				copy(b.encoded, line[b.toolStart:b.toolEnd])
 			}
 		}
+		size += toolBytes
 	}
 	r.blocks, r.raw = blocks, nil
-	return true, nil
+	return size, true, nil
 }
 
 // Pack short strings without retaining separate decoder allocations or
@@ -810,6 +978,44 @@ func packChatText(blocks []boundedChatBlock) {
 		}
 		blocks = blocks[n:]
 	}
+}
+
+// boundedClaudeEnvelopeKeys are the envelope fields providers.ChatRecord
+// reads beyond type, message and the shared identity fields.
+var boundedClaudeEnvelopeKeys = [...]string{
+	"subtype", "compactMetadata", "content",
+	"parent_tool_use_id", "is_error", "toolUseResult", "tool_use_result",
+}
+
+// boundedClaudeEnvelopeWanted matches providers.ChatRecord's Claude envelope
+// filter for a synthetic visible block, without cloning the envelope or
+// building a projected item: user and assistant messages pass unless they
+// are sidechain/compact-summary/task-notification records, and system records
+// pass only for the compact-boundary and local-command events.
+func boundedClaudeEnvelopeWanted(role string, object map[string]any) bool {
+	if object["isMeta"] == true || object["isSidechain"] == true || object["isCompactSummary"] == true {
+		return false
+	}
+	switch role {
+	case "user":
+		if str(nested(object, "origin", "kind")) == "task-notification" &&
+			str(object["promptSource"]) == "system" && str(object["turnOrigin"]) == "task_notification" {
+			return false
+		}
+		return true
+	case "assistant":
+		return true
+	case "system":
+		subtype := str(object["subtype"])
+		switch subtype {
+		case "compact_boundary":
+			return true
+		case "local_command":
+			probe := map[string]any{"type": "system", "subtype": subtype, "content": object["content"]}
+			return len(providers.ChatRecord("claude", probe)) > 0
+		}
+	}
+	return false
 }
 
 func newBoundedChatRecord(ctx context.Context, engine string, object map[string]any) (*boundedChatRecord, error) {
@@ -864,21 +1070,26 @@ func newBoundedChatRecord(ctx context.Context, engine string, object map[string]
 	if id == "" {
 		id = str(message["id"])
 	}
-	r := &boundedChatRecord{role: str(object["type"]), raw: blocks,
+	role := str(object["type"])
+	r := &boundedChatRecord{role: role, raw: blocks,
 		toolKey: claudeToolKey(object),
 		shared:  providers.ChatItem{ID: id, At: str(object["timestamp"]), Cwd: str(object["cwd"])}}
-	// Reuse the provider's envelope filters without expanding shared fields.
-	probe := maps.Clone(object)
-	probe["uuid"], probe["timestamp"], probe["cwd"] = "", "", ""
-	probe["message"] = map[string]any{"content": "bounded envelope probe"}
-	if len(providers.ChatRecord("claude", probe)) == 0 {
+	if !boundedClaudeEnvelopeWanted(role, object) {
 		return &boundedChatRecord{}, ctx.Err()
 	}
 	// Only an unsplit tool_result owns the record's dispatch or edit receipt.
-	// Reuse the decoded envelope without copying it into each projected block.
+	// Keep just the envelope fields the provider reads, without retaining the
+	// shared identity fields or cloning unrelated envelope values.
 	if len(blocks) == 1 && obj(blocks[0])["type"] == "tool_result" {
-		probe["message"] = message
-		r.record = probe
+		record := make(map[string]any, len(boundedClaudeEnvelopeKeys)+2)
+		record["type"] = role
+		for _, key := range boundedClaudeEnvelopeKeys {
+			if value, ok := object[key]; ok {
+				record[key] = value
+			}
+		}
+		record["message"] = message
+		r.record = record
 	}
 	for i, raw := range blocks {
 		if err := ctx.Err(); err != nil {

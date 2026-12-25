@@ -646,7 +646,7 @@ export function createApi(hostClient) {
   // TM-14: several paths in one request → {items: [{path, dir, size, mtime} | null]} in order
   // FT124-03: which parts of terminal lines internal/redact masks (UTF-16 ranges per line).
   redactSpans: (lines) => req('POST', '/api/redact/spans', { lines }, { quiet: true }),
-  stats: (ws, paths, terminal) => req('GET', `/api/stats?${qs({ ws, ...(terminal ? { terminal } : {}), path: paths })}`, undefined, { quiet: true, ...SLOW_READ }),
+  stats: (ws, paths, terminal, { signal = null } = {}) => req('GET', `/api/stats?${qs({ ws, ...(terminal ? { terminal } : {}), path: paths })}`, undefined, { quiet: true, signal, ...SLOW_READ }),
   gitStatus: (ws, roots, { signal = null } = {}) => req('GET', `/api/git/status?${qs({ ws, roots })}`, undefined, { quiet: true, signal, ...SLOW_READ }),
   abortPlan: (ws, root, kind) => req('GET', `/api/git/abort?${qs({ ws, root, kind })}`),
   abortGit: (ws, root, kind, backup) => req('POST', '/api/git/abort', { ws, root, kind, backup }),
@@ -835,7 +835,7 @@ export function createApi(hostClient) {
   // Passing {etag} opts into {data, etag, notModified}; no option keeps the
   // original JSON result. The caller owns the matching local representation.
   taskHistory: (ws, filters, signal) => req('GET', `/api/tasks?${qs({ ws, history: 1, ...filters })}`, undefined, { signal, quiet: true }),
-  tasks: (ws, conditional = null) => req('GET', `/api/tasks?${qs({ ws })}`, undefined, { quiet: true, conditional }), // UT-01, read-only
+  tasks: (ws, conditional = null) => req('GET', `/api/tasks?${qs({ ws })}`, undefined, { quiet: true, conditional, signal: conditional?.signal || null }), // UT-01, read-only
   stopTask: (id, expected) => req('POST', `/api/tasks/${enc(id)}/stop`, { pid: expected.pid, start: expected.start }),
   taskCapacity: () => req('GET', '/api/tasks/capacity'), // FT89-01
   taskCheckFix: (id) => req('GET', `/api/tasks/${enc(id)}/check-fix`), // FT115-02
@@ -869,7 +869,7 @@ export function createApi(hostClient) {
   taskMutation: (id) => req('GET', `/api/tasks/${enc(id)}/mutation`),
   startTaskMutation: (id, command, commit) => req('POST', `/api/tasks/${enc(id)}/mutation`, { command, commit }),
   // v1.22 #8: terminals a dead ptyd left open.
-  restoreList: (ws) => req('GET', `/api/restore?${qs({ ws })}`, undefined, { quiet: true, ...SLOW_READ }),
+  restoreList: (ws, signal = null) => req('GET', `/api/restore?${qs({ ws })}`, undefined, { quiet: true, ...SLOW_READ, signal }),
   restoreRun: (body) => pageLaunch('/api/restore', body),
   restoreDismiss: (body) => req('POST', '/api/restore', body),
   // UD-02: Agents ended by a ptyd restart or upgrade, reopened in their own run.

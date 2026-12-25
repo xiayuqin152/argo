@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -49,7 +50,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 			fail(w, invalid("仅聊天接口支持 identity=1"))
 			return
 		}
-		origin, path, lc, cleared, err := s.chatOriginWithLifecycle(r.PathValue("id"), query.Get("session"))
+		origin, path, lc, cleared, err := s.chatOriginWithLifecycleContext(r.Context(), r.PathValue("id"), query.Get("session"))
 		if err != nil {
 			fail(w, err)
 			return
@@ -89,7 +90,7 @@ func (s *Server) readTerminalChat(w http.ResponseWriter, r *http.Request, naviga
 		return
 	}
 	expected := query.Get("session")
-	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfoContext(r.Context(), r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -273,7 +274,7 @@ func (s *Server) readBoundedTerminalChat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	expected := query.Get("session")
-	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfo(r.PathValue("id"), expected)
+	origin, path, lc, liveEngine, runID, cleared, mi, err := s.chatSourceInfoContext(r.Context(), r.PathValue("id"), expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -382,6 +383,10 @@ var (
 	chatReadUserTurns         = sessions.ReadChatUserTurns
 )
 
+// defaultChatLiveUnmanagedIdentity lets the context-aware path keep the
+// package's test hook: tests replace chatLiveUnmanagedIdentity directly.
+var defaultChatLiveUnmanagedIdentity = chatLiveUnmanagedIdentity
+
 type chatLifecycle struct {
 	Alive          bool
 	Exited         bool
@@ -463,11 +468,24 @@ func releasedChatLaunch(ea *agentMeta, shellCode *int) (model.Manifest, chatLife
 }
 
 func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycle {
+	lc, _ := s.chatLifecycleOfContext(context.Background(), info, liveEngine)
+	return lc
+}
+
+func (s *Server) chatLifecycleOfContext(ctx context.Context, info ptyd.Info, liveEngine string) (chatLifecycle, error) {
+	if err := ctx.Err(); err != nil {
+		return chatLifecycle{}, err
+	}
 	if a := agentOf(info); a != nil {
 		var rt model.Runtime
 		current := store.Read(a.Run, "runtime.json", &rt) == nil
 		if current && s != nil && s.agents != nil {
-			if m, err := s.agents.manifest(a.Run); err == nil {
+			m, err := s.agents.manifestContext(ctx, a.Run)
+			if err != nil {
+				if ctx.Err() != nil {
+					return chatLifecycle{}, err
+				}
+			} else {
 				current = sameChatLaunch(rt.LaunchID, m.LaunchID)
 			}
 		}
@@ -480,30 +498,30 @@ func (s *Server) chatLifecycleOf(info ptyd.Info, liveEngine string) chatLifecycl
 				Alive:    false,
 				Exited:   true,
 				ExitCode: code,
-			}
+			}, nil
 		}
 		return chatLifecycle{
 			Alive:          true,
 			AwaitingViewer: info.AwaitingViewer,
-		}
+		}, nil
 	}
 
 	if ea := endedAgentOf(info); ea != nil {
 		if info.Alive && liveEngine != "" {
-			return chatLifecycle{Alive: true}
+			return chatLifecycle{Alive: true}, nil
 		}
 		_, lc := releasedChatLaunch(ea, info.ExitCode)
-		return lc
+		return lc, nil
 	}
 
 	if info.Alive {
-		return chatLifecycle{Alive: true}
+		return chatLifecycle{Alive: true}, nil
 	}
 	return chatLifecycle{
 		Alive:    false,
 		Exited:   true,
 		ExitCode: copyExitCode(info.ExitCode),
-	}
+	}, nil
 }
 
 func (s *Server) chatOrigin(id string) (terminalAgentIdentity, error) {
@@ -517,12 +535,19 @@ func (s *Server) chatOriginWithPath(id string) (terminalAgentIdentity, string, e
 }
 
 func (s *Server) chatOriginWithLifecycle(id, expectedSession string) (terminalAgentIdentity, string, chatLifecycle, bool, error) {
-	info, err := s.PTY.Get(id)
+	return s.chatOriginWithLifecycleContext(context.Background(), id, expectedSession)
+}
+
+func (s *Server) chatOriginWithLifecycleContext(ctx context.Context, id, expectedSession string) (terminalAgentIdentity, string, chatLifecycle, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+	}
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
 	}
 	if a := agentOf(info); a != nil {
-		m, err := s.agents.manifest(a.Run)
+		m, err := s.agents.manifestContext(ctx, a.Run)
 		if err != nil {
 			return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
 		}
@@ -531,47 +556,85 @@ func (s *Server) chatOriginWithLifecycle(id, expectedSession string) (terminalAg
 		if origin.Engine == "codex" && origin.Session != "" {
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
-		return origin, path, s.chatLifecycleOf(info, m.Profile.Engine), cleared, nil
+		lc, err := s.chatLifecycleOfContext(ctx, info, m.Profile.Engine)
+		if err != nil {
+			return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+		}
+		return origin, path, lc, cleared, nil
 	}
-	liveEngine, _, _, origin, path := chatLiveUnmanagedIdentity(s, info)
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+	}
+	liveEngine, _, _, origin, path := chatLiveUnmanagedIdentityContext(ctx, s, info)
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+	}
 	if liveEngine == "" {
-		origin, path, lc, _ := s.previousChatSource(info, expectedSession)
+		origin, path, lc, _, err := s.previousChatSourceContext(ctx, info, expectedSession)
+		if err != nil {
+			return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+		}
 		return origin, path, lc, false, nil
 	}
-	return origin, path, s.chatLifecycleOf(info, liveEngine), false, nil
+	lc, err := s.chatLifecycleOfContext(ctx, info, liveEngine)
+	if err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, false, err
+	}
+	return origin, path, lc, false, nil
 }
 
 // Read-only history when no CLI is in the foreground. An interactive
 // shell can outlive its manual CLI. Only show that CLI as exited once
 // its recorded process has gone, and never use this fallback for input.
 func (s *Server) previousChatSource(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, run string) {
+	origin, path, lc, run, _ = s.previousChatSourceContext(context.Background(), info, expectedSession)
+	return origin, path, lc, run
+}
+
+func (s *Server) previousChatSourceContext(ctx context.Context, info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, run string, err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	// Attaching a managed CLI retires prior manual observations. A subsequent
 	// manual CLI owns the shell's history, including during a foreground gap.
 	ea := endedAgentOf(info)
 	// A live, unbound shell has no current model or source. A reader
 	// following its last session explicitly can still finish the history.
 	if info.Alive && ea == nil && expectedSession == "" {
-		return origin, "", chatLifecycle{Alive: true}, ""
+		return origin, "", chatLifecycle{Alive: true}, "", nil
 	}
 	if ms, ok := s.lastManualSession(info.ID); ok && ms.follows(ea) {
 		info.EndedAgent = nil // never inherit the earlier managed exit code
-		lc = s.chatLifecycleOf(info, "")
+		lc, err = s.chatLifecycleOfContext(ctx, info, "")
+		if err != nil {
+			return
+		}
 		if info.Alive {
 			if providers.ProcessStart(ms.PID) == ms.ProcessStart {
 				return
 			}
 			lc = chatLifecycle{Exited: true, Released: true}
 		}
-		return ms.Identity(), ms.Transcript, lc, ""
+		return ms.Identity(), ms.Transcript, lc, "", nil
 	}
 	if ea == nil {
-		lc = s.chatLifecycleOf(info, "")
+		lc, err = s.chatLifecycleOfContext(ctx, info, "")
 		return
 	}
 	// Pin this launch while reading its final binding. Never run live
 	// process discovery or rebind a released CLI from its old shell.
-	defer s.agents.lockRun(ea.Run)()
+	unlock, err := s.agents.lockRunContext(ctx, ea.Run)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	m, lc := releasedChatLaunch(ea, info.ExitCode)
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	if m.ID != "" {
 		run = m.ID
 		b := providers.BindExplicit(m)
@@ -585,6 +648,21 @@ func (s *Server) previousChatSource(info ptyd.Info, expectedSession string) (ori
 // binding after live validation can bring back a rejected or replaced file.
 func managedChatSource(m model.Manifest) (terminalAgentIdentity, string) {
 	origin, b := managedBinding(m)
+	return origin, managedChatTranscriptPath(m, b)
+}
+
+// managedReadChatSource serves high-frequency read-only sidecars (user-turns,
+// embedded images) using the short-TTL Codex binding cache, falling back to a
+// live probe when the caller's expected session differs from the cached one.
+func managedReadChatSource(m model.Manifest, expectedSession string) (terminalAgentIdentity, string) {
+	if m.Profile.Engine != "codex" {
+		return managedChatSource(m)
+	}
+	b := providers.CachedLiveCodexBinding(m)
+	if expectedSession != "" && b.SessionID != expectedSession {
+		b = providers.LiveCodexBinding(m)
+	}
+	origin := terminalAgentIdentity{Run: m.ID, Engine: m.Profile.Engine, Session: b.SessionID}
 	return origin, managedChatTranscriptPath(m, b)
 }
 
@@ -635,24 +713,63 @@ func isActiveCodexTranscript(home, path string) bool {
 }
 
 func (s *Server) chatSource(id, expectedSession string) (terminalAgentIdentity, string, error) {
-	origin, path, _, _, _, _, _, err := s.chatSourceInfo(id, expectedSession)
+	return s.chatSourceContext(context.Background(), id, expectedSession)
+}
+
+func (s *Server) chatSourceContext(ctx context.Context, id, expectedSession string) (terminalAgentIdentity, string, error) {
+	origin, path, _, _, _, _, _, err := s.chatSourceInfoContext(ctx, id, expectedSession)
+	return origin, path, err
+}
+
+func (s *Server) chatReadSidecarSourceContext(ctx context.Context, id, expectedSession string) (terminalAgentIdentity, string, error) {
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", err
+	}
+	info, err := s.PTY.GetContext(ctx, id)
+	if err != nil {
+		return terminalAgentIdentity{}, "", err
+	}
+	if a := agentOf(info); a != nil {
+		m, err := s.agents.manifestContext(ctx, a.Run)
+		if err != nil {
+			return terminalAgentIdentity{}, "", err
+		}
+		origin, path := managedReadChatSource(m, expectedSession)
+		return origin, path, nil
+	}
+	origin, path, _, _, _, _, _, err := s.chatSourceFromTerminalContext(ctx, info, expectedSession)
 	return origin, path, err
 }
 
 func (s *Server) chatSourceInfo(id, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
-	info, err := s.PTY.Get(id)
+	return s.chatSourceInfoContext(context.Background(), id, expectedSession)
+}
+
+func (s *Server) chatSourceInfoContext(ctx context.Context, id, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
+	if err = ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
+	info, err := s.PTY.GetContext(ctx, id)
 	if err != nil {
 		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
 	}
-	return s.chatSourceFromTerminal(info, expectedSession)
+	return s.chatSourceFromTerminalContext(ctx, info, expectedSession)
 }
 
 func (s *Server) chatSourceFromTerminal(info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
+	return s.chatSourceFromTerminalContext(context.Background(), info, expectedSession)
+}
+
+func (s *Server) chatSourceFromTerminalContext(ctx context.Context, info ptyd.Info, expectedSession string) (origin terminalAgentIdentity, path string, lc chatLifecycle, liveEngine string, runID string, cleared bool, mi chatModelInfo, err error) {
+	if err = ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
 	if a := agentOf(info); a != nil {
 		runID = a.Run
-		m, err := s.agents.manifest(a.Run)
+		m, err := s.agents.manifestContext(ctx, a.Run)
 		if err != nil {
-			return origin, "", s.chatLifecycleOf(info, ""), "", runID, false, chatModelInfo{}, err
+			lc, _ = s.chatLifecycleOfContext(ctx, info, "")
+			return origin, "", lc, "", runID, false, chatModelInfo{}, err
 		}
 		liveEngine = m.Profile.Engine
 		origin, path = managedChatSource(m)
@@ -660,27 +777,64 @@ func (s *Server) chatSourceFromTerminal(info ptyd.Info, expectedSession string) 
 			cleared = s.codexSessionCleared(a.Run, origin.Session, m.LaunchID)
 		}
 		mi = managedChatModelInfo(m, m.CWD)
-		return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, cleared, mi, nil
+		lc, err = s.chatLifecycleOfContext(ctx, info, liveEngine)
+		if err != nil {
+			return terminalAgentIdentity{}, "", chatLifecycle{}, "", runID, false, chatModelInfo{}, err
+		}
+		return origin, path, lc, liveEngine, runID, cleared, mi, nil
 	}
-	origin, path, liveEngine = s.unmanagedChatSource(info, expectedSession)
+	if err = ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
+	origin, path, liveEngine, err = s.unmanagedChatSourceContext(ctx, info, expectedSession)
+	if err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
 	if liveEngine == "" {
-		origin, path, lc, runID = s.previousChatSource(info, expectedSession)
+		origin, path, lc, runID, err = s.previousChatSourceContext(ctx, info, expectedSession)
+		if err != nil {
+			return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+		}
 		if runID != "" {
+			if err = ctx.Err(); err != nil {
+				return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+			}
 			if m, merr := store.ManifestReadOnly(runID); merr == nil {
 				mi = managedChatModelInfo(m, m.CWD)
 			}
 		}
 		return origin, path, lc, "", runID, false, mi, nil
 	}
+	if err = ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
 	mi = s.unmanagedTerminalChatModelInfo(info, liveEngine, path)
-	return origin, path, s.chatLifecycleOf(info, liveEngine), liveEngine, runID, false, mi, nil
+	if err = ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", "", false, chatModelInfo{}, err
+	}
+	lc, err = s.chatLifecycleOfContext(ctx, info, liveEngine)
+	if err != nil {
+		return terminalAgentIdentity{}, "", chatLifecycle{}, "", runID, false, chatModelInfo{}, err
+	}
+	return origin, path, lc, liveEngine, runID, false, mi, nil
 }
 
 func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (terminalAgentIdentity, string, string) {
+	origin, path, engine, _ := s.unmanagedChatSourceContext(context.Background(), info, expectedSession)
+	return origin, path, engine
+}
+
+func (s *Server) unmanagedChatSourceContext(ctx context.Context, info ptyd.Info, expectedSession string) (terminalAgentIdentity, string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", "", err
+	}
 	if !info.Alive || info.PID <= 0 {
-		return terminalAgentIdentity{}, "", ""
+		return terminalAgentIdentity{}, "", "", nil
 	}
 	procs := s.terminalObservations.foreground(info, chatForegroundProcesses)
+	if err := ctx.Err(); err != nil {
+		return terminalAgentIdentity{}, "", "", err
+	}
 	engine, _ := providers.UnmanagedProcessEngine(procs)
 	var origin terminalAgentIdentity
 	var path string
@@ -693,13 +847,19 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 				break
 			}
 		}
-		if ms, ok := s.manualSessionProbe(info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
-			return chatBindManualSession(s, context.Background(), engine, procs, info.ID)
+		if err := ctx.Err(); err != nil {
+			return terminalAgentIdentity{}, "", "", err
+		}
+		if ms, ok := s.manualSessionProbeContext(ctx, info, engine, ownerPID, ownerStart, func() (providers.ManualSession, bool, bool) {
+			return chatBindManualSession(s, ctx, engine, procs, info.ID)
 		}); ok {
 			path = ms.Transcript
 			if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
 				origin = ms.Identity()
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return terminalAgentIdentity{}, "", "", err
 		}
 	}
 	needLive := !origin.Valid() || path == "" || (expectedSession != "" && expectedSession != origin.Session)
@@ -709,16 +869,51 @@ func (s *Server) unmanagedChatSource(info ptyd.Info, expectedSession string) (te
 		}
 	}
 	if needLive {
+		if err := ctx.Err(); err != nil {
+			return terminalAgentIdentity{}, "", "", err
+		}
 		refreshStart := time.Now()
-		liveEngine, _, _, liveOrigin, livePath := chatLiveUnmanagedIdentity(s, info)
+		liveEngine, _, _, liveOrigin, livePath := chatLiveUnmanagedIdentityContext(ctx, s, info)
+		if err := ctx.Err(); err != nil {
+			return terminalAgentIdentity{}, "", "", err
+		}
 		if liveOrigin != origin || livePath != path {
 			if !liveOrigin.Valid() {
 				s.terminalObservations.clearManualSession(info.ID, refreshStart)
 			}
 		}
-		return liveOrigin, livePath, liveEngine
+		return liveOrigin, livePath, liveEngine, nil
 	}
-	return origin, path, engine
+	return origin, path, engine, nil
+}
+
+// chatLiveUnmanagedIdentityContext runs the live unmanaged identity probe with
+// the caller's context, while honoring tests that replace chatLiveUnmanagedIdentity.
+func chatLiveUnmanagedIdentityContext(ctx context.Context, s *Server, info ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
+	if chatLiveUnmanagedIdentity != nil &&
+		reflect.ValueOf(chatLiveUnmanagedIdentity).Pointer() != reflect.ValueOf(defaultChatLiveUnmanagedIdentity).Pointer() {
+		return chatLiveUnmanagedIdentity(s, info)
+	}
+	return s.unmanagedIdentityContext(ctx, info)
+}
+
+// unmanagedIdentityContext resolves the live unmanaged identity with ctx so
+// queued ptyd observation and manual-session probes stop on cancellation.
+func (s *Server) unmanagedIdentityContext(ctx context.Context, info ptyd.Info) (engine, process, name string, identity terminalAgentIdentity, transcript string) {
+	if ctx.Err() != nil {
+		return "", "", "", terminalAgentIdentity{}, ""
+	}
+	engine, process, name, ms, ok := s.bindUnmanagedSessionContext(ctx, info, true)
+	if ctx.Err() != nil {
+		return "", "", "", terminalAgentIdentity{}, ""
+	}
+	if ok {
+		transcript = ms.Transcript
+		if ms.ProcessStart != "" && providers.ProcessStart(ms.PID) == ms.ProcessStart {
+			identity = ms.Identity()
+		}
+	}
+	return engine, process, name, identity, transcript
 }
 
 // verifyChatTarget runs under the existing submit lock before each PTY write.
@@ -742,8 +937,10 @@ func (s *Server) verifyChatTargetContext(ctx context.Context, id string, expecte
 		if expected.Matches(managedOrigin(m)) {
 			return nil
 		}
-	} else if _, _, _, origin, _ := chatLiveUnmanagedIdentity(s, info); origin.Valid() && expected.Matches(origin) {
+	} else if _, _, _, origin, _ := chatLiveUnmanagedIdentityContext(ctx, s, info); origin.Valid() && expected.Matches(origin) {
 		return nil
+	} else if err := ctx.Err(); err != nil {
+		return err
 	}
 	return errWakeOrigin
 }
@@ -1085,7 +1282,7 @@ func waitChatStamps(ctx context.Context, stamps ...fileStamp) error {
 func (s *Server) terminalUserTurns(w http.ResponseWriter, r *http.Request) {
 	expected := r.URL.Query().Get("session")
 	id := r.PathValue("id")
-	origin, path, err := s.chatSource(id, expected)
+	origin, path, err := s.chatReadSidecarSourceContext(r.Context(), id, expected)
 	if err != nil {
 		fail(w, err)
 		return
@@ -1289,7 +1486,7 @@ func (s *Server) terminalChatImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	origin, transcriptPath, err := s.chatSource(r.PathValue("id"), query.Get("session"))
+	origin, transcriptPath, err := s.chatReadSidecarSourceContext(r.Context(), r.PathValue("id"), query.Get("session"))
 	if err != nil {
 		fail(w, err)
 		return

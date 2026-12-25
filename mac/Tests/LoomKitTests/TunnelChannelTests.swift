@@ -65,7 +65,7 @@ final class TunnelChannelTests: XCTestCase {
         }
         defer { gateway.cancel() }
         let gatewayPort = try XCTUnwrap(gateway.port)
-        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { op, stream, port, done in
+        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { op, stream, port, _, done in
             XCTAssertEqual(op, .attach)
             XCTAssertEqual(stream, "s1")
             XCTAssertNil(port)
@@ -80,6 +80,7 @@ final class TunnelChannelTests: XCTestCase {
                 }
             }
             remote.start(queue: self.queue)
+            return nil
         }, refuse: { stream, _ in XCTAssertEqual(stream, "s2"); refused.fulfill() })
         defer { queue.sync { channels.closeAll() } }
         let spec = try spec(XCTUnwrap(target.port).rawValue)
@@ -116,7 +117,7 @@ final class TunnelChannelTests: XCTestCase {
         }
         defer { gateway.cancel() }
         var attach: ((Result<OpenedStream, GatewayError>) -> Void)?
-        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { _, _, _, done in attach = done; pending.fulfill() },
+        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { _, _, _, _, done in attach = done; pending.fulfill(); return nil },
                                       refuse: { _, reason in XCTFail(reason) })
         defer { queue.sync { channels.closeAll() } }
         let spec = try spec(XCTUnwrap(target.port).rawValue)
@@ -151,11 +152,12 @@ final class TunnelChannelTests: XCTestCase {
         let ready = expectation(description: "forward listener ready")
         let pending = expectation(description: "gateway connect requested")
         let closed = expectation(description: "pending forward closed")
-        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { op, stream, targetPort, _ in
+        let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(), open: { op, stream, targetPort, _, _ in
             XCTAssertEqual(op, .connect)
             XCTAssertEqual(stream, "127.0.0.1")
             XCTAssertEqual(targetPort, port)
             pending.fulfill()
+            return nil
         }, refuse: { _, reason in XCTFail(reason) })
         defer { queue.sync { channels.closeAll() } }
         queue.async {
@@ -194,8 +196,9 @@ final class TunnelChannelTests: XCTestCase {
         let idempotentReady = expectation(description: "idempotent open succeeds")
         let flowConnected = expectation(description: "active flow connected")
         var flowClosed = false
-        let channels = TunnelChannels(queue: queue, host: hostID, hostName: "test", ports: ports, open: { _, _, _, _ in
+        let channels = TunnelChannels(queue: queue, host: hostID, hostName: "test", ports: ports, open: { _, _, _, _, _ in
             flowConnected.fulfill()
+            return nil
         }, refuse: { _, reason in XCTFail(reason) })
         defer { queue.sync { channels.closeAll() } }
 
@@ -247,7 +250,7 @@ final class TunnelChannelTests: XCTestCase {
         ]]).get()
         let spec = try MacCapChannelSpec(request)
         let channels = TunnelChannels(queue: queue, host: UUID(), hostName: "test", ports: ArgoLocalPorts(),
-                                      open: { _, _, _, _ in }, refuse: { _, _ in })
+                                      open: { _, _, _, _, _ in return nil }, refuse: { _, _ in })
         defer { queue.sync { channels.closeAll() } }
 
         // Open once and close so ChannelListenerRetry enters the EADDRINUSE retry window on reopen.
@@ -332,7 +335,7 @@ final class TunnelChannelTests: XCTestCase {
         let hostA = UUID(), hostB = UUID()
         XCTAssertTrue(ports.claim(41001, .init(host: hostB, hostName: "other", service: "页面隧道")))
         let channels = TunnelChannels(queue: queue, host: hostA, hostName: "dev", ports: ports,
-                                      open: { _, _, _, done in done(.failure(.protocolError("unused"))) },
+                                      open: { _, _, _, _, done in done(.failure(.protocolError("unused"))); return nil },
                                       refuse: { _, _ in })
         let refusedSpec = try MacCapChannelSpec(MacCapRequest.parse([
             "id": 1, "op": "channel.open",

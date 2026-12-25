@@ -57,12 +57,13 @@ type TreeSnapshot struct {
 }
 
 // PIDs returns every process id observed in the snapshot. ok is false when
-// the snapshot could not be taken.
+// the snapshot could not be taken. The returned slice is a copy so callers
+// sharing a coalesced snapshot cannot mutate its internals.
 func (s TreeSnapshot) PIDs() ([]int, bool) {
 	if !s.ok {
 		return nil, false
 	}
-	return s.pids, true
+	return append([]int(nil), s.pids...), true
 }
 
 // Tree returns pid and every descendant present in the snapshot.

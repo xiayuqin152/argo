@@ -56,7 +56,8 @@ type chatModelsResponse struct {
 // network calls, zero CLI subprocess execution, zero secret keys, and zero
 // local filesystem paths are ever returned.
 func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
-	info, err := s.PTY.Get(r.PathValue("id"))
+	ctx := r.Context()
+	info, err := s.PTY.GetContext(ctx, r.PathValue("id"))
 	if err != nil {
 		fail(w, err)
 		return
@@ -94,7 +95,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 
 	if a := agentOf(info); a != nil {
 		managed = true
-		m, err := s.agents.manifest(a.Run)
+		m, err := s.agents.manifestContext(ctx, a.Run)
 		if err != nil {
 			agentFail(w, err)
 			return
@@ -121,16 +122,28 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if engine == "claude" && info.Alive && info.PID > 0 {
+			if err := ctx.Err(); err != nil {
+				fail(w, err)
+				return
+			}
 			fgProcs = providers.ForegroundProcesses(info.PID)
+			if err := ctx.Err(); err != nil {
+				fail(w, err)
+				return
+			}
 		}
-		if s.agents.ensureLoadedBy(a.Run, time.Now().Add(200*time.Millisecond)) {
-			if v, _, verr := s.agents.teamWithInfo(a.Run, info.ID, &info, 0, false); verr == nil {
+		if s.agents.ensureLoadedByContext(ctx, a.Run, time.Now().Add(200*time.Millisecond)) {
+			if v, _, verr := s.agents.teamWithInfoContext(ctx, a.Run, info.ID, &info, 0, false); verr == nil {
 				observed = v.Usage.Model
 				effort = v.Effort
 				if v.CWD != "" {
 					cwd = v.CWD
 				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			fail(w, err)
+			return
 		}
 		resumable := restore.Resumable
 		if s.AgentResumable != nil {
@@ -139,6 +152,10 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		isResumable = resumable(m)
 		canSwitchInPlace = engine == "claude" && info.Alive
 		if engine == "codex" {
+			if err := ctx.Err(); err != nil {
+				fail(w, err)
+				return
+			}
 			canRestartFresh = !isResumable && providers.BindExplicit(m).SessionID == "" && providers.LiveCodexThread(m) == ""
 		}
 	} else {
@@ -146,9 +163,21 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, empty(false))
 			return
 		}
+		if err := ctx.Err(); err != nil {
+			fail(w, err)
+			return
+		}
 		procs := providers.ForegroundProcesses(info.PID)
+		if err := ctx.Err(); err != nil {
+			fail(w, err)
+			return
+		}
 		fgProcs = procs
-		u, proven := s.unmanagedRead(info, procs)
+		u, proven := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{wantUsage: true}, nil)
+		if err := ctx.Err(); err != nil {
+			fail(w, err)
+			return
+		}
 		if u == nil || (u.Engine != "claude" && u.Engine != "codex") {
 			writeJSON(w, http.StatusOK, empty(false))
 			return

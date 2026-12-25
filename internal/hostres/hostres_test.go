@@ -48,6 +48,7 @@ func fixedModule(t *testing.T) (*Module, string) {
 	proc := fakeProc(t)
 	m := New(Options{
 		Proc:     proc,
+		Cgroup:   t.TempDir(),
 		DiskPath: t.TempDir(),
 		LoomdPID: 100,
 		PTYD:     func() int { return 200 },
@@ -181,7 +182,7 @@ func TestHandler(t *testing.T) {
 
 func TestIndexObjectIsOmittedWithoutProvider(t *testing.T) {
 	proc := fakeProc(t)
-	m := New(Options{Proc: proc, DiskPath: t.TempDir(), LoomdPID: 100})
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100})
 	rr := httptest.NewRecorder()
 	mux := http.NewServeMux()
 	m.Register(mux)
@@ -230,7 +231,7 @@ func TestPercentRounding(t *testing.T) {
 // The page divides the load by this count (「负载 26/64」), so a module built
 // without a hook must report the CPUs Go may schedule on, never 0.
 func TestLoadReportsUsableCPUs(t *testing.T) {
-	m := New(Options{Proc: fakeProc(t), DiskPath: t.TempDir(), LoomdPID: 100})
+	m := New(Options{Proc: fakeProc(t), Cgroup: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100})
 	s, err := m.Snapshot()
 	if err != nil {
 		t.Fatal(err)

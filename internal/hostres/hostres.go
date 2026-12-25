@@ -25,9 +25,13 @@ import (
 	"loom/internal/binname"
 )
 
+// defaultCgroupRoot is the Linux cgroup mount root; Darwin ignores it.
+const defaultCgroupRoot = "/sys/fs/cgroup"
+
 // Options configure a Module. Zero values select platform defaults.
 type Options struct {
 	Proc     string // Linux procfs root; ignored on Darwin
+	Cgroup   string // Linux cgroup mount root; ignored on Darwin
 	DiskPath string // the one disk looked at when DiskUses is nil; / when empty
 	// DiskUses lists the paths Argo writes to (FT47-01: state dir, temp dir,
 	// project roots); each request stats them. nil: DiskPath only.
@@ -210,6 +214,9 @@ func New(o Options) *Module {
 	if o.Proc == "" {
 		o.Proc = "/proc"
 	}
+	if o.Cgroup == "" {
+		o.Cgroup = defaultCgroupRoot
+	}
 	if o.DiskPath == "" {
 		o.DiskPath = "/"
 	}
@@ -281,7 +288,7 @@ func (m *Module) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	mem, err := readMemory(m.o.Proc)
+	mem, err := m.memory()
 	if err != nil {
 		return Snapshot{}, err
 	}

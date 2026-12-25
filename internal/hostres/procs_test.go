@@ -103,7 +103,7 @@ func procModule(t *testing.T, lazy bool) (*Module, string, *clock) {
 	proc := t.TempDir()
 	lazyProc[proc] = lazy
 	clk := &clock{t: time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)}
-	m := New(Options{Proc: proc, Sys: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100,
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100,
 		PTYD: func() int { return 200 },
 		Now:  clk.now, CPUs: func() int { return 8 }, Hostname: func() (string, error) { return "devbox", nil }})
 	return m, proc, clk

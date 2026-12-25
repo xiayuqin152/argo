@@ -95,13 +95,19 @@ type counters struct {
 	cpuTotal, cpuIdle uint64 // clock ticks; idle excludes iowait
 	cpuIOWait         uint64
 	hasCPU, hasIOWait bool
-	netIn, netOut     uint64 // bytes
-	hasNet            bool
-	diskRead          uint64 // bytes
-	diskWrite         uint64
-	diskReads         uint64 // completed operations
-	diskWrites        uint64
-	hasDisk           bool
+	// Container CPU quota sample: cumulative usage of the tightest constrained
+	// cgroup layer, the wall sample time and its quota in cores. Zero values
+	// mean no container quota is active and rates come from /proc/stat.
+	cgroupCPUUsageNS uint64
+	cgroupSampleAt   time.Time
+	cgroupQuotaCores float64
+	netIn, netOut    uint64 // bytes
+	hasNet           bool
+	diskRead         uint64 // bytes
+	diskWrite        uint64
+	diskReads        uint64 // completed operations
+	diskWrites       uint64
+	hasDisk          bool
 }
 
 // ring keeps the newest len(buf) points in arrival order.
@@ -150,7 +156,7 @@ func (m *Module) sampleAtWithDisks(now time.Time, base *counters) (Point, counte
 		return Point{}, counters{}, nil, nil, err
 	}
 	load.CPUs = m.o.CPUs()
-	mem, err := readMemory(m.o.Proc)
+	mem, err := m.memory()
 	if err != nil {
 		return Point{}, counters{}, nil, nil, err
 	}
@@ -164,6 +170,9 @@ func (m *Module) sampleAtWithDisks(now time.Time, base *counters) (Point, counte
 		return Point{}, counters{}, nil, nil, err
 	}
 	c.at = now
+	if c.cgroupQuotaCores > 0 {
+		c.cgroupSampleAt = now
+	}
 	p := Point{
 		At: now.UTC(), Load: load,
 		MemUsed: mem.UsedBytes, MemTotal: mem.TotalBytes, MemPercent: mem.UsedPercent,
@@ -190,7 +199,11 @@ func fillRates(p *Point, a, b counters) {
 		return
 	}
 	p.SpanSec = round(span, 1)
-	if a.hasCPU && b.hasCPU && b.cpuTotal > a.cpuTotal && b.cpuIdle >= a.cpuIdle && b.cpuIOWait >= a.cpuIOWait {
+	if busy, ok := cgroupCPUPercent(a, b); ok {
+		p.CPU = ptr(round(clamp(busy), 1))
+		// Container CPU counters have no iowait breakdown; keep it nil rather
+		// than reporting the host's iowait against a constrained quota.
+	} else if a.hasCPU && b.hasCPU && b.cpuTotal > a.cpuTotal && b.cpuIdle >= a.cpuIdle && b.cpuIOWait >= a.cpuIOWait {
 		total := float64(b.cpuTotal - a.cpuTotal)
 		idle := float64(b.cpuIdle - a.cpuIdle)
 		wait := float64(b.cpuIOWait - a.cpuIOWait)
@@ -213,6 +226,33 @@ func fillRates(p *Point, a, b counters) {
 		p.DiskRead, p.DiskWrite = perSec(a.diskRead, b.diskRead), perSec(a.diskWrite, b.diskWrite)
 		p.DiskReadOps, p.DiskWriteOps = perSec(a.diskReads, b.diskReads), perSec(a.diskWrites, b.diskWrites)
 	}
+}
+
+// cgroupCPUPercent computes container CPU busy percent from two cgroup quota
+// samples: delta usage divided by the quota capacity over the sampled wall
+// span, clamped to [0, 100]. ok is false when either reading has no valid
+// quota sample, usage went backwards, or the sample times do not advance, so
+// callers fall back to /proc/stat.
+func cgroupCPUPercent(a, b counters) (float64, bool) {
+	if a.cgroupQuotaCores <= 0 || b.cgroupQuotaCores <= 0 {
+		return 0, false
+	}
+	if a.cgroupSampleAt.IsZero() || b.cgroupSampleAt.IsZero() {
+		return 0, false
+	}
+	if b.cgroupCPUUsageNS < a.cgroupCPUUsageNS {
+		return 0, false
+	}
+	wall := b.cgroupSampleAt.Sub(a.cgroupSampleAt)
+	if wall <= 0 {
+		return 0, false
+	}
+	capacity := wall.Seconds() * float64(time.Second) * b.cgroupQuotaCores
+	if capacity <= 0 {
+		return 0, false
+	}
+	busy := float64(b.cgroupCPUUsageNS-a.cgroupCPUUsageNS) / capacity * 100
+	return clamp(busy), true
 }
 
 func ptr(v float64) *float64 { return &v }

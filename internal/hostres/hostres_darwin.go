@@ -197,6 +197,11 @@ func readMemory(_ string) (Memory, error) {
 	return Memory{TotalBytes: total, UsedBytes: used, AvailableBytes: available, UsedPercent: percent(used, total)}, nil
 }
 
+// readMemoryFor ignores the Linux cgroup root on Darwin.
+func readMemoryFor(proc, _ string) (Memory, error) { return readMemory(proc) }
+
+func (m *Module) memory() (Memory, error) { return readMemory(m.o.Proc) }
+
 func darwinSysctlUint(name string) (uint64, error) {
 	b, err := unix.SysctlRaw(name)
 	if err != nil {
@@ -331,6 +336,9 @@ func readCPUCounters(_ string) (counters, error) {
 	}
 	return counters{cpuTotal: user + system + idle + nice, cpuIdle: idle, hasCPU: true}, nil
 }
+
+// readCPUCountersFor ignores the Linux cgroup root on Darwin.
+func readCPUCountersFor(proc, _ string) (counters, error) { return readCPUCounters(proc) }
 
 func readCPULoadInfo() (user, system, idle, nice uint64, err error) {
 	if libSystemErr != nil {

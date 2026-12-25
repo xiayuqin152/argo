@@ -732,11 +732,16 @@ async function switchWorkspace(id, ctx = null, { focus = false, auto = false, pa
   // this request waits for a free connection (a whole round trip) and focus,
   // which follows the list, waits with it. It is the switch's critical path.
   let terminalsLoading = null;
-  if (id) terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched: prefetched || bootPrefetched, savePrefetched: !bootPrefetched || !!prefetched, provisional });
+  let t0Gate = null;
+  if (id) {
+    terminalsLoading = loadWorkspaceTerminals(id, my, { resetCycle: true, revisit: !linkUnknown(), prefetched: prefetched || bootPrefetched, savePrefetched: !bootPrefetched || !!prefetched, provisional });
+    t0Gate = Promise.resolve(terminalsLoading).catch(() => {});
+    app.terminalsLoadingPromise = t0Gate;
+  }
   const revisit = term.workspaceSettling();
   listRead = id ? { id, done: terminalsLoading } : null;
   bus.emit('workspace');
-  if (!id) { showNoWorkspace(); return; }
+  if (!id) { app.terminalsLoadingPromise = null; showNoWorkspace(); return; }
   connectUiEvents(id, uiHooks);
   const ws = app.ws;
   const want = app.ui.ctx;
@@ -748,7 +753,8 @@ async function switchWorkspace(id, ctx = null, { focus = false, auto = false, pa
   else { app.ui.ctx = null; term.showContext(null); sidebar.render(); }
   // A revisit's panes are live: the keyboard goes there now, not after the read.
   if (revisit && focus) focusHere();
-  await terminalsLoading;
+  try { await terminalsLoading; }
+  finally { if (app.terminalsLoadingPromise === t0Gate) app.terminalsLoadingPromise = null; }
   if (focus && !revisit && intent() && my === wsSeq && app.wsId === id) focusHere();
 }
 // Same-workspace switch: reuse live terminals.

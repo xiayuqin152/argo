@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +22,12 @@ import (
 	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 	"loom/internal/perfmode"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 )
+
+// defaultAskScreen lets teamWithEvent keep the package's askScreen test hook.
+var defaultAskScreen = askScreen
 
 // Agent views are rebuilt from providers.Load at most once per Timing.LoadEvery,
 // and reused while the snapshot revision is unchanged (refreshed after
@@ -1019,7 +1024,11 @@ func (h *agentHub) teamWithManifest(run, terminal string, includeProcess bool) (
 // probes outside e.mu so concurrent readers and listings never stall on
 // ptyd's serialized observation pipe.
 func (h *agentHub) teamWithInfo(run, terminal string, info *ptyd.Info, pid int, includeProcess bool) (teamView, model.Manifest, error) {
-	return h.teamWithEvent(context.Background(), run, terminal, info, pid, includeProcess, nil)
+	return h.teamWithInfoContext(context.Background(), run, terminal, info, pid, includeProcess)
+}
+
+func (h *agentHub) teamWithInfoContext(ctx context.Context, run, terminal string, info *ptyd.Info, pid int, includeProcess bool) (teamView, model.Manifest, error) {
+	return h.teamWithEvent(ctx, run, terminal, info, pid, includeProcess, nil)
 }
 
 func (h *agentHub) teamWithEvent(ctx context.Context, run, terminal string, info *ptyd.Info, pid int, includeProcess bool, ev *agentEvent) (teamView, model.Manifest, error) {
@@ -1308,9 +1317,58 @@ retry:
 			}
 		}
 
+		// Share one read-only screen across this refresh's probes: permission,
+		// multi-question dialogs and idle prompts all read the same view.
+		var readScreenLoaded bool
+		var readScreen ptyd.Screen
+		var readScreenErr error
+		getReadScreen := func() (ptyd.Screen, error) {
+			if !readScreenLoaded {
+				readScreenLoaded = true
+				if err := ctx.Err(); err != nil {
+					readScreenErr = err
+				} else {
+					readScreen, readScreenErr = h.s.screenContext(ctx, terminal)
+				}
+			}
+			return readScreen, readScreenErr
+		}
+		// Dialog positions historically read askScreen (a test hook). When it
+		// is replaced, read it once for every missed ask in this refresh.
+		askScreenOverridden := reflect.ValueOf(askScreen).Pointer() != reflect.ValueOf(defaultAskScreen).Pointer()
+		var askPosLoaded bool
+		var askPosScreen ptyd.Screen
+		var askPosErr error
+		askPositionScreen := func() (ptyd.Screen, error) {
+			if !askScreenOverridden {
+				return getReadScreen()
+			}
+			if !askPosLoaded {
+				askPosLoaded = true
+				if err := ctx.Err(); err != nil {
+					askPosErr = err
+				} else {
+					askPosScreen, askPosErr = askScreen(h.s.PTY, ctx, terminal)
+				}
+			}
+			return askPosScreen, askPosErr
+		}
+		var childTree procid.TreeSnapshot
+		var childTreeTaken bool
+		hasChildStartedAfter := func(since time.Time) bool {
+			if info == nil {
+				return false
+			}
+			if !childTreeTaken {
+				childTree = procid.TakeTreeSnapshot()
+				childTreeTaken = true
+			}
+			return providers.HasChildStartedAfterInTree(info.PID, since, childTree)
+		}
+
 		var permResult *dialogCheck
 		if needPermScreen {
-			screen, serr := h.s.screenContext(ctx, terminal)
+			screen, serr := getReadScreen()
 			var outAt time.Time
 			if info != nil {
 				outAt = info.OutputAt
@@ -1326,8 +1384,13 @@ retry:
 		}
 		if len(missedAsks) > 0 && info != nil {
 			fetchedPos = make(map[string]dialogCache, len(missedAsks))
+			posScreen, posErr := askPositionScreen()
 			for _, ma := range missedAsks {
-				pos, ok := h.s.dialogPositionContext(ctx, terminal, manifest.Profile.Engine, ma.items)
+				var pos providers.DialogPosition
+				ok := false
+				if posErr == nil {
+					pos, ok = providers.QuestionOnScreen(manifest.Profile.Engine, posScreen.Lines, ma.items)
+				}
 				fetchedPos[ma.questionID] = dialogCache{
 					terminal: terminal,
 					ask:      ma.questionID,
@@ -1345,13 +1408,23 @@ retry:
 				pid:      info.PID,
 				since:    stuckSince,
 				at:       time.Now(),
-				alive:    providers.HasChildStartedAfter(info.PID, stuckSince),
+				alive:    hasChildStartedAfter(stuckSince),
 			}
 		}
 		var swResult *staleWorkflowCheck
 		if needStaleWFProbe && info != nil && info.Alive {
 			var check manualWorkflowCheck
-			if sc, serr := h.s.manualScreenContext(ctx, *info); serr == nil {
+			var sc ptyd.Screen
+			var serr error
+			if readScreenLoaded && readScreenErr == nil {
+				sc, serr = readScreen, nil
+			} else {
+				sc, serr = h.s.manualScreenContext(ctx, *info)
+				if serr == nil {
+					readScreen, readScreenErr, readScreenLoaded = sc, nil, true
+				}
+			}
+			if serr == nil {
 				check.ScreenChecked = true
 				check.ScreenBanner = providers.ComposerWorkflowBanner("claude", sc.Lines, sc.CursorY) || providers.ComposerRunning("claude", sc.Lines, sc.CursorY)
 				check.ScreenIdle = providers.ComposerIdle("claude", sc.Lines, sc.CursorX, sc.CursorY) || providers.ClaudeInputBoxEmptyWithDim(sc.Lines, sc.DimRows)
@@ -1361,7 +1434,7 @@ retry:
 				sameLaunchWF := (info.Created.IsZero() || !staleWFEarliest.Before(info.Created)) &&
 					(info.CLIStartedAt.IsZero() || !staleWFEarliest.Before(info.CLIStartedAt))
 				if !check.ScreenBanner && check.ScreenIdle && !staleWFEarliest.IsZero() && info.PID > 0 && sameLaunchWF {
-					check.HasLiveChild = providers.HasChildStartedAfter(info.PID, staleWFEarliest)
+					check.HasLiveChild = hasChildStartedAfter(staleWFEarliest)
 				}
 			}
 			swResult = &staleWorkflowCheck{
@@ -1377,10 +1450,11 @@ retry:
 		if needIdlePromptProbe {
 			clean := false
 			if info == nil || info.Alive {
-				sc, serr := h.s.screenContext(ctx, terminal)
+				sc, serr := getReadScreen()
 				if serr == nil && screenNeedsRepaint("claude", sc) && info != nil && info.Alive {
 					if fresh, ok := h.s.repaintAndRescreenContext(ctx, terminal, sc); ok {
 						sc = fresh
+						readScreen, readScreenErr = fresh, nil
 					}
 				}
 				clean = serr == nil && idlePromptScreenClean(sc)
@@ -1393,7 +1467,11 @@ retry:
 			}
 		}
 		if needOtherScreen && info != nil && otherKind != "" {
-			if sc, serr := h.s.manualScreenContext(ctx, *info); serr == nil {
+			if readScreenLoaded && readScreenErr == nil {
+				sc := readScreen
+				fetchedOtherScreen = &sc
+			} else if sc, serr := h.s.manualScreenContext(ctx, *info); serr == nil {
+				readScreen, readScreenErr, readScreenLoaded = sc, nil, true
 				fetchedOtherScreen = &sc
 			}
 		}

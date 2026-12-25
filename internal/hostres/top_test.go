@@ -50,7 +50,7 @@ func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
 	}
 	writeTopProcs(t, proc, base)
 	clk := &clock{t: time.Date(2026, 11, 6, 14, 30, 0, 0, time.UTC)}
-	m := New(Options{Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Now: clk.now, CPUs: func() int { return 4 },
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Now: clk.now, CPUs: func() int { return 4 },
 		Owners: func() (ProcOwners, error) {
 			return ProcOwners{
 				Workspaces: []OwnerWorkspace{{ID: "ws1", Name: "loom/fix-xxx", Roots: []string{repo}}},

@@ -220,7 +220,7 @@ func metricsModule(t *testing.T, keep int) (*Module, string, *clock) {
 	baseCounters().write(t, proc)
 	clk := &clock{t: time.Date(2026, 11, 6, 1, 0, 0, 0, time.UTC)}
 	m := New(Options{
-		Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
+		Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
 		Now: clk.now, CPUs: func() int { return 64 }, Keep: keep,
 		Hostname: func() (string, error) { return "devbox", nil },
 	})
@@ -438,7 +438,7 @@ func TestSubMinSpanPollsKeepAgingBaselineAndRecoverFromBackwardsClock(t *testing
 func TestNothingButTheMinutePointRunsWithoutClients(t *testing.T) {
 	proc := fakeProc(t)
 	baseCounters().write(t, proc)
-	m := New(Options{Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Interval: 20 * time.Millisecond})
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Interval: 20 * time.Millisecond})
 	m.Start()
 	m.Start() // idempotent
 	deadline := time.Now().Add(5 * time.Second)

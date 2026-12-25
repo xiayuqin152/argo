@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -320,6 +321,68 @@ func PeerDescendsFromAgentCLI(peerPID int) (string, bool) {
 	return "", false
 }
 
+const codexHomeCacheCap = 256
+
+type codexHomeResolution struct {
+	stamp    string
+	link     string
+	resolved string
+}
+
+var codexHomeCache = struct {
+	sync.Mutex
+	byPath map[string]codexHomeResolution
+}{byPath: map[string]codexHomeResolution{}}
+
+// resolvedCodexHome returns filepath.EvalSymlinks(home), reusing the resolved
+// spelling while home's own Lstat stamp, its symlink target, and the final
+// target directory's Stat stamp are all unchanged. Retargeting any link in the
+// chain changes the final target's dev/ino stamp, so it is resolved again.
+func resolvedCodexHome(home string) string {
+	if home == "" {
+		return ""
+	}
+	info, lerr := os.Lstat(home)
+	target, terr := os.Stat(home)
+	if lerr != nil || terr != nil {
+		resolved, err := filepath.EvalSymlinks(home)
+		if err != nil {
+			return ""
+		}
+		return resolved
+	}
+	link := ""
+	if info.Mode()&os.ModeSymlink != 0 {
+		var err error
+		link, err = os.Readlink(home)
+		if err != nil {
+			link = ""
+		}
+	}
+	stamp := taskFileStamp(info) + "|" + taskFileStamp(target)
+	if link != "" {
+		stamp += "|" + link
+	}
+	codexHomeCache.Lock()
+	if ent, ok := codexHomeCache.byPath[home]; ok && ent.stamp == stamp && ent.link == link {
+		resolved := ent.resolved
+		codexHomeCache.Unlock()
+		return resolved
+	}
+	codexHomeCache.Unlock()
+	resolved, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return ""
+	}
+	codexHomeCache.Lock()
+	if len(codexHomeCache.byPath) >= codexHomeCacheCap {
+		clear(codexHomeCache.byPath)
+	}
+	codexHomeCache.byPath[home] = codexHomeResolution{stamp: stamp, link: link, resolved: resolved}
+	codexHomeCache.Unlock()
+	return resolved
+}
+
 // errCodexProcessUnobservable reports that the run's recorded Codex wrapper
 // process is no longer alive (or its PID was reused), so the live thread
 // cannot be inspected. It is not evidence that the saved binding changed:
@@ -343,18 +406,25 @@ func codexRootsOfProcess(m model.Manifest, currentLaunch bool) (roots map[string
 	if !wrapperProcessAlive(runtime) {
 		return nil, false, errCodexProcessUnobservable
 	}
-	home, err := filepath.EvalSymlinks(codexHome(m))
-	if err != nil {
+	home := resolvedCodexHome(codexHome(m))
+	if home == "" {
 		return nil, false, nil
 	}
 	prefix := filepath.Join(home, "sessions") + string(filepath.Separator)
 	roots = map[string]Binding{}
 	seen := map[string]bool{}
+	seenFD := map[string]bool{}
 	for _, pid := range processTree(runtime.PID) {
 		for _, path := range processFDs(pid) {
 			if !strings.HasSuffix(path, ".jsonl") {
 				continue
 			}
+			// Parent/child processes and threads commonly share the same open
+			// rollout descriptor; drop duplicate spellings before resolving.
+			if seenFD[path] {
+				continue
+			}
+			seenFD[path] = true
 			// lsof (Darwin) can report the resolved /private/var spelling of
 			// a path whose command-line spelling went through /var. Compare
 			// the canonical spelling with the canonical Codex home.
@@ -385,26 +455,194 @@ func codexRootsOfProcess(m model.Manifest, currentLaunch bool) (roots map[string
 	return roots, mismatchedFork, nil
 }
 
+const (
+	codexLiveBindingTTLLinux  = 500 * time.Millisecond
+	codexLiveBindingTTLDarwin = 2 * time.Second
+	codexLiveBindingCacheCap  = 1024
+)
+
+func codexLiveBindingTTLFor(goos string) time.Duration {
+	if goos == "darwin" {
+		return codexLiveBindingTTLDarwin
+	}
+	return codexLiveBindingTTLLinux
+}
+
+// codexLiveBindingTTL bounds how long an already-resolved live Codex binding
+// may answer repeated read checks without re-walking the process FDs.
+// Explicit rebind/discovery paths bypass and refresh it.
+var codexLiveBindingTTL = codexLiveBindingTTLFor(runtime.GOOS)
+
+// codexLiveBindingNow is a test seam for the cache clock.
+var codexLiveBindingNow = time.Now
+
+type codexLiveBindingKey struct {
+	runID        string
+	wrapperPID   int
+	runtimeStart string
+	codexHome    string
+	bindingStamp string
+}
+
+type codexLiveBindingEntry struct {
+	input     Binding
+	binding   Binding
+	expiresAt time.Time
+}
+
+var codexLiveBindingCache = struct {
+	sync.Mutex
+	byKey map[codexLiveBindingKey]codexLiveBindingEntry
+}{byKey: map[codexLiveBindingKey]codexLiveBindingEntry{}}
+
+func bindingFileStamp(run string) string {
+	if run == "" {
+		return ""
+	}
+	dir, err := store.Dir(run)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Lstat(filepath.Join(dir, "binding.json"))
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return taskFileStamp(info)
+}
+
+// codexLiveBindingKeyFor validates the current launch's live wrapper and
+// returns the cache key. ok is false when the wrapper is gone/replaced, the
+// launch changed, or binding.json has no regular file stamp.
+func codexLiveBindingKeyFor(m model.Manifest) (codexLiveBindingKey, bool) {
+	if m.ID == "" {
+		return codexLiveBindingKey{}, false
+	}
+	rt, err := store.ReadWrapperProcess(m.ID)
+	if err != nil || rt.Exited != nil || rt.PID < 1 || rt.LaunchID != m.LaunchID || rt.EndedAt != nil {
+		return codexLiveBindingKey{}, false
+	}
+	if !wrapperProcessAlive(rt) {
+		return codexLiveBindingKey{}, false
+	}
+	home := resolvedCodexHome(codexHome(m))
+	if home == "" {
+		return codexLiveBindingKey{}, false
+	}
+	stamp := bindingFileStamp(m.ID)
+	if stamp == "" {
+		return codexLiveBindingKey{}, false
+	}
+	return codexLiveBindingKey{
+		runID:        m.ID,
+		wrapperPID:   rt.PID,
+		runtimeStart: rt.ProcessStart,
+		codexHome:    home,
+		bindingStamp: stamp,
+	}, true
+}
+
+func cachedCodexLiveBinding(m model.Manifest, bound Binding) (Binding, bool) {
+	// An unbound run must always observe live changes immediately.
+	if bound.SessionID == "" || bound.Transcript == "" {
+		return Binding{}, false
+	}
+	key, ok := codexLiveBindingKeyFor(m)
+	if !ok {
+		return Binding{}, false
+	}
+	now := codexLiveBindingNow()
+	codexLiveBindingCache.Lock()
+	defer codexLiveBindingCache.Unlock()
+	ent, ok := codexLiveBindingCache.byKey[key]
+	if !ok {
+		return Binding{}, false
+	}
+	if !now.Before(ent.expiresAt) || ent.input != bound || ent.binding.SessionID == "" || ent.binding.Transcript == "" {
+		delete(codexLiveBindingCache.byKey, key)
+		return Binding{}, false
+	}
+	return ent.binding, true
+}
+
+func storeCodexLiveBinding(key codexLiveBindingKey, input, binding Binding) {
+	if binding.SessionID == "" || binding.Transcript == "" || codexLiveBindingTTL <= 0 {
+		forgetCodexLiveBindings(key.runID)
+		return
+	}
+	now := codexLiveBindingNow()
+	codexLiveBindingCache.Lock()
+	if len(codexLiveBindingCache.byKey) >= codexLiveBindingCacheCap {
+		for k, e := range codexLiveBindingCache.byKey {
+			if !now.Before(e.expiresAt) {
+				delete(codexLiveBindingCache.byKey, k)
+			}
+		}
+		if len(codexLiveBindingCache.byKey) >= codexLiveBindingCacheCap {
+			clear(codexLiveBindingCache.byKey)
+		}
+	}
+	codexLiveBindingCache.byKey[key] = codexLiveBindingEntry{
+		input:     input,
+		binding:   binding,
+		expiresAt: now.Add(codexLiveBindingTTL),
+	}
+	codexLiveBindingCache.Unlock()
+}
+
+// rememberCodexLiveBinding stores an explicit refresh (rebind, discovery) for
+// the current binding/wrapper state.
+func rememberCodexLiveBinding(m model.Manifest, input, binding Binding) {
+	if binding.SessionID == "" || binding.Transcript == "" || codexLiveBindingTTL <= 0 {
+		forgetCodexLiveBindings(m.ID)
+		return
+	}
+	key, ok := codexLiveBindingKeyFor(m)
+	if !ok {
+		forgetCodexLiveBindings(m.ID)
+		return
+	}
+	storeCodexLiveBinding(key, input, binding)
+}
+
+func forgetCodexLiveBindings(run string) {
+	if run == "" {
+		return
+	}
+	codexLiveBindingCache.Lock()
+	for k := range codexLiveBindingCache.byKey {
+		if k.runID == run {
+			delete(codexLiveBindingCache.byKey, k)
+		}
+	}
+	codexLiveBindingCache.Unlock()
+}
+
 // discoverCodexProcess finds the Codex root rollout file held open by the
 // agent process tree. It is shared by Linux and Darwin; the platform only
 // supplies Tree/FDs/Start.
 func discoverCodexProcess(m model.Manifest) (Binding, error) {
 	candidates, mismatchedFork, err := codexRootsOfProcess(m, true)
 	if err != nil {
+		forgetCodexLiveBindings(m.ID)
 		return Binding{}, err
 	}
 	if len(candidates) > 1 {
+		forgetCodexLiveBindings(m.ID)
 		return Binding{}, fmt.Errorf("进程中有多个根会话，请用 --transcript 指定其一")
 	}
 	if mismatchedFork {
+		forgetCodexLiveBindings(m.ID)
 		return Binding{}, fmt.Errorf("原生新会话的分叉来源尚未确认，请查看对应聊天窗口")
 	}
 	for _, b := range candidates {
 		if err := store.Write(m.ID, "binding.json", b); err != nil {
+			forgetCodexLiveBindings(m.ID)
 			return Binding{}, err
 		}
+		rememberCodexLiveBinding(m, b, b)
 		return b, nil
 	}
+	forgetCodexLiveBindings(m.ID)
 	return Binding{}, nil
 }
 
@@ -412,29 +650,87 @@ func discoverCodexProcess(m model.Manifest) (Binding, error) {
 // home confirms the transition, including a new path with the same ID.
 func rebindCodexProcess(m model.Manifest, bound Binding) (Binding, bool) {
 	next, confirmed := liveCodexThread(m, bound)
+	result := codexBindingInHome(m, next, confirmed)
 	if !confirmed || next == bound {
+		rememberCodexLiveBinding(m, bound, result)
 		return bound, false
 	}
+	rememberCodexLiveBinding(m, next, result)
 	return next, true
 }
 
 // LiveCodexBinding returns the thread and rollout for native delivery from
 // the same observation. An ambiguous process falls back to the terminal.
+// Write-path identity fences and queue delivery must use this realtime
+// observation; read-only queries may use CachedLiveCodexBinding.
 func LiveCodexBinding(m model.Manifest) Binding {
 	return LiveCodexBindingFor(m, BindExplicit(m))
 }
 
 // LiveCodexBindingFor observes the live thread using an already-read binding.
+// It always performs a fresh live observation and never answers from the TTL
+// read cache.
 func LiveCodexBindingFor(m model.Manifest, bound Binding) Binding {
+	return probeLiveCodexBinding(m, bound)
+}
+
+// CachedLiveCodexBinding is the read-only query counterpart of
+// LiveCodexBinding: an already-confirmed binding may be answered from a short
+// process-local TTL cache.
+func CachedLiveCodexBinding(m model.Manifest) Binding {
+	return CachedLiveCodexBindingFor(m, BindExplicit(m))
+}
+
+// CachedLiveCodexBindingFor observes the live thread using an already-read
+// binding, reusing the short read cache for an already-bound run. Unbound runs
+// always probe fresh. It must not be used for write-path identity fences.
+func CachedLiveCodexBindingFor(m model.Manifest, bound Binding) Binding {
+	if bound.SessionID == "" || bound.Transcript == "" {
+		return probeLiveCodexBinding(m, bound)
+	}
+	if b, ok := cachedCodexLiveBinding(m, bound); ok {
+		return b
+	}
+	return probeLiveCodexBinding(m, bound)
+}
+
+// codexLiveBindingAfterObserve is a test seam invoked between the live
+// observation and the post-observation key validation.
+var codexLiveBindingAfterObserve func()
+
+// probeLiveCodexBinding performs a fresh live observation. It refreshes the
+// read cache only when the run's binding/wrapper key was identical before and
+// after the observation, so concurrent binding or wrapper changes cannot be
+// cached under the wrong stamp.
+func probeLiveCodexBinding(m model.Manifest, bound Binding) Binding {
+	preKey, preOK := codexLiveBindingKeyFor(m)
 	b, confirmed := liveCodexThread(m, bound)
-	return codexBindingInHome(m, b, confirmed)
+	if hook := codexLiveBindingAfterObserve; hook != nil {
+		hook()
+	}
+	result := codexBindingInHome(m, b, confirmed)
+	postKey, postOK := codexLiveBindingKeyFor(m)
+	if preOK && postOK && preKey == postKey {
+		storeCodexLiveBinding(preKey, bound, result)
+	} else if result.SessionID == "" || result.Transcript == "" {
+		forgetCodexLiveBindings(m.ID)
+	}
+	return result
 }
 
 // ObserveCodexBinding checks the current thread without changing the saved
 // binding. A read or a refused input must not move the run to another thread.
 func ObserveCodexBinding(m model.Manifest, bound Binding) Binding {
+	preKey, preOK := codexLiveBindingKeyFor(m)
 	b, confirmed := observeCodexThread(m, bound)
-	return codexBindingInHome(m, b, confirmed)
+	result := codexBindingInHome(m, b, confirmed)
+	postKey, postOK := codexLiveBindingKeyFor(m)
+	if preOK && postOK && preKey == postKey {
+		storeCodexLiveBinding(preKey, bound, result)
+	} else if result.SessionID == "" || result.Transcript == "" {
+		forgetCodexLiveBindings(m.ID)
+	}
+	return result
 }
 
 func codexBindingInHome(m model.Manifest, b Binding, confirmed bool) Binding {
@@ -459,6 +755,7 @@ func liveCodexThread(m model.Manifest, bound Binding) (Binding, bool) {
 	b, confirmed := observeCodexThread(m, bound)
 	// Keep a confirmed path for observers and for forks after the CLI exits.
 	if confirmed && b != bound && store.Write(m.ID, "binding.json", b) != nil {
+		forgetCodexLiveBindings(m.ID)
 		return Binding{}, false
 	}
 	return b, confirmed

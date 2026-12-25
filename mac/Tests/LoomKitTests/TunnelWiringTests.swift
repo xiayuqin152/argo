@@ -34,6 +34,57 @@ final class TunnelWiringTests: XCTestCase {
                       "every other open must come from openGated")
     }
 
+    /// Queued local connections must hand their gate ticket to a close watcher
+    /// so a disconnected client leaves the waiting queue at once instead of
+    /// holding waiting capacity until a slot frees. Only tickets that are
+    /// actually waiting get a state handler installed.
+    func testQueuedLocalConnectionsCancelTheirGateTicketWhenTheClientCloses() {
+        XCTAssertTrue(source.contains("self.openGate = OpenGate(limit: Tunnel.maxDirectOpens,"))
+        XCTAssertTrue(source.contains("queue: controlQueue)"))
+        XCTAssertTrue(source.contains("openGate.submit(priority: priority, stillWanted: stillWanted,"))
+        XCTAssertTrue(source.contains("Self.watchLocalClose(local, cancelling: ticket)"))
+        XCTAssertTrue(source.contains("local.stateUpdateHandler = { state in"))
+        XCTAssertTrue(source.contains("if let local, ticket.isWaiting {"),
+                      "state handler must only be installed for a waiting ticket")
+        let watchingSites = source.components(separatedBy: "watching: local").count - 1
+        XCTAssertEqual(watchingSites, 3,
+                       "HTTP, SOCKS and port-forward opens must all watch their local connection")
+    }
+
+    /// Channel flows must pass their liveness to the gate and cancel their
+    /// queued ticket when the flow closes or the tunnel disconnects.
+    func testChannelStreamsCancelTheirQueuedGateTicketWhenTheFlowCloses() throws {
+        XCTAssertTrue(source.contains("self.openGated(.auxiliary, header, stillWanted: stillWanted) { done($0) }"),
+                      "channelStreams must pass stillWanted into openGated")
+        XCTAssertTrue(source.contains("open: { [weak self] op, stream, port, stillWanted, done in"),
+                      "TunnelChannels.Open must receive stillWanted and return the ticket")
+
+        let channels = read("TunnelChannels.swift")
+        XCTAssertTrue(channels.contains("typealias Open = (GatewayOp, String?, Int?, @escaping () -> Bool,"))
+        XCTAssertTrue(channels.contains("@escaping (Result<OpenedStream, GatewayError>) -> Void) -> OpenGateTicket?"))
+        XCTAssertTrue(channels.contains("var openTicket: OpenGateTicket?"))
+        XCTAssertTrue(channels.contains("func isLive() -> Bool {"))
+        XCTAssertTrue(channels.contains("func setOpenTicket(_ ticket: OpenGateTicket?) {"))
+
+        let close = try LoomSource.slice(channels, from: "func close() {", to: "func join(")
+        let markClosed = try XCTUnwrap(close.range(of: "closed = true")).lowerBound
+        let cancelTicket = try XCTUnwrap(close.range(of: "openTicket?.cancel()")).lowerBound
+        let cancelLocal = try XCTUnwrap(close.range(of: "local.cancel()")).lowerBound
+        XCTAssertLessThan(markClosed, cancelTicket, "the flow is marked closed before the ticket is cancelled")
+        XCTAssertLessThan(cancelTicket, cancelLocal, "cancel the queued gate job before tearing down the sockets")
+
+        let setTicket = try LoomSource.slice(channels, from: "func setOpenTicket(", to: "func close()")
+        XCTAssertTrue(setTicket.contains("guard let ticket, ticket.isWaiting else { return }"))
+        XCTAssertTrue(setTicket.contains("if closed {"))
+        XCTAssertTrue(setTicket.contains("ticket.cancel()"))
+
+        XCTAssertEqual(channels.components(separatedBy: "flow?.isLive() ?? false").count - 1, 2,
+                       "both channel open sites pass a stillWanted closure")
+        XCTAssertEqual(channels.components(separatedBy: "flow.setOpenTicket(ticket)").count - 1, 2,
+                       "both channel open sites arm the flow with its ticket")
+        XCTAssertTrue(channels.contains("local.stateUpdateHandler = { [weak self, weak flow] state in"))
+    }
+
     func testANewControlHelloClosesTheStreamsOfOlderGenerations() {
         let lines = source.split(separator: "\n").map(String.init)
         guard let start = lines.firstIndex(where: { $0.contains("case .hello(let h)") }) else {

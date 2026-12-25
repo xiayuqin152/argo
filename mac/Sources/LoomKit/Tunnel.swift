@@ -99,8 +99,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     }
     private let splices = SpliceRegistry()
     private var statsPump: ChannelStatsPump?
-    private let openGate = OpenGate(limit: Tunnel.maxDirectOpens,
-                                    auxiliaryLimit: LocalStreamLimits.auxiliaryRunning)
+    private let openGate: OpenGate
     private var openLog = StreamOpenLog()
     private func warmPoolConfig(for mode: PerformanceMode) -> WarmPool<OpenedStream>.Config {
         var config = WarmPool<OpenedStream>.Config()
@@ -160,12 +159,12 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
     private var dropAck: (ping: Int64, at: Int64)?
     private var hello: GatewayHello?
     private let helloWaiters: GatewayHelloWaiters
-    private lazy var channelStreams = TunnelChannels(queue: queue, dataQueue: dataQueue, host: host.id, hostName: host.name, open: { [weak self] op, stream, port, done in
-        guard let self else { done(.failure(.network("已断开"))); return }
+    private lazy var channelStreams = TunnelChannels(queue: queue, dataQueue: dataQueue, host: host.id, hostName: host.name, open: { [weak self] op, stream, port, stillWanted, done in
+        guard let self else { done(.failure(.network("已断开"))); return nil }
         var header = GatewayHeader(op: op, credential: self.credential)
         if let port { header.host = stream ?? "127.0.0.1"; header.port = port }
         else { header.stream = stream }
-        self.openGated(.auxiliary, header) { done($0) }
+        return self.openGated(.auxiliary, header, stillWanted: stillWanted) { done($0) }
     }, refuse: { [weak self] stream, reason in self?.send(ControlMessage.refuse(stream: stream, reason: reason)) }, onActivity: { [weak self] in
         self?.statsPump?.resumeIfNeeded()
     })
@@ -182,6 +181,9 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 performanceMode: PerformanceMode = .default) {
         let controlQueue = queue ?? DispatchQueue(label: "loom.tunnel", qos: .userInitiated)
         self.queue = controlQueue
+        self.openGate = OpenGate(limit: Tunnel.maxDirectOpens,
+                                 auxiliaryLimit: LocalStreamLimits.auxiliaryRunning,
+                                 queue: controlQueue)
         self.reconnectCycle = recovery ?? ReconnectCycle(maxFailures: Tunnel.maxConnectFailures, queue: controlQueue)
         self.helloWaiters = GatewayHelloWaiters(queue: controlQueue)
         self.drops = disconnects ?? DisconnectTracker()
@@ -897,7 +899,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         var header = GatewayHeader(op: .connect, credential: credential)
         header.host = "127.0.0.1"
         header.port = remotePort
-        openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }) { [weak self] result in
+        openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }, watching: local) { [weak self] result in
             guard let self else {
                 if case .success(let opened) = result { opened.connection.cancel() }
                 local.cancel()
@@ -1177,7 +1179,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 return
             }
             self.openGated(.page, GatewayHeader(op: .http, credential: self.credential), log: .direct,
-                           stillWanted: { Self.isLive(local) }) { [weak self] result in
+                           stillWanted: { Self.isLive(local) }, watching: local) { [weak self] result in
                 switch result {
                 case .success(let opened):
                     self?.warmPool.directOpened()
@@ -1198,7 +1200,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 var header = GatewayHeader(op: .connect, credential: self.credential)
                 header.host = request.host
                 header.port = request.port
-                self.openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }) { [weak self] result in
+                self.openGated(.auxiliary, header, stillWanted: { Self.isLive(local) }, watching: local) { [weak self] result in
                     guard let self else {
                         if case .success(let opened) = result { opened.connection.cancel() }
                         local.cancel()
@@ -1239,14 +1241,31 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         }
     }
 
+    /// While a local connection waits for a gate slot, a closed or failed
+    /// connection cancels its queued job at once instead of holding waiting
+    /// capacity; `Splice` installs its own handler once the stream is joined.
+    private static func watchLocalClose(_ local: NWConnection, cancelling ticket: OpenGateTicket) {
+        local.stateUpdateHandler = { state in
+            switch state {
+            case .failed, .cancelled:
+                ticket.cancel()
+            default:
+                break
+            }
+        }
+        if !Self.isLive(local) { ticket.cancel() }
+    }
+
     /// Opens one stream for a local connection through the shared gate. The
     /// slot is held until the gateway has authenticated the stream (its
     /// header reply), so at most `maxDirectOpens` handshakes are in flight.
+    @discardableResult
     private func openGated(_ priority: OpenGatePriority, _ header: GatewayHeader,
                            log kind: StreamOpenLog.Kind? = nil,
                            stillWanted: @escaping () -> Bool = { true },
-                           _ done: @escaping (Result<OpenedStream, GatewayError>) -> Void) {
-        openGate.submit(priority: priority, start: { [weak self] release in
+                           watching local: NWConnection? = nil,
+                           _ done: @escaping (Result<OpenedStream, GatewayError>) -> Void) -> OpenGateTicket {
+        let ticket = openGate.submit(priority: priority, stillWanted: stillWanted, start: { [weak self] release in
             guard let self else { release(); done(.failure(.network("已断开"))); return }
             guard stillWanted() else { release(); done(.failure(.network("已断开"))); return }
             self.openStream(header, log: kind) { result in
@@ -1254,6 +1273,10 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
                 done(result)
             }
         }, cancelled: { done(.failure(.network("已断开"))) })
+        if let local, ticket.isWaiting {
+            Self.watchLocalClose(local, cancelling: ticket)
+        }
+        return ticket
     }
 
 

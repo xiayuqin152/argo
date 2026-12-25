@@ -19,7 +19,7 @@ func persistModule(t *testing.T, dir string, clk *clock) (*Module, string) {
 	t.Helper()
 	proc := fakeProc(t)
 	baseCounters().write(t, proc)
-	m := New(Options{Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
 		Now: clk.now, CPUs: func() int { return 64 }, StateDir: dir})
 	return m, proc
 }

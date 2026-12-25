@@ -799,12 +799,13 @@ func (s *Server) build() http.Handler {
 		}
 	}
 	guard := auth.New(s.Token, s.BrowserSessions).AllowMediaSSE(s.mediaSSEPaths()...)
+	apiHandler := apiGzipMiddleware(mux)
 	leaf := guard.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if desktop.IsRetiredPath(r.URL.Path) {
 			writeError(w, http.StatusNotFound, errors.New("没有这个接口"))
 			return
 		}
-		mux.ServeHTTP(w, r)
+		apiHandler.ServeHTTP(w, r)
 	}))
 	if s.desktop != nil {
 		return s.desktop.Handler(s.BrowserSessions, leaf)

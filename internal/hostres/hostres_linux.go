@@ -70,13 +70,14 @@ func readLoad(proc string) (Load, error) {
 	return Load{One: one, Five: five, Fifteen: fifteen}, nil
 }
 
-// readMemory parses /proc/meminfo. Values there are in kB.
-func readMemory(proc string) (Memory, error) {
+// readHostMemory parses /proc/meminfo. Values there are in kB.
+func readHostMemory(proc string) (Memory, error) {
 	b, err := readProcFileRaw(filepath.Join(proc, "meminfo"))
 	if err != nil {
 		return Memory{}, fmt.Errorf("读取内存失败：%w", err)
 	}
-	var total, available, free uint64
+	var total, available, free, buffers, cached, sreclaimable uint64
+	hasAvailable := false
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 {
@@ -91,15 +92,28 @@ func readMemory(proc string) (Memory, error) {
 			total = n * 1024
 		case "MemAvailable":
 			available = n * 1024
+			hasAvailable = true
 		case "MemFree":
 			free = n * 1024
+		case "Buffers":
+			buffers = n * 1024
+		case "Cached":
+			cached = n * 1024
+		case "SReclaimable":
+			sreclaimable = n * 1024
 		}
 	}
 	if total == 0 {
 		return Memory{}, errors.New("读取内存失败：/proc/meminfo 没有 MemTotal")
 	}
-	if available == 0 {
-		available = free
+	if !hasAvailable {
+		for _, v := range []uint64{free, buffers, cached, sreclaimable} {
+			if ^uint64(0)-available < v {
+				available = ^uint64(0)
+				break
+			}
+			available += v
+		}
 	}
 	if available > total {
 		available = total
@@ -107,6 +121,22 @@ func readMemory(proc string) (Memory, error) {
 	used := total - available
 	return Memory{TotalBytes: total, UsedBytes: used, AvailableBytes: available, UsedPercent: percent(used, total)}, nil
 }
+
+// readMemory parses /proc/meminfo and applies the current process's cgroup
+// memory limit (default cgroup mount) when one is stricter than host memory.
+func readMemory(proc string) (Memory, error) {
+	return readMemoryFor(proc, defaultCgroupRoot)
+}
+
+func readMemoryFor(proc, cgroupRoot string) (Memory, error) {
+	mem, err := readHostMemory(proc)
+	if err != nil {
+		return mem, err
+	}
+	return applyCgroupMemory(mem, proc, cgroupRoot), nil
+}
+
+func (m *Module) memory() (Memory, error) { return readMemoryFor(m.o.Proc, m.o.Cgroup) }
 
 func hasProcChildren(proc string) bool {
 	self := strconv.Itoa(os.Getpid())
@@ -155,16 +185,21 @@ func readProcessRSS(proc string, pid int) (rss uint64, running bool, err error) 
 // unsupported lists the Point fields this platform cannot measure.
 var unsupported []string
 
-func (m *Module) read() (counters, error) { return readCounters(m.o.Proc, m.o.Sys) }
+func (m *Module) read() (counters, error) { return readCountersFor(m.o.Proc, m.o.Sys, m.o.Cgroup) }
 
 // readCPUCounters reads only the aggregate CPU line of /proc/stat, the same
 // source the monitor's CPU rate comes from. Task admission (ReadUsage) needs
 // no network or disk counters, so their absence cannot hold a task.
 func readCPUCounters(proc string) (counters, error) {
+	return readCPUCountersFor(proc, defaultCgroupRoot)
+}
+
+func readCPUCountersFor(proc, cgroupRoot string) (counters, error) {
 	var c counters
 	if err := readCPUStat(proc, &c); err != nil {
 		return counters{}, fmt.Errorf("读取 CPU 失败：%w", err)
 	}
+	attachCgroupCPU(&c, proc, cgroupRoot)
 	return c, nil
 }
 
@@ -172,10 +207,15 @@ func readCPUCounters(proc string) (counters, error) {
 // required; a missing /proc/net/dev or /proc/diskstats only leaves those rates
 // out (hasNet/hasDisk false) so the rest of the monitor keeps working.
 func readCounters(proc, sys string) (counters, error) {
+	return readCountersFor(proc, sys, defaultCgroupRoot)
+}
+
+func readCountersFor(proc, sys, cgroupRoot string) (counters, error) {
 	var c counters
 	if err := readCPUStat(proc, &c); err != nil {
 		return counters{}, fmt.Errorf("读取 CPU 失败：%w", err)
 	}
+	attachCgroupCPU(&c, proc, cgroupRoot)
 	physical := physicalNames(filepath.Join(sys, "class", "net"))
 	if err := readNetDev(proc, physical, &c); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return counters{}, fmt.Errorf("读取网络失败：%w", err)

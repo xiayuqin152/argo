@@ -7,7 +7,8 @@ import os
 /// active data-plane splices run on `dataQueue` so large transfers never block
 /// control heartbeats or channel management.
 final class TunnelChannels: @unchecked Sendable {
-    typealias Open = (GatewayOp, String?, Int?, @escaping (Result<OpenedStream, GatewayError>) -> Void) -> Void
+    typealias Open = (GatewayOp, String?, Int?, @escaping () -> Bool,
+                      @escaping (Result<OpenedStream, GatewayError>) -> Void) -> OpenGateTicket?
     private final class Entry: @unchecked Sendable {
         private struct ByteCounters: Sendable {
             var bytesIn: Int64 = 0
@@ -57,6 +58,7 @@ final class TunnelChannels: @unchecked Sendable {
         var transferred: ((Bool, Int) -> Void)?
         var closed = false
         var attached = false
+        var openTicket: OpenGateTicket?
         var filter: MacCapUSBMuxGuard?
         private let consentLock = NSLock()
         private var consentTask: Task<Void, Never>?
@@ -69,6 +71,27 @@ final class TunnelChannels: @unchecked Sendable {
             self.local = local
             self.queue = queue
             self.dataQueue = dataQueue
+        }
+
+        /// Whether this flow can still use a gate slot. Runs on the control
+        /// queue, like every other access to `closed` and to `local.state`.
+        func isLive() -> Bool {
+            guard !closed else { return false }
+            switch local.state {
+            case .failed, .cancelled: return false
+            default: return true
+            }
+        }
+
+        /// Arms the flow with the ticket of its queued gate job; a flow that
+        /// closed while the open was being submitted cancels it at once.
+        func setOpenTicket(_ ticket: OpenGateTicket?) {
+            guard let ticket, ticket.isWaiting else { return }
+            if closed {
+                ticket.cancel()
+            } else {
+                openTicket = ticket
+            }
         }
 
         private func isConsentCancelled() -> Bool {
@@ -92,6 +115,8 @@ final class TunnelChannels: @unchecked Sendable {
         func close() {
             guard !closed else { return }
             closed = true
+            openTicket?.cancel()
+            openTicket = nil
             consentLock.lock()
             consentCancelled = true
             let task = consentTask
@@ -108,6 +133,7 @@ final class TunnelChannels: @unchecked Sendable {
         }
 
         func join(_ opened: OpenedStream) {
+            openTicket = nil
             guard !closed else { opened.connection.cancel(); return }
             remote = opened.connection
             let splice = Splice(local, opened.connection, queue: dataQueue)
@@ -272,13 +298,26 @@ final class TunnelChannels: @unchecked Sendable {
                     return
                 }
                 guard let flow = self.track(spec.name, local) else { return }
+                local.stateUpdateHandler = { [weak self, weak flow] state in
+                    guard let self else { return }
+                    switch state {
+                    case .failed, .cancelled:
+                        self.queue.async { [weak flow] in
+                            guard let flow, !flow.closed else { return }
+                            flow.close()
+                        }
+                    default:
+                        break
+                    }
+                }
                 local.start(queue: self.dataQueue)
-                self.openStream(.connect, plan.targetHost, spec.port) { result in
+                let ticket = self.openStream(.connect, plan.targetHost, spec.port, { [weak flow] in flow?.isLive() ?? false }) { result in
                     switch result {
                     case .success(let opened): flow.join(opened)
                     case .failure: flow.close()
                     }
                 }
+                flow.setOpenTicket(ticket)
             }
             listener.stateUpdateHandler = { [weak self, weak entry, weak listener] state in
                 guard let self, let entry, let listener, self.entries[spec.name] === entry, entry.listener === listener else { return }
@@ -415,12 +454,13 @@ final class TunnelChannels: @unchecked Sendable {
                 switch state {
                 case .ready where !flow.attached:
                     flow.attached = true
-                    self.openStream(.attach, stream, nil) { result in
+                    let ticket = self.openStream(.attach, stream, nil, { [weak flow] in flow?.isLive() ?? false }) { result in
                         switch result {
                         case .success(let opened): flow.join(opened)
                         case .failure: flow.close()
                         }
                     }
+                    flow.setOpenTicket(ticket)
                 case .waiting(let error), .failed(let error):
                     let hadSplice = flow.splice != nil
                     flow.close()

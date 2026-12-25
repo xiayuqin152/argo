@@ -36,6 +36,7 @@ export function createSourceLinkProber({
   let observer = null;
   let timer = 0;
   let inflight = false;
+  const inflightCtls = new Set();
   let disposed = false;
   let epoch = 0;
   let mutateDepth = 0;
@@ -288,9 +289,11 @@ export function createSourceLinkProber({
     }
     if (!entries.length) return;
     inflight = true;
+    const ctl = new AbortController();
+    inflightCtls.add(ctl);
     try {
-      const results = await probeLocalPaths(entries.map(([, b]) => b.file));
-      if (disposed || !Array.isArray(results)) return;
+      const results = await probeLocalPaths(entries.map(([, b]) => b.file), { signal: ctl.signal });
+      if (disposed || ctl.signal.aborted || !Array.isArray(results)) return;
       const now = Date.now();
       const applyBatch = () => {
         for (let i = 0; i < entries.length; i++) {
@@ -316,7 +319,10 @@ export function createSourceLinkProber({
         }
       };
       withMutate(applyBatch);
+    } catch (e) {
+      if (ctl.signal.aborted || e?.name === 'AbortError') return;
     } finally {
+      inflightCtls.delete(ctl);
       inflight = false;
       if (!disposed && pendingByKey.size) scheduleFlush();
     }
@@ -367,6 +373,10 @@ export function createSourceLinkProber({
         clearTimeout(timer);
         timer = 0;
       }
+      for (const ctl of inflightCtls) {
+        try { ctl.abort(); } catch {}
+      }
+      inflightCtls.clear();
       pendingByKey.clear();
       observer?.disconnect?.();
       observer = null;

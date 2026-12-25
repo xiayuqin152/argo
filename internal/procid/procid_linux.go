@@ -596,12 +596,22 @@ func Stat(pid int) (Info, bool) {
 	return st, true
 }
 
+var treeSnapshots = newTreeSnapshotCoordinator(scanTreeSnapshot)
+
 // TakeTreeSnapshot builds a parent->children map in a single /proc pass via
 // raw open/read/close syscalls on /proc/<pid>/stat (zero /proc/<pid>/task
 // thread directory walks and zero epoll_ctl errors). Linux do_task_stat()
 // reports ppid = task_tgid_nr_ns(real_parent, ns), so children forked by any
 // non-leader thread appear directly under their parent's TGID.
+//
+// Concurrent calls are coalesced in flight with batch-next semantics: a caller
+// always receives a snapshot taken after it called, never a completed snapshot
+// cached from an earlier call.
 func TakeTreeSnapshot() TreeSnapshot {
+	return treeSnapshots.take()
+}
+
+func scanTreeSnapshot() TreeSnapshot {
 	listing, ok := PIDs()
 	if !ok {
 		return TreeSnapshot{}

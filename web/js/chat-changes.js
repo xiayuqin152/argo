@@ -6,6 +6,16 @@ import { activeHostID, clientFor, hostDirectory } from './host-client.js';
 // changes from the same layout pass into a single subscribe frame.
 const hosts = new Map();
 
+export function isChatFeedLive(chat) {
+  if (!chat || !chat.p) return false;
+  const host = hosts.get(chat.p.hostID);
+  if (!host || !host.panes.has(chat)) return false;
+  const feed = host.feed;
+  if (!feed || feed.retired) return false;
+  const state = host.feedState !== undefined ? host.feedState : feed.state;
+  return state === undefined || state === 'open';
+}
+
 export function syncChatFeed(chat) {
   const { hostID, ws, id } = chat.p;
   const session = chat.identity?.session;
@@ -35,6 +45,7 @@ export function syncChatFeed(chat) {
       return;
     }
     const terminals = Array.from(host.panes, ([pane, { ws, id, session }]) => ({ ws, id, session, size: pane.transcriptSize }));
+    host.feedState = undefined;
     host.feed = subscribeFeed('chat', '', { terminals }, {
       client: clientFor(hostID),
       onData(ids) {
@@ -43,6 +54,13 @@ export function syncChatFeed(chat) {
         for (const [pane, target] of host.panes) {
           if (changed.has(target.id)) pane.transcriptChanged();
         }
+      },
+      onState(state) {
+        host.feedState = state;
+        queueMicrotask(() => {
+          if (hosts.get(hostID) !== host) return;
+          for (const pane of host.panes.keys()) pane.onChatFeedState?.(state === 'open');
+        });
       },
     });
   });

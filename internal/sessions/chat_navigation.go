@@ -272,6 +272,12 @@ func (a *claudeTurnAnswers) observe(start int64, row *claudeTurnLine, wantAssist
 // carries a plain-text excerpt of the turn's final assistant text reply when
 // present.
 func ReadChatUserTurns(ctx context.Context, engine, path string) ([]ChatUserTurn, int64, error) {
+	return readChatUserTurnsCached(ctx, engine, path)
+}
+
+// readChatUserTurnsDirect is the uncached reverse scan used as the semantic
+// reference for the incremental cache.
+func readChatUserTurnsDirect(ctx context.Context, engine, path string) ([]ChatUserTurn, int64, error) {
 	f, stamp, size, err := openTranscriptContext(ctx, path)
 	if err != nil {
 		return nil, 0, err

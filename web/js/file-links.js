@@ -181,9 +181,11 @@ export function pathRoutes(files) {
 
 // Batched workspace existence probe for inline-code source candidates in AgentChat.
 // Uses only GET /api/stats (HTTP 200 batch, zero 404 console spam, zero negative route caching).
-// Returns Array<{ matched: object } | { demote: true } | { unknown: true }>, or null if stats API unavailable.
-export async function probeLocalPaths(files) {
+// Returns Array<{ matched: object } | { demote: true } | { unknown: true }>, or null if stats API unavailable / aborted.
+export async function probeLocalPaths(files, opts = {}) {
   if (!Array.isArray(files) || !files.length) return [];
+  const signal = opts?.signal || null;
+  if (signal?.aborted) return null;
   const perFile = files.map((file) => {
     if (!file || typeof file !== 'object') return { file: null, hostID: '', ws: '', terminal: '', cands: [], outsideCwd: false, onActiveWs: false };
     const hostID = file.hostID || activeHostID();
@@ -225,6 +227,7 @@ export async function probeLocalPaths(files) {
   const failedGroups = new Set();
   let anySucceeded = false;
   for (const [gKey, pathSet] of groups) {
+    if (signal?.aborted) return null;
     const [hostID, ws, terminal] = JSON.parse(gKey);
     const hostApi = apiFor(hostID);
     if (typeof hostApi?.stats !== 'function') {
@@ -233,12 +236,17 @@ export async function probeLocalPaths(files) {
     }
     const allPaths = [...pathSet];
     for (let k = 0; k < allPaths.length; k += STATS_MAX) {
+      if (signal?.aborted) return null;
       const slice = allPaths.slice(k, k + STATS_MAX);
       let items;
       try {
-        const res = terminal ? await hostApi.stats(ws, slice, terminal) : await hostApi.stats(ws, slice);
+        const res = signal
+          ? await hostApi.stats(ws, slice, terminal || undefined, { signal })
+          : (terminal ? await hostApi.stats(ws, slice, terminal) : await hostApi.stats(ws, slice));
+        if (signal?.aborted) return null;
         items = Array.isArray(res?.items) ? res.items : null;
-      } catch {
+      } catch (e) {
+        if (signal?.aborted || e?.name === 'AbortError') return null;
         items = null;
       }
       if (!items) {

@@ -348,8 +348,17 @@ func StartedAt(pid int) (time.Time, bool) {
 	return time.Unix(int64(k.Proc.P_starttime.Sec), int64(k.Proc.P_starttime.Usec)*1000), true
 }
 
+var treeSnapshots = newTreeSnapshotCoordinator(scanTreeSnapshot)
+
 // TakeTreeSnapshot builds a parent->children map using one KERN_PROC_ALL snapshot.
+// Concurrent calls are coalesced in flight with batch-next semantics: a caller
+// always receives a snapshot taken after it called, never a completed snapshot
+// cached from an earlier call.
 func TakeTreeSnapshot() TreeSnapshot {
+	return treeSnapshots.take()
+}
+
+func scanTreeSnapshot() TreeSnapshot {
 	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil || len(all) == 0 {
 		return TreeSnapshot{}

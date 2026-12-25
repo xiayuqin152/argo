@@ -45,6 +45,7 @@ import { createChatStatusFloat } from './chat-status-float.js';
 import { MAX_CODE_CONTEXTS } from './code-context-model.js';
 import { bindMessageQuote, quoteDraftFits } from './agent-chat-quote.js';
 import { ChatSelectionBar } from './agent-chat-selection.js';
+import { isChatFeedLive as chatFeedLive } from './chat-changes.js';
 
 // A programmatic focus (updateComposer, restoreFocus) must not silently clear
 // an unseen finished turn while the window is unfocused, hidden, or occluded
@@ -430,12 +431,24 @@ export class AgentChat {
     this.queueActing = false;
     this.queueExpanded = false;
     this.draftCaret = null;
+    this.pendingDraft = null;
+    this.pendingUserEdited = false;
+    this.retainedFromSession = '';
+    this.draftGen = 0;
+    this.hasLoadedOnce = false;
     this.unboundWritable = null;
     this.waitingDefaultModel = '';
     this.waitingModelSelection = '';
     this.waitingRun = '';
     this.clearedBanner = null;
-    this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: false, exitCode: null };
+    const initDead = this.p?.info?.alive === false;
+    this.lifecycle = {
+      alive: !initDead,
+      exited: initDead,
+      released: false,
+      awaitingViewer: !initDead && this.p?.info?.awaitingViewer === true,
+      exitCode: initDead && Number.isInteger(this.p?.info?.exitCode) ? this.p.info.exitCode : null,
+    };
     this.lifecycleRenderKey = '';
     this.lastIdentity = null;
     this.attentionReceipts = new Set();
@@ -596,7 +609,7 @@ export class AgentChat {
     this.ghostProbe = null;
     this.ghostRetryTimer = null;
     this.ghostUnsupported = false;
-    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: true, placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
+    this.input = h('textarea.text.chat-input', { rows: '1', 'aria-label': '聊天消息', disabled: this.isDead(), placeholder: this.basePlaceholder, title: 'Enter 发送 · Shift+Enter 换行' });
     this.ghostTextEl = h('span.chat-ghost-text');
     this.ghostBadgeEl = h('kbd.chat-ghost-badge', {
       onmousedown: (e) => { e.preventDefault?.(); e.stopPropagation?.(); },
@@ -1115,7 +1128,21 @@ export class AgentChat {
     } catch { /* storage blocked */ }
   }
   get draftStoreKey() { return draftKey(`${this.p.hostID}:chat`); }
-  get draftID() { return `${this.p.ws}:${this.p.id}:${this.identity?.session || 'unbound'}`; }
+  draftTargetRun() {
+    return this.waitingRun || this.draftRun || this.p?.agent?.run || '';
+  }
+  pendingDraftTarget() {
+    return !(this.identity && this.identity.session) && !this.unboundWritable;
+  }
+  pendingDraftKey(run = this.draftTargetRun()) {
+    return run ? `${this.p.ws}:${this.p.id}:pending:${run}` : '';
+  }
+  get draftID() {
+    if (this.identity?.session) return `${this.p.ws}:${this.p.id}:${this.identity.session}`;
+    if (this.unboundWritable) return `${this.p.ws}:${this.p.id}:unbound`;
+    const run = this.draftTargetRun();
+    return run ? this.pendingDraftKey(run) : `${this.p.ws}:${this.p.id}:unbound`;
+  }
   get agentLabel() {
     const engine = this.identity?.engine || this.p?.agent?.engine || this.p?.info?.unmanaged?.engine
       || (this.p?.info?.alive === false ? this.p?.info?.unmanagedExited?.engine : '');
@@ -1131,23 +1158,43 @@ export class AgentChat {
   syncRun() {
     const curRun = this.p.agent?.run || '';
     const prevIdentity = this.identity;
-    const prevRun = prevIdentity?.run || this.unboundWritable?.run || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+    const prevWasPending = !(prevIdentity && prevIdentity.session) && !this.unboundWritable;
+    const prevRun = prevIdentity?.run || this.unboundWritable?.run || this.waitingRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
     const identityChanged = !!prevIdentity && (prevIdentity.run || '') !== curRun;
     const unboundChanged = !!this.unboundWritable && (this.unboundWritable.run || '') !== curRun;
     const releasedChanged = !!this.lifecycle?.released && !!curRun && this.p.info?.alive !== false
       && curRun !== (prevIdentity?.run || this.lastIdentity?.run || this.lifecycle.releasedRun || '');
+    const invalidated = identityChanged || unboundChanged || releasedChanged;
+    const preText = this.input?.value || '';
+    const preRefs = Array.isArray(this.attachments) ? [...this.attachments] : [];
+    const preCaret = this.draftCaret ?? this.input?.selectionStart ?? 0;
+    const preEdited = !!this.pendingUserEdited;
     if (releasedChanged) {
       this.lifecycle = { alive: true, exited: false, released: false, awaitingViewer: !!this.p.info?.awaitingViewer, exitCode: null };
       this.renderLifecycleBanner();
     }
-    if (this.lastIdentity && (identityChanged || unboundChanged || releasedChanged) && (this.lastIdentity.run || '') !== curRun) {
+    if (this.lastIdentity && invalidated && (this.lastIdentity.run || '') !== curRun) {
       this.lastIdentity = null;
     }
-    if (identityChanged || unboundChanged || releasedChanged) {
-      if (!curRun && prevRun && (this.input?.value || this.attachments?.length)) this.draftRun = prevRun;
-      this.invalidateSession('session');
+    if (invalidated) {
+      if (prevRun && (preText || preRefs.length || preEdited) && (prevWasPending || !curRun)) this.draftRun = prevRun;
+      this.invalidateSession('session', curRun);
     }
     if (prevRun && curRun && prevRun !== curRun) {
+      const hasDraft = !!(preText || preRefs.length);
+      // A pending target's old run is about to disappear from draftID; keep
+      // the text under that run's own key before the composer switches (unless
+      // invalidateSession above already saved and transitioned the composer).
+      if (!invalidated && (hasDraft || preEdited) && prevWasPending && prevRun !== curRun
+        && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+        const storeKey = this.draftStoreKey;
+        const oldID = `${this.p.ws}:${this.p.id}:pending:${prevRun}`;
+        const now = Date.now();
+        const draft = { text: preText, caret: preCaret, refs: preRefs, ws: this.p.ws };
+        if (typeof quoteDraftFits !== 'function' || quoteDraftFits(draft, now)) {
+          setDraft(loadDrafts(store, storeKey), store, storeKey, oldID, draft, now);
+        }
+      }
       if (this.resumedDraft?.session !== 'unbound'
         && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
         const storeKey = this.draftStoreKey;
@@ -1155,9 +1202,12 @@ export class AgentChat {
         const drafts = loadDrafts(store, storeKey);
         if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
       }
+      this.waitingRun = '';
       this.draftRun = curRun;
       this.draftCaret = null;
-      const hadDraft = !!(this.input?.value || this.attachments?.length);
+      this.pendingDraft = null;
+      this.pendingUserEdited = false;
+      this.draftGen = (this.draftGen || 0) + 1;
       if (this.input?.value) {
         this.input.value = '';
         if (this.el) this.resizeInput?.();
@@ -1166,7 +1216,19 @@ export class AgentChat {
         this.attachments = [];
         if (this.attachmentsEl) this.renderAttachments?.();
       }
-      if (hadDraft) this.syncDraftPresence?.();
+      let restored = false;
+      if (typeof store !== 'undefined' && typeof loadDrafts === 'function' && this.p?.ws && this.p?.id) {
+        const nextDraft = loadDrafts(store, this.draftStoreKey).get(`${this.p.ws}:${this.p.id}:pending:${curRun}`);
+        if (nextDraft && (nextDraft.text || nextDraft.refs?.length)) {
+          this.input.value = nextDraft.text || '';
+          this.attachments = Array.isArray(nextDraft.refs) ? [...nextDraft.refs] : [];
+          this.draftCaret = Math.min(nextDraft.caret || 0, this.input.value.length);
+          if (this.attachmentsEl) this.renderAttachments?.();
+          this.resizeInput?.();
+          restored = true;
+        }
+      }
+      if (hasDraft || restored) this.syncDraftPresence?.();
     } else if (curRun && !prevRun) {
       this.draftRun = curRun;
     }
@@ -1234,7 +1296,9 @@ export class AgentChat {
   }
   updateEmptyTitle() {
     if (!this.emptyTitle) return;
-    const title = this.isDead() ? '暂无会话记录' : `与 ${this.agentLabel} 开始对话`;
+    const loadingFirst = !!this.loading && !this.hasLoadedOnce && !this.waiting
+      && !this.isDead() && (this.items?.size || 0) === 0;
+    const title = loadingFirst ? '正在读取会话' : (this.isDead() ? '暂无会话记录' : `与 ${this.agentLabel} 开始对话`);
     if (this.emptyTitle.textContent !== title) this.emptyTitle.textContent = title;
   }
   applyLifecycle(page = null) {
@@ -1265,6 +1329,7 @@ export class AgentChat {
           : (!page && Number.isInteger(prev?.exitCode) ? prev.exitCode : null)))
       : null;
     this.lifecycle = { alive, exited, released, ...(releasedRun ? { releasedRun } : {}), awaitingViewer, exitCode };
+    if (this.input) this.input.disabled = this.isDead();
     this.renderLifecycleBanner();
     this.updateEmptyTitle();
     if (this.isDead() && (this.uploading || this.uploadControllers?.size || this.uploadFailures?.length || this.uploadReady)) {
@@ -1279,7 +1344,7 @@ export class AgentChat {
   }
   onLifecycleChange() {
     this.applyLifecycle(null);
-    if (this.input && this.isDead() && !this.input.disabled) this.input.disabled = true;
+    if (this.input) this.input.disabled = this.isDead();
     this.updateComposer();
     if (this.canPoll()) this.schedulePoll(0);
   }
@@ -1344,7 +1409,7 @@ export class AgentChat {
     );
   }
   isComposerReady() {
-    return (!!this.identity || !!this.unboundWritable) && !this.waiting && !this.isDead() && !this.input?.disabled && !this.modelSwitching;
+    return ((!!this.identity && !!this.identity.session) || !!this.unboundWritable) && !this.waiting && !this.isDead() && !this.input?.disabled && !this.modelSwitching;
   }
   updateComposer() {
     const ready = this.isComposerReady();
@@ -1655,7 +1720,7 @@ export class AgentChat {
     if (widthChanged || heightChanged || scrollerChanged || this.selectionBar?.open) this.selectionBar?.onResize?.();
   }
   scheduleSaveDraft() {
-    if (!this.identity && !this.unboundWritable) return;
+    if (this.disposed) return;
     if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') {
       this.saveDraft();
       return;
@@ -1678,14 +1743,51 @@ export class AgentChat {
     this.draftSaveTimer = 0;
     this.draftCaretDirty = false;
     if (this.dropDraft) return false;
-    if (!this.identity && !this.unboundWritable) return;
+    if (!this.input) return false;
     const draft = { text: this.input.value, caret: this.draftCaret ?? this.input.selectionStart, refs: this.attachments, ws: this.p.ws }, now = Date.now();
-    if (!quoteDraftFits(draft, now)) {
+    if (typeof quoteDraftFits === 'function' && !quoteDraftFits(draft, now)) {
       this.draftWarning.textContent = '草稿超过 20 KiB，当前修改尚未保存；已保留上次完整草稿。请缩短正文或移除引用后保存。';
       this.draftWarning.hidden = false;
       return false;
     }
     this.draftWarning.textContent = ''; this.draftWarning.hidden = true;
+    const pendingTarget = this.pendingDraftTarget();
+    if (pendingTarget) {
+      const empty = !draft.text && !(Array.isArray(draft.refs) && draft.refs.length);
+      // Never let an unloaded or untouched pending pane wipe a stored
+      // pending:<run> draft during pagehide, setActive(false), blur, or dispose.
+      if (empty && !this.pendingUserEdited) {
+        if (!this.draftTargetRun()) this.pendingDraft = null;
+        this.syncDraftPresence();
+        return false;
+      }
+      const run = this.draftTargetRun();
+      if (!run) {
+        // Before the target run is known, keep the draft in memory bound to
+        // this terminal's current load generation; never share it across a
+        // run switch.
+        const text = draft.text || '';
+        const refs = Array.isArray(draft.refs) ? draft.refs : [];
+        if (text || refs.length) {
+          this.pendingDraft = { text, caretStart: draft.caret || 0, caretEnd: draft.caret || 0,
+            inc: ((this.pendingDraft?.inc) || 0) + 1, gen: this.draftGen || 0 };
+        } else {
+          this.pendingDraft = null;
+        }
+        this.syncDraftPresence();
+        return true;
+      }
+      if (typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+        const drafts = loadDrafts(store, this.draftStoreKey);
+        const id = this.draftID;
+        const was = drafts.get(id);
+        const same = empty ? !was : !!was && was.text === draft.text && (was.caret || 0) === (draft.caret || 0)
+          && (was.ws || '') === (draft.ws || '') && JSON.stringify(was.refs || []) === JSON.stringify(draft.refs);
+        if (!same) setDraft(drafts, store, this.draftStoreKey, id, draft, now);
+      }
+      this.syncDraftPresence();
+      return true;
+    }
     const drafts = loadDrafts(store, this.draftStoreKey);
     const was = drafts.get(this.draftID);
     const empty = !draft.text && !draft.refs.length;
@@ -1720,8 +1822,14 @@ export class AgentChat {
     this.draftWarning.textContent = ''; this.draftWarning.hidden = true;
     const curSession = this.identity?.session || 'unbound';
     const resumed = this.resumedDraft?.session === curSession ? this.resumedDraft : null;
-    const d = resumed || loadDrafts(store, this.draftStoreKey).get(this.draftID);
-    this.draftRun = this.identity?.run || this.unboundWritable?.run || this.p?.agent?.run || '';
+    const pending = this.pendingDraftTarget() && !this.draftTargetRun();
+    const memory = pending && this.pendingDraft && (this.pendingDraft.gen || 0) === (this.draftGen || 0)
+      ? { text: this.pendingDraft.text, caret: this.pendingDraft.caretStart, refs: [] } : null;
+    const d = resumed || memory || (typeof store !== 'undefined' && typeof loadDrafts === 'function'
+      ? loadDrafts(store, this.draftStoreKey).get(this.draftID) : null);
+    this.draftRun = this.identity?.run || this.unboundWritable?.run || this.waitingRun || this.p?.agent?.run || '';
+    this.pendingUserEdited = false;
+    this.retainedFromSession = '';
     this.input.value = d?.text || '';
     this.attachments = d?.refs || []; this.renderAttachments();
     this.draftCaret = Math.min(d?.caret || 0, this.input.value.length);
@@ -1851,6 +1959,9 @@ export class AgentChat {
         this.restoreScrollState(saved);
       }
     } else {
+      this.dialogProbe?.abort();
+      this.dialogProbe = null;
+      this.dialogProbeKey = '';
       this.cancelGhostProbe({ clearState: false });
       this.closeSlashMenu?.(); this.closeEffortPopover?.(false);
       if (this.editingComment) {
@@ -1958,6 +2069,18 @@ export class AgentChat {
       : activeHostID() === this.p.hostID && visiblePane(this.p.key));
   }
   canPoll() { return !this.disposed && this.active && this.visible && !document.hidden; }
+  get isChatFeedLive() {
+    if (typeof this._forceChatFeedLive === 'boolean') return this._forceChatFeedLive;
+    try {
+      if (typeof chatFeedLive === 'function') return !!chatFeedLive(this);
+    } catch { /* feed registry unavailable */ }
+    return false;
+  }
+  set isChatFeedLive(value) { this._forceChatFeedLive = !!value; }
+  onChatFeedState(live) {
+    if (this.disposed || this.loading || !this.canPoll()) return;
+    this.schedulePoll();
+  }
   schedulePoll() {
     this.syncChatFeed?.(this);
     const overrideMs = arguments.length ? arguments[0] : null;
@@ -1971,7 +2094,9 @@ export class AgentChat {
     if (ms === null) {
       const card = this.currentCard();
       const busy = !this.identity || !!this.unboundWritable || this.waiting || (this.sending?.size > 0) || card?.state === 'working' || !!card?.compacting;
-      ms = busy ? 1200 : 5000;
+      const live = !!this.isChatFeedLive && this.mode === 'latest' && !!this.identity?.session
+        && !this.waiting && !this.clearedSession && !this.isDead();
+      ms = live ? (busy ? 6000 : 25000) : (busy ? 1200 : 5000);
     }
     if (this.timer && this.pollDelay !== null && ms >= this.pollDelay) return;
     clearTimeout(this.timer);
@@ -2038,10 +2163,10 @@ export class AgentChat {
     const pageRun = typeof page?.run === 'string' ? page.run : '';
     const nextWaitingDefaultModel = typeof page?.defaultModel === 'string' ? page.defaultModel.trim() : '';
     const nextWaitingModelSelection = typeof page?.modelSelection === 'string' ? page.modelSelection.trim() : '';
-    const applyPageModel = () => {
+    const applyPageModel = (resolvedRun = pageRun) => {
       this.waitingDefaultModel = nextWaitingDefaultModel;
       this.waitingModelSelection = nextWaitingModelSelection;
-      this.waitingRun = pageRun;
+      this.waitingRun = resolvedRun;
     };
     this.applyLifecycle(page);
     if (this.isDead()) {
@@ -2088,16 +2213,45 @@ export class AgentChat {
       const prevIdentity = this.identity;
       const prevUnboundRun = this.unboundWritable?.run || '';
       const wasUnboundWritable = !!this.unboundWritable;
+      const prevWasPending = !(prevIdentity && prevIdentity.session) && !wasUnboundWritable;
+      const prevWaitingRun = this.waitingRun || '';
       const nextRun = page.run || this.p?.agent?.run || '';
-      const prevRun = prevIdentity?.run || prevUnboundRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+      const prevRun = prevIdentity?.run || prevUnboundRun || prevWaitingRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
       const crossRun = !!(prevRun && nextRun && prevRun !== nextRun);
+      const clearedByInvalidate = !!prevIdentity || (wasUnboundWritable && prevUnboundRun !== nextRun);
+      const carryLivePending = prevWasPending && !crossRun && (!!this.input?.value || !!this.attachments?.length || !!this.pendingUserEdited);
       if (prevIdentity) {
         this.clearDeliveredSlashReceipts(prevIdentity);
-        this.invalidateSession('session');
+        this.invalidateSession('session', nextRun);
       } else if (wasUnboundWritable && prevUnboundRun !== nextRun) {
-        this.invalidateSession('session');
+        this.invalidateSession('session', nextRun);
       }
       if (crossRun) {
+        if (!clearedByInvalidate) {
+          if ((this.input?.value || this.attachments?.length || this.pendingUserEdited) && prevWasPending && prevRun
+            && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+            const storeKey = this.draftStoreKey;
+            const oldID = `${this.p.ws}:${this.p.id}:pending:${prevRun}`;
+            const now = Date.now();
+            const draft = { text: this.input?.value || '', caret: this.draftCaret ?? this.input?.selectionStart ?? 0, refs: this.attachments || [], ws: this.p.ws };
+            if (typeof quoteDraftFits !== 'function' || quoteDraftFits(draft, now)) {
+              setDraft(loadDrafts(store, storeKey), store, storeKey, oldID, draft, now);
+            }
+          }
+          this.draftCaret = null;
+          const hadDraft = !!(this.input?.value || this.attachments?.length);
+          if (this.input?.value) {
+            this.input.value = '';
+            if (this.el) this.resizeInput?.();
+          }
+          if (Array.isArray(this.attachments) && this.attachments.length) {
+            this.attachments = [];
+            if (this.attachmentsEl) this.renderAttachments?.();
+          }
+          if (hadDraft) this.syncDraftPresence?.();
+        }
+        // Always purge stale :unbound storage on cross-run transitions, even
+        // when invalidateSession already ran and saved run-1 to :unbound.
         if (this.resumedDraft?.session !== 'unbound'
           && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
           const storeKey = this.draftStoreKey;
@@ -2105,44 +2259,122 @@ export class AgentChat {
           const drafts = loadDrafts(store, storeKey);
           if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
         }
-        this.draftCaret = null;
-        const hadDraft = !!(this.input?.value || this.attachments?.length);
-        if (this.input?.value) {
-          this.input.value = '';
-          if (this.el) this.resizeInput?.();
-        }
-        if (Array.isArray(this.attachments) && this.attachments.length) {
-          this.attachments = [];
-          if (this.attachmentsEl) this.renderAttachments?.();
-        }
-        if (hadDraft) this.syncDraftPresence?.();
+        this.pendingDraft = null;
+        this.pendingUserEdited = false;
       }
       this.unboundWritable = { engine: 'codex', run: nextRun };
       if (nextRun) this.draftRun = nextRun;
       this.waiting = false;
       if (this.input.disabled !== false) this.input.disabled = false;
-      if ((!wasUnboundWritable || crossRun) && !this.input?.value && !this.attachments?.length) this.restoreDraft();
+      const storeReady = typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id;
+      const pendingKeyForNext = nextRun ? `${this.p.ws}:${this.p.id}:pending:${nextRun}` : '';
+      if (carryLivePending) {
+        if (pendingKeyForNext && storeReady) {
+          const storeKey = this.draftStoreKey;
+          const drafts = loadDrafts(store, storeKey);
+          if (drafts.has(pendingKeyForNext)) setDraft(drafts, store, storeKey, pendingKeyForNext, { text: '', refs: [] }, Date.now());
+        }
+        this.pendingDraft = null;
+        this.pendingUserEdited = false;
+        this.saveDraft();
+      } else if ((!wasUnboundWritable || crossRun) && !this.input?.value && !this.attachments?.length && !this.pendingUserEdited) {
+        this.restoreDraft();
+        if (!this.input?.value && !this.attachments?.length && pendingKeyForNext && storeReady) {
+          const storeKey = this.draftStoreKey;
+          const drafts = loadDrafts(store, storeKey);
+          const pendingNext = drafts.get(pendingKeyForNext);
+          if (pendingNext && (pendingNext.text || pendingNext.refs?.length)) {
+            this.input.value = pendingNext.text || '';
+            this.attachments = Array.isArray(pendingNext.refs) ? [...pendingNext.refs] : [];
+            this.draftCaret = Math.min(pendingNext.caret || 0, this.input.value.length);
+            if (this.attachmentsEl) this.renderAttachments?.();
+            this.resizeInput?.();
+            setDraft(drafts, store, storeKey, this.draftID, pendingNext, Date.now());
+            setDraft(drafts, store, storeKey, pendingKeyForNext, { text: '', refs: [] }, Date.now());
+            this.pendingUserEdited = false;
+            this.syncDraftPresence?.();
+          } else if (drafts.has(pendingKeyForNext)) {
+            setDraft(drafts, store, storeKey, pendingKeyForNext, { text: '', refs: [] }, Date.now());
+          }
+        }
+      } else if (pendingKeyForNext && storeReady) {
+        // If invalidateSession already preloaded pending:nextRun into input on crossRun,
+        // promote it to :unbound and retire pending:nextRun so later edits/sends stick.
+        const storeKey = this.draftStoreKey;
+        const drafts = loadDrafts(store, storeKey);
+        if (drafts.has(pendingKeyForNext)) {
+          setDraft(drafts, store, storeKey, pendingKeyForNext, { text: '', refs: [] }, Date.now());
+          this.saveDraft();
+        }
+      }
       if (this.clearedBar) {
         if (this.clearedBanner) { this.clearedBar.textContent = this.clearedBanner; this.clearedBar.hidden = false; }
         else { this.clearedBar.textContent = ''; this.clearedBar.hidden = true; }
       }
       if (this.notice.textContent && this.notice.textContent === this.readNote) this.notice.textContent = '';
       this.readNote = '';
-      applyPageModel();
+      applyPageModel(nextRun);
       this.renderModel(this.currentCard());
       this.updateComposer();
       if (this.receipts && this.pending?.length) this.renderPending();
       this.rail?.syncVisibility?.();
       return;
     }
-    const waitPrevRun = this.identity?.run || this.unboundWritable?.run || '';
-    if (waitPrevRun && (this.input?.value || this.attachments?.length)) this.draftRun = waitPrevRun;
+    const prevIdentity = this.identity;
+    const prevUnboundRun = this.unboundWritable?.run || '';
+    const prevWaitingRun = this.waitingRun || '';
     const wasUnboundWritable = !!this.unboundWritable;
-    if (this.identity || wasUnboundWritable) this.invalidateSession('session');
+    const prevWasPending = !(prevIdentity && prevIdentity.session) && !wasUnboundWritable;
+    const waitPrevRun = prevIdentity?.run || prevUnboundRun || prevWaitingRun || this.draftRun || '';
+    const effectiveWaitRun = pageRun || (this.p?.info?.alive !== false ? (this.p?.agent?.run || '') : '');
+    const waitCrossRun = !!(waitPrevRun && effectiveWaitRun && waitPrevRun !== effectiveWaitRun);
+    const pendingWaitingCrossRun = waitCrossRun && prevWasPending;
+    if (waitPrevRun && (this.input?.value || this.attachments?.length)) this.draftRun = waitPrevRun;
+    if (prevIdentity || wasUnboundWritable) this.invalidateSession('session', effectiveWaitRun);
     else this.source = '';
+    if (waitCrossRun && this.resumedDraft?.session !== 'unbound'
+      && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+      const storeKey = this.draftStoreKey;
+      const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+      const drafts = loadDrafts(store, storeKey);
+      if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+    }
+    if (pendingWaitingCrossRun) {
+      if ((this.input?.value || this.attachments?.length || this.pendingUserEdited) && waitPrevRun
+        && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
+        const storeKey = this.draftStoreKey;
+        const oldID = `${this.p.ws}:${this.p.id}:pending:${waitPrevRun}`;
+        const now = Date.now();
+        const draft = { text: this.input?.value || '', caret: this.draftCaret ?? this.input?.selectionStart ?? 0, refs: this.attachments || [], ws: this.p.ws };
+        if (typeof quoteDraftFits !== 'function' || quoteDraftFits(draft, now)) {
+          setDraft(loadDrafts(store, storeKey), store, storeKey, oldID, draft, now);
+        }
+      }
+      this.draftCaret = null;
+      const hadDraft = !!(this.input?.value || this.attachments?.length);
+      if (this.input?.value) {
+        this.input.value = '';
+        if (this.el) this.resizeInput?.();
+      }
+      if (Array.isArray(this.attachments) && this.attachments.length) {
+        this.attachments = [];
+        if (this.attachmentsEl) this.renderAttachments?.();
+      }
+      this.pendingDraft = null;
+      this.pendingUserEdited = false;
+      if (hadDraft) this.syncDraftPresence?.();
+    }
     this.unboundWritable = null;
-    applyPageModel();
-    this.notice.textContent = this.readNote = page.waiting; this.waiting = true; this.updateComposer();
+    applyPageModel(effectiveWaitRun);
+    if (effectiveWaitRun) this.draftRun = effectiveWaitRun;
+    else if (waitCrossRun) this.draftRun = '';
+    this.notice.textContent = this.readNote = page.waiting; this.waiting = true;
+    if (this.input) this.input.disabled = this.isDead();
+    if (effectiveWaitRun && !this.input?.value && !this.attachments?.length && !this.pendingUserEdited
+      && !(this.identity && this.identity.session) && !this.unboundWritable) {
+      this.restoreDraft?.();
+    }
+    this.updateComposer();
     this.renderModel(this.currentCard());
     if (this.receipts && this.pending?.length) this.renderPending();
     this.rail?.syncVisibility?.();
@@ -2237,6 +2469,7 @@ export class AgentChat {
     const seq = ++this.seq;
     this.loading = true;
     this.loadingDir = dir;
+    this.updateEmptyTitle?.();
     this.nextTranscriptRead = Date.now() + 100;
     let nextPollMs = null;
     const ctl = new AbortController(); this.controller = ctl;
@@ -2252,6 +2485,8 @@ export class AgentChat {
       let page = await this.api.terminalChat(this.p.id, q, ctl.signal);
       if (this.disposed || seq !== this.seq) return;
       if (locationSignal?.aborted || (location?.valid && !location.valid())) { nextPollMs = 0; return; }
+      this.hasLoadedOnce = true;
+      this.updateEmptyTitle?.();
       if (page.waiting) {
         this.applyWaitingPage(page);
         return;
@@ -2288,20 +2523,52 @@ export class AgentChat {
           this.renderPending();
         }
         const nextBoundRun = page.identity?.run || '';
-        const prevOwnerRun = prevIdentity?.run || prevUnboundRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
+        const prevOwnerRun = prevIdentity?.run || prevUnboundRun || this.waitingRun || this.lastIdentity?.run || this.lifecycle?.releasedRun || this.draftRun || '';
         const crossBoundRun = !!(prevOwnerRun && nextBoundRun && prevOwnerRun !== nextBoundRun);
         const carryUnboundDraft = !prevIdentity && wasUnboundWritable && !crossBoundRun && (!!this.input?.value || !!this.attachments?.length);
-        const prevDraftID = carryUnboundDraft ? this.draftID : '';
-        const prevStoreKey = carryUnboundDraft ? this.draftStoreKey : '';
+        const adoptUnboundEdited = !prevIdentity && wasUnboundWritable && !crossBoundRun && !carryUnboundDraft && !!this.pendingUserEdited;
+        const prevDraftID = carryUnboundDraft ? `${this.p.ws}:${this.p.id}:unbound` : '';
+        const prevStoreKey = (carryUnboundDraft || adoptUnboundEdited) ? this.draftStoreKey : '';
+        const pendingBoundary = !prevIdentity && !wasUnboundWritable;
+        const pendingRun = this.waitingRun || this.draftRun || this.p?.agent?.run || '';
+        const pendingKeyName = pendingRun ? `${this.p.ws}:${this.p.id}:pending:${pendingRun}` : '';
+        const pendingCrossRun = pendingBoundary && (pendingRun && nextBoundRun
+          ? pendingRun !== nextBoundRun
+          : (!pendingRun && crossBoundRun && !!nextBoundRun));
+        const pendingMemoryConflict = pendingBoundary && !!this.pendingDraft
+          && (this.pendingDraft.gen || 0) !== (this.draftGen || 0);
+        const staleRetainedSession = pendingBoundary && !!this.retainedFromSession
+          && this.retainedFromSession !== (page.identity?.session || '') && !this.pendingUserEdited;
+        const pendingHasContent = pendingBoundary && !staleRetainedSession && (!!(this.input?.value) || !!(this.attachments?.length));
+        const pendingEdited = pendingBoundary && !!this.pendingUserEdited;
+        const adoptPending = (pendingHasContent || pendingEdited) && !pendingCrossRun && !pendingMemoryConflict;
+        const cleanPending = pendingBoundary ? pendingCrossRun : crossBoundRun;
+        const storeReady = typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id;
+        let pendingStored = null;
+        if (pendingBoundary && !adoptPending && !pendingCrossRun && pendingKeyName && storeReady) {
+          pendingStored = loadDrafts(store, this.draftStoreKey).get(pendingKeyName) || null;
+        }
+        const pendingStoredHasContent = !!(pendingStored && (pendingStored.text || pendingStored.refs?.length));
         const hadEditingComment = !!this.editingComment;
         this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: false });
-        if (!carryUnboundDraft) this.saveDraft();
-        if (crossBoundRun && this.resumedDraft?.session !== 'unbound'
+        if (!carryUnboundDraft && !adoptUnboundEdited && !adoptPending && !pendingCrossRun && !pendingBoundary) this.saveDraft();
+        if ((crossBoundRun || cleanPending)
           && typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && this.p?.ws && this.p?.id) {
           const storeKey = this.draftStoreKey;
           const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
           const drafts = loadDrafts(store, storeKey);
-          if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+          const now = Date.now();
+          if (crossBoundRun && this.resumedDraft?.session !== 'unbound' && drafts.has(unboundID)) {
+            setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, now);
+          }
+          if (cleanPending) {
+            const prefix = `${this.p.ws}:${this.p.id}:pending:`;
+            for (const id of [...drafts.keys()]) {
+              if (id.startsWith(prefix) && id.slice(prefix.length) !== nextBoundRun) {
+                setDraft(drafts, store, storeKey, id, { text: '', refs: [] }, now);
+              }
+            }
+          }
         }
         if (prevIdentity && (JSON.stringify(prevIdentity) !== identityKey || source !== (this.source || ''))) this.clearUploadState();
         if (prevIdentity) {
@@ -2349,12 +2616,73 @@ export class AgentChat {
         this.resetWindow();
         if (carryUnboundDraft) {
           const drafts = loadDrafts(store, prevStoreKey);
-          if (drafts.has(prevDraftID)) setDraft(drafts, store, prevStoreKey, prevDraftID, { text: '', refs: [] }, Date.now());
+          const now = Date.now();
+          if (drafts.has(prevDraftID)) setDraft(drafts, store, prevStoreKey, prevDraftID, { text: '', refs: [] }, now);
+          const carriedRun = page.identity?.run || this.draftRun || '';
+          const carriedPending = carriedRun ? `${this.p.ws}:${this.p.id}:pending:${carriedRun}` : '';
+          if (carriedPending && drafts.has(carriedPending)) setDraft(drafts, store, prevStoreKey, carriedPending, { text: '', refs: [] }, now);
           this.saveDraft();
+          this.pendingUserEdited = false;
           if (hadEditingComment) this.renderAttachments();
+        } else if (adoptUnboundEdited) {
+          const drafts = loadDrafts(store, prevStoreKey);
+          const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+          if (drafts.has(unboundID)) setDraft(drafts, store, prevStoreKey, unboundID, { text: '', refs: [] }, Date.now());
+          if (pendingKeyName && drafts.has(pendingKeyName)) setDraft(drafts, store, prevStoreKey, pendingKeyName, { text: '', refs: [] }, Date.now());
+          this.pendingDraft = null;
+          this.pendingUserEdited = false;
+          this.saveDraft();
+          if (hadEditingComment) this.renderAttachments?.();
+          else this.syncDraftPresence?.();
+          this.resizeInput?.();
+        } else if (adoptPending) {
+          if (pendingRun && storeReady) {
+            const storeKey = this.draftStoreKey;
+            const pendingKey = `${this.p.ws}:${this.p.id}:pending:${pendingRun}`;
+            const drafts = loadDrafts(store, storeKey);
+            if (drafts.has(pendingKey)) setDraft(drafts, store, storeKey, pendingKey, { text: '', refs: [] }, Date.now());
+          }
+          this.pendingDraft = null;
+          this.pendingUserEdited = false;
+          this.saveDraft();
+          if (hadEditingComment) this.renderAttachments?.();
+          else this.syncDraftPresence?.();
+          this.resizeInput?.();
+          this.restoreDraftCaret?.();
         } else {
-          this.restoreDraft();
+          let promotedStored = false;
+          if (pendingBoundary) {
+            if (pendingKeyName && storeReady) {
+              const storeKey = this.draftStoreKey;
+              const drafts = loadDrafts(store, storeKey);
+              const stored = drafts.get(pendingKeyName);
+              const boundID = this.draftID;
+              const existingBound = drafts.get(boundID);
+              const pendingIsNewer = !existingBound || Number(stored?.at || 0) >= Number(existingBound?.at || 0);
+              if (pendingStoredHasContent && stored && pendingIsNewer) {
+                setDraft(drafts, store, storeKey, boundID, stored, Date.now());
+                setDraft(drafts, store, storeKey, pendingKeyName, { text: '', refs: [] }, Date.now());
+                this.input.value = stored.text || '';
+                this.attachments = Array.isArray(stored.refs) ? [...stored.refs] : [];
+                this.draftCaret = Math.min(stored.caret || 0, this.input.value.length);
+                this.renderAttachments?.();
+                this.resizeInput?.();
+                this.restoreDraftCaret?.();
+                this.syncDraftPresence?.();
+                promotedStored = true;
+              } else if (drafts.has(pendingKeyName)) {
+                setDraft(drafts, store, storeKey, pendingKeyName, { text: '', refs: [] }, Date.now());
+              }
+            }
+            if (pendingCrossRun || pendingMemoryConflict) this.draftGen = (this.draftGen || 0) + 1;
+            this.pendingDraft = null;
+            this.pendingUserEdited = false;
+          }
+          if (!promotedStored) this.restoreDraft();
+          else if (hadEditingComment) this.renderAttachments?.();
         }
+        this.pendingUserEdited = false;
+        this.retainedFromSession = '';
         dir = 'latest';
         location = null;
       }
@@ -2521,6 +2849,7 @@ export class AgentChat {
       if (seq === this.seq) {
         this.loading = false;
         this.loadingDir = null;
+        this.updateEmptyTitle?.();
         if (this.dirtyTranscript && this.mode === 'latest' && nextPollMs === null) {
           nextPollMs = Math.max(0, this.nextTranscriptRead - Date.now());
         }
@@ -2599,10 +2928,22 @@ export class AgentChat {
     }
     this.tailEnd = undefined;
   }
-  invalidateSession(reason = 'cursor') {
+  invalidateSession(reason = 'cursor', nextTargetRun = '') {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
-    this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
     const prevIdentity = this.identity;
+    const wasUnbound = !!this.unboundWritable;
+    const hadSessionDraft = !!(prevIdentity && prevIdentity.session) || wasUnbound;
+    const storeAvailable = typeof store !== 'undefined' && typeof loadDrafts === 'function' && typeof setDraft === 'function' && !!this.p?.ws && !!this.p?.id;
+    this.saveDraft(); this.cancelRead(); this.cancelQueueRead();
+    const prevDraftRun = prevIdentity?.run || this.unboundWritable?.run || this.waitingRun || this.draftRun || this.lifecycle?.releasedRun || '';
+    const nextDraftRun = nextTargetRun || this.p?.agent?.run || this.waitingRun || '';
+    const crossRunSwitch = reason === 'session' && !!prevDraftRun && !!nextDraftRun && prevDraftRun !== nextDraftRun;
+    if (wasUnbound && crossRunSwitch && this.resumedDraft?.session !== 'unbound' && storeAvailable) {
+      const storeKey = this.draftStoreKey;
+      const unboundID = `${this.p.ws}:${this.p.id}:unbound`;
+      const drafts = loadDrafts(store, storeKey);
+      if (drafts.has(unboundID)) setDraft(drafts, store, storeKey, unboundID, { text: '', refs: [] }, Date.now());
+    }
     if (prevIdentity) {
       if (reason === 'session') this.clearDeliveredSlashReceipts?.(prevIdentity);
       this.interruptedRead = reason === 'session' && this.pending.length
@@ -2614,6 +2955,8 @@ export class AgentChat {
     this.pruneAttachmentPreviews(true);
     if (hadPreviews && this.attachments?.length) this.renderAttachments?.();
     this.identityKey = null; this.identity = null; this.source = ''; this.unboundWritable = null;
+    this.pendingUserEdited = false;
+    this.retainedFromSession = (!crossRunSwitch && prevIdentity?.session) ? prevIdentity.session : '';
     this.waitingDefaultModel = '';
     this.waitingModelSelection = '';
     this.waitingRun = '';
@@ -2621,7 +2964,37 @@ export class AgentChat {
     this.renderPending();
     this.renderModel();
     this.resetSessionActions(); this.clearUploadState();
-    this.resetWindow(); this.renderItems(true); this.input.disabled = true; this.updateComposer();
+    this.resetWindow(); this.renderItems(true);
+    if (crossRunSwitch) {
+      this.draftCaret = null;
+      this.pendingDraft = null;
+      const hadDraft = !!(this.input?.value || this.attachments?.length);
+      if (this.input?.value) {
+        this.input.value = '';
+        if (this.el) this.resizeInput?.();
+      }
+      if (Array.isArray(this.attachments) && this.attachments.length) {
+        this.attachments = [];
+        if (this.attachmentsEl) this.renderAttachments?.();
+      }
+      this.draftRun = nextDraftRun;
+      let restored = false;
+      if (nextDraftRun && storeAvailable) {
+        const nextID = `${this.p.ws}:${this.p.id}:pending:${nextDraftRun}`;
+        const nextDraft = loadDrafts(store, this.draftStoreKey).get(nextID);
+        if (nextDraft && (nextDraft.text || nextDraft.refs?.length)) {
+          this.input.value = nextDraft.text || '';
+          this.attachments = Array.isArray(nextDraft.refs) ? [...nextDraft.refs] : [];
+          this.draftCaret = Math.min(nextDraft.caret || 0, this.input.value.length);
+          if (this.attachmentsEl) this.renderAttachments?.();
+          this.resizeInput?.();
+          restored = true;
+        }
+      }
+      if (hadDraft || restored) this.syncDraftPresence?.();
+    }
+    this.input.disabled = !this.lifecycle || this.isDead();
+    this.updateComposer();
     this.schedulePoll();
   }
   invalidateReceipts(prevIdentity, reason) {
@@ -4275,6 +4648,7 @@ export class AgentChat {
   // even away and back to identical content, starts a new logical message.
   editDraft() {
     this.retryIntent = null;
+    if (this.pendingDraftTarget() || this.unboundWritable) this.pendingUserEdited = true;
     // Edits (including clearing) cancel recovery only for this draft slot.
     // Another session may still be waiting for its own failed-send receipt.
     const sending = this.draftSends?.get(JSON.stringify([this.draftStoreKey, this.draftID]));

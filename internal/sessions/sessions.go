@@ -1260,6 +1260,12 @@ func claudeFiles(ctx context.Context, home string) ([]string, error) {
 
 // codexFiles lists the root session rollouts below sessions/YYYY/MM/DD.
 // Subagent threads are filtered after their session_meta is read.
+//
+// Old, unchanged date directories reuse their cached sorted manifest without
+// opening the directory; recently modified directories are always enumerated
+// normally. A cached intermediate directory still re-checks each child's own
+// Lstat stamp, because adding a file below a date directory changes only that
+// day's stamp, not its ancestors'.
 func codexFiles(ctx context.Context, home string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1275,40 +1281,85 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 		}
 		return nil, err
 	}
-	if !info.IsDir() {
+	if !info.Mode().IsDir() {
 		return nil, nil // Do not follow a symlinked or non-directory root.
 	}
+	now := time.Now()
 	var files []string
 	var failures []error
 	pending := []string{root}
 	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		dir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		err := readSessionDir(ctx, dir, func(d os.DirEntry) error {
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if !dirInfo.Mode().IsDir() {
+			continue // Never follow a symlinked or replaced entry.
+		}
+		if cached, ok := codexDirManifests.lookup(dir, dirInfo, now); ok {
+			files = append(files, cached.files...)
+			// Push in reverse so the stack pops sorted directory names.
+			for i := len(cached.subdirs) - 1; i >= 0; i-- {
+				pending = append(pending, cached.subdirs[i])
+			}
+			continue
+		}
+		var dirFiles []string
+		var dirSubdirs []string
+		walkErr := codexReadDir(ctx, dir, func(d os.DirEntry) error {
 			path := filepath.Join(dir, d.Name())
 			if d.IsDir() {
 				if !strings.HasPrefix(d.Name(), ".") {
-					pending = append(pending, path)
+					dirSubdirs = append(dirSubdirs, path)
 				}
 				return nil
 			}
 			if transcriptEntry(d) {
-				files = append(files, path)
+				dirFiles = append(dirFiles, path)
 			}
 			return nil
 		})
-		if err != nil {
+		if walkErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
 			// WalkDir still visits partial entries after a ReadDir error, so
 			// keep files and subdirectories collected before the error too.
-			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				failures = append(failures, err)
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
 			}
 		}
+		sort.Strings(dirFiles)
+		sort.Strings(dirSubdirs)
+		files = append(files, dirFiles...)
+		if walkErr == nil && now.Sub(dirInfo.ModTime()) > codexDirStableAge {
+			// Cache only a stable directory whose stamp was unchanged across
+			// the read, so a concurrent mutation is never recorded as a stable
+			// manifest.
+			if after, aerr := os.Lstat(dir); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(dirInfo) {
+				codexDirManifests.store(dir, dirInfo, dirFiles, dirSubdirs)
+			}
+		}
+		// Push in reverse so the stack pops sorted directory names.
+		for i := len(dirSubdirs) - 1; i >= 0; i-- {
+			pending = append(pending, dirSubdirs[i])
+		}
 	}
-	sort.Strings(files)
+	if !slices.IsSorted(files) {
+		sort.Strings(files)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

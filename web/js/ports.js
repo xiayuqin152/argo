@@ -399,6 +399,17 @@ async function refresh({ manual = false } = {}) {
   const read = { focus, controller: new AbortController(), pending: false };
   refreshing = read;
   try {
+    const t0 = app.terminalsLoadingPromise;
+    if (t0 && typeof t0.then === 'function') {
+      const timeout = typeof setTimeout === 'function'
+        ? new Promise((resolve) => setTimeout(resolve, 150)) : Promise.resolve();
+      const aborted = new Promise((resolve) => {
+        if (read.controller.signal.aborted) resolve();
+        else read.controller.signal.addEventListener?.('abort', resolve, { once: true });
+      });
+      await Promise.race([t0.catch(() => {}), timeout, aborted]);
+      if (refreshing !== read || read.controller.signal.aborted) return;
+    }
     const r = await apiFor(focus.hostID).workspacePorts(ws, !!pop, { signal: read.controller.signal });
     if (refreshing !== read || !stillFocused(focus)) return;
     ports = normalizePorts(r);
