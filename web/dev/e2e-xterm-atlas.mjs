@@ -69,7 +69,12 @@ window.model = pane => {
 window.image = pane => pane.addon?._renderer._canvas.toDataURL();
 window.ready = true;
 </script>`;
-const files = { '/xterm.mjs': path.join(vendor, 'xterm.mjs'), '/xterm.css': path.join(vendor, 'xterm.css'), '/addon-webgl.mjs': addon };
+const files = {
+  '/xterm.mjs': path.join(vendor, 'xterm.mjs'),
+  '/deferred-reflow.mjs': path.join(vendor, 'deferred-reflow.mjs'),
+  '/xterm.css': path.join(vendor, 'xterm.css'),
+  '/addon-webgl.mjs': addon,
+};
 const server = http.createServer((req, res) => {
   if (req.url === '/') { res.setHeader('Content-Type', 'text/html'); res.end(html); return; }
   const file = files[req.url];

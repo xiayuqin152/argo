@@ -1,8 +1,10 @@
 import { isImage } from './images-model.js';
 import { beginNavigation } from './navigation.js';
+import { hasRunTasks } from './bgtasks.js';
 import { CODEX_RULES_NOTE, codexRulesPrompt } from './agent-kit-model.js';
 import { hoverImage, leaveImage } from './images.js';
 import { openLocalPath, pathRoutes } from './file-links.js';
+import { writeClipboard } from './clipboard.js';
 import { openPathMenu, hoverPath, leavePath } from './path-menu.js';
 import { terminalCommitLinks, findCommitTokens, probeCommits, openCommitMenu, commitHint, MAX_COMMITS } from './commit-links.js';
 import { answerable, answerMenuItems, openAnswer, copyAnswer } from './agent-answer.js';
@@ -19,17 +21,20 @@ import { Terminal } from '/vendor/xterm/xterm.mjs';
 import { OverlayScrollbarFitAddon } from './term-fit.js';
 import { Unicode11Addon } from '/vendor/xterm/addon-unicode11.mjs';
 import { SearchAddon } from './termsrch-addon.js';
-import { h, icon, $$, bus, isMac, basename, cliLogo, cliLabel, scrollIntoStrip, debounce, soon, store, stamp, patchChildren, morph, timeTag } from './util.js';
+import { h, icon, $$, bus, isMac, basename, within, cliLogo, cliLabel, scrollIntoStrip, debounce, soon, store, stamp, patchChildren, morph, timeTag } from './util.js';
 import { groupProfiles, lastCLI, rememberCLI, sourceLabel, profileSubtitle, profileTitle, cliLoad, checkoutNote, sameCheckoutText, levelBlocked, PERM_NOTE, PERM_NOTE_KEY, showPermNote } from './clis.js';
 import { AUTONOMY, levelOf } from './autonomy.js';
 import { stampName, taskRepos } from './taskrules.js';
 import { taskBrief, briefPrompt } from './taskflow-model.js';
+import { canSwitchGroup } from './profile-switch-model.js';
+import { sessionStart } from './session-start.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { closePaneText, closeTabText, closeNeedsConfirm, queueNote } from './close-text.js';
 import { earlyEnd, endReason } from './end-reason-model.js';
 import { api, apiFor, LiveSocket, ApiError, REQUEST_TIMEOUT_MS, terminalIoPath } from './api.js';
-import { activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
+import { activeHostID, clientFor, hostDirectory, HostScopedMap, HostScopedSet, resourceKey, sameHostID } from './host-client.js';
 import { activeSlot, storageSlot } from './host-storage.js';
+import { CHAT_WIDTHS, CHAT_SIZES } from './appearance-model.js';
 import { app, saveUi, saveUiNow, ctxUi, saveSettings, focusRef, stillFocused, hostFocused } from './state.js';
 import { deferRender } from './press.js';
 import { webSearchHint } from './websearch-model.js';
@@ -39,6 +44,7 @@ import { installTile, confirmTileClose, isTileTab, untileTab, tileJoinButton, pa
 import { trackPointer } from './pointer-drag.js';
 import { sameLogicalFocusTarget } from './focus.js';
 import { count, termStat, forgetTerm } from './perf.js';
+import { terminalFocus } from './terminal-focus.js';
 import { switchTimings } from './terminal-switch-timing.js';
 import { validTerminalList, sanitizeFloatingTerminal } from './layout-model.js';
 import { FloatingTerminal } from './floating-terminal.js';
@@ -47,7 +53,7 @@ import { paneHeadState, permissionMark, paneStateChip } from './panehead-model.j
 import { createPaneCloseButton, PANE_CLOSE_SEL, paneCloseVisible, paneCloseTitle } from './pane-close.js';
 import { gitOpBadge } from './git-op.js';
 import { opText } from './git-op-model.js';
-import { contextMenu, confirmDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter } from './ui.js';
+import { contextMenu, confirmDialog, promptDialog, toast, closeMenu, noProjectState, modal, toastError, ctxMeter, paintCtxMeter, dialogOpen, menuOpen, registerDialog } from './ui.js';
 import { statusText, statusShape } from './status-words.js';
 import { errorLine } from './error-model.js';
 import { failureContext } from './failure-diagnostics-model.js';
@@ -65,11 +71,11 @@ import { sshDrop, stillDropped, reconnectInput, dropText, latestCommand } from '
 import { stripPasteMarkers, pasteDecision, pasteGuard, pasteLarge, pasteMatchesSelection, referenceFor, pickTarget, findPathTokens, findUrls, resolveTermPath } from './linkage.js';
 import { handleTerminalLink, isHttpUrl, terminalLinkHint, isLoopbackUrl, remoteLinkHint, remotePathHint } from './link-actions.js';
 import { optionForcesSelection, selectDragHint } from './term-select.js';
-import { openTabSearch } from './tabsearch.js';
+import { openTabSearch, tabSearchOpen, closeTabSearch } from './tabsearch.js';
 import { inNativeShell, terminalSignal, writeClipboardText, clipboardImage, canAskClipboardImage } from './bridge.js';
 import { parseOsc52, osc52Accepted, isControlV, InputHold, clipboardImageFile, pastedImages, tooManyImagesText, unsupportedImagesText } from './clip-model.js';
 import { terminalSignalMessage, commandDoneMessage, answersProgramStatus, PROGRAM_STATUS_REPLY, osc7Dir } from './termsignal-model.js';
-import { contextOf, contextRoots, contextExists, contextLabel, focusPaths } from './contexts.js';
+import { contextOf, contextRoots, launchRoot, contextExists, contextLabel, focusPaths } from './contexts.js';
 import { hasCap, CAP } from './caps.js';
 import { TermFlow } from './termflow.js';
 import { TermBatch } from './termbatch.js';
@@ -77,6 +83,7 @@ import { TermPool, termPoolMax, pressureBudget, webglPressureBudget } from './te
 import { nextBackground } from './termconnect-model.js';
 import { uiStatus, attention, isUnread, stateLabel } from './agentstate.js';
 import { markAgentSeen, markTerminalSeen } from './agent-seen.js';
+import { formatCompactTokens } from './usage.js';
 import { usageHead, usageMetrics, usageTooltip, consumptionRows, cacheChip, cacheExpiryNote } from './usage.js';
 import { handedText } from './fork-model.js';
 import { linkUnknown, linkExhausted, linkDetail, newAttemptID } from './link.js';
@@ -95,8 +102,10 @@ import { CommandBlocks, installCommandBlocks, isFailed } from './cmdblocks.js';
 import { installTermSearch, closeTerminalSearch, openTerminalSearch, openWorkspaceSearch } from './termsrch.js';
 import { HIGHLIGHT_LIMIT } from './termsrch-model.js';
 import { TermMask } from './termmask.js';
+import { TerminalEdits } from './term-edits.js';
 import { installTermHints, closeTermHints } from './termhints.js';
 import { AgentChat } from './agent-chat.js';
+import { syncChatFeed } from './chat-changes.js';
 import { AgentRail, syncTermBodyRail } from './agentrail.js';
 import { logicalLines } from './agentrail-model.js';
 import { checkChip, locateCommandRow } from './checkchip-model.js';
@@ -105,10 +114,9 @@ import { planOf, chipText } from './agentplan-model.js';
 import { continueChip } from './agentcontinue.js';
 import { interruptItem, interruptChip } from './interrupt.js';
 import { restartItem } from './restart.js';
-import { overlapSummary } from './overlap-model.js';
 import { unmanagedAgents as manualAgentsOf, askText, targetKey } from './manual-agents.js';
 import { takeoverOffer, takeoverHint, takeoverWhenIdle, takeoverConfirmText } from './takeover-model.js';
-import { createImeGuard, bindImeGuard } from './ime.js';
+import { createImeGuard, bindImeGuard, isImeOwned } from './ime.js';
 import { noteFocus, forget, previousOf, landed } from './lastterm-model.js';
 import { tabIndexForDigit, digitForTab } from './tabkeys-model.js';
 import { agentNewline, agentCtrlEnter, isShiftEnter, isCtrlEnter } from './shiftenter.js';
@@ -116,8 +124,8 @@ import { stepTab, paneToward } from './panenav-model.js';
 import { createResizeGate } from './ptyresize.js';
 import { optionIsMetaFor, optionMetaOnKey } from './optionmeta.js';
 import { fontFamilyFor, clampFont, zoomStep, pinchSize, zoomHint } from './termfont.js';
-import { bindXtermTheme } from './term-scheme.js';
-import { editorBootGate } from './editor-boot-gate.js';
+import { bindXtermTheme, terminalDisplay } from './term-scheme.js';
+import { firstTerminalPaint } from './terminal-paint.js';
 import { agentNotifyItems, registerAgentNotifyCommands, workspaceLevel } from './agentnotify.js';
 import { agentBudgetItems, launchBudgetSummary, openBudgetPanel } from './agentbudget.js';
 import { createVisiblePoller, bindPageVisibility } from './polling.js';
@@ -128,10 +136,9 @@ const RECENT_CLIS = () => activeSlot('loom.agent.recent');
 // Recently launched CLIs of the host on screen, most recent first (the ＋ menu's order).
 export const recentCLIs = () => store.get(RECENT_CLIS(), []);
 // useCLI puts `name` first in that list: the ＋ menu's order, 「再开一个」, the
-// task dialog's CLI and the status bar's default CLI all follow it.
+// task dialog's CLI all follow it.
 export function useCLI(name) {
   store.set(RECENT_CLIS(), rememberCLI(store.get(RECENT_CLIS(), []), name));
-  bus.emit('recent-clis');
 }
 const SEEN = 'loom.seen';
 // Typing while HTTP fallback is also unreachable must never look accepted:
@@ -267,6 +274,7 @@ if (typeof document !== 'undefined') {
       }
       const fp = floating?.pane;
       if (fp?._updateDirty && (floating.visible(fp) || fp.chat?.active)) { fp._updateDirty = false; fp.update(); }
+      if (typeof refreshAgentState === 'function') refreshAgentState();
     }
   });
 }
@@ -318,6 +326,7 @@ function noteTitle(pane, title) {
 // window is the one the user is working in. The shell's key state is the
 // honest "this client is active" signal for geometry ownership.
 let nativeWindowKey = null;
+let windowFocus = 0;
 // every live pane of every workspace; the evicted ones of the current
 // workspace are released (revived when shown), the others are dropped
 // One status poller per Argo worktree, shared by every pane showing it. The
@@ -325,15 +334,15 @@ let nativeWindowKey = null;
 // the worktree is pending/running, so mounting ten panes with a finished
 // setup makes zero status requests.
 const setupWatch = new HostScopedMap();
-export function watchSetup(worktree, onChange) {
+export function watchSetup(worktree, onChange, hostID = activeHostID()) {
   // A poller keeps asking the host it started on, whatever the page shows later.
-  const hostID = activeHostID();
-  const watches = setupWatch.bound(hostID);
+  const targetHost = hostID || activeHostID();
+  const watches = setupWatch.bound(targetHost);
   let w = watches.get(worktree);
   if (!w) {
     w = { subs: new Set(), failures: 0, poller: null, unbindVisibility: null };
     w.poller = createVisiblePoller({
-      load: () => apiFor(hostID).worktreeSetupStatus(worktree),
+      load: () => apiFor(targetHost).worktreeSetupStatus(worktree),
       onData: (st) => {
         if (!watches.has(worktree)) return null;
         w.failures = 0;
@@ -366,14 +375,23 @@ export function watchSetup(worktree, onChange) {
 // The pool outlives workspace switches (parked panes keep their sockets), so its
 // keys name the host too.
 const poolKey = (id, hostID = activeHostID()) => resourceKey(hostID, 'terminal', id);
-const pool = new TermPool({ max: termPoolMax(app.settings.performanceMode), release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); } });
+const pool = new TermPool({
+  max: termPoolMax(app.settings.performanceMode),
+  isPinned: (_id, pane) => pane?.isOnScreen?.() === true,
+  release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); },
+});
 let floating = null, floatingLoaded = false;
 const isFloating = (p) => floating?.owns(p) || false;
 const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [floating.pane] : [])])];
 export const floatingTerminalState = () => sanitizeFloatingTerminal(floating?.state);
+export const floatingHasFocus = () => !!floating?.hasFocus();
 export const floatTerminal = (id) => floating?.open(panes.get(termKey(id))) || false;
 function carryFloatingLayout() {
-  if (!floating || !app.wsId) return;
+  if (!floating) return;
+  if (!app.wsId) {
+    if (floatingLoaded) app.ui.floatingTerminal = floatingTerminalState();
+    return;
+  }
   if (!floatingLoaded) {
     floatingLoaded = true;
     floating.restore(app.ui.floatingTerminal);
@@ -388,7 +406,7 @@ function carryFloatingLayout() {
 // gets one again the next time it is shown. Keyed by pane key.
 export const WEBGL_MAX = 12;
 const webglPool = new TermPool({ max: WEBGL_MAX, release: (p) => p.dropWebgl() });
-let root, tabsEl, bodyEl, addBtn, moreBtn, codeBtn;
+let root, tabsEl, bodyEl, addBtn, moreBtn, syncSessionTitle;
 let tabsSignature = ''; // what the strip last scrolled for (renderTabs)
 let workspaceState = 'idle'; // idle | loading | unknown | ready
 let workspaceIssue = null;    // {message, retry}
@@ -399,7 +417,7 @@ let settling = false;
 let settlingIds = new Set(); // the terminals it was drawn with
 let noticeEl = null;
 let blockMenu = () => null; // command-block menu, set by initTerminals
-let lastSelection = () => null; // (ctx) -> latest VS Code selection, set by main
+let lastSelection = () => null; // (ctx) -> latest code selection, set by main
 // One in-place tab rename at a time. The draft lives here (not in the input),
 // so a sidebar/agent re-render never loses what the user is typing.
 let renaming = null; // {id, key, pane, value, original, saving, error, focusPending, composing}
@@ -416,13 +434,6 @@ const withHost = (info, hostID = info?.hostID || activeHostID()) => ({ ...info, 
 let copyOnSelectSaid = false; // FT69-04
 const activeTab = () => { const t = T(); return t?.tabs.find((x) => x.id === t.active) || null; };
 const tabPanes = (tab) => leafKeys(tab?.tree).map((k) => panes.get(k)).filter(Boolean);
-// UD-07: files VS Code could not save, per workspace (loomd's bridge count).
-const unsavedFiles = new Map(); // ws id -> count
-export function setUnsavedFiles(ws, n) {
-  if (!ws) return;
-  if (n > 0) unsavedFiles.set(ws, n); else unsavedFiles.delete(ws);
-  for (const p of panes.values()) if (p.ws === ws) p.setUnsavedHint?.(n);
-}
 const {
   broadcasts, broadcastMeta, broadcastWs, broadcastOut,
   paneBroadcastInfo, allTabInfos, broadcastPanesOf,
@@ -434,6 +445,7 @@ const {
 } = createBroadcastController({
   activeTab, tabPanes, panes, tabOf: (ctx, key) => tabOf(ctx, key),
   dedupeHeads: (tab) => dedupeHeads(tab), renderTabs: () => renderTabs(),
+  isFloating: (p) => isFloating(p),
 });
 export { broadcasting, broadcastCount, broadcastSummary, setBroadcastMember, startBroadcast, stopBroadcast, toggleBroadcast };
 // What pasteGuard needs from a pane: an unopened xterm counts as 2004 off,
@@ -466,9 +478,6 @@ function removeLeaf(n, key) {
 function migrate(n) {
   if (!n || typeof n !== 'object') return null;
   if (n.t) return { k: 'terminal', id: n.t };
-  // The old 会话记录 history pane is gone. Drop its saved leaves through this
-  // existing restore cleanup; its PTY (a separate terminal leaf) is untouched.
-  if (n.k === 'agent-session' && n.view === 'history') return null;
   if (n.k) return PANE_TYPES.has(n.k) ? n : null;
   const a = migrate(n.a), b = migrate(n.b);
   if (!a) return b;
@@ -487,7 +496,7 @@ export function savePaneLeaf(key, fields) {
     if (value === undefined) delete leaf[field];
     else leaf[field] = value;
   }
-  saveUiNow();
+  saveUi();
   return true;
 }
 
@@ -531,6 +540,8 @@ function usageRows(u) {
 // Feature modules add actions under the popover's rows: fn(pane) → Node |
 // null, called on every refill (FT7-02 「现在压缩」).
 export const usagePopActions = [];
+let usageDialog = null;
+let usageFloated = false;
 function fillUsagePopover(pane) {
   if (!usagePop) return;
   const body = usagePop.querySelector('.up-body');
@@ -538,6 +549,7 @@ function fillUsagePopover(pane) {
 }
 function positionUsagePop(anchor) {
   if (!usagePop) return;
+  if (!anchor?.isConnected) { closeUsagePopover(); return; }
   const r = anchor.getBoundingClientRect();
   const b = usagePop.getBoundingClientRect();
   const left = Math.min(Math.max(8, r.left), window.innerWidth - b.width - 8);
@@ -547,37 +559,70 @@ function positionUsagePop(anchor) {
   usagePop.style.top = `${top}px`;
 }
 export function closeUsagePopover({ focus = false } = {}) {
+  const d = usageDialog;
+  usageDialog = null;
+  d?.remove();
   if (!usagePop) return;
   const anchor = usageAnchor;
-  usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null;
+  usagePop.remove(); usagePop = null; usagePane = null; usageAnchor = null; usageFloated = false;
   if (anchor) { anchor.setAttribute('aria-expanded', 'false'); if (focus && document.contains(anchor)) anchor.focus(); }
 }
 function toggleUsagePopover(pane, anchor) {
   if (usagePop && usagePane === pane && usageAnchor === anchor) { closeUsagePopover(); return; }
   closeUsagePopover();
-  usagePane = pane; usageAnchor = anchor;
+  usagePane = pane; usageAnchor = anchor; usageFloated = Boolean(pane?.floating);
   usagePop = h('div.usage-pop', { 'data-native-overlay': true, role: 'dialog', 'aria-label': '用量详情', tabindex: '-1' },
     h('div.up-head', h('b', '用量'), h('span.hint', '上下文占用与累计消耗分开显示'),
       h('button.icon-btn', { type: 'button', title: '关闭', 'aria-label': '关闭用量详情', onclick: () => closeUsagePopover({ focus: true }) }, icon('x'))),
     h('div.up-body'));
-  document.body.append(usagePop);
+  (document.getElementById('overlays') || document.body).append(usagePop);
+  usageDialog = typeof registerDialog === 'function' ? registerDialog({
+    close: () => closeUsagePopover({ focus: false }),
+    onShortcut: (id) => { if (id === 'closeTab') closeUsagePopover({ focus: true }); },
+  }) : null;
   fillUsagePopover(pane);
   anchor.setAttribute('aria-expanded', 'true');
   positionUsagePop(anchor);
   usagePop.focus();
 }
 document.addEventListener('pointerdown', (e) => {
-  if (!usagePop) return;
+  if (!usagePop || (usageDialog && !usageDialog.isTop()) || menuOpen()) return;
   if (usagePop.contains(e.target) || usageAnchor?.contains(e.target)) return;
   closeUsagePopover();
 }, true);
 document.addEventListener('keydown', (e) => {
-  if (!usagePop || e.key !== 'Escape') return;
-  e.preventDefault(); e.stopPropagation();
-  closeUsagePopover({ focus: true });
+  if (!usagePop || e.defaultPrevented || isImeOwned(e) || (usageDialog ? !usageDialog.isTop() : dialogOpen()) || menuOpen()) return;
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    closeUsagePopover({ focus: true });
+    return;
+  }
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault(); e.stopPropagation();
+    const items = [...(usagePop.querySelectorAll?.('button:not([disabled]), [tabindex]:not([tabindex="-1"])') || [])]
+      .filter((el) => !el.hidden && !el.disabled && (el.offsetParent === undefined || el.offsetParent !== null));
+    if (!items.length) { usagePop.focus?.(); return; }
+    const i = items.indexOf(document.activeElement);
+    const next = e.shiftKey
+      ? (i <= 0 ? items[items.length - 1] : items[i - 1])
+      : (i < 0 || i >= items.length - 1 ? items[0] : items[i + 1]);
+    next?.focus?.();
+  }
 }, true);
 window.addEventListener('resize', () => { if (usagePop) positionUsagePop(usageAnchor); });
 bus.on('workspace', () => closeUsagePopover());
+bus.on('host', () => closeUsagePopover());
+bus.on('context', () => closeUsagePopover());
+bus.on('terminal-disposed', ({ id, hostID } = {}) => {
+  if (usagePane && usagePane.id === id && sameHostID(usagePane.hostID, hostID)) closeUsagePopover();
+});
+bus.on('settings-visibility', (open) => { if (open) closeUsagePopover(); });
+bus.on('overview-visibility', (open) => { if (open) closeUsagePopover(); });
+bus.on('floating-terminal', (st) => {
+  if (!usagePop) return;
+  if (usageFloated && (!st || st.collapsed || st.id !== usagePane?.id || !sameHostID(st.hostID, usagePane?.hostID))) closeUsagePopover();
+  else if (!usageFloated && st && st.id === usagePane?.id && sameHostID(st.hostID, usagePane?.hostID)) closeUsagePopover();
+});
 
 // FT81-01: hand a CLI typed into a plain terminal to Argo. The menu offers
 // it only with a bound native session; while the CLI works or asks, the
@@ -730,7 +775,15 @@ function swapPaneTerminal(old, info) {
   bus.emit('terminals-changed');
 }
 
-const answerSource = (pane) => ({ run: pane.agent?.run || 'unmanaged:' + pane.id, ws: pane.ws, terminal: pane.id, ctx: pane.ctx, ...(!pane.agent ? { session: pane.info.unmanaged?.session, hostID: activeHostID(), title: pane.label() } : {}) });
+const answerSource = (pane) => ({
+  run: pane.agent?.run || 'unmanaged:' + pane.id,
+  ws: pane.ws,
+  terminal: pane.id,
+  ctx: pane.ctx,
+  hostID: pane.hostID || activeHostID(),
+  ...(isFloating(pane) ? { floating: true } : {}),
+  ...(!pane.agent ? { session: pane.info.unmanaged?.session, title: pane.label() } : {}),
+});
 
 // Entries other modules add to an Agent pane's 「会话操作」 menu: fn(pane)
 // returns a menu item or null (delivery.js: the screenshot, FT22-03).
@@ -739,23 +792,29 @@ export const addPaneMenuItem = (fn) => { paneMenuItems.push(fn); };
 function openPaneMenu(pane, anchor) {
   const r = anchor.getBoundingClientRect();
   anchor.setAttribute('aria-expanded', 'true');
-  const a = pane.card();
-  const members = Array.isArray(a?.members) ? a.members : [];
-  const leader = a?.leader === true;
+  const rawCard = pane.card();
+  const a = rawCard && !rawCard.hostID && pane.hostID ? { ...rawCard, hostID: pane.hostID } : rawCard;
   const items = [interruptItem(a), restartItem(a)].filter(Boolean);
-  if (leader || members.length) {
-    items.push({ label: '团队', icon: 'agents',
-      onClick: () => bus.emit('agent-session-view', { run: pane.agent?.run, view: 'team' }) });
+  if (app.settings.workspaceMode === 'session' && pane.chat?.active) {
+    const choices = (key, label, options) => ({ label, options, value: app.settings[key],
+      onSelect: value => { app.settings[key] = value; saveSettings(); } });
+    items.unshift(choices('chatWidth', '行宽', CHAT_WIDTHS), choices('chatTextSize', '字号', CHAT_SIZES), '-');
+    const run = pane.agent?.run;
+    if (pane.checkLast) items.push({
+      label: '最近检查', sub: pane.checkEl.textContent, warn: pane.checkEl.dataset.tone === 'bad',
+      onClick: () => { pane.chat.setActive(false, true); pane.jumpToCheck(); },
+    });
+    if (run) items.push({ label: '分叉会话…', icon: 'branch', onClick: () => bus.emit('fork-open', { run, source: { hostID: pane.hostID, ws: pane.ws, terminal: pane.id } }) });
   }
   if ((pane.agent && answerable(a)) || (!pane.agent && pane.info.unmanaged?.session?.id)) items.push(...answerMenuItems(answerSource(pane)));
   // FT81-01: a narrow pane hides the 「未托管」 tag; its entry stays here.
   const takeover = takeoverItem(pane);
   if (takeover) items.push(takeover);
   for (const fn of paneMenuItems) { const it = fn(pane); if (it) items.push(it); }
-  const notify = agentNotifyItems(pane.agent?.run, pane.ws);
+  const notify = agentNotifyItems(pane.agent?.run, pane.ws, { hostID: pane.hostID, card: a });
   if (items.length && notify.length) items.push('-');
   items.push(...notify);
-  if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn })); }
+  if (pane.agent) { if (notify.length) items.push('-'); items.push(...agentBudgetItems(pane.agent.run, { anchor: pane.moreBtn, hostID: pane.hostID, ws: pane.ws, card: a })); }
   if (!items.length) { anchor.setAttribute('aria-expanded', 'false'); return; }
   contextMenu(r.left, r.bottom + 4, items, { anchor, label: '会话操作' });
 }
@@ -764,7 +823,7 @@ function setText(node, text) { if (node.textContent !== text) node.textContent =
 
 class TerminalPane {
   static NO_BROADCAST = Object.freeze({ tab: null, targets: Object.freeze([]) });
-  static FOCUS_EXEMPT = 'button, input, textarea, select, a[href], [role="button"], [tabindex="0"], [contenteditable], .term-search, .term-hints, .dq-composer, .agent-rail, .pane-prev, .pane-banner';
+  static FOCUS_EXEMPT = 'button, input, textarea, select, a[href], [role="button"], [tabindex="0"], [contenteditable], .term-search, .term-hints, .term-edits, .dq-composer, .agent-rail, .pane-prev, .pane-banner';
   constructor(info, { lazy = false } = {}) {
     this.kind = 'terminal';
     this.id = info.id;
@@ -778,13 +837,13 @@ class TerminalPane {
     this.wheel = { events: 0, sends: 0 };
     this.wheelFrame = frameBatcher((all) => { this.wheel.sends++; this.sendNow(all); }, undefined, joinBytes);
     this.probes = []; // bounded startup observations after Enter
-    this.logoEl = h('span.pane-logo', { style: { display: 'inline-flex' } });
+    this.logoEl = h('span.pane-logo');
     this.st = h('span.st.sm', { 'aria-hidden': 'true' });
     this.nameEl = h('span.nm');
     // WOW-06: 「上游出错」「等你回答」「退出码 1」 beside the CLI name; a click
     // opens the session info at its error or question block.
     this.stateChip = h('button.pane-agent-state', { type: 'button', hidden: true, 'aria-label': '查看 Agent 状态详情',
-      onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: this.stateChip.dataset.kind === 'waiting' ? 'ask' : 'error' }) });
+      onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, hostID: this.hostID, ws: this.ws, ctx: this.ctx, view: this.stateChip.dataset.kind === 'waiting' ? 'ask' : 'error' }) });
     // CLI-8: the CLI's current native model (a wrapper's real model).
     this.modelEl = h('span.pane-model', { hidden: true });
     this.tagEl = h('span.pane-tag', { hidden: true });
@@ -827,18 +886,20 @@ class TerminalPane {
     this.stopChip = h('span.pane-interrupted', { hidden: true, role: 'status' }); // 「已打断 · 撤回…」 (interrupt.js)
     this.usageFull = h('span.usage-full');
     this.usageMini = h('span.usage-mini');
+    this.usageContext = h('span.usage-context');
     this.usageMeter = ctxMeter();
     this.usageEl = h('button.pane-usage', { type: 'button', hidden: true, title: '用量详情', 'aria-label': '用量详情', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
-      onclick: (e) => toggleUsagePopover(this, e.currentTarget) }, this.usageFull, this.usageMini, this.usageMeter);
+      onclick: (e) => toggleUsagePopover(this, e.currentTarget) }, this.usageFull, this.usageMini, this.usageContext, this.usageMeter);
     // FT29-03: the agent's last test/build/lint command; a click scrolls to
     // its line in this terminal, like the user-message rail.
     this.checkEl = h('button.pane-check', { type: 'button', hidden: true, 'aria-label': '最近一次测试或构建', onclick: () => this.jumpToCheck() });
     // FT7-01: how long a waiting Agent's prompt cache stays warm.
     this.cacheEl = h('span.pane-cache', { hidden: true });
+    this.scopeBtn = h('button.pane-scope', { type: 'button', title: '切换工作区', onclick: () => bus.emit('run', 'switchContext') });
     this.changeBtn = h('button.pane-link', { type: 'button', hidden: true,
-      title: `审阅这个 Agent 的改动 (${shortcutOf('reviewAgent')})：开始工作时的提交 → 当前工作区，含共享的未提交改动`,
-      onclick: () => bus.emit('agent-review', { run: this.agent?.run }) }, icon('diff'), h('span', '改动'));
-    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '打开团队', 'aria-label': '打开团队', onclick: () => bus.emit('agent-session-view', { run: this.agent?.run, view: 'team' }) });
+      title: `查看会话涉及的文件或工作区未提交改动 (${shortcutOf('reviewAgent')})`,
+      onclick: () => bus.emit('agent-review', { hostID: this.hostID, ws: this.ws, ctx: this.ctx, run: this.agent?.run, terminal: this.id, cwd: this.info.cwdNow || this.info.cwd }) }, icon('diff'), h('span', '文件改动'));
+    this.membersBtn = h('button.pane-link.pane-members', { type: 'button', hidden: true, title: '查看子代理和任务', 'aria-label': '查看子代理和任务', onclick: () => bus.emit('show-delegates', { hostID: this.hostID, ws: this.ws, ctx: this.ctx, terminal: this.id, intent: beginNavigation() }) }, '子代理');
     this.moreBtn = h('button.icon-btn.pane-more', { type: 'button', hidden: true, title: '会话操作', 'aria-label': '会话操作', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       onclick: (e) => openPaneMenu(this, e.currentTarget) }, icon('more'));
     // 拆分窗格头部右侧的小 ×（pane-close.js）；点击就是关闭窗格 ⌘W 的同一个函数。
@@ -862,7 +923,6 @@ class TerminalPane {
     // the previous command while the tab broadcasts.
     this.bcastBtn = h('button.pane-bcast', { type: 'button', hidden: true, onclick: () => { setBroadcastMember(this, this.bcastBtn.getAttribute('aria-pressed') !== 'true'); this.focus(); } }, '参与广播');
     this.bcastBusy = h('span.pane-bcast-busy', { hidden: true, title: '广播的输入会进入正在运行的程序，或排在它后面执行' }, '忙：上一条还没结束');
-    this.unsavedHint = h('span.pane-unsaved', { hidden: true, role: 'status' });
     this.host = h('div.xterm-host');
     // TM-08: shown only while the user reads scrollback and output arrives
     // below; back at the bottom (or on the alternate screen) it goes away.
@@ -899,10 +959,10 @@ class TerminalPane {
     const chipAnchor = typeof document !== 'undefined' && typeof document.createComment === 'function' ? document.createComment('pane-chips') : null;
     this._chipAnchor = chipAnchor && (typeof Node === 'undefined' || chipAnchor instanceof Node) ? chipAnchor : null;
     this._actsEl = h('div.acts');
-    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.unsavedHint, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.changeBtn, this.membersBtn,
+    this.head = h('div.pane-head', this.logoEl, this.st, this.bcastHint, this.bcastBtn, this.bcastBusy, this.nameEl, this.stateChip, this.modelEl, this.permEl, this.remoteEl, this.tagEl, this.dirEl, this.gitOpEl, this.linkChip, this.stopChip, this._chipAnchor, this.cacheEl, this.usageEl, this.checkEl, this.scopeBtn, this.changeBtn, this.membersBtn,
         this._actsEl, this.moreBtn, this.closeBtn);
     this.mountPanePlugins();
-    this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id } },
+    this.el = h('div.pane.pane-term', { dataset: { pane: this.key, term: this.id, ...(this.hostID ? { host: this.hostID } : {}), ...(this.ws ? { ws: this.ws } : {}) } },
       this.head, this.sshEl, this.host, this.banner);
     this.el.addEventListener('mousedown', (e) => {
       const target = e.target?.closest ? e.target : e.target?.parentElement;
@@ -910,7 +970,13 @@ class TerminalPane {
       if (target.closest('.agent-chat')) {
         if (typeof pool !== 'undefined' && typeof poolKey === 'function') pool.touch(poolKey(this.id, this.hostID));
         if (this.released && this.el?.isConnected) this.revive?.();
-        this.markSeen();
+        const hadPane = typeof panes !== 'undefined' && panes.has(this.key);
+        if (typeof onFocus === 'function') onFocus(this.key);
+        if (typeof windowActive !== 'function' || windowActive(this)) {
+          if (!hadPane || typeof onFocus !== 'function' || typeof this.unread !== 'function' || this.unread()) {
+            this.markSeen();
+          }
+        }
       } else if (!target.closest(TerminalPane.FOCUS_EXEMPT)) focusNextFrame(() => this.focus(), { valid: () => this.el.isConnected });
     });
     // The capture route is the single action route for terminal HTTP links.
@@ -918,6 +984,10 @@ class TerminalPane {
     // activate callbacks are no-ops. A link mousedown in a mouse-reporting TUI
     // must not also send xterm's mouse report to the PTY.
     this.host.addEventListener('mousedown', (ev) => {
+      if (ev.target.closest?.('.term-edits')) {
+        this.linkDown = { x: ev.clientX, y: ev.clientY, url: this.urlAtEvent(ev) };
+        return;
+      }
       this.markInputSource('mouse');
       this.syncSelectMode(ev);
       if (ev.button !== 0) return;
@@ -940,6 +1010,7 @@ class TerminalPane {
     this.el.addEventListener('paste', (e) => this.onPaste(e), true);
     // FT69-02: ⌘C / Ctrl+C on xterm's textarea; this runs before xterm's copy.
     this.host.addEventListener('copy', (e) => {
+      if (e.target.closest?.('.term-edits')) return;
       const tidy = this.tidySelection();
       if (tidy === null || !e.clipboardData) return;
       e.clipboardData.setData('text/plain', tidy);
@@ -952,7 +1023,7 @@ class TerminalPane {
     // full-screen program that tracks the mouse gets the right click itself
     // (xterm has already reported it); Shift+right-click still opens the menu.
     this.el.addEventListener('contextmenu', (e) => {
-      if (!this.host.contains(e.target)) return;
+      if (!this.host.contains(e.target) || e.target.closest?.('.term-edits')) return;
       e.preventDefault();
       e.stopPropagation();
       if (this.term?._core?.coreMouseService?.areMouseEventsActive && !e.shiftKey) return;
@@ -1006,6 +1077,7 @@ class TerminalPane {
     this.setupText = '';
     this.setupTitle = '';
     this.setupUnwatch = null;
+    this.focusOutSent = false;
     this.chat = null;
     // W1: do not connect here. A workspace switch creates a pane for every
     // terminal it lists; the visible ones connect first (connectShown, or
@@ -1048,7 +1120,7 @@ class TerminalPane {
         this.unwatchSetup?.();
         this.unwatchSetup = null;
       }
-    });
+    }, this.hostID);
   }
   makeTerm() {
     this.fontMeasurementPending = false;
@@ -1114,6 +1186,18 @@ class TerminalPane {
       // only xterm's mouse reports for that gesture; coordinates and mode are
       // still owned by xterm for non-link areas.
       if (this.suppressMouseReports && isXtermMouseReport(d)) return;
+      // Keep the underlying CLI focused while its Chat view or quick-composer
+      // owns focus inside this pane ONLY on hosts that advertise
+      // terminal.suggestion (older ptyd builds cannot classify reverse-video
+      // first-cell dim placeholders when terminalFocus stays true).
+      if (d === '\x1b[O' && (typeof document === 'undefined' || !document.hidden)
+        && (this.chat?.active || this.el?.querySelector?.('.dq-composer') || (typeof document !== 'undefined' && this.el?.contains?.(document.activeElement)))
+        && this.supportsSuggestionFocus()) {
+        if (this.focusOutSent) this.restoreTerminalFocusReport();
+        return;
+      }
+      if (d === '\x1b[O') this.focusOutSent = true;
+      else if (d === '\x1b[I') this.focusOutSent = false;
       if (user && this.inputHold.push({ d, user, source })) return;
       this.takeInput(d, user, source);
     });
@@ -1221,8 +1305,22 @@ class TerminalPane {
   sendViewerReady() {
     const v = this.viewerLaunch, socket = this.sock, term = this.term;
     if (!v || v.sent || document.hidden || this.released || this.syncing || !socket?.open || v.socket !== socket || v.generation !== socket.generation || !term) return;
-    this.openTerm();
+    const needsDisplay = this.displaySupported && !this.chat?.active;
+    // A pane launched while hidden/collapsed or before window focus cannot
+    // send its display claim; keep viewer readiness pending until it can.
+    if (needsDisplay && (!this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight)) return;
+    const opening = this._viewerOpen;
+    this._viewerOpen = true;
+    try { this.openTerm(); } finally { this._viewerOpen = opening; }
     if (this.term !== term || !term.element || !this.inputOriginSupported) { this.showBanner('终端颜色应答尚未就绪，Codex未启动。'); return; }
+    if (needsDisplay) {
+      // openTerm mounts xterm synchronously, before the reveal frame sets
+      // `opened`; startup still needs the color/geometry reply ahead of ready.
+      this.sendDisplay(false, true);
+      // With Web Locks viewFocus, sendView obtains focusSeq asynchronously and
+      // returns false until then; sentDisplay proves the display frame went out.
+      if (!this.sentDisplay) return;
+    }
     this.inputQueue(true);
     v.sent = socket.sendJSON({ type: 'viewer-ready', viewer: v.proof });
   }
@@ -1251,6 +1349,7 @@ class TerminalPane {
   }
   // LRU eviction (termpool.js): free the xterm and the socket; revive() on demand
   release() {
+    if (typeof usagePane !== 'undefined' && usagePane === this) closeUsagePopover();
     switchTimings.forget(this);
     this.mountGeneration = (this.mountGeneration || 0) + 1;
     // LRU 恢复会重建 xterm；把回看意图交给同一条回放完成路径。
@@ -1291,6 +1390,7 @@ class TerminalPane {
     if (!(this.chat?.active && this.chat?.visible)) this.chat?.cancelRead();
     this.unwatchSetup?.();
     this.unwatchSetup = null;
+    this._observedOnce = false;
     this.host.textContent = '';
     this.setNewOutput(false);
     this.setTopNote(false);
@@ -1298,10 +1398,16 @@ class TerminalPane {
     // After flow.closed(): a pending replay was just queued and belongs to no
     // screen any more.
     termBatch.drop(this);
+    if (typeof bg !== 'undefined') {
+      bg.shown.delete(this);
+      if (bg.started.delete(this) && typeof bgPump === 'function') bgPump();
+    }
   }
   revive() {
     if (!this.released) return;
     this.makeTerm();
+    this._observedOnce = false;
+    if (this.info) this.applySetupSummary?.({ update: false });
     this.connect();
   }
   get ctx() { return isFloating(this) ? floating.state.ctx : termCtx.bound(this.hostID).get(this.id); }
@@ -1311,6 +1417,7 @@ class TerminalPane {
   set agentReleased(v) { this.releasedRun = v ? (this.releasedRun || true) : null; }
   get isAgentPane() { return !!this.agent || !!this.info?.unmanaged?.engine; }
   get bracketedMode() { return !!this.term?.modes?.bracketedPasteMode; }
+  closeHints() { if (typeof closeTermHints === 'function') closeTermHints(this); }
   setBroadcastHint(on) {
     if (this.bcastHint) this.bcastHint.hidden = !on;
     (this.head || this.bcastHint?.parentElement)?.classList?.toggle('bcast-excluded', !!on);
@@ -1331,14 +1438,6 @@ class TerminalPane {
     if (!this.bcastBusy) return;
     const on = this.bcastBtn?.getAttribute('aria-pressed') === 'true' && !this.bcastBtn.hidden;
     this.bcastBusy.hidden = !(on && busyState(this.blocks?.recs) === 'busy');
-  }
-  // UD-07: VS Code could not save n files before this Agent got the focus.
-  setUnsavedHint(n) {
-    const show = n > 0 && this.isAgentPane;
-    this.unsavedHint.hidden = !show;
-    const text = show ? `${n} 个文件未保存，Agent 读到的是旧内容` : '';
-    if (this.unsavedHint.textContent !== text) this.unsavedHint.textContent = text;
-    this.unsavedHint.title = show ? text + '。在编辑器里保存成功后，这条提示会消失。' : '';
   }
   // Input from this view's keyboard, paste or mouse (user), or xterm's own
   // replies, on to the terminal and any broadcast group.
@@ -1377,6 +1476,24 @@ class TerminalPane {
   takeInput(d, user, source) {
     if (user && this.agent && !isXtermMouseReport(d) && inputHold?.(this, d)) return;
     this.userInput(d, user, source);
+  }
+  supportsSuggestionFocus() {
+    if (typeof hasCap !== 'function' || !CAP?.terminalSuggestion) return true;
+    return !this.hostID || this.hostID === activeHostID()
+      ? hasCap(CAP.terminalSuggestion)
+      : !!hostDirectory?.()?.get?.(this.hostID)?.capabilities?.includes(CAP.terminalSuggestion);
+  }
+  restoreTerminalFocusReport() {
+    if (!this.supportsSuggestionFocus()) return;
+    if (!this.focusOutSent || !this.info?.alive) return;
+    // Wait until the xterm instance exists and replay has completed before clearing focusOutSent.
+    if (!this.term || this.syncing) return;
+    if (!this.term._core?.coreService?.decPrivateModes?.sendFocus) {
+      this.focusOutSent = false;
+      return;
+    }
+    this.focusOutSent = false;
+    this.takeInput('\x1b[I', false, 'focus');
   }
   // MAC-02: in an Agent terminal inside the Mac shell, ⌃V first asks the
   // shell whether the Mac clipboard holds an image (Claude Code's image paste
@@ -1627,7 +1744,11 @@ class TerminalPane {
       core: true,
       adopt,
       onOpen: () => {
+        this.viewFocus = terminalFocus;
+        this.viewClaim = null;
         this.viewerLaunch = null;
+        this.displaySupported = false;
+        this.sentDisplay = null;
         this.syncing = true;
         this._hasSnapshot = false;
         this.showBanner(null);
@@ -1638,6 +1759,7 @@ class TerminalPane {
       onText: (m) => {
         termStat(this.id, this.hostID).msgs++;
         if (m.type === 'snapshot') {
+          this.displaySupported = !!m.displaySupported;
           this.viewerLaunch = m.viewer ? { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false } : null;
           this.syncing = true;
           if (!this.flow?.snapshot(m)) {
@@ -1649,7 +1771,7 @@ class TerminalPane {
           this._hasSnapshot = true;
           this.blocks.onSnapshot(m); // flow first: it may reset the view and blocks
           this.updateSshDrop();
-          if (this.el?.offsetParent) editorBootGate.open(); // a visible terminal has its first screen
+          if (this.el?.offsetParent) firstTerminalPaint.open(); // a visible terminal has its first screen
         }
         else if (m.type === 'viewer-request') { this.viewerLaunch = { proof: m.viewer, socket: this.sock, generation: this.sock.generation, sent: false }; this.sendViewerReady(); }
         else if (m.type === 'viewer-started') { this.viewerLaunch = null; this.info.awaitingViewer = false; this.showBanner(null); if (this.chat?.active) this.chat.onLifecycleChange?.(); }
@@ -1682,7 +1804,7 @@ class TerminalPane {
           this.info.unmanagedExited = this.info.unmanaged || this.info.unmanagedExited;
           this.info.unmanaged = undefined;
           this.update(); renderTabs();
-          if (this.chat?.active) this.chat.onLifecycleChange?.();
+          this.chat?.onLifecycleChange?.();
           reconcileBroadcast(tabOf(this.ctx, this.key));
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           // A manual CLI's terminal has no server-side agent event; the count
@@ -1712,9 +1834,19 @@ class TerminalPane {
           this.linkInfo = {};
           this.refreshLinkNotice();
           this.showBanner('终端已不存在', true);
-          if (this.chat?.active) this.chat.onLifecycleChange?.();
+          this.chat?.onLifecycleChange?.();
           if (typeof syncRemotePoller === 'function') syncRemotePoller();
           bus.emit('terminal-ended');
+          const mounted = typeof panes !== 'undefined' ? (typeof panes.bound === 'function' ? panes.bound(this.hostID) : panes) : null;
+          if (mounted && mounted.get(this.key) !== this && (typeof isFloating !== 'function' || !isFloating(this))) {
+            const v = typeof visited !== 'undefined' ? (typeof visited.bound === 'function' ? visited.bound(this.hostID) : visited) : null;
+            const cached = v?.get?.(this.ws);
+            if (Array.isArray(cached)) {
+              const next = cached.filter((t) => t.id !== this.id);
+              if (next.length) v.set(this.ws, next); else v.delete(this.ws);
+            }
+            this.dispose({ closed: true });
+          }
           return;
         }
         this.refreshLinkNotice();
@@ -1798,7 +1930,7 @@ class TerminalPane {
         agentShell
           ? h('button.btn.sm.pane-agent-shell', { type: 'button', title: '新标签打开同目录的普通 shell，保留这个 Agent 的标签、输出和记录', onclick: () => openExitedAgentShell(this) }, '打开同目录终端')
           : h('button.btn.sm.pane-reopen', { type: 'button', title: '在这个窗格、退出时的目录里新开一个终端，旧输出留在上方', onclick: () => reopenHere(this) }, '在此重新打开'),
-        h('button.btn.sm', { type: 'button', onclick: () => closePane(this.key) }, '关闭'));
+        h('button.btn.sm', { type: 'button', onclick: () => (typeof isFloating === 'function' && isFloating(this) && panes.get(this.key) !== this ? closeFloatingPane(this) : closePane(this.key)) }, '关闭'));
     } else {
       this.banner.setAttribute('role', 'status');
       this.banner.removeAttribute('aria-label');
@@ -1923,6 +2055,18 @@ class TerminalPane {
       this.rail.syncSource?.();
     }
   }
+  // Keep the live usage popover and path on a single pair of controls.
+  // The session footer owns them only while it is visible.
+  placeChatDetails(chat) {
+    if (chat) {
+      this.dirEl.hidden = false;
+      chat.metaPath.append(this.dirEl);
+      chat.metaStats.before(this.usageEl);
+    } else if (this.dirEl.parentNode !== this.head) {
+      this.gitOpEl.before(this.dirEl);
+      this.checkEl.before(this.usageEl);
+    }
+  }
   label() {
     const a = this.agent && this.card();
     // A managed Agent is named by the Agent (rename goes to /api/agents), so
@@ -1939,9 +2083,10 @@ class TerminalPane {
   update() {
     const dedupe = arguments[0]?.dedupe !== false;
     this.syncRail?.();
+    this.syncEdits();
     const chatEngine = this.agent?.engine || this.info?.unmanaged?.engine || (this.info?.alive === false ? this.info?.unmanagedExited?.engine : '');
     if (!this.chat && typeof AgentChat === 'function' && (chatEngine === 'claude' || chatEngine === 'codex')) {
-      this.chat = new AgentChat(this);
+      this.chat = new AgentChat(this, syncChatFeed);
     }
     this.chat?.update();
     const st = this.status();
@@ -1950,19 +2095,21 @@ class TerminalPane {
     const um = !this.agent && this.info.alive && this.info.unmanaged;
     const background = (st === 'done' || st === 'interrupted') && this.card()?.backgroundCommands > 0;
     const umBackground = !!um && st === 'done' && um.backgroundCommands > 0;
-    const indicator = (background || umBackground) ? 'background' : st;
+    const unreadDone = st === 'done' && !!this.unread?.();
+    const indicator = (background || umBackground) ? 'background' : unreadDone ? 'unread-done' : st;
     const stKey = `${st || ''}\0${indicator || ''}`;
     if (this._stIndicatorKey !== stKey) {
       this._stIndicatorKey = stKey;
-      this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '');
+      const extra = indicator === 'unread-done' ? ' unread-done' : indicator === 'background' ? ' background' : '';
+      this.st.className = 'st sm ' + (indicator ? stClass(indicator) : '') + (indicator ? extra : '');
       this.st.hidden = !st;
       patchChildren(this.st, stIcon(indicator).map((node) => stamp(node)));
     }
-    this.setUnsavedHint(unsavedFiles.get(this.ws) || 0); // a shell can become an Agent pane
     const logoKey = um ? `um:${um.name || ''}:${um.engine || ''}` : this.agent ? `ag:${this.agent.profile || ''}` : 'term';
     if (this._paneLogoKey !== logoKey) {
       this._paneLogoKey = logoKey;
       patchChildren(this.logoEl, [stamp(um ? cliLogo(um.name || um.engine, um.engine) : this.logo())]);
+      if (this.chat) this.chat.modelLogo.replaceChildren(cliLogo(um?.name || this.agent?.profile || chatEngine, chatEngine));
     }
     // herdr: the pane header names the program (agent CLI or shell); the tab carries the title
     setText(this.nameEl, this.agent ? cliLabel(this.agent.profile) : um ? cliLabel(um.name || um.engine) : basename(this.info.command?.[0] || 'shell'));
@@ -2042,6 +2189,13 @@ class TerminalPane {
     const dir = this.info.cwdNow || this.info.cwd;
     setText(this.dirEl, shortPath(dir));
     if (this.dirEl.title !== dir) this.dirEl.title = dir;
+    if (this.scopeBtn && app.ws?.id === this.ws && hostFocused(this.hostID)) {
+      const name = app.ws.name;
+      const scope = name === 'default' ? startProjectName() || name : name;
+      setText(this.scopeBtn, scope);
+      const title = (scope === name ? name : `${scope} / ${name}`) + ' · 切换工作区';
+      if (this.scopeBtn.title !== title) this.scopeBtn.title = title;
+    }
     this.updateGitOp();
     this.updateAgentInfo();
     if (dedupe) {
@@ -2068,6 +2222,13 @@ class TerminalPane {
   // The operation badge of the repository holding this pane's directory.
   // Rebuilt only when its text changes; true when it did.
   updateGitOp() {
+    if (!hostFocused(this.hostID) || (this.ws && this.ws !== app.wsId)) {
+      if (!this.gitOpKey) return false;
+      this.gitOpKey = '';
+      this.gitOpEl.replaceChildren();
+      this.gitOpEl.hidden = true;
+      return true;
+    }
     const ctx = contextOf(app.ws, this.info.cwdNow || this.info.cwd || '');
     const root = ctx ? ctx.slice('root:'.length) : '';
     const op = root ? app.git.get(root)?.op : null;
@@ -2167,7 +2328,7 @@ class TerminalPane {
     if (current) app.terms.set(this.id, this.info);
     if (this.info.alive !== false && typeof AgentChat === 'function') AgentChat.clearStoredPreference?.(this);
     this.update();
-    if (hadAgent && this.chat?.active) this.chat.onLifecycleChange?.();
+    if (hadAgent) this.chat?.onLifecycleChange?.();
     if (isFloating(this)) floating.paint();
     if (!current) return;
     renderTabs();
@@ -2182,6 +2343,10 @@ class TerminalPane {
   // Pane-head usage and explicit session entries (T10). The usage entry
   // appears only after the first report; a manually started CLI also needs a
   // native session that proves its accounting.
+  updateMembersEntry(card = this.card()) {
+    const hidden = !this.agent || !(card?.members?.length || hasRunTasks(this.hostID, this.ws, this.agent.run));
+    if (this.membersBtn.hidden !== hidden) this.membersBtn.hidden = hidden;
+  }
   updateAgentInfo() {
     const a = this.card();
     const on = !!this.agent;
@@ -2210,7 +2375,8 @@ class TerminalPane {
     // fields that are still unknown are omitted, not dashed (OR-020).
     const head = usageHead(usage);
     const showUsage = !!usage && head.known;
-    const model = usageMetrics(usage).model;
+    const metrics = usageMetrics(usage);
+    const model = metrics.model;
     const modelHidden = !model;
     if (this.modelEl.hidden !== modelHidden) this.modelEl.hidden = modelHidden;
     setText(this.modelEl, model || '');
@@ -2227,28 +2393,20 @@ class TerminalPane {
       this.cacheEl.classList.toggle('warn', chip.warn);
       this.cacheEl.classList.toggle('cold', chip.cold);
     }
-    const changeHidden = !on || !hasCap(CAP.editor);
+    const changeHidden = !on && !this.info.unmanaged?.engine;
     if (this.changeBtn.hidden !== changeHidden) this.changeBtn.hidden = changeHidden;
     this.renderCheck(on ? a?.lastCheck : null);
     const moreHidden = !on && !(this.info.alive && this.info.unmanaged?.engine);
     if (this.moreBtn.hidden !== moreHidden) this.moreBtn.hidden = moreHidden;
-    // Team navigation is available before the first usage report. Only the
-    // owning managed Agent's explicit leadership or members creates the entry.
-    const members = Array.isArray(a?.members) ? a.members : [];
-    const membersHidden = !on || (a?.leader !== true && members.length === 0);
-    if (this.membersBtn.hidden !== membersHidden) this.membersBtn.hidden = membersHidden;
-    if (!this.membersBtn.hidden && !this._membersBtnInit) {
-      this._membersBtnInit = true;
-      patchChildren(this.membersBtn, [stamp(icon('agents')), stamp(h('span', '团队'))]);
-      this.membersBtn.title = '打开团队';
-      this.membersBtn.setAttribute('aria-label', '打开团队');
-    }
-    interruptChip(this.stopChip, this.agent?.run);
+    this.updateMembersEntry(a);
+    interruptChip(this.stopChip, this.agent?.run, this.hostID);
     if (!showUsage) {
       if (usagePop && usagePane === this) closeUsagePopover();
       return;
     }
     setText(this.usageFull, head.text);
+    const capacity = metrics.window ? '/' + formatCompactTokens(usage.window) : '';
+    setText(this.usageContext, metrics.context ? `${head.percent === null ? '' : '· '}${formatCompactTokens(usage.context)}${capacity}` : '');
     setText(this.usageMini, head.percent === null ? '用量' : `${head.percent}%`);
     paintCtxMeter(this.usageMeter, head.percent, head.level);
     const detail = usageTooltip(usage);
@@ -2256,10 +2414,6 @@ class TerminalPane {
     const usageAria = '用量详情：' + (chip ? chip.text + '；' : '') + detail.replace(/\n/g, '；');
     if (this.usageEl.getAttribute?.('aria-label') !== usageAria) this.usageEl.setAttribute('aria-label', usageAria);
     this.usageEl.classList.toggle('warn', head.warn);
-    if (!on) {
-      if (usagePop && usagePane === this) fillUsagePopover(this);
-      return;
-    }
     if (usagePop && usagePane === this) fillUsagePopover(this);
   }
   renderCheck(last, now = Date.now()) {
@@ -2359,6 +2513,14 @@ class TerminalPane {
     // Keep its owner check effective even if the transport finishes after abort.
     this.refreshing?.abort();
     this.refreshing = null;
+    const infoSnap = (info) => JSON.stringify([
+      info.alive, info.exitCode ?? null, !!info.awaitingViewer,
+      info.cwd || '', info.cwdNow || '', info.title || '', !!info.pinned,
+      info.command || null, info.agent || null, info.unmanaged || null,
+      info.unmanagedExited || null, info.remote || null, info.remoteEnded || null,
+      info.setup || null, info.scheduled || null, info.creator || null,
+    ]);
+    const beforeInfo = infoSnap(this.info);
     const before = unmanagedSignature(this.info.unmanaged);
     const beforeState = this.info.unmanaged?.state || '';
     const wasAlive = this.info.alive;
@@ -2402,6 +2564,7 @@ class TerminalPane {
     );
     if (keepWsTitle) this.info.title = this.wsTitle.title;
     else if (t.agent || this.info.pinned || wasPinned) this.wsTitle = null;
+    const infoChanged = infoSnap(this.info) !== beforeInfo;
     if (current) app.terms.set(this.id, this.info);
     // A complete list installs every pane's identity before any observation
     // renders or reconciles the group. Single-terminal observations run now.
@@ -2414,28 +2577,34 @@ class TerminalPane {
         this.inputHold.drop();
       }
       if (this.info.agent) this.mountPanePlugins?.();
-      this.syncRail?.();
-      this.applySetupSummary({ update: false });
-      const isVisible = typeof visiblePane !== 'function'
-        || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
-        || !!this.chat?.active;
-      if (isVisible) {
-        this._updateDirty = false;
-        this.update(batch ? { dedupe: false } : undefined);
-        if (batch) {
-          const view = this.el?.closest?.('.term-tabview');
-          if (view?._tab) (batch.dirtyDedupeTabs ||= new Set()).add(view._tab);
+      const wasObserved = !!this._observedOnce;
+      if (infoChanged || !wasObserved) {
+        this.syncRail?.();
+        this.applySetupSummary({ update: false });
+        this._observedOnce = true;
+      }
+      if (infoChanged || this._updateDirty || !wasObserved) {
+        const isVisible = typeof visiblePane !== 'function'
+          || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
+          || !!this.chat?.active;
+        if (isVisible) {
+          this._updateDirty = false;
+          this.update(batch ? { dedupe: false } : undefined);
+          if (batch) {
+            const view = this.el?.closest?.('.term-tabview');
+            if (view?._tab) (batch.dirtyDedupeTabs ||= new Set()).add(view._tab);
+          }
+        } else {
+          this._updateDirty = true;
+          if (infoChanged || !wasObserved) this.updateSshDrop?.();
         }
-      } else {
-        this._updateDirty = true;
-        this.updateSshDrop?.();
       }
       const nextRun = this.info.agent?.run || '';
       if (this.chat?.active && (wasAlive !== this.info.alive || wasAwaitingViewer !== !!this.info.awaitingViewer || (keptExitCode ?? null) !== (this.info.exitCode ?? null) || wasAgent !== !!this.info.agent || prevRun !== nextRun)) {
         this.chat.onLifecycleChange?.();
       }
       if (typeof syncRemotePoller === 'function') syncRemotePoller();
-      if (isFloating(this)) floating.paint();
+      if (infoChanged && isFloating(this)) floating.paint();
       const nextState = this.info.unmanaged?.state || '';
       if (nextState && nextState !== beforeState) this.notifyGenericState(this.info.unmanaged);
       if (!current) return;
@@ -2507,7 +2676,7 @@ class TerminalPane {
     try {
       let t;
       try { t = await apiFor(this.hostID).terminal(this.id); } catch (e) { toastError('重新连接失败：', e, { context: failureContext({ hostID: this.hostID, workspace: this.info.ws, terminal: this.info.id }) }); return false; }
-      if (panes.get(key) !== this) return false;
+      if (paneOf(this.id, this.hostID) !== this) return false;
       Object.assign(this.info, t);
       this.info.remote = t.remote; this.info.remoteEnded = t.remoteEnded;
       const blocks = this.blockList();
@@ -2550,6 +2719,7 @@ class TerminalPane {
       if (!this.sock) this.connect();
       pool.touch(poolKey(this.id, this.hostID));
       if (this._updateDirty) { this._updateDirty = false; this.update(); }
+      this.sendViewerReady?.();
       return;
     }
     if (!this.host.isConnected || !this.host.offsetWidth) return;
@@ -2571,6 +2741,7 @@ class TerminalPane {
       if (this._updateDirty) { this._updateDirty = false; this.update(); }
       this.reattachWebgl();
       this.term?._core?._viewport?.queueSync?.();
+      this.sendViewerReady?.();
       return;
     }
     this._gridCache = null;
@@ -2580,6 +2751,7 @@ class TerminalPane {
     this.attachWebgl();
     this.term?._core?._viewport?.queueSync?.();
     if (refit) this.refit();
+    this.sendViewerReady?.();
   }
   // Parked panes miss settings events. A hidden xterm also retains its last
   // valid DOM measurement when an option change measures zero. Refresh that
@@ -2605,6 +2777,12 @@ class TerminalPane {
   }
   // Renderer setup is shared by reveal and background color controls. Fitting
   // and WebGL still belong to the visible pane; opening never resets its TUI.
+  syncEdits() {
+    if (!this.edits && this.term?.element && this.isAgentPane) {
+      this.edits = new TerminalEdits(this);
+      this.term.loadAddon(this.edits);
+    }
+  }
   openTerm() {
     if (!this.term || this.term.element) return;
     this._gridCache = null;
@@ -2612,6 +2790,7 @@ class TerminalPane {
     this.fit?.setMeasuredRect?.(null);
     this.fit?.clearPaddingCache?.();
     this.term.open(this.host);
+    this.syncEdits();
     // FT69-01: right after xterm's own double-click selection (now stopping
     // at Chinese punctuation; the same press, so nothing wider is drawn), a
     // Han cell narrows it to the word. Attach on term.element so forced
@@ -2647,9 +2826,11 @@ class TerminalPane {
         }
         this._gridCache = null;
         this.refit();
+        this.sendViewerReady?.();
       });
       this.ro.observe(this.host);
     }
+    if (!this._viewerOpen) this.sendViewerReady?.();
   }
   scheduleWebglRetry() {
     const retries = this._webglRetries || 0;
@@ -2663,6 +2844,7 @@ class TerminalPane {
       if (!this.opened || this.released || !this.term) return;
       if ((typeof document === 'undefined' || !document.hidden) && this.host?.offsetWidth > 0) {
         this.reattachWebgl({ resetRetries: false });
+        if (this.gl) this.refit();
       }
     }, delay);
   }
@@ -2695,6 +2877,7 @@ class TerminalPane {
       // The browser took the context: DOM renderer until the pane is shown again.
       gl.onContextLoss(handleLost);
       if (typeof webglPool !== 'undefined') webglPool.reserve?.(poolKey(this.key, this.hostID));
+      this._gridCache = null;
       this.term.loadAddon(gl);
       const canvas = gl._renderer?._canvas;
       if (canvas && typeof canvas.addEventListener === 'function') {
@@ -2731,7 +2914,22 @@ class TerminalPane {
       clearTimeout(gl._renderer._contextRestorationTimeout);
       gl._renderer._contextRestorationTimeout = undefined;
     }
+    const renderer = gl?._renderer;
+    const glCtx = renderer?._gl;
+    const glCanvas = renderer?._canvas;
+    const layers = renderer?._renderLayers;
     try { gl?.dispose(); } catch { /* the terminal is being disposed */ }
+    try { if (glCtx && !glCtx.isContextLost?.()) glCtx.getExtension?.('WEBGL_lose_context')?.loseContext?.(); } catch {}
+    if (glCanvas) { glCanvas.width = 0; glCanvas.height = 0; }
+    if (Array.isArray(layers)) {
+      for (const layer of layers) if (layer?._canvas) { layer._canvas.width = 0; layer._canvas.height = 0; }
+    }
+    // DOM measures fractional glyph widths. WebGL rounds to device pixels.
+    // Switching renderers doesn't fire ResizeObserver on a fixed-size host.
+    if (gl) {
+      this._gridCache = null;
+      if (this.sock && !this.released) this.refit();
+    }
   }
   // Shown again without a context: WebGL is attached right here, in the
   // reveal's frame, and draws the rows synchronously. Measured with a CDP
@@ -2798,6 +2996,42 @@ class TerminalPane {
   canClaimGeometry() {
     return document.visibilityState === 'visible' && (document.hasFocus() || nativeWindowKey === true);
   }
+  // Returning to a pane hidden during a focus change needs a new number too.
+  sendView(frame) {
+    const focus = this.viewFocus;
+    if (!focus) return this.sock.sendJSON(frame);
+    if (!this.canClaimGeometry()) return false;
+    if (this.viewClaim?.focus === windowFocus) {
+      if (!this.viewClaim.seq) return false;
+      frame.focusSeq = this.viewClaim.seq;
+      return this.sock.sendJSON(frame);
+    }
+    const claim = this.viewClaim = { focus: windowFocus };
+    const current = () => this.viewClaim === claim && this.sock?.open
+      && windowFocus === claim.focus && !this.released && this.canClaimGeometry();
+    focus.next(current).then(seq => {
+      if (!seq || !current()) {
+        if (this.viewClaim === claim) this.viewClaim = null;
+        return;
+      }
+      claim.seq = seq;
+      this.sendDisplay(true, Boolean(this.viewerLaunch && !this.viewerLaunch.sent));
+      this.sendViewerReady();
+      this.refit(true);
+    }, () => {
+      if (current()) this.showBanner('无法同步多个窗口的终端尺寸，请重新载入窗口。');
+      if (this.viewClaim === claim) this.viewClaim = null;
+    });
+    return false;
+  }
+  sendDisplay(reclaim = false, allowUnopened = false) {
+    if (!this.displaySupported || !this.sock?.open || this.syncing || this.released || (!this.opened && !allowUnopened) || this.info.alive === false
+      || this.chat?.active || !this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight) return;
+    const display = terminalDisplay(this.term), prev = this.sentDisplay;
+    if (!reclaim && prev && display.fg === prev.fg && display.bg === prev.bg && display.cursor === prev.cursor
+      && display.cell?.[0] === prev.cell?.[0] && display.cell?.[1] === prev.cell?.[1]) return;
+    if (this.sendView({ type: 'display', display })) this.sentDisplay = display;
+  }
   measuredGrid() {
     if (!this.term) return null;
     // When ResizeObserver is active and no resize/font/DPR change occurred,
@@ -2826,6 +3060,7 @@ class TerminalPane {
     const g = this.inputGeometry(), flow = this.flow, epoch = flow?.epoch, term = this.term;
     g.wanted = proposed;
     if (this.syncing) return false; // retain the new measurement without disturbing replay
+    this.sendDisplay();
     // Revealing a retained pane commonly measures the already-settled grid.
     // No buffer geometry changes here: an empty parser fence would only hold
     // subsequent input behind its background output. Still claim the PTY size
@@ -2856,7 +3091,10 @@ class TerminalPane {
       g.fit = null;
       if (this.released || this.term !== term || this.flow !== flow || flow?.epoch !== epoch || this.syncing || !this.canClaimGeometry()) return;
       const current = this.measuredGrid();
-      if (!current) return;
+      if (!current) {
+        if (g.waiter) this.claimOnActivity();
+        return;
+      }
       // This existing parser fence follows the reveal's queued output. Observe
       // it without adding a write, parser fence, resize or rendering request.
       // Queued fences retain a primitive token, not an evicted timing record.
@@ -2902,6 +3140,7 @@ class TerminalPane {
     // emit none, and consecutive requests may share one boundary).
     // A later different server grid makes the next activity claim ours again.
     const sized = this.flow?.outputEndSupported ? (!g.known || same(g.known)) : same(this.term);
+    if (this.viewFocus && this.canClaimGeometry() && (this.viewClaim?.focus !== windowFocus || !this.viewClaim.seq)) return false;
     return !this.syncing && sized && g.sent?.socket === this.sock && g.sent.generation === this.sock.generation && same(g.sent);
   }
   sendResize(grid = this.flow?.outputEndSupported ? this.measuredGrid() : this.term) {
@@ -2911,7 +3150,7 @@ class TerminalPane {
     g.wanted = { cols, rows };
     const socket = this.sock;
     if (this.released || this.syncing || !socket?.open) return false;
-    if (!socket.sendJSON({ type: 'resize', cols, rows })) return false;
+    if (!this.sendView({ type: 'resize', cols, rows })) return false;
     // An older daemon report cannot confirm a size changed by this send.
     if (g.known?.cols !== cols || g.known?.rows !== rows) g.known = null;
     g.sent = { socket, generation: socket.generation, cols, rows };
@@ -2973,11 +3212,30 @@ class TerminalPane {
   // focus, reveal) it re-fits to its own host and claims that size. Input
   // activity records the wanted grid immediately; its resize must precede
   // the key bytes on the wire, after already received output has been parsed.
+  isActiveBroadcastTarget() {
+    if (this.released || this.chat?.active || (typeof isFloating === 'function' && isFloating(this)) || document.hidden
+      || (typeof activeHostID === 'function' && this.hostID !== activeHostID())
+      || (typeof app !== 'undefined' && this.ws !== app.wsId)
+      || typeof activeTab !== 'function' || typeof broadcastMember !== 'function') return false;
+    if (typeof pendingNewTab !== 'undefined' && pendingNewTab?.selected && pendingNewTab.ctx === this.ctx) return false;
+    const tab = activeTab();
+    return !!tab && tabOf(this.ctx, this.key) === tab && broadcastMember(this) === true;
+  }
   claimOnActivity() {
     if (this.released || !this.term || !this.canClaimGeometry() || !this.opened) return;
     const proposed = this.measuredGrid();
-    if (!proposed) return;
     const g = this.inputGeometry();
+    if (!proposed) {
+      // A visible split can shrink to just its header while a fit is
+      // queued, and a zoomed-out active broadcast target cannot measure its
+      // own box either. Keep the confirmed PTY size instead of blocking
+      // broadcast on an obsolete measurement.
+      if (g.wanted && g.known && !g.fit && !g.remote && !this.syncing && this.sock?.open && (this.isOnScreen() || this.isActiveBroadcastTarget?.())) {
+        g.wanted = null;
+        g.waiter?.check();
+      }
+      return;
+    }
     g.wanted = proposed;
     if (this.syncing) return;
     // A sent request can authorize input while its inbound boundary is still
@@ -3048,7 +3306,8 @@ class TerminalPane {
     if (!t?.hasSelection()) return;
     const text = this.tidySelection() ?? t.getSelection();
     if (!text) return;
-    navigator.clipboard.writeText(text).then(() => {
+    const clipWrite = typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text);
+    clipWrite.then(() => {
       if (copyOnSelectSaid) return;
       copyOnSelectSaid = true;
       toast('已复制选中内容（选中后自动复制已打开，可在设置 › 终端里关掉）');
@@ -3363,7 +3622,10 @@ class TerminalPane {
     const vrow = Math.floor((ev.clientY - r.top) / (r.height / this.term.rows));
     if (col < 0 || vrow < 0 || col >= this.term.cols || vrow >= this.term.rows) return null;
     const buf = this.term.buffer.active;
-    const row = buf.viewportY + vrow;
+    const folded = ev.target?.closest?.('.term-edits');
+    const source = folded && ev.target.closest('[data-history-row]');
+    if (folded && !source) return null;
+    const row = source ? Number(source.dataset.historyRow) : buf.viewportY + vrow;
     const line = buf.getLine(row);
     if (!line) return null;
     const cell = line.getCell(col);
@@ -3666,7 +3928,7 @@ class TerminalPane {
         // here; say so, and show no peek or preview of the local file.
         const host = this.remoteHost();
         if (host) { this.host.title = remotePathHint(host, abs, { mac: isMac, line: t.line }); return; }
-        this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '在 Argo 标签页打开'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
+        this.host.title = t.line && !isImage(abs) ? '' : `${isMac ? '⌘' : 'Ctrl'}+点击${route === 'preview' ? '预览' : '打开文件'} ${abs}${t.line ? ':' + t.line : ''}，单击打开菜单`;
         if (isImage(abs)) hoverImage(ev, file); else hoverPath(ev, file, route);
       },
       leave: () => { this.host.title = ''; leaveImage(); leavePath(); },
@@ -3761,7 +4023,7 @@ class TerminalPane {
     }
     if (commitItems.length) {
       const run = this.agent?.run || this.info?.agent?.run;
-      const src = { ws: this.ws, dir: this.info.cwdNow || this.info.cwd, ctx: this.ctx, ...(run ? { run } : {}) };
+      const src = { hostID: this.hostID, ws: this.ws, dir: this.info.cwdNow || this.info.cwd, ctx: this.ctx, ...(run ? { run } : {}) };
       const unique = [...new Set(commitItems.map((it) => it.tok.text))];
       const limit = typeof MAX_COMMITS === 'number' && MAX_COMMITS > 0 ? MAX_COMMITS : 60;
       const chunks = [];
@@ -3828,7 +4090,8 @@ class TerminalPane {
     }
     return out;
   }
-  dispose({ closed = false } = {}) { switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose(); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
+  deactivate() { leaveImage(); leavePath(true); }
+  dispose({ closed = false } = {}) { const dropDraft = !!arguments[0]?.dropDraft; switchTimings.forget(this); bus.emit('terminal-disposed', { hostID: this.hostID, id: this.id, closed, dropDraft }); this.cancelGeometryInput(); cancelAnimationFrame(this.raf); this.raf = 0; cancelAnimationFrame(this.scrollStatusFrame); this.scrollStatusFrame = 0; if (fontGesture === this) { fontGesture = null; resizeGate.dragEnded(); } floating?.forget(this); this.released = true; if (this._headUpdaters) this._headUpdaters.length = 0; this.inputHold.drop(); this.chat?.dispose({ saveDraft: !dropDraft }); this.mask?.dispose(); if (this.hintTimer && typeof clearTimeout === 'function') clearTimeout(this.hintTimer); this.hintTimer = 0; if (this._webglRetryTimer && typeof clearTimeout === 'function') clearTimeout(this._webglRetryTimer); this._webglRetryTimer = 0; if (this._webglStableTimer && typeof clearTimeout === 'function') clearTimeout(this._webglStableTimer); this._webglStableTimer = 0; clearTimeout(this.resyncTimer); clearTimeout(this.linkTimer); this.linkTimer = 0; if (typeof checkPanes !== 'undefined') checkPanes.delete(this); this.unwatchSetup?.(); this.unwatchSetup = null; this.mouseReportCleanup?.(); this.endPointerDrag(); this.cancelCwdObservation(); leaveImage(); leavePath(true); this.rail?.dispose(); closeTerminalSearch(this); closeTermHints(this); this.flow?.closed(); this.sock?.close(); this.handoff?.close(); this.handoff = null; this.blocks?.reset(); this.dropWebgl(); this.unbindTermTheme?.(); this.unbindTermTheme = null; this._hostRect = null; this._linkBlockCache = null; this.fit?.setMeasuredRect?.(null); this.term?.dispose(); this.term = null; this.flow = null; this.searchAddon = null; this.ro?.disconnect(); this.el.remove(); const mine = panes.bound(this.hostID); if (mine.get(this.key) === this) mine.delete(this.key); pool.delete(poolKey(this.id, this.hostID)); forgetTerm(this.id, this.hostID); termBatch.drop(this); if (typeof bg !== 'undefined') { bg.shown.delete(this); if (bg.started.delete(this) && typeof bgPump === 'function') bgPump(); } if (typeof syncRemotePoller === 'function') syncRemotePoller(); }
 }
 registerPaneType('terminal', { create: (leaf, _ctx, opts = {}) => {
   const info = app.terms.get(leaf.id);
@@ -3851,7 +4114,7 @@ export function stIcon(s) {
 }
 // One status indicator element (Orca/Persona: spinner / question / filled unread check / muted seen check / pause / red triangle / grey dot).
 export function statusEl(s, { sm = false, label } = {}) {
-  const extra = s === 'unread-done' ? '.unread-done' : '';
+  const extra = s === 'unread-done' ? '.unread-done' : s === 'background' ? '.background' : '';
   return h('span.st' + (sm ? '.sm' : '') + '.' + stClass(s) + extra, { role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' }, ...stIcon(s));
 }
 export { statusText }; // the one table lives in status-words.js (FT112-01)
@@ -3884,9 +4147,28 @@ function markSeen(p) {
 }
 function onFocus(key) {
   const p = floating?.hasFocus() && floating.pane?.key === key ? floating.pane : panes.get(key);
+  const activeNow = typeof windowActive === 'function'
+    ? windowActive(p)
+    : (() => {
+        if (typeof document === 'undefined' || document.hidden) return false;
+        if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+        const isFloat = !!p && (
+          (typeof floating !== 'undefined' && floating?.pane === p)
+          || (typeof isFloating === 'function' && isFloating(p))
+          || (typeof floating !== 'undefined' && !!floating?.owns?.(p))
+          || p.floating === true
+        );
+        if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(p);
+        return !(typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+          const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+          if (o && o === m) return false;
+          return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+        })());
+      })();
   if (isFloating(p)) {
     p.el.classList.add('focused');
-    if (p.unread?.()) markSeen(p);
+    if (activeNow && p.unread?.()) markSeen(p);
+    bus.emit('terminal-focus', key);
     return;
   }
   const s = spaces.get(p?.ctx);
@@ -3902,7 +4184,7 @@ function onFocus(key) {
   if (tab && tab.focus !== key) { tab.focus = key; (typeof saveUi === 'function' ? saveUi : saveUiNow)(); renderTabs(); }
   $$('.pane.focused', s.el).forEach((x) => x.classList.toggle('focused', x.dataset.pane === key));
   p.el.classList.add('focused');
-  if (p.unread?.()) markSeen(p);
+  if (activeNow && p.unread?.()) markSeen(p);
   bus.emit('terminal-focus', key);
 }
 
@@ -3910,6 +4192,7 @@ function onFocus(key) {
 // The pane the shortcuts act on: the focused one, else the current tab's.
 export function focusedPane() {
   if (floating?.hasFocus()) return floating.pane;
+  if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) return null;
   const side = panes.get(spaces.get(cur())?.order[0]);
   // The native view owns the keyboard without moving the page's DOM focus.
   if (side?.hasNativeFocus?.()) return side;
@@ -3919,9 +4202,43 @@ export function focusedPane() {
   const tab = t?.tabs.find((x) => x.id === t.active);
   return (tab && panes.get(tab.focus || leafKeys(tab.tree)[0])) || null;
 }
+export function centerOccluded() {
+  if (typeof document === 'undefined') return false;
+  const mainEl = document.getElementById?.('main');
+  const overviewEl = document.getElementById?.('overview');
+  // A fixture whose getElementById returns the same node for every id is not
+  // a real Overview layer over #center.
+  if (overviewEl && overviewEl === mainEl) return false;
+  return !!mainEl?.classList?.contains?.('settings-active') || !!(overviewEl && !overviewEl.hidden);
+}
+// Unified "this page is actively showing and visible" check for automatic
+// seen marking: visible page, focused window (or the Mac shell's key state),
+// and no Overview/Settings layer hiding #center. A visible floating pane sits
+// above Overview (z-index 18 > 15) and outside #center, so it is exempt from
+// that center occlusion.
+export function windowActive(pane = null) {
+  if (typeof document === 'undefined' || document.hidden) return false;
+  const focused = typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true);
+  if (!focused) return false;
+  const isFloat = !!pane && (
+    (typeof isFloating === 'function' && isFloating(pane))
+    || (typeof floating !== 'undefined' && !!floating?.owns?.(pane))
+    || pane.floating === true
+  );
+  const floatVisible = isFloat && (typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(pane));
+  return isFloat ? floatVisible : !centerOccluded();
+}
+export function visibleFocusedPane() {
+  if (floating?.hasFocus()) return floating.pane;
+  if (centerOccluded()) return null;
+  return focusedPane();
+}
 async function copyText(text, msg = '已复制') {
-  try { await navigator.clipboard.writeText(text); toast(msg); return true; }
-  catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
+  try {
+    await (typeof writeClipboard === 'function' ? writeClipboard(text) : navigator.clipboard.writeText(text));
+    toast(msg);
+    return true;
+  } catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); return false; }
 }
 
 // ---------- recently closed terminals + output export (docs/api.md v1.41) ----------
@@ -4277,16 +4594,30 @@ function canOpenExitedAgentShell(p) {
   return p?.info?.alive === false && card?.terminal === p.id && Number.isInteger(card.exitCode) && (reason === 'exit' || reason === 'signal' || reason === 'oom');
 }
 async function openExitedAgentShell(p) {
-  if (!canOpenExitedAgentShell(p) || reopeningHere.has(p) || p.hostID !== activeHostID() || p.ws !== app.wsId) return false;
+  if (!canOpenExitedAgentShell(p) || reopeningHere.has(p)) return false;
+  if (p.hostID !== activeHostID() || p.ws !== app.wsId) {
+    if (typeof isFloating === 'function' && isFloating(p) && p.ws) {
+      bus.emit('open-here', { hostID: p.hostID || activeHostID(), ws: p.ws, ctx: p.ctx || null, dir: p.info.cwdNow || p.info.cwd, agent: false });
+      return true;
+    }
+    return false;
+  }
   reopeningHere.add(p);
   try { return !!await newTerminal(p.info.cwd, { source: p.id }); }
   finally { reopeningHere.delete(p); }
 }
 async function reopenHere(p) {
-  const hostApi = apiFor(activeHostID());
   if (!p || p.agent || p.info?.alive || reopeningHere.has(p)) return false;
-  const ws = app.wsId, ctx = p.ctx, key = p.key;
-  if (!ws || !tabOf(ctx, key)) return false;
+  const hostID = p.hostID || activeHostID();
+  const ws = p.ws || app.wsId, ctx = p.ctx, key = p.key;
+  const focus = { hostID, wsID: ws };
+  if (!ws || !stillFocused(focus) || !tabOf(ctx, key)) {
+    if (typeof isFloating === 'function' && isFloating(p) && typeof toast === 'function') {
+      toast('请先切回这个终端所在的主机和工作区，再在此重新打开', 'warn');
+    }
+    return false;
+  }
+  const hostApi = apiFor(hostID);
   reopeningHere.add(p);
   try {
     // Where it ended: its last OSC 7 report, else the last cwdNow the page
@@ -4298,8 +4629,8 @@ async function reopenHere(p) {
     const code = p.info?.exitCode;
     let info;
     try { info = await hostApi.createTerminal({ ws, cwd, context: ctx, cols: p.term?.cols || 80, rows: p.term?.rows || 24 }); }
-    catch (e) { if (app.wsId === ws) toastError('重新打开失败：', e); return false; }
-    if (app.wsId !== ws || panes.get(key) !== p) { if (app.wsId === ws) adoptTerminal(info); return false; }
+    catch (e) { if (stillFocused(focus)) toastError('重新打开失败：', e); return false; }
+    if (!stillFocused(focus) || panes.get(key) !== p) { if (stillFocused(focus)) adoptTerminal(info); return false; }
     swapPaneTerminal(p, { ...info, oldTerminalFree: true });
     panes.get(termKey(info.id))?.showPrev(prev, code);
     return true;
@@ -4323,7 +4654,7 @@ async function confirmLargeOutput(out, action) {
 async function copyAllOutput(pane) {
   const out = paneOutput(pane);
   if (!out?.text) { toast('终端没有可复制的输出'); return false; }
-  if (!(await confirmLargeOutput(out, '复制'))) return false;
+  if (out.lines > MAX_EXPORT_LINES && !(await confirmLargeOutput(out, '复制'))) return false;
   return copyText(out.text, out.alternate ? '已复制当前屏幕（全屏程序只复制当前屏，不含回滚）' : out.cut ? `已复制，${cutNote(out.lines)}` : '已复制全部输出');
 }
 
@@ -4392,8 +4723,65 @@ function openTerminalMenu(pane, x, y) {
 }
 
 // ---------- frame ----------
+// Observe the one visible header, never the transcript or inactive tabs.
+// A status notice needs the whole row back, even between tab renders.
+function sessionTitleLayout(tabbar) {
+  let pane, view;
+  const join = tabbar.querySelector('.tile-join');
+  const notice = ':scope > :is(.pane-agent-state,.pane-tag,.pane-remote,.pane-link-state,.pane-interrupted,.pane-git-op,.pane-perm):not([hidden])';
+  const paint = () => {
+    const merge = pane && !view.hidden && view.classList.contains('single') && join.hidden
+      && pane.el.classList.contains('chat-active') && !pane.head.querySelector(notice);
+    tabbar.classList.toggle('solo-chat', !!merge);
+  };
+  const observer = new MutationObserver(paint);
+  return (tabs) => {
+    const tree = tabs?.length === 1 && tabs[0].tree;
+    const next = tree?.k === 'terminal' ? panes.get(paneKey(tree)) : null;
+    const parent = next?.el.closest('.term-tabview');
+    if (pane === next && view === parent) return;
+    observer.disconnect();
+    view = parent;
+    pane = view ? next : null;
+    if (pane) {
+      observer.observe(view, { attributeFilter: ['hidden', 'class'] });
+      observer.observe(join, { attributeFilter: ['hidden'] });
+      observer.observe(pane.el, { attributeFilter: ['class'] });
+      observer.observe(pane.head, { attributeFilter: ['hidden'], subtree: true });
+    }
+    paint();
+  };
+}
+
 export function initTerminals(area) {
   root = area;
+  let mode = app.settings.workspaceMode, enterMode = app.settings.workingEnterMode;
+  bus.on('settings', (settings) => {
+    const changed = mode !== settings.workspaceMode;
+    if (!changed && enterMode === settings.workingEnterMode) return;
+    mode = settings.workspaceMode;
+    enterMode = settings.workingEnterMode;
+    for (const pane of new Set([...pool.panes.values(), ...viewPanes()])) {
+      const chat = pane.chat;
+      if (!chat || chat.toggle.hidden) continue;
+      if (changed) {
+        chat.clearPreference();
+        const active = mode === 'session';
+        if (chat.active !== active) {
+          const hadFocus = pane.el.isConnected && pane.el.contains(document.activeElement);
+          chat.setActive(active, false);
+          if (hadFocus) (active ? chat.focus() : pane.focus());
+        } else {
+          pane.placeChatDetails(active ? chat : null);
+        }
+      }
+      if (chat.active) chat.updateDeliveryControls(chat.currentCard());
+    }
+    if (changed && cur() && workspaceState === 'ready' && !T().tabs.length) renderEmpty(cur());
+  });
+  bus.on('profiles', () => {
+    if (mode === 'terminal' && cur() && workspaceState === 'ready' && !T().tabs.length) renderEmpty(cur());
+  });
   tabsEl = h('div.tabs', { role: 'tablist', 'aria-label': '终端标签' });
   let fadeFrame = 0;
   tabsEl.addEventListener('scroll', () => {
@@ -4419,30 +4807,58 @@ export function initTerminals(area) {
   tabsEl.addEventListener('pointerleave', () => tabsEl.style.removeProperty('--tab-w'));
   addBtn = h('button.tab-new', { type: 'button', title: `新建终端、浏览器或 Agent (${shortcutOf('newTerminal')})；按住 ${isMac ? 'Option' : 'Alt'} 点击可选任意根目录`, 'aria-label': '新建终端、浏览器或 Agent', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
     onclick: (e) => openAddMenu(e.currentTarget, { any: e.altKey }) }, icon('plus'));
-  moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => openMoreTabs(e.currentTarget) }, icon('chevronDown'));
-  const tabbar = h('div.tabbar', tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'),
+  moreBtn = h('button.tab-more', { type: 'button', hidden: true, title: '更多标签', 'aria-label': '更多标签', 'aria-haspopup': 'menu', onclick: (e) => { if (tabSearchOpen()) closeTabSearch(true); else openMoreTabs(e.currentTarget); } }, icon('chevronDown'));
+  const reader = h('button.reader-open', { type: 'button', 'aria-pressed': 'false',
+    oncontextmenu: e => {
+      e.preventDefault();
+      const p = panes.get(reader.dataset.reader);
+      if (p) tabMenu(e.clientX, e.clientY, tabOf(p.ctx, p.key), p);
+    },
+    onclick: () => {
+      const p = panes.get(reader.dataset.reader);
+      if (!p) return;
+      const t = T();
+      if (reader.getAttribute('aria-pressed') === 'true' && t.tabs.some(tab => tab.id === p.returnTab)) {
+        activate(p.returnTab); focusActive();
+      } else revealPane(p.key, { focus: true });
+    } }, icon('code'), '代码');
+  tabsEl.reader = h('div.reader-entry', { hidden: true }, reader, h('button.reader-close', {
+    type: 'button', title: '关闭代码区及所有文件', 'aria-label': '关闭代码区及所有文件',
+    onclick: () => closePane(reader.dataset.reader),
+  }, icon('x')));
+  const showSidebar = h('button.icon-btn.show-sidebar', {
+    type: 'button', title: '打开侧栏', 'aria-label': '打开侧栏', 'aria-controls': 'sidebar',
+    onclick: () => bus.emit('run', 'focusSidebar'),
+  }, icon('sidebarLeft'));
+  const tabbar = h('div.tabbar', showSidebar, tabsEl, moreBtn, addBtn, tileJoinButton(), h('div.fill'), tabsEl.reader,
     h('div.tools',
-      h('button.icon-btn', { type: 'button', title: '窗格布局', 'aria-label': '窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
-        const r = e.currentTarget.getBoundingClientRect();
+      h('button.icon-btn.workspace-tools', { type: 'button', title: '工作区工具与窗格布局', 'aria-label': '工作区工具与窗格布局', 'aria-haspopup': 'menu', onclick: (e) => {
+        const anchor = e.currentTarget;
+        const r = anchor.getBoundingClientRect();
+        const tools = app.settings.workspaceMode === 'session' ? [
+          { label: '新建浏览器窗格', icon: 'link', key: shortcutOf('newBrowser'), onClick: () => bus.emit('run', 'newBrowser') },
+          { label: '新建终端或 Agent…', icon: 'plus', key: shortcutOf('newTerminal'), onClick: () => openAddMenu(anchor) },
+          '-',
+        ] : [];
         contextMenu(r.left, r.bottom, [
+          { label: '工作区文件', icon: 'listTree', key: shortcutOf('workspaceFiles'), onClick: () => bus.emit('run', 'workspaceFiles') },
+          ...tools,
           { label: '向右拆分', icon: 'splitH', key: shortcutOf('splitTerminal'), onClick: () => splitFocused('h') },
           { label: '向下拆分', icon: 'splitV', key: shortcutOf('splitTerminalDown'), onClick: () => splitFocused('v') },
           { label: '均分窗格', icon: 'layout', onClick: () => { const tab = T()?.tabs.find((t) => t.id === T().active); if (tab) equalizeTab(tab); } },
           zoomItem(layoutFocus()),
           ...(activeTab() ? [...unsplitItems(activeTab(), layoutFocus()), '-', { label: '关闭窗格', icon: 'x', key: shortcutOf('closeTab'), danger: true, onClick: () => closeFocused() }] : []),
-        ]);
-      } }, icon('layout')),
-      codeBtn = h('button.icon-btn', { type: 'button', hidden: !hasCap(CAP.editor), title: `显示/隐藏编辑器 (${shortcutOf('toggleCode')})`, 'aria-label': 'VS Code', 'aria-pressed': 'true', onclick: () => bus.emit('toggle-code') }, icon('sidebarRight'))));
-  bus.on('code-visibility', (shown) => codeBtn.setAttribute('aria-pressed', String(!!shown)));
-  bus.on('caps', () => { codeBtn.hidden = !hasCap(CAP.editor); });
+        ], { anchor, label: '工作区工具与窗格布局' });
+      } }, icon('layout'))));
   tabsEl.addEventListener('keydown', (e) => {
-    const tabs = T()?.tabs || [];
-    const i = tabs.findIndex((t) => t.id === T().active);
+    const tabs = (T()?.tabs || []).filter(t => t.tree.k !== 'file');
+    const i = tabs.findIndex(t => t.id === e.target.closest('.tab')?.dataset.tab);
     // ⌘⇧←/→ (Ctrl+Shift elsewhere): the keyboard way to move a tab (ST-07).
     if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && e.shiftKey && (isMac ? e.metaKey : e.ctrlKey) && i >= 0) {
       e.preventDefault();
       const tab = tabs[i];
-      reorderTab(tab, i + (e.key === 'ArrowRight' ? 1 : -1));
+      const target = tabs[i + (e.key === 'ArrowRight' ? 1 : -1)];
+      if (target) reorderTab(tab, T().tabs.indexOf(target));
       tabsEl.querySelector(`[data-tab="${CSS.escape(tab.id)}"]`)?.focus();
       return;
     }
@@ -4483,9 +4899,11 @@ export function initTerminals(area) {
   });
   bodyEl = h('div.term-body');
   root.append(tabbar, bodyEl);
+  syncSessionTitle = sessionTitleLayout(tabbar);
   floating = new FloatingTerminal({
     save: (state) => { app.ui.floatingTerminal = sanitizeFloatingTerminal(state); saveUiNow(); },
     pin: (p, on) => on ? pool.pin(poolKey(p.id, p.hostID)) : pool.unpin(poolKey(p.id, p.hostID)),
+    visibilityChanged: () => bus.emit('floating-terminal', floating?.state ? { hostID: floating.state.hostID, ws: floating.state.ws, id: floating.state.id, collapsed: !!floating.state.collapsed } : null),
     // 窗格被搬进浮层后原 tabview 里只剩占位：若它正是当前放大窗格则先退出放大，再重算小 × 显隐。
     layoutChanged: () => {
       const p = floating?.pane;
@@ -4496,16 +4914,29 @@ export function initTerminals(area) {
         if (tab && (zoomed.get(tab.id)?.key === p.key || el?.dataset.zoom === p.key)) {
           setZoom(ctx, tab, null);
         }
+        if (tab && typeof broadcasts !== 'undefined' && broadcasts.has(tab.id) && !reconcileBroadcast(tab)) {
+          applyBroadcast(tab);
+          renderTabs();
+          bus.emit('broadcast-changed');
+          bus.emit('terminals-changed');
+        }
       }
       syncPaneCloseButtons();
     },
-    search: (p) => p && openTerminalSearch(p),
+    search: (p) => p && (p.chat?.active ? (p.chat.navigation.open('search'), true) : openTerminalSearch(p)),
     focus: () => { if (!focusActive()) addBtn?.focus(); },
     dragEnded: () => resizeGate.dragEnded(),
     returnPane: (p, state, focus) => {
-      if (p.hostID !== activeHostID() || p.ws !== app.wsId) return;
+      if (p.hostID !== activeHostID() || p.ws !== app.wsId) { p._observedOnce = false; return; }
       termCtx.set(p.id, state.ctx);
       if (spaces.has(state.ctx)) renderContext(state.ctx);
+      const tab = tabOf(state.ctx, p.key);
+      if (tab && typeof broadcasts !== 'undefined' && broadcasts.has(tab.id)) {
+        applyBroadcast(tab);
+        renderTabs();
+        bus.emit('broadcast-changed');
+        bus.emit('terminals-changed');
+      }
       if (focus && visiblePane(p.key)) p.focus();
       syncTermBodyRail(bodyEl);
     },
@@ -4585,30 +5016,57 @@ export function initTerminals(area) {
     }
     if (batch.changed) bus.emit('terminals-changed', { terminalListChanged: false });
   });
+  bus.on('agent-interrupted', (run, hostID = activeHostID()) => {
+    const fp = floating?.pane;
+    if (fp && fp.agent?.run === run && sameHostID(fp.hostID, hostID) && fp.stopChip) fp.updateAgentInfo();
+  });
   blockMenu = installCommandBlocks({
     register, isMac,
-    focused: focusedPane,
+    focused: visibleFocusedPane,
     focusRef,
-    targets: (p) => contextTerminals(p.ctx),
+    targets: (p) => (p.released || (p.hostID && p.hostID !== activeHostID()) || (p.ws && p.ws !== app.wsId) ? [] : contextTerminals(p.ctx)),
     // delivery.js pulls in the Agent views; loaded on first use.
-    deliver: (o) => import('./delivery.js').then((m) => m.deliver(o)),
+    deliver: (o) => {
+      const focus = focusRef();
+      const hostID = o.hostID || focus.hostID;
+      return import('./delivery.js').then((m) => (
+        !stillFocused(focus) || activeHostID() !== hostID
+          ? { ok: false, notSent: true, error: '已取消' }
+          : m.deliver({ ...o, hostID, valid: () => stillFocused(focus) })
+      ));
+    },
     focusTerminal, toast, contextMenu,
     copy: copyText,
     // FT60-06: 「保存这条命令的输出…」 through the same download as the pane's.
     save: (title, text) => { const name = exportFilename(title); downloadText(name, text); return name; },
     rerun: (pane, command) => (blockRerun ? blockRerun(pane, command) : false),
     handoff: {
-      on: () => !!blockHandoff?.on(),
+      on: (pane) => !!blockHandoff?.on(pane),
       cached: (pane) => blockHandoff?.cached(pane) || null,
       load: (pane) => blockHandoff.load(pane),
       set: (pane, seq, on) => blockHandoff.set(pane, seq, on),
     },
   });
+  const centerOccludedByView = () => typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  );
+  bus.on('workspace-deleted', ({ hostID, wsID } = {}) => {
+    if (floating?.state && wsID && sameHostID(floating.state.hostID, hostID || activeHostID()) && floating.state.ws === wsID) {
+      floating.close({ focus: false });
+    }
+  });
+  bus.on('settings-visibility', (open) => { if (open && !floating?.hasFocus()) closeTerminalSearch(); });
+  bus.on('overview-visibility', (open) => { if (open && !floating?.hasFocus()) closeTerminalSearch(); });
   installTermSearch({
     register, isMac, focusedPane, paneOf, revealPane, toast,
     openTerminalSearch,
     isActivePane: (pane) => {
       if (isFloating(pane)) return floating.hasFocus();
+      if (typeof document !== 'undefined' && (
+        !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+        || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+      )) return false;
       const tab = activeTab();
       return pane.ctx === cur() && !!tab && panes.get(tab.focus || leafKeys(tab.tree)[0]) === pane;
     },
@@ -4639,7 +5097,7 @@ export function initTerminals(area) {
   // K-05: with a browser pane focused the key opens the inspector instead (browser.js browserInspect).
   register('broadcastInput', {
     title: '广播输入到本标签的所有终端', icon: 'send', category: '终端', key: 'Mod+Alt+I',
-    enabled: () => { if (getCommand('browserInspect')?.enabled?.()) return true; const tab = activeTab(); return !!tab?.tree && (broadcasting(tab) || broadcastPanesOf(tab).length >= 2); },
+    enabled: () => { if (centerOccludedByView()) return false; if (getCommand('browserInspect')?.enabled?.()) return true; const tab = activeTab(); return !!tab?.tree && (broadcasting(tab) || broadcastPanesOf(tab).length >= 2); },
     run: () => runCommand('browserInspect') || toggleBroadcast(),
   });
   // FT60-02: back to the newest output from anywhere in the scrollback.
@@ -4647,8 +5105,8 @@ export function initTerminals(area) {
   // the Ctrl+Alt alias, plain Ctrl+End stays the shell's).
   register('scrollTerminalBottom', {
     title: '滚到最底部', icon: 'chevronDown', category: '终端', key: 'Mod+End',
-    enabled: () => { const p = focusedPane(); return p?.kind === 'terminal' && !!p.term; },
-    run: () => { const p = focusedPane(); if (p?.kind !== 'terminal' || !p.term) return false; p.scrollToBottom(); return true; },
+    enabled: () => { const p = visibleFocusedPane(); return p?.kind === 'terminal' && !!p.term; },
+    run: () => { const p = visibleFocusedPane(); if (p?.kind !== 'terminal' || !p.term) return false; p.scrollToBottom(); return true; },
   });
   // FT160-01: one pane out of (or back into) the tab's broadcast.
   register('excludeBroadcastPane', {
@@ -4680,7 +5138,7 @@ export function initTerminals(area) {
   register('resetAgentState', {
     title: '重置 Agent 状态', icon: 'refresh', category: 'Agent',
     enabled: () => !!focusedPane()?.agent,
-    run: () => { const p = focusedPane(); if (!p?.agent) return false; bus.emit('agent-reset', p.agent.run); return true; },
+    run: () => { const p = focusedPane(); if (!p?.agent) return false; bus.emit('agent-reset', { run: p.agent.run, hostID: p.hostID, wsID: p.ws }); return true; },
   });
   // Keyboard entry point for the Agent conversation rail. The terminal owns
   // Tab, so the command palette (Ctrl+Shift+P) is the reliable way to reach
@@ -4702,17 +5160,21 @@ export function initTerminals(area) {
   });
   // v1.41. On non-Mac the second spec (Ctrl+Alt+Shift+T) is the displayed one,
   // so ⌘⇧T and Ctrl+Alt+Shift+T both reopen without conflicting with Ctrl+Shift+T.
-  registerAgentNotifyCommands(() => focusedPane()?.agent?.run);
+  registerAgentNotifyCommands(() => {
+    const p = focusedPane();
+    return p?.agent?.run ? { run: p.agent.run, hostID: p.hostID, ws: p.ws } : null;
+  });
   // FT130-01: the Agent on screen, renamed in its tab like a terminal.
+  const renameAgentTarget = () => (floating?.hasFocus() && floating.pane?.agent ? floating.pane : (!centerOccludedByView() ? tabLabelPane(activeTab()) : null));
   register('renameAgent', {
     title: '重命名当前 Agent', icon: 'edit', category: 'Agent',
-    enabled: () => !!tabLabelPane(activeTab())?.agent,
-    run: () => rename(tabLabelPane(activeTab())),
+    enabled: () => !!renameAgentTarget()?.agent,
+    run: () => rename(renameAgentTarget()),
   });
   register('reopenClosedTerminal', {
     title: '重新打开关闭的终端', icon: 'restore', category: '终端',
     key: ['Mod+Shift+T', 'Mod+Ctrl+Shift+T'],
-    enabled: () => !!app.wsId,
+    enabled: () => !!app.wsId && !centerOccludedByView(),
     run: () => reopenHandlers.some((fn) => fn()) || reopenLastClosed(),
   });
   register('recentlyClosed', {
@@ -4734,7 +5196,7 @@ export function initTerminals(area) {
   register('copyAgentAnswer', {
     title: '复制 Agent 最后的回答（Markdown）', icon: 'copy', category: 'Agent',
     enabled: () => answerable(focusedPane()?.card?.()),
-    run: () => copyAnswer(focusedPane().agent.run),
+    run: () => copyAnswer(answerSource(focusedPane())),
   });
   register('copyTerminalOutput', {
     title: '复制全部输出', icon: 'copy', category: '终端',
@@ -4816,6 +5278,7 @@ function openMoreTabs(anchor) {
     const tags = workspaceTags();
     const cur = T();
     return (cur?.tabs || []).map((tab) => {
+      if (tab.tree?.k === 'file') return null;
       const s = tabState(tab);
       if (!s) return null;
       const tag = s.p.kind === 'terminal' ? tags.get(s.p.id) || '' : '';
@@ -4823,7 +5286,7 @@ function openMoreTabs(anchor) {
       return {
         id: tab.id,
         title: s.p.label(),
-        type: s.p.kind === 'agent-session' ? 'agent' : s.p.kind === 'terminal' ? (s.p.isAgentPane ? 'agent' : 'shell') : '',
+        type: s.p.kind === 'terminal' ? (s.p.isAgentPane ? 'agent' : 'shell') : '',
         tag,
         words,
         active: tab.id === cur?.active,
@@ -4853,10 +5316,12 @@ function tabState(tab) {
     if (!x) continue;
     ps.push(x);
     const a = x.attention?.() ?? -1;
+    const xu = x.unread?.();
     const xs = unknown ? null : x.status();
-    if (a > topAtt) { topAtt = a; top = x; topSt = xs; }
-    if (!firstSt && xs) firstSt = xs;
-    if (!unread && x.unread?.()) unread = true;
+    const shown = xs === 'done' && xu ? 'unread-done' : xs;
+    if (a > topAtt) { topAtt = a; top = x; topSt = shown; }
+    if (!firstSt && shown) firstSt = shown;
+    if (!unread && xu) unread = true;
   }
   const st = unknown ? 'unknown' : topSt || firstSt || null;
   const stText = top?.agent && st === (unknown ? top.status() : topSt)
@@ -4872,11 +5337,25 @@ function renderTabs() {
   if (deferRender(renderTabs)) return;
   count('render.tabs');
   const t = T();
+  syncSessionTitle(t?.tabs);
+  // Files have a stable control outside the horizontally scrolling session list.
+  const readerTab = t?.tabs.find(tab => tab.tree?.k === 'file');
+  const readerActive = readerTab && readerTab.id === t.active;
+  if (tabsEl.reader) {
+    const group = readerTab && panes.get(paneKey(readerTab.tree));
+    tabsEl.reader.hidden = !group;
+    if (group) {
+      group.returnTab = readerTab.tree.returnTab;
+      const button = tabsEl.reader.firstElementChild;
+      button.dataset.reader = group.key;
+      button.setAttribute('aria-pressed', String(readerActive));
+      button.title = readerActive && group.returnTab ? '返回上个会话' : group.following ? '查看最近的改动' : group.current;
+      button.setAttribute('aria-label', group.label());
+      button.classList.toggle('dirty', group.dirty);
+    }
+  }
   if (renaming && panes.get(renaming.key || termKey(renaming.id)) !== renaming.pane) {
-    // Keep one owner for a retired team's pending composition-blur save.
-    // Esc or a new edit replaces it, invalidating every old input callback.
-    const owner = renaming.pane;
-    if (owner.kind !== 'agent-session' || !owner.disposed || !renaming.saveAfterComposition) renaming = null;
+    renaming = null;
   }
   if (renaming) renaming.rendering = true; // removing the input must not count as a user blur
   // A full re-render replaces the focused input; remember its selection so the
@@ -4895,7 +5374,7 @@ function renderTabs() {
   const renameTarget = renaming && panes.get(renaming.key) === renaming.pane && currentRename?.dataset.renameId === renaming.id ? currentRename.closest('.tab') : null;
   const liveTabs = new Map(); // existing tab → fresh contents, morphed after all rows are built
   let restore = null;
-  if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; return; }
+  if (!t) { tabsEl.textContent = ''; tabsSignature = ''; if (renaming) renaming.rendering = false; if (typeof clearRenameLatest === 'function') clearRenameLatest(); else syncRenameLatest?.(); return; }
   const prevByTab = new Map();
   for (const child of tabsEl.children || []) {
     const id = child.dataset?.tab;
@@ -4905,17 +5384,18 @@ function renderTabs() {
   const next = [];
   const sig = [t.active];
   const tags = workspaceTags();
-  t.tabs.forEach((tab, i) => {
+  // A forEach callback closes over prevByTab. Its nested event handlers then
+  // retain every earlier strip through that map, even after the tabs detach.
+  for (const [i, tab] of t.tabs.entries()) {
+    if (tab === readerTab) continue;
     // one attention order for sidebar, tabs and badge (v1.10)
     const state = tabState(tab);
-    if (!state) return;
+    if (!state) continue;
     const { keys, p, ps, st, stText } = state;
     const agentPane = ps.find((x) => x.agent);
     const agentCard = agentPane ? app.agents.get(agentPane.agent.run) : null;
     const agentLeader = agentCard?.leader === true;
-    const sessionLabel = p.kind === 'agent-session' ? p.labelParts() : null;
     const lead = p.kind === 'terminal' ? leadBadge(p.card()) : null;
-    const overlap = agentPane ? overlapSummary(agentCard) : null;
     const sel = tab.id === t.active && !(pendingNewTab?.selected && pendingNewTab.ctx === cur());
     const bcast = broadcasts.has(tab.id);
     const isUnread = state.unread;
@@ -4948,20 +5428,16 @@ function renderTabs() {
     const launchView = p.kind === 'launch' ? p.view?.() : null;
     const logoKey = p.kind === 'terminal'
       ? (p.agent ? `ag:${p.agent.profile || ''}` : 'term')
-      : p.kind === 'agent-session'
-        ? `as:${sessionLabel?.prefix ? 1 : 0}:${p.agent?.profile || ''}`
         : p.kind === 'launch'
           ? `ln:${launchView?.command || p.leaf?.command || launchView?.profile || ''}:${launchView?.engine || p.leaf?.engine || ''}`
           : p.kind === 'session'
             ? `sv:${p.engine || ''}`
-            : p.kind === 'file'
-              ? `f:${p.file?.path || ''}`
-              : p.kind;
+            : p.kind;
     const tabKey = [
       tab.id, tab.focus || '', p.key, sel ? 1 : 0, bcast ? 1 : 0, isUnread ? (news || 1) : 0,
-      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0, overlap?.label || '',
+      st || '', stText || '', agentPane?.agent?.run || '', agentLeader ? 1 : 0,
       logoKey, lead ? `${lead.count ?? '?'}\x1f${lead.title}` : '', planKey, continueKey,
-      sessionLabel ? `${sessionLabel.prefix}\x1f${sessionLabel.name}` : '', rawLabel, tag,
+      rawLabel, tag,
       rm ? `${rm.short}\x1f${rm.title}\x1f${rm.aria}` : '',
       link ? `${link.kind}\x1f${link.short}\x1f${link.title || ''}` : '',
       keys.length, cwd, creatorTitle.length ? creatorTitle.join('\n') : '', shortcut,
@@ -4973,13 +5449,14 @@ function renderTabs() {
       && !existing.classList?.contains('drop-before') && !existing.classList?.contains('drop-after') && !existing.classList?.contains('rename-error')) {
       sig.push([label, rm?.short || '', st || '', link?.short || '', isUnread ? news || 1 : 0, bcast ? 1 : 0, keys.length].join(':'));
       next.push(existing);
-      return;
+      continue;
     }
     if (ren && (ren.focusPending || (focused && focused.id === p.id))) restore = { id: p.id, select: ren.focusPending, start: focused?.start, end: focused?.end };
     const stCls = st ? (typeof stClass === 'function' ? stClass(st) : st) : '';
+    const tabStop = sel || readerActive && !next.length;
     const tabClasses = [isUnread ? 'unread' + (news ? ' cmd-' + news : '') : '', lead ? 'has-lead' : ''].filter(Boolean).join(' ');
     const el = h('div.tab' + (ren?.error ? '.rename-error' : ''), {
-      role: 'tab', tabindex: sel ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false',
+      role: 'tab', tabindex: tabStop ? '0' : '-1', 'aria-selected': sel ? 'true' : 'false',
       dataset: stCls ? { tab: tab.id, agentSt: stCls } : { tab: tab.id },
       class: tabClasses || undefined,
       'aria-label': `${label}${lead ? '，' + lead.title : ''}${rm ? '，' + rm.aria : ''}${st ? '，' + stText : ''}${link ? '，' + link.short : ''}${isUnread ? (news === 'fail' ? '，命令失败未查看' : news ? '，命令完成未查看' : '，未读') : ''}${bcast ? '，广播中' : ''}${keys.length > 1 ? `，${keys.length} 个窗格` : ''}${ren ? '，正在重命名' : ''}`,
@@ -4998,20 +5475,15 @@ function renderTabs() {
       oncontextmenu: (e) => { e.preventDefault(); tabMenu(e.clientX, e.clientY, tab, p); },
     },
       bcast ? h('span.bcast-badge', { title: '广播输入已开启：输入会发送到本标签的其它终端' }, '广播') : null,
-      // FT10-03: a tab has no room for the 「同改」 chip; its status button
-      // carries a dot and the sentence, and opens the pane that lists them.
-      st && agentPane ? h('button.st-btn' + (overlap ? '.overlap' : ''), { type: 'button', tabindex: '-1',
-        title: `${stText}：查看${agentLeader ? '团队会话' : 'Agent 会话信息'}${overlap ? '\n' + overlap.label : ''}`,
-        'aria-label': `查看${agentLeader ? '团队会话' : 'Agent 会话信息'}（${stText}${overlap ? '，' + overlap.label : ''}）`,
+      st && agentPane ? h('button.st-btn', { type: 'button', tabindex: '-1',
+        title: `${stText}：查看 Agent 会话信息`, 'aria-label': `查看 Agent 会话信息（${stText}）`,
         onclick: (e) => { e.stopPropagation(); bus.emit('open-agent', agentPane.agent.run); } }, statusEl(st)) : st ? statusEl(st) : null,
-      p.logo(),
+      st ? null : p.logo(),
       lead ? h('span.agent-lead', { title: lead.title, 'aria-hidden': 'true' },
         h('span.agent-lead-label', 'Lead'), h('span.agent-lead-count', lead.count ?? '?')) : null,
       agentPane ? planChip(agPlan, 'tab:' + agentPane.agent.run, () => app.agents.get(agentPane.agent.run)?.plan) : null,
       agentPane ? continueChip(agentCard?.continue) : null,
-      ren ? tabRenameInput(ren, p) : sessionLabel?.prefix
-        ? h('span.label.prefixed', h('span.label-prefix', sessionLabel.prefix), h('span.label-title', sessionLabel.name))
-        : tag ? h('span.label.tagged', h('span.label-title', rawLabel), h('span.label-tag', '· ' + tag)) : h('span.label', rawLabel),
+      ren ? tabRenameInput(ren, p) : tag ? h('span.label.tagged', h('span.label-title', rawLabel), h('span.label-tag', '· ' + tag)) : h('span.label', rawLabel),
       rm && !ren ? h('span.tab-remote', { title: rm.title, 'aria-hidden': 'true' }, rm.short) : null,
       link ? tabLinkState(link) : null,
       keys.length > 1 ? h('span.n', { 'aria-hidden': 'true' }, `×${keys.length}`) : null,
@@ -5044,16 +5516,30 @@ function renderTabs() {
       node._treeRef = tab.tree;
     }
     next.push(node);
-  });
+  }
   for (const pending of pendingNewTabs.values()) {
     if (pending.ctx !== cur()) continue;
+    if (pending.draft) {
+      next.push(h('div.tab.session-draft', { role: 'tab', tabindex: '0', 'aria-selected': 'true',
+        dataset: { tab: pending.id }, title: pending.cwd, onclick: () => pending.input.focus(),
+        onauxclick: e => { if (e.button === 1) { e.preventDefault(); pending.close(); } } },
+        h('span.label', '新会话'),
+        h('button.close', { type: 'button', 'aria-label': '关闭新会话', title: '关闭新会话 (Esc)',
+          onclick: e => { e.stopPropagation(); pending.close(); } }, icon('x'))));
+      sig.push(pending.id);
+      continue;
+    }
     next.push(h('div.tab', { role: 'tab', tabindex: '0', 'aria-selected': pending.selected ? 'true' : 'false',
       dataset: { tab: pending.id }, 'aria-label': '正在新建终端',
-      onclick: () => { if (pendingNewTab) pendingNewTab.selected = false; pendingNewTab = pending; pending.selected = true; renderContext(pending.ctx); pending.input.focus(); } },
+      onclick: () => { pendingNewTab?.drop?.(); if (pendingNewTab) pendingNewTab.selected = false; pendingNewTab = pending; pending.selected = true; renderContext(pending.ctx); pending.input.focus(); } },
       icon('terminal'), h('span.label', basename(pending.cwd))));
     sig.push([pending.id, pending.selected ? 1 : 0].join(':'));
   }
-  if (liveTabs.size) morph(tabsEl, [...tabsEl.childNodes].map((old) => liveTabs.get(old) || old));
+  if (liveTabs.size) {
+    const children = [];
+    for (const old of tabsEl.childNodes) children.push(liveTabs.get(old) || old);
+    morph(tabsEl, children);
+  }
   patchChildren(tabsEl, next);
   if (restore) {
     const input = tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(restore.id)}"]`);
@@ -5094,6 +5580,10 @@ function renderTabs() {
 // instruction by the first prompt's rule; Enter still confirms. It is never
 // applied on its own. The strip clips its overflow, so the button floats.
 let renameLatestEl = null;
+function clearRenameLatest() {
+  renameLatestEl?.remove();
+  renameLatestEl = null;
+}
 function renameLatestTitle(ren) {
   const p = ren && panes.get(termKey(ren.id));
   const latest = p?.agent ? app.agents.get(p.agent.run)?.latestTitle || '' : '';
@@ -5102,7 +5592,7 @@ function renameLatestTitle(ren) {
 function syncRenameLatest() {
   const latest = renaming && !renaming.saving ? renameLatestTitle(renaming) : '';
   const input = latest ? tabsEl.querySelector(`.tab-rename[data-rename-id="${CSS.escape(renaming.id)}"]`) : null;
-  if (!input) { renameLatestEl?.remove(); renameLatestEl = null; return; }
+  if (!input) { clearRenameLatest(); return; }
   if (!renameLatestEl) {
     renameLatestEl = h('button.tab-rename-latest', { 'data-native-overlay': true,
       type: 'button', tabindex: '-1', id: 'tab-rename-latest',
@@ -5236,13 +5726,17 @@ function setZoom(ctx, tab, next, handoffKey = null) {
   // Only xterm's own focus: PaneTerminal.focus() also refits, and the
   // ResizeObserver already does that once; a second refit in the next frame
   // would send the same resize twice.
-  if (p && !isFloating(p) && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
+  const isOccluded = typeof centerOccluded === 'function' ? centerOccluded() : (typeof document !== 'undefined' && (
+    !!document.getElementById?.('main')?.classList?.contains?.('settings-active')
+    || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden)
+  ));
+  if (p && !isFloating(p) && !isOccluded && p.ctx === cur() && !el.hidden && !p.el.contains(document.activeElement)) { if (p.term) { p.term.focus(); onFocus(key); } else p.focus?.(); }
   if (!next && before && ctx === cur() && !el.hidden) {
     if (typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
       for (const k of leafKeys(tab.tree)) {
         if (k === before) continue;
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
       }
     }
     bgPump();
@@ -5250,7 +5744,9 @@ function setZoom(ctx, tab, next, handoffKey = null) {
       if (el.hidden || zoomKey(tab)) return;
       const ps = leafKeys(tab.tree).filter((k) => k !== before).map((k) => panes.get(k)).filter((s) => s && !isFloating(s));
       for (const s of ps) s.ensureOpen?.({ refit: false });
-      for (const s of ps) s.refit?.(true);
+      // A restored sibling also gets a ResizeObserver delivery. Share its
+      // next frame instead of claiming the same PTY size twice.
+      for (const s of ps) s.refit?.();
     });
   }
   bus.emit('pane-zoom', { tab: tab.id, key: zoomKey(tab) });
@@ -5319,10 +5815,10 @@ bus.on('terminals-changed', () => {
 // a terminal's screen it belongs to the program, so there ⌘⇧↩, the bar or a
 // double-click on the header restore.
 window.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || e.defaultPrevented || !zoomed.size) return;
+  if (e.key !== 'Escape' || e.defaultPrevented || !zoomed.size || centerOccluded() || dialogOpen() || menuOpen() || isImeOwned(e) || floating?.hasFocus?.()) return;
   const tab = activeTab();
   const zoomedKey = tab && cur() ? zoomKey(tab) : null;
-  if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target.closest?.(ESC_OWNERS) })) return;
+  if (!escRestoresZoom({ key: e.key, zoomed: zoomedKey, defaultPrevented: e.defaultPrevented, inside: !!e.target?.closest?.(ESC_OWNERS) })) return;
   e.preventDefault();
   exitPaneZoom(tab);
 });
@@ -5343,10 +5839,12 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   const s = space(ctx);
   let el = s.tabEls.get(tab.id);
   const wasHidden = !el || el.hidden;
-  const revealing = ctx === cur() && tab.id === ctxUi(ctx).active && !(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
+  const revealing = ctx === cur() && !hidden;
   if (revealing && wasHidden) noteTabSwitch(tab, 'request', true);
   if (!el) {
     el = h('div.term-tabview', { role: 'tabpanel' });
+    el.hidden = hidden;
     el.addEventListener('dblclick', (e) => zoomFromHead(e, ctx, el));
     s.tabEls.set(tab.id, el);
     s.el.append(el);
@@ -5369,7 +5867,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
         const buf = p.term.buffer?.active;
         scrollState.push([p, { atBottom: !buf || buf.viewportY >= buf.baseY, viewportY: buf?.viewportY ?? 0 }]);
       }
-      if (p?.chat && !p.released) {
+      if (p?.chat && !p.chat.disposed) {
         const savedChat = p.chat.captureScrollState?.();
         if (savedChat) chatScrollState.push([p, savedChat]);
       }
@@ -5382,6 +5880,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   el._tab = tab;
   applyZoom(ctx, tab, el);
   const unzoomed = wasZoomed && !el.classList?.contains?.('zoomed');
+  if (el.hidden !== hidden) el.hidden = hidden;
   if (!mounted) {
     for (const [p, saved] of scrollState) {
       if (p.released || !p.term) continue;
@@ -5391,7 +5890,7 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
       else p.term.scrollToLine?.(saved.viewportY);
     }
     for (const [p, saved] of chatScrollState) {
-      if (p.released || !p.chat) continue;
+      if (!p.chat || p.chat.disposed) continue;
       p.chat.restoreScrollState?.(saved);
     }
   }
@@ -5399,29 +5898,33 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
   dedupeHeads(tab);
   applyBroadcast(tab);
   if (syncCloseButtons) syncPaneCloseButtons([el]);
-  const hidden = tab.id !== ctxUi(ctx).active || !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
-  if (el.hidden !== hidden) el.hidden = hidden;
   if (!el.hidden) {
     if ((wasHidden || (mounted && unzoomed && !s.el.hidden)) && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
       for (const k of leafKeys(tab.tree)) {
         if (!wasHidden && k === prevZoomKey) continue;
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
       }
     }
     if (ctx === cur()) noteTabSwitch(tab, 'reveal');
     if (ctx === cur()) bgPump(); // connects what is shown now, not on the next frame
-    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
-    tab._revealRaf = requestAnimationFrame(() => {
-      tab._revealRaf = 0;
-      if (ctx !== cur() || ctxUi(ctx)?.active !== tab.id) return;
-      if (space(ctx)?.tabEls.get(tab.id)?.hidden) return;
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
+    refitRevealedTab(ctx, tab, el);
   }
 }
+
+// Frame IDs belong to a mounted view. Putting one on a saved tab makes
+// the restore observer treat the next paint as a user layout change.
+function refitRevealedTab(ctx, tab, el) {
+  if (el._revealRaf !== undefined) cancelAnimationFrame(el._revealRaf);
+  el._revealRaf = requestAnimationFrame(() => {
+    delete el._revealRaf;
+    if (ctx !== cur() || el.hidden || ctxUi(ctx).active !== tab.id || space(ctx)?.tabEls.get(tab.id) !== el) return;
+    const visible = leafKeys(tab.tree).map((key) => panes.get(key)).filter(Boolean);
+    for (const p of visible) p.ensureOpen?.({ refit: false });
+    for (const p of visible) p.refit?.(true);
+  });
+}
+
 function mountedNode(tab, n, node) {
   if (!n || !node) return false;
   if (n.k) {
@@ -5507,10 +6010,14 @@ function dedupeHeads(tab) {
       gitOp: !x.gitOpEl.hidden,
       badge: !!x.head?.querySelector('.bw-busy, .mc-busy'),
     });
-    x.nameEl.hidden = state.hideName;
-    x.dirEl.hidden = state.hideDir;
-    if (x.el.classList.contains('headless') !== state.headless && x.linkCurrent) relink = true;
-    x.el.classList.toggle('headless', state.headless);
+    if (x.nameEl.hidden !== state.hideName) x.nameEl.hidden = state.hideName;
+    const dirHidden = state.hideDir && x.dirEl.parentNode === x.head;
+    if (x.dirEl.hidden !== dirHidden) x.dirEl.hidden = dirHidden;
+    const wasHeadless = x.el.classList.contains('headless');
+    if (wasHeadless !== state.headless) {
+      if (x.linkCurrent) relink = true;
+      x.el.classList.toggle('headless', state.headless);
+    }
     prevDir = x.dirEl.textContent;
   }
   if (relink) renderTabs(); // the link marker moves between the header and the tab
@@ -5550,12 +6057,17 @@ function buildNode(tab, n) {
   const b = h('div.split-child', { style: { flex: `${1 - n.r} 1 0` } }, buildNode(tab, n.b));
   const sash = splitDivider(n, tab);
   const box = h('div.split.' + n.d, a, sash, b);
+  // Only a direct Agent/browser pair may share the composer area. A moved
+  // browser, nested split or borrowed page keeps the normal pane layout.
+  if (n.d === 'h' && n.a.k === 'terminal' && n.b.k === 'browser' && panes.get(paneKey(n.b))?.st.terminal === n.a.id) {
+    box.classList.add('browser-pair');
+  }
   box._splitMount = { node: n, d: n.d, r: n.r, a, sash, b };
   bindSplitDivider(sash, n, a, b, box);
   return box;
 }
 function splitDivider(n, tab) {
-  return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: () => equalizeTab(tab) });
+  return h('div.pane-divider', { role: 'separator', tabindex: '0', title: '拖动调整大小，双击均分窗格', 'aria-orientation': n.d === 'h' ? 'vertical' : 'horizontal', 'aria-label': '调整终端拆分', 'aria-valuenow': Math.round(n.r * 100), 'aria-valuemin': 10, 'aria-valuemax': 90, ondblclick: (e) => equalizeTab(e?.currentTarget?.closest?.('.term-tabview')?._tab || tab) });
 }
 function bindSplitDivider(sash, n, a, b, box) {
   const curNode = () => box._splitMount?.node || n;
@@ -5607,28 +6119,189 @@ export function dragSash(sash, horizontal, apply, rect, done, current) {
     done?.();
   });
 }
+export function sessionDirectory(ctx = cur()) {
+  const pane = focusedPane();
+  const dirs = contextRoots(app.ws, ctx);
+  // A shell can cd out of a workspace. Never inherit that directory or a
+  // remote shell's path for a new agent on this host.
+  const active = pane?.ctx === ctx && !pane.info?.remote && (pane.oscCwd || pane.info?.cwdNow || pane.info?.cwd);
+  if (active && dirs.some((p) => within(active, p) && !app.ws.roots.find(r => r.path === p)?.missing)) return active;
+  return defaultRoot(ctx);
+}
+function startForm(ctx, cwd, draft = null) {
+  const focus = focusRef();
+  const dirs = contextRoots(app.ws, ctx);
+  const valid = () => body.isConnected && !body.closest('[hidden]') && stillFocused(focus) && ctx === cur() && contextRoots(app.ws, ctx).some((p) => within(cwd, p));
+  const start = sessionStart({
+    ...focus, ctx, cwd, recent: recentCLIs(), valid,
+    loadModelCandidates: async () => {
+      try {
+        const res = await apiFor(focus.hostID).modelTiers();
+        return Array.isArray(res?.tiers) ? res.tiers : [];
+      } catch { return []; }
+    },
+    configure: async () => {
+      if (!valid()) return;
+      const { addCliDialog } = await import('./add-cli.js');
+      if (valid() && await addCliDialog() && valid()) {
+        if (draft) { draft.refresh(); }
+        else { body.parentElement.remove(); renderEmpty(ctx); }
+      }
+    },
+    launch: async (profile, autonomy, text, openingImages, model = '') => {
+      let accepted = false;
+      const brief = taskBrief(app.ws, cwd);
+      const result = await newAgent(profile, cwd, {
+        ctx, autonomy, valid, openingImages,
+        ...(model ? { model } : {}),
+        prompt: brief && !text.trim() && openingImages.length ? brief.body : briefPrompt(brief, text),
+        onAccepted: () => { accepted = true; },
+      });
+      if (result?.id && stillFocused(focus) && ctx === cur() && focusedPane()?.id === result.id) {
+        panes.get(termKey(result.id))?.chat?.setActive(true, true);
+      }
+      return accepted;
+    },
+    done: () => {
+      draft?.close(false);
+      if (stillFocused(focus) && ctx === cur()) focusActive();
+    },
+  });
+  const { name, sub } = contextLabel(app.ws, ctx);
+  const project = startProjectName();
+  const root = dirs.filter((p) => within(cwd, p)).sort((a, b) => b.length - a.length)[0];
+  const directory = root ? basename(root) + cwd.slice(root.length) : cwd;
+  const trail = [...new Set([project, app.ws.name, name, sub, directory].filter(Boolean))];
+  const body = h('section.session-start',
+    h('div.start-sail', { 'aria-hidden': 'true' }),
+    h('div.start-location', { title: cwd }, trail.map((part) => h('span', part))),
+    h('h2', '今天想完成什么？'), start);
+  return body;
+}
+
+// Keep the draft in a transient tab. The saved tab tree changes only when the
+// session is accepted. A directory owns its draft even after this view closes.
+export function openSession() {
+  const ctx = cur();
+  if (!ctx || !defaultRoot(ctx)) return false;
+  if (pendingNewTab?.draft && pendingNewTab.ctx === ctx) { pendingNewTab.input.focus(); return true; }
+  const s = space(ctx);
+  const input = s.el.querySelector(':scope > .ctx-empty .start-input');
+  if (input && !ctxUi(ctx).tabs.length) { input.focus(); return true; }
+
+  const cwd = sessionDirectory(ctx);
+  const hostID = activeHostID();
+  const own = pendingNewTabs.bound(hostID);
+  const page = h('div.ctx-empty.start-home.start-page');
+  const draft = {
+    id: 'draft-' + (++pendingNewSerial), hostID, ctx, cwd, selected: true, draft: true,
+    el: h('div.term-tabview', { role: 'tabpanel', 'aria-label': '新会话' }, page),
+    refresh() {
+      page.querySelector?.('.start-box')?._dispose?.();
+      page.replaceChildren(startForm(ctx, cwd, draft));
+      draft.input = page.querySelector('.start-input');
+      draft.input.focus();
+    },
+    drop() {
+      page.querySelector?.('.start-box')?._dispose?.();
+      own.delete(draft.id);
+      draft.el.remove();
+      if (pendingNewTab === draft) pendingNewTab = null;
+    },
+    close(restore = true) {
+      draft.drop();
+      if (!stillFocused(focus) || ctx !== cur()) return;
+      renderContext(ctx);
+      if (restore && !focusActive()) focusEmpty(ctx);
+    },
+  };
+  const focus = focusRef();
+  page.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || isImeOwned(e) || e.defaultPrevented || e.target.tagName === 'SELECT') return;
+    e.preventDefault();
+    e.stopPropagation();
+    draft.close();
+  });
+  if (pendingNewTab) {
+    pendingNewTab.selected = false;
+    pendingNewTab.drop?.();
+  }
+  for (const el of s.tabEls.values()) {
+    if (!el.hidden && el._tab) {
+      for (const key of leafKeys(el._tab.tree)) {
+        const p = panes.get(key);
+        p?.deactivate?.();
+        p?.chat?.parkScrollState?.();
+      }
+    }
+  }
+  own.set(draft.id, draft);
+  pendingNewTab = draft;
+  s.el.append(draft.el);
+  renderContext(ctx);
+  draft.refresh();
+  return true;
+}
+
+function startProjectName() {
+  return app.projects.find(p => p.id === app.ws.projectId)?.name;
+}
+
+function terminalStart(ctx, cwd, profile) {
+  const focus = focusRef();
+  const { name, sub } = contextLabel(app.ws, ctx);
+  const context = [...new Set([startProjectName(), app.ws.name, sub].filter(part => part && part !== name))];
+  const primary = h('button.btn.primary.start-terminal', { type: 'button', title: `在 ${cwd} 新建终端`, onclick: () => newTerminal(cwd) },
+    icon('terminal'), '新建终端', h('kbd', shortcutOf('newTerminal')));
+  const launch = h('div.start-launch', primary);
+  if (profile) {
+    const label = cliLabel(profile.name);
+    const button = h('button.btn.start-again', {
+      type: 'button', title: `在 ${cwd} 启动 ${label} · ${levelOf('full').label}`,
+      onclick: async () => {
+        button.disabled = true;
+        const valid = () => button.isConnected && stillFocused(focus) && ctx === cur() && cwd === defaultRoot(ctx);
+        try {
+          await newAgent(profile.name, cwd, { ctx, valid, prompt: briefPrompt(taskBrief(app.ws, cwd)) });
+        } finally {
+          button.disabled = false;
+        }
+      },
+    }, cliLogo(profile.name, profile.engine), h('span', `打开 ${label}`));
+    launch.append(button);
+  }
+  return h('section.session-start.start-shell',
+    h('div.start-location', { title: cwd }, context.map(part => h('span', part))),
+    h('h2', { title: cwd }, name), launch);
+}
+
 function renderEmpty(ctx) {
   const s = space(ctx);
-  s.el.querySelector(':scope > .ctx-empty')?.remove();
-  if (ctxUi(ctx).tabs.length) return;
-  const { name } = contextLabel(app.ws, ctx);
-  const noRepos = focusPaths(app.ws).length === 0;
-  // ST-04: the last tab was just closed — offer it back.
+  const prev = s.el.querySelector(':scope > .ctx-empty');
+  if (ctxUi(ctx).tabs.length || ctx !== cur() || pendingNewTab?.draft && pendingNewTab.ctx === ctx) { prev?.querySelector?.('.start-box')?._dispose?.(); prev?.remove(); return; }
   const [closed] = groupClosed(readClosed());
-  s.el.append(h('div.ctx-empty', h('div',
-    h('h3', `「${name}」还没有终端`),
-    h('p', noRepos
-      ? '可以直接在项目共享目录启动终端或 Agent；也可以先添加这个工作区关注的仓库。'
-      : '新建的终端和 Agent 会直接在这个目录启动，不用 cd；关掉窗口、断开 SSH 都不会结束它们。'),
-    h('div.row',
-      h('button.btn.primary', { type: 'button', onclick: () => newTerminal() }, icon('terminal'), '新建终端'),
-      h('button.btn', { type: 'button', onclick: (e) => openAddMenu(e.currentTarget, { agentsOnly: true }) }, icon('agents'), '新建 Agent…'),
-      noRepos ? h('button.btn', { type: 'button', onclick: () => bus.emit('choose-focus', app.wsId) }, icon('folderPlus'), '添加仓库…') : null,
-      closed ? h('button.btn.reopen-closed', { type: 'button', title: `重新打开「${closedHeadName(closed)}」`, 'aria-label': `重新打开「${closedHeadName(closed)}」`, onclick: () => reopenLastClosed() }, icon('restore'), `重新打开（${shortcutOf('reopenClosedTerminal')}）`) : null),
-    // IA-06 empty-state guidance: the palette also finds every command and
-    // setting, and ⌘K finds Agents and terminals by name (UX-C02).
-    h('div.kbd-row', h('span', h('kbd', shortcutOf('newTerminal')), ' 新建终端'), h('span', h('kbd', shortcutOf('splitTerminal')), ' 拆分'),
-      h('span', h('kbd', shortcutOf('switchContext')), ' 切换上下文、找 Agent'), h('span', h('kbd', shortcutOf('commandPalette')), ' 命令与设置')))));
+  const terminalMode = app.settings.workspaceMode === 'terminal';
+  const cwd = defaultRoot(ctx);
+  const recent = recentCLIs();
+  const profile = terminalMode && cwd && recent.length ? lastCLI(cachedProfiles() || [], recent) : null;
+  const signature = JSON.stringify([
+    terminalMode, activeHostID(), app.wsId, startProjectName(), app.ws.name, ctx, contextLabel(app.ws, ctx), cwd,
+    recent, profile?.name, profile?.engine, focusPaths(app.ws).length, closed?.id,
+  ]);
+  if (prev?.dataset.signature === signature) return;
+  const keepFocus = prev?.contains(document.activeElement);
+  prev?.querySelector?.('.start-box')?._dispose?.();
+  prev?.remove();
+  const open = (title, run, command, cls = '') => h('button.btn.start-link' + cls, { type: 'button', title, onclick: run },
+    title, command ? h('kbd', shortcutOf(command)) : null);
+  const form = terminalMode ? terminalStart(ctx, cwd, profile) : startForm(ctx, cwd);
+  form.append(h('div.start-actions',
+    terminalMode ? open('新会话', openSession, 'newSession') : open('新建终端', () => newTerminal(), 'newTerminal', '.start-terminal'),
+    open('高级启动', (e) => openAddMenu(e.currentTarget, { agentsOnly: true }), 'newAgent'),
+    focusPaths(app.ws).length ? null : open('添加仓库…', () => bus.emit('choose-focus', app.wsId)),
+    closed ? open(`重新打开「${closedHeadName(closed)}」`, () => reopenLastClosed(), 'reopenClosedTerminal', '.reopen-closed') : null));
+  s.el.append(h('div.ctx-empty.start-home', { dataset: { signature } }, form));
+  if (keepFocus) form.querySelector('.start-input, .start-terminal').focus();
 }
 function renderContext(ctx, changedTabs = null) {
   const s = space(ctx);
@@ -5649,7 +6322,7 @@ function renderContext(ctx, changedTabs = null) {
         if (!hidden && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
           for (const k of leafKeys(tab.tree)) {
             const p = panes.get(k);
-            if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
           }
         }
       }
@@ -5664,42 +6337,91 @@ function renderContext(ctx, changedTabs = null) {
 }
 
 function activate(tabId) {
+  const { revealLatest = false, suppressRevealKey = null, suppressSeen = false } = arguments[1] || {};
   const t = T();
   const tab = t.tabs.find((x) => x.id === tabId);
   if (tab && (t.active !== tabId || pendingNewTab?.selected && pendingNewTab.ctx === cur())) noteTabSwitch(tab, 'request');
-  if (pendingNewTab?.ctx === cur()) { pendingNewTab.selected = false; pendingNewTab.el.hidden = true; }
+  if (pendingNewTab?.ctx === cur()) {
+    pendingNewTab.selected = false;
+    pendingNewTab.el.hidden = true;
+    pendingNewTab.drop?.();
+  }
+  const unreadPanes = new Set();
+  if (tab && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
+    for (const k of leafKeys(tab.tree)) {
+      const p = panes.get(k);
+      if (p?.unread?.()) unreadPanes.add(p);
+    }
+  }
+  // Switching workspaces recreates the reader. Persist the source tab in
+  // its layout so returning, closing and quoting code use the same session.
+  if (tab?.tree?.k === 'file' && t.active && t.active !== tabId) tab.tree.returnTab = t.active;
   t.active = tabId;
   const s = space(cur());
-  const wasHidden = !!s.tabEls.get(tabId)?.hidden;
-  for (const [id, el] of s.tabEls) el.hidden = id !== tabId;
-  if (tab && s.tabEls.get(tabId)?.hidden === false) {
-    if (wasHidden && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
-      for (const k of leafKeys(tab.tree)) {
+  const view = s.tabEls.get(tabId);
+  const wasHidden = !!view?.hidden;
+  for (const [id, el] of s.tabEls) {
+    if (id !== tabId && !el.hidden && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
+      for (const k of leafKeys(el._tab.tree)) {
         const p = panes.get(k);
-        if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+        p?.deactivate?.();
+        p?.closeHints?.();
+        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
+      }
+    }
+    el.hidden = id !== tabId;
+  }
+  if (tab && view && !view.hidden) {
+    if (typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
+      const focusedKey = tab.focus || leafKeys(tab.tree)[0];
+      const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
+      for (const k of leafKeys(tab.tree)) {
+        if (suppressRevealKey && k === suppressRevealKey) continue;
+        if (zk && k !== zk) continue;
+        const p = panes.get(k);
+        if (!p?.chat || p.chat.disposed || (typeof isFloating === 'function' && isFloating(p))) continue;
+        const wantLatest = (revealLatest && k === focusedKey)
+          || (unreadPanes.has(p) && (wasHidden || k === focusedKey))
+          || (wasHidden && p.chat.tailEnd !== undefined);
+        if (wantLatest) {
+          if (typeof p.chat.revealLatest === 'function') p.chat.revealLatest();
+          else p.chat.onReveal?.();
+        } else if (wasHidden) {
+          p.chat.onReveal?.();
+        }
       }
     }
     noteTabSwitch(tab, 'reveal');
+    // A new tab can be selected before it mounts. renderTab schedules
+    // its first refit when the view exists.
+    refitRevealedTab(cur(), tab, view);
   }
   (typeof saveUi === 'function' ? saveUi : saveUiNow)();
   renderTabs();
   if (tab) {
-    if (!document.hidden && document.hasFocus?.() && typeof panes !== 'undefined') {
+    if (!suppressSeen && typeof panes !== 'undefined') {
       const fp = panes.get(tab.focus || leafKeys(tab.tree)[0]);
-      if (fp?.unread?.()) markSeen(fp);
+      const activeNow = typeof windowActive === 'function'
+        ? windowActive(fp)
+        : (() => {
+            if (typeof document === 'undefined' || document.hidden) return false;
+            if (!(typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true))) return false;
+            const isFloat = !!fp && (
+              (typeof floating !== 'undefined' && floating?.pane === fp)
+              || (typeof isFloating === 'function' && isFloating(fp))
+              || (typeof floating !== 'undefined' && !!floating?.owns?.(fp))
+              || fp.floating === true
+            );
+            if (isFloat) return typeof floating === 'undefined' || !floating || typeof floating.visible !== 'function' || !!floating.visible(fp);
+            return !(typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+              const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+              if (o && o === m) return false;
+              return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+            })());
+          })();
+      if (activeNow && fp?.unread?.()) markSeen(fp);
     }
     bgPump(); // a hidden tab the queue has not reached connects first
-    const c = cur();
-    if (tab._revealRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tab._revealRaf);
-    tab._revealRaf = requestAnimationFrame(() => {
-      tab._revealRaf = 0;
-      if (c !== cur() || T()?.active !== tab.id) return;
-      if (space(c)?.tabEls.get(tab.id)?.hidden) return;
-      if (typeof panes === 'undefined') return;
-      const ps = leafKeys(tab.tree).map((k) => panes.get(k)).filter(Boolean);
-      for (const p of ps) p.ensureOpen?.({ refit: false });
-      for (const p of ps) p.refit?.(true);
-    });
   }
 }
 // ---------- deferred focus ownership ----------
@@ -5729,35 +6451,63 @@ function focusNextFrame(fn, { owner, valid } = {}) {
 // True between a terminal focus request and its animation frame.
 export const terminalFocusPending = () => pendingFocusFrames.length > 0;
 function focusActive({ owner } = {}) {
+  if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) { pendingNewTab.input?.focus(); return true; }
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;
-  const p = panes.get(tab.focus || leafKeys(tab.tree)[0]);
+  const redirectPreviewPair = (pane) => {
+    if (pane?.kind === 'browser' && pane.compact && !pane.st?.detached && pane.st?.terminal
+      && tab.tree?.d === 'h' && tab.tree.a?.k === 'terminal' && tab.tree.a.id === pane.st.terminal
+      && tab.tree.b?.k === 'browser' && tab.tree.b.id === pane.id
+      && (typeof zoomKey !== 'function' || zoomKey(tab) !== pane.key)) {
+      const tp = panes.get(termKey(pane.st.terminal));
+      const canPreview = pane.isPreviewing?.()
+        || ((!pane.started || pane._updateDirty) && typeof app !== 'undefined' && app?.settings?.workspaceMode === 'session' && app?.settings?.browserPreview !== false && !!tp?.chat?.active);
+      if (tp && (typeof isFloating !== 'function' || !isFloating(tp)) && canPreview) {
+        if (typeof onFocus === 'function') onFocus(tp.key);
+        else tab.focus = tp.key;
+        return tp;
+      }
+    }
+    return pane;
+  };
+  let p = redirectPreviewPair(panes.get(tab.focus || leafKeys(tab.tree)[0]));
   // A double-click's first click schedules this; the rename input or any
   // other control that takes focus in between wins over this stale request.
-  focusNextFrame(() => p?.focus(), { owner, valid: () => !!p?.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  focusNextFrame(() => {
+    const target = redirectPreviewPair(p);
+    if (target !== p && (!target?.el?.isConnected || target.ctx !== cur() || T()?.active !== tab.id)) return;
+    target?.focus();
+  }, { owner, valid: () => !!p?.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
   return true;
 }
 export const focusCurrent = () => focusActive();
-// ST-04: with the last tab gone, the keyboard lands on 「新终端」 (Enter opens
-// one), not on the body.
+// The last tab hands keyboard focus to the new session composer.
 function focusEmpty(ctx, { owner } = {}) {
-  focusNextFrame(() => spaces.get(ctx)?.el.querySelector(':scope > .ctx-empty .btn.primary')?.focus(), { owner, valid: () => ctx === cur() && !ctxUi(ctx).tabs.length });
+  focusNextFrame(() => spaces.get(ctx)?.el.querySelector(':scope > .ctx-empty :is(.start-input, .start-terminal)')?.focus(), { owner, valid: () => ctx === cur() && !ctxUi(ctx).tabs.length });
 }
 // Focus a terminal anywhere in the current workspace (switching context if needed).
-export function focusTerminal(id, { intent = beginNavigation(), valid = () => true } = {}) {
+export function focusTerminal(id, { intent = beginNavigation(), valid = () => true, revealLatest = false } = {}) {
   if (!intent() || !valid()) return false;
   const key = termKey(id);
   const p = panes.get(key);
   if (!p) return false;
-  if (isFloating(p)) return floating.show();
+  const wasUnread = !!p.unread?.();
+  const wantLatest = !!(revealLatest || wasUnread || p.chat?.tailEnd !== undefined);
+  if (isFloating(p)) {
+    const shown = floating.show();
+    if (shown && wantLatest && p.chat && !p.chat.disposed) p.chat.revealLatest?.();
+    return shown;
+  }
   const tab = tabOf(p.ctx, key);
   if (!tab) return false;
+  if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
   const owner = document.activeElement;
   if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
   tab.focus = key;
-  activate(tab.id);
+  activate(tab.id, wantLatest ? { suppressRevealKey: key } : undefined);
   renderTab(p.ctx, tab);
+  if (wantLatest && p.chat && !p.chat.disposed) p.chat.revealLatest?.();
   const current = () => intent() && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id;
   if (!current()) return true;
   const active = document.activeElement;
@@ -5776,7 +6526,7 @@ export function focusTerminal(id, { intent = beginNavigation(), valid = () => tr
 }
 // API/CLI session launches create a PTY, not this window's tabs. Navigation
 // attaches that existing PTY through the same path as a history launch.
-export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId, context = null, requireAlive = false, valid = () => true, intent = beginNavigation() } = {}) {
+export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId, context = null, requireAlive = false, valid = () => true, intent = beginNavigation(), revealLatest = false } = {}) {
   const ui = app.ui, ctx = cur();
   const current = () => intent() && stillFocused({ hostID, wsID: ws }) && app.ui === ui && cur() === ctx && valid();
   if (!id || !ws || !current()) return false;
@@ -5784,15 +6534,17 @@ export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId,
   if (pane) {
     if (pane.ws !== ws || !sameHostID(pane.hostID, hostID) || (context && pane.ctx !== context)) return false;
     if (requireAlive && !pane.info.alive) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
-    if (focusTerminal(id, { intent, valid })) return true;
+    if (focusTerminal(id, { intent, valid, revealLatest })) return true;
   }
   if (workspaceStatus() !== 'ready') { toast('终端列表尚未读取成功，请重试', 'warn'); return false; }
   let info;
   try { info = await apiFor(hostID).terminal(id); }
   catch (e) {
     if (!current()) return false;
-    if (e.status === 404) toast('这个终端已经关闭；Agent 可从历史会话恢复', 'warn');
-    else toastError('打开终端失败：', e);
+    if (e.status === 404) {
+      forgetTerminal(id, hostID);
+      toast('这个终端已经关闭；Agent 可从历史会话恢复', 'warn');
+    } else toastError('打开终端失败：', e);
     return false;
   }
   if (!current()) return false;
@@ -5806,7 +6558,7 @@ export async function openTerminal(id, { hostID = activeHostID(), ws = app.wsId,
   }
   if (context && info.context !== context) { toast('这个终端的上下文已变化，请重新选择', 'warn'); return false; }
   if (info.alive !== true) { toast('这个终端已经退出；Agent 可从历史会话恢复', 'warn'); return false; }
-  if (!adoptTerminal({ ...info, hostID }, { placement: 'tab' }) || !focusTerminal(id, { intent, valid })) {
+  if (!adoptTerminal({ ...info, hostID }, { placement: 'tab' }) || !focusTerminal(id, { intent, valid, revealLatest })) {
     toast('无法打开这个终端的标签', 'warn');
     return false;
   }
@@ -5828,7 +6580,7 @@ export function showOnPress(id) {
   if (!tab || t.active === tab.id) return null;
   const prev = t.active;
   const show = (tabId) => {
-    activate(tabId);
+    activate(tabId, { suppressSeen: true });
     for (const el of tabsEl.querySelectorAll('.tab[data-tab]')) el.setAttribute('aria-selected', String(el.dataset.tab === tabId));
   };
   show(tab.id);
@@ -6017,12 +6769,15 @@ export const liveTerminals = () => ({ live: pool.live().length, max: pool.max })
 // Keep the previous workspace's terminal panes parked in the pool (their
 // sockets keep receiving output); only this workspace's DOM is rebuilt.
 function clearWorkspaceView() {
-  for (const pending of pendingNewTabs.values()) pending.el.remove();
+  if (typeof renaming !== 'undefined') renaming = null;
+  if (typeof clearRenameLatest === 'function') clearRenameLatest();
+  if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
+  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
+  for (const pending of pendingNewTabs.values()) { pending.el?.querySelector?.('.start-box')?._dispose?.(); pending.el.remove(); }
+  pendingNewTab?.el?.querySelector?.('.start-box')?._dispose?.();
   pendingNewTabs.clear();
   pendingNewTab = null;
-  if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
-  for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
-  for (const s of spaces.values()) s.el.remove();
+  for (const s of spaces.values()) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.remove(); }
   panes.clear(); spaces.clear(); termCtx.clear();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
@@ -6032,36 +6787,51 @@ function clearWorkspaceView() {
 // every message about it still names it. Terminal panes park in the pool (their
 // sockets keep the output); other panes — the browser's native views — dispose.
 export function retireHost(hostID) {
+  if (typeof usagePane !== 'undefined' && usagePane && sameHostID(usagePane.hostID, hostID) && !isFloating(usagePane)) closeUsagePopover();
+  const own = panes.bound(hostID);
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   if (typeof pendingNewTabs !== 'undefined') {
     const ownNewTabs = typeof pendingNewTabs.bound === 'function' ? pendingNewTabs.bound(hostID) : pendingNewTabs;
-    for (const pending of ownNewTabs.values()) pending.el.remove();
+    for (const pending of ownNewTabs.values()) { pending.el?.querySelector?.('.start-box')?._dispose?.(); pending.el.remove(); }
     ownNewTabs.clear();
   }
-  if (typeof pendingNewTab !== 'undefined' && pendingNewTab && (pendingNewTab.hostID === hostID || hostID === activeHostID())) pendingNewTab = null;
+  if (typeof pendingNewTab !== 'undefined' && pendingNewTab && (pendingNewTab.hostID === hostID || hostID === activeHostID())) {
+    pendingNewTab.el?.querySelector?.('.start-box')?._dispose?.();
+    pendingNewTab = null;
+  }
   if (typeof pendingSplits !== 'undefined') {
     const ownSplits = typeof pendingSplits.bound === 'function' ? pendingSplits.bound(hostID) : pendingSplits;
     ownSplits.clear();
   }
-  const own = panes.bound(hostID);
-  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) p.el.remove(); else p.dispose(); }
-  for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
+  for (const s of [...spaces.bound(hostID).values()]) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.remove(); }
   own.clear();
   spaces.bound(hostID).clear();
   termCtx.bound(hostID).clear();
+  if (typeof renaming !== 'undefined' && renaming && (sameHostID(renaming.pane?.hostID, hostID) || sameHostID(hostID, activeHostID()))) renaming = null;
+  if (typeof clearRenameLatest === 'function' && sameHostID(hostID, activeHostID())) clearRenameLatest();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
 
 // A host left the page's host list for good: its parked terminals are gone too
 // (their sockets would otherwise sit in the pool for a host nobody can reach).
 export function closeHost(hostID) {
+  const prefix = hostID + '\u0000';
+  for (const [key, p] of pool.panes) {
+    if (key.startsWith(prefix) && p?.chat) p.chat.dropDraft = true;
+  }
+  for (const p of panes.bound(hostID).values()) {
+    if (p?.chat) p.chat.dropDraft = true;
+  }
+  if (floating?.pane && sameHostID(floating.pane.hostID, hostID) && floating.pane.chat) {
+    floating.pane.chat.dropDraft = true;
+  }
   if (floating?.state && sameHostID(floating.state.hostID, hostID)) floating.close({ focus: false });
   retireHost(hostID);
   recentTerms.bound(hostID).clear();
-  const prefix = hostID + '\u0000';
   for (const key of [...pool.panes.keys()]) {
     if (!key.startsWith(prefix)) continue;
     const p = pool.panes.get(key);
-    if (p) p.dispose({ closed: true });
+    if (p) p.dispose({ closed: true, dropDraft: true });
     else pool.delete(key);
   }
 }
@@ -6128,7 +6898,7 @@ export function showVisited(id) {
   const cached = visited.get(id);
   const list = revisitList({ cached, contexts: app.ui.contexts, present: presentFor(cached || []) });
   const infos = list && list.map(pooledInfo).filter(Boolean);
-  if (!list || !infos.length || !showWorkspace(infos)) return false;
+  if (!list || !infos.length || !showWorkspace(infos, { sweepStale: false })) return false;
   settling = true;
   settlingIds = new Set(list.map((t) => t.id));
   return true;
@@ -6138,7 +6908,7 @@ export function showVisited(id) {
 // and correct in place when the switch's own read answers, as a revisit does.
 // The visible panes connect now and take the prefetched io streams.
 export function showPrefetched(list, { save = true, prune = true } = {}) {
-  if (!showWorkspace(list, { save, prune })) return false;
+  if (!showWorkspace(list, { save, prune, sweepStale: false })) return false;
   settling = true;
   settlingIds = new Set(list.map((t) => t.id));
   return true;
@@ -6165,6 +6935,7 @@ export function beginWorkspace({ state = 'loading', message = '', retry = null, 
   settling = false;
   workspaceState = state;
   workspaceIssue = { message, retry, pair };
+  if (typeof app !== 'undefined' && app) app.terms = typeof HostScopedMap === 'function' ? new HostScopedMap() : new Map();
   clearWorkspaceView();
   emptyCtxEl?.remove(); emptyCtxEl = null;
   if (tabsEl) tabsEl.textContent = '';
@@ -6172,7 +6943,7 @@ export function beginWorkspace({ state = 'loading', message = '', retry = null, 
 }
 
 // Called only with a successful, well-formed terminal list for app.wsId.
-export function showWorkspace(list, { save = true, prune = true, startedAt } = {}) {
+export function showWorkspace(list, { save = true, prune = true, sweepStale = true, startedAt } = {}) {
   const valid = validTerminalList(list, app.wsId);
   if (!valid) return false;
   carryFloatingLayout();
@@ -6208,7 +6979,15 @@ export function showWorkspace(list, { save = true, prune = true, startedAt } = {
   }
   if (observations.dirtyTabs) renderTabs();
   if (observations.changed) bus.emit('terminals-changed');
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  const eqHost = typeof sameHostID === 'function' ? sameHostID : (a, b) => a === b;
+  for (const id of [...pool.panes.keys()]) {
+    const p = pool.get(id);
+    const floatingPane = typeof isFloating === 'function' && isFloating(p);
+    const staleInWs = prune && sweepStale && !!app.wsId && eqHost(p.hostID || hostID, hostID) && p.ws === app.wsId;
+    if ((p.released || p.gone || staleInWs) && panes.bound(p.hostID).get(p.key) !== p && !floatingPane) {
+      p.dispose({ closed: !!(p.gone || staleInWs) });
+    }
+  }
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
     if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
@@ -6299,22 +7078,46 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
   for (const p of removedPanes) {
     if (pool.get(poolKey(p.id, p.hostID)) === p) p.dispose({ closed: true });
   }
-  // Pool-only released panes never mounted a view this settle (LRU evicted, no
-  // socket to learn the delete off-screen). Symmetric with showWorkspace's
-  // sweep; the removedPanes pass above already covered any that were mounted.
-  for (const id of [...pool.panes.keys()]) { const p = pool.get(id); if (p.released && panes.bound(p.hostID).get(p.key) !== p) p.dispose(); }
+  // Pool-only released or deleted panes never mounted a view this settle (LRU
+  // evicted or omitted from showVisited/showPrefetched, no socket to learn the
+  // delete off-screen). Symmetric with showWorkspace's sweep; the removedPanes
+  // pass above already covered any that were mounted.
+  const eqHost = typeof sameHostID === 'function' ? sameHostID : (a, b) => a === b;
+  for (const id of [...pool.panes.keys()]) {
+    const p = pool.get(id);
+    const floatingPane = typeof isFloating === 'function' && isFloating(p);
+    const staleInWs = prune && !!app.wsId && eqHost(p.hostID || hostID, hostID) && p.ws === app.wsId;
+    if ((p.released || p.gone || staleInWs) && panes.bound(p.hostID).get(p.key) !== p && !floatingPane) {
+      p.dispose({ closed: !!(p.gone || staleInWs) });
+    }
+  }
   for (const c of Object.values(app.ui.contexts)) for (const tab of c.tabs) {
     applyBroadcast(tab);
     reconcileBroadcast(tab);
   }
+  const liveNonTermKeys = new Set();
   for (const [ctx, c] of Object.entries(app.ui.contexts)) for (const tab of c.tabs) for (const leaf of leaves(tab.tree)) {
-    if (leaf.k === 'terminal' || panes.has(paneKey(leaf))) continue;
+    if (leaf.k === 'terminal') continue;
+    const key = paneKey(leaf);
+    if (panes.has(key)) { liveNonTermKeys.add(key); continue; }
     const p = PANE_TYPES.get(leaf.k)?.create(leaf, ctx);
-    if (p) panes.set(p.key, p); else if (prune) tab.tree = removeLeaf(tab.tree, paneKey(leaf));
+    if (p) { panes.set(p.key, p); liveNonTermKeys.add(p.key); }
+    else if (prune) tab.tree = removeLeaf(tab.tree, key);
+  }
+  const staleNonTerms = [];
+  for (const [key, p] of [...panes.entries()]) {
+    if (p.kind !== 'terminal' && !liveNonTermKeys.has(key)) {
+      panes.delete(key);
+      staleNonTerms.push(p);
+    }
   }
   tidyTabs();
   const owner = document.activeElement;
   const ownerInArea = !!owner && !!bodyEl?.contains(owner);
+  for (const p of staleNonTerms) {
+    p.el?.remove?.();
+    p.dispose?.();
+  }
   let changed = observations.changed || before.size !== Object.keys(app.ui.contexts).length;
   for (const [ctx, c] of Object.entries(app.ui.contexts)) {
     const was = before.get(ctx);
@@ -6333,6 +7136,19 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
     const hideAll = typeof pendingNewTab !== 'undefined' && !!(pendingNewTab?.selected && pendingNewTab.ctx === ctx);
     const revealed = (tab) => tab.id === c.active && !hideAll && (was?.active !== c.active || !!s?.tabEls.get(tab.id)?.hidden);
     const redraw = c.tabs.filter((tab) => was?.tabs.get(tab.id) !== sig(tab) || !drawn(tab) || revealed(tab));
+    const redrawSet = new Set(redraw);
+    if (s) {
+      for (const tab of c.tabs) {
+        if (redrawSet.has(tab)) continue;
+        const el = s.tabEls.get(tab.id);
+        if (!el) continue;
+        el._tab = tab;
+        if (el._treeRoot && !tab.tree?.k && typeof syncMountedSplit === 'function' && !syncMountedSplit(tab, tab.tree, el._treeRoot)) {
+          redraw.push(tab);
+          redrawSet.add(tab);
+        }
+      }
+    }
     const dropped = [];
     if ((was && was.tabs.size) || s?.tabEls?.size) {
       const liveTabIds = new Set(c.tabs.map((tab) => tab.id));
@@ -6354,7 +7170,7 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
         if (!hidden && typeof cur === 'function' && ctx === cur() && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
           for (const k of leafKeys(el._tab.tree)) {
             const p = panes.get(k);
-            if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
           }
         }
       }
@@ -6521,8 +7337,14 @@ export function dropLaunch(id) {
   return false;
 }
 export function showContext(ctx) {
+  if (!ctx) {
+    if (typeof renaming !== 'undefined') renaming = null;
+    if (typeof clearRenameLatest === 'function') clearRenameLatest();
+  }
   if (workspaceState !== 'ready') {
-    for (const s of spaces.values()) s.el.hidden = true;
+    if (typeof renaming !== 'undefined') renaming = null;
+    if (typeof clearRenameLatest === 'function') clearRenameLatest();
+    for (const s of spaces.values()) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.hidden = true; }
     if (tabsEl) tabsEl.textContent = '';
     renderWorkspaceNotice();
     return;
@@ -6532,7 +7354,20 @@ export function showContext(ctx) {
   const wasSpaceHidden = existingSpace?.el.hidden !== false;
   const tabAlreadyUnhidden = !!(tab && existingSpace?.tabEls.get(tab.id) && !existingSpace.tabEls.get(tab.id).hidden);
   if (tab && wasSpaceHidden) noteTabSwitch(tab, 'request');
-  for (const [k, s] of spaces) s.el.hidden = k !== ctx;
+  for (const [k, s] of spaces) {
+    if (k !== ctx && !s.el.hidden && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
+      for (const el of s.tabEls.values()) {
+        if (el.hidden || !el._tab?.tree) continue;
+        for (const pk of leafKeys(el._tab.tree)) {
+          const p = panes.get(pk);
+          p?.deactivate?.();
+          if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.parkScrollState?.();
+        }
+      }
+    }
+    if (k !== ctx && !s.el.hidden) s.el.querySelector?.('.start-box')?._dispose?.();
+    s.el.hidden = k !== ctx;
+  }
   if (!ctx) { if (tabsEl) tabsEl.textContent = ''; renderNoDirectory(); return; }
   emptyCtxEl?.remove();
   space(ctx).el.hidden = false;
@@ -6541,7 +7376,7 @@ export function showContext(ctx) {
   if (wasSpaceHidden && tabAlreadyUnhidden && space(ctx).tabEls.get(tab.id)?.hidden === false && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
     for (const k of leafKeys(tab.tree)) {
       const p = panes.get(k);
-      if (p && !p.released && (typeof isFloating !== 'function' || !isFloating(p))) p.chat?.onReveal?.();
+      if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
     }
   }
 }
@@ -6602,9 +7437,14 @@ const visibleCache = {
 };
 export function refreshAgentState() {
   const hasVis = typeof visiblePane === 'function' && typeof cur === 'function';
+  const fltRef = typeof floating !== 'undefined' ? floating : null;
   const dedupeTabs = new Set();
-  for (const p of panes.values()) {
-    if (!hasVis || visiblePane(p.key) || p.chat?.active) {
+  const list = typeof viewPanes === 'function' ? viewPanes() : [...panes.values(), ...(fltRef?.pane ? [fltRef.pane] : [])];
+  for (const p of new Set(list)) {
+    if (!p.update) continue;
+    const floatOwned = typeof isFloating === 'function' ? isFloating(p) : !!fltRef?.owns?.(p);
+    const vis = floatOwned ? !!fltRef?.visible?.(p) : (!hasVis || visiblePane(p.key));
+    if (vis || p.chat?.active) {
       p._updateDirty = false;
       p.update({ dedupe: false });
       const view = p.el?.closest?.('.term-tabview');
@@ -6616,21 +7456,49 @@ export function refreshAgentState() {
   if (typeof dedupeHeads === 'function') for (const tab of dedupeTabs) dedupeHeads(tab);
   renderTabs();
   // the focused agent terminal is being looked at: its new output is seen
+  const focusedNow = typeof document !== 'undefined' && !document.hidden
+    && (typeof document.hasFocus !== 'function' || document.hasFocus() || (typeof nativeWindowKey !== 'undefined' && nativeWindowKey === true));
+  if (!focusedNow) return;
+  const occludedNow = typeof centerOccluded === 'function' ? centerOccluded() : (() => {
+    if (typeof document === 'undefined') return false;
+    const m = document.getElementById?.('main'), o = document.getElementById?.('overview');
+    if (o && o === m) return false;
+    return !!m?.classList?.contains?.('settings-active') || !!(o && !o.hidden);
+  })();
+  const paneIsFloat = (pane) => !!pane && (
+    pane === fltRef?.pane
+    || (typeof isFloating === 'function' && isFloating(pane))
+    || (!!fltRef && !!fltRef.owns?.(pane))
+    || pane.floating === true
+  );
+  const paneFloatVisible = (pane) => paneIsFloat(pane) && (fltRef && typeof fltRef.visible === 'function' ? !!fltRef.visible(pane) : true);
+  const activeFor = (pane) => typeof windowActive === 'function'
+    ? windowActive(pane)
+    : (paneIsFloat(pane) ? paneFloatVisible(pane) : !occludedNow);
   const a = document.activeElement?.closest?.('.pane')?.dataset.pane;
-  const fp = a && panes.get(a);
-  if (fp?.unread?.() && document.hasFocus?.()) markSeen(fp);
-  if (document.hasFocus?.() && !document.hidden) {
-    const tab = typeof activeTab === 'function' ? activeTab() : null;
-    const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
-    if (ap && ap !== fp && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.()) markSeen(ap);
-  }
+  const fp = a && ((fltRef?.hasFocus?.() && fltRef.pane?.key === a) ? fltRef.pane : panes.get(a));
+  if (fp?.unread?.() && activeFor(fp)) markSeen(fp);
+  const tab = typeof activeTab === 'function' ? activeTab() : null;
+  const ap = tab && panes.get(tab.focus || leafKeys(tab.tree)[0]);
+  const floatingFocused = !!fltRef?.hasFocus?.();
+  // In a split tab, another focused pane must not clear this one; the same
+  // goes for a focused floating pane. Only loose focus (e.g. body) or this
+  // pane owning focus may auto-mark the active tab's docked pane.
+  if (ap && ap !== fp && !fp && !floatingFocused && !paneIsFloat(ap) && ap.chat?.active && (!hasVis || visiblePane(ap.key)) && ap.unread?.() && activeFor(ap)) markSeen(ap);
+  const flt = fltRef?.pane;
+  // A floating pane is auto-marked only when it itself owns focus or the user
+  // is interacting inside it, never merely because the main window is focused.
+  const fltOwnFocus = !!flt && (floatingFocused || !!flt.el?.contains?.(document.activeElement));
+  if (flt && flt !== fp && fltOwnFocus && fltRef.visible?.(flt) && flt.unread?.() && activeFor(flt)) markSeen(flt);
 }
-export function visiblePane(key) {
+export function visiblePane(key, targetHostID = activeHostID()) {
   if (document.hidden) return false;
   const hostID = activeHostID();
   const floatPane = floating?.pane || null;
-  if (floatPane?.hostID === hostID && floatPane.key === key) return floating.visible(floatPane);
+  if (floatPane?.hostID === targetHostID && floatPane.key === key) return floating.visible(floatPane);
+  if (targetHostID !== hostID) return false;
   const ctxId = cur();
+  if (pendingNewTab?.selected && pendingNewTab.ctx === ctxId) return false;
   const c = ctxId != null ? app.ui?.contexts?.[ctxId] : null;
   const tabs = c?.tabs;
   if (!tabs) { visibleCache.tabRef = null; return false; }
@@ -6676,9 +7544,7 @@ function size() {
 }
 export const defaultSize = size;
 function defaultRoot(ctx = cur()) {
-  const roots = contextRoots(app.ws, ctx);
-  const last = ctxUi(ctx)?.lastRoot;
-  return roots.includes(last) ? last : roots[0];
+  return launchRoot(app.ws, ctx, ctxUi(ctx)?.lastRoot);
 }
 // focus:false (loomd ui terminal new) adds the tab without switching to it.
 // handoff: the open socket of a terminal this page just created (N8).
@@ -6742,6 +7608,7 @@ export async function newTerminal(cwd = defaultRoot(), { source } = {}) {
       el: h('div.term-tabview', { role: 'tabpanel', tabindex: '-1', 'aria-label': '正在新建终端' },
         h('div.pane.pane-term', { role: 'status', 'aria-label': '正在新建终端' }, h('div.xterm-host'), input)) };
     if (pendingNewTab) pendingNewTab.selected = false;
+    pendingNewTab?.drop?.();
     ownNewTabs.set(pending.id, pending);
     pendingNewTab = pending;
     const s = space(ctx);
@@ -6875,7 +7742,7 @@ export async function codexContextDialog({ initial = null, action = '保存', ti
 
 // An optional selection lifetime spans both the cold catalog and API preflight.
 // Task launches with an explicit ctx need not belong to the visible context.
-export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, valid = () => true } = {}) {
+export async function newAgent(profile, cwd = defaultRoot(), { leader = false, prompt = '', ctx = cur(), tab = '', batch = null, note = null, autonomy = 'full', budget = null, codexContext = undefined, model = '', valid = () => true, onAccepted, openingImages } = {}) {
   const focus = focusRef();
   const ws = focus.wsID;
   if (!ws || !ctx || !cwd || !valid()) return false;
@@ -6884,6 +7751,8 @@ export async function newAgent(profile, cwd = defaultRoot(), { leader = false, p
   // succeeded, loomd keeps the launch and starts it itself; a placeholder
   // tab stands in for the Agent until then (launches.js).
   const body = { ws, cwd, profile, context: ctx, leader, afterSetup: true, ...size() };
+  const modelChoice = typeof model === 'string' ? model.trim() : '';
+  if (modelChoice) body.model = modelChoice;
   if (autonomy !== 'full') body.autonomy = autonomy;
   if (budget && (budget.minutes > 0 || budget.tokens > 0 || budget.cost > 0)) body.budget = budget;
   if (prompt) body.prompt = prompt;
@@ -6892,14 +7761,15 @@ export async function newAgent(profile, cwd = defaultRoot(), { leader = false, p
   // arrives; launches.js leaves this cwd's record to the reply meanwhile.
   bus.emit('agent-request', { cwd, active: true });
   try {
-    const profiles = cachedProfiles(focus.hostID) || await apiFor(focus.hostID).profiles();
+    const profiles = cachedProfiles(focus.hostID) || await refreshProfiles(focus.hostID);
     if (!stillFocused(focus) || !valid()) return false;
     const chosen = profiles.find((p) => p.name.toLowerCase() === profile.toLowerCase());
     if (!chosen) throw new Error('Agent配置已变化，请刷新列表后重试。');
     body.awaitViewer = chosen.engine === 'codex';
-    const res = await apiFor(focus.hostID).createAgent(body, { onDispatch: () => {
+    const res = await apiFor(focus.hostID).createAgent(body, { openingImages, onDispatch: () => {
       if (!stillFocused(focus) || !valid()) throw Object.assign(new Error('选择已过期，没有启动 Agent'), { notSent: true });
     } });
+    onAccepted?.();
     if (budget) launchBudget = null; // the launch consumed the ＋ menu's choice
     // Same workspace: addTab focuses an existing terminal instead of adding a
     // second one; another workspace reads it from the list next time.
@@ -6908,7 +7778,7 @@ export async function newAgent(profile, cwd = defaultRoot(), { leader = false, p
     // gets the launch id so later Agents of the same task can join its tab.
     if (res?.pending) { bus.emit('launch-pending', { launch: res.launch, ctx, tab, batch }); return { pending: res.pending }; }
     bus.emit('agents-changed');
-    const shown = tab ? addTabColumn(res, ctx, tab) : addTab(res, ctx);
+    const shown = tab ? addTabColumn(res, ctx, tab) : addTab(res, ctx, { focus: valid() });
     // FT8-03: the first Agent started with full permission says so once;
     // the pane shows one note at a time, so FT33-01's note comes after it.
     const seen = store.get(SEEN, {});
@@ -7051,10 +7921,12 @@ async function split(key, dir, { connect = '' } = {}) {
 function equalizeTab(tab) {
   const ctx = panes.get(leafKeys(tab?.tree)[0])?.ctx;
   if (!tab?.tree || !ctx) return false;
-  if (tab.tree.k) { toast('当前标签只有一个窗格'); return false; }
-  tab.tree = equalizeAll(tab.tree);
+  const live = typeof ctxUi === 'function' ? ctxUi(ctx)?.tabs?.find((t) => t.id === tab.id) : tab;
+  if (!live?.tree) return false;
+  if (live.tree.k) { toast('当前标签只有一个窗格'); return false; }
+  live.tree = equalizeAll(live.tree);
   saveUiNow();
-  renderTab(ctx, tab);
+  renderTab(ctx, live);
   return true;
 }
 export function equalizeFocused() {
@@ -7098,7 +7970,9 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
   if (asked) {
     // An Agent's conversation is in the session library and can be resumed;
     // only a plain shell is truly unrecoverable (OR-013).
-    const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), await queueNoteOf([p.agent?.run]));
+    const note = await queueNoteOf([p.agent?.run], p.hostID || (typeof activeHostID === 'function' ? activeHostID() : undefined));
+    if (!stillFocused(focus) || panes.get(key) !== p) return;
+    const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), note);
     if (!(await confirmDialog(title, body, { ok, danger: true }))) return;
   }
   // The page moved on while the dialog was open: keep the live terminal and
@@ -7145,30 +8019,98 @@ async function closePaneOnce(p, key, { ask = true, batch = null, focusOwner, emp
   dropClosedPane(p, key, { owner: focusOwner, automatic: emptyBrowser });
   return !!closedRec;
 }
+async function closeFloatingPane(p) {
+  if (!p || p.kind !== 'terminal') return false;
+  let closing = closingPanes.get(p);
+  if (!closing) {
+    closing = (async () => {
+      const hostID = p.hostID || activeHostID();
+      const closedWs = p.ws || app.wsId;
+      const key = p.key;
+      if (asksBeforeClose(p)) {
+        const note = await queueNoteOf([p.agent?.run], hostID);
+        if (p.released || (typeof isFloating === 'function' && !isFloating(p))) return false;
+        const { title, body, ok } = closePaneText(p.label(), !!p.agent, bgOf([p]), note);
+        if (!(await confirmDialog(title, body, { ok, danger: true }))) return false;
+      }
+      if (p.released || (typeof isFloating === 'function' && !isFloating(p))) return false;
+      const card = p.card?.() || null;
+      const u = p.info?.unmanaged || p.info?.unmanagedExited;
+      const a = p.info?.agent;
+      const source = a ? a.source : u?.session?.source;
+      const byWs = typeof app.agentsByWs?.bound === 'function' ? app.agentsByWs.bound(hostID) : null;
+      const wsCards = (closedWs && byWs?.get(closedWs)) || [];
+      const closedRec = {
+        kind: a ? 'agent' : u?.engine ? 'unmanaged' : 'shell',
+        context: p.ctx || '', cwd: p.info?.cwdNow || p.info?.cwd || '', title: p.label(),
+        pinned: p.info?.pinned === true, pane: key, tabId: null, placement: null, tabIndex: null,
+        engine: a?.engine || u?.engine || '', profile: a?.profile || u?.name || '',
+        session: a?.session || u?.session?.id || '', ...(source ? { source } : {}),
+        run: a?.run || '', leader: a?.leader === true || card?.leader === true,
+        fork: a?.fork || card?.fork?.run || '', race: raceOfRun(wsCards, a?.run || ''),
+        closedAt: new Date().toISOString(),
+      };
+      bus.emit('terminal-close-start', { hostID, wsID: closedWs, id: p.id });
+      try { await apiFor(hostID).deleteTerminal(p.id); }
+      catch (e) {
+        if (!(e instanceof ApiError && e.status === 404)) {
+          bus.emit('terminal-close-failed', { hostID, wsID: closedWs, id: p.id });
+          toastError('关闭失败：', e);
+          return false;
+        }
+      }
+      if (closedWs) recordClosedPane(p, key, closedRec, closedWs, hostID);
+      const v = typeof visited?.bound === 'function' ? visited.bound(hostID) : null;
+      if (closedWs && v?.has(closedWs)) v.set(closedWs, v.get(closedWs).filter((t) => t?.id !== p.id));
+      bus.emit('terminal-closed', { hostID, wsID: closedWs, id: p.id });
+      if (stillFocused({ hostID, wsID: closedWs }) && panes.get(key) === p) {
+        dropClosedPane(p, key);
+      } else {
+        p.dispose({ closed: true });
+        forgetTerminal(p.id, hostID);
+        if (hostFocused(hostID)) {
+          bus.emit('agents-changed');
+          bus.emit('terminals-changed', { terminalListChanged: true });
+        } else {
+          bus.emit('remote-terminal-closed', { hostID, wsID: closedWs, terminalId: p.id, run: a?.run || '' });
+        }
+      }
+      return true;
+    })().finally(() => closingPanes.delete(p));
+    closingPanes.set(p, closing);
+  }
+  return closing;
+}
 // FT13-02 「重启」: the restarted Agent's new terminal takes the old pane's
 // place (same tab, same split, focus). False when this page does not show the
 // old one; the new terminal is then placed like any other on the next load.
-export function swapTerminal(oldId, info) {
+export function swapTerminal(oldId, info, hostID = activeHostID()) {
+  const eqHost = (a, b) => (typeof sameHostID === 'function' ? sameHostID(a, b) : String(a || 'self').toLowerCase() === String(b || 'self').toLowerCase());
+  const activeHost = activeHostID();
+  const sameActiveHost = eqHost(hostID, activeHost);
   const key = termKey(oldId);
-  const p = floating?.pane?.id === oldId && floating.pane.hostID === activeHostID() ? floating.pane : panes.get(key);
-  if (!p || !info?.id || panes.has(termKey(info.id))) return false;
+  const p = floating?.pane?.id === oldId && eqHost(floating.pane.hostID || activeHost, hostID)
+    ? floating.pane
+    : (sameActiveHost ? panes.get(key) : null);
+  if (!p || !info?.id || (sameActiveHost && panes.has(termKey(info.id)))) return false;
+  const ctx = p.ctx;
   const floated = floating?.owns(p);
   if (floated) {
     floating.replace(info.id);
-    if (p.ws !== app.wsId) {
+    if (p.ws !== app.wsId || !sameActiveHost || !eqHost(p.hostID || activeHost, activeHost)) {
       p.dispose({ closed: true });
       floating.resolve();
       bus.emit('terminals-changed');
       return true;
     }
   }
-  const ctx = p.ctx;
   const tab = tabOf(ctx, key);
   p.dispose({ closed: true });
   panes.delete(key);
   app.terms.delete(oldId);
   termCtx.delete(oldId);
-  app.terms.set(info.id, info);
+  const stamped = info.hostID ? info : { ...info, hostID: p.hostID || activeHostID() };
+  app.terms.set(info.id, stamped);
   termCtx.set(info.id, ctx);
   const leaf = { k: 'terminal', id: info.id };
   const np = PANE_TYPES.get('terminal').create(leaf);
@@ -7180,10 +8122,10 @@ export function swapTerminal(oldId, info) {
     if (tab.focus === key) tab.focus = np.key;
   }
   saveUiNow();
+  if (floated) floating.attach(np, { focus: false });
   renderContext(ctx);
   renderTabs();
-  if (floated) floating.resolve();
-  else if (tab && tab.focus === np.key && ctx === cur()) focusTerminal(info.id);
+  if (!floated && tab && tab.focus === np.key && ctx === cur()) focusTerminal(info.id);
   bus.emit('terminals-changed');
   return true;
 }
@@ -7215,7 +8157,10 @@ function dropClosedPane(p, key, { owner, automatic = false } = {}) {
       broadcasts.delete(tab.id);
       broadcastMeta.delete(tab.id);
       broadcastWs.delete(tab.id);
-      if (c.active === tab.id) c.active = (c.tabs[i] || c.tabs[i - 1])?.id || null;
+      if (c.active === tab.id) {
+        const previous = p.kind === 'file' && c.tabs.find(t => t.id === p.returnTab);
+        c.active = (previous || c.tabs[i] || c.tabs[i - 1])?.id || null;
+      }
     } else if (tab.focus === key) tab.focus = leafKeys(tab.tree)[0];
   }
   saveUiNow();
@@ -7232,7 +8177,7 @@ function dropClosedPane(p, key, { owner, automatic = false } = {}) {
   // preserves owners that arrive before its deferred callback runs.
   if (ctx === cur() && restoreFocus && (!automatic || canRestoreFocus()) && !focusActive({ owner })) focusEmpty(ctx, { owner });
   // Closing these views does not change Agent state; other pane kinds retain the refresh.
-  if (p.kind !== 'agent-session' && p.kind !== 'transcript') bus.emit('agents-changed');
+  if (p.kind !== 'transcript') bus.emit('agents-changed');
   bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
 }
 // FT16-02: what is still queued for the Agents being closed. A card of this
@@ -7448,7 +8393,7 @@ export async function endTerminal(id, { hostID = activeHostID(), failedFork = nu
     if (p && focus.wsID === failedFork.ws && panes.get(key) === p) {
       await closePane(key, { ask: false }); return !panes.bound(hostID).has(key);
     }
-  } else if (panes.has(key)) { await closePane(key, { ask: false }); return !panes.has(key); }
+  } else if (hostID === activeHostID() && panes.has(key)) { await closePane(key, { ask: false }); return !panes.bound(hostID).has(key); }
   try { await hostApi.deleteTerminal(id); return true; }
   catch (e) { if (e instanceof ApiError && e.status === 404) return true; if (failedFork) throw e; return false; }
 }
@@ -7459,10 +8404,13 @@ export function closeTerminal(id) {
 }
 export function closeFocused() {
   if (floating?.hasFocus()) return floating.close();
+  if (pendingNewTab?.draft && pendingNewTab.ctx === cur()) { pendingNewTab.close(); return true; }
   const t = T();
   const tab = t?.tabs.find((x) => x.id === t.active);
   if (!tab) return false;
-  closePane(focusedPane()?.key || tab.focus || leafKeys(tab.tree)[0]);
+  const pane = focusedPane();
+  if (pane?.kind === 'file') pane.close(pane.current);
+  else closePane(pane?.key || tab.focus || leafKeys(tab.tree)[0]);
   return true;
 }
 // R-06: xterm lifts text below 4.5:1 against its cell background (VS Code's
@@ -7586,6 +8534,7 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
   }
   st.saving = true;
   st.error = null;
+  if (typeof clearRenameLatest === 'function') clearRenameLatest();
   // Keep the strip (and the element the user just clicked) alive while the
   // request runs; disabling this input is enough to stop a second commit.
   const liveInput = renaming === st ? tabsEl?.querySelector(`.tab-rename[data-rename-id="${CSS.escape(p.id)}"]`) : null;
@@ -7611,10 +8560,7 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
     if (refocus) focusTabEl(tabIdOf(p), focusOwner);
     return true;
   } catch (e) {
-    if (renaming !== st) {
-      if (p.kind === 'agent-session' && p.disposed) toastError('重命名失败：', e);
-      return false;
-    }
+    if (renaming !== st) return false;
     st.saving = false;
     st.error = e?.message || String(e); // keep the draft and the original title
     st.focusPending = refocus;
@@ -7623,18 +8569,48 @@ async function commitRename(p, { refocus = false, state = renaming } = {}) {
     return false;
   }
 }
-function rename(p) { return beginRename(p); }
+function rename(p) {
+  if (!canRename(p)) return false;
+  if (!isFloating(p) && p.hostID === activeHostID() && (T()?.tabs || []).some((tab) => tabLabelPane(tab) === p)) {
+    return beginRename(p);
+  }
+  void renamePaneDialog(p);
+  return true;
+}
+async function renamePaneDialog(p) {
+  const original = renameTitle(p);
+  const next = await promptDialog(`重命名${p.agent ? ' Agent' : '终端'}`, { value: original, label: '标题（留空恢复自动标题）' });
+  if (next == null) return false;
+  const trimmed = next.trim();
+  if (trimmed === original) return true;
+  try {
+    if (typeof p.rename === 'function') {
+      await p.rename(trimmed);
+    } else if (p.agent) {
+      await agentRename(p, trimmed);
+      if (isFloating(p)) floating?.paint();
+    } else {
+      const info = await apiFor(p.hostID).renameTerminal(p.id, trimmed);
+      applyTerminalTitle(p.hostID, p.id, info.title, info.pinned === true);
+    }
+    toast('已重命名');
+    return true;
+  } catch (e) {
+    toastError('重命名失败：', e);
+    return false;
+  }
+}
 // The pane a tab is named after (its label), the one its rename edits.
 function tabLabelPane(tab) {
   return tab ? panes.get(tab.focus) || panes.get(leafKeys(tab.tree)[0]) || null : null;
 }
 // UN-L: the plan chip of an Agent pane, opened from the keyboard (tab menu,
 // palette). The tab's chip is the anchor; the sidebar row's is the fallback.
-const agentPlan = (p) => (p?.agent ? planOf({ plan: app.agents.get(p.agent.run)?.plan }) : null);
+const agentPlan = (p) => (p?.agent ? planOf({ plan: p.card?.()?.plan }) : null);
 function showPlanOf(p) {
   if (!agentPlan(p)) return false;
   const run = p.agent.run;
-  return openPlan(['tab:' + run, 'row:' + run], () => app.agents.get(run)?.plan);
+  return openPlan(['tab:' + run, 'row:' + run], () => p.card?.()?.plan, { fallbackAnchor: isFloating(p) ? p.head : null });
 }
 function tabMenu(x, y, tab, p) {
   const ids = (T()?.tabs || []).map((t) => t.id);
@@ -7657,10 +8633,10 @@ function tabMenu(x, y, tab, p) {
       disabled: !broadcasting(tab) && broadcastPanesOf(tab).length < 2,
       onClick: () => toggleBroadcast(tab) },
     '-',
-    p.agent ? { label: app.agents.get(p.agent.run)?.leader === true ? '查看团队会话' : '查看 Agent 会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
+    p.agent ? { label: '查看会话信息', icon: 'agents', onClick: () => bus.emit('open-agent', p.agent.run) } : null,
     p.agent ? interruptItem(app.agents.get(p.agent.run)) : null,
     p.agent ? restartItem(app.agents.get(p.agent.run)) : null,
-    p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', p.agent.run) } : null,
+    p.agent ? { label: '重置状态', icon: 'refresh', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onClick: () => bus.emit('agent-reset', { run: p.agent.run, hostID: p.hostID, wsID: p.ws }) } : null,
     agentPlan(p) ? { label: `查看计划（${chipText(agentPlan(p))}）`, icon: 'task', onClick: () => showPlanOf(p) } : null,
     '-',
     p.kind === 'terminal' ? { label: '复制当前目录', icon: 'copy', onClick: () => copyText(p.info.cwdNow || p.info.cwd, '已复制当前目录') } : null,
@@ -7687,7 +8663,10 @@ function sameCheckoutNote(users) {
 // contexts list their repos first (last used checked); Option/Alt+click lists
 // every root of the workspace.
 // cwd (FT12-03): launch in that directory of the current context; no repository choice.
-export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = false, cwd = null, leader: startLeader = false } = {}) {
+function addMenuAnchor() {
+  return addBtn.getClientRects().length ? addBtn : root.querySelector('.workspace-tools');
+}
+export async function openAddMenu(anchor = addMenuAnchor(), { any = false, agentsOnly = false, cwd = null, leader: startLeader = false } = {}) {
   const hostApi = apiFor(activeHostID());
   const ctx = cur();
   if (!ctx) return false;
@@ -7723,7 +8702,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
   // FT77-03: a root whose rules are only in CLAUDE.md gets 「附上 CLAUDE.md」
   // for Codex rows, unchecked; it appears once loomd has answered.
   let attach = false;
-  const codexGap = () => codexRulesOf.get(chosen) || [];
+  const codexGap = () => codexRulesOf.bound(menuHost).get(chosen) || [];
   // FT8-03: so is the permission level; the row says what the default is,
   // and opens the lower levels in place.
   let level = 'full';
@@ -7738,7 +8717,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
     if (rescan === 'running') return;
     rescan = 'running';
     redraw();
-    refreshProfiles({ rescan: true }).then(
+    refreshProfiles(menuHost, { rescan: true }).then(
       (list) => { profiles = list; groups = groupProfiles(list, recent); profilesError = null; rescan = groups.length ? 'idle' : 'none'; redraw(); },
       (err) => { rescan = 'err:' + (err?.message || err); redraw(); },
     );
@@ -7748,7 +8727,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
     if (roots.length > 1) {
       items.push({ header: any ? '在哪个目录（全部根目录）' : '在哪个仓库' });
       roots.forEach((p) => items.push({ label: name(p), sub: [app.git.get(p)?.branch || ws.roots.find((y) => y.path === p)?.git?.branch || '', checkoutNote(hints?.checkouts?.[p])].filter(Boolean).join(' · '), checked: p === chosen, keep: true,
-        onClick: () => { chosen = p; checkCodexRules(ws.id, p, redraw); redraw(); } }));
+        onClick: () => { chosen = p; checkCodexRules(ws.id, p, redraw, menuHost); redraw(); } }));
       items.push('-');
     }
     const go = (fn) => () => { if (!any && !cwd) ctxUi(ctx).lastRoot = chosen; saveUiNow(); fn(); };
@@ -7844,7 +8823,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
         title: '超过设置的时间、Token 或估算费用时提醒一次；只提醒，不停止 Agent',
         onClick: () => {
           closeMenu('budget');
-          openBudgetPanel({ initial: launchBudget, title: '新 Agent', anchor,
+          openBudgetPanel({ hostID: menuHost, initial: launchBudget, title: '新 Agent', anchor,
             onSaved: (b) => {
               launchBudget = b && (b.minutes > 0 || b.tokens > 0 || b.cost > 0) ? b : null;
               toast(launchBudget ? `这次启动的预算提醒：${launchBudgetSummary(launchBudget)}` : '这次启动不设预算提醒');
@@ -7870,7 +8849,13 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
     // already offers 「添加 Agent CLI…」 (FT8-02), so the same dialog is not
     // listed twice.
     if (profiles !== null && groups.length) {
-      items.push('-', { label: '没找到？添加 CLI…', icon: 'plus', title: 'PATH 里有但没被认出的 Agent CLI：手动添加，以后 ＋ 菜单就有它',
+      items.push('-');
+      if (groups.some(canSwitchGroup)) items.push({
+        id: 'switchProfile', label: '切换默认 CLI…', keep: true,
+        title: '选择新 Agent 使用的 CLI，也可以将现有会话切换过去',
+        onClick: () => bus.emit('run', 'switchProfile'),
+      });
+      items.push({ label: '没找到？添加 CLI…', icon: 'plus', title: 'PATH 里有但没被认出的 Agent CLI：手动添加，以后 ＋ 菜单就有它',
         onClick: () => { closeMenu(); void import('./add-cli.js').then((m) => m.addCliDialog()); } });
     }
     if (!agentsOnly && extras.length) items.push('-', ...extras);
@@ -7954,7 +8939,7 @@ export async function openAddMenu(anchor = addBtn, { any = false, agentsOnly = f
       if (loaded) { extras = out; redraw(); }
     })();
   }
-  checkCodexRules(ws.id, chosen, redraw);
+  checkCodexRules(ws.id, chosen, redraw, menuHost);
   refreshProfiles(menuHost).then(
     (list) => { if (!hostFocused(menuHost)) return; profiles = list; groups = groupProfiles(list, recent); profilesError = null; redraw(); },
     (err) => { if (!hostFocused(menuHost)) return; profilesError = err; redraw(); },
@@ -7985,14 +8970,14 @@ export async function reconnectAllSsh() {
 
 // FT77-03: per root, the CLAUDE.md files a Codex started there would not
 // read, as loomd last answered; asked again each time a menu shows the root.
-const codexRulesOf = new Map();
-function checkCodexRules(ws, root, done) {
-  const hostApi = apiFor(ws.hostID || activeHostID());
-  hostApi.codexRules(ws, root).then((r) => {
+const codexRulesOf = new HostScopedMap();
+function checkCodexRules(wsId, root, done, hostID = activeHostID()) {
+  const rules = codexRulesOf.bound(hostID);
+  apiFor(hostID).codexRules(wsId, root).then((r) => {
     const files = Array.isArray(r?.files) ? r.files : [];
-    if (JSON.stringify(files) === JSON.stringify(codexRulesOf.get(root) || [])) return;
-    codexRulesOf.set(root, files);
-    done();
+    if (JSON.stringify(files) === JSON.stringify(rules.get(root) || [])) return;
+    rules.set(root, files);
+    if (hostFocused(hostID)) done();
   }, () => {}); // a hint only: a failed read shows no row, the launch is unchanged
 }
 
@@ -8124,7 +9109,10 @@ export function addPane(leaf, { ctx = cur(), nextTo = null, dir = 'h', share = 0
   }
   saveUiNow();
   renderContext(ctx, [tab]);
-  if (focus && ctx === cur()) focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  if (focus && ctx === cur()) {
+    if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
+    focusNextFrame(() => p.focus(), { valid: () => !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
+  }
   else if (prev && prev !== document.activeElement && document.contains(prev)) prev.focus();
   bus.emit('terminals-changed', { terminalListChanged: p.kind === 'terminal' });
   return p;
@@ -8202,7 +9190,10 @@ export function revealPane(key, { focus = false, intent, valid = () => true } = 
   if (p.ctx !== cur()) bus.emit('want-context', p.ctx, { intent });
   const tab = tabOf(p.ctx, key);
   if (!tab) return false;
-  if (focus) tab.focus = key;
+  if (focus) {
+    if (typeof document !== 'undefined' && (!!document.getElementById?.('main')?.classList?.contains?.('settings-active') || !!(document.getElementById?.('overview') && !document.getElementById('overview').hidden))) bus.emit('reveal-center');
+    tab.focus = key;
+  }
   activate(tab.id);
   if (focus) focusNextFrame(() => p.focus(), { valid: () => (!intent || intent()) && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id });
   return true;
@@ -8216,7 +9207,12 @@ export const leafKeysOf = (tab) => leafKeys(tab?.tree);
 export { split as splitPane, closePane, onFocus as notePaneFocus, renderTabs as refreshTabs };
 export function revealVisibleChats() {
   if (pendingNewTab?.selected && pendingNewTab.ctx === cur()) return;
-  for (const p of visiblePanes()) if (!isFloating(p)) p.chat?.onReveal?.();
+  const t = activeTab();
+  const zk = t && zoomKey(t);
+  for (const p of tabPanes(t)) {
+    if (!p?.chat || p.chat.disposed || isFloating(p) || (zk && p.key !== zk)) continue;
+    p.chat.onReveal?.();
+  }
 }
 export function refitAll() { for (const p of visiblePanes()) p.refit?.(); }
 export function endResizeDrag() { resizeGate.dragEnded(); }
@@ -8228,12 +9224,22 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.
 // The view the user returns to re-claims the shared PTY size. Without this a
 // window that was refitted while another view owned the terminal would stay
 // at the other view's grid until its layout happened to change.
-window.addEventListener('focus', () => refitAll());
+function reclaimDisplay() {
+  windowFocus++;
+  // A different window may have reported its palette while this one was away.
+  for (const p of shownPanes()) { p.sendDisplay(true); p.sendViewerReady?.(); }
+  refitAll();
+}
+window.addEventListener('focus', () => { reclaimDisplay(); if (typeof refreshAgentState === 'function') refreshAgentState(); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     for (const p of shownPanes()) p.reattachWebgl?.();
-    refitAll();
-  } else switchTimings.hidden();
+    reclaimDisplay();
+    if (typeof refreshAgentState === 'function') refreshAgentState();
+  } else {
+    switchTimings.hidden();
+    for (const p of [...webglPool.panes.values()]) p.dropWebgl?.();
+  }
 });
 // The Mac shell reports whether its window is key (NativeBridge.windowFocus).
 // A window that is active but whose WKWebView lost the first responder to a
@@ -8244,7 +9250,7 @@ window.addEventListener('loom:native', (e) => {
   const key = e.detail.key === true;
   if (nativeWindowKey === key) return;
   nativeWindowKey = key;
-  if (key) refitAll();
+  if (key) { reclaimDisplay(); if (typeof refreshAgentState === 'function') refreshAgentState(); }
 });
 // Force WebContent + xterm WebGL/DOM renderers to commit a fresh RemoteLayerTree
 // frame when a long-occluded macOS WKWebView becomes visible again (including
@@ -8345,7 +9351,7 @@ export function zoomTerminals(dir, pane = focusedPane(), size = null) {
 }
 // The keyboard is in a terminal pane (its xterm or its Agent composer).
 export function keyboardInTerminal() {
-  const p = focusedPane();
+  const p = visibleFocusedPane();
   return p?.kind === 'terminal' && !!p.term && p.el.contains(document.activeElement) ? p : null;
 }
 export const terminalFontSize = termFontSize;
@@ -8392,9 +9398,16 @@ let lastPressureLevel = 'normal';
 function applyPoolBudgets(level = lastPressureLevel, { log = false } = {}) {
   const mode = app.settings.performanceMode;
   const before = pool.live().length;
-  const shown = shownPanes().length;
+  const shownList = shownPanes();
+  const shown = shownList.length;
   pool.setMax(pressureBudget(level, { mode, shown }));
   webglPool.setMax(webglPressureBudget(level, { mode, shown }));
+  if (level !== 'normal' && webglPool.panes?.size) {
+    const shownSet = new Set(shownList);
+    for (const p of [...webglPool.panes.values()]) {
+      if (!shownSet.has(p) && typeof p?.dropWebgl === 'function') p.dropWebgl();
+    }
+  }
   if (log && level !== 'normal') console.info(`memory pressure ${level} (${mode}): xterm budget ${pool.max}, webgl budget ${webglPool.max}, released ${Math.max(0, before - pool.live().length)}`);
 }
 bus.on('performance-mode', () => applyPoolBudgets());
@@ -8416,7 +9429,9 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
     info.title = title;
     if (typeof pinned === 'boolean') info.pinned = pinned;
   }
-  const p = focused ? (floating?.pane?.hostID === hostID && floating.pane.id === id ? floating.pane : panes.get(termKey(id))) : null;
+  const p = floating?.pane && sameHostID(floating.pane.hostID, hostID) && floating.pane.id === id
+    ? floating.pane
+    : (focused ? panes.get(termKey(id)) : null);
   if (p) {
     // Title observations supersede the pending GET just like complete ones.
     p.wsTitle = null;
@@ -8426,7 +9441,7 @@ export function applyTerminalTitle(hostID, id, title, pinned) {
     if (typeof pinned === 'boolean') p.info.pinned = pinned;
     p.update();
     if (isFloating(p)) floating.paint();
-    renderTabs();
+    if (focused) renderTabs();
   }
   bus.emit('terminal-title', { hostID, id, title, pinned });
 }
@@ -8442,7 +9457,11 @@ bus.on('git', () => {
 });
 bus.on('term-scheme', () => {
   for (const p of viewPanes()) { p.fit?.clearPaddingCache?.(); }
+  for (const p of shownPanes()) p.sendDisplay();
 });
 bus.on('terminal-renamed', (m) => { if (hostFocused(m.hostID)) applyTerminalTitle(m.hostID, m.terminal, m.title, m.pinned); });
 bus.on('file-dirty', () => renderTabs());
-export const paneOf = (termId, hostID = activeHostID()) => floating?.pane?.hostID === hostID && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));
+const syncLiveChatFeeds = () => queueMicrotask(() => { for (const p of viewPanes()) if (p.chat?.canPoll?.()) p.chat.syncChatFeed?.(p.chat); });
+bus.on('host', syncLiveChatFeeds);
+bus.on('caps', syncLiveChatFeeds);
+export const paneOf = (termId, hostID = activeHostID()) => floating?.pane && sameHostID(floating.pane.hostID, hostID) && floating.pane.id === termId ? floating.pane : panes.bound(hostID).get(termKey(termId));

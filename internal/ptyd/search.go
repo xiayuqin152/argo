@@ -177,13 +177,16 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		if opts.ID != "" && t.meta.ID != opts.ID {
 			continue
 		}
-		if opts.WS != "" && t.meta.WS != opts.WS && !includeSet[t.meta.ID] {
+		// The directory snapshot can predate a binding on reconnect.
+		inferred := t.meta.External && t.meta.WS == "" && includeSet[t.meta.ID]
+		if opts.WS != "" && t.meta.WS != opts.WS && !inferred {
 			continue
 		}
 		list = append(list, t)
 	}
 	s.mu.Unlock()
 
+	sortTerminals(list)
 	infos := make([]Info, 0, len(list))
 	for _, t := range list {
 		// Search only needs static/in-memory terminal metadata (ID, WS, Title,
@@ -192,7 +195,6 @@ func (s *Server) search(ctx context.Context, req Request) Response {
 		infos = append(infos, t.infoLocked())
 		t.mu.Unlock()
 	}
-	sortInfos(infos)
 	byID := make(map[string]*terminal, len(list))
 	for _, t := range list {
 		byID[t.meta.ID] = t
@@ -438,10 +440,18 @@ var (
 	searchLowerPool = sync.Pool{}
 )
 
+type regexStreamMode uint8
+
+const (
+	regexStreamNone regexStreamMode = iota
+	regexStreamFull                 // no backward anchors: stream with FindIndex(text[pos:])
+	regexStreamLine                 // backward anchors without \A/\z and cannot match '\n': stream line-by-line
+)
+
 type searchMatcher struct {
 	opts             SearchOptions
 	re               *regexp.Regexp
-	streamRegex      bool
+	streamMode       regexStreamMode
 	needle           []byte
 	lowerNeedle      []byte
 	asciiFoldQuery   bool // query is pure ASCII
@@ -464,53 +474,76 @@ func astHasBackwardAnchor(re *syntax.Regexp) bool {
 	return false
 }
 
-func astMinLenAtLeastOne(re *syntax.Regexp) bool {
+func astHasTextAnchor(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpBeginText, syntax.OpEndText:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if astHasTextAnchor(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func astCanMatchNewline(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
 	}
 	switch re.Op {
 	case syntax.OpLiteral:
-		return len(re.Rune) > 0
-	case syntax.OpCharClass, syntax.OpAnyCharNotNL, syntax.OpAnyChar:
-		return true
-	case syntax.OpCapture:
-		return len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
-	case syntax.OpPlus:
-		return len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
-	case syntax.OpRepeat:
-		return re.Min >= 1 && len(re.Sub) > 0 && astMinLenAtLeastOne(re.Sub[0])
-	case syntax.OpConcat:
-		for _, sub := range re.Sub {
-			if astMinLenAtLeastOne(sub) {
+		for _, r := range re.Rune {
+			if r == '\n' {
 				return true
 			}
 		}
 		return false
-	case syntax.OpAlternate:
-		if len(re.Sub) == 0 {
-			return false
-		}
-		for _, sub := range re.Sub {
-			if !astMinLenAtLeastOne(sub) {
-				return false
+	case syntax.OpCharClass:
+		for i := 0; i+1 < len(re.Rune); i += 2 {
+			if re.Rune[i] <= '\n' && '\n' <= re.Rune[i+1] {
+				return true
 			}
 		}
-		return true
-	default:
 		return false
+	case syntax.OpAnyChar:
+		return true
+	case syntax.OpAnyCharNotNL, syntax.OpNoMatch, syntax.OpEmptyMatch,
+		syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return false
+	case syntax.OpCapture, syntax.OpStar, syntax.OpPlus, syntax.OpQuest,
+		syntax.OpRepeat, syntax.OpConcat, syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if astCanMatchNewline(sub) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
 	}
 }
 
-func canStreamRegexPattern(opts SearchOptions) bool {
+func classifyRegexStream(opts SearchOptions) regexStreamMode {
 	pat := opts.Query
 	if !opts.CaseSensitive {
 		pat = "(?i)" + pat
 	}
 	ast, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil {
-		return false
+		return regexStreamNone
 	}
-	return !astHasBackwardAnchor(ast) && astMinLenAtLeastOne(ast)
+	if !astHasBackwardAnchor(ast) {
+		return regexStreamFull
+	}
+	if !astHasTextAnchor(ast) && !astCanMatchNewline(ast) {
+		return regexStreamLine
+	}
+	return regexStreamNone
 }
 
 func isASCIIString(s string) bool {
@@ -568,7 +601,7 @@ func newSearchMatcher(opts SearchOptions) (searchMatcher, error) {
 	}
 	m.re = re
 	if opts.Regex {
-		m.streamRegex = canStreamRegexPattern(opts)
+		m.streamMode = classifyRegexStream(opts)
 	}
 	return m, nil
 }
@@ -632,8 +665,79 @@ func searchReplayCompiled(raw []byte, start int64, modes []modePoint, m searchMa
 	return searchReplayCompiledWithScratch(nil, raw, start, modes, m, want, nil)
 }
 
+func matchRegexStreamFull(ctx context.Context, re *regexp.Regexp, text []byte, want int) ([][2]int, int, bool) {
+	var spans [][2]int
+	total := 0
+	prevMatchEnd := -1
+	iters := 0
+	for pos := 0; pos <= len(text); {
+		if ctx != nil && iters&1023 == 1023 && ctx.Err() != nil {
+			return nil, 0, true
+		}
+		iters++
+		loc := re.FindIndex(text[pos:])
+		if loc == nil {
+			break
+		}
+		s, e := pos+loc[0], pos+loc[1]
+		accept := true
+		if e == pos {
+			if s == prevMatchEnd {
+				accept = false
+			}
+			_, w := utf8.DecodeRune(text[pos:])
+			if w > 0 {
+				pos += w
+			} else {
+				pos = len(text) + 1
+			}
+		} else {
+			pos = e
+		}
+		prevMatchEnd = e
+		if accept {
+			total++
+			if len(spans) < want {
+				spans = append(spans, [2]int{s, e})
+			}
+		}
+	}
+	return spans, total, false
+}
+
+func matchRegexStreamLine(ctx context.Context, re *regexp.Regexp, text []byte, want int) ([][2]int, int, bool) {
+	var spans [][2]int
+	total := 0
+	for lineIdx, lineStart := 0, 0; ; lineIdx++ {
+		nl := bytes.IndexByte(text[lineStart:], '\n')
+		lineEnd := len(text)
+		if nl >= 0 {
+			lineEnd = lineStart + nl
+		}
+		if ctx != nil && (lineIdx&255 == 255 || lineEnd-lineStart >= 4096) && ctx.Err() != nil {
+			return nil, 0, true
+		}
+		locs := re.FindAllIndex(text[lineStart:lineEnd], -1)
+		total += len(locs)
+		if len(spans) < want && len(locs) > 0 {
+			need := min(len(locs), want-len(spans))
+			for i := range need {
+				spans = append(spans, [2]int{lineStart + locs[i][0], lineStart + locs[i][1]})
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		lineStart = lineEnd + 1
+	}
+	return spans, total, false
+}
+
 func searchReplayCompiledWithScratch(ctx context.Context, raw []byte, start int64, modes []modePoint, m searchMatcher, want int, sc *searchScratch) ([]SearchMatch, int) {
 	if want <= 0 {
+		return nil, 0
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return nil, 0
 	}
 	var v visibleText
@@ -649,6 +753,7 @@ func searchReplayCompiledWithScratch(ctx context.Context, raw []byte, start int6
 	text := v.text
 	var spans [][2]int
 	total := 0
+	var canceled bool
 	switch {
 	case !m.opts.Regex && m.opts.CaseSensitive:
 		// Literal case-sensitive search: scan directly with SIMD bytes.Index
@@ -662,31 +767,21 @@ func searchReplayCompiledWithScratch(ctx context.Context, raw []byte, start int6
 		toLowerASCII(lower, text)
 		spans, total = matchBytesLiteral(lower, m.lowerNeedle, want)
 		putSearchLowerBuf(bp)
-	case !m.opts.Regex || m.streamRegex:
-		// Unicode case-insensitive literal fallback or unanchored min-length>=1
-		// regex: stream matches without allocating up to 1M []int slices.
-		for pos := 0; pos < len(text); {
-			if ctx != nil && total&1023 == 1023 && ctx.Err() != nil {
-				return nil, 0
-			}
-			loc := m.re.FindIndex(text[pos:])
-			if loc == nil {
-				break
-			}
-			s, e := pos+loc[0], pos+loc[1]
-			total++
-			if len(spans) < want {
-				spans = append(spans, [2]int{s, e})
-			}
-			if e <= pos {
-				pos++
-			} else {
-				pos = e
-			}
-		}
+	case !m.opts.Regex || m.streamMode == regexStreamFull:
+		// Unicode case-insensitive literal fallback or regex without backward
+		// anchors (including zero-width-capable patterns like `error|` and `.*`):
+		// stream matches with exact stdlib regexp.allMatches stepping.
+		spans, total, canceled = matchRegexStreamFull(ctx, m.re, text, want)
+	case m.streamMode == regexStreamLine:
+		// Backward-anchored single-line regex without \A/\z (`(?m)^`, `\b`, `\B`):
+		// stream line-by-line across '\n' boundaries with cancellation checks.
+		spans, total, canceled = matchRegexStreamLine(ctx, m.re, text, want)
 	default:
-		// Anchored or zero-width-capable regex: keep FindAllIndex so ^, $, \A,
-		// \b, and empty matches keep exact whole-buffer anchor semantics.
+		// Rare fallback (text-anchored or multiline-spanning backward-anchored
+		// regex): keep FindAllIndex for exact whole-buffer semantics.
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0
+		}
 		locs := m.re.FindAllIndex(text, -1)
 		total = len(locs)
 		n := min(total, want)
@@ -697,7 +792,7 @@ func searchReplayCompiledWithScratch(ctx context.Context, raw []byte, start int6
 			}
 		}
 	}
-	if total == 0 {
+	if canceled || total == 0 {
 		return nil, 0
 	}
 	out := make([]SearchMatch, 0, len(spans))

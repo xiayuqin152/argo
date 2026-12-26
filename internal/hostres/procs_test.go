@@ -80,11 +80,9 @@ func baseProcs() map[int]procRow {
 		220: {200, 220, 10, 10},   // Agent terminal in ws1
 		221: {220, 221, 800, 300}, //  claude
 		230: {200, 230, 0, 8},     // terminal of a deleted workspace
-		300: {1, 300, 100, 200},   // VS Code supervisor
-		301: {300, 301, 100, 400},
-		400: {1, 400, 10, 6},     // task runner (ws2)
-		401: {400, 401, 90, 50},  //   task CLI
-		500: {1, 500, 9999, 999}, // unrelated: never counted
+		400: {1, 400, 10, 6},      // task runner (ws2)
+		401: {400, 401, 90, 50},   //   task CLI
+		500: {1, 500, 9999, 999},  // unrelated: never counted
 	}
 }
 
@@ -105,9 +103,9 @@ func procModule(t *testing.T, lazy bool) (*Module, string, *clock) {
 	proc := t.TempDir()
 	lazyProc[proc] = lazy
 	clk := &clock{t: time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)}
-	m := New(Options{Proc: proc, Sys: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100,
-		PTYD: func() int { return 200 }, VSCode: func() int { return 300 },
-		Now: clk.now, CPUs: func() int { return 8 }, Hostname: func() (string, error) { return "devbox", nil }})
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: t.TempDir(), DiskPath: t.TempDir(), LoomdPID: 100,
+		PTYD: func() int { return 200 },
+		Now:  clk.now, CPUs: func() int { return 8 }, Hostname: func() (string, error) { return "devbox", nil }})
 	return m, proc, clk
 }
 
@@ -139,7 +137,7 @@ func testAttribution(t *testing.T, lazy bool) {
 	}
 	page := uint64(os.Getpagesize())
 	// The tree shape: every pid once, the unrelated 500 nowhere.
-	if first.Total.Processes != 12 || first.Total.RSS != 1199*page {
+	if first.Total.Processes != 10 || first.Total.RSS != 599*page {
 		t.Fatalf("total %+v", first.Total)
 	}
 
@@ -148,7 +146,7 @@ func testAttribution(t *testing.T, lazy bool) {
 	bump := func(pid int, d uint64) { p := procs[pid]; p.ticks += d; procs[pid] = p }
 	bump(221, 400)                        // claude: 4 s of CPU in 5 s = 80%
 	bump(211, 50)                         // make: 10%
-	bump(301, 25)                         // VS Code: 5%
+	bump(150, 25)                         // git under loomd: 5%
 	procs[402] = procRow{400, 402, 30, 2} // a new child of the task runner: all 30 ticks are new
 	writeProcs(t, proc, procs)
 	got, _ := m.Processes(owners())
@@ -159,7 +157,7 @@ func testAttribution(t *testing.T, lazy bool) {
 		"workspaces": {"前端", "后端"}, // the idle ws3 has no row; heaviest first
 		"前端":         {"Claude agent:2:80", "bash terminal:2:10"},
 		"后端":         {"修 bug task:3:6"},
-		"共用":         {"VS Code（所有工作区共用） vscode:2:5", "argo loomd:2:0", "ptyd ptyd:1:0"},
+		"共用":         {"argo loomd:2:5", "ptyd ptyd:1:0"},
 		"其他":         {"old terminal:1:0"},
 	}
 	names := []string{}

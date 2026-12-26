@@ -38,11 +38,16 @@ export function webglPressureBudget(level, { mode = DEFAULT_PERFORMANCE_MODE, sh
 }
 
 export class TermPool {
-  // release(pane): free the pane's xterm and socket
-  constructor({ max = DEFAULT_MAX, release } = {}) {
+  // release(pane): free the pane's xterm and socket.
+  // isPinned(id, pane): an optional predicate for panes that must not be
+  // evicted while they are on screen (the visible split, not just the focused
+  // one). Pinned entries are skipped when trimming; if every entry is pinned
+  // the pool keeps them rather than blanking the screen.
+  constructor({ max = DEFAULT_MAX, release, isPinned } = {}) {
     this.lru = new LRU(max);
     this.panes = new Map(); // terminal id -> pane (live xterm or released)
     this.pinned = new Set(); // a borrowed floating pane keeps its output stream, also while collapsed
+    this.isPinned = typeof isPinned === 'function' ? isPinned : null;
     this.release = release;
   }
   get max() { return this.lru.max; }
@@ -62,10 +67,18 @@ export class TermPool {
   reserve(id) {
     this.trim(this.lru.has(id) ? this.max : Math.max(0, this.max - 1));
   }
+  protectedEntry(id) {
+    if (this.pinned.has(id)) return true;
+    const isPinned = this.isPinned;
+    if (!isPinned) return false;
+    const pane = this.panes.get(id);
+    try { if (isPinned(id, pane)) return true; } catch { /* try the pane-first form */ }
+    try { return !!isPinned(pane, id); } catch { return false; }
+  }
   trim(limit = this.max) {
     const ids = [];
     while (this.lru.order.length > limit) {
-      const at = this.lru.order.findLastIndex(id => !this.pinned.has(id));
+      const at = this.lru.order.findLastIndex(id => !this.protectedEntry(id));
       if (at < 0) break;
       ids.unshift(...this.lru.order.splice(at, 1));
     }

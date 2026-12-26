@@ -596,12 +596,22 @@ func Stat(pid int) (Info, bool) {
 	return st, true
 }
 
+var treeSnapshots = newTreeSnapshotCoordinator(scanTreeSnapshot)
+
 // TakeTreeSnapshot builds a parent->children map in a single /proc pass via
 // raw open/read/close syscalls on /proc/<pid>/stat (zero /proc/<pid>/task
 // thread directory walks and zero epoll_ctl errors). Linux do_task_stat()
 // reports ppid = task_tgid_nr_ns(real_parent, ns), so children forked by any
 // non-leader thread appear directly under their parent's TGID.
+//
+// Concurrent calls are coalesced in flight with batch-next semantics: a caller
+// always receives a snapshot taken after it called, never a completed snapshot
+// cached from an earlier call.
 func TakeTreeSnapshot() TreeSnapshot {
+	return treeSnapshots.take()
+}
+
+func scanTreeSnapshot() TreeSnapshot {
 	listing, ok := PIDs()
 	if !ok {
 		return TreeSnapshot{}
@@ -658,6 +668,54 @@ func FDs(pid int) []string {
 		return nil
 	}
 	return fdsOwned(pid)
+}
+
+// HoldsLock checks the candidate's own open file description. A copied PID
+// record and an unrelated process locking its copy are not ownership.
+func HoldsLock(pid int, start string, f *os.File) bool {
+	var want unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &want) != nil || start == "" || Start(pid) != start {
+		return false
+	}
+	base := "/proc/" + strconv.Itoa(pid)
+	dir, err := openReadOnly(base+"/fd", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(dir)
+	// PID locks are acquired early. Keep getdents small so the kernel need
+	// not enumerate hundreds of unrelated sockets to answer the first read.
+	var buf [256]byte
+	for {
+		n, err := syscall.ReadDirent(dir, buf[:])
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || n == 0 {
+			return false
+		}
+		_, _, names := syscall.ParseDirent(buf[:n], -1, nil)
+		for _, fd := range names {
+			var got unix.Stat_t
+			if unix.Fstatat(dir, fd, &got, 0) != nil || want.Dev != got.Dev || want.Ino != got.Ino {
+				continue
+			}
+			info, err := readProcFileRaw(base+"/fdinfo/"+fd, buf[:], 64<<10)
+			if err != nil {
+				continue
+			}
+			for line := range bytes.Lines(info) {
+				if !bytes.HasPrefix(line, []byte("lock:")) {
+					continue
+				}
+				// lock: <id>: FLOCK ADVISORY WRITE <pid> <dev:ino> ...
+				fields := bytes.Fields(line)
+				if len(fields) >= 5 && string(fields[2]) == "FLOCK" && string(fields[4]) == "WRITE" {
+					return startMatchesLinux(pid, start)
+				}
+			}
+		}
+	}
 }
 
 func fdsOwned(pid int) []string {
@@ -900,10 +958,10 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 	}
 	uid := uint32(os.Getuid())
 	snap := Snapshot{Processes: make([]Info, 0, 64), Cwds: make(map[int]string, len(listing.PIDs))}
-	var scanErr error
+	var scanErrs []error
 	for _, pid := range listing.PIDs {
 		if err := ctx.Err(); err != nil {
-			return snap, errors.Join(scanErr, err)
+			return snap, errors.Join(errors.Join(scanErrs...), err)
 		}
 		info, ok := Read(pid, nil)
 		if !ok || info.UID != uid || info.Start == "" {
@@ -917,12 +975,13 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 			continue
 		}
 		if err != nil || !filepath.IsAbs(cwd) {
-			if scanErr == nil {
-				scanErr = fmt.Errorf("无法读取进程 %d 的工作目录", pid)
+			if err == nil {
+				err = errors.New("工作目录不是绝对路径")
 			}
+			scanErrs = append(scanErrs, &UnreadableProcess{PID: pid, Comm: info.Name, Err: err})
 			continue
 		}
 		snap.Cwds[pid] = cwd
 	}
-	return snap, scanErr
+	return snap, errors.Join(scanErrs...)
 }

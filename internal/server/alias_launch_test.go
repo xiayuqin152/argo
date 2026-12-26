@@ -37,11 +37,8 @@ func TestAliasProfileLaunchesThroughLoginShell(t *testing.T) {
 	if i := slices.Index(inner, "--"); i >= 0 && len(inner) > 1 && inner[1] == "_agent" {
 		inner = inner[i+1:]
 	}
-	if term.Agent == nil || len(inner) < 3 || inner[1] != "-ilc" || inner[2] != "myop" {
+	if term.Agent == nil || !slices.Equal(inner, providers.LoginShellCommandIn(a, []string{"myop"})) {
 		t.Fatalf("alias launch command: %q", term.Command)
-	}
-	if inner[0] != os.Getenv("SHELL") {
-		t.Fatalf("alias launch shell: %q, want %q", inner[0], os.Getenv("SHELL"))
 	}
 }
 

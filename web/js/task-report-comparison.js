@@ -3,6 +3,7 @@ import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { app } from './state.js';
 import { crosscheckNote } from './team-model.js';
+import { renderMarkdown } from './session-markdown.js';
 
 const SCOPE_NOTE = 'prev 仅表示续接，验收范围需看双方摘要。未列出不表示已解决、通过或失败。';
 let nextID = 0;
@@ -30,7 +31,11 @@ function reportSide(side, label, reason, showVerified) {
     box.append(h('p', '汇报未知：缺少结构化 report'), side.report_error ? h('p', side.report_error) : '');
     return box;
   }
-  box.append(h('p', 'worker 自报 status：', h('code', report.status)), h('h5', '原 summary'), h('pre', report.summary));
+  const summaryNodes = typeof renderMarkdown === 'function' ? renderMarkdown(report.summary || '') : null;
+  const summaryEl = Array.isArray(summaryNodes)
+    ? h('div.tc-report-md.sv-text', ...summaryNodes)
+    : h('pre', report.summary);
+  box.append(h('p', 'worker 自报 status：', h('code', report.status)), h('h5', '原 summary'), summaryEl);
   for (const [field, label] of [['changed', '改动'], ['commits', '提交'], ['assumptions', '假设'], ['blockers', '阻塞']]) {
     const items = report[field];
     box.append(h('h5', `${label} (${field})`), items?.length ? h('ul', items.map((item) => h('li', item))) : h('p.team-msg', '未列出'));

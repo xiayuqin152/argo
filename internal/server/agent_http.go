@@ -1,7 +1,7 @@
 package server
 
 import (
-	"cmp"
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -21,28 +21,56 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
-	ws := r.URL.Query().Get("ws")
-	terms, pid, err := s.activeAgentCardTerminalsWithPID()
+	terms, pid, err := s.activeAgentCardTerminalsWithPID(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	out := []agentCard{}
-	var changesByWS map[string][][]fileView // workspace → its Agents' changed file slices
-	hasAsk := false
+	s.writeAgentList(w, r, terms, pid)
+}
+
+func (s *Server) writeAgentList(w http.ResponseWriter, r *http.Request, terms map[string]ptyd.Info, pid int) {
+	ctx := r.Context()
+	query := r.URL.Query()
+	ws := query.Get("ws")
+	// Sort the matching IDs before filling the much larger cards.
+	runs := make([]string, 0, len(terms))
+	for run, info := range terms {
+		if ws == "" || info.WS == ws {
+			runs = append(runs, run)
+		}
+	}
+	slices.Sort(runs)
+	var full []agentCard
+	var summaries []agentSummaryCard
+	if query.Get("members") == "summary" {
+		summaries = make([]agentSummaryCard, 0, len(runs))
+	} else {
+		full = make([]agentCard, 0, len(runs))
+	}
+	add := func(card agentCard) {
+		if summaries != nil {
+			summaries = append(summaries, summarizeMembers(card))
+		} else {
+			full = append(full, card)
+		}
+	}
+	changesByWS := make(map[string][][]fileView)
+	asksByWS := make(map[string][]*askView)
 	var historyTeams *providers.ReadOnlyTeams
 	wait := time.Now().Add(firstLoadWait)
-	for run, info := range terms {
+	for _, run := range slices.Backward(runs) {
 		if ctx.Err() != nil {
 			return
 		}
-		if ws != "" && info.WS != ws {
-			continue
-		}
-		if !s.agents.ensureLoadedBy(run, wait) {
+		info := terms[run]
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
 			continue // the first read is in flight; an event follows it
 		}
-		v, m, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
+		v, m, err := s.agents.teamWithEvent(ctx, run, info.ID, &info, pid, false, nil)
 		if ctx.Err() != nil {
 			return
 		}
@@ -50,12 +78,12 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errNoAgent) {
 				continue
 			}
-			out = append(out, unreadableAgentCard(run, info, err))
+			add(unreadableAgentCard(run, info, err))
 			continue
 		}
 		card := summarize(v)
 		card.Context = info.Context
-		card.Released = agentOf(info) == nil && endedAgentOf(info) != nil
+		card.Released = endedAgentOf(info) != nil && agentOf(info) == nil
 		var sched *wakeSummary
 		card.Queued, card.NativeHistory, card.NativeUnknown, sched, err = s.queue.cardSummaryContextChecked(ctx, run, true)
 		if ctx.Err() != nil {
@@ -89,51 +117,38 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if card.Ask != nil {
-			hasAsk = true
+			asksByWS[card.WS] = append(asksByWS[card.WS], card.Ask)
 		}
 		if len(v.Changes) > 0 {
-			if changesByWS == nil {
-				changesByWS = map[string][][]fileView{}
-			}
 			changesByWS[card.WS] = append(changesByWS[card.WS], v.Changes)
 		}
-		out = append(out, card)
+		add(card)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	if hasAsk {
-		var resolver symlinkResolver
-		for i := range out {
-			if ask := out[i].Ask; ask != nil {
-				ask.ChangedSince = changedSinceSlices(ask.At, changesByWS[out[i].WS], &resolver)
-			}
+	var resolver symlinkResolver
+	for ws, asks := range asksByWS {
+		for _, ask := range asks {
+			ask.ChangedSince = changedSinceSlices(ask.At, changesByWS[ws], &resolver)
 		}
 	}
-	sortSummaries(out)
-	// Both representations validate the complete encoded body, like
-	// listTasks and writeAgentDetailJSON: a page refreshing the listing every
-	// 200 ms under a busy team gets a 304 and no re-encode while nothing
-	// changed, and a changed card (including its seen mark) changes the ETag.
-	if r.URL.Query().Get("members") == "summary" {
-		summaries := make([]agentSummaryCard, len(out))
-		for i, card := range out {
-			summaries[i] = summarizeMembers(card)
-		}
-		writeConditionalJSON(w, r, summaries)
-		return
+	var rows any = full
+	if summaries != nil {
+		rows = summaries
 	}
-	writeConditionalJSON(w, r, out)
+	writeConditionalJSON(w, r, rows)
 }
 
 // unreadableAgentCard keeps a run whose record cannot be read visible instead
 // of silently dropping it: the page shows the message and the user can repair
 // or delete the run directory.
 func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
-	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title, Released: agentOf(info) == nil && endedAgentOf(info) != nil}
+	card := agentCard{Run: run, WS: info.WS, Context: info.Context, Terminal: info.ID, Title: info.Title}
 	meta := agentOf(info)
 	if meta == nil {
 		meta = endedAgentOf(info)
+		card.Released = meta != nil
 	}
 	if meta != nil {
 		card.Profile, card.Engine = meta.Profile, meta.Engine
@@ -150,16 +165,14 @@ func unreadableAgentCard(run string, info ptyd.Info, err error) agentCard {
 	return card
 }
 
-func sortSummaries(list []agentCard) {
-	slices.SortFunc(list, func(a, b agentCard) int {
-		return cmp.Compare(b.Run, a.Run)
-	})
-}
-
 // agentTerminal finds the live terminal of a run; runs without one are not
 // served.
 func (s *Server) agentTerminal(run string) (ptyd.Info, error) {
-	terms, err := s.agentTerminals()
+	return s.agentTerminalContext(context.Background(), run)
+}
+
+func (s *Server) agentTerminalContext(ctx context.Context, run string) (ptyd.Info, error) {
+	terms, err := s.agentTerminalsContext(ctx)
 	if err != nil {
 		return ptyd.Info{}, err
 	}
@@ -175,7 +188,11 @@ func (s *Server) agentTerminal(run string) (ptyd.Info, error) {
 // started the new one, the old one still names the run, so pages see no 404
 // gap. Writes use agentTerminal and never select a released shell.
 func (s *Server) agentViewTerminal(run string) (ptyd.Info, error) {
-	terms, err := s.agentCardTerminals()
+	return s.agentViewTerminalContext(context.Background(), run)
+}
+
+func (s *Server) agentViewTerminalContext(ctx context.Context, run string) (ptyd.Info, error) {
+	terms, _, err := s.agentCardTerminalsWithPID(ctx)
 	if err != nil {
 		return ptyd.Info{}, err
 	}
@@ -191,18 +208,25 @@ func (s *Server) agentViewTerminal(run string) (ptyd.Info, error) {
 
 func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	info, err := s.agentViewTerminal(run)
+	ctx := r.Context()
+	info, err := s.agentViewTerminalContext(ctx, run)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
-	v, err := s.agents.teamDetail(run, info.ID)
+	v, err := s.agents.teamDetailWithEvent(ctx, run, info.ID, nil)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		agentFail(w, err)
 		return
 	}
 	if r.URL.Query().Get("kit") == "1" {
-		k, err := s.agents.kit(run)
+		k, err := s.agents.kit(ctx, run)
 		if err != nil {
 			agentFail(w, err)
 			return
@@ -232,7 +256,7 @@ func (s *Server) agentTeam(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) agentMember(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	if _, err := s.agentViewTerminal(run); err != nil {
+	if _, err := s.agentViewTerminalContext(r.Context(), run); err != nil {
 		agentFail(w, err)
 		return
 	}
@@ -285,7 +309,7 @@ func agentFail(w http.ResponseWriter, err error) {
 // agentFollow serves PUT /api/agents/{run}/follow {on}.
 func (s *Server) agentFollow(w http.ResponseWriter, r *http.Request) {
 	run := r.PathValue("run")
-	if _, err := s.agentViewTerminal(run); err != nil {
+	if _, err := s.agentViewTerminalContext(r.Context(), run); err != nil {
 		agentFail(w, err)
 		return
 	}
@@ -346,15 +370,14 @@ func (s *Server) renameAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.syncManagedNativeTitle(m, oldTitle, title, gen)
 	s.agents.renamedSource(m.ID)
-	if info, terr := s.agentTerminal(m.ID); terr == nil && info.Alive {
-		syncTitle := m.Title
-		if syncTitle == "" {
-			if team, err := s.agents.team(m.ID, info.ID); err == nil {
-				syncTitle = team.Title
-			}
-		}
-		if syncTitle != "" {
-			_ = s.PTY.SyncTitle(info.ID, syncTitle)
+	if info, terr := s.agentTerminal(m.ID); terr == nil {
+		if m.Title != "" {
+			_ = s.PTY.SyncTitle(info.ID, m.Title)
+		} else if team, err := s.agents.team(m.ID, info.ID); err == nil && team.Title != "" {
+			// Only clear/update the herdr-app tab with a real fallback auto
+			// title; if the team view cannot be resolved, leave the label
+			// untouched rather than blanking it with an empty string.
+			_ = s.PTY.SyncTitle(info.ID, team.Title)
 		}
 	}
 	res := map[string]any{"run": m.ID, "title": m.Title}

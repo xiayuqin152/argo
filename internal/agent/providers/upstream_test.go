@@ -180,3 +180,87 @@ func TestUsageScannerSharesCodexStructuredErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageScannerClaudeSyntheticModelDoesNotPoison(t *testing.T) {
+	t.Parallel()
+
+	t.Run("synthetic api error inherits prior real model and is not billed", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "s.jsonl")
+		writeLines(t, path,
+			claudeRec("assistant", "2026-11-05T04:24:00Z", object{
+				"id": "msg-real", "model": "vendor/model-a", "role": "assistant",
+				"usage": object{"input_tokens": 10, "output_tokens": 5},
+			}, object{"cwd": "/work/a"}),
+			claudeRec("assistant", "2026-11-05T04:24:05Z", object{
+				"id": "msg-err", "model": "<synthetic>", "role": "assistant",
+				"usage":   object{"input_tokens": 99, "output_tokens": 88},
+				"content": []any{object{"type": "text", "text": "API Error: 503 no eligible upstream account"}},
+			}, object{"cwd": "/work/a", "isApiErrorMessage": true, "error": "server_error"}),
+		)
+		scanner := NewUsageScanner("claude", path, 0, "", "")
+		tokens, err := scanner.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tokens) != 1 || tokens[0].Model != "vendor/model-a" || tokens[0].Input != 10 || tokens[0].Output != 5 {
+			t.Fatalf("tokens = %+v, want 1 real record for vendor/model-a", tokens)
+		}
+		if got := scanner.Model(); got != "vendor/model-a" {
+			t.Fatalf("scanner.Model() = %q, want %q", got, "vendor/model-a")
+		}
+		errs := scanner.UpstreamErrors()
+		if len(errs) != 1 || errs[0].Model != "vendor/model-a" || errs[0].Kind != UpstreamNoEligible {
+			t.Fatalf("upstream errors = %+v, want model=vendor/model-a kind=%s", errs, UpstreamNoEligible)
+		}
+	})
+
+	t.Run("synthetic api error as first record leaves model empty", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "first.jsonl")
+		writeLines(t, path, claudeRec("assistant", "2026-11-05T04:24:05Z", object{
+			"id": "msg-err-first", "model": "<synthetic>", "role": "assistant",
+			"content": []any{object{"type": "text", "text": "API Error: 503 no eligible upstream account"}},
+		}, object{"cwd": "/work/a", "isApiErrorMessage": true, "error": "server_error"}))
+		scanner := NewUsageScanner("claude", path, 0, "", "")
+		tokens, err := scanner.Read()
+		if err != nil || len(tokens) != 0 {
+			t.Fatalf("tokens=%+v err=%v", tokens, err)
+		}
+		if got := scanner.Model(); got != "" {
+			t.Fatalf("scanner.Model() = %q, want empty", got)
+		}
+		errs := scanner.UpstreamErrors()
+		if len(errs) != 1 || errs[0].Model != "" || errs[0].Kind != UpstreamNoEligible {
+			t.Fatalf("upstream errors = %+v, want empty model", errs)
+		}
+	})
+
+	t.Run("synthetic non-error usage is skipped and stale synthetic cursor is cleared", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "synth-usage.jsonl")
+		writeLines(t, path,
+			claudeRec("assistant", "2026-11-05T04:24:05Z", object{
+				"id": "msg-synth", "model": "<synthetic>", "role": "assistant",
+				"usage":   object{"input_tokens": 123, "output_tokens": 45},
+				"content": []any{object{"type": "text", "text": "Local notice"}},
+			}, object{"cwd": "/work/a"}),
+			claudeRec("assistant", "2026-11-05T04:24:06Z", object{
+				"id": "msg-err", "model": "<synthetic>", "role": "assistant",
+				"content": []any{object{"type": "text", "text": "API Error: 529 overloaded"}},
+			}, object{"cwd": "/work/a", "isApiErrorMessage": true}),
+		)
+		scanner := NewUsageScanner("claude", path, 0, "<synthetic>", "/work/a")
+		if got := scanner.Model(); got != "" {
+			t.Fatalf("stale synthetic cursor not cleared: %q", got)
+		}
+		tokens, err := scanner.Read()
+		if err != nil || len(tokens) != 0 {
+			t.Fatalf("synthetic record billed: tokens=%+v err=%v", tokens, err)
+		}
+		errs := scanner.UpstreamErrors()
+		if len(errs) != 1 || errs[0].Model != "" || errs[0].Kind != UpstreamOther {
+			t.Fatalf("upstream errors = %+v, want empty model", errs)
+		}
+	})
+}

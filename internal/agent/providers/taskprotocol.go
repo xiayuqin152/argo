@@ -29,7 +29,7 @@ const (
 	OutcomeCancelled     = "cancelled"
 	OutcomeUnsupported   = "unsupported"
 	maxTaskMessages      = 128
-	maxTaskFrame         = 8 << 10
+	maxTaskFrame         = 64 << 10
 	maxTaskMeta          = 1 << 20
 )
 
@@ -134,63 +134,183 @@ func parseTaskFrame(text string) (*TaskFrame, error) {
 		return nil, nil
 	}
 	if len(text) > maxTaskFrame {
-		return nil, errors.New("argo-task frame exceeds 8 KiB")
+		return nil, errors.New("argo-task frame exceeds 64 KiB")
 	}
 	const head = "```argo-task\n"
 	if !strings.HasPrefix(text, head) || !strings.HasSuffix(text, "\n```") {
 		return nil, errors.New("argo-task must be one complete fenced text part")
 	}
 	body := strings.TrimSuffix(strings.TrimPrefix(text, head), "\n```")
-	var frame TaskFrame
-	if err := strictJSON(body, &frame); err != nil {
+	frame, tail, err := decodeTaskFrameBody(body)
+	if err != nil {
 		return nil, taskFrameJSONError(err)
 	}
+	if err := validateTaskFrame(&frame); err != nil {
+		return nil, err
+	}
+	if tail = strings.TrimSpace(tail); tail != "" {
+		// A complete, schema-valid object followed by at most two extra closing
+		// braces is a common LLM bracket-balance slip (e.g. "blockers":[]}}}).
+		// Everything else after the object stays a protocol error.
+		if len(tail) > 2 || strings.Trim(tail, "}") != "" {
+			return nil, taskFrameTailError(tail)
+		}
+	}
+	return &frame, nil
+}
+
+func validateTaskFrame(frame *TaskFrame) error {
 	if frame.Version != TaskProtocolVersion {
-		return nil, fmt.Errorf("unsupported argo-task version %d", frame.Version)
+		return fmt.Errorf("unsupported argo-task version %d", frame.Version)
 	}
 	if frame.Kind != "result" && strings.TrimSpace(frame.Summary) == "" {
-		return nil, errors.New("argo-task summary is required")
+		return errors.New("argo-task summary is required")
 	}
 	switch frame.Kind {
 	case "progress":
 		if frame.Question != nil || frame.Report != nil || len(frame.Blockers) > 0 || len(frame.Artifacts) > 0 {
-			return nil, errors.New("progress only accepts summary and report_file")
+			return errors.New("progress only accepts summary and report_file")
 		}
 	case "question":
 		if frame.Question == nil || !frame.Question.Blocking || strings.TrimSpace(frame.Question.Text) == "" || frame.Report != nil {
-			return nil, errors.New("question needs blocking=true and nonempty text")
+			return errors.New("question needs blocking=true and nonempty text")
 		}
 	case "blocked":
 		if len(frame.Blockers) == 0 || frame.Report != nil || frame.Question != nil {
-			return nil, errors.New("blocked needs blockers")
+			return errors.New("blocked needs blockers")
 		}
 	case "result":
 		if frame.Question != nil || len(frame.Blockers) > 0 {
-			return nil, errors.New("result must carry blockers in report")
+			return errors.New("result must carry blockers in report")
 		}
 		if err := validateTaskReport(frame.Report); err != nil {
-			return nil, err
+			return err
 		}
 	default:
-		return nil, fmt.Errorf("unknown argo-task kind %q", frame.Kind)
+		return fmt.Errorf("unknown argo-task kind %q", frame.Kind)
 	}
 	if frame.ReportFile != "" {
 		if frame.Kind != "progress" && frame.Kind != "result" {
-			return nil, errors.New("report_file belongs to progress or result")
+			return errors.New("report_file belongs to progress or result")
 		}
 		if err := validateTaskPath(frame.ReportFile); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, artifact := range frame.Artifacts {
 		if err := validateTaskPath(artifact.Path); err != nil {
-			return nil, err
+			return err
 		}
 		if strings.ContainsFunc(artifact.Label, unicode.IsControl) {
-			return nil, errors.New("artifact label contains control characters")
+			return errors.New("artifact label contains control characters")
 		}
 	}
-	return &frame, nil
+	return nil
+}
+
+// decodeTaskFrameBody decodes exactly one TaskFrame and returns the remaining
+// tail after that object. strictJSON is intentionally left strict for other
+// callers (e.g. taskinbox cursors); frame-only recovery runs here.
+func decodeTaskFrameBody(body string) (TaskFrame, string, error) {
+	frame, tail, err := decodeOneTaskFrame(body)
+	if err == nil {
+		return frame, tail, nil
+	}
+	var syntax *json.SyntaxError
+	if !errors.As(err, &syntax) {
+		return TaskFrame{}, "", err
+	}
+	repaired := repairTaskFrameEscapes(body)
+	if repaired == body {
+		return TaskFrame{}, "", err
+	}
+	frame, tail, repairErr := decodeOneTaskFrame(repaired)
+	if repairErr != nil {
+		return TaskFrame{}, "", repairErr
+	}
+	return frame, tail, nil
+}
+
+func decodeOneTaskFrame(text string) (TaskFrame, string, error) {
+	var frame TaskFrame
+	d := json.NewDecoder(strings.NewReader(text))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&frame); err != nil {
+		return TaskFrame{}, "", err
+	}
+	end := d.InputOffset()
+	if end < 0 || end > int64(len(text)) {
+		return TaskFrame{}, "", errors.New("expected one JSON object")
+	}
+	return frame, text[end:], nil
+}
+
+// repairTaskFrameEscapes runs one state-machine pass over body and rewrites
+// only illegal backslash escapes inside double-quoted JSON string literals:
+// \xNN (two hex digits) becomes the lossless \u00NN escape, and any other
+// non-standard escape keeps its backslash as a literal \\. Everything outside
+// strings (braces, keys, quotes) is copied verbatim.
+func repairTaskFrameEscapes(body string) string {
+	var out strings.Builder
+	out.Grow(len(body) + 8)
+	inString := false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if !inString {
+			out.WriteByte(c)
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			out.WriteByte(c)
+			continue
+		}
+		if c != '\\' {
+			out.WriteByte(c)
+			continue
+		}
+		if i+1 >= len(body) {
+			out.WriteByte(c)
+			continue
+		}
+		next := body[i+1]
+		switch next {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u':
+			out.WriteByte(c)
+			out.WriteByte(next)
+			i++
+		case 'x':
+			if i+3 < len(body) && isHexDigit(body[i+2]) && isHexDigit(body[i+3]) {
+				out.WriteString(`\u00`)
+				out.WriteByte(body[i+2])
+				out.WriteByte(body[i+3])
+				i += 3
+			} else {
+				out.WriteString(`\\`)
+			}
+		default:
+			out.WriteString(`\\`)
+		}
+	}
+	return out.String()
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func taskFrameTailError(tail string) error {
+	preview := model.Clip(model.OneLine(redact.Text(tail)), 120)
+	var message string
+	if strings.Trim(tail, "}") == "" {
+		message = fmt.Sprintf("JSON 对象后多出 %d 个多余的 \"}\"（最多容忍 1~2 个；请检查结尾括号配平，只发一个 argo-task 块）", len(tail))
+	} else {
+		message = `JSON 对象后还有多余内容（只允许一个 JSON 对象，帧尾最多容忍 1~2 个多余的 "}"）：` + preview
+	}
+	return &taskFrameDecodeError{cause: errors.New("expected one JSON object"), message: "argo-task JSON: " + message}
 }
 
 func validateTaskPath(path string) error {
@@ -237,6 +357,24 @@ func validateTaskReport(r *TaskReport) error {
 	return nil
 }
 
+// A process failure takes precedence in taskOutcome, but must not hide a
+// protocol error or a blocking message when deciding whether to run again.
+func taskProtocolStop(t TaskMeta) string {
+	c := t.Coordination
+	if c == nil {
+		return ""
+	}
+	if c.Error != "" {
+		return OutcomeProtocolError
+	}
+	for _, m := range c.Messages {
+		if m.Source.Retry == t.Attempts && (m.Kind == "question" || m.Kind == "blocked") {
+			return OutcomeBlocked
+		}
+	}
+	return ""
+}
+
 func taskOutcome(t TaskMeta) string {
 	if t.Status == TaskCancelled {
 		return OutcomeCancelled
@@ -251,38 +389,34 @@ func taskOutcome(t TaskMeta) string {
 	if t.BlockedReason != "" {
 		return OutcomeBlocked
 	}
-	c := t.Coordination
-	if c != nil && c.Error != "" {
-		return OutcomeProtocolError
-	}
-	if pendingTaskQuestion(t) != nil {
-		return OutcomeBlocked
-	}
-	if c != nil {
-		for _, m := range c.Messages {
-			if m.Source.Retry == t.Attempts && m.Kind == "blocked" {
-				return OutcomeBlocked
-			}
-		}
+	if stop := taskProtocolStop(t); stop != "" {
+		return stop
 	}
 	if !t.Ended() {
 		return OutcomeRunning
 	}
-	if c == nil || !c.NativeComplete || t.Report == nil {
+	if t.Coordination == nil || !t.Coordination.NativeComplete || t.Report == nil {
 		return OutcomeUnreported
 	}
 	if t.Report.Status == "blocked" {
 		return OutcomeBlocked
 	}
-	if t.Report.Status != "done" || len(t.Report.Blockers) > 0 || len(t.Report.Verified) == 0 {
+	if !t.Report.verifiedDone() {
 		return OutcomePartial
 	}
-	for _, v := range t.Report.Verified {
+	return OutcomeReportedDone
+}
+
+func (r *TaskReport) verifiedDone() bool {
+	if r.Status != "done" || len(r.Blockers) > 0 || len(r.Verified) == 0 {
+		return false
+	}
+	for _, v := range r.Verified {
 		if !v.OK {
-			return OutcomePartial
+			return false
 		}
 	}
-	return OutcomeReportedDone
+	return true
 }
 
 func pendingTaskQuestion(t TaskMeta) *TaskMessage {
@@ -411,30 +545,148 @@ func appendTaskMessage(t *TaskMeta, frame TaskFrame, source TaskSource) {
 	}
 }
 
-func taskRunMatches(t TaskMeta, run string) error {
-	if t.Run != run {
-		if t.Run == "" || run == "" {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
-		runs, err := TeamRuns(run)
+func sameTaskTeam(run, target string) (bool, error) {
+	if run == target || run == "" || target == "" {
+		return run == target, nil
+	}
+	runs, err := TeamRuns(run)
+	return runs[target], err
+}
+
+// taskTeamAuth holds the calling process's kernel-backed team identity
+// resolved once before acquiring any queue, task, worktree, or race lock.
+// Unaffiliated callers (user terminals and loomd serve HTTP handlers) have
+// scoped=false and bypass team scoping.
+type taskTeamAuth struct {
+	run        string
+	scoped     bool
+	teamLoaded bool
+	team       map[string]bool
+}
+
+func callerTaskTeamAuth() (taskTeamAuth, error) {
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return taskTeamAuth{}, err
+	}
+	return taskTeamAuth{run: run, scoped: scoped}, nil
+}
+
+func (a *taskTeamAuth) authorizeRun(kind, id, targetRun string) error {
+	if a == nil || !a.scoped {
+		return nil
+	}
+	if a.run == targetRun {
+		return nil
+	}
+	if a.run == "" || targetRun == "" {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
+	}
+	if !a.teamLoaded {
+		runs, err := TeamRuns(a.run)
 		if err != nil {
 			return err
 		}
-		if !runs[t.Run] {
-			return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
-		}
+		a.team = runs
+		a.teamLoaded = true
+	}
+	if !a.team[targetRun] {
+		return fmt.Errorf("%s %s does not belong to the caller's team", kind, model.OneLine(id))
 	}
 	return nil
+}
+
+// authorizeTaskReadOnly reads id without migrating or converging it and
+// verifies team membership when a.scoped is true. When unscoped, it returns
+// without reading so callers keep their exact missing-target error paths.
+func (a *taskTeamAuth) authorizeTaskReadOnly(id string) (TaskMeta, error) {
+	if a == nil || !a.scoped {
+		return TaskMeta{}, nil
+	}
+	target, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return TaskMeta{}, err
+	}
+	if err := a.authorizeRun("task", id, target.Run); err != nil {
+		return TaskMeta{}, err
+	}
+	return target, nil
+}
+
+func taskRunMatches(t TaskMeta, run string) error {
+	ok, err := sameTaskTeam(run, t.Run)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
+	}
+	return nil
+}
+
+// UnacknowledgedTaskMessagesForHint inspects id read-only for CLI usage hints,
+// enforcing the exact same team/caller isolation as AckTask so scoped tasks
+// never see another team's message IDs while same-team runs and unaffiliated
+// human terminals get an accurate copyable command.
+func UnacknowledgedTaskMessagesForHint(id, run string) (pending []string, addRunFlag string, hasCoordination bool, mismatch bool, err error) {
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	verified, err := TaskRunIdentity(os.Getpid(), run, "")
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	t, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	if teamAuth.scoped || verified != "" {
+		ok, serr := sameTaskTeam(verified, t.Run)
+		if serr != nil {
+			return nil, "", false, false, serr
+		}
+		if !ok {
+			return nil, "", false, true, nil
+		}
+	} else if t.Run != "" {
+		addRunFlag = t.Run
+	}
+	if t.Coordination == nil {
+		return nil, addRunFlag, false, false, nil
+	}
+	for _, m := range t.Coordination.Messages {
+		if m.ID != "" && m.Seq > t.Coordination.AckedThrough {
+			pending = append(pending, m.ID)
+		}
+	}
+	return pending, addRunFlag, true, false, nil
 }
 
 // AckTask confirms collection of a message identity, never acceptance of work.
 // Embedding execution identity in through prevents cross-task numeric cursors.
 func AckTask(id, through, run string) (TaskMeta, error) {
+	cap, err := callerTaskCapReadOnly()
+	if err != nil {
+		return TaskMeta{}, err
+	}
 	verified, err := TaskRunIdentity(os.Getpid(), run, "")
 	if err != nil {
 		return TaskMeta{}, err
 	}
 	run = verified
+	if cap.restricted() {
+		preTarget, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskMeta{}, err
+		}
+		if err := taskRunMatches(preTarget, run); err != nil {
+			return TaskMeta{}, err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", preTarget); err != nil {
+			return TaskMeta{}, err
+		}
+	}
 	var result TaskMeta
 	err = withTaskLock(id, func() error {
 		t, err := ReadTask(id)
@@ -442,6 +694,9 @@ func AckTask(id, through, run string) (TaskMeta, error) {
 			return err
 		}
 		if err := taskRunMatches(t, run); err != nil {
+			return err
+		}
+		if err := cap.checkTargetAutonomy("确认收集消息", t); err != nil {
 			return err
 		}
 		if t.ProtocolVersion != TaskProtocolVersion || t.Coordination == nil {
@@ -501,6 +756,27 @@ type TaskEvents struct {
 }
 
 func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, error) {
+	// An ID selects an execution, never the caller's identity. Authorize
+	// before RefreshTaskContext can converge a foreign execution.
+	run, scoped, err := verifiedTaskRun(os.Getpid())
+	if err != nil {
+		return TaskEvents{}, err
+	}
+	var targetRun string
+	if scoped {
+		target, err := ReadTaskReadOnly(id)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		targetRun = target.Run
+		ok, err := sameTaskTeam(run, targetRun)
+		if err != nil {
+			return TaskEvents{}, err
+		}
+		if !ok {
+			return TaskEvents{}, fmt.Errorf("task %s does not belong to the caller's team", model.OneLine(id))
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
 	if timeout > 0 {
@@ -518,7 +794,10 @@ func EventsTask(id string, after uint64, timeout time.Duration) (TaskEvents, err
 		if err != nil {
 			return TaskEvents{}, err
 		}
-		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: t.TaskID, Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
+		if scoped && t.Run != targetRun {
+			return TaskEvents{}, errors.New("task team changed during observation")
+		}
+		view := TaskEvents{ParentTaskID: t.ParentTaskID, Level: t.Level, Depth: t.Level, ID: t.ID, TaskID: FamilyID(t), Status: t.Status, Outcome: t.Outcome, Messages: []TaskMessage{}}
 		view.Error = t.Error
 		if t.ProtocolVersion != TaskProtocolVersion {
 			return view, errors.New("historical task uses an unsupported protocol; original files are retained")

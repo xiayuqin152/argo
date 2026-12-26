@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 // ScanStatus is independent of the index lock: even a cold, multi-GB scan
@@ -24,52 +26,159 @@ type ScanStatus struct {
 	SourceErrors []SourceReadError `json:"sourceErrors,omitempty"`
 }
 
+type scanCompletion struct {
+	done  chan struct{}
+	err   error // read after done closes
+	dirty bool  // pending changes this scan set out to publish
+}
+
+func (scan *scanCompletion) finish(err error) {
+	scan.err = err
+	close(scan.done)
+}
+
+// InvalidateVault expires the history cache on the next read. Live agents
+// never start scans themselves, even when many turns arrive during a scan.
+func (ix *Index) InvalidateVault() {
+	ix.vaultMu.Lock()
+	ix.vaultDirty = true
+	ix.vaultMu.Unlock()
+}
+
 // Refresh coalesces background scans. Reopening a page within 30 seconds
 // reuses the published index; an explicit refresh checks for appended files.
-func (ix *Index) Refresh(ctx context.Context, force bool) {
+// When a scan is in progress, its channel closes after the last pass.
+// A fresh snapshot needs no work and returns nil.
+func (ix *Index) Refresh(ctx context.Context, force bool) <-chan struct{} {
+	if scan, _ := ix.refresh(ctx, force); scan != nil {
+		return scan.done
+	}
+	return nil
+}
+
+// Warm starts or joins the initial refresh and waits for it to finish.
+func (ix *Index) Warm(ctx context.Context) error {
+	if scan, _ := ix.refresh(ctx, false); scan != nil {
+		<-scan.done
+		return scan.err
+	}
+	return nil
+}
+
+// SnapshotAfterRefresh joins the current scan or starts a due refresh. A
+// cold reader waits for the first complete snapshot. Once one exists, the
+// reader waits at most wait. Cancelling ctx leaves scanCtx in charge of the
+// background work.
+func (ix *Index) SnapshotAfterRefresh(ctx, scanCtx context.Context, wait time.Duration) ([]Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var scanErr error
+	if scan, cold := ix.refresh(scanCtx, false); scan != nil {
+		var timeout <-chan time.Time
+		if !cold {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case <-scan.done:
+			if cold {
+				scanErr = scan.err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	list, _ := ix.Snapshot()
+	return list, nil
+}
+
+func (ix *Index) refresh(ctx context.Context, force bool) (*scanCompletion, bool) {
 	ix.vaultMu.Lock()
-	if ix.vaultQueued {
-		ix.vaultRescan = ix.vaultRescan || force
-		ix.vaultMu.Unlock()
-		return
+	defer ix.vaultMu.Unlock()
+	purged := ix.purgePending()
+	cold := ix.vaultStatus.Updated.IsZero() || purged
+	if scan := ix.vaultRefresh; scan != nil {
+		ix.vaultRescan = ix.vaultRescan || force || purged
+		return scan, cold
 	}
-	if !force && (ix.vaultStatus.Scanning || !ix.vaultStatus.Updated.IsZero() && time.Since(ix.vaultStatus.Updated) < 30*time.Second) {
-		ix.vaultMu.Unlock()
-		return
+	if !force && !purged {
+		if !cold && !ix.vaultDirty && time.Since(ix.vaultStatus.Updated) < 30*time.Second {
+			return nil, false
+		}
+		if scan := ix.vaultScan; scan != nil {
+			return scan, cold
+		}
 	}
-	ix.vaultQueued = true
+	scan := &scanCompletion{done: make(chan struct{})}
+	ix.vaultRefresh = scan
 	ix.vaultStatus.Scanning = true
-	ix.vaultMu.Unlock()
 	go func() {
 		for {
 			err := ix.Scan(ctx)
 			ix.vaultMu.Lock()
-			// Title invalidation may arrive after this pass read that session.
-			// Coalesce it into one further pass instead of caching a stale
-			// publish for 30 seconds. Ordinary reads never queue another pass.
-			again := ix.vaultRescan && err == nil && ctx.Err() == nil
+			// Title invalidation or a concurrent purge may arrive after this pass
+			// read that session. Coalesce it into one further pass instead of
+			// caching a stale publish for 30 seconds. Ordinary reads never queue
+			// another pass.
+			again := (ix.vaultRescan || ix.purgePending()) && err == nil && ctx.Err() == nil
 			ix.vaultRescan = false
 			if again {
 				ix.vaultMu.Unlock()
 				continue
 			}
-			ix.vaultQueued = false
-			ix.vaultStatus.Scanning = false
+			ix.vaultRefresh = nil
+			ix.vaultStatus.Scanning = ix.vaultScan != nil
 			if err != nil {
 				ix.vaultStatus.Error = err.Error()
 			}
+			scan.finish(err)
 			ix.vaultMu.Unlock()
 			return
 		}
 	}()
+	return scan, cold
 }
 
 func (ix *Index) Snapshot() ([]Session, ScanStatus) {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
 	status := ix.vaultStatus
+	if ix.purgePending() {
+		status.Updated = time.Time{}
+		status.SourceErrors = nil
+		return nil, status
+	}
 	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
 	return append([]Session{}, ix.vaultSnapshot...), status
+}
+
+func (ix *Index) clearVaultLocked(dirty bool) {
+	ix.vaultMu.Lock()
+	ix.vaultSnapshot = nil
+	ix.lastPublishedStates = nil
+	ix.vaultStatus.Updated = time.Time{}
+	if dirty {
+		ix.vaultDirty = true
+	}
+	ix.vaultGen++
+	ix.vaultStatus.Generation = ix.vaultGen
+	ix.vaultMu.Unlock()
+}
+
+func (ix *Index) resetVaultScanLocked() {
+	ix.vaultMu.Lock()
+	ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = 0, 0, ""
+	ix.vaultStatus.SourceErrors = nil
+	ix.vaultMu.Unlock()
 }
 
 // SnapshotGeneration is the stamp of the current published snapshot: it
@@ -85,6 +194,8 @@ func (ix *Index) SnapshotGeneration() uint64 {
 func (ix *Index) beginVaultScan() {
 	ix.vaultMu.Lock()
 	defer ix.vaultMu.Unlock()
+	ix.vaultScan = &scanCompletion{done: make(chan struct{}), dirty: ix.vaultDirty}
+	ix.vaultDirty = false
 	ix.vaultStatus.Scanning, ix.vaultStatus.Scanned, ix.vaultStatus.Total, ix.vaultStatus.Error = true, 0, 0, ""
 	ix.vaultStatus.SourceErrors = nil
 }
@@ -93,12 +204,17 @@ func (ix *Index) endVaultScan(err error) {
 	defer ix.vaultMu.Unlock()
 	// Refresh owns a queued pass until its goroutine releases it, including
 	// the gap between an invalidated pass and its coalesced follow-up.
-	ix.vaultStatus.Scanning = ix.vaultQueued
+	ix.vaultStatus.Scanning = ix.vaultRefresh != nil
 	if err != nil {
+		// Retry unpublished turns on the next read. A failed manual scan
+		// alone must not make every page read rescan a still-warm vault.
+		ix.vaultDirty = ix.vaultDirty || ix.vaultScan.dirty
 		ix.vaultStatus.Error = err.Error()
 	} else {
 		ix.vaultStatus.Updated = time.Now().UTC()
 	}
+	ix.vaultScan.finish(err)
+	ix.vaultScan = nil
 }
 func (ix *Index) vaultTotal(n int) {
 	ix.vaultMu.Lock()
@@ -115,7 +231,7 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 	scanned := ix.vaultStatus.Scanned
 	partial := ix.vaultStatus.Updated.IsZero() && scanned >= 32 && scanned&(scanned-1) == 0
 	ix.vaultMu.Unlock()
-	if partial {
+	if partial && !ix.purgePending() {
 		// Preserve cached rows while a cold process checks the remaining
 		// files; progress must not briefly replace thousands of rows by 32.
 		merged := make(map[string]*fileState, len(prevStates)+len(next))
@@ -128,6 +244,7 @@ func (ix *Index) vaultScannedFrom(prevStates, next map[string]*fileState) {
 		ix.publishVault(merged)
 	}
 }
+
 type publishedStateStamp struct {
 	ptr         *fileState
 	offset      int64
@@ -234,36 +351,43 @@ func LocalRecord(s Session) (string, error) {
 	if !recordOf(s.Engine, s.Home, s.Transcript) || !safeID(s.ID) {
 		return "", ErrUnownedRecord
 	}
-	home, err := filepath.EvalSymlinks(s.Home)
+	p, st, err := localRecordPath(s.Home, s.Transcript)
 	if err != nil {
 		return "", err
-	}
-	rel, err := filepath.Rel(s.Home, s.Transcript)
-	if err != nil {
-		return "", err
-	}
-	p := home
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		p = filepath.Join(p, part)
-		st, err := os.Lstat(p)
-		if err != nil {
-			return "", err
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return "", ErrUnownedRecord
-		}
-	}
-	st, err := os.Stat(p)
-	if err != nil {
-		return "", err
-	}
-	if !st.Mode().IsRegular() {
-		return "", ErrUnownedRecord
 	}
 	if stat, ok := st.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
 		return "", ErrUnownedRecord
 	}
 	return p, nil
+}
+
+// A regular file can be read through a hard link. Only LocalRecord needs
+// exclusive ownership of its inode.
+func localRecordPath(nativeHome, transcript string) (string, os.FileInfo, error) {
+	home, err := filepath.EvalSymlinks(nativeHome)
+	if err != nil {
+		return "", nil, err
+	}
+	rel, err := filepath.Rel(nativeHome, transcript)
+	if err != nil {
+		return "", nil, err
+	}
+	p := home
+	var st os.FileInfo
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		p = filepath.Join(p, part)
+		st, err = os.Lstat(p)
+		if err != nil {
+			return "", nil, err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", nil, ErrUnownedRecord
+		}
+	}
+	if !st.Mode().IsRegular() {
+		return "", nil, ErrUnownedRecord
+	}
+	return p, st, nil
 }
 
 // RecordFingerprint binds a cleanup plan to one exact file version.
@@ -289,8 +413,8 @@ func InspectRecord(s Session) (RecordFingerprint, error) {
 	if err != nil {
 		return RecordFingerprint{}, err
 	}
-	fp := RecordFingerprint{Path: p, Size: st.Size(), ModTime: st.ModTime(), Head: s.recordHead}
-	if fp.Size != s.recordSize || !fp.ModTime.Equal(s.recordModTime) || fp.Head == "" {
+	fp := RecordFingerprint{Path: p, Size: st.Size(), ModTime: st.ModTime(), Head: s.record.head}
+	if providers.StampTranscript(st) != s.record.stamp || fp.Head == "" {
 		fp.Head, err = headHash(p)
 		if err != nil {
 			return RecordFingerprint{}, err
@@ -386,10 +510,19 @@ func (ix *Index) delete(ctx context.Context, engine, id, source string, expected
 	if err != nil {
 		return TrashEntry{}, err
 	}
+	if ix.purgePending() {
+		ix.dropPurgedDeleteLocked()
+		return entry, nil
+	}
+	startPurges := ix.purged.Load()
 	delete(ix.states, target.Path)
 	ix.unsaved = true
 	ix.publishVault(ix.states)
 	if err := saveCache(ix.cachePath, ix.states); err != nil {
+		if purges.Load() != startPurges {
+			ix.dropPurgedDeleteLocked()
+			return entry, nil
+		}
 		// Use the same pinned, no-replace recovery chain even if the delete
 		// request was canceled while saving the derived index.
 		_, moveErr := ix.restoreTrash(context.Background(), entry.Token)
@@ -399,6 +532,21 @@ func (ix *Index) delete(ctx context.Context, engine, id, source string, expected
 		}
 		return TrashEntry{}, errors.Join(fmt.Errorf("保存索引失败：%w", err), moveErr)
 	}
+	if purges.Load() != startPurges {
+		ix.dropPurgedDeleteLocked()
+		return entry, nil
+	}
 	ix.unsaved = false
 	return entry, nil
+}
+
+// dropPurgedDeleteLocked discards pre-purge in-memory state and any cache file
+// written during a delete that raced with a purge, without rolling back the
+// already-completed transcript move to trash. ix.mu is held.
+func (ix *Index) dropPurgedDeleteLocked() {
+	dropCacheFile(ix.cachePath)
+	ix.states = nil
+	ix.loaded = false
+	ix.unsaved = false
+	ix.clearVaultLocked(true)
 }

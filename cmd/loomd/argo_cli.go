@@ -32,7 +32,7 @@ const argoHelp = `argo-cli — 操作当前 Argo、工作区、会话与已连�
   terminal list|show|create|send|rename|close|read|wait|split|focus|set-title
   agent list|show|create|rename|interrupt|restart|answer|handoff|fork|wake|queue
   session list|search|show|transcript|sources|handoff|resume-check|resume|fork|location|remove
-  files tree|search                   目录树 / 名称与正文搜索
+  files tree|search                   浏览目录、列出文件、搜索路径、正文或标识符
   settings list|get|set|reset          Argo 自身设置，运行 settings --help 查看字段
   ld get|set|reset                     LD 提示词（settings 的简写）
   worker list|add|set|hide|show|fallback CLI 配置（profile 别名）
@@ -52,14 +52,17 @@ const argoHelp = `argo-cli — 操作当前 Argo、工作区、会话与已连�
   timeline [--today|--from T --to T] [--limit N] [--workspace ID] [--run ID]
                                       跨 Agent 活动时间线（默认最近 50 条精简文本，--json 原始响应）
   agent-context [--group GROUP]        机器可读命令与参数 schema（JSON）
-  skills list|show|install|rollback    技能发现、预览、安装与回滚
+  skills guides | get argo-cli [references/TOPIC.md]
+                                      查看当前版本的内置指南与示例
+  skills list|show|install|rollback|uninstall
+                                      技能发现、预览、安装、回滚与卸载
   host list                           当前 daemon 与 Mac 连接状态
   doctor                              daemon、ptyd、Mac、CLI 链接与版本自检
   version [--json]
 
-查询和修改结果默认输出 JSON，--json 也可显式指定。参数可在 ID 前后。
+资源命令默认输出 JSON，参数可在 ID 前后。index 等独立命令的输出格式见各自的 --help。
 --data 接受 JSON 或 @文件，--file 从文件读取正文（- 为标准输入）。
-在 Argo 会话内自动绑定当前工作区；外部终端需要 --workspace ID。
+files 等需要工作区的资源命令默认使用 argo-cli context 返回的工作区。未绑定时传 --workspace ID。
 本地 socket 校验进程身份；受限后台任务保留原有权限边界。
 后台验收使用原生 shell / task --check，不创建终端标签。后台任务不能新建可见终端；主 Agent 的 terminal create/split 等待用户审批。用户自己的终端创建照常执行。
 Agent 的全局写入与删除提交待用户确认 id；绑定原会话后自动回传决定与结果，否则返回不回传原因。当前 run/终端可用 api GET /api/agent-approvals/ID 查询；无 run/终端身份时由用户查看 Argo 审批卡片。
@@ -153,6 +156,12 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 	group, rest := args[0], args[1:]
+	if group == "terminals" || group == "hosts" {
+		return suggestCLILegacyGroupError(group, strings.TrimSuffix(group, "s"), rest)
+	}
+	if group == "cli" {
+		return suggestCLIRedundantCLIError(rest)
+	}
 	switch group {
 	case "version", "--version":
 		return versionCommand(rest, stdout)
@@ -229,7 +238,7 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		group = "profile"
 	case "browser", "ui", "task", "worktree", "index", "review", "ledger", "slot", "digest", "mac", "phone", "channel", "device", "app":
 		if group == "review" && len(rest) > 0 && rest[0] == "debate" {
-			return argoReviewDebate(rest[1:], stdin, stdout, stderr)
+			return runReviewDebate(rest[1:], stdin, stdout, stderr)
 		}
 		if group == "channel" {
 			return channelMain(rest, "argo-cli")
@@ -280,7 +289,7 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return argoAgentQueue(rest[1:], stdout, stderr)
 		}
 	}
-	if group == "agent" && len(rest) > 0 && (rest[0] == "continue" || rest[0] == "fork" && (len(rest) == 1 || strings.HasPrefix(rest[1], "--"))) {
+	if group == "agent" && len(rest) > 0 && (rest[0] == "continue" || rest[0] == "fork" && isArgoSelfFork(rest[1:])) {
 		return agentCLI(rest, stdout)
 	}
 	if group == "workspace" && len(rest) > 0 && (rest[0] == "status" || rest[0] == "notes" || rest[0] == "links") {
@@ -336,6 +345,45 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return suggestCLIGroupError(args[0], argoCLIGroups())
 }
 
+// isArgoSelfFork reports whether `argo-cli agent fork <args...>` targets the
+// current agent via agentCLI (`agent.fork`) rather than the resource command
+// `POST /api/agents/{id}/fork`. Only flag-only invocations whose flags all
+// belong to agentCLI's flag set route to agentCLI; positional IDs, help flags,
+// unknown flags, and resource-only flags (--mode, --handoff, --hand-off,
+// --data, --file, ...) fall through to argoResource.
+func isArgoSelfFork(args []string) bool {
+	var spec argoCommand
+	found := false
+	for _, cmd := range argoCommands {
+		if cmd.group == "agent" && cmd.action == "fork" {
+			spec = cmd
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	f, _, _, _, _ := argoResourceFlags(spec)
+	pos, err := parseInterleaved(f, args, func(format string, a ...any) error {
+		return usageError(fmt.Errorf(format, a...))
+	})
+	if err != nil || len(pos) > 0 {
+		return false
+	}
+	selfOnly := true
+	f.Visit(func(v *flag.Flag) {
+		switch v.Name {
+		case "prompt", "cli", "readonly", "placement", "json":
+		default:
+			selfOnly = false
+		}
+	})
+	return selfOnly
+}
+
+const argoProjectRemoveRootHelp = "argo-cli project remove-root <id> --path DIR [--plan TOKEN]\nremove-root 不带 --plan 时只输出影响计划；确认后重复同一命令并加 --plan TOKEN 才解除登记，不删除目录或 Git。\n"
+
 func argoGroupHelp(group string, w io.Writer) error {
 	canonical := group
 	switch group {
@@ -370,8 +418,7 @@ func argoGroupHelp(group string, w io.Writer) error {
 		fmt.Fprint(w, argoWorkspaceDetailsHelp)
 	}
 	if canonical == "project" {
-		fmt.Fprintln(w, "argo-cli project remove-root <id> --path DIR [--plan TOKEN]")
-		fmt.Fprintln(w, "remove-root 不带 --plan 时只输出影响计划；确认后重复同一命令并加 --plan TOKEN 才解除登记，不删除目录或 Git。")
+		fmt.Fprint(w, argoProjectRemoveRootHelp)
 	}
 	return nil
 }
@@ -382,8 +429,15 @@ func argoResourceUsage(spec argoCommand, group string, w io.Writer) {
 		id = " <id>"
 	}
 	fmt.Fprintf(w, "argo-cli %s %s%s", group, spec.action, id)
+	fileSearch := spec.group == "files" && spec.action == "search"
+	if fileSearch {
+		fmt.Fprint(w, " (--mode name|content|references --q TEXT | --mode quick)")
+	}
 	f, _, _, _, text := argoResourceFlags(spec)
 	f.VisitAll(func(v *flag.Flag) {
+		if fileSearch && (v.Name == "mode" || v.Name == "q") {
+			return
+		}
 		if text != nil && (v.Name == "text" || v.Name == "file") {
 			return
 		}
@@ -397,6 +451,14 @@ func argoResourceUsage(spec argoCommand, group string, w io.Writer) {
 		fmt.Fprint(w, " (--text TEXT | --file FILE)")
 	}
 	fmt.Fprintln(w)
+	if fileSearch {
+		fmt.Fprintln(w, "name 搜相对路径，content 搜正文。--q 为 1–256 个字符，content 至少 2 个字符。")
+		fmt.Fprintln(w, "references 按完整标识符区分大小写匹配文本，包含声明和注释，不解析符号归属。")
+		fmt.Fprintln(w, "quick 列出文件路径，无需 --q。--path 默认为工作区的第一个根目录。结果受限时请检查 truncated。")
+		fmt.Fprintln(w, "  argo-cli files search --workspace ID --mode references --q ServeHTTP")
+		fmt.Fprintln(w, "  argo-cli files search --workspace ID --mode quick --path src")
+		fmt.Fprintln(w, "  argo-cli api GET '/api/files/search?ws=ID&mode=quick&path=src&refresh=1'  # 跳过缓存")
+	}
 	if spec.group == "session" && spec.action == "resume-check" {
 		fmt.Fprintln(w, "需要 --engine codex|claude。只读预览：不自动启动、不换模型、不保存设置；预览不冻结后续配置。")
 		fmt.Fprintln(w, "仅使用已有快照，不探测 CLI、不启动 shell、不后台刷新；缺快照明确无法确认，当前可运行状态未知。")
@@ -701,6 +763,9 @@ func argoProjectRemoveRoot(args []string, stdout, stderr io.Writer) error {
 	plan := f.String("plan", "", "影响计划 token；为空时只读取计划")
 	pos, err := parseInterleaved(f, args, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, argoProjectRemoveRootHelp)
+		}
 		return err
 	}
 	if len(pos) != 1 || *path == "" {
@@ -849,17 +914,21 @@ func argoInput(data, file string, stdin io.Reader) ([]byte, error) {
 	return []byte(data), nil
 }
 
+func printArgoAPIHelp(stdout io.Writer) {
+	fmt.Fprintln(stdout, "argo-cli api METHOD /api/path [--data JSON | --file FILE] [--json]\n支持的 JSON 接口：")
+	routes := make([]string, 0, len(argocli.JSONRoutes))
+	for _, route := range argocli.JSONRoutes {
+		routes = append(routes, route.Pattern)
+	}
+	sort.Strings(routes)
+	for _, r := range routes {
+		fmt.Fprintln(stdout, " ", r)
+	}
+}
+
 func argoAPI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, "argo-cli api METHOD /api/path [--data JSON | --file FILE] [--json]\n支持的 JSON 接口：")
-		routes := make([]string, 0, len(argocli.JSONRoutes))
-		for _, route := range argocli.JSONRoutes {
-			routes = append(routes, route.Pattern)
-		}
-		sort.Strings(routes)
-		for _, r := range routes {
-			fmt.Fprintln(stdout, " ", r)
-		}
+		printArgoAPIHelp(stdout)
 		return nil
 	}
 	f := flag.NewFlagSet("argo-cli api", flag.ContinueOnError)
@@ -869,6 +938,9 @@ func argoAPI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	f.Bool("json", true, "JSON")
 	pos, err := parseInterleaved(f, args, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printArgoAPIHelp(stdout)
+		}
 		return err
 	}
 	if len(pos) != 2 {
@@ -897,7 +969,7 @@ type argoSetting struct{ path, fields string }
 var argoSettingsMap = map[string]argoSetting{
 	"ld":           {"/api/agents/lead-prompt", "text（用 --text 或 --file）；revision 可选，默认读取当前版本；新启动的 LD 生效"},
 	"roles":        {"/api/roles", `{"roles":[{"name":"coder","cli":"Codex","desc":"实现","autonomy":"full"}]}`},
-	"limits":       {"/api/tasks/limits", `{"limit":10,"limits":{"codex":4},"maxLoad":0.75,"maxCPU":0.75,"maxMem":0.5}；未提供的顶层字段保留；limits 为完整每 CLI 表`},
+	"limits":       {"/api/tasks/limits", `{"limit":10,"limits":{"codex":4},"maxLoad":0.75,"maxCPU":0.75,"maxMem":0.5,"upstream":true,"upstreamErrors":5,"upstreamSessions":3,"upstreamHold":"10m"}；未提供的顶层字段保留；limits 为完整每 CLI 表`},
 	"capacity":     {"/api/tasks/capacity", `{"keepFull":["codex"],"fillText":"{cli} 运行 {running}/{limit}，空 {free} 个，按任务清单继续派"}`},
 	"continue":     {"/api/agents/continue/settings", `{"plan":true,"planLimit":3,"errors":true}`},
 	"automation":   {"/api/automation/settings", `{"crossReview":true,"failureFeedback":true,"reviewHandoff":true,"toolMemoryLimit":"4G"}`},
@@ -935,7 +1007,11 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 	}
 	f := flag.NewFlagSet("argo-cli settings "+action+" "+key, flag.ContinueOnError)
 	f.SetOutput(stderr)
-	data := f.String("data", "", "JSON 或 @文件")
+	dataHelp := "JSON 或 @文件"
+	if action == "set" && key == "limits" {
+		dataHelp += "。" + st.fields
+	}
+	data := f.String("data", "", dataHelp)
 	file := f.String("file", "", "JSON 文件；ld 为原始提示词")
 	text := f.String("text", "", "LD 提示词")
 	revision := f.String("revision", "", "已读取的 LD revision")
@@ -962,9 +1038,6 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		}
 		getPath += "?repo=" + url.QueryEscape(*repo)
 	}
-	if key == "limits" {
-		getPath = "/api/tasks/capacity"
-	}
 	if key == "device-tools" {
 		getPath = "/api/device-tools"
 	}
@@ -972,16 +1045,16 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if visited["data"] || visited["file"] || visited["text"] || visited["revision"] {
 			return usageError(fmt.Errorf("settings get 不接受修改参数"))
 		}
+		if key == "limits" {
+			limits, err := argoReadLimits()
+			if err != nil {
+				return err
+			}
+			return uiPrintJSON(stdout, limits)
+		}
 		res, err := argoRequest("GET", getPath, nil)
 		if err != nil {
 			return err
-		}
-		if key == "limits" {
-			var c providers.TaskCapacity
-			if err := json.Unmarshal(res, &c); err != nil {
-				return err
-			}
-			return uiPrintJSON(stdout, argoLimits(c))
 		}
 		return argoPrint(stdout, res)
 	}
@@ -1052,29 +1125,13 @@ func argoSettings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal(raw, &body); err != nil || body == nil || len(body) == 0 {
-			return usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
-		}
 		if key == "limits" {
-			raw, err := argoRequest("GET", getPath, nil)
+			body, err = argoLimitsUpdate(raw)
 			if err != nil {
 				return err
 			}
-			var c providers.TaskCapacity
-			if err = json.Unmarshal(raw, &c); err != nil {
-				return err
-			}
-			base := argoLimits(c)
-			nextRaw, _ := json.Marshal(base)
-			var next map[string]any
-			_ = json.Unmarshal(nextRaw, &next)
-			for k, v := range body {
-				if k != "limit" && k != "limits" && k != "maxLoad" && k != "maxCPU" && k != "maxMem" {
-					return usageError(fmt.Errorf("未知 limits 字段 %s", k))
-				}
-				next[k] = v
-			}
-			body = map[string]any{"base": base, "next": next}
+		} else if err = json.Unmarshal(raw, &body); err != nil || body == nil || len(body) == 0 {
+			return usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
 		}
 		if repo != nil {
 			if value, exists := body["repo"]; exists && value != *repo {
@@ -1121,10 +1178,51 @@ func argoLeadRevision(revision string, supplied bool) (string, error) {
 	}
 	return *state.Revision, nil
 }
-func argoLimits(c providers.TaskCapacity) providers.LimitsEdit {
-	v := providers.LimitsEdit{Limit: c.Total, MaxLoad: c.MaxLoad, MaxCPU: c.MaxCPU, MaxMem: c.MaxMem, Limits: map[string]int{}}
+
+func argoReadLimits() (providers.LimitsEdit, error) {
+	raw, err := argoRequest("GET", "/api/tasks/capacity", nil)
+	if err != nil {
+		return providers.LimitsEdit{}, err
+	}
+	var c providers.TaskCapacity
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return providers.LimitsEdit{}, err
+	}
+	v := providers.LimitsEdit{
+		Limit: c.Total, Limits: make(map[string]int, len(c.Rows)),
+		MaxLoad: c.MaxLoad, MaxCPU: c.MaxCPU, MaxMem: c.MaxMem,
+		Upstream: c.Upstream, UpstreamErrors: c.UpstreamErrors,
+		UpstreamSessions: c.UpstreamSessions, UpstreamHold: c.UpstreamHold,
+	}
 	for _, row := range c.Rows {
 		v.Limits[row.Key] = row.Limit
 	}
-	return v
+	return v, nil
+}
+
+func argoLimitsUpdate(raw []byte) (map[string]any, error) {
+	var changes map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &changes); err != nil || len(changes) == 0 {
+		return nil, usageError(fmt.Errorf("settings set 需要非空 JSON 对象"))
+	}
+	base, err := argoReadLimits()
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(base)
+	if err != nil {
+		return nil, err
+	}
+	// Replace supplied fields as whole JSON values, preserving integer precision.
+	var next map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &next); err != nil {
+		return nil, err
+	}
+	for k, value := range changes {
+		if _, ok := next[k]; !ok {
+			return nil, usageError(fmt.Errorf("未知 limits 字段 %s", k))
+		}
+		next[k] = value
+	}
+	return map[string]any{"base": base, "next": next}, nil
 }

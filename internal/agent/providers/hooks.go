@@ -23,6 +23,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/mcpconfig"
+	"loom/internal/paths"
 	"loom/internal/phone"
 	"loom/internal/uimcp"
 )
@@ -130,6 +131,8 @@ type HookEvent struct {
 	Preview bool     `json:"preview,omitempty"`
 	// OptionNotes: the description under each option (FT76-02).
 	OptionNotes []string `json:"option_notes,omitempty"`
+	// OptionPreviews: the multi-line preview for each option.
+	OptionPreviews []string `json:"option_previews,omitempty"`
 	// Items: every question of a request that asks several (FT76-04).
 	Items     []model.AskItem `json:"items,omitempty"`
 	Questions int             `json:"questions,omitempty"`
@@ -350,7 +353,7 @@ func writeClaudeObserverPlugin(runID, executable string) (string, error) {
 	for _, name := range observedHooks {
 		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}
 	}
-	b, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
+	b, err := json.Marshal(map[string]any{"hooks": hooks})
 	if err != nil {
 		return "", err
 	}
@@ -745,20 +748,27 @@ func hookPermissionWire(name string, raw claudeRawJSON, cwd string) (string, str
 }
 
 func ReceiveHook(input io.Reader) error {
-	id := os.Getenv("LOOM_RUN_ID")
+	_, err := ReceiveHookForRun(os.Getenv("LOOM_RUN_ID"), os.Getenv("LOOM_LAUNCH_ID"), input)
+	return err
+}
+
+// ReceiveHookForRun records a native hook payload for run id when launchID
+// matches the run's current launch. accepted is false with err == nil when a
+// stale launch event is silently dropped.
+func ReceiveHookForRun(id, launchID string, input io.Reader) (bool, error) {
 	if id == "" {
-		return errors.New("LOOM_RUN_ID is missing")
+		return false, errors.New("LOOM_RUN_ID is missing")
 	}
 	m, err := store.Manifest(id)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if m.LaunchID != "" && os.Getenv("LOOM_LAUNCH_ID") != m.LaunchID {
-		return nil // a late event of an earlier launch: dropped, not an error the CLI shows
+	if m.LaunchID != "" && launchID != m.LaunchID {
+		return false, nil // a late event of an earlier launch: dropped, not an error the CLI shows
 	}
 	dir, err := store.Dir(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// PostToolUse carries the tool's whole response (a large file or command
 	// output), and it is registered for every tool so Loom can close the call
@@ -766,10 +776,10 @@ func ReceiveHook(input io.Reader) error {
 	const maxHookInput = 16 << 20
 	b, err := io.ReadAll(io.LimitReader(input, maxHookInput+1))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(b) > maxHookInput {
-		return errors.New("hook payload exceeds 16 MiB")
+		return false, errors.New("hook payload exceeds 16 MiB")
 	}
 	var w hookInputWire
 	if err := json.Unmarshal(b, &w); err != nil {
@@ -777,13 +787,19 @@ func ReceiveHook(input io.Reader) error {
 		if errors.As(err, &te) {
 			var raw object
 			if err := json.Unmarshal(b, &raw); err != nil {
-				return fmt.Errorf("invalid native hook JSON: %w", err)
+				return false, fmt.Errorf("invalid native hook JSON: %w", err)
 			}
-			return store.WithRunLock(id, func() error { return recordHook(m, dir, raw) })
+			if err := store.WithRunLock(id, func() error { return recordHook(m, dir, raw) }); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
-		return fmt.Errorf("invalid native hook JSON: %w", err)
+		return false, fmt.Errorf("invalid native hook JSON: %w", err)
 	}
-	return store.WithRunLock(id, func() error { return recordHookWire(m, dir, &w) })
+	if err := store.WithRunLock(id, func() error { return recordHookWire(m, dir, &w) }); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
@@ -912,7 +928,11 @@ func recordHookWire(m model.Manifest, dir string, w *hookInputWire) error {
 		}
 		if e.Tool == "AskUserQuestion" {
 			if ask := claudeAsk(decodeHookObject(w.ToolInput), e.Received); ask != nil {
-				e.Message, e.Options, e.OptionNotes, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, ask.Multi, ask.Preview, ask.Questions
+				previews := ask.OptionPreviews
+				if len(ask.Items) > 0 {
+					previews = nil
+				}
+				e.Message, e.Options, e.OptionNotes, e.OptionPreviews, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, previews, ask.Multi, ask.Preview, ask.Questions
 				e.Items = ask.Items
 			}
 		}
@@ -1004,7 +1024,11 @@ func recordHook(m model.Manifest, dir string, raw object) error {
 		}
 		if e.Tool == "AskUserQuestion" {
 			if ask := claudeAsk(obj(raw["tool_input"]), e.Received); ask != nil {
-				e.Message, e.Options, e.OptionNotes, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, ask.Multi, ask.Preview, ask.Questions
+				previews := ask.OptionPreviews
+				if len(ask.Items) > 0 {
+					previews = nil
+				}
+				e.Message, e.Options, e.OptionNotes, e.OptionPreviews, e.Multi, e.Preview, e.Questions = model.Clip(model.OneLine(ask.Text), 300), ask.Options, ask.OptionNotes, previews, ask.Multi, ask.Preview, ask.Questions
 				e.Items = ask.Items
 			}
 		}
@@ -1102,8 +1126,8 @@ func codexRoot(path, id string) bool {
 	// SessionStart may arrive before the first transcript record is flushed.
 	// A child has parent metadata when its record is available. The first root
 	// hook owns binding.json via O_EXCL; descendants cannot replace it.
-	p, err := readCodexMeta(path)
-	return err == nil && str(p["id"]) == id && str(p["parent_thread_id"]) == "" && str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id")) == ""
+	meta, ok := readCodexRoot(path)
+	return ok && meta.ID == id
 }
 
 // hookActiveMarker is an in-memory compacted replay event representing a folded
@@ -1423,6 +1447,15 @@ func (h *hookLog) appendEvent(e HookEvent) {
 	h.appendCompact(e)
 }
 
+func (h *hookLog) hasTailWorkerPerm() bool {
+	for _, ev := range h.tail {
+		if ev.Event == "Notification" && ev.NotificationType == "worker_permission_prompt" {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *hookLog) appendCompact(e HookEvent) {
 	k := e.AgentID
 	ready := k == "" || h.sealedSubagents[k] || (h.fold[k] != nil && h.fold[k].subagentStarted)
@@ -1490,7 +1523,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		}
 
 	case "UserPromptSubmit":
-		if ready {
+		if ready && (k == "" || !h.hasTailWorkerPerm()) {
 			f := h.agentFold(k)
 			out := h.tail[:0]
 			for i := 0; i < len(h.tail); i++ {
@@ -1594,7 +1627,7 @@ func (h *hookLog) appendCompact(e HookEvent) {
 		}
 
 	case "Stop", "SubagentStop":
-		if ready {
+		if ready && (k == "" || !h.hasTailWorkerPerm()) {
 			lastActIdx := -1
 			hasFailureAfterAct := false
 			for i := 0; i < len(h.tail); i++ {
@@ -1760,11 +1793,21 @@ func (h *hookLog) readRotated(path string, visit func([]byte) error) {
 	}
 }
 
+const (
+	// workerPermPreToolWindow and workerPermMaxPreTools bound how long a
+	// worker_permission_prompt (which carries no worker tool_use_id) stays exempt
+	// from subsequent lead PreToolUse events so a dismissed worker prompt cannot
+	// remain stuck across later tool/turn transitions.
+	workerPermPreToolWindow = 30 * time.Second
+	workerPermMaxPreTools   = 2
+)
+
 type hookAsk struct {
-	ask        *model.Ask
-	tool       string
-	callID     string
-	workerPerm bool
+	ask             *model.Ask
+	tool            string
+	callID          string
+	workerPerm      bool
+	workerPermSkips int
 }
 
 // readHooks applies the run's hook events to s; log keeps them between polls
@@ -1922,6 +1965,27 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 		}
 	}
 
+	clearSubagentHookAsksBefore := func(m map[string][]hookAsk, at time.Time) {
+		for k := range m {
+			if k == "" {
+				continue
+			}
+			if sub := lookupAgent(k); sub != nil && sub.OwnsRunner() {
+				continue
+			}
+			clearHookAsksBefore(m, k, at)
+		}
+	}
+	hasActiveNonRunnerSubagent := func() bool {
+		for i := 1; i < len(s.Agents); i++ {
+			a := &s.Agents[i]
+			if !a.OwnsRunner() && a.Status == model.Active {
+				return true
+			}
+		}
+		return false
+	}
+
 	replayTail := func(events []HookEvent) {
 		for _, e := range events {
 			root := &s.Agents[0]
@@ -1937,6 +2001,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "UserPromptSubmit":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				if target == nil {
 					continue
 				}
@@ -1945,7 +2013,7 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				target.SettleTools(e.Received) // a new prompt: the previous turn's calls are over
 			case "PreToolUse":
 				// Clear older hook-originated asks/perms only; preserve active parallel
-				// sibling calls confirmed still open in the transcript and worker_permission_prompt.
+				// sibling calls confirmed still open in the transcript and bounded worker_permission_prompt.
 				clearHookAsksForPreToolUse(asks, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
 				clearHookAsksForPreToolUse(perms, e.AgentID, e.ToolUseID, e.Received, openCalls[e.AgentID])
 				if target == nil {
@@ -1962,8 +2030,12 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 						Expect: time.Duration(e.Expect) * time.Second, Sleep: time.Duration(e.Sleep) * time.Second})
 				}
 				if e.Tool == "AskUserQuestion" && e.Message != "" && target.Ask == nil {
+					previews := e.OptionPreviews
+					if len(previews) == 0 && len(e.Items) > 0 {
+						previews = e.Items[0].OptionPreviews
+					}
 					upsertHookAsk(asks, e.AgentID, hookAsk{
-						ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
+						ask:    &model.Ask{ID: e.ToolUseID, Kind: "question", Text: e.Message, Options: e.Options, OptionNotes: e.OptionNotes, OptionPreviews: previews, Multi: e.Multi, Preview: e.Preview, Questions: e.Questions, Items: e.Items, At: e.Received},
 						tool:   e.Tool,
 						callID: e.ToolUseID,
 					})
@@ -1981,6 +2053,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "SessionStart":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" && sessionStartSources[e.Source] {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				clearSyncAsk(target, e.Received)
 				if target != nil && clearsCompactingSessionStart(e.Source) {
 					target.Compacting = false
@@ -2040,9 +2116,17 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 				}
 				clearHookAsksForTool(asks, e.AgentID, e.Tool, e.ToolUseID, e.Received)
 				clearHookAsksForTool(perms, e.AgentID, e.Tool, e.ToolUseID, e.Received)
+				if e.AgentID == "" && (e.Tool == "Agent" || e.Tool == "Task") && !hasOpenSubagentTool(target) {
+					clearWorkerPermBefore(asks, "", e.Received)
+					clearWorkerPermBefore(perms, "", e.Received)
+				}
 			case "Stop":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				// A new turn passes through 运行中 (prompt or tool), so a failure
 				// still current is this turn's: Stop must not hide it.
 				if target != nil {
@@ -2056,6 +2140,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 			case "StopFailure":
 				clearHookAsksBefore(asks, e.AgentID, e.Received)
 				clearHookAsksBefore(perms, e.AgentID, e.Received)
+				if e.AgentID == "" {
+					clearSubagentHookAsksBefore(asks, e.Received)
+					clearSubagentHookAsksBefore(perms, e.Received)
+				}
 				// The turn ended on an API error. Only model-service kinds that
 				// may clear up on their own are 「上游出错」 and eligible for
 				// automatic continuation; authentication, billing and request
@@ -2133,7 +2221,13 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 						// A permission notification follows its PermissionRequest
 						// seconds later without saying what it is for; it only opens a
 						// request no hook described (older Claude Code).
-						callID, tool := matchOpenCall(target, "")
+						// worker_permission_prompt belongs to a subagent tool call, not
+						// the lead's own open Agent/Task call, so never bind it to the
+						// lead's long-lived open call.
+						callID, tool := "", ""
+						if !workerPerm {
+							callID, tool = matchOpenCall(target, "")
+						}
 						if e.ToolUseID != "" {
 							callID = e.ToolUseID
 						}
@@ -2225,6 +2319,10 @@ func readHooksWith(m model.Manifest, s *model.Snapshot, hl *hookLog, openCalls m
 					// A member's turn stop; a parent's completed tool result
 					// confirms completion of its assignment.
 					model.SetAgentStatus(a, model.Done, e.Received)
+					if !hasActiveNonRunnerSubagent() {
+						clearWorkerPermBefore(asks, "", e.Received)
+						clearWorkerPermBefore(perms, "", e.Received)
+					}
 				}
 			}
 		}
@@ -2350,7 +2448,12 @@ func clearHookAsksForPreToolUse(m map[string][]hookAsk, key, toolUseID string, a
 	}
 	out := list[:0]
 	for _, p := range list {
-		if p.ask.At.After(at) || p.workerPerm || (p.callID != "" && p.callID != toolUseID && open[p.callID]) {
+		if p.ask.At.After(at) || (p.callID != "" && p.callID != toolUseID && open[p.callID]) {
+			out = append(out, p)
+			continue
+		}
+		if p.workerPerm && p.workerPermSkips < workerPermMaxPreTools && at.Sub(p.ask.At) <= workerPermPreToolWindow {
+			p.workerPermSkips++
 			out = append(out, p)
 		}
 	}
@@ -2359,6 +2462,37 @@ func clearHookAsksForPreToolUse(m map[string][]hookAsk, key, toolUseID string, a
 	} else {
 		m[key] = out
 	}
+}
+
+func clearWorkerPermBefore(m map[string][]hookAsk, key string, at time.Time) {
+	list := m[key]
+	if len(list) == 0 {
+		return
+	}
+	out := list[:0]
+	for _, p := range list {
+		if p.workerPerm && !p.ask.At.After(at) {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = out
+	}
+}
+
+func hasOpenSubagentTool(a *model.Agent) bool {
+	if a == nil {
+		return false
+	}
+	for _, tc := range a.Open {
+		if tc.Name == "Agent" || tc.Name == "Task" {
+			return true
+		}
+	}
+	return false
 }
 
 func clearHookAsksForTool(m map[string][]hookAsk, key, tool, callID string, at time.Time) {
@@ -2544,6 +2678,8 @@ func taskByID(s *model.Snapshot, id string) *model.Task {
 	return nil
 }
 
+const maxBindingBytes = 1 << 20
+
 type cachedBinding struct {
 	stamp   string
 	binding Binding
@@ -2554,22 +2690,23 @@ var explicitBindingCache = struct {
 	byPath map[string]cachedBinding
 }{byPath: map[string]cachedBinding{}}
 
-func bindingReadCached(run string) (Binding, error) {
+// ReadBinding reads the observed binding, reusing an unchanged record. Unlike
+// BindExplicit it distinguishes a missing file from an unreadable one.
+func ReadBinding(run string) (Binding, error) {
 	dir, err := store.Dir(run)
 	if err != nil {
 		return Binding{}, err
 	}
 	path := filepath.Join(dir, "binding.json")
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	if statErr != nil || !info.Mode().IsRegular() {
 		explicitBindingCache.Lock()
 		delete(explicitBindingCache.byPath, path)
 		explicitBindingCache.Unlock()
-		if errors.Is(statErr, os.ErrNotExist) {
+		if statErr != nil {
 			return Binding{}, statErr
 		}
-		var observed Binding
-		return observed, store.Read(run, "binding.json", &observed)
+		return Binding{}, paths.ErrNotRegular
 	}
 	stamp := taskFileStamp(info)
 	explicitBindingCache.Lock()
@@ -2581,24 +2718,28 @@ func bindingReadCached(run string) (Binding, error) {
 	explicitBindingCache.Unlock()
 
 	var observed Binding
-	err = store.Read(run, "binding.json", &observed)
-	explicitBindingCache.Lock()
-	if err == nil {
+	_, err = store.ReadLimited(run, "binding.json", &observed, maxBindingBytes)
+	if err != nil {
+		explicitBindingCache.Lock()
+		delete(explicitBindingCache.byPath, path)
+		explicitBindingCache.Unlock()
+		return observed, err
+	}
+	if after, afterErr := os.Lstat(path); afterErr == nil && after.Mode().IsRegular() && taskFileStamp(after) == stamp {
+		explicitBindingCache.Lock()
 		if len(explicitBindingCache.byPath) >= 32768 {
 			clear(explicitBindingCache.byPath)
 		}
 		explicitBindingCache.byPath[path] = cachedBinding{stamp: stamp, binding: observed}
-	} else {
-		delete(explicitBindingCache.byPath, path)
+		explicitBindingCache.Unlock()
 	}
-	explicitBindingCache.Unlock()
-	return observed, err
+	return observed, nil
 }
 
 func bindingReadForTeam(id, name string, value any) error {
 	if name == "binding.json" {
 		if dst, ok := value.(*Binding); ok {
-			b, err := bindingReadCached(id)
+			b, err := ReadBinding(id)
 			if err != nil {
 				return err
 			}
@@ -2613,10 +2754,14 @@ func bindingReadForTeam(id, name string, value any) error {
 // binding wins over the launch manifest: it moves with /clear, /resume and
 // /new, while the manifest keeps the session the run started with.
 func BindExplicit(m model.Manifest) Binding {
-	fallback := Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
-	observed, err := bindingReadCached(m.ID)
-	if err != nil || observed.SessionID == "" {
-		return fallback
+	b, err := ReadBinding(m.ID)
+	if err == nil && b.SessionID != "" {
+		return b
 	}
-	return observed
+	// A path-only Codex binding can already be on another thread. Reusing
+	// the launch ID here would fence the wrong session on /clear.
+	if err == nil && m.Profile.Engine == "codex" && b.Transcript != "" {
+		return CodexRootBinding(codexHome(m), "", b)
+	}
+	return Binding{SessionID: m.RootSessionID, Transcript: m.Transcript}
 }

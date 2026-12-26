@@ -9,7 +9,6 @@
 // a log or text file, 「重新读取」 (the tail again; no follow, no polling).
 import { h, bus, basename } from './util.js';
 import { modal, toast, toastError } from './ui.js';
-import { hasCap, CAP } from './caps.js';
 import { inNativeShell } from './bridge.js';
 import { copyText } from './clipboard.js';
 import { downloadFile } from './path-menu.js';
@@ -31,7 +30,7 @@ const LOG_BYTES = 1 << 20;
 function fileActions(file, first = []) {
   return [
     ...first,
-    hasCap(CAP.editor) && { label: '在 VS Code 中打开', icon: 'code', onClick: (ctl) => { ctl.close(null); bus.emit('open-path', file); } },
+    { label: '在文件标签中打开', icon: 'code', onClick: (ctl) => { ctl.close(null); bus.emit('open-path', file); } },
     { label: inNativeShell() ? '下载到 Mac' : '下载', icon: 'file', title: inNativeShell() ? '存进 Mac 的「下载」并在 Finder 里选中' : '用浏览器下载这个文件', onClick: () => downloadFile(file) },
     { label: '复制路径', icon: 'copy', title: file.path, onClick: () => copyText(file.path, '已复制路径') },
   ].filter(Boolean);
@@ -40,6 +39,7 @@ function fileActions(file, first = []) {
 const size = (n) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`);
 
 export async function openDataPreview(file) {
+  if (/\.ipynb$/i.test(file.path)) { bus.emit('open-path', file); return; }
   if (/\.json$/i.test(file.path)) return openJSON(file);
   if (/\.(jsonl|ndjson)$/i.test(file.path)) return openRecords(file);
   const table = /\.(csv|tsv)$/i.test(file.path);
@@ -56,19 +56,34 @@ export async function openDataPreview(file) {
   const subEl = h('span', tail.sub);
   const view = textView(tail.text, { partial: tail.partial });
   let reading = false;
-  const reread = { label: '重新读取', icon: 'refresh', title: '再读一次文件末尾（过滤条件不变，滚到最后）', onClick: async (ctl, btn) => {
-    if (reading) return;
+  let closed = false;
+  let ac = null;
+  const reread = { label: '重新读取', icon: 'refresh', title: '再读一次文件末尾（过滤条件不变，滚到最后）', onClick: async (_ctl, btn) => {
+    if (reading || closed) return;
+    const req = ac = new AbortController();
     reading = true; btn.disabled = true;
     try {
-      const again = await readRange(file, -LOG_BYTES);
+      const again = await readRange(file, -LOG_BYTES, { signal: req.signal });
+      if (closed || req.signal.aborted) return;
       if (again.binary) throw new Error('这个文件不是文本');
       tail = logTail(again);
       view.setText(tail.text, { partial: tail.partial });
       subEl.textContent = `${tail.sub} · 读取于 ${startClock(new Date().toISOString())}`;
-    } catch (e) { toastError('重新读取失败：', e); }
-    finally { reading = false; btn.disabled = false; }
+    } catch (e) {
+      if (!closed && !req.signal.aborted) toastError('重新读取失败：', e);
+    }
+    finally {
+      if (ac === req) ac = null;
+      reading = false; btn.disabled = false;
+    }
   } };
-  await openViewer({ title: basename(file.path), sub: subEl, view, actions: fileActions(file, [reread]) });
+  await openViewer({
+    title: basename(file.path),
+    sub: subEl,
+    view,
+    actions: fileActions(file, [reread]),
+    onDispose: () => { closed = true; ac?.abort(); },
+  });
 }
 
 // The last LOG_LINES whole lines of a tail read, and how to describe them.

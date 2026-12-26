@@ -40,7 +40,7 @@ func Grep(ctx context.Context, repo, ref, q string) (GrepResult, error) {
 	args := []string{"grep", "-I", "-n", "-z", "--fixed-strings", "-i", "--max-count", strconv.Itoa(GrepPerFile), "-e", q}
 	prefix := ""
 	if ref != "" {
-		sha, err := commitOf(ctx, repo, ref)
+		sha, err := commitOfBranchOrRef(ctx, repo, ref)
 		if err != nil {
 			return res, err
 		}

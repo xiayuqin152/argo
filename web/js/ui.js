@@ -19,13 +19,19 @@ export const dialogOpen = () => stack.length > 0;
 // Modal-like surfaces (including the palette) share ordering, cancellation
 // and shortcut ownership with modal(), while keeping their own local keys.
 export function registerDialog(dialog) {
+  if (typeof closeMenu === 'function' && typeof menuOpen === 'function' && menuOpen()) closeMenu('replace');
   stack.push(dialog);
+  if (typeof bus !== 'undefined') bus?.emit?.('overlay-open');
   return {
     isTop: () => stack[stack.length - 1] === dialog,
-    remove: () => stack.splice(stack.indexOf(dialog), 1),
+    remove: () => { const i = stack.indexOf(dialog); if (i >= 0) stack.splice(i, 1); },
   };
 }
 export function consumeDialogShortcut(id, event) {
+  if (menuOpen()) {
+    if (id === 'closeTab') closeMenu('escape');
+    return true;
+  }
   const top = stack[stack.length - 1];
   if (!top) return false;
   top.onShortcut?.(id, event);
@@ -69,8 +75,10 @@ const bgJobs = new Set();
 export const backgroundJobs = () => [...bgJobs];
 export function modal({ title, body, buttons = [], center = false, init, labelId, draftKey, onLate, onDispose, navigationIntent = null, focusScope, canRestoreFocus } = {}) {
   return new Promise((resolve) => {
-    const prev = document.activeElement;
-    const prevTarget = captureFocusTarget(prev);
+    const menuCarried = typeof menuOpen === 'function' && menuOpen() && menuEl?.contains?.(document.activeElement) ? menuEl._origin : null;
+    if (typeof closeMenu === 'function' && typeof menuOpen === 'function' && menuOpen()) closeMenu('replace');
+    const prev = menuCarried ? menuCarried.prev : document.activeElement;
+    const prevTarget = menuCarried ? menuCarried.prevTarget : captureFocusTarget(prev);
     const tid = labelId || 'dlg-' + Math.random().toString(36).slice(2);
     const foot = h('footer');
     const closeBtn = h('button.icon-btn.dlg-close', { type: 'button', 'aria-label': '关闭', title: '关闭 (Esc)', onclick: () => request('close') }, icon('x'));
@@ -87,9 +95,15 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     // close(v, {restoreFocus: false}): the caller moves the keyboard itself
     // (FT58-03: a picked directory's terminal), so it does not go back to the opener.
     const ctl = { close: (v, { restoreFocus: back = true } = {}) => { if (pending) handedOff = true; if (!back) keepFocus = true; done(v); dispose(v); }, box, navigationIntent, get background() { return background && !shown; } };
-    let shown = false, settled = false, background = false, asking = false, handedOff = false, disposed = false;
+    const originHost = typeof activeHostID === 'function' ? activeHostID() : 'self';
+    let shown = false, settled = false, background = false, asking = false, handedOff = false, disposed = false, originRemoved = false;
     let pending = 0, busyTimer = 0, restored = false, keepFocus = false, job = null;
     let fields = null; // trackFields(body), from after init: its fills are the baseline
+    const offRemoved = typeof bus?.on === 'function' ? bus.on('hosts-removed', (ids = []) => {
+      if (!Array.isArray(ids) || !ids.includes(originHost)) return;
+      originRemoved = true;
+      if (!shown && !pending) dispose(null);
+    }) : null;
     for (const b of buttons) {
       foot.append(h('button.btn' + (b.primary ? '.primary' : '') + (b.danger ? '.danger' : ''), {
         type: 'button', onclick: () => press(b),
@@ -106,6 +120,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
       catch (e) { if (background && !shown) failed(e?.message); throw e; }
       finally { submitting(-1); }
       if (handedOff) { handedOff = false; return; }
+      if (originRemoved && !shown) { dispose(null); return; }
       if (shown) { if (r !== false) done(r === undefined ? b.value : r); return; }
       if (!background) return; // another button's result closed it meanwhile
       if (r === false) failed();
@@ -129,6 +144,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     function dispose(v) {
       if (disposed) return;
       disposed = true;
+      offRemoved?.();
       onDispose?.(v);
     }
     function finish(v, late = false) {
@@ -142,10 +158,25 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
     // open for a reason it shows itself (an error, a choice to make, or a
     // keep-open action's new state). Say so and offer it back as it was.
     function failed(msg) {
-      if (disposed) return;
+      if (disposed || originRemoved) { dispose(null); return; }
       const why = msg || $$('.error-text, [role=alert]', box).map((x) => (x.querySelector('.err-summary') || x).textContent.trim()).filter(Boolean).join('；');
+      const curHost = typeof activeHostID === 'function' ? activeHostID() : originHost;
+      if (curHost !== originHost) {
+        dispose(null);
+        if (why) toast(`「${titleText()}」没有完成：${why}`, 'err');
+        else toast(`「${titleText()}」已在后台处理完，请切回原主机重新操作`, 'warn');
+        return;
+      }
       if (draftKey && why) keepDraft(draftKey, fields?.changes() || []);
-      const reopen = { label: '打开', run: () => { if (shown || disposed) return; show(); ($$('[aria-invalid="true"], input, select, textarea', box)[0] || closeBtn).focus(); } };
+      const reopen = { label: '打开', run: () => {
+        if (shown || disposed || originRemoved) return;
+        if ((typeof activeHostID === 'function' ? activeHostID() : originHost) !== originHost) {
+          toast('请先切回打开该窗口的主机再重新打开', 'warn');
+          return;
+        }
+        show();
+        ($$('[aria-invalid="true"], input, select, textarea', box)[0] || closeBtn).focus();
+      } };
       if (why) toast(`「${titleText()}」没有完成：${why}`, 'err', { action: reopen });
       else toast(`「${titleText()}」已在后台处理完`, '', { action: reopen });
     }
@@ -207,6 +238,7 @@ export function modal({ title, body, buttons = [], center = false, init, labelId
       // menu own Escape/arrows/Tab before the dialog handles its own keys.
       if (menuOpen()) return;
       if (e.key === 'Escape') {
+        if (!pending && box.contains(e.target) && e.target?.dataset?.localEscape) return;
         e.preventDefault(); e.stopPropagation();
         if (pending) shake(); else request('close');
         return;
@@ -296,7 +328,10 @@ export function promptDialog(title, { value = '', placeholder = '', label = '', 
 // ---------- context menu ----------
 let menuEl = null;
 const NO_RESTORE_MENU_REASONS = new Set(['blur', 'outside', 'replace', 'programmatic']);
-export const menuOpen = () => !!menuEl;
+export const menuOpen = () => {
+  if (menuEl && menuEl.isConnected === false) menuEl = null;
+  return !!menuEl;
+};
 export function closeMenu(reason = 'programmatic') { if (menuEl) { const m = menuEl; menuEl = null; m._cleanup?.(); m._restore?.(reason); m.remove(); } }
 // items: [{label, id, icon, logo, key, sub, warn, mark, onClick, disabled, danger, checked, keep} | '-' | {header}]
 // `warn` paints `sub` in the warning color (FT21-01); `mark` is a node after
@@ -384,7 +419,30 @@ function fillMenuItem(node, it) {
   return true;
 }
 
+function menuChoices({ label, options, value, onSelect }) {
+  const group = h('div.menu-choices', { role: 'group', 'aria-label': label }, h('span', label));
+  const buttons = options.map(([key, text, title]) => {
+    const button = h('button', { type: 'button', role: 'menuitemradio', tabindex: '-1', title,
+      'aria-checked': String(key === value), 'aria-label': label + ' ' + text, onclick: () => {
+        if (button.getAttribute('aria-checked') === 'true') return;
+        for (const other of buttons) other.setAttribute('aria-checked', String(other === button));
+        onSelect(key);
+      } }, text);
+    return button;
+  });
+  group.append(...buttons);
+  group.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const direction = e.key === 'ArrowLeft' ? -1 : 1;
+    buttons[(buttons.indexOf(e.target) + direction + buttons.length) % buttons.length].focus();
+  });
+  return group;
+}
+
 function makeMenuItem(it) {
+  if (it.options) return menuChoices(it);
   if (it === '-') return h('hr', { role: 'separator' });
   if (it.header) { const n = h('div'); fillMenuItem(n, it); return n; }
   const b = h('button', { type: 'button', tabindex: '-1' });
@@ -395,6 +453,7 @@ function makeMenuItem(it) {
 export function contextMenu(x, y, items, { wide = false, anchor = null, label = '菜单', focusIndex = 0 } = {}) {
   const carried = menuEl?.contains(document.activeElement) ? menuEl._origin : null;
   closeMenu('replace');
+  if (typeof bus !== 'undefined') bus?.emit?.('overlay-open');
   const prev = carried ? carried.prev : document.activeElement;
   const prevTarget = carried ? carried.prevTarget : captureFocusTarget(prev);
   const el = h('div.menu' + (wide ? '.wide' : ''), { 'data-native-overlay': true, role: 'menu', 'aria-label': label });
@@ -468,9 +527,10 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   el.addEventListener('mousedown', (e) => {
     if (!e.target?.closest?.('[role^="menuitem"]:not([aria-disabled])')) e.preventDefault();
   });
-  const firstItem = enabledButtons()[Math.min(focusIndex, enabledButtons().length - 1)];
+  const enabled = enabledButtons();
+  const firstItem = enabled[Math.min(focusIndex, enabled.length - 1)];
   // A text-only menu (status-bar details) takes the focus itself, so Esc closes it and returns the keyboard.
-  if (firstItem) firstItem.focus();
+  if (firstItem) (firstItem.closest?.('.menu-choices')?.querySelector('[aria-checked="true"]') || firstItem).focus();
   else el.focus();
   const onMenuKeyDown = (e) => {
     if (menuEl !== el || !el.isConnected || e.isComposing) return;
@@ -514,11 +574,10 @@ export function contextMenu(x, y, items, { wide = false, anchor = null, label = 
   return el;
 }
 document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu('outside'); }, true);
-// Window blur includes clicks into the VS Code iframe; a workbench that grabs
-// focus by itself while loading is not the user leaving (main.js decides).
-let focusStolen = () => false;
-export const setFocusStealCheck = (fn) => { focusStolen = fn; };
-window.addEventListener('blur', () => setTimeout(() => { if (!focusStolen()) closeMenu('blur'); }, 0));
+window.addEventListener('blur', () => {
+  const menu = menuEl;
+  if (menu) setTimeout(() => { if (menu === menuEl) closeMenu('blur'); }, 0);
+});
 
 // ---------- toasts ----------
 // toast(msg, kind, ms) or toast(msg, kind, { ms, action: { label, run }, focus, open }).
@@ -577,6 +636,7 @@ export function toast(msg, kind = '', opts) {
     return old;
   }
   const t = h('div.toast' + (kind ? '.' + kind : '') + (open ? '.link' : ''), { 'data-native-overlay': true });
+  t._onClose = opts?.onClose;
   if (!action && !tools && !open) {
     t.append(node || text);
     region.append(t);
@@ -588,15 +648,16 @@ export function toast(msg, kind = '', opts) {
       : h('span.toast-text', { id: 'toast-msg-' + (++toastSeq) }, node || text);
     t.append(body);
     // action: {label, run}, or a list of them (FT136-02: 「撤销」 next to another).
-    if (action) {
+    const actionList = action ? [action].flat() : [];
+    if (actionList.length) {
       t._action = true;
       t.classList.add('has-action');
-      [action].flat().forEach((a, i) => t.append(h('button.btn.sm.toast-action', { type: 'button', 'aria-describedby': body.id, onclick: () => { closeToast(t); toastLog.take(t._log, i)?.(); } }, a.label)));
+      actionList.forEach((a, i) => t.append(h('button.btn.sm.toast-action', { type: 'button', 'aria-describedby': body.id, onclick: () => { closeToast(t); toastLog.take(t._log, i)?.(); } }, a.label)));
     }
     if (tools) t.append(toastTools(t, body));
     if (open) {
       t.title = '点击打开';
-      t.addEventListener('click', (e) => { if (!e.target.closest('button') || e.target.closest('.toast-open')) { closeToast(t); toastLog.take(t._log)?.(); } });
+      t.addEventListener('click', (e) => { if (!e.target.closest('button') || e.target.closest('.toast-open')) { closeToast(t); toastLog.take(t._log, actionList.length)?.(); } });
     }
     t.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeToast(t); } });
     region.append(t);
@@ -606,9 +667,14 @@ export function toast(msg, kind = '', opts) {
     holdTimer(t, ms);
     if (focus) t.querySelector('button')?.focus();
   }
+  const logActionList = action ? [action].flat() : [];
+  const logActs = [
+    ...logActionList.map(({ label, run }) => ({ label, run })),
+    ...(open ? [{ label: '打开', run: open }] : []),
+  ];
   t._log = toastLog.add(kind, text, {
     where: toastWhere(),
-    acts: action ? [action].flat().map(({ label, run }) => ({ label, run })) : open ? [{ label: '打开', run: open }] : undefined,
+    acts: logActs.length ? logActs : undefined,
     // FT73-03: the requests that failed with the reason this text quotes.
     detail: tools ? failureDetails(text).map((d) => '请求：' + d).join('\n') : '',
   });
@@ -628,6 +694,7 @@ function closeToast(t) {
   const back = t.contains(document.activeElement) ? t._from : null;
   clearTimeout(t._timer);
   t.remove();
+  t._onClose?.();
   if (back?.isConnected) back.focus();
 }
 
@@ -647,7 +714,7 @@ export function toastError(prefix, e, { kind = 'err', suffix = '', ms, context =
 // have let go it starts the full time again.
 function holdTimer(t, ms) {
   const held = new Set();
-  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => t.remove(), t._ms); };
+  const start = () => { clearTimeout(t._timer); t._timer = setTimeout(() => closeToast(t), t._ms); };
   const release = (why) => { if (held.delete(why) && !held.size) start(); };
   const hold = (why) => { held.add(why); clearTimeout(t._timer); };
   t.addEventListener('mouseenter', () => hold('hover'));
@@ -697,9 +764,17 @@ function copyToastText(btn, body, label, detail = '') {
     }, 2000);
   };
   const text = viewText(body) + (detail ? '\n' + detail : '');
+  const tryShellCopy = () => {
+    if (typeof text !== 'string' || !text) return false;
+    if (typeof inNativeShell !== 'function' || !inNativeShell() || typeof shellHas !== 'function' || typeof SHELL_CAP !== 'object' || !SHELL_CAP?.clipboardWrite || !shellHas(SHELL_CAP.clipboardWrite)) return false;
+    if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(text).length : text.length * 3;
+    return bytes <= (1 << 20) && typeof post === 'function' && post({ type: 'clipboardWrite', text }) === true;
+  };
   const write = navigator.clipboard?.writeText ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard'));
   write.then(() => say('已复制'), () => {
     if (!current()) return;
+    if (tryShellCopy()) { say('已复制'); return; }
     // Selection is shared across rows: an older failure keeps its own feedback
     // without replacing the newer copy's selection or claiming it selected text.
     if (copySelectionIntent !== intent) { say('复制失败，请手动选中'); return; }
@@ -877,16 +952,25 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
     list.setAttribute('aria-activedescendant', 'bo-' + sel);
     optionEls[sel]?.scrollIntoView({ block: 'nearest' });
   };
+  let browseSeq = 0;
+  let closed = false;
   const go = async (p) => {
-    try { current = await api.browse(p, { repos: multi }); sel = 0; picked = false; checked.clear(); err.textContent = ''; render(); }
-    catch (e) { showError(err, e); }
+    const my = ++browseSeq;
+    try {
+      const next = await api.browse(p, { repos: multi });
+      if (closed || my !== browseSeq) return;
+      current = next; sel = 0; picked = false; checked.clear(); err.textContent = ''; render();
+    } catch (e) {
+      if (closed || my !== browseSeq) return;
+      showError(err, e);
+    }
   };
   list.addEventListener('keydown', (e) => {
     const rows = list._rows || [];
-    if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(sel + 1, rows.length - 1); picked = true; mark(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(sel - 1, 0); picked = true; mark(); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (rows.length) { sel = Math.min(sel + 1, rows.length - 1); picked = true; mark(); } }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (rows.length) { sel = Math.max(sel - 1, 0); picked = true; mark(); } }
     else if (e.key === 'ArrowRight' || (e.key === 'Enter' && !e.metaKey && !e.ctrlKey)) { e.preventDefault(); if (rows[sel]) go(rows[sel].path); }
-    else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); if (current.parent) go(current.parent); }
+    else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); if (current?.parent) go(current.parent); }
   });
   const pathIme = createImeGuard();
   bindImeGuard(pathInput, pathIme);
@@ -899,6 +983,7 @@ export function pickFolder({ title = '选择文件夹', start, multi = false, ho
         ? '双击或回车进入文件夹。勾选「这里的仓库」可一次加入多个，仓库的 worktree 会自动出现；未勾选时选用当前目录。不会扫描更深的目录。'
         : '双击或回车进入文件夹；「选择此文件夹」选用列表中选中的文件夹，未选中时选用当前目录。')),
     init: (ctl) => { choose = ctl.box.querySelector('footer .btn.primary'); syncRepos(false); },
+    onDispose: () => { closed = true; browseSeq++; },
     buttons: [
       { label: '取消', value: null },
       { label: '选择此文件夹', primary: true, onClick: () => {
@@ -938,7 +1023,10 @@ export function ctxMeter() {
   return h('span.ctx-meter', { 'aria-hidden': 'true', hidden: true }, h('i'));
 }
 export function paintCtxMeter(el, percent, level) {
-  el.hidden = percent === null;
-  el.firstChild.style.width = `${percent ?? 0}%`;
-  el.dataset.level = level || '';
+  const hidden = percent === null;
+  if (el.hidden !== hidden) el.hidden = hidden;
+  const width = `${percent ?? 0}%`;
+  if (el.firstChild.style.width !== width) el.firstChild.style.width = width;
+  const nextLevel = level || '';
+  if (el.dataset.level !== nextLevel) el.dataset.level = nextLevel;
 }

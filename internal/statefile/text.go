@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -127,15 +128,62 @@ func isKey(rest []byte) bool {
 // copySuffix is what a .pre-v or quarantine copy adds to a state file name.
 var copySuffix = regexp.MustCompile(`\.(pre-v\d+|invalid(-items)?)-[^/]*$`)
 
+// copySuffixExact matches a copy suffix immediately following the live file
+// name (anchored at the start of the trailing suffix).
+var copySuffixExact = regexp.MustCompile(`^\.(pre-v\d+|invalid(-items)?)-[^/]*$`)
+
+// LivePath returns the canonical live state file path for path when path is a
+// .pre-v or .invalid copy of k, or path unchanged otherwise. Checking the live
+// extension before stripping a trailing copy suffix preserves valid record
+// names that themselves contain ".pre-v" or ".invalid" before the extension.
+func (k *Kind) LivePath(path string) string {
+	if k == nil || k.Glob == "" || path == "" || strings.HasSuffix(path, "/") || strings.HasSuffix(path, string(os.PathSeparator)) {
+		return path
+	}
+	globBase := filepath.Base(filepath.FromSlash(k.Glob))
+	base := filepath.Base(path)
+	ext := filepath.Ext(globBase)
+	if ext != "" && !strings.ContainsAny(ext, "*?[") {
+		if strings.HasSuffix(base, ext) {
+			return path
+		}
+		idx := strings.LastIndex(base, ext+".")
+		if idx < 0 {
+			return path
+		}
+		liveBase := base[:idx+len(ext)]
+		suffix := base[idx+len(ext):]
+		if !copySuffixExact.MatchString(suffix) {
+			return path
+		}
+		if ok, _ := filepath.Match(globBase, liveBase); !ok {
+			return path
+		}
+		return path[:len(path)-len(suffix)]
+	}
+	if ok, _ := filepath.Match(globBase, base); ok {
+		return path
+	}
+	loc := copySuffix.FindStringIndex(base)
+	if loc == nil {
+		return path
+	}
+	liveBase := base[:loc[0]]
+	if ok, _ := filepath.Match(globBase, liveBase); !ok {
+		return path
+	}
+	return path[:len(path)-(len(base)-loc[0])]
+}
+
 // KindOf is the registered kind of the file at rel under root, also for a
 // .pre-v or .invalid copy of one; nil when it is none.
 func KindOf(root Root, rel string) *Kind {
-	rel = copySuffix.ReplaceAllString(filepath.ToSlash(rel), "")
+	rel = filepath.FromSlash(filepath.ToSlash(rel))
 	for _, k := range Kinds() {
 		if k.Cache || k.Root != root {
 			continue
 		}
-		if ok, _ := filepath.Match(k.Glob, filepath.FromSlash(rel)); ok {
+		if ok, _ := filepath.Match(filepath.FromSlash(k.Glob), k.LivePath(rel)); ok {
 			return k
 		}
 	}

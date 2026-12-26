@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -44,7 +45,7 @@ func TestUpstreamQueueWakerKeepsScheduledRetry(t *testing.T) {
 	upstreamGate = func() (UpstreamGate, error) {
 		return UpstreamGate{Allowed: false, Mode: UpstreamHold, Reason: "上游异常，暂缓 2 秒", RetryAt: retry}, nil
 	}
-	a := admission{}
+	a := admission{limits: TaskLimits{Upstream: true}}
 	if at := timedHold(TaskMeta{}, QueueUpstream, &a); !at.Equal(retry) {
 		t.Fatalf("upstream retry at %v, want %v", at, retry)
 	}
@@ -53,27 +54,42 @@ func TestUpstreamQueueWakerKeepsScheduledRetry(t *testing.T) {
 func TestAdmissionUsesUpstreamHoldAndRecoveryLimit(t *testing.T) {
 	old := upstreamGate
 	t.Cleanup(func() { upstreamGate = old })
+	called := 0
 	gate := UpstreamGate{Allowed: false, Mode: UpstreamHold, Limit: 0, Reason: "上游异常，暂缓 10 分钟"}
-	upstreamGate = func() (UpstreamGate, error) { return gate, nil }
+	upstreamGate = func() (UpstreamGate, error) {
+		called++
+		return gate, nil
+	}
 	task := TaskMeta{CLI: "fake-cc", Engine: "claude"}
-	a := admission{limits: TaskLimits{Total: 10}}
-	if reason, message, err := a.hold(nil, task); reason != QueueUpstream || message != gate.Reason || err != nil {
+
+	// When Upstream is disabled in authoritative limits, upstreamStatus must
+	// short-circuit without calling upstreamGate.
+	off := admission{limits: TaskLimits{Total: 10, Upstream: false}}
+	if reason, _, err := off.hold(context.Background(), nil, task); reason != "" || err != nil {
+		t.Fatalf("upstream disabled hold: %q %v", reason, err)
+	}
+	if called != 0 {
+		t.Fatalf("upstreamGate called %d times while limits.Upstream=false, want 0", called)
+	}
+
+	a := admission{limits: TaskLimits{Total: 10, Upstream: true}}
+	if reason, message, err := a.hold(context.Background(), nil, task); reason != QueueUpstream || message != gate.Reason || err != nil {
 		t.Fatalf("hold: %q %q %v", reason, message, err)
 	}
 
 	gate = UpstreamGate{Allowed: true, Mode: UpstreamRecovery, Limit: 1, Reason: "上游恢复中，后台任务限 1 个并发"}
-	a = admission{limits: TaskLimits{Total: 10}}
-	if reason, _, err := a.hold([]TaskMeta{task}, task); reason != QueueUpstream || err != nil {
+	a = admission{limits: TaskLimits{Total: 10, Upstream: true}}
+	if reason, _, err := a.hold(context.Background(), []TaskMeta{task}, task); reason != QueueUpstream || err != nil {
 		t.Fatalf("recovery with active task: %q %v", reason, err)
 	}
-	a = admission{limits: TaskLimits{Total: 10}}
-	if reason, _, err := a.hold(nil, task); reason != "" || err != nil {
+	a = admission{limits: TaskLimits{Total: 10, Upstream: true}}
+	if reason, _, err := a.hold(context.Background(), nil, task); reason != "" || err != nil {
 		t.Fatalf("recovery with a free slot: %q %v", reason, err)
 	}
 
 	gate = UpstreamGate{Allowed: true, Mode: UpstreamOpen, Limit: 1}
 	a.admitted() // drops the cached recovery decision
-	if reason, _, err := a.hold(nil, task); reason != "" || err != nil {
+	if reason, _, err := a.hold(context.Background(), nil, task); reason != "" || err != nil {
 		t.Fatalf("open: %q %v", reason, err)
 	}
 }

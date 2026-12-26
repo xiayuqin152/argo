@@ -220,7 +220,7 @@ func metricsModule(t *testing.T, keep int) (*Module, string, *clock) {
 	baseCounters().write(t, proc)
 	clk := &clock{t: time.Date(2026, 11, 6, 1, 0, 0, 0, time.UTC)}
 	m := New(Options{
-		Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
+		Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100,
 		Now: clk.now, CPUs: func() int { return 64 }, Keep: keep,
 		Hostname: func() (string, error) { return "devbox", nil },
 	})
@@ -329,10 +329,116 @@ func TestARateLessReadingIsNotReused(t *testing.T) {
 	}
 }
 
+func TestSubMinSpanPollsKeepAgingBaselineAndRecoverFromBackwardsClock(t *testing.T) {
+	m, proc, clk := metricsModule(t, 10)
+	c := baseCounters()
+	advanceCounters := func() {
+		t.Helper()
+		c.user += 100
+		c.iowait += 50
+		c.idle += 350
+		c.ethIn += 1200
+		c.ethOut += 2400
+		c.vdaReads += 6
+		c.vdaSectorsRead += 24
+		c.vdaWrites += 12
+		c.vdaSectorsWritten += 48
+		c.write(t, proc)
+	}
+
+	// t = 0.0s: initial baseline, no rates yet.
+	p0, err := m.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p0.SpanSec != 0 || p0.CPU != nil || p0.IOWait != nil || p0.NetIn != nil || p0.DiskRead != nil {
+		t.Fatalf("t=0.0s: unexpected rates: %+v", p0)
+	}
+
+	// t = 0.4s and t = 0.8s: sub-minSpan polls must not evict t=0.0s from recent[0].
+	for _, label := range []string{"0.4s", "0.8s"} {
+		clk.add(400 * time.Millisecond)
+		advanceCounters()
+		p, err := m.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.SpanSec != 0 || p.CPU != nil {
+			t.Fatalf("t=%s: got span=%v cpu=%v, want 0/nil", label, p.SpanSec, deref(p.CPU))
+		}
+	}
+
+	// t = 1.2s: aged baseline from t=0.0s reaches >= minSpan and produces full rates.
+	clk.add(400 * time.Millisecond)
+	advanceCounters()
+	p3, err := m.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3.SpanSec < 1.0 || p3.SpanSec != 1.2 {
+		t.Fatalf("t=1.2s: SpanSec = %v, want 1.2", p3.SpanSec)
+	}
+	if p3.CPU == nil || p3.IOWait == nil || p3.NetIn == nil || p3.NetOut == nil ||
+		p3.DiskRead == nil || p3.DiskWrite == nil || p3.DiskReadOps == nil || p3.DiskWriteOps == nil {
+		t.Fatalf("t=1.2s: missing rates: %+v", p3)
+	}
+	if *p3.CPU != 20.0 || *p3.IOWait != 10.0 {
+		t.Fatalf("t=1.2s: cpu=%v iowait=%v, want 20/10", *p3.CPU, *p3.IOWait)
+	}
+
+	// t = 1.6s: within currentReuse of t=1.2s, so the cached reading is returned.
+	clk.add(400 * time.Millisecond)
+	c.user += 1_000_000
+	c.write(t, proc)
+	p4, err := m.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p4.At.Equal(p3.At) || p4.SpanSec != p3.SpanSec || p4.CPU == nil || *p4.CPU != *p3.CPU {
+		t.Fatalf("t=1.6s did not hit currentReuse cache: got %+v, want %+v", p4, p3)
+	}
+
+	// Backwards clock step: must drop stale future baselines and recover cleanly
+	// once minSpan elapses from the new baseline, even under 400ms polling.
+	clk.add(-10 * time.Second)
+	advanceCounters()
+	back0, err := m.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back0.SpanSec != 0 || back0.CPU != nil {
+		t.Fatalf("after backwards clock step: got span=%v cpu=%v, want 0/nil", back0.SpanSec, deref(back0.CPU))
+	}
+	for _, label := range []string{"+0.4s", "+0.8s"} {
+		clk.add(400 * time.Millisecond)
+		advanceCounters()
+		p, err := m.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.SpanSec != 0 || p.CPU != nil {
+			t.Fatalf("backwards recovery %s: got span=%v cpu=%v, want 0/nil", label, p.SpanSec, deref(p.CPU))
+		}
+	}
+	clk.add(400 * time.Millisecond)
+	advanceCounters()
+	back3, err := m.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back3.SpanSec < 1.0 || back3.SpanSec != 1.2 {
+		t.Fatalf("backwards recovery +1.2s: SpanSec = %v, want 1.2", back3.SpanSec)
+	}
+	if back3.CPU == nil || back3.IOWait == nil || back3.NetIn == nil || back3.NetOut == nil ||
+		back3.DiskRead == nil || back3.DiskWrite == nil || back3.DiskReadOps == nil || back3.DiskWriteOps == nil {
+		t.Fatalf("backwards recovery +1.2s: missing rates: %+v", back3)
+	}
+}
+
 func TestNothingButTheMinutePointRunsWithoutClients(t *testing.T) {
 	proc := fakeProc(t)
 	baseCounters().write(t, proc)
-	m := New(Options{Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Interval: 20 * time.Millisecond})
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Interval: 20 * time.Millisecond})
 	m.Start()
 	m.Start() // idempotent
 	deadline := time.Now().Add(5 * time.Second)

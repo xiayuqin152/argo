@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -167,6 +168,8 @@ const taskHelp = `argo task — hand work to another CLI in the background
       Pages observe current metadata; restart from the first page after collection.
   argo task ack <id> --through <message-id> [--run RUN]
       Confirms receipt through that message; grants no review/merge authority.
+      --through is always required; a missing or bare-number value prints the
+      task's current unacknowledged message ids with a copyable command.
   argo task answer <id> --question <message-id> (-t TEXT | -f FILE) [--run RUN]
       Answers an ended execution's question in its same native session.
       ack/answer determine identity from the calling process; LOOM_RUN_ID is only
@@ -195,7 +198,9 @@ const taskHelp = `argo task — hand work to another CLI in the background
       Wait again on the pending ids to take the next one.
       A wait that times out adds, for a worker that looks stuck, the line
       status prints (below); it never returns early for it.
-  argo task status <id> [--json|--summary] Prints its process state and report.
+  argo task status <id…> [--json|--summary] Prints its process state and report.
+      One id keeps the single text/JSON/summary shape; several ids print
+      separated blocks and --json/--summary arrays (like task wait).
       wait/status --summary implies JSON, with compact metadata and counts.
       Long text ends in … when clipped; question ids stay complete. For full
       evidence use task status <id> --json and task read <id> --report.
@@ -218,7 +223,8 @@ const taskHelp = `argo task — hand work to another CLI in the background
                                          --stat counts untracked files; --name-only
                                          lists all paths. JSON keeps every untracked path.
   argo task result <id>                 Prints its answer so far.
-  argo task read <id> [-n 60] [-f]      Prints its transcript (the last n lines; -f follows).
+  argo task read <id> [-n 60 | --tail 60] [-f]
+                                         Prints its transcript (the last n lines; -f follows).
   argo task read <id> --report          Prints its declared report, without a diff scan.
   argo task list [--run RUN] [--team NAME] [--json|--summary|--counts] [--active] [--latest]
       Lists executions, newest first. --summary prints compact JSON metadata
@@ -231,6 +237,10 @@ const taskHelp = `argo task — hand work to another CLI in the background
       published metadata: no refresh, queue dispatch or state writes. Cannot
       combine with --summary; --json is optional. For this team's active rounds:
       argo task list --run RUN --active --latest --counts
+  argo task du [--run RUN] [--json]
+      Measure saved task records and distinct linked worktrees on demand.
+      --run matches the recorded run exactly. Lists logical file sizes,
+      largest first, with active and ended totals. No symlink following or deletion.
   argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]
                                          Removes a task's clean, merged worktree
                                          (branch kept). Files matched by
@@ -288,11 +298,17 @@ func taskCommand(args []string) error {
 		}
 		return providers.RunTaskMutation(args[1])
 	case "_drain":
+		once := false
 		if len(args) == 2 && args[1] == "--once" {
-			return providers.DrainQueue()
-		}
-		if len(args) != 1 {
+			once = true
+		} else if len(args) != 1 {
 			return usageError(errors.New("usage: argo task _drain [--once]"))
+		}
+		if err := checkTaskDrainCaller(); err != nil {
+			return err
+		}
+		if once {
+			return providers.DrainQueue()
 		}
 		return providers.RunQueueWaker()
 	case "wait":
@@ -303,7 +319,11 @@ func taskCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		return printOutput(ids[0])
+		t, err := readRequiredTask(ids[0])
+		if err != nil {
+			return err
+		}
+		return printOutput(t)
 	case "status":
 		return taskStatus(args[1:])
 	case "compare-reports":
@@ -314,6 +334,8 @@ func taskCommand(args []string) error {
 		return taskRead(args[1:])
 	case "list", "ls":
 		return taskList(args[1:])
+	case "du":
+		return taskDU(args[1:])
 	case "board":
 		return taskBoard(args[1:])
 	case "preflight":
@@ -329,39 +351,119 @@ func taskCommand(args []string) error {
 	case "stop":
 		return taskStop(args[1:])
 	}
+	switch args[0] {
+	case "cancel":
+		return suggestSubcommandAliasError("task", args[0], "stop", "task stop <id>")
+	case "continue":
+		return suggestSubcommandAliasError("task", args[0], "send", "task send <id> -t <追加指令>")
+	}
 	return suggestSubcommandError("task", args[0], nativeSubcommandNames("task"))
+}
+
+func checkTaskDrainCaller() error {
+	const action = "argo task _drain"
+	const hint = "后台任务队列调度仅允许本地队列执行器或用户交互终端执行"
+	if scope := peerTaskScope(os.Getpid()); strings.HasPrefix(scope, "argo-runner-") || strings.HasPrefix(scope, "loom-runner-") {
+		// Trusted runner/waker scopes (`argo-runner-drain-*.scope` and check
+		// runner scopes) fail closed on daemon `cli.operator`, so check only
+		// local read-only task/Agent identity here.
+		id, err := providers.CallerIdentityReadOnly()
+		if err != nil {
+			return fmt.Errorf("无法校验任务权限（%s）：%w", action, err)
+		}
+		if id.Limit != "" && id.Limit != providers.AutonomyFull {
+			if id.FromAgent {
+				return fmt.Errorf("Agent %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+			}
+			return fmt.Errorf("后台任务 %s（自主级别 %s）无权执行 %s", id.From, id.Limit, action)
+		}
+		if id.TaskID != "" {
+			return operatorRefusal(fmt.Sprintf("后台任务 %s 不能直接执行 %s", id.TaskID, action), hint)
+		}
+		if id.RunID != "" {
+			return operatorRefusal(fmt.Sprintf("Agent %s 不能直接执行 %s", id.RunID, action), hint)
+		}
+		return nil
+	}
+	return requireOperatorCLI(action, false, hint)
 }
 
 func taskStatus(args []string) error {
 	f := flag.NewFlagSet("task status", flag.ContinueOnError)
 	asJSON := f.Bool("json", false, "print the task's metadata as JSON")
 	summary := f.Bool("summary", false, "print compact JSON state and counts; full evidence: status --json / read --report")
-	ids, err := addTaskRefs(f).ids(f, args, false)
+	ids, err := addTaskRefs(f).ids(f, args, true)
 	if err != nil {
 		return err
 	}
-	t, err := providers.RefreshTask(ids[0])
-	if err != nil {
-		return err
+	if len(ids) > 1 {
+		// Precheck every multi-ID target read-only before RefreshTask can
+		// converge or mutate any record; missing IDs are usage errors (exit 2)
+		// aligned with task wait.
+		for _, id := range ids {
+			if _, err := readRequiredTask(id); err != nil {
+				return err
+			}
+		}
 	}
-	shown := withStuck([]providers.TaskMeta{t})[0]
-	if *summary {
-		row := summarizeTask(t)
-		if shown.Stuck != nil {
-			stuck := *shown.Stuck
+	seen := make(map[string]bool, len(ids))
+	tasks := make([]providers.TaskMeta, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		t, err := providers.RefreshTask(id)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	shown := withStuck(tasks)
+	summarize := func(i int) taskSummary {
+		row := summarizeTask(tasks[i])
+		if shown[i].Stuck != nil {
+			stuck := *shown[i].Stuck
 			stuck.Action, stuck.Tool = taskSummaryText(stuck.Action), taskSummaryText(stuck.Tool)
 			row.Stuck = &stuck
 		}
-		return json.NewEncoder(os.Stdout).Encode(row)
+		return row
+	}
+	if len(tasks) == 1 {
+		if *summary {
+			return json.NewEncoder(os.Stdout).Encode(summarize(0))
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(shown[0])
+		}
+		printStatus(tasks[0])
+		if shown[0].Stuck != nil {
+			fmt.Println(shown[0].Stuck.Line())
+		}
+		return nil
+	}
+	if *summary {
+		rows := make([]taskSummary, 0, len(tasks))
+		for i := range tasks {
+			rows = append(rows, summarize(i))
+		}
+		return json.NewEncoder(os.Stdout).Encode(rows)
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(shown)
 	}
-	printStatus(t)
-	if shown.Stuck != nil {
-		fmt.Println(shown.Stuck.Line())
+	for i, t := range tasks {
+		if i > 0 {
+			fmt.Println("---")
+		}
+		printStatus(t)
+		if shown[i].Stuck != nil {
+			fmt.Println(shown[i].Stuck.Line())
+		}
 	}
 	return nil
 }
@@ -628,8 +730,16 @@ func queueText(t providers.TaskMeta) string {
 }
 
 func taskWorktree(args []string) error {
-	if len(args) == 0 || args[0] != "remove" {
-		return usageError(errors.New("usage: argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]"))
+	const usage = "usage: argo task worktree remove <id> [--force] [--ignore-protection] [--ignore-occupants]"
+	if len(args) == 0 {
+		return usageError(errors.New(usage))
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Println(usage)
+		return nil
+	}
+	if args[0] != "remove" {
+		return usageError(errors.New(usage))
 	}
 	f := flag.NewFlagSet("task worktree remove", flag.ContinueOnError)
 	force := f.Bool("force", false, "also delete files matched by .gitignore")
@@ -690,10 +800,11 @@ func parseTimeout(v string) (time.Duration, error) {
 	if v == "" || v == "0" {
 		return 0, nil
 	}
-	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-		return time.Duration(n) * time.Second, nil
+	duration := v
+	if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+		duration += "s" // ParseDuration checks overflow when scaling seconds.
 	}
-	d, err := time.ParseDuration(v)
+	d, err := time.ParseDuration(duration)
 	if err != nil || d < 0 {
 		return 0, usageError(fmt.Errorf("invalid --timeout %q (seconds, or a duration like 10m)", v))
 	}
@@ -705,12 +816,20 @@ func usageError(err error) error {
 	return &control.Error{Msg: err.Error(), Code: control.CodeUsage}
 }
 
-// requireTasks fails with a usage-class error for an id that has no task
+// readRequiredTask fails with a usage-class error for an id that has no task
 // (never created, or already cleaned up), without the task directory's path.
+func readRequiredTask(id string) (providers.TaskMeta, error) {
+	t, err := providers.ReadTaskReadOnly(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return t, &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+	}
+	return t, err
+}
+
 func requireTasks(ids []string) error {
 	for _, id := range ids {
-		if _, err := providers.ReadTask(id); errors.Is(err, os.ErrNotExist) {
-			return &control.Error{Msg: "任务不存在：" + model.OneLine(id), Code: control.CodeUsage}
+		if _, err := readRequiredTask(id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -723,34 +842,35 @@ func requireTasks(ids []string) error {
 func taskStop(args []string) error {
 	f := flag.NewFlagSet("task stop", flag.ContinueOnError)
 	active := f.Bool("active", false, "stop every active execution of the explicit verified --run team once")
-	refs := addTaskRefs(f)
+	var run *string // An explicit --run= also conflicts with an execution ID.
+	f.Func("run", "team to stop with --active", func(value string) error {
+		run = &value
+		return nil
+	})
 	ids, err := collectIDs(f, args)
 	if err != nil {
 		return err
 	}
-	if *active {
-		ids, err = activeStopIDs(f, refs, ids)
+	switch {
+	case *active && run != nil && len(ids) == 0:
+		ids, err := providers.StopActiveTasks(*run)
+		for _, id := range ids {
+			fmt.Printf("stopped %s\n", id)
+		}
 		if err != nil {
 			return err
 		}
 		if len(ids) == 0 {
-			fmt.Printf("No active executions in run %s; nothing to stop\n", refs.run)
+			fmt.Printf("No active executions in run %s; nothing to stop\n", *run)
 			return nil
 		}
-		for _, id := range ids {
-			if err := providers.StopTask(id); err != nil {
-				return err
-			}
-			fmt.Printf("stopped %s\n", id)
-		}
-		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), refs.run)
-	} else {
-		if len(ids) != 1 {
-			return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
-		}
+		fmt.Printf("stopped %d active execution(s) in run %s\n", len(ids), *run)
+	case !*active && run == nil && len(ids) == 1:
 		if err := providers.StopTask(ids[0]); err != nil {
 			return err
 		}
+	default:
+		return usageError(errors.New("usage: argo task stop <id>（或 --active --run RUN）"))
 	}
 	// A queued task can stop at once; a running one frees its slot when its
 	// runner exits (and drains the queue itself).
@@ -781,6 +901,14 @@ func taskWait(args []string) error {
 		*asJSON = true
 	}
 	if !*active {
+		// A name, family and positional ID can select the same execution.
+		// Observe it once, preserving the caller's first-occurrence order.
+		seen := make(map[string]bool, len(ids))
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			duplicate := seen[id]
+			seen[id] = true
+			return duplicate
+		})
 		if err := requireTasks(ids); err != nil {
 			return err
 		}
@@ -807,8 +935,17 @@ func taskWait(args []string) error {
 		}
 	}
 	tasks, err := wait(ids, timeout)
+	if errors.Is(err, os.ErrNotExist) {
+		// A selected record may have been cleaned up while we waited.
+		if missing := requireTasks(ids); missing != nil {
+			return missing
+		}
+	}
 	if err != nil && !errors.Is(err, providers.ErrWaitTimeout) {
 		return err
+	}
+	if !*active && len(tasks) > 1 {
+		tasks = uniqueWaitExecutions(tasks, *processOnly)
 	}
 	if !*active && *asJSON && !*summary {
 		for i := range tasks { // FT29-05: a dead runner's record reads as an error
@@ -825,6 +962,7 @@ func taskWait(args []string) error {
 	if *anyReady {
 		return printWaitAny(tasks, *asJSON, *summary, *processOnly, timedOut, stuck, *active)
 	}
+	ready, pending := partitionWaitTasks(tasks, *processOnly, *active)
 
 	if *asJSON {
 		var rows any = tasks
@@ -845,7 +983,7 @@ func taskWait(args []string) error {
 			if *active {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -855,7 +993,7 @@ func taskWait(args []string) error {
 			}
 		}
 	}
-	return waitExit(taskWaitCode(tasks, *processOnly, timedOut))
+	return waitExit(taskWaitCode(ready, *processOnly, timedOut || len(pending) > 0))
 }
 
 func waitExit(code int) error {
@@ -868,18 +1006,7 @@ func waitExit(code int) error {
 // printWaitAny prints the ready tasks of `task wait --any` and the ids still
 // pending; the exit code is that of the ready tasks alone.
 func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, timedOut bool, stuck map[string]providers.TaskStuck, frozen bool) error {
-	ready, pending := []providers.TaskMeta{}, []string{}
-	isReady := providers.TaskReady
-	if frozen {
-		isReady = providers.TaskExecutionReady
-	}
-	for _, t := range tasks {
-		if isReady(t, processOnly) {
-			ready = append(ready, t)
-		} else {
-			pending = append(pending, t.ID)
-		}
-	}
+	ready, pending := partitionWaitTasks(tasks, processOnly, frozen)
 	if asJSON {
 		var rows any = ready
 		if summary {
@@ -897,7 +1024,7 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 			if frozen {
 				printActiveWaitTask(t)
 			} else {
-				if err := printOutputWithMeta(t.ID, &t); err != nil {
+				if err := printOutput(t); err != nil {
 					return err
 				}
 				printStatus(t)
@@ -913,6 +1040,23 @@ func printWaitAny(tasks []providers.TaskMeta, asJSON, summary, processOnly, time
 		}
 	}
 	return waitExit(taskWaitCode(ready, processOnly, timedOut && len(ready) == 0))
+}
+
+// Both wait modes base report exit codes on executions that are ready.
+func partitionWaitTasks(tasks []providers.TaskMeta, processOnly, frozen bool) ([]providers.TaskMeta, []string) {
+	ready, pending := []providers.TaskMeta{}, []string{}
+	isReady := providers.TaskReady
+	if frozen {
+		isReady = providers.TaskExecutionReady
+	}
+	for _, t := range tasks {
+		if isReady(t, processOnly) {
+			ready = append(ready, t)
+		} else {
+			pending = append(pending, t.ID)
+		}
+	}
+	return ready, pending
 }
 
 // Failure > blocker > incomplete report > observation timeout (124). A semantic
@@ -959,7 +1103,9 @@ func statusError(t providers.TaskMeta) string {
 
 func taskRead(args []string) error {
 	f := flag.NewFlagSet("task read", flag.ContinueOnError)
-	lines := f.Int("n", 60, "print the last n lines (0 for all)")
+	lines := 60
+	f.IntVar(&lines, "n", 60, "print the last n lines (0 for all)")
+	f.IntVar(&lines, "tail", 60, "alias of -n: print the last n lines")
 	follow := f.Bool("f", false, "keep printing until the task ends")
 	report := f.Bool("report", false, "read the declared report in full (worker claim, not review acceptance)")
 	ids, err := addTaskRefs(f).ids(f, args, false)
@@ -970,12 +1116,12 @@ func taskRead(args []string) error {
 	if *report {
 		var incompatible bool
 		f.Visit(func(option *flag.Flag) {
-			if option.Name == "n" || option.Name == "f" {
+			if option.Name == "n" || option.Name == "tail" || option.Name == "f" {
 				incompatible = true
 			}
 		})
 		if incompatible {
-			return usageError(errors.New("--report cannot be combined with -n or -f"))
+			return usageError(errors.New("--report cannot be combined with -n/--tail or -f"))
 		}
 		text, err := readTaskReport(id)
 		if err != nil {
@@ -991,38 +1137,43 @@ func taskRead(args []string) error {
 	var all strings.Builder
 	var offset int64
 	generation := t.Attempts
+	initial := true
 	for {
 		fresh, chunk, next, err := providers.TaskTranscriptSnapshot(id, offset, generation)
 		if err != nil {
 			return err
 		}
 		if fresh.Attempts != generation {
-			all.Reset()
 			offset = 0
+			if initial {
+				all.Reset()
+			} else {
+				fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
+			}
 		}
 		t, generation = fresh, fresh.Attempts
-		all.WriteString(chunk)
-		if next == offset {
+		if initial {
+			all.WriteString(chunk)
+		} else {
+			_, _ = os.Stdout.WriteString(chunk)
+		}
+		// A terminal snapshot can still have more than one chunk to read.
+		if next != offset {
+			offset = next
+			continue
+		}
+		if initial {
+			writeTailLines(os.Stdout, all.String(), lines)
+			all.Reset()
+			initial = false
+		}
+		if !*follow || t.Ended() {
 			break
 		}
-		offset = next
-	}
-	writeTailLines(os.Stdout, all.String(), *lines)
-	for *follow && !t.Ended() {
 		time.Sleep(500 * time.Millisecond)
-		if t, err = providers.RefreshTask(id); err != nil {
+		if _, err = providers.RefreshTask(id); err != nil {
 			return err
 		}
-		var fresh providers.TaskMeta
-		var text string
-		if fresh, text, offset, err = providers.TaskTranscriptSnapshot(id, offset, generation); err != nil {
-			return err
-		}
-		if fresh.Attempts != generation {
-			fmt.Printf("\n[retry generation %d]\n", fresh.Attempts)
-		}
-		t, generation = fresh, fresh.Attempts
-		_, _ = os.Stdout.WriteString(text)
 	}
 	if t.Ended() && (t.Status != providers.TaskDone || *follow) {
 		fmt.Println(taskLine(t))
@@ -1039,7 +1190,7 @@ func protocolRecoveryHint(t providers.TaskMeta) string {
 	}
 	return "protocol recovery: 原生会话已完成；严格报告未接纳，进程状态与格式错误分别保留，这不是权限/额度结论。\n" +
 		"  先核对已发生动作、已有产物及真实 done/partial/blocked，原失败保留，已发生的写操作不要重做。\n" +
-		"  若 " + t.ID + " 仍是最新已结束 execution，可用 argo task send " + t.ID + " -t '只修协议报告，保留真实 done/partial/blocked 和原失败，不重做写操作' 在同 session 修正；有后继先查后继，有未答 question 用 answer。按原 schema、帧 <8KiB，长文写 report_file；不要用 --again 重放原 prompt，blocked 仍须如实 blocked。\n"
+		"  若 " + t.ID + " 仍是最新已结束 execution，可用 argo task send " + t.ID + " -t '只修协议报告，保留真实 done/partial/blocked 和原失败，不重做写操作' 在同 session 修正；有后继先查后继，有未答 question 用 answer。按原 schema、帧 <64KiB，长文写 report_file；不要用 --again 重放原 prompt，blocked 仍须如实 blocked。\n"
 }
 
 func printStatus(t providers.TaskMeta) {
@@ -1051,6 +1202,9 @@ func printStatus(t providers.TaskMeta) {
 		for _, m := range c.Messages {
 			if m.Seq > c.AckedThrough {
 				fmt.Printf("unacknowledged: %s %s %s\n", m.ID, m.Kind, model.Clean(m.Summary))
+			}
+			if m.Source.Retry != t.Attempts {
+				continue
 			}
 			if m.Question != nil {
 				fmt.Println("question:", model.Clean(m.Question.Text))
@@ -1065,6 +1219,9 @@ func printStatus(t providers.TaskMeta) {
 	}
 	if t.Error != "" {
 		fmt.Println("error:", statusError(t))
+	}
+	if t.CleanupWarning != "" {
+		fmt.Println("cleanup_warning:", model.Clean(t.CleanupWarning))
 	}
 	if t.Prev != "" {
 		fmt.Println("continues:", t.Prev)
@@ -1244,12 +1401,8 @@ func writeTailLines(w io.StringWriter, text string, lines int) {
 	_, _ = w.WriteString("\n")
 }
 
-func printOutput(id string) error {
-	return printOutputWithMeta(id, nil)
-}
-
-func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
-	path, err := providers.TaskFile(id, "output.md")
+func printOutput(t providers.TaskMeta) error {
+	path, err := providers.TaskFile(t.ID, "output.md")
 	if err != nil {
 		return err
 	}
@@ -1266,14 +1419,8 @@ func printOutputWithMeta(id string, meta *providers.TaskMeta) error {
 			_, _ = os.Stdout.WriteString("\n")
 		}
 	}
-	emptySearches := 0
-	if meta != nil {
-		emptySearches = meta.EmptySearches
-	} else if t, err := providers.ReadTask(id); err == nil {
-		emptySearches = t.EmptySearches
-	}
-	if emptySearches > 0 {
-		fmt.Println(providers.EmptySearchNote(emptySearches))
+	if t.EmptySearches > 0 {
+		fmt.Println(providers.EmptySearchNote(t.EmptySearches))
 	}
 	return nil
 }
@@ -1385,6 +1532,9 @@ func taskCheck(args []string) error {
 	yes := f.Bool("yes", false, "run it now, as you")
 	id, err := oneID(f, args)
 	if err != nil {
+		return err
+	}
+	if err := providers.AuthorizeConfirmTaskCheck(id); err != nil {
 		return err
 	}
 	t, err := providers.RefreshTask(id)

@@ -52,6 +52,8 @@ type usageView struct {
 	Limits         []limitView           `json:"limits,omitempty"`
 	Model          string                `json:"model,omitempty"`   // the current native model; omitted when unknown
 	Recache        *model.Recache        `json:"recache,omitempty"` // the latest resume's re-cache (FT149-03)
+
+	byModel model.UsageByModel // used only for budget pricing
 }
 
 // busyView is the tool call an agent started and has not finished.
@@ -135,6 +137,8 @@ type askView struct {
 	Options    []string `json:"options"`
 	// OptionNotes follows Options: the description under each option.
 	OptionNotes []string `json:"optionNotes,omitempty"`
+	// OptionPreviews follows Options: the multi-line preview for each option.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	Multi       bool     `json:"multi,omitempty"` // multiSelect: answered in the terminal
 	Risk        string   `json:"risk,omitempty"`  // "external" or "destructive" (FT4-01)
 	Plan        string   `json:"plan,omitempty"`  // ExitPlanMode call id: GET /api/agents/{run}/plan?id= (FT76-01)
@@ -144,6 +148,8 @@ type askView struct {
 	Count int             `json:"count,omitempty"`
 	items []model.AskItem // every question when there are several
 	async bool            // the native Ask.Async, after the turn too (/reply refuses it)
+	// state.Of excludes runners outside the lead's CLI from its waiting state.
+	ownsRunner bool
 	// Preview: options with previews (no free-text row); Questions: how
 	// many questions the request asks. FT76-03 reads both.
 	Preview   bool `json:"preview,omitempty"`
@@ -409,6 +415,9 @@ type teamView struct {
 
 	// ModelSelection is the explicit launch choice; Usage.Model is observed.
 	ModelSelection string `json:"modelSelection,omitempty"`
+	// DefaultModel is the effective model a new session starts with when no
+	// explicit selection was made (selection itself when present).
+	DefaultModel string `json:"defaultModel,omitempty"`
 
 	// Session is the run's current native conversation (it follows /clear and
 	// /resume). The recently-closed terminal list resumes exactly this session
@@ -566,11 +575,14 @@ type teamView struct {
 	seenAt    time.Time // when the user last looked at the run
 	resetAt   time.Time // the card's last 「重置状态」
 	state.View
+	autoContinueHeld bool // explicit user stop, independent of the displayed turn state
 	// evidenceAt is when the undebounced state's evidence happened: a turn
 	// shorter than a poll leaves the shown state and its start time unchanged.
 	evidenceAt    time.Time
 	observed      state.Result // before display debounce; used for PTY loss notices
 	processExited bool
+	// Only the immutable roster of this view can share its list projection.
+	summaryMembers func() []memberSummary
 }
 
 type fallbackView struct {
@@ -602,6 +614,8 @@ type agentCard struct {
 
 	// ModelSelection is the explicit launch choice; Usage.Model is observed.
 	ModelSelection string `json:"modelSelection,omitempty"`
+	// DefaultModel is the effective model a new session starts with.
+	DefaultModel string `json:"defaultModel,omitempty"`
 
 	// LatestTitle: see latestTitle (FT67-03).
 	LatestTitle string   `json:"latestTitle,omitempty"`
@@ -679,6 +693,7 @@ type agentCard struct {
 	Overlaps []overlapView    `json:"overlaps,omitempty"`
 	Checkout []checkoutNotice `json:"checkout,omitempty"`
 	state.View
+	summaryMembers func() []memberSummary
 }
 
 // agentSummaryCard is the opt-in members=summary representation. Embedding
@@ -712,6 +727,7 @@ type taskSummary struct {
 	ID            string               `json:"id"`
 	TaskID        string               `json:"taskID"`
 	Run           string               `json:"run,omitempty"`
+	Created       time.Time            `json:"created,omitzero"`
 	Outcome       string               `json:"outcome"`
 	State         string               `json:"state"`
 	Role          string               `json:"role,omitempty"`
@@ -760,7 +776,7 @@ const (
 	maxUnmanagedCompleted    = 20
 )
 
-func memberViewActivity(m memberView) string {
+func memberViewActivity(m *memberView) string {
 	if m.Status != model.Active && m.Status != model.Waiting && !m.Ask {
 		return ""
 	}
@@ -901,16 +917,25 @@ func countBackgroundCommands(snap model.Snapshot) int {
 }
 
 func summarizeMembers(card agentCard) agentSummaryCard {
-	out := agentSummaryCard{agentCard: card}
-	if card.Members != nil {
-		out.Members = make([]memberSummary, len(card.Members))
+	if card.summaryMembers != nil {
+		return agentSummaryCard{agentCard: card, Members: card.summaryMembers()}
 	}
-	for i, m := range card.Members {
+	return agentSummaryCard{agentCard: card, Members: summarizeMemberViews(card.Members)}
+}
+
+func summarizeMemberViews(members []memberView) []memberSummary {
+	if members == nil {
+		return nil
+	}
+	out := make([]memberSummary, len(members))
+	for i := range members {
+		m := &members[i]
 		member := memberSummary{ID: m.ID, Name: m.Name, ParentID: m.ParentID, Depth: m.Depth,
 			Status: m.Status, CLI: m.CLI, Model: m.Usage.Model, Started: m.Started, Ended: m.Ended, Ask: m.Ask,
 			Workflow: m.Workflow, Phase: m.Phase, Activity: memberViewActivity(m)}
 		if c := m.Task; c != nil {
-			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
+			task := &taskSummary{ID: c.ID, TaskID: c.TaskID, Run: c.Run, Created: c.Created,
+				Outcome: c.Outcome, State: c.State, Role: c.Role, CLI: c.CLI, Model: c.Model,
 				Blockers: c.Blockers, ProtocolError: c.ProtocolError, ReportError: c.ReportError,
 				AutoPending: c.AutoPending, AutoNext: c.AutoNext, Round: c.Round, Rounds: c.Rounds, Latest: c.Latest}
 			if c.Question != nil {
@@ -932,7 +957,7 @@ func summarizeMembers(card agentCard) agentSummaryCard {
 			}
 			member.Task = task
 		}
-		out.Members[i] = member
+		out[i] = member
 	}
 	return out
 }
@@ -1013,7 +1038,7 @@ func codexContextUsedPercent(context, window int) int {
 }
 
 func usage(u model.Usage) usageView {
-	v := usageView{Context: u.Context, Window: u.Window, Percent: -1, Compactions: u.Compactions, CompactionNote: u.CompactionNote, Source: u.Source, Telemetry: u.Telemetry, Model: u.Model, Recache: u.Recache}
+	v := usageView{Context: u.Context, Window: u.Window, Percent: -1, Compactions: u.Compactions, CompactionNote: u.CompactionNote, Source: u.Source, Telemetry: u.Telemetry, Model: u.Model, Recache: u.Recache, byModel: u.ByModel}
 	if u.Cache != nil {
 		v.Cache = &cacheView{Warm: u.Cache.Warm, Observed: u.Cache.Observed, HitRatio: u.Cache.HitRatio, Requests: u.Cache.Requests, Misses: u.Cache.Misses, MissCause: u.Cache.MissCause, ExpiresAt: u.Cache.ExpiresAt}
 	}
@@ -1094,9 +1119,9 @@ func agentBusyStuck(a model.Agent, now time.Time) (*busyView, *stuckView) {
 	return busy, stuck
 }
 
-// ended is when an agent last changed state, zero while it still runs.
+// Only a finished turn or a terminal state has an end time.
 func ended(a model.Agent) time.Time {
-	if a.Status == model.Active || a.StatusAt.Before(a.Started) {
+	if (!a.Status.Ended() && a.Status != model.Done) || a.StatusAt.Before(a.Started) {
 		return time.Time{}
 	}
 	return a.StatusAt
@@ -1130,7 +1155,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 	v := teamView{
 		Run: m.ID, Terminal: terminal, WS: m.WorkspaceID, CWD: cwd, Engine: engine, Profile: m.Profile.Name, CLI: profileCLI(m.Profile), Leader: m.Leader,
 		Notify: m.Notify, Autonomy: m.Autonomy, Session: providers.BindExplicit(m).SessionID,
-		Status: model.Unknown, Steps: []stepGroup{}, Members: []memberView{}, Tasks: make([]taskView, 0, len(snap.Tasks)), Changes: []fileView{},
+		Status: model.Unknown, Steps: []stepGroup{}, Members: make([]memberView, 0, max(0, len(snap.Agents)-1)), Tasks: make([]taskView, 0, len(snap.Tasks)), Changes: []fileView{},
 		Conflicts: []conflictView{}, Overlaps: []overlapView{}, Asks: []askView{}, Effects: []effectView{}, Warnings: []string{}, Revision: snap.Revision, Created: m.Created, Updated: m.Created,
 		ExitCode: snap.ExitCode, EndReason: snap.EndReason, EndMemory: hostres.View(snap.EndMemory), EarlyEnd: earlyEnd(m, snap), endedAt: snap.Ended,
 		HookFailure: newHookFailureView(snap.HookFailure), UserHookFailures: snap.UserHookFailures,
@@ -1138,6 +1163,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		MemberRetention: snap.MemberRetention,
 	}
 	v.ModelSelection = providers.ProfileModel(m.Profile)
+	v.DefaultModel = managedChatModelInfo(m, cwd).DefaultModel
 	v.Lanes = runLanes(snap)
 	if m.ForkRunID != "" {
 		v.Fork = &forkRef{Run: m.ForkRunID}
@@ -1196,6 +1222,7 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 			v.Fallback = &fallbackView{From: f.From, To: f.To, Trigger: f.Trigger, At: f.At}
 		}
 		v.Plan = lead.Plan
+		v.autoContinueHeld = lead.AutoContinueHeld
 		v.LastCheck = lastCheck(lead)
 		v.EphemeralEnvs = runEphemeralEnvs(snap.Agents)
 		v.Usage = usage(lead.Usage)
@@ -1257,7 +1284,8 @@ func buildTeamView(m model.Manifest, terminal string, snap model.Snapshot, now t
 		if a.Ask == nil {
 			continue
 		}
-		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
+		ask := askView{QuestionID: questionIdentity(m, a), Run: m.ID, Name: memberName(a), Kind: a.Ask.Kind, Text: model.Clean(a.Ask.Text), Options: a.Ask.Options, OptionNotes: a.Ask.OptionNotes, OptionPreviews: a.Ask.OptionPreviews, Multi: a.Ask.Multi, Risk: a.Ask.Risk, Plan: a.Ask.Plan, Preview: a.Ask.Preview, Questions: a.Ask.Questions, At: a.Ask.At, items: a.Ask.Items, async: a.Ask.Async, Async: a.Ask.Async && a.Status == model.Active}
+		ask.ownsRunner = a.OwnsRunner()
 		if a.ParentID != "" {
 			ask.Agent = a.ID
 		}
@@ -1580,8 +1608,10 @@ func changedSinceSlices(at time.Time, groups [][]fileView, r *symlinkResolver) i
 func summarize(v teamView) agentCard {
 	s := agentCard{Run: v.Run, WS: v.WS, Terminal: v.Terminal, Profile: v.Profile, Engine: v.Engine, CLI: v.CLI, Leader: v.Leader, Autonomy: v.Autonomy, Notify: v.Notify, Budget: v.Budget, Status: v.Status, Title: v.Title, LatestTitle: v.LatestTitle, Activity: v.Now, Tone: v.Tone, Reply: v.Reply, CWD: v.CWD, Members: v.Members, Tasks: len(v.Tasks), Done: v.Done, Created: v.Created, Updated: v.Updated, Fork: v.Fork, HandedTo: v.HandedTo, Error: v.Error, Upstream: v.Upstream, ResetsClock: v.ResetsClock, ResumeText: v.ResumeText, Plan: v.Plan, LastCheck: v.LastCheck, Lanes: v.Lanes, EphemeralEnvs: v.EphemeralEnvs, Continue: v.Continue, TrustNotice: v.TrustNotice, Cleared: v.Cleared, ExitCode: v.ExitCode, EndReason: v.EndReason, EndMemory: v.EndMemory, EarlyEnd: v.EarlyEnd, HookFailure: v.HookFailure, Said: v.Said, Workflows: v.Workflows, Overlaps: v.Overlaps, Checkout: v.Checkout, EndsAsking: v.EndsAsking, Wakeup: v.Wakeup, BackgroundNames: v.BackgroundNames, View: v.View}
 	s.Usage = v.Usage
+	s.summaryMembers = v.summaryMembers
 	s.ID = v.ID
 	s.ModelSelection = v.ModelSelection
+	s.DefaultModel = v.DefaultModel
 	s.Compacting = v.Compacting
 	s.CompactingAt = compactingTime(v.Compacting, v.CompactingAt)
 	s.Effort = v.Effort
@@ -1602,10 +1632,11 @@ func summarize(v teamView) agentCard {
 	return s
 }
 
-// processItem is one block of a member's record: a message, or the actions
-// between two messages.
+// processItem is a message, a read-only event, or a block of actions.
 type processItem struct {
-	Type   string        `json:"type"` // "message" or "steps"
+	Type   string        `json:"type"` // "message", "event" or "steps"
+	Name   string        `json:"name,omitempty"`
+	ID     string        `json:"id,omitempty"`
 	At     time.Time     `json:"at,omitempty"`
 	Role   string        `json:"role,omitempty"`
 	Label  string        `json:"label,omitempty"`
@@ -1679,8 +1710,8 @@ func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail
 	return buildMemberWithMetadata(m, snap, id, nil)
 }
 
-func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta) (memberDetail, bool) {
-	for _, a := range snap.Agents {
+func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta, resetAt ...time.Time) (memberDetail, bool) {
+	for i, a := range snap.Agents {
 		if a.ID != id {
 			continue
 		}
@@ -1712,11 +1743,21 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 		roots := projectRoots(cwd)
 		v.checkout = cwd
 		v.Busy, v.Stuck = agentBusyStuck(a, time.Now())
+		if len(resetAt) > 0 && stuckBeforeReset(v.Stuck, resetAt[0]) {
+			v.Stuck = nil
+		}
 		for _, c := range a.Changes {
 			v.Changes = append(v.Changes, changeView{Path: absolute(c.Path, cwd), Rel: projectPath(c.Path, roots), Kind: c.Kind, Added: c.Added, Removed: c.Removed, Edits: c.Edits, At: c.At})
 		}
 		v.Process = process(a, v.Dispatch)
-		v.Task = taskCardOf(taskCardsWithMetadata(snap, metadata), a)
+		if taskID, ok := strings.CutPrefix(id, "task:"); ok {
+			// Paired metadata supplies the family links. Only the requested
+			// execution needs its check and worktree projected.
+			if metadata != nil {
+				snap.Agents = snap.Agents[i : i+1]
+			}
+			v.Task = taskCardsWithMetadata(snap, metadata)[taskID]
+		}
 		v.Result = memberResult(a)
 		v.Said = saidLine(a)
 		v.Workflow, v.Phase = a.Workflow, a.Phase
@@ -1749,6 +1790,10 @@ func process(a model.Agent, dispatch string) []processItem {
 	}
 	for _, e := range a.Entries {
 		flush(&e.Time)
+		if e.Origin == model.EntryPersonaRelay {
+			items = append(items, processItem{Type: "event", Name: e.Role, ID: e.NativeID, At: e.Time, Role: "system", Text: e.Text})
+			continue
+		}
 		if dispatch != "" {
 			entryLine := model.OneLine(e.Text)
 			if entryLine == dispatchLine || e.Role == "user" && strings.Contains(entryLine, dispatchLine) {

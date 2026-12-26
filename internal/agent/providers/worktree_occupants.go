@@ -59,7 +59,11 @@ func (e *WorktreeOccupantsError) Error() string {
 		return "工作树里有其他进程：" + infoText(e.Others) + "；确认要连同它们一起删除，加 --ignore-occupants"
 	}
 	if e.Unknown != nil {
-		return "这次没能读取工作树里的进程，无法判断是否有人正在使用；确认要连同未知占用一起删除，加 --ignore-occupants"
+		msg := "这次没能读取工作树里的进程，无法判断是否有人正在使用；确认要连同未知占用一起删除，加 --ignore-occupants"
+		if detail := e.Unknown.Error(); detail != "" {
+			msg += "（" + detail + "）"
+		}
+		return msg
 	}
 	return "工作树里有外部进程；确认要连同它们一起删除，加 --ignore-occupants"
 }
@@ -70,6 +74,13 @@ func infoText(list []OccupantInfo) string {
 		parts[i] = o.Text()
 	}
 	return strings.Join(parts, "、")
+}
+
+// TaskOccupantExclude names the verified managed process trees of one task so
+// external-process scanners do not report Argo's own task processes as outside
+// occupants. A pid is excluded only while its start identity still matches.
+func TaskOccupantExclude(t TaskMeta) []int {
+	return taskOccupantExclude(t)
 }
 
 // taskOccupantExclude names the managed process trees of one task. A pid is

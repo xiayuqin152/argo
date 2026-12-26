@@ -16,7 +16,7 @@ test('terminal image tokens preserve quoted spaces, Unicode, locations and cell 
 
 test('artifact routing separates markdown, images, browser and Quick Look', () => {
   for (const p of ['a.png', 'A.JPEG', 'a.svg', 'a.gif', 'a.webp']) { assert.equal(isImage(p), true); assert.equal(previewKind(p), 'image'); }
-  for (const [p, kind] of [['r.md', 'markdown'], ['r.markdown', 'markdown'], ['r.pdf', 'browser'], ['r.html', 'browser'], ['r.htm', 'browser'], ['r.docx', 'office'], ['r.ppt', 'office'], ['r.xlsx', 'office']]) assert.equal(previewKind(p), kind);
+  for (const [p, kind] of [['r.md', 'markdown'], ['r.markdown', 'markdown'], ['r.mdx', 'markdown'], ['r.ipynb', 'notebook'], ['r.mmd', 'mermaid'], ['r.mermaid', 'mermaid'], ['r.pdf', 'browser'], ['r.html', 'browser'], ['r.htm', 'browser'], ['r.docx', 'office'], ['r.ppt', 'office'], ['r.xlsx', 'office']]) assert.equal(previewKind(p), kind);
   for (const p of ['a.csv', 'a.TSV', 'x.log', 'ad.union.pack.log.2026110612', 'notes.txt', 'resp.json', 'results.jsonl', 'ev.NDJSON']) assert.equal(previewKind(p), 'data', p);
   for (const p of ['r.js', 'r.png.exe', 'r', 'a.mp4', 'x.log.gz', 'x.logs']) assert.equal(previewKind(p), null, p);
 });
@@ -58,6 +58,27 @@ test('message thumbnails never fetch remote or active URI schemes', () => {
   assert.deepEqual(referencedFiles('![x](a%ZZ.png)', '/repo'), []);
   assert.deepEqual(referencedFiles('relative.png', ''), []);
 });
+test('plain and quoted image paths keep literal percent characters; only Markdown destinations URI-decode', () => {
+  const literal = '/tmp/100%20中文.png', malformedEscape = '/tmp/100%ZZ.png';
+  const actual = {
+    tokens: [literal, malformedEscape].map((text) => imagePathTokens(text).map((t) => t.path)),
+    plain: referencedFiles(literal, '/repo'),
+    quoted: referencedFiles(`"${literal}"`, '/repo'),
+    chatPlain: extractChatImagePaths(literal, '/repo').paths,
+    chatQuoted: extractChatImagePaths(`请用 Read查看图片：@"${literal}"`, '/repo').paths,
+    markdown: referencedFiles('![x](/tmp/100%20%E4%B8%AD%E6%96%87.png)', '/repo'),
+    chatMarkdown: extractChatImagePaths('![x](/tmp/100%20%E4%B8%AD%E6%96%87.png)', '/repo').paths,
+  };
+  assert.deepEqual(actual, {
+    tokens: [[literal], [malformedEscape]],
+    plain: [literal],
+    quoted: [literal],
+    chatPlain: [literal],
+    chatQuoted: [literal],
+    markdown: ['/tmp/100 中文.png'],
+    chatMarkdown: ['/tmp/100 中文.png'],
+  });
+});
 test('inline thumbnails only accept bounded raster data URIs', () => {
   assert.equal(inlineURL({ type: 'image/png', data: 'YWJjZA==' }), 'data:image/png;base64,YWJjZA==');
   for (const image of [null, { type: 'image/svg+xml', data: 'AAAA' }, { type: 'text/html', data: 'AAAA' }, { type: 'image/png', data: '<script>' }, { type: 'image/png', data: 'a'.repeat(28 * 1024 * 1024 + 1) }]) assert.equal(inlineURL(image), null);
@@ -72,6 +93,15 @@ test('imagePathTokens strips leading @ on mentions without dropping internal @ o
   assert.equal(tokens[2].line, 3);
   assert.equal(tokens[2].col, 4);
   assert.deepEqual(referencedFiles('请看 @/abs/path.png 和 @"/dir/a b.jpg"', '/repo'), ['/dir/a b.jpg', '/abs/path.png']);
+});
+
+test('chat attachment lines compact only exact Argo references outside code fences', () => {
+  const keep = ['查看附件', '请查看 文件引用：@/tmp/notes.txt', '文件引用：@relative',
+    '文件引用：@/tmp/a.txt 正文', '文件引用："/tmp/line\\nbreak"', '~~~', '文件引用：@/tmp/example', '~~~'].join('\n');
+  const files = ['/tmp/notes.txt', '/资料/有 空格.pdf', '/tmp/引号"文件.csv'];
+  const text = [keep, '文件引用：@/tmp/notes.txt', '文件引用：@"/资料/有 空格.pdf"', '文件引用："/tmp/引号\\"文件.csv"'].join('\n');
+  assert.deepEqual(extractChatImagePaths(text), { displayText: keep, files, paths: [] });
+  assert.deepEqual(extractChatImagePaths('文件引用："/tmp/only"'), { displayText: '', files: ['/tmp/only'], paths: [] });
 });
 
 test('extractChatImagePaths parses Argo attachment lines, Persona attached_images, and local/Markdown paths while stripping only extracted boilerplate', () => {
@@ -356,7 +386,6 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   const prevBtn = m.box.querySelector('.image-nav-prev');
   const nextBtn = m.box.querySelector('.image-nav-next');
   const filmButtons = m.box.querySelectorAll('.image-filmstrip-item');
-  const openCodeBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '在 VS Code 打开');
   const copyBtn = [...m.box.querySelectorAll('.image-tools button')].find((b) => b.textContent === '复制图片');
 
   assert.equal(m.heading.textContent, 'inline-shot.png');
@@ -366,13 +395,10 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(nextBtn.disabled, false);
   assert.equal(filmButtons.length, 3);
   assert.equal(filmButtons[1].getAttribute('aria-current'), 'true');
-  // Active item 1 has no path and no loaded canvas yet -> 在 VS Code 打开 disabled until load (and re-disabled on error).
-  assert.equal(openCodeBtn.disabled, true);
   dispatch(img, 'error');
-  assert.equal(openCodeBtn.disabled, true);
   assert.match(m.box.querySelector('.error-text').textContent, /无法读取/);
 
-  // Zoom in before sliding, then ArrowRight -> steps to index 2, resets zoom & error, updates title/counter/openCode.
+  // Zoom in before sliding, then ArrowRight -> steps to index 2, resets zoom & error, updates title/counter.
   dispatch(document.body, 'keydown', { key: '=' });
   assert.equal(zoomOut.textContent, '125%');
   h.scrollCalls.length = 0;
@@ -390,19 +416,16 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(filmButtons[2].getAttribute('aria-current'), 'true');
   assert.equal(filmButtons[1].getAttribute('aria-current'), null);
   assert.equal(h.scrollCalls.at(-1)?.node, filmButtons[2], 'goTo scrolls active filmstrip thumb into view');
-  assert.equal(openCodeBtn.disabled, false, 'path-backed active item enables VS Code open');
 
   // Clamping past end stays at 3 / 3.
   dispatch(document.body, 'keydown', { key: 'ArrowRight' });
   assert.equal(counter.textContent, '3 / 3');
 
-  // Active copy, open-path, and dragstart reflect CURRENT item (index 2: last.webp), not initial slide!
+  // Active copy and dragstart reflect CURRENT item (index 2: last.webp), not initial slide!
   copyBtn.click();
   await Promise.resolve();
   assert.equal(h.copied.at(-1).op, 'copy');
   assert.equal(h.copied.at(-1).payload.url, gallery[3].leafUrl);
-  openCodeBtn.click();
-  assert.deepEqual(JSON.parse(JSON.stringify(h.busEvents.at(-1))), { type: 'open-path', payload: { ctx: 'c1', path: '/tmp/last.webp', terminal: 't1' } });
   dispatch(img, 'dragstart');
   assert.equal(h.posts.at(-1).op, 'drag');
   assert.equal(h.posts.at(-1).url, gallery[3].leafUrl);
@@ -420,20 +443,15 @@ test('viewImage multi-image gallery: keyboard nav, clamping, title & counter, zo
   assert.equal(prevBtn.disabled, true);
   dispatch(document.body, 'keydown', { key: 'ArrowLeft' });
   assert.equal(counter.textContent, '1 / 3', 'clamped at start');
-  openCodeBtn.click();
-  assert.equal(h.busEvents.at(-1).payload.path, '/tmp/first.png');
 
   dispatch(document.body, 'keydown', { key: 'End' });
   assert.equal(counter.textContent, '3 / 3');
   filmButtons[1].click();
   assert.equal(counter.textContent, '2 / 3');
   assert.equal(m.heading.textContent, 'inline-shot.png');
-  // Once raster image loads on a path-less item, 在 VS Code 打开 enables.
-  assert.equal(openCodeBtn.disabled, true);
   img.naturalWidth = 100;
   img.naturalHeight = 80;
   dispatch(img, 'load');
-  assert.equal(openCodeBtn.disabled, false, 'loaded raster canvas enables VS Code open');
 
   // Trackpad horizontal wheel steps once and enforces 280ms cooldown.
   const w1 = dispatch(viewport, 'wheel', { deltaX: 40, deltaY: 2 });

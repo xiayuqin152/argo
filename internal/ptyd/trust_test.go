@@ -59,6 +59,45 @@ func TestClaudeTrustMatcherFromNativeScreen(t *testing.T) {
 	if got := claudeTrustMatchText("Do you want to proceed?\n❯ 1. Yes", trustFixtureCwd); got.action != trustActionNone {
 		t.Fatalf("permission prompt = %+v", got)
 	}
+
+	// Claude Code 2.1.358 redesigned trust screen ("Trust this folder?" vs broadened "home folder?").
+	v2Folder := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Trust this folder?",
+		"",
+		" " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking. Learn more",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(v2Folder, trustFixtureCwd); got.action != trustActionDown {
+		t.Fatalf("v2 folder trust = %+v, want Down", got)
+	}
+	v2FocusedYes := strings.Replace(strings.Replace(v2Folder, "❯ No, exit", "  No, exit", 1), "  Yes, I trust this folder", "❯ Yes, I trust this folder", 1)
+	if got := claudeTrustMatchText(v2FocusedYes, trustFixtureCwd); got.action != trustActionEnter {
+		t.Fatalf("v2 focused Yes = %+v, want Enter", got)
+	}
+	v2BroadHome := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		" Trust this repository and your home folder?",
+		"",
+		" /tmp",
+		" Opened from " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking. Learn more",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this repository and my home folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(v2BroadHome, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("v2 broad home trust = %+v, want Reject", got)
+	}
 }
 
 func TestNewTrustObserverRequiresOwnedLaunch(t *testing.T) {
@@ -248,3 +287,136 @@ func TestTrustObserverReleasesEmulatorAndDoneFastPath(t *testing.T) {
 	tr2.observe(nil, []byte("more"), 9)
 	tr2.mu.Unlock()
 }
+
+func TestTrustStaleTimerGenerationIsNoop(t *testing.T) {
+	t.Parallel()
+	cwd := t.TempDir()
+	meta, _ := json.Marshal(map[string]string{"run": "run-gen", "engine": "claude"})
+	spec := &TrustSpec{Kind: "claude-trust", Run: "run-gen", Engine: "claude", Path: cwd}
+	argv := []string{"/bin/argo", "_agent", "run-gen", "--", "claude"}
+
+	tr, err := newTrustObserver(spec, argv, meta, cwd, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.close()
+
+	// 1. Direct stale generation call after phase re-arm must be a complete no-op.
+	tr.mu.Lock()
+	staleGen := tr.timerGen
+	origSlot := tr.slot
+	if staleGen != 1 || origSlot == nil || tr.emu == nil {
+		tr.mu.Unlock()
+		t.Fatalf("initial state: gen=%d slot=%v emu=%v", staleGen, origSlot, tr.emu)
+	}
+	tr.phase = trustWaitFocus
+	tr.armLocked(trustFocusWait)
+	focusGen := tr.timerGen
+	tr.mu.Unlock()
+	if focusGen != staleGen+1 {
+		t.Fatalf("armLocked gen = %d, want %d", focusGen, staleGen+1)
+	}
+
+	tr.timeoutGen(staleGen)
+	tr.mu.Lock()
+	if tr.closed || tr.done.Load() || tr.phase != trustWaitFocus || tr.slot != origSlot || tr.emu != origSlot.emu || tr.reason != "" {
+		tr.mu.Unlock()
+		t.Fatalf("stale timeoutGen(%d) mutated active phase: closed=%v done=%v phase=%d slot=%v reason=%q",
+			staleGen, tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.reason)
+	}
+
+	// 2. Real time.AfterFunc firing while tr.mu is held across a phase transition
+	// must be ignored once it acquires tr.mu.
+	tr.armLocked(time.Millisecond)
+	time.Sleep(15 * time.Millisecond) // let the previous generation timer fire and block on tr.mu.Lock()
+	tr.phase = trustWaitComposer
+	tr.armLocked(trustAcceptWait)
+	composerGen := tr.timerGen
+	tr.mu.Unlock()
+
+	time.Sleep(20 * time.Millisecond)
+	tr.mu.Lock()
+	if tr.closed || tr.done.Load() || tr.phase != trustWaitComposer || tr.slot != origSlot || tr.emu != origSlot.emu {
+		tr.mu.Unlock()
+		t.Fatalf("raced stale AfterFunc aborted new phase: closed=%v done=%v phase=%d slot=%v reason=%q",
+			tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.reason)
+	}
+	tr.mu.Unlock()
+
+	// 3. Current generation timeout still closes observer and releases slot.
+	tr.timeoutGen(composerGen)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.closed || !tr.done.Load() || tr.phase != trustRejected || tr.slot != nil || tr.emu != nil {
+		t.Fatalf("current timeoutGen(%d) did not close observer: closed=%v done=%v phase=%d slot=%v emu=%v",
+			composerGen, tr.closed, tr.done.Load(), tr.phase, tr.slot, tr.emu)
+	}
+}
+
+func TestTrustRefusesSymlinkHomeRootAndWrappedUnsafeGrants(t *testing.T) {
+	fakeHomeReal := filepath.Join(t.TempDir(), "real-home")
+	if err := os.MkdirAll(fakeHomeReal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fakeHomeLink := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(fakeHomeReal, fakeHomeLink); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(t.TempDir(), "root-link")
+	if err := os.Symlink("/", rootLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHomeLink)
+
+	meta, _ := json.Marshal(map[string]string{"run": "run-sym", "engine": "claude"})
+	argv := []string{"/bin/argo", "_agent", "run-sym", "--", "claude"}
+	for _, badDir := range []string{fakeHomeLink, fakeHomeReal, rootLink} {
+		spec := &TrustSpec{Kind: "claude-trust", Run: "run-sym", Engine: "claude", Path: badDir}
+		if tr, err := newTrustObserver(spec, argv, meta, badDir, 80, 24); err == nil || tr != nil {
+			t.Fatalf("newTrustObserver(%q) accepted symlinked/canonical home or root: %v", badDir, err)
+		}
+		if trustPathMatches([]string{badDir}, badDir) || trustPathMatches([]string{fakeHomeReal}, badDir) || trustPathMatches([]string{"/"}, badDir) {
+			t.Fatalf("trustPathMatches(%q) accepted forbidden home or root", badDir)
+		}
+	}
+
+	// Narrow-pane wrapped unsafe-grant warnings and wrapped home-folder headings must reject.
+	wrappedUnsafeV2 := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Trust this folder?",
+		"",
+		" " + trustFixtureCwd,
+		"",
+		" Files here can run code without asking.",
+		" Learn more",
+		" Project settings in this folder will apply",
+		" without asking.",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(wrappedUnsafeV2, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("wrapped unsafe V2 grant = %+v, want Reject", got)
+	}
+
+	wrappedHomeV2 := strings.Join([]string{
+		"────────────────────────────────────────",
+		" Trust this repository and your",
+		" home folder?",
+		"",
+		" /tmp",
+		"",
+		" Files here can run code without asking.",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this repository",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	if got := claudeTrustMatchText(wrappedHomeV2, trustFixtureCwd); got.action != trustActionReject {
+		t.Fatalf("wrapped V2 home heading = %+v, want Reject", got)
+	}
+}
+

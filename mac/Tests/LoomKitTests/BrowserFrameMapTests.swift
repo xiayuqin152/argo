@@ -276,4 +276,14 @@ final class BrowserFrameMapTests: XCTestCase {
         XCTAssertNil(BrowserFrameCompose.extractIframeRef("[ref=e3"))
         XCTAssertNil(BrowserFrameCompose.extractIframeRef("- iframe"))
     }
+
+    func testHasTextOnlyCatchesBrowserFrameStaleAndChecksPermissions() throws {
+        let frames = try LoomSource.read("BrowserPageFrames.swift")
+        let hasText = try LoomSource.slice(frames, from: "func hasText(_ text: String) async throws -> Bool {", to: "func elementBox(ref raw: String)")
+        XCTAssertFalse(hasText.contains("try?"), "hasText must not swallow controlRevoked, takenOver, cancelled, timeout, or JS errors")
+        XCTAssertTrue(hasText.contains("if try await agent(t, \"return __loomAgent.hasText(text, key)\", [\"text\": text, \"key\": t.key]) as? Bool == true"))
+        let staleCatch = try LoomSource.slice(hasText, from: "catch is BrowserFrameStale {", to: "return false")
+        XCTAssertTrue(staleCatch.contains("try check()"))
+        XCTAssertTrue(staleCatch.contains("continue"))
+    }
 }

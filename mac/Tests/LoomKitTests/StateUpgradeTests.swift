@@ -48,12 +48,13 @@ final class StateUpgradeTests: XCTestCase {
         return (store, url)
     }
 
-    func testA2LayoutFileReadsBackTheSame() throws {
+    func testA2LayoutPreservesWorkingSetsAndDropsRetiredIDE() throws {
         let a2 = try fixture("shell-layout.json")
         let (store, _) = try placeLayout(a2)
         XCTAssertEqual(store.fileState(hostID: host), .current)
         let record = try XCTUnwrap(store.record(hostID: host))
-        XCTAssertEqual(try canonical(record), try canonical(try json(a2)), "every field A2 stored comes back unchanged")
+        let a2Workspaces = try XCTUnwrap(try json(a2)["workspaces"] as? [String: Any])
+        XCTAssertEqual(record["lastWs"] as? String, try json(a2)["lastWs"] as? String)
         // And it is what the A2 page had in localStorage for each workspace.
         let page = try json(try fixture("page.json"))
         let local = try XCTUnwrap(page["localStorage"] as? [String: String])
@@ -61,7 +62,15 @@ final class StateUpgradeTests: XCTestCase {
         for ws in ["ws-alpha", "ws-beta"] {
             let ui = try XCTUnwrap((workspaces[ws] as? [String: Any])?["ui"] as? [String: Any])
             let stored = try json(Data(try XCTUnwrap(local["loom.ws.\(ws)"]).utf8))
-            for key in ["ctx", "contexts", "editorTabs", "sizes", "collapsed", "codeHidden", "sidebarHidden"] where stored[key] != nil && !(stored[key] is NSNull) {
+            let workspace = try XCTUnwrap(a2Workspaces[ws] as? [String: Any])
+            var expected = try XCTUnwrap(workspace["ui"] as? [String: Any])
+            expected.removeValue(forKey: "editorTabs")
+            expected.removeValue(forKey: "codeHidden")
+            var sizes = try XCTUnwrap(expected["sizes"] as? [String: Any])
+            sizes.removeValue(forKey: "code")
+            expected["sizes"] = sizes
+            XCTAssertEqual(try canonical(ui), try canonical(expected))
+            for key in ["ctx", "contexts", "collapsed", "sidebarHidden"] where stored[key] != nil && !(stored[key] is NSNull) {
                 XCTAssertEqual(try canonical([key: try XCTUnwrap(ui[key])]), try canonical([key: try XCTUnwrap(stored[key])]), "\(ws).\(key)")
             }
         }
@@ -93,18 +102,13 @@ final class StateUpgradeTests: XCTestCase {
         XCTAssertTrue(store.save(hostID: host, snapshot: try json(try fixture("shell-layout.json"))))
     }
 
-    func testOneUnusableWorkspaceOrEditorTabIsSkippedNotTheWholeLayout() throws {
+    func testUnreadableWorkspaceAndOldIDEStateDoNotHideOtherWorkspaces() throws {
         var doc = try json(try fixture("shell-layout.json"))
         var workspaces = try XCTUnwrap(doc["workspaces"] as? [String: Any])
         workspaces["ws-broken"] = ["savedAt": "x", "ui": [:] as [String: Any]] as [String: Any]
         var alpha = try XCTUnwrap(workspaces["ws-alpha"] as? [String: Any])
         var ui = try XCTUnwrap(alpha["ui"] as? [String: Any])
-        var tabs = try XCTUnwrap(ui["editorTabs"] as? [String: Any])
-        var list = try XCTUnwrap(tabs["tabs"] as? [Any])
-        list.insert(["id": "bad/id", "title": "x", "context": "root:/x", "roots": ["/x"]] as [String: Any], at: 0)
-        list.append(["id": "rel", "title": "y", "context": "root:/y", "roots": ["relative"]] as [String: Any])
-        tabs["tabs"] = list
-        ui["editorTabs"] = tabs
+        ui["editorTabs"] = ["tabs": "broken"]
         ui["codeFocused"] = true
         ui["codeFocusRestore"] = ["codeHidden": false, "sidebarHidden": true] as [String: Any]
         alpha["ui"] = ui
@@ -115,15 +119,10 @@ final class StateUpgradeTests: XCTestCase {
         let got = try XCTUnwrap(record["workspaces"] as? [String: Any])
         XCTAssertEqual(Set(got.keys), ["ws-alpha", "ws-beta"])
         let gotUi = try XCTUnwrap((got["ws-alpha"] as? [String: Any])?["ui"] as? [String: Any])
-        let ids = try XCTUnwrap((gotUi["editorTabs"] as? [String: Any])?["tabs"] as? [[String: Any]]).compactMap { $0["id"] as? String }
-        XCTAssertEqual(ids, ["ed-a", "ed-b"])
-        XCTAssertEqual(gotUi["codeFocused"] as? Bool, true, "editor focus mode survives the shell copy")
-        XCTAssertEqual((gotUi["codeFocusRestore"] as? [String: Any])?["sidebarHidden"] as? Bool, true)
-        // A malformed container drops only editorTabs.
-        XCTAssertNil(HostLayoutSanitizer.sanitizeEditorTabs(["tabs": "x"]))
-        XCTAssertEqual(HostLayoutSanitizer.sanitizeUi(["ctx": "root:/a", "editorTabs": "x"])?["ctx"] as? String, "root:/a")
-        let many = (0..<14).map { ["id": "t\($0)", "title": "t", "context": "root:/a", "roots": ["/a"]] as [String: Any] }
-        XCTAssertEqual((HostLayoutSanitizer.sanitizeEditorTabs(["tabs": many])?["tabs"] as? [Any])?.count, 12)
+        XCTAssertNil(gotUi["editorTabs"])
+        XCTAssertNil(gotUi["codeFocused"])
+        XCTAssertNil(gotUi["codeFocusRestore"])
+        XCTAssertEqual(gotUi["ctx"] as? String, ui["ctx"] as? String)
     }
 
     // MARK: Page user state
@@ -280,6 +279,49 @@ final class StateUpgradeTests: XCTestCase {
         try newer.write(to: store.fileURL(host), options: [.atomic])
         XCTAssertFalse(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":20}", 99)]))
         XCTAssertEqual(store.state(hostID: host), .newer)
+    }
+
+    func testPageStateStoreForgetCacheAndDelete() throws {
+        let store = pageStore()
+        let other = UUID()
+        XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":15}", 10)]))
+        XCTAssertTrue(store.apply(hostID: other, writes: [("loom.settings", "{\"termFont\":16}", 10)]))
+
+        // Warm hit before forgetCache.
+        let hitsBefore = store.cacheHits
+        let readsBefore = store.diskReads
+        XCTAssertEqual(store.entries(hostID: host)["loom.settings"]?.value, "{\"termFont\":15}")
+        XCTAssertEqual(store.cacheHits, hitsBefore + 1)
+        XCTAssertEqual(store.diskReads, readsBefore)
+
+        // forgetCache evicts only that host's cached entry without touching disk or other hosts.
+        store.forgetCache(hostID: host)
+        let readsAfterForget = store.diskReads
+        let hitsAfterForget = store.cacheHits
+        XCTAssertEqual(store.entries(hostID: host)["loom.settings"]?.value, "{\"termFont\":15}")
+        XCTAssertEqual(store.diskReads, readsAfterForget + 1, "forgetCache must evict cached entry")
+        XCTAssertEqual(store.cacheHits, hitsAfterForget)
+        XCTAssertEqual(store.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}")
+        XCTAssertEqual(store.cacheHits, hitsAfterForget + 1, "other host stays cached")
+
+        // delete removes only that host's file and clears its cache; deleting twice is harmless.
+        try store.delete(hostID: host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(host).path))
+        XCTAssertEqual(store.state(hostID: host), .absent)
+        XCTAssertTrue(store.entries(hostID: host).isEmpty)
+        try store.delete(hostID: host)
+        XCTAssertEqual(store.entries(hostID: other)["loom.settings"]?.value, "{\"termFont\":16}", "other host is untouched")
+
+        // Real I/O errors are propagated instead of swallowed.
+        XCTAssertTrue(store.apply(hostID: host, writes: [("loom.settings", "{\"termFont\":17}", 20)]))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: store.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.directory.path) }
+        guard !FileManager.default.isWritableFile(atPath: store.directory.path) else {
+            throw XCTSkip("目录仍可写（例如以 root 运行），无法构造删除失败")
+        }
+        XCTAssertThrowsError(try store.delete(hostID: host)) { error in
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
+        }
     }
 
     func testWriterAppliesPageStateInOrderBeforeABarrier() throws {

@@ -61,7 +61,8 @@ func auditOrigin(raw string) string {
 }
 
 func (h *Hub) loadAudit() error {
-	doc, err := auditKind.Load(filepath.Join(h.layout.State, "audit.json"))
+	path := filepath.Join(h.layout.State, "audit.json")
+	doc, err := auditKind.Load(path)
 	if err != nil {
 		return err
 	}
@@ -71,7 +72,12 @@ func (h *Hub) loadAudit() error {
 	}
 	var f auditFile
 	if err := json.Unmarshal(doc.Data, &f); err != nil {
-		return fmt.Errorf("browser audit: %w", err)
+		w, rerr := auditKind.Reject(path, doc, err)
+		if rerr != nil {
+			return fmt.Errorf("browser audit: %w", rerr)
+		}
+		h.auditWarning = w
+		return nil
 	}
 	h.audit = slices.Clone(f.Items[max(0, len(f.Items)-MaxAuditEvents):])
 	return nil

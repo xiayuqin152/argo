@@ -4,9 +4,7 @@ import { previewArtifact } from './images.js';
 // the "ui" feed of the window's event socket (events.js, /api/events; follows
 // the workspace) pushes {type:"ui", id, op, ws, run, terminal, …}; the page does
 // it and answers POST /api/ui/ack {id, ok, result?|error} within 10 s.
-//   open {path, line?, column?} / diff {path} / changed {repo} → the VS Code
-//     bridge in the context owning the path (the caller terminal's context
-//     when it contains the path); acknowledged once handed to loomd
+//   open, diff, editor.diff and changed use native file and review views.
 //   notify {title, body?, key?} → native bridge notify / Notification API
 //   terminal.new {cwd, title?, focus} → POST /api/terminals in the context
 import { LiveSocket, apiFor, api } from './api.js';
@@ -37,7 +35,6 @@ import { effectiveAppearance } from './appearance.js';
 import { currentScheme } from './term-scheme.js';
 import { savedScrollback, terminalDiagnostics } from './terminal-diagnostics.js';
 
-export const ACK_WITHIN = 8000; // loomd waits 10 s
 let subscribed = false; // the ui feed follows the current workspace
 let hooks = {};
 const done = new HostScopedSet();  // event ids already handled (a reconnect may deliver again), per host
@@ -61,6 +58,10 @@ export function reportBack() {
   leaving = false;
   lastSent = 0;
   markActivity();
+}
+export function syncLeaveState(on) {
+  leaving = !!on;
+  if (leaving) sendFeed('ui', { type: 'leave' });
 }
 function markActivity() {
   lastActivity = Date.now();
@@ -119,16 +120,16 @@ export function connectUiEvents(wsId, h) {
     onState: (state) => {
       if (state !== 'open') return;
       lastThemeReport = '';
-      healthSocketOpened();
+      healthSocketOpened(hostID);
       if (leaving) sendFeed('ui', { type: 'leave' }); else maybePresent();
       reportTheme();
     },
     onData: (m) => {
-      if (m?.type === 'health') { applyHealthPush(m); return; } // FT16-01, no receipt
+      if (m?.type === 'health') { applyHealthPush(m, hostID); return; } // FT16-01, no receipt
       if (m?.type !== 'ui' || typeof m.id !== 'string' || typeof m.op !== 'string') return;
       // WF-08: a one-way notice (no receipt, no workspace switch): an Agent
       // answered a review note; review.js marks that Agent's pane head.
-      if (m.op === 'review.replied') { if (str(m.run) && str(m.note)) bus.emit('review-replied', { run: m.run, note: m.note, repo: m.repo || '', path: m.path || '', line: posInt(m.line) }); return; }
+      if (m.op === 'review.replied') { if (str(m.run) && str(m.note)) bus.emit('review-replied', { hostID, ws: m.ws || '', run: m.run, note: m.note, repo: m.repo || '', path: m.path || '', line: posInt(m.line) }); return; }
       handle(m, hostID);
     },
   });
@@ -155,8 +156,14 @@ async function handle(ev, hostID) {
 
 // The context for a path in workspace ws: the caller terminal's context when
 // it contains the path, else the deepest root containing it.
+function previewCtx(ev, path, ws = app.ws) {
+  const own = ev.context || (ev.terminal ? hooks.paneCtx?.(ev.terminal) : null);
+  if (own && contextRoots(ws, own).some((r) => within(path, r))) return own;
+  return contextOf(ws, path) || own || app.ui?.ctx || null;
+}
+
 function ctxFor(ev, path, ws = app.ws) {
-  const own = ev.terminal ? hooks.paneCtx?.(ev.terminal) : null;
+  const own = ev.context || (ev.terminal ? hooks.paneCtx?.(ev.terminal) : null);
   if (own && contextRoots(ws, own).some((r) => within(path, r))) return own;
   const c = contextOf(ws, path);
   if (!c) throw new Error((ws === app.ws ? '路径不在当前工作区的根目录里：' : `路径不在工作区「${ws.name}」的根目录里：`) + path);
@@ -164,19 +171,6 @@ function ctxFor(ev, path, ws = app.ws) {
 }
 const str = (v) => typeof v === 'string' && v !== '';
 const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
-function toCode(msg) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const t = setTimeout(() => { settled = true; reject(new Error('该上下文的 VS Code 还没打开')); }, ACK_WITHIN);
-    hooks.code(msg, (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(t);
-      if (ok) resolve(null); else reject(new Error('该上下文的 VS Code 还没打开'));
-    });
-  });
-}
-
 const wsLabel = (w) => {
   const p = (app.projects || []).find((x) => x.id === w.projectId);
   return p && p.name !== w.name ? `${p.name} · ${w.name}` : w.name;
@@ -211,24 +205,34 @@ async function perform(ev, hostID) {
   const api = apiFor(hostID);
   // A link a program opens never switches the workspace or context under
   // the user (BG121-01): outside the one in view it is only offered.
-  if (ev.op === 'url') return openUrl(ev);
+  if (ev.op === 'url') return openUrl(ev, hostID);
   const where = eventWorkspace(ev, app.wsId, app.workspaces.map((w) => w.id));
   if (where.error) throw new Error(where.error);
   if (where.ask) { void askWorkspace(ev, where.ask, hostID); return { asked: where.ask }; }
-  if (switchesWorkspace(ev, where.ws, app.wsId)) await hooks.switchWorkspace(where.ws);
+  if (switchesWorkspace(ev, where.ws, app.wsId)) {
+    await hooks.switchWorkspace(where.ws);
+    if (!hostFocused(hostID) || where.ws !== app.wsId) throw new Error('工作区已切换，没有执行');
+  }
   switch (ev.op) {
-    case 'preview':
-      if (previewKind(ev.path) === 'markdown') return hooks.file({ ws: app.wsId, path: ev.path, ctx: ctxFor(ev, ev.path), terminal: ev.terminal, hostID });
+    case 'preview': {
+      const pKind = previewKind(ev.path);
+      if (pKind === 'markdown' || pKind === 'notebook' || pKind === 'mermaid') return hooks.file({ ws: app.wsId, path: ev.path, ctx: previewCtx(ev, ev.path), terminal: ev.terminal, hostID });
       return previewArtifact({ ws: ev.ws || app.wsId, path: ev.path, terminal: ev.terminal, ctx: ev.terminal ? hooks.paneCtx?.(ev.terminal) : contextOf(app.ws, ev.path) });
-    case 'open': case 'diff': {
-      if (!str(ev.path)) throw new Error('缺少 path');
-      if (ev.op === 'open') return hooks.file({ ws: app.wsId, path: ev.path, ctx: ctxFor(ev, ev.path), line: posInt(ev.line), terminal: ev.terminal, hostID });
-      const msg = { type: ev.op, context: ctxFor(ev, ev.path), path: ev.path };
-      return toCode(msg);
     }
-    case 'changed': {
-      if (!str(ev.repo)) throw new Error('缺少 repo');
-      return toCode({ type: 'changed', context: ctxFor(ev, ev.repo), repo: ev.repo });
+    case 'review.open': {
+      const ctx = ev.repo ? ctxFor(ev, ev.repo) : app.ui.ctx;
+      return hooks.code({ hostID, ws: app.wsId, ctx, repo: ev.repo, title: ev.title, type: ev.op, review: ev.review });
+    }
+    case 'open': case 'diff': case 'editor.diff': case 'changed': {
+      const path = ev.op === 'changed' ? ev.repo : ev.path;
+      if (!str(path)) throw new Error(ev.op === 'changed' ? '缺少 repo' : '缺少 path');
+      const source = { hostID, ws: app.wsId, ctx: ctxFor(ev, path), terminal: ev.terminal, preserveFocus: !!ev.preserveFocus };
+      if (ev.op === 'open') return hooks.file({ ...source, path, line: posInt(ev.line), column: posInt(ev.column) });
+      if (ev.op === 'editor.diff') {
+        if (typeof ev.before !== 'string' || typeof ev.after !== 'string') throw new Error('缺少改动快照');
+        return hooks.code({ ...source, type: ev.op, path, before: ev.before, after: ev.after, title: ev.title });
+      }
+      return hooks.code({ ...source, type: ev.op, repo: ev.repo, path: ev.path });
     }
     case 'notify': {
       if (!str(ev.title)) throw new Error('缺少标题');
@@ -286,7 +290,7 @@ async function perform(ev, hostID) {
   throw new Error('页面不认识这个操作：' + ev.op);
 }
 
-function openUrl(ev) {
+function openUrl(ev, hostID = activeHostID()) {
   const here = !str(ev.ws) || ev.ws === app.wsId;
   const ctx = here && ev.terminal ? hooks.paneCtx?.(ev.terminal) : null;
   const key = ctx ? hooks.paneKey?.(ev.terminal) : null;
@@ -295,7 +299,7 @@ function openUrl(ev) {
   // native open so that only the tab opened for this link becomes the caller's.
   // reuse: that caller's own tab, which loomd moves to the link instead (the
   // answer says `reused` and nothing is opened here).
-  const done = openRequestedLink(ev.url, { native: inNativeShell(), swap: !!app.settings.browserLinkSwap, ctx: ctx || undefined, key: key || undefined,
+  const done = openRequestedLink(ev.url, { native: inNativeShell(), swap: !!app.settings.browserLinkSwap, ctx: ctx || undefined, key: key || undefined, hostID,
     foreground: !!ctx && ctx === app.ui.ctx, where, claim: str(ev.claim) ? ev.claim : undefined, reuse: str(ev.reuse) ? ev.reuse : undefined });
   return { opened: done.opened, ...(done.reused ? { reused: true } : {}) };
 }

@@ -1,9 +1,11 @@
 package hostres
 
 import (
+	"context"
 	"errors"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Task admission (tasks.maxCPU / tasks.maxMem) reads the machine here, from
@@ -32,34 +34,48 @@ type Usage struct {
 	SpanSec    float64
 }
 
-var usageState struct {
-	mu   sync.Mutex
-	last *counters
-}
+// A cold reading holds the sampler for the entire interval. Waiters must
+// be able to leave before that reading finishes.
+var (
+	usageLock = semaphore.NewWeighted(1)
+	lastUsage *counters
+)
 
 // ReadUsage samples CPU over at least usageSampleSpan and memory now. An
 // error means the machine cannot be sampled; admission holds new work and
 // says so instead of starting blind.
 func ReadUsage() (Usage, error) {
-	usageState.mu.Lock()
-	defer usageState.mu.Unlock()
-	base := usageState.last
+	return ReadUsageContext(context.Background())
+}
+
+// ReadUsageContext lets a queue observer stop waiting for the CPU sample
+// without making an admission decision from a shortened interval.
+func ReadUsageContext(ctx context.Context) (Usage, error) {
+	if err := usageLock.Acquire(ctx, 1); err != nil {
+		return Usage{}, err
+	}
+	defer usageLock.Release(1)
+	base := lastUsage
 	if base == nil || time.Since(base.at) < usageSampleSpan || time.Since(base.at) > usageReuse {
-		c, err := readCPUCounters(usageProc)
+		c, err := readCPUCountersFor(usageProc, defaultCgroupRoot)
 		if err != nil {
 			return Usage{}, err
 		}
 		c.at = time.Now()
-		base, usageState.last = &c, &c
-		time.Sleep(usageSampleSpan)
+		base, lastUsage = &c, &c
+		select {
+		case <-ctx.Done():
+			return Usage{}, ctx.Err()
+		case <-time.After(usageSampleSpan):
+		}
 	}
-	cur, err := readCPUCounters(usageProc)
+	cur, err := readCPUCountersFor(usageProc, defaultCgroupRoot)
 	if err != nil {
 		return Usage{}, err
 	}
 	cur.at = time.Now()
-	usageState.last = &cur
-	mem, err := readMemory(usageProc)
+	lastUsage = &cur
+	mem, err := readMemoryFor(usageProc, defaultCgroupRoot)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -67,33 +83,41 @@ func ReadUsage() (Usage, error) {
 }
 
 // usageFrom turns two CPU counter readings and one memory gauge into the
-// busy and used percentages. The CPU arithmetic is the monitor's (fillRates):
-// busy = total − idle − iowait, so time spent waiting for I/O does not count
-// as CPU work. Inconsistent counters are an error, never a fabricated zero.
+// busy and used percentages. With a constrained container CPU quota the busy
+// share is delta usage over the quota capacity; otherwise it is the monitor's
+// /proc/stat arithmetic (fillRates): busy = total − idle − iowait, so time
+// spent waiting for I/O does not count as CPU work. Inconsistent counters are
+// an error, never a fabricated zero.
 func usageFrom(a, b counters, mem Memory) (Usage, error) {
-	if !a.hasCPU || !b.hasCPU {
-		return Usage{}, errors.New("这台机器没有 CPU 计数器")
-	}
-	if b.cpuTotal <= a.cpuTotal {
-		return Usage{}, errors.New("CPU 计数器没有前进，无法计算占用率")
-	}
-	total := float64(b.cpuTotal - a.cpuTotal)
-	if b.cpuIdle < a.cpuIdle {
-		return Usage{}, errors.New("CPU 计数器不一致，无法计算占用率")
-	}
-	idle := float64(b.cpuIdle - a.cpuIdle)
-	wait := float64(0)
-	if a.hasIOWait && b.hasIOWait {
-		if b.cpuIOWait < a.cpuIOWait {
+	var busy float64
+	if pct, ok := cgroupCPUPercent(a, b); ok {
+		busy = pct
+	} else {
+		if !a.hasCPU || !b.hasCPU {
+			return Usage{}, errors.New("这台机器没有 CPU 计数器")
+		}
+		if b.cpuTotal <= a.cpuTotal {
+			return Usage{}, errors.New("CPU 计数器没有前进，无法计算占用率")
+		}
+		total := float64(b.cpuTotal - a.cpuTotal)
+		if b.cpuIdle < a.cpuIdle {
 			return Usage{}, errors.New("CPU 计数器不一致，无法计算占用率")
 		}
-		wait = float64(b.cpuIOWait - a.cpuIOWait)
-	}
-	if idle+wait > total {
-		return Usage{}, errors.New("CPU 计数器不一致，无法计算占用率")
+		idle := float64(b.cpuIdle - a.cpuIdle)
+		wait := float64(0)
+		if a.hasIOWait && b.hasIOWait {
+			if b.cpuIOWait < a.cpuIOWait {
+				return Usage{}, errors.New("CPU 计数器不一致，无法计算占用率")
+			}
+			wait = float64(b.cpuIOWait - a.cpuIOWait)
+		}
+		if idle+wait > total {
+			return Usage{}, errors.New("CPU 计数器不一致，无法计算占用率")
+		}
+		busy = (total - idle - wait) / total * 100
 	}
 	return Usage{
-		CPUPercent: round(clamp((total-idle-wait)/total*100), 1),
+		CPUPercent: round(clamp(busy), 1),
 		MemPercent: round(mem.UsedPercent, 1),
 		SpanSec:    round(b.at.Sub(a.at).Seconds(), 1),
 	}, nil

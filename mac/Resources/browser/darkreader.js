@@ -572,6 +572,7 @@
     }
 
     let anchor;
+    const MAX_PARSED_URL_CACHE_SIZE = 1024;
     const parsedURLCache = new Map();
     function fixBaseURL($url) {
         if (!anchor) {
@@ -587,11 +588,21 @@
         }
         if ($base) {
             const parsedURL = new URL($url, fixBaseURL($base));
-            parsedURLCache.set(key, parsedURL);
+            setBoundedMapEntry(
+                parsedURLCache,
+                key,
+                parsedURL,
+                MAX_PARSED_URL_CACHE_SIZE
+            );
             return parsedURL;
         }
         const parsedURL = new URL(fixBaseURL($url));
-        parsedURLCache.set($url, parsedURL);
+        setBoundedMapEntry(
+            parsedURLCache,
+            key,
+            parsedURL,
+            MAX_PARSED_URL_CACHE_SIZE
+        );
         return parsedURL;
     }
     function getAbsoluteURL($base, $relative) {
@@ -926,6 +937,16 @@
     const isSystemDarkModeEnabled = () =>
         matchMedia("(prefers-color-scheme: dark)").matches;
 
+    const MAX_COLOR_CACHE_SIZE = 4096;
+    function setBoundedMapEntry(map, key, value, maxSize = MAX_COLOR_CACHE_SIZE) {
+        if (map.size >= maxSize && !map.has(key)) {
+            const oldestKey = map.keys().next().value;
+            if (oldestKey !== undefined) {
+                map.delete(oldestKey);
+            }
+        }
+        map.set(key, value);
+    }
     const hslaParseCache = new Map();
     const rgbaParseCache = new Map();
     function parseColorWithCache($color) {
@@ -938,7 +959,7 @@
             $color = lowerCalcExpression($color);
         }
         const color = parse($color);
-        rgbaParseCache.set(key, color);
+        setBoundedMapEntry(rgbaParseCache, key, color, MAX_COLOR_CACHE_SIZE);
         return color;
     }
     function parseToHSLWithCache(color) {
@@ -950,12 +971,18 @@
             return null;
         }
         const hsl = rgbToHSL(rgb);
-        hslaParseCache.set(color, hsl);
+        setBoundedMapEntry(hslaParseCache, color, hsl, MAX_COLOR_CACHE_SIZE);
         return hsl;
     }
     function clearColorCache() {
         hslaParseCache.clear();
         rgbaParseCache.clear();
+        if (canvas$1) {
+            canvas$1.width = 0;
+            canvas$1.height = 0;
+            canvas$1 = null;
+            context$1 = null;
+        }
     }
     function hslToRGB({h, s, l, a = 1}) {
         if (s === 0) {
@@ -2127,7 +2154,9 @@
     ];
     const shorthandVarDepPropRegexps = isSafari
         ? shorthandVarDependantProperties.map((prop) => {
-              const regexp = new RegExp(`${prop}:\\s*(.*?)\\s*;`);
+              const regexp = new RegExp(
+                  `(?:^|[;{\\s])${prop}\\s*:\\s*([^;]*?)(?:;|$)`
+              );
               return [prop, regexp];
           })
         : null;
@@ -2138,8 +2167,12 @@
                 shorthandVarDepPropRegexps.forEach(([prop, regexp]) => {
                     const match = cssText.match(regexp);
                     if (match && match[1]) {
-                        const val = match[1].trim();
-                        iterate(prop, val);
+                        const val = match[1]
+                            .replace(/\s*!important\s*$/i, "")
+                            .trim();
+                        if (val.includes("var(")) {
+                            iterate(prop, val);
+                        }
                     }
                 });
             } else {
@@ -2179,6 +2212,9 @@
             const sourceCSSText =
                 parentRule.parentStyleSheet?.ownerNode?.textContent;
             if (sourceCSSText) {
+                if (sourceCSSText.length > 32768) {
+                    return;
+                }
                 let escapedSelector = escapeRegExpSpecialChars(
                     parentRule.selectorText
                 );
@@ -2451,8 +2487,10 @@
         return theme[prop];
     }
     const colorModificationCache = new Map();
+    let colorModificationCacheSize = 0;
     function clearColorModificationCache() {
         colorModificationCache.clear();
+        colorModificationCacheSize = 0;
     }
     const rgbCacheKeys = ["r", "g", "b", "a"];
     const themeCacheKeys = [
@@ -2509,6 +2547,21 @@
             a === 1
                 ? rgbToHexString({r: rf, g: gf, b: bf})
                 : rgbToString({r: rf, g: gf, b: bf, a});
+        if (!fnCache.has(id)) {
+            if (colorModificationCacheSize >= MAX_COLOR_CACHE_SIZE) {
+                const oldestKey = fnCache.keys().next().value;
+                if (oldestKey !== undefined) {
+                    fnCache.delete(oldestKey);
+                    colorModificationCacheSize--;
+                } else {
+                    colorModificationCache.clear();
+                    colorModificationCacheSize = 0;
+                    fnCache = new Map();
+                    colorModificationCache.set(modifyHSL, fnCache);
+                }
+            }
+            colorModificationCacheSize++;
+        }
         fnCache.set(id, color);
         return color;
     }
@@ -3001,15 +3054,26 @@
                         (await loadImage(dataURL));
                 }
                 imageManager.addTask(() => {
-                    const analysis = analyzeImage(image);
-                    resolve({
-                        src: url,
-                        dataURL: analysis.isLarge ? "" : dataURL,
-                        width: image.width,
-                        height: image.height,
-                        useViewBox,
-                        ...analysis
-                    });
+                    try {
+                        const analysis = analyzeImage(image);
+                        resolve({
+                            src: url,
+                            dataURL: analysis.isLarge ? "" : dataURL,
+                            width: image.width,
+                            height: image.height,
+                            useViewBox,
+                            ...analysis
+                        });
+                    } catch (err) {
+                        reject(err);
+                    } finally {
+                        if (
+                            typeof ImageBitmap !== "undefined" &&
+                            image instanceof ImageBitmap
+                        ) {
+                            image.close();
+                        }
+                    }
                 });
             } catch (error) {
                 reject(error);
@@ -3057,24 +3121,23 @@
     const MAX_ANALYSIS_PIXELS_COUNT = 32 * 32;
     let canvas;
     let context;
-    function createCanvas() {
-        const maxWidth = MAX_ANALYSIS_PIXELS_COUNT;
-        const maxHeight = MAX_ANALYSIS_PIXELS_COUNT;
+    function createCanvas(width, height) {
         canvas = document.createElement("canvas");
-        canvas.width = maxWidth;
-        canvas.height = maxHeight;
+        canvas.width = width;
+        canvas.height = height;
         context = canvas.getContext("2d", {willReadFrequently: true});
         context.imageSmoothingEnabled = false;
     }
     function removeCanvas() {
+        if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
         canvas = null;
         context = null;
     }
     const LARGE_IMAGE_PIXELS_COUNT = 512 * 512;
     function analyzeImage(image) {
-        if (!canvas) {
-            createCanvas();
-        }
         let sw;
         let sh;
         if (image instanceof HTMLImageElement) {
@@ -3102,9 +3165,22 @@
         );
         const width = Math.ceil(sw * k);
         const height = Math.ceil(sh * k);
-        context.clearRect(0, 0, width, height);
-        context.drawImage(image, 0, 0, sw, sh, 0, 0, width, height);
-        const imageData = context.getImageData(0, 0, width, height);
+        if (!canvas) {
+            createCanvas(width, height);
+        } else {
+            canvas.width = width;
+            canvas.height = height;
+            context.imageSmoothingEnabled = false;
+        }
+        let imageData;
+        try {
+            context.clearRect(0, 0, width, height);
+            context.drawImage(image, 0, 0, sw, sh, 0, 0, width, height);
+            imageData = context.getImageData(0, 0, width, height);
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
         const d = imageData.data;
         const TRANSPARENT_ALPHA_THRESHOLD = 0.05;
         const DARK_LIGHTNESS_THRESHOLD = 0.4;
@@ -3202,7 +3278,9 @@
             document.addEventListener(
                 "__darkreader__blobURLCheckResponse",
                 (e) => {
-                    isBlobURLSupported = e.detail.blobURLAllowed;
+                    isBlobURLSupported = Boolean(
+                        e.detail && e.detail.blobURLAllowed
+                    );
                     resolve();
                     blobURLCheckAwaiters.forEach((r) => r());
                     blobURLCheckAwaiters.splice(0);
@@ -3361,7 +3439,8 @@
         rule,
         variablesStore,
         ignoreImageSelectors,
-        isCancelled
+        isCancelled,
+        addRuleCleanup
     ) {
         let modifier = null;
         if (property.startsWith("--")) {
@@ -3378,7 +3457,8 @@
                 variablesStore,
                 property,
                 value,
-                rule
+                rule,
+                addRuleCleanup
             );
         } else if (property === "color-scheme") {
             modifier = getColorSchemeModifier();
@@ -3685,11 +3765,11 @@
     const awaitingForImageLoading = new Map();
     let didTryLoadCache = false;
     function shouldIgnoreImage(selectorText, selectors) {
-        if (!selectorText || selectors.length === 0) {
-            return false;
-        }
-        if (selectors.some((s) => s === "*")) {
+        if (Array.isArray(selectors) && selectors.some((s) => s === "*")) {
             return true;
+        }
+        if (!selectorText || !selectors || selectors.length === 0) {
+            return false;
         }
         const ruleSelectors = selectorText.split(/,\s*/g);
         for (let i = 0; i < selectors.length; i++) {
@@ -3839,7 +3919,7 @@
                         ? getCSSBaseBath(parentStyleSheet.href)
                         : ownerNode?.baseURI || location.origin;
                 url = getAbsoluteURL(baseURL, url);
-                return async (theme) => {
+                return async (theme, addCleanup) => {
                     if (isURLEmpty) {
                         return "url('')";
                     }
@@ -3851,16 +3931,57 @@
                         if (selector.includes("::after")) {
                             selector = selector.replaceAll("::after", "");
                         }
-                        if (!scope.querySelector(selector)) {
+                        let matched = false;
+                        try {
+                            matched = Boolean(scope.querySelector(selector));
+                        } catch {
+                            matched = true;
+                        }
+                        if (!matched) {
+                            let cancelled = false;
                             await new Promise((resolve) => {
+                                const entry = () => resolve();
                                 if (imageSelectorQueue.has(selector)) {
                                     imageSelectorQueue
                                         .get(selector)
-                                        .push(resolve);
+                                        .push(entry);
                                 } else {
-                                    imageSelectorQueue.set(selector, [resolve]);
+                                    imageSelectorQueue.set(selector, [entry]);
+                                }
+                                if (addCleanup) {
+                                    addCleanup(() => {
+                                        cancelled = true;
+                                        const list =
+                                            imageSelectorQueue.get(selector);
+                                        if (list) {
+                                            const idx = list.indexOf(entry);
+                                            if (idx >= 0) {
+                                                list.splice(idx, 1);
+                                            }
+                                            if (list.length === 0) {
+                                                imageSelectorQueue.delete(
+                                                    selector
+                                                );
+                                            }
+                                        }
+                                        if (imageSelectorQueue.size === 0) {
+                                            classObserver?.disconnect();
+                                            classObserver = null;
+                                            if (imageSelectorQueueFrameId) {
+                                                cancelAnimationFrame(
+                                                    imageSelectorQueueFrameId
+                                                );
+                                                imageSelectorQueueFrameId =
+                                                    null;
+                                            }
+                                            imageSelectorNodeQueue.clear();
+                                        }
+                                    });
                                 }
                             });
+                            if (cancelled || isCancelled()) {
+                                return null;
+                            }
                         }
                     }
                     let imageDetails = null;
@@ -4071,10 +4192,10 @@
                     }
                 }
             );
-            return (theme) => {
+            return (theme, addCleanup) => {
                 const results = modifiers
                     .filter(Boolean)
-                    .map((modify) => modify(theme));
+                    .map((modify) => modify(theme, addCleanup));
                 if (results.some((r) => r instanceof Promise)) {
                     return Promise.all(results).then((asyncResults) => {
                         return asyncResults.filter(Boolean).join("");
@@ -4173,8 +4294,19 @@
             isCancelled
         });
     }
-    function getVariableDependantModifier(variablesStore, prop, value, rule) {
-        return variablesStore.getModifierForVarDependant(prop, value, rule);
+    function getVariableDependantModifier(
+        variablesStore,
+        prop,
+        value,
+        rule,
+        addRuleCleanup
+    ) {
+        return variablesStore.getModifierForVarDependant(
+            prop,
+            value,
+            rule,
+            addRuleCleanup
+        );
     }
     function cleanModificationCache() {
         clearColorModificationCache();
@@ -4182,6 +4314,11 @@
         cleanImageProcessingCache();
         awaitingForImageLoading.clear();
         imageSelectorQueue.clear();
+        if (imageSelectorQueueFrameId) {
+            cancelAnimationFrame(imageSelectorQueueFrameId);
+            imageSelectorQueueFrameId = null;
+        }
+        imageSelectorNodeQueue.clear();
         classObserver?.disconnect();
         classObserver = null;
     }
@@ -4237,6 +4374,9 @@
             this.rulesQueue.add(rules);
         }
         addInlineStyleForMatching(style) {
+            if (this.inlineStyleQueue.length >= MAX_COLOR_CACHE_SIZE) {
+                this.inlineStyleQueue.shift();
+            }
             this.inlineStyleQueue.push(style);
         }
         matchVariablesAndDependents() {
@@ -4317,7 +4457,7 @@
             this.changedTypeVars.clear();
         }
         getModifierForVariable(options) {
-            return (theme) => {
+            return (theme, addCleanup) => {
                 const {
                     varName,
                     sourceValue,
@@ -4402,7 +4542,7 @@
                         );
                         modifiedValue =
                             typeof bgModifier === "function"
-                                ? bgModifier(theme)
+                                ? bgModifier(theme, addCleanup)
                                 : bgModifier;
                         declarations.push({
                             property,
@@ -4430,6 +4570,7 @@
                             callback
                         );
                     });
+                    callbacks.clear();
                 };
                 return {
                     declarations: getDeclarations(),
@@ -4437,9 +4578,15 @@
                 };
             };
         }
-        getModifierForVarDependant(property, sourceValue, rule) {
+        getModifierForVarDependant(property, sourceValue, rule, addRuleCleanup) {
             if (rule && rule.selectorText && isFilterCompatibleProp(property)) {
-                this.watchFilterVars(sourceValue, rule.selectorText);
+                const stopWatching = this.watchFilterVars(
+                    sourceValue,
+                    rule.selectorText
+                );
+                if (addRuleCleanup && stopWatching) {
+                    addRuleCleanup(stopWatching);
+                }
             }
             const isConstructedColor = sourceValue.match(/^\s*(rgb|hsl)a?\(/);
             const isSimpleConstructedColor = sourceValue.match(
@@ -4502,7 +4649,7 @@
                 property === "background-image" ||
                 property === "box-shadow"
             ) {
-                return (theme) => {
+                return (theme, addCleanup) => {
                     const unknownVars = new Set();
                     const modify = () => {
                         const variableReplaced = replaceCSSVariablesNames(
@@ -4538,19 +4685,30 @@
                             return modified;
                         }
                         return new Promise((resolve) => {
+                            const subs = [];
+                            const cleanupAll = () => {
+                                for (let i = 0; i < subs.length; i++) {
+                                    this.unsubscribeFromVariableTypeChanges(
+                                        subs[i][0],
+                                        subs[i][1]
+                                    );
+                                }
+                                subs.length = 0;
+                            };
                             for (const unknownVar of unknownVars.values()) {
                                 const callback = () => {
-                                    this.unsubscribeFromVariableTypeChanges(
-                                        unknownVar,
-                                        callback
-                                    );
+                                    cleanupAll();
                                     const newValue = modify();
                                     resolve(newValue);
                                 };
+                                subs.push([unknownVar, callback]);
                                 this.subscribeForVarTypeChange(
                                     unknownVar,
                                     callback
                                 );
+                            }
+                            if (addCleanup) {
+                                addCleanup(cleanupAll);
                             }
                         });
                     }
@@ -4581,8 +4739,12 @@
             }
         }
         unsubscribeFromVariableTypeChanges(varName, callback) {
-            if (this.typeChangeSubscriptions.has(varName)) {
-                this.typeChangeSubscriptions.get(varName).delete(callback);
+            const subs = this.typeChangeSubscriptions.get(varName);
+            if (subs) {
+                subs.delete(callback);
+                if (subs.size === 0) {
+                    this.typeChangeSubscriptions.delete(varName);
+                }
             }
         }
         setVarFilterType(varName, type) {
@@ -4624,9 +4786,17 @@
                 this.iterateVarRefs(v, (ref) => allRefs.add(ref));
             });
             this.pushFilterSelectorsForValue(sourceValue, selector);
+            if (allRefs.size === 0) {
+                return null;
+            }
             const callback = () =>
                 this.pushFilterSelectorsForValue(sourceValue, selector);
             allRefs.forEach((v) => this.subscribeForVarTypeChange(v, callback));
+            return () => {
+                allRefs.forEach((v) =>
+                    this.unsubscribeFromVariableTypeChanges(v, callback)
+                );
+            };
         }
         collectVariablesAndVarDep() {
             this.rulesQueue.forEach((rules) => {
@@ -4644,6 +4814,9 @@
         }
         collectVarsFromCSSDeclarations(style) {
             iterateCSSDeclarations(style, (property, value) => {
+                if (property.startsWith("--darkreader-")) {
+                    return;
+                }
                 if (isVariable(property)) {
                     this.inspectVariable(property, value);
                 }
@@ -5165,10 +5338,165 @@
         return resultKey;
     }
     const asyncQueue = createAsyncTasksQueue();
+    function setStyleRule(target, index, rule) {
+        const {selector, declarations} = rule;
+        let selectorText = selector;
+        const emptyIsWhereSelector =
+            isChromium &&
+            selector.startsWith(":is(") &&
+            (selector.includes(":is()") ||
+                selector.includes(":where()") ||
+                (selector.includes(":where(") &&
+                    selector.includes(":-moz")));
+        const viewTransitionSelector =
+            selector.includes("::view-transition-");
+        if (emptyIsWhereSelector || viewTransitionSelector) {
+            selectorText = ".darkreader-unsupported-selector";
+        }
+        if (isChromium && selectorText.endsWith("::picker")) {
+            selectorText = selectorText.replaceAll(
+                "::picker",
+                "::picker(select)"
+            );
+        }
+        let ruleText = `${selectorText} {`;
+        for (const dec of declarations) {
+            const {property, value, important} = dec;
+            if (value) {
+                ruleText += ` ${property}: ${value}${important ? " !important" : ""};`;
+            }
+        }
+        ruleText += " }";
+        try {
+            target.insertRule(ruleText, index);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    function createRuleTarget(group, parent) {
+        const {rule} = group;
+        if (isStyleRule(rule)) {
+            const {selectorText} = rule;
+            const index = parent.cssRules.length;
+            try {
+                parent.insertRule(`${selectorText} {}`, index);
+                return parent.cssRules[index];
+            } catch {
+                return null;
+            }
+        }
+        if (isMediaRule(rule)) {
+            const {media} = rule;
+            const index = parent.cssRules.length;
+            try {
+                parent.insertRule(`@media ${media.mediaText} {}`, index);
+                return parent.cssRules[index];
+            } catch {
+                return null;
+            }
+        }
+        if (isLayerRule(rule)) {
+            const {name} = rule;
+            const index = parent.cssRules.length;
+            try {
+                parent.insertRule(`@layer ${name} {}`, index);
+                return parent.cssRules[index];
+            } catch {
+                return null;
+            }
+        }
+        if (isContainerRule(rule)) {
+            const {containerName, containerQuery} = rule;
+            const index = parent.cssRules.length;
+            const query = containerName
+                ? `${containerName} ${containerQuery}`
+                : containerQuery;
+            try {
+                parent.insertRule(`@container ${query} {}`, index);
+                return parent.cssRules[index];
+            } catch {
+                return null;
+            }
+        }
+        return parent;
+    }
+    function iterateReadyRules(group, target, styleIterator) {
+        if (!target) {
+            return;
+        }
+        group.rules.forEach((r) => {
+            if (r.isGroup) {
+                const t = createRuleTarget(r, target);
+                if (t) {
+                    iterateReadyRules(r, t, styleIterator);
+                }
+            } else {
+                styleIterator(r, target);
+            }
+        });
+    }
+    function buildStyleSheetFromGroup(
+        rootReadyGroup,
+        sheet,
+        asyncDeclarations,
+        varDeclarations
+    ) {
+        if (!sheet) {
+            return;
+        }
+        iterateReadyRules(rootReadyGroup, sheet, (rule, target) => {
+            const index = target.cssRules.length;
+            if (!setStyleRule(target, index, rule)) {
+                return;
+            }
+            rule.declarations.forEach(({asyncKey, varKey}) => {
+                if (asyncKey != null) {
+                    asyncDeclarations.set(asyncKey, {
+                        rule,
+                        target,
+                        index
+                    });
+                }
+                if (varKey != null) {
+                    varDeclarations.set(varKey, {rule, target, index});
+                }
+            });
+        });
+    }
+    function rebuildAsyncRule(asyncDeclarations, key) {
+        const entry = asyncDeclarations.get(key);
+        if (!entry) {
+            return;
+        }
+        const {rule, target, index} = entry;
+        asyncDeclarations.delete(key);
+        if (index < target.cssRules.length) {
+            try {
+                target.deleteRule(index);
+            } catch {}
+        }
+        setStyleRule(target, Math.min(index, target.cssRules.length), rule);
+    }
+    function rebuildVarRule(varDeclarations, key) {
+        const entry = varDeclarations.get(key);
+        if (!entry) {
+            return;
+        }
+        const {rule, target, index} = entry;
+        if (index < target.cssRules.length) {
+            try {
+                target.deleteRule(index);
+            } catch {}
+        }
+        setStyleRule(target, Math.min(index, target.cssRules.length), rule);
+    }
     function createStyleSheetModifier() {
         let renderId = 0;
         let cssTextCounter = 0;
         const cssTextIds = new Map();
+        const cssTextRefCount = new Map();
+        const ruleKeyTexts = new Map();
         function getCSSTextKey(cssText) {
             const existing = cssTextIds.get(cssText);
             if (existing !== undefined) {
@@ -5183,28 +5511,163 @@
             cssTextIds.set(cssText, key);
             return key;
         }
-        function getStyleRuleKey(rule) {
+        function getStyleRuleKeyAndTexts(rule) {
+            const texts = [rule.cssText];
             let key = getCSSTextKey(rule.cssText);
             if (isMediaRule(rule.parentRule)) {
-                key = `${getCSSTextKey(rule.parentRule.media.mediaText)}{${key}}`;
+                const mediaText = rule.parentRule.media.mediaText;
+                texts.push(mediaText);
+                key = `${getCSSTextKey(mediaText)}{${key}}`;
             }
             if (isLayerRule(rule.parentRule)) {
-                key = `${getCSSTextKey(rule.parentRule.name)}{${key}}`;
+                const layerName = rule.parentRule.name;
+                texts.push(layerName);
+                key = `${getCSSTextKey(layerName)}{${key}}`;
             }
             if (isContainerRule(rule.parentRule)) {
                 const {containerName, containerQuery} = rule.parentRule;
-                key = `${getCSSTextKey(`${containerName} ${containerQuery}`)}{${key}}`;
+                const containerText = `${containerName} ${containerQuery}`;
+                texts.push(containerText);
+                key = `${getCSSTextKey(containerText)}{${key}}`;
             }
-            return key;
+            return [key, texts];
         }
         const rulesTextCache = new Set();
         const rulesModCache = new Map();
+        const ruleCleaners = new Map();
         const varTypeChangeCleaners = new Set();
         let prevFilterKey = null;
         let hasNonLoadedLink = false;
         let wasRebuilt = false;
         function shouldRebuildStyle() {
             return hasNonLoadedLink && !wasRebuilt;
+        }
+        function runRenderCleaners() {
+            varTypeChangeCleaners.forEach((clear) => clear());
+            varTypeChangeCleaners.clear();
+        }
+        function destroy() {
+            renderId++;
+            runRenderCleaners();
+            ruleCleaners.forEach((cleaners) => {
+                cleaners.forEach((clear) => clear());
+            });
+            ruleCleaners.clear();
+            rulesTextCache.clear();
+            rulesModCache.clear();
+            ruleKeyTexts.clear();
+            cssTextRefCount.clear();
+            cssTextIds.clear();
+        }
+        function attachAsyncDeclaration(
+            readyDeclarations,
+            asyncDeclarations,
+            asyncKey,
+            property,
+            modified,
+            important,
+            sourceValue,
+            currentRenderId,
+            isAsyncCancelled
+        ) {
+            const asyncDeclaration = {
+                property,
+                value: null,
+                important,
+                asyncKey,
+                sourceValue
+            };
+            readyDeclarations.push(asyncDeclaration);
+            modified.then((asyncValue) => {
+                if (
+                    !asyncValue ||
+                    isAsyncCancelled() ||
+                    currentRenderId !== renderId
+                ) {
+                    return;
+                }
+                asyncDeclaration.value = asyncValue;
+                asyncQueue.add(() => {
+                    if (isAsyncCancelled() || currentRenderId !== renderId) {
+                        return;
+                    }
+                    rebuildAsyncRule(asyncDeclarations, asyncKey);
+                });
+            });
+        }
+        function attachVarDeclarations(
+            readyDeclarations,
+            varDeclarations,
+            asyncDeclarations,
+            nextAsyncKey,
+            varKey,
+            modified,
+            important,
+            sourceValue,
+            currentRenderId,
+            isAsyncCancelled
+        ) {
+            const {declarations: varDecs, onTypeChange} = modified;
+            const initialIndex = readyDeclarations.length;
+            let oldDecs = [];
+            if (varDecs.length === 0) {
+                const tempDec = {
+                    property: `--darkreader-placeholder-${varKey}`,
+                    value: "none",
+                    important: false,
+                    sourceValue,
+                    varKey
+                };
+                readyDeclarations.push(tempDec);
+                oldDecs = [tempDec];
+            }
+            varDecs.forEach((mod) => {
+                if (mod.value instanceof Promise) {
+                    attachAsyncDeclaration(
+                        readyDeclarations,
+                        asyncDeclarations,
+                        nextAsyncKey(),
+                        mod.property,
+                        mod.value,
+                        important,
+                        sourceValue,
+                        currentRenderId,
+                        isAsyncCancelled
+                    );
+                } else {
+                    const readyDec = {
+                        property: mod.property,
+                        value: mod.value,
+                        important,
+                        sourceValue,
+                        varKey
+                    };
+                    readyDeclarations.push(readyDec);
+                    oldDecs.push(readyDec);
+                }
+            });
+            onTypeChange.addListener((newDecs) => {
+                if (isAsyncCancelled() || currentRenderId !== renderId) {
+                    return;
+                }
+                const readyVarDecs = newDecs.map((mod) => {
+                    return {
+                        property: mod.property,
+                        value: mod.value,
+                        important,
+                        sourceValue,
+                        varKey
+                    };
+                });
+                const index = readyDeclarations.indexOf(
+                    oldDecs[0],
+                    initialIndex
+                );
+                readyDeclarations.splice(index, oldDecs.length, ...readyVarDecs);
+                oldDecs = readyVarDecs;
+                rebuildVarRule(varDeclarations, varKey);
+            });
+            varTypeChangeCleaners.add(() => onTypeChange.removeListeners());
         }
         function modifySheet(options) {
             const rules = options.sourceCSSRules;
@@ -5216,7 +5679,7 @@
                 isAsyncCancelled
             } = options;
             let rulesChanged = rulesModCache.size === 0;
-            const notFoundCacheKeys = new Set(rulesModCache.keys());
+            const notFoundCacheKeys = new Set(rulesTextCache);
             const themeKey = getThemeKey$1(theme);
             const themeChanged = themeKey !== prevFilterKey;
             if (hasNonLoadedLink) {
@@ -5226,11 +5689,19 @@
             iterateCSSRules(
                 rules,
                 (rule) => {
-                    const key = getStyleRuleKey(rule);
+                    const [key, texts] = getStyleRuleKeyAndTexts(rule);
                     let textDiffersFromPrev = false;
                     notFoundCacheKeys.delete(key);
                     if (!rulesTextCache.has(key)) {
                         rulesTextCache.add(key);
+                        ruleKeyTexts.set(key, texts);
+                        for (let i = 0; i < texts.length; i++) {
+                            const t = texts[i];
+                            cssTextRefCount.set(
+                                t,
+                                (cssTextRefCount.get(t) || 0) + 1
+                            );
+                        }
                         textDiffersFromPrev = true;
                     }
                     if (textDiffersFromPrev) {
@@ -5243,6 +5714,8 @@
                         return;
                     }
                     const modDecs = [];
+                    const cleanups = [];
+                    const addRuleCleanup = (fn) => cleanups.push(fn);
                     rule.style &&
                         iterateCSSDeclarations(
                             rule.style,
@@ -5253,13 +5726,17 @@
                                     rule,
                                     variablesStore,
                                     ignoreImageAnalysis,
-                                    isAsyncCancelled
+                                    isAsyncCancelled,
+                                    addRuleCleanup
                                 );
                                 if (mod) {
                                     modDecs.push(mod);
                                 }
                             }
                         );
+                    if (cleanups.length > 0) {
+                        ruleCleaners.set(key, cleanups);
+                    }
                     let modRule = null;
                     if (modDecs.length > 0) {
                         const parentRule = rule.parentRule;
@@ -5276,50 +5753,54 @@
                     hasNonLoadedLink = true;
                 }
             );
+            if (notFoundCacheKeys.size > 0) {
+                rulesChanged = true;
+            }
             notFoundCacheKeys.forEach((key) => {
                 rulesTextCache.delete(key);
                 rulesModCache.delete(key);
+                const texts = ruleKeyTexts.get(key);
+                if (texts) {
+                    ruleKeyTexts.delete(key);
+                    for (let i = 0; i < texts.length; i++) {
+                        const t = texts[i];
+                        const nextCount = (cssTextRefCount.get(t) || 0) - 1;
+                        if (nextCount <= 0) {
+                            cssTextRefCount.delete(t);
+                            cssTextIds.delete(t);
+                        } else {
+                            cssTextRefCount.set(t, nextCount);
+                        }
+                    }
+                }
+                const cleaners = ruleCleaners.get(key);
+                if (cleaners) {
+                    ruleCleaners.delete(key);
+                    cleaners.forEach((clear) => clear());
+                }
             });
             prevFilterKey = themeKey;
             if (!force && !rulesChanged && !themeChanged) {
                 return;
             }
-            renderId++;
-            function setRule(target, index, rule) {
-                const {selector, declarations} = rule;
-                let selectorText = selector;
-                const emptyIsWhereSelector =
-                    isChromium &&
-                    selector.startsWith(":is(") &&
-                    (selector.includes(":is()") ||
-                        selector.includes(":where()") ||
-                        (selector.includes(":where(") &&
-                            selector.includes(":-moz")));
-                const viewTransitionSelector =
-                    selector.includes("::view-transition-");
-                if (emptyIsWhereSelector || viewTransitionSelector) {
-                    selectorText = ".darkreader-unsupported-selector";
-                }
-                if (isChromium && selectorText.endsWith("::picker")) {
-                    selectorText = selectorText.replaceAll(
-                        "::picker",
-                        "::picker(select)"
-                    );
-                }
-                let ruleText = `${selectorText} {`;
-                for (const dec of declarations) {
-                    const {property, value, important} = dec;
-                    if (value) {
-                        ruleText += ` ${property}: ${value}${important ? " !important" : ""};`;
-                    }
-                }
-                ruleText += " }";
-                target.insertRule(ruleText, index);
-            }
+            const currentRenderId = ++renderId;
+            runRenderCleaners();
             const asyncDeclarations = new Map();
             const varDeclarations = new Map();
+            varTypeChangeCleaners.add(() => {
+                asyncDeclarations.clear();
+                varDeclarations.clear();
+            });
+            const addRenderCleanup = (fn) => {
+                if (currentRenderId === renderId) {
+                    varTypeChangeCleaners.add(fn);
+                } else {
+                    fn();
+                }
+            };
             let asyncDeclarationCounter = 0;
             let varDeclarationCounter = 0;
+            const nextAsyncKey = () => ++asyncDeclarationCounter;
             const rootReadyGroup = {rule: null, rules: [], isGroup: true};
             const groupRefs = new WeakMap();
             function getGroup(rule) {
@@ -5335,243 +5816,79 @@
                 parentGroup.rules.push(group);
                 return group;
             }
-            varTypeChangeCleaners.forEach((clear) => clear());
-            varTypeChangeCleaners.clear();
-            modRules
-                .filter((r) => r)
-                .forEach(({selector, declarations, parentRule}) => {
-                    const group = getGroup(parentRule);
-                    const readyStyleRule = {
-                        selector,
-                        declarations: [],
-                        isGroup: false
-                    };
-                    const readyDeclarations = readyStyleRule.declarations;
-                    group.rules.push(readyStyleRule);
-                    function handleAsyncDeclaration(
-                        property,
-                        modified,
-                        important,
-                        sourceValue
-                    ) {
-                        const asyncKey = ++asyncDeclarationCounter;
-                        const asyncDeclaration = {
-                            property,
-                            value: null,
-                            important,
-                            asyncKey,
-                            sourceValue
-                        };
-                        readyDeclarations.push(asyncDeclaration);
-                        const currentRenderId = renderId;
-                        modified.then((asyncValue) => {
-                            if (
-                                !asyncValue ||
-                                isAsyncCancelled() ||
-                                currentRenderId !== renderId
-                            ) {
-                                return;
-                            }
-                            asyncDeclaration.value = asyncValue;
-                            asyncQueue.add(() => {
-                                if (
-                                    isAsyncCancelled() ||
-                                    currentRenderId !== renderId
-                                ) {
-                                    return;
-                                }
-                                rebuildAsyncRule(asyncKey);
-                            });
-                        });
-                    }
-                    function handleVarDeclarations(
-                        property,
-                        modified,
-                        important,
-                        sourceValue
-                    ) {
-                        const {declarations: varDecs, onTypeChange} = modified;
-                        const varKey = ++varDeclarationCounter;
-                        const currentRenderId = renderId;
-                        const initialIndex = readyDeclarations.length;
-                        let oldDecs = [];
-                        if (varDecs.length === 0) {
-                            const tempDec = {
-                                property: `--darkreader-placeholder-${varKey}`,
-                                value: "none",
-                                important: false,
+            for (let i = 0; i < modRules.length; i++) {
+                const modRule = modRules[i];
+                if (!modRule) {
+                    continue;
+                }
+                const {selector, declarations, parentRule} = modRule;
+                const group = getGroup(parentRule);
+                const readyStyleRule = {
+                    selector,
+                    declarations: [],
+                    isGroup: false
+                };
+                const readyDeclarations = readyStyleRule.declarations;
+                group.rules.push(readyStyleRule);
+                for (let j = 0; j < declarations.length; j++) {
+                    const {property, value, important, sourceValue} =
+                        declarations[j];
+                    if (typeof value === "function") {
+                        const modified = value(theme, addRenderCleanup);
+                        if (modified instanceof Promise) {
+                            attachAsyncDeclaration(
+                                readyDeclarations,
+                                asyncDeclarations,
+                                nextAsyncKey(),
+                                property,
+                                modified,
+                                important,
                                 sourceValue,
-                                varKey
-                            };
-                            readyDeclarations.push(tempDec);
-                            oldDecs = [tempDec];
-                        }
-                        varDecs.forEach((mod) => {
-                            if (mod.value instanceof Promise) {
-                                handleAsyncDeclaration(
-                                    mod.property,
-                                    mod.value,
-                                    important,
-                                    sourceValue
-                                );
-                            } else {
-                                const readyDec = {
-                                    property: mod.property,
-                                    value: mod.value,
-                                    important,
-                                    sourceValue,
-                                    varKey
-                                };
-                                readyDeclarations.push(readyDec);
-                                oldDecs.push(readyDec);
-                            }
-                        });
-                        onTypeChange.addListener((newDecs) => {
-                            if (
-                                isAsyncCancelled() ||
-                                currentRenderId !== renderId
-                            ) {
-                                return;
-                            }
-                            const readyVarDecs = newDecs.map((mod) => {
-                                return {
-                                    property: mod.property,
-                                    value: mod.value,
-                                    important,
-                                    sourceValue,
-                                    varKey
-                                };
-                            });
-                            const index = readyDeclarations.indexOf(
-                                oldDecs[0],
-                                initialIndex
+                                currentRenderId,
+                                isAsyncCancelled
                             );
-                            readyDeclarations.splice(
-                                index,
-                                oldDecs.length,
-                                ...readyVarDecs
+                        } else if (property.startsWith("--")) {
+                            attachVarDeclarations(
+                                readyDeclarations,
+                                varDeclarations,
+                                asyncDeclarations,
+                                nextAsyncKey,
+                                ++varDeclarationCounter,
+                                modified,
+                                important,
+                                sourceValue,
+                                currentRenderId,
+                                isAsyncCancelled
                             );
-                            oldDecs = readyVarDecs;
-                            rebuildVarRule(varKey);
-                        });
-                        varTypeChangeCleaners.add(() =>
-                            onTypeChange.removeListeners()
-                        );
-                    }
-                    declarations.forEach(
-                        ({property, value, important, sourceValue}) => {
-                            if (typeof value === "function") {
-                                const modified = value(theme);
-                                if (modified instanceof Promise) {
-                                    handleAsyncDeclaration(
-                                        property,
-                                        modified,
-                                        important,
-                                        sourceValue
-                                    );
-                                } else if (property.startsWith("--")) {
-                                    handleVarDeclarations(
-                                        property,
-                                        modified,
-                                        important,
-                                        sourceValue
-                                    );
-                                } else {
-                                    readyDeclarations.push({
-                                        property,
-                                        value: modified,
-                                        important,
-                                        sourceValue
-                                    });
-                                }
-                            } else {
-                                readyDeclarations.push({
-                                    property,
-                                    value,
-                                    important,
-                                    sourceValue
-                                });
-                            }
-                        }
-                    );
-                });
-            const sheet = prepareSheet();
-            function buildStyleSheet() {
-                function createTarget(group, parent) {
-                    const {rule} = group;
-                    if (isStyleRule(rule)) {
-                        const {selectorText} = rule;
-                        const index = parent.cssRules.length;
-                        parent.insertRule(`${selectorText} {}`, index);
-                        return parent.cssRules[index];
-                    }
-                    if (isMediaRule(rule)) {
-                        const {media} = rule;
-                        const index = parent.cssRules.length;
-                        parent.insertRule(
-                            `@media ${media.mediaText} {}`,
-                            index
-                        );
-                        return parent.cssRules[index];
-                    }
-                    if (isLayerRule(rule)) {
-                        const {name} = rule;
-                        const index = parent.cssRules.length;
-                        parent.insertRule(`@layer ${name} {}`, index);
-                        return parent.cssRules[index];
-                    }
-                    if (isContainerRule(rule)) {
-                        const {containerName, containerQuery} = rule;
-                        const index = parent.cssRules.length;
-                        const query = containerName
-                            ? `${containerName} ${containerQuery}`
-                            : containerQuery;
-                        parent.insertRule(`@container ${query} {}`, index);
-                        return parent.cssRules[index];
-                    }
-                    return parent;
-                }
-                function iterateReadyRules(group, target, styleIterator) {
-                    group.rules.forEach((r) => {
-                        if (r.isGroup) {
-                            const t = createTarget(r, target);
-                            iterateReadyRules(r, t, styleIterator);
                         } else {
-                            styleIterator(r, target);
-                        }
-                    });
-                }
-                iterateReadyRules(rootReadyGroup, sheet, (rule, target) => {
-                    const index = target.cssRules.length;
-                    rule.declarations.forEach(({asyncKey, varKey}) => {
-                        if (asyncKey != null) {
-                            asyncDeclarations.set(asyncKey, {
-                                rule,
-                                target,
-                                index
+                            readyDeclarations.push({
+                                property,
+                                value: modified,
+                                important,
+                                sourceValue
                             });
                         }
-                        if (varKey != null) {
-                            varDeclarations.set(varKey, {rule, target, index});
-                        }
-                    });
-                    setRule(target, index, rule);
-                });
+                    } else {
+                        readyDeclarations.push({
+                            property,
+                            value,
+                            important,
+                            sourceValue
+                        });
+                    }
+                }
             }
-            function rebuildAsyncRule(key) {
-                const {rule, target, index} = asyncDeclarations.get(key);
-                target.deleteRule(index);
-                setRule(target, index, rule);
-                asyncDeclarations.delete(key);
-            }
-            function rebuildVarRule(key) {
-                const {rule, target, index} = varDeclarations.get(key);
-                target.deleteRule(index);
-                setRule(target, index, rule);
-            }
-            buildStyleSheet();
+            const sheet = prepareSheet();
+            buildStyleSheetFromGroup(
+                rootReadyGroup,
+                sheet,
+                asyncDeclarations,
+                varDeclarations
+            );
+            rootReadyGroup.rules.length = 0;
+            modRules.length = 0;
         }
-        return {modifySheet, shouldRebuildStyle};
+        return {modifySheet, shouldRebuildStyle, destroy};
     }
 
     let canUseSheetProxy$1 = false;
@@ -5609,7 +5926,7 @@
         drSheetCheckResults.set(sheet, result);
         return result;
     }
-    function createAdoptedStyleSheetOverride(node) {
+    function createAdoptedStyleSheetOverride(node, onDetach) {
         let cancelAsyncOperations = false;
         function iterateSourceSheets(iterator) {
             forEach(getAdoptedSheets(node), (sheet) => {
@@ -5633,13 +5950,16 @@
                 node.adoptedStyleSheets = newSheets;
             }
         }
+        const sheetModifiers = [];
         function clear() {
+            sheetModifiers.forEach((m) => m.destroy());
+            sheetModifiers.length = 0;
             const newSheets = isFirefox
                 ? getAdoptedSheets(node)
                 : [...node.adoptedStyleSheets];
             for (let i = newSheets.length - 1; i >= 0; i--) {
                 const sheet = newSheets[i];
-                if (overrides$1.has(sheet)) {
+                if (overrides$1.has(sheet) || isDarkReaderSheet(sheet)) {
                     newSheets.splice(i, 1);
                 }
             }
@@ -5658,6 +5978,10 @@
             cleaners.splice(0);
             cancelAsyncOperations = true;
             clear();
+            if (watchTimerId != null) {
+                clearTimeout(watchTimerId);
+                watchTimerId = null;
+            }
             if (frameId) {
                 cancelAnimationFrame(frameId);
                 frameId = null;
@@ -5681,55 +6005,66 @@
         let sourceSheets = new WeakSet();
         let sourceDeclarations = new WeakSet();
         function render(theme, ignoreImageAnalysis) {
-            clear();
-            const sheets = getAdoptedSheets(node);
-            for (let i = sheets.length - 1; i >= 0; i--) {
-                const sheet = sheets[i];
-                if (overrides$1.has(sheet) || isDarkReaderSheet(sheet)) {
-                    continue;
-                }
-                sourceSheets.add(sheet);
-                const readyOverride = overridesBySource.get(sheet);
-                if (readyOverride) {
-                    rulesChangeKey = getRulesChangeKey();
-                    injectSheet(sheet, readyOverride);
-                    continue;
-                }
-                const rules = sheet.cssRules;
-                const override = createOverrideSheet();
-                overridesBySource.set(sheet, override);
-                iterateCSSRules(rules, (rule) =>
-                    sourceDeclarations.add(rule.style)
-                );
-                const prepareSheet = () => {
-                    for (let i = override.cssRules.length - 1; i >= 0; i--) {
-                        override.deleteRule(i);
+            try {
+                clear();
+                const sheets = getAdoptedSheets(node);
+                for (let i = sheets.length - 1; i >= 0; i--) {
+                    const sheet = sheets[i];
+                    if (overrides$1.has(sheet) || isDarkReaderSheet(sheet)) {
+                        continue;
                     }
-                    override.insertRule("#__darkreader__adoptedOverride {}");
-                    injectSheet(sheet, override);
-                    overrides$1.add(override);
-                    return override;
-                };
-                const sheetModifier = createStyleSheetModifier();
-                sheetModifier.modifySheet({
-                    prepareSheet,
-                    sourceCSSRules: rules,
-                    theme,
-                    ignoreImageAnalysis,
-                    force: false,
-                    isAsyncCancelled: () => cancelAsyncOperations
-                });
+                    sourceSheets.add(sheet);
+                    const readyOverride = overridesBySource.get(sheet);
+                    if (readyOverride) {
+                        rulesChangeKey = getRulesChangeKey();
+                        injectSheet(sheet, readyOverride);
+                        continue;
+                    }
+                    const rules = sheet.cssRules;
+                    const override = createOverrideSheet();
+                    overridesBySource.set(sheet, override);
+                    iterateCSSRules(rules, (rule) =>
+                        sourceDeclarations.add(rule.style)
+                    );
+                    const prepareSheet = () => {
+                        for (let j = override.cssRules.length - 1; j >= 0; j--) {
+                            override.deleteRule(j);
+                        }
+                        try {
+                            override.insertRule(
+                                "#__darkreader__adoptedOverride {}"
+                            );
+                        } catch {}
+                        injectSheet(sheet, override);
+                        overrides$1.add(override);
+                        return override;
+                    };
+                    const sheetModifier = createStyleSheetModifier();
+                    sheetModifiers.push(sheetModifier);
+                    sheetModifier.modifySheet({
+                        prepareSheet,
+                        sourceCSSRules: rules,
+                        theme,
+                        ignoreImageAnalysis,
+                        force: false,
+                        isAsyncCancelled: () => cancelAsyncOperations
+                    });
+                }
+            } finally {
+                rulesChangeKey = getRulesChangeKey();
             }
-            rulesChangeKey = getRulesChangeKey();
         }
         let callbackRequested = false;
         function handleArrayChange(callback) {
-            if (callbackRequested) {
+            if (callbackRequested || cancelAsyncOperations) {
                 return;
             }
             callbackRequested = true;
             queueMicrotask(() => {
                 callbackRequested = false;
+                if (cancelAsyncOperations) {
+                    return;
+                }
                 const sheets = getAdoptedSheets(node).filter(
                     (s) => !overrides$1.has(s) && !isDarkReaderSheet(s)
                 );
@@ -5740,17 +6075,36 @@
         function checkForUpdates() {
             return getRulesChangeKey() !== rulesChangeKey;
         }
+        const WATCH_INTERVAL_MS = 250;
         let frameId = null;
+        let watchTimerId = null;
         function watchUsingRAF(callback) {
-            frameId = requestAnimationFrame(() => {
-                if (canUseSheetProxy$1) {
+            if (cancelAsyncOperations || canUseSheetProxy$1) {
+                return;
+            }
+            if (node.isConnected === false) {
+                destroy();
+                onDetach?.();
+                return;
+            }
+            if (watchTimerId != null) {
+                clearTimeout(watchTimerId);
+            }
+            watchTimerId = setTimeout(() => {
+                watchTimerId = null;
+                if (cancelAsyncOperations || canUseSheetProxy$1) {
+                    return;
+                }
+                if (node.isConnected === false) {
+                    destroy();
+                    onDetach?.();
                     return;
                 }
                 if (checkForUpdates()) {
                     handleArrayChange(callback);
                 }
                 watchUsingRAF(callback);
-            });
+            }, WATCH_INTERVAL_MS);
         }
         function addSheetChangeEventListener(type, listener) {
             node.addEventListener(type, listener);
@@ -6062,12 +6416,44 @@
                 );
             });
         }
+        function cleanDeletedNodes(node) {
+            if (inlineElementCleaners.size > 0) {
+                getInlineStyleElements(node).forEach((el) => {
+                    discoveredNodes.delete(el);
+                    inlineStyleCache.delete(el);
+                    cleanInlineElement(el);
+                });
+            }
+            if (treeObservers.size > 1 || inlineElementCleaners.size > 0) {
+                iterateShadowHosts(node, (n) => {
+                    discoveredNodes.delete(n);
+                    const sr = n.shadowRoot;
+                    if (sr) {
+                        cleanDeletedNodes(sr);
+                        if (treeObservers.has(sr)) {
+                            treeObservers.get(sr).disconnect();
+                            treeObservers.delete(sr);
+                        }
+                        if (attrObservers.has(sr)) {
+                            attrObservers.get(sr).disconnect();
+                            attrObservers.delete(sr);
+                        }
+                    }
+                });
+            }
+        }
         const treeObserver = createOptimizedTreeObserver(root, {
-            onMinorMutations: (_root, {additions}) => {
+            onMinorMutations: (_root, {additions, deletions}) => {
+                if (deletions.size > 0) {
+                    checkDisconnectedTeardowns();
+                }
+                deletions.forEach((deleted) => cleanDeletedNodes(deleted));
                 additions.forEach((added) => discoverNodes(added));
                 variablesStore.matchVariablesAndDependents();
             },
             onHugeMutations: () => {
+                checkDisconnectedTeardowns();
+                sweepDisconnectedInlineCleaners();
                 discoverNodes(root);
                 variablesStore.matchVariablesAndDependents();
             }
@@ -6137,6 +6523,12 @@
         treeObservers.clear();
         attrObservers.clear();
         inlineStringValueCache.clear();
+        inlineStringValueCacheCount = 0;
+        inlineElementCleaners.forEach((cleaners) => {
+            cleaners.forEach((fn) => fn());
+            cleaners.clear();
+        });
+        inlineElementCleaners.clear();
         inlineStyleCache = new WeakMap();
         svgInversionCache = new WeakSet();
         svgAnalysisConditionCache = new WeakMap();
@@ -6206,32 +6598,107 @@
         return root;
     }
     const inlineStringValueCache = new Map();
-    const MAX_LOOP_TEARDOWNS = 10;
+    let inlineStringValueCacheCount = 0;
+    const inlineElementCleaners = new Map();
+    function cleanInlineElement(element) {
+        const cleaners = inlineElementCleaners.get(element);
+        if (!cleaners) {
+            return;
+        }
+        inlineElementCleaners.delete(element);
+        cleaners.forEach((fn) => fn());
+        cleaners.clear();
+    }
+    function sweepDisconnectedInlineCleaners() {
+        inlineElementCleaners.forEach((_cleaners, el) => {
+            if (!el.isConnected) {
+                cleanInlineElement(el);
+                inlineStyleCache.delete(el);
+            }
+        });
+        if (treeObservers.size > 1) {
+            treeObservers.forEach((observer, observedRoot) => {
+                if (
+                    observedRoot !== document &&
+                    observedRoot.isConnected === false
+                ) {
+                    observer.disconnect();
+                    treeObservers.delete(observedRoot);
+                    const attrObs = attrObservers.get(observedRoot);
+                    if (attrObs) {
+                        attrObs.disconnect();
+                        attrObservers.delete(observedRoot);
+                    }
+                }
+            });
+        }
+    }
+    function setInlineStringValueCacheEntry(prop, cssVal, value) {
+        let propCache = inlineStringValueCache.get(prop);
+        if (!propCache) {
+            if (inlineStringValueCache.size >= MAX_COLOR_CACHE_SIZE) {
+                inlineStringValueCache.clear();
+                inlineStringValueCacheCount = 0;
+            }
+            propCache = new Map();
+            inlineStringValueCache.set(prop, propCache);
+        }
+        if (!propCache.has(cssVal)) {
+            if (inlineStringValueCacheCount >= MAX_COLOR_CACHE_SIZE) {
+                inlineStringValueCache.clear();
+                inlineStringValueCacheCount = 0;
+                propCache = new Map();
+                inlineStringValueCache.set(prop, propCache);
+            }
+            inlineStringValueCacheCount++;
+        }
+        propCache.set(cssVal, value);
+    }
+    const MAX_LOOP_TEARDOWNS = 4;
     const inlineStyleParents = new Map();
     let parentTeardownCounts = new WeakMap();
+    let teardownCheckTimer = null;
+    function recordParentTeardown(parent) {
+        const count = (parentTeardownCounts.get(parent) ?? 0) + 1;
+        parentTeardownCounts.set(parent, count);
+        if (count === MAX_LOOP_TEARDOWNS) {
+            logWarn(
+                "Inline style change causes DOM teardown. Suspending changes for the container",
+                parent
+            );
+        }
+    }
     function trackInlineStyleTeardown(element) {
         const parent = element.parentNode;
         if (!parent) {
             return;
         }
-        if (inlineStyleParents.size === 0) {
-            queueMicrotask(checkForTeardown);
+        if (teardownCheckTimer == null) {
+            teardownCheckTimer = setTimeout(checkForTeardown, 0);
         }
         inlineStyleParents.set(element, parent);
     }
+    function checkDisconnectedTeardowns() {
+        if (inlineStyleParents.size === 0) {
+            return;
+        }
+        inlineStyleParents.forEach((parent, element) => {
+            if (element.isConnected) {
+                return;
+            }
+            inlineStyleParents.delete(element);
+            if (parent.isConnected) {
+                recordParentTeardown(parent);
+            }
+        });
+    }
     function checkForTeardown() {
+        teardownCheckTimer = null;
         inlineStyleParents.forEach((parent, element) => {
             if (element.isConnected || !parent.isConnected) {
                 return;
             }
-            const count = (parentTeardownCounts.get(parent) ?? 0) + 1;
-            parentTeardownCounts.set(parent, count);
-            if (count === MAX_LOOP_TEARDOWNS) {
-                logWarn(
-                    "Inline style change causes DOM teardown. Suspending changes for the container",
-                    parent
-                );
-            }
+            recordParentTeardown(parent);
         });
         inlineStyleParents.clear();
     }
@@ -6243,6 +6710,10 @@
         return (parentTeardownCounts.get(parent) ?? 0) >= MAX_LOOP_TEARDOWNS;
     }
     function resetInlineStyleLoopDetection() {
+        if (teardownCheckTimer != null) {
+            clearTimeout(teardownCheckTimer);
+            teardownCheckTimer = null;
+        }
         inlineStyleParents.clear();
         parentTeardownCounts = new WeakMap();
     }
@@ -6252,16 +6723,44 @@
         ignoreInlineSelectors,
         ignoreImageSelectors
     ) {
+        if (!element.isConnected) {
+            cleanInlineElement(element);
+            inlineStyleCache.delete(element);
+            return;
+        }
         if (parentHadTeardown(element)) {
             return;
         }
         if (element.parentElement?.dataset.nodeViewContent) {
             return;
         }
+        if (
+            element !== document.body &&
+            element !== document.documentElement &&
+            element.style?.pointerEvents === "none" &&
+            (element.style?.position === "fixed" ||
+                element.style?.position === "absolute") &&
+            (Boolean(
+                element.style?.backgroundImage &&
+                    element.style.backgroundImage !== "none"
+            ) ||
+                String(element.getAttribute("style") || "").includes("url("))
+        ) {
+            return;
+        }
         const cacheKey = getInlineStyleCacheKey(element, theme);
         if (cacheKey === inlineStyleCache.get(element)) {
             return;
         }
+        cleanInlineElement(element);
+        const addInlineCleanup = (fn) => {
+            let set = inlineElementCleaners.get(element);
+            if (!set) {
+                set = new Set();
+                inlineElementCleaners.set(element, set);
+            }
+            set.add(fn);
+        };
         const unsetProps = new Set(Object.keys(overrides));
         function overrideValue(
             sourceAttr,
@@ -6294,6 +6793,13 @@
                 const {customProp, dataAttr} =
                     overrides[targetCSSProp] ??
                     shorthandOverrides[targetCSSProp];
+                if (
+                    unparsableColors.has(String(value).toLowerCase()) &&
+                    !element.hasAttribute(dataAttr) &&
+                    !element.style.getPropertyValue(customProp)
+                ) {
+                    return;
+                }
                 element.style.setProperty(customProp, value);
                 if (!element.hasAttribute(dataAttr)) {
                     element.setAttribute(dataAttr, "");
@@ -6316,9 +6822,13 @@
                 }
                 setProps(mod.declarations);
                 mod.onTypeChange.addListener(setProps);
+                addInlineCleanup(() => mod.onTypeChange.removeListeners());
             }
             function setAsyncValue(promise, sourceValue) {
                 promise.then((value) => {
+                    if (!element.isConnected) {
+                        return;
+                    }
                     if (
                         value &&
                         targetCSSProp === "background" &&
@@ -6343,13 +6853,12 @@
                 });
             }
             const value =
-                typeof mod.value === "function" ? mod.value(theme) : mod.value;
+                typeof mod.value === "function"
+                    ? mod.value(theme, addInlineCleanup)
+                    : mod.value;
             if (typeof value === "string") {
                 setStaticValue(value);
-                if (!inlineStringValueCache.has(modifierCSSProp)) {
-                    inlineStringValueCache.set(modifierCSSProp, new Map());
-                }
-                inlineStringValueCache.get(modifierCSSProp).set(cssVal, value);
+                setInlineStringValueCacheEntry(modifierCSSProp, cssVal, value);
             } else if (value instanceof Promise) {
                 setAsyncValue(value, cssVal);
             } else if (typeof value === "object") {
@@ -6359,7 +6868,9 @@
         if (ignoreInlineSelectors.length > 0) {
             if (shouldIgnoreInlineStyle(element, ignoreInlineSelectors)) {
                 unsetProps.forEach((cssProp) => {
-                    element.removeAttribute(overrides[cssProp].dataAttr);
+                    if (element.hasAttribute(overrides[cssProp].dataAttr)) {
+                        element.removeAttribute(overrides[cssProp].dataAttr);
+                    }
                 });
                 return;
             }
@@ -6369,7 +6880,12 @@
             ? (element.ownerSVGElement ??
               (element instanceof SVGSVGElement ? element : null))
             : null;
-        if (isSVGElement && theme.mode === 1 && svg) {
+        if (
+            isSVGElement &&
+            theme.mode === 1 &&
+            svg &&
+            !shouldIgnoreImage(undefined, ignoreImageSelectors)
+        ) {
             if (svgInversionCache.has(svg)) {
                 return;
             }
@@ -6513,8 +7029,29 @@
                     : "color";
             overrideValue("stroke", "", cssProp, value, value);
         }
+        let hasNonDarkReaderVar = false;
         element.style &&
             iterateCSSDeclarations(element.style, (property, value) => {
+                if (property.startsWith("--darkreader-")) {
+                    const overriddenProp = normalizedPropList[property];
+                    if (
+                        overriddenProp &&
+                        !element.style.getPropertyValue(overriddenProp) &&
+                        !element.hasAttribute(overriddenProp)
+                    ) {
+                        if (
+                            overriddenProp === "background-color" &&
+                            element.hasAttribute("bgcolor")
+                        ) {
+                            return;
+                        }
+                        element.style.setProperty(property, "");
+                    }
+                    return;
+                }
+                if (property.startsWith("--") || value.includes("var(")) {
+                    hasNonDarkReaderVar = true;
+                }
                 if (property === "background-image" && value.includes("url")) {
                     if (
                         element === document.documentElement ||
@@ -6532,7 +7069,9 @@
                 }
                 if (
                     overrides.hasOwnProperty(property) ||
-                    (property.startsWith("--") && !normalizedPropList[property])
+                    (property.startsWith("--") &&
+                        !property.startsWith("--darkreader-") &&
+                        !normalizedPropList[property])
                 ) {
                     overrideValue("style", property, property, value, value);
                 } else if (
@@ -6540,21 +7079,6 @@
                     value.includes("var(")
                 ) {
                     overrideValue("style", property, property, value, value);
-                } else {
-                    const overriddenProp = normalizedPropList[property];
-                    if (
-                        overriddenProp &&
-                        !element.style.getPropertyValue(overriddenProp) &&
-                        !element.hasAttribute(overriddenProp)
-                    ) {
-                        if (
-                            overriddenProp === "background-color" &&
-                            element.hasAttribute("bgcolor")
-                        ) {
-                            return;
-                        }
-                        element.style.setProperty(property, "");
-                    }
                 }
             });
         if (
@@ -6565,11 +7089,13 @@
             const value = element.style.getPropertyValue("fill");
             overrideValue("style", "fill", "color", value, value);
         }
-        if (element.getAttribute("style")?.includes("--")) {
+        if (hasNonDarkReaderVar) {
             variablesStore.addInlineStyleForMatching(element.style);
         }
         forEach(unsetProps, (cssProp) => {
-            element.removeAttribute(overrides[cssProp].dataAttr);
+            if (element.hasAttribute(overrides[cssProp].dataAttr)) {
+                element.removeAttribute(overrides[cssProp].dataAttr);
+            }
         });
         inlineStyleCache.set(element, getInlineStyleCacheKey(element, theme));
     }
@@ -6718,22 +7244,21 @@
                 rafSheetWatcher.start();
             }
         }
-        let areSheetChangesPending = false;
+        const SHEET_CHANGE_COOLDOWN_MS = 50;
+        let sheetChangeTimerId = null;
         function onSheetChange() {
             canUseSheetProxy = true;
             rafSheetWatcher?.stop();
-            if (areSheetChangesPending) {
+            if (sheetChangeTimerId !== null) {
                 return;
             }
-            function handleSheetChanges() {
-                areSheetChangesPending = false;
+            sheetChangeTimerId = setTimeout(() => {
+                sheetChangeTimerId = null;
                 if (isCancelled()) {
                     return;
                 }
                 callback();
-            }
-            areSheetChangesPending = true;
-            queueMicrotask(handleSheetChanges);
+            }, SHEET_CHANGE_COOLDOWN_MS);
         }
         function watchForSheetChangesUsingProxy() {
             element.addEventListener(
@@ -6746,6 +7271,10 @@
                 "__darkreader__updateSheet",
                 onSheetChange
             );
+            if (sheetChangeTimerId !== null) {
+                clearTimeout(sheetChangeTimerId);
+                sheetChangeTimerId = null;
+            }
         }
         function stopWatchingForSheetChanges() {
             stopWatchingForSheetChangesUsingProxy();
@@ -6762,8 +7291,9 @@
         callback,
         isCancelled
     ) {
+        const WATCH_INTERVAL_MS = 250;
         let rulesChangeKey = null;
-        let rulesCheckFrameId = null;
+        let rulesCheckTimerId = null;
         function getRulesChangeKey() {
             const rules = safeGetSheetRules();
             return rules ? rules.length : null;
@@ -6774,7 +7304,14 @@
         function watchForSheetChangesUsingRAF() {
             rulesChangeKey = getRulesChangeKey();
             stopWatchingForSheetChangesUsingRAF();
+            const scheduleNext = () => {
+                rulesCheckTimerId = setTimeout(
+                    checkForUpdate,
+                    WATCH_INTERVAL_MS
+                );
+            };
             const checkForUpdate = () => {
+                rulesCheckTimerId = null;
                 const cancelled = isCancelled();
                 if (!cancelled && didRulesKeyChange()) {
                     rulesChangeKey = getRulesChangeKey();
@@ -6784,12 +7321,18 @@
                     stopWatchingForSheetChangesUsingRAF();
                     return;
                 }
-                rulesCheckFrameId = requestAnimationFrame(checkForUpdate);
+                scheduleNext();
             };
-            checkForUpdate();
+            if (isCancelled() || (canUseSheetProxy && element.sheet)) {
+                return;
+            }
+            scheduleNext();
         }
         function stopWatchingForSheetChangesUsingRAF() {
-            rulesCheckFrameId && cancelAnimationFrame(rulesCheckFrameId);
+            if (rulesCheckTimerId !== null) {
+                clearTimeout(rulesCheckTimerId);
+                rulesCheckTimerId = null;
+            }
         }
         return {
             start: watchForSheetChangesUsingRAF,
@@ -6897,15 +7440,37 @@
         let isOverrideEmpty = true;
         const isAsyncCancelled = () => cancelAsyncOperations;
         const sheetModifier = createStyleSheetModifier();
+        const UPDATE_COOLDOWN_MS = 50;
+        let updateTimerId = null;
+        function scheduleUpdate() {
+            if (cancelAsyncOperations || updateTimerId !== null) {
+                return;
+            }
+            updateTimerId = setTimeout(() => {
+                updateTimerId = null;
+                if (cancelAsyncOperations) {
+                    return;
+                }
+                update();
+            }, UPDATE_COOLDOWN_MS);
+        }
+        function cancelScheduledUpdate() {
+            if (updateTimerId !== null) {
+                clearTimeout(updateTimerId);
+                updateTimerId = null;
+            }
+        }
         const observer = new MutationObserver((mutations) => {
             if (
                 mutations.some((m) => m.type === "characterData") &&
                 containsCSSImport()
             ) {
                 const cssText = (element.textContent ?? "").trim();
-                createOrUpdateCORSCopy(cssText, location.href).then(update);
+                createOrUpdateCORSCopy(cssText, location.href).then(
+                    scheduleUpdate
+                );
             } else {
-                update();
+                scheduleUpdate();
             }
         });
         const observerOptions = {
@@ -7085,6 +7650,10 @@
                         const corsCopy = new CSSStyleSheet();
                         corsCopy.replaceSync(fullCSSText);
                         corsCopies.set(element, corsCopy);
+                        corsCopiesTextLengths.set(
+                            element,
+                            fullCSSText.length
+                        );
                     }
                 } catch (err) {
                     logWarn(err);
@@ -7211,11 +7780,13 @@
         function pause() {
             observer.disconnect();
             cancelAsyncOperations = true;
+            cancelScheduledUpdate();
             syncStylePositionWatcher && syncStylePositionWatcher.stop();
             sheetChangeWatcher.stop();
         }
         function destroy() {
             pause();
+            sheetModifier.destroy();
             corsCopies.delete(element);
             removeNode(syncStyle);
             loadingEnd();
@@ -7606,9 +8177,11 @@
                 );
             });
         }
-        documentEventListener("__darkreader__addUndefinedResolver", (e) =>
-            resolveCustomElement(e.detail.tag)
-        );
+        documentEventListener("__darkreader__addUndefinedResolver", (e) => {
+            if (e.detail && e.detail.tag) {
+                resolveCustomElement(e.detail.tag);
+            }
+        });
         if (enableCustomElementRegistryProxy) {
             override(
                 CustomElementRegistry,
@@ -7828,6 +8401,7 @@
     const definedCustomElements = new Set();
     const undefinedGroups = new Map();
     let elementsDefinitionCallback;
+    let isCustomElementTrackingEnabled = true;
     function isCustomElement(element) {
         if (element.tagName.includes("-") || element.getAttribute("is")) {
             return true;
@@ -7835,6 +8409,9 @@
         return false;
     }
     function recordUndefinedElement(element) {
+        if (!isCustomElementTrackingEnabled) {
+            return;
+        }
         let tag = element.tagName.toLowerCase();
         if (!tag.includes("-")) {
             const extendedTag = element.getAttribute("is");
@@ -7857,7 +8434,7 @@
         undefinedGroups.get(tag).add(element);
     }
     function collectUndefinedElements(root) {
-        if (!isDefinedSelectorSupported) {
+        if (!isCustomElementTrackingEnabled || !isDefinedSelectorSupported) {
             return;
         }
         forEach(
@@ -7890,7 +8467,10 @@
     const resolvers = new Map();
     function handleIsDefined(e) {
         canOptimizeUsingProxy = true;
-        const tag = e.detail.tag;
+        const tag = e.detail && e.detail.tag;
+        if (!tag) {
+            return;
+        }
         definedCustomElements.add(tag);
         if (resolvers.has(tag)) {
             const r = resolvers.get(tag);
@@ -7954,9 +8534,13 @@
     function watchForStylePositions(
         currentStyles,
         update,
-        shadowRootDiscovered
+        shadowRootDiscovered,
+        enableCustomElementRegistryProxy = true
     ) {
         stopWatchingForStylePositions();
+        isCustomElementTrackingEnabled = Boolean(
+            enableCustomElementRegistryProxy
+        );
         const prevStylesByRoot = new WeakMap();
         const getPrevStyles = (root) => {
             if (!prevStylesByRoot.has(root)) {
@@ -8047,7 +8631,9 @@
                     potentialHosts.add(n.previousElementSibling);
                 }
                 deepObserve(n);
-                collectUndefinedElements(n);
+                if (enableCustomElementRegistryProxy) {
+                    collectUndefinedElements(n);
+                }
             });
             potentialHosts.forEach((el) => {
                 if (el.shadowRoot && !observedRoots.has(el)) {
@@ -8055,9 +8641,12 @@
                     deepObserve(el.shadowRoot);
                 }
             });
-            additions.forEach(
-                (node) => isCustomElement(node) && recordUndefinedElement(node)
-            );
+            if (enableCustomElementRegistryProxy) {
+                additions.forEach(
+                    (node) =>
+                        isCustomElement(node) && recordUndefinedElement(node)
+                );
+            }
             additions.forEach((node) => checkImageSelectors(node));
         }
         function handleHugeTreeMutations(root) {
@@ -8091,7 +8680,9 @@
                 movedStyles
             });
             deepObserve(root);
-            collectUndefinedElements(root);
+            if (enableCustomElementRegistryProxy) {
+                collectUndefinedElements(root);
+            }
             checkImageSelectors(root);
         }
         function handleAttributeMutations(mutations) {
@@ -8148,26 +8739,36 @@
         }
         observe(document);
         deepObserve(document.documentElement);
-        watchWhenCustomElementsDefined((hosts) => {
-            hosts = hosts.filter((node) => !handledShadowHosts.has(node));
-            const newStyles = [];
-            hosts.forEach((host) =>
-                push(newStyles, getManageableStyles(host.shadowRoot))
-            );
-            update({created: newStyles, updated: [], removed: [], moved: []});
-            hosts.forEach((host) => {
-                const {shadowRoot} = host;
-                if (shadowRoot == null) {
-                    return;
-                }
-                subscribeForShadowRootChanges(host);
-                deepObserve(shadowRoot);
-                collectUndefinedElements(shadowRoot);
+        if (enableCustomElementRegistryProxy) {
+            watchWhenCustomElementsDefined((hosts) => {
+                hosts = hosts.filter((node) => !handledShadowHosts.has(node));
+                const newStyles = [];
+                hosts.forEach((host) =>
+                    push(newStyles, getManageableStyles(host.shadowRoot))
+                );
+                update({
+                    created: newStyles,
+                    updated: [],
+                    removed: [],
+                    moved: []
+                });
+                hosts.forEach((host) => {
+                    const {shadowRoot} = host;
+                    if (shadowRoot == null) {
+                        return;
+                    }
+                    subscribeForShadowRootChanges(host);
+                    deepObserve(shadowRoot);
+                    collectUndefinedElements(shadowRoot);
+                });
+                hosts.forEach((node) => handledShadowHosts.add(node));
             });
-            hosts.forEach((node) => handledShadowHosts.add(node));
-        });
-        document.addEventListener("__darkreader__isDefined", handleIsDefined);
-        collectUndefinedElements(document);
+            document.addEventListener(
+                "__darkreader__isDefined",
+                handleIsDefined
+            );
+            collectUndefinedElements(document);
+        }
         addDOMReadyListener(() => {
             forEach(document.body.children, (el) => {
                 if (el.shadowRoot && !observedRoots.has(el)) {
@@ -8188,8 +8789,18 @@
         unsubscribeFromDefineCustomElements();
     }
 
-    function watchForStyleChanges(currentStyles, update, shadowRootDiscovered) {
-        watchForStylePositions(currentStyles, update, shadowRootDiscovered);
+    function watchForStyleChanges(
+        currentStyles,
+        update,
+        shadowRootDiscovered,
+        enableCustomElementRegistryProxy = true
+    ) {
+        watchForStylePositions(
+            currentStyles,
+            update,
+            shadowRootDiscovered,
+            enableCustomElementRegistryProxy
+        );
     }
     function stopWatchingForStyleChanges() {
         stopWatchingForStylePositions();
@@ -8510,7 +9121,7 @@
             fixes && fixes.disableCustomElementRegistryProxy
         );
         document.dispatchEvent(new CustomEvent("__darkreader__cleanUp"));
-        {
+        if (enableStyleSheetsProxy || enableCustomElementRegistryProxy) {
             const proxyScript = createOrUpdateScript("darkreader--proxy");
             proxyScript.append(
                 `(${injectProxy})(${enableStyleSheetsProxy}, ${enableCustomElementRegistryProxy})`
@@ -8725,7 +9336,7 @@
         return value?.wrappedJSObject ?? value;
     }
     function handleAdoptedStyleSheets(node) {
-        if (canHaveAdoptedStyleSheets(node)) {
+        if (canHaveAdoptedStyleSheets(node) && node.isConnected !== false) {
             forEach(
                 isFirefox
                     ? unwrap(node.adoptedStyleSheets)
@@ -8734,7 +9345,24 @@
                     variablesStore.addRulesForMatching(s.cssRules);
                 }
             );
-            const newManger = createAdoptedStyleSheetOverride(node);
+            const newManger = createAdoptedStyleSheetOverride(node, () => {
+                const idx = adoptedStyleManagers.indexOf(newManger);
+                if (idx >= 0) {
+                    adoptedStyleManagers.splice(idx, 1);
+                }
+                shadowRootsWithOverrides.delete(node);
+                if (treeObservers.has(node)) {
+                    treeObservers.get(node).disconnect();
+                    treeObservers.delete(node);
+                }
+                if (attrObservers.has(node)) {
+                    attrObservers.get(node).disconnect();
+                    attrObservers.delete(node);
+                }
+                if (inlineElementCleaners.size > 0) {
+                    sweepDisconnectedInlineCleaners();
+                }
+            });
             adoptedStyleManagers.push(newManger);
             newManger.render(theme, ignoredImageAnalysisSelectors);
             newManger.watch((sheets) => {
@@ -8748,6 +9376,9 @@
     }
     function watchForUpdates() {
         const managedStyles = Array.from(styleManagers.keys());
+        const enableCustomElementRegistryProxy = !(
+            fixes && fixes.disableCustomElementRegistryProxy
+        );
         watchForStyleChanges(
             managedStyles,
             ({created, updated, removed, moved}) => {
@@ -8781,7 +9412,8 @@
             (shadowRoot) => {
                 createShadowStaticStyleOverrides(shadowRoot);
                 handleAdoptedStyleSheets(shadowRoot);
-            }
+            },
+            enableCustomElementRegistryProxy
         );
         watchForInlineStyles(
             (element) => {

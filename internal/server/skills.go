@@ -81,7 +81,7 @@ func (s *Server) skillTarget(t skills.Target) (skills.Target, []string, []skillP
 				break
 			}
 		}
-		if selected == nil || selected.Engine != t.CLI {
+		if selected == nil || providers.SkillCLI(*selected) != t.CLI {
 			return t, nil, nil, invalid("所选 CLI 配置不属于该 CLI")
 		}
 		var source providers.HomeSource
@@ -126,7 +126,8 @@ func (s *Server) skillTarget(t skills.Target) (skills.Target, []string, []skillP
 		return t, nil, nil, invalid("%s", err)
 	}
 	for _, p := range profiles {
-		matchingCLI := p.Engine == t.CLI || t.CLI == "agents" && (p.Engine == "codex" || p.Engine == "gemini")
+		cli := providers.SkillCLI(p)
+		matchingCLI := cli == t.CLI || t.CLI == "agents" && (cli == "codex" || cli == "gemini")
 		if !matchingCLI {
 			continue
 		}

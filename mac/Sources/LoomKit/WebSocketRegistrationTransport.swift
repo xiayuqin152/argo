@@ -23,6 +23,9 @@ public final class WebSocketRegistrationTransport: DesktopRegistrationTransport 
     private var sending = false
     private var finished = false
 
+    var pendingCount: Int { pending.count }
+    var activeSessionConfiguration: URLSessionConfiguration? { session?.configuration }
+
     /// The handshake the local guard accepts. Separate from the socket so the
     /// exact headers are asserted without a daemon.
     public nonisolated static func handshakeRequest(port: Int, token: String) -> URLRequest {
@@ -57,6 +60,10 @@ public final class WebSocketRegistrationTransport: DesktopRegistrationTransport 
         // loopback token off any system proxy.
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let task = session.webSocketTask(with: request)
         self.session = session
@@ -92,6 +99,8 @@ public final class WebSocketRegistrationTransport: DesktopRegistrationTransport 
     public func stop() {
         guard !finished else { return }
         finished = true
+        pending.removeAll(keepingCapacity: false)
+        sending = false
         task?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         task = nil
@@ -122,6 +131,8 @@ public final class WebSocketRegistrationTransport: DesktopRegistrationTransport 
     private func finish(_ message: String) {
         guard !finished else { return }
         finished = true
+        pending.removeAll(keepingCapacity: false)
+        sending = false
         task?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         task = nil

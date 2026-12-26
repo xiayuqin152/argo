@@ -1,21 +1,22 @@
+import { reportControl } from './team-report-search.js';
 import { scheduledChip } from './agent-wakes.js';
 // Agents: summaries per workspace (pushed by the "agents" feed of the window
 // socket, one subscription for every workspace (OR-014); 200 ms batches then
 // refetch, v1.7), the v1.10 state model (agentstate.js:
 // attention order, unread; local notifications are produced by the Mac shell,
 // this page reports the visible runs and the two switches), 「重置状态」, and the
-// agent session panes in the middle column (team members, session records,
+// on-demand session information (member results, session records,
 // questions with option buttons, "跟随" → open preview).
 import { SWITCH_CLI_LABEL } from './fork-model.js';
 import { slashTable } from './slash-commands.js';
 import { h, icon, bus, basename, cliLogo, cliLabel, soon, timeTag, morph, patchChildren } from './util.js';
+import { whenText } from './time-text.js';
 import { createImeGuard, bindImeGuard } from './ime.js';
 import { usageMetrics, usagePercent, usageText, busyText, stuckText, isStuck, errorIdentity, memberResumeCard, fallbackText, cacheExpiryNote, nextCacheChange, nextColdSend, recacheNote, nextPatrolChange, stuckLabel, resumeRefusal, loopRecent, loopNudge, quotaNote, quotaResetAt as usageResetAt } from './usage.js';
 import { api, apiFor, LiveSocket, writesPaused } from './api.js';
 import { activeClient, activeHostID, clientFor, HostScopedMap, HostScopedSet, resourceKey, workspaceKey, HOST_UNKNOWN } from './host-client.js';
 import { app, saveUiNow, saveSettings, hostFocused, stampHost } from './state.js';
-import { focusedPane, focusTerminal, openTerminal, statusText, statusEl, paneOf, shortPath, visiblePane, registerPaneType, addPane, revealPane, closePane, notePaneFocus, allPanes, stClass, stIcon, targetTerminal, savePaneLeaf, setAgentRename } from './terminals.js';
-import { createPaneCloseButton } from './pane-close.js';
+import { focusedPane, focusTerminal, openTerminal, statusText, statusEl, paneOf, shortPath, visiblePane, targetTerminal, setAgentRename } from './terminals.js';
 import { uiStatus, stateLabel, isUnread, nextExpiry, nextFreshExpiry, visibleRuns, autoResumeNote, modelChoices, modelIdOK, failLine, setAskingCounts, wakeupOf, wakeupText } from './agentstate.js';
 import { agentDisplayStatus, agentDisplayText } from './sidebar-model.js';
 import { laterChoices, laterText, isDeliveryUnknown, nativeLabel, UNKNOWN_DELIVERY_MESSAGE } from './delivery-model.js';
@@ -25,9 +26,8 @@ import { prepareAgentMembers } from './agent-members-model.js';
 import { confirmAgents } from './boot-snapshot.js';
 import { catalogOf } from './hosts.js';
 import { displayName } from './agent-name.js';
-import { hasCap, CAP } from './caps.js';
 import { setBadge, publishVisibleAgents, publishNotifySettings, queryNotifySettings, agentNotice } from './bridge.js';
-import { toast, promptDialog, contextMenu, toastError, ctxMeter, paintCtxMeter } from './ui.js';
+import { modal, toast, promptDialog, contextMenu, toastError, ctxMeter, paintCtxMeter } from './ui.js';
 import { copyText } from './clipboard.js';
 import { splitChanges, openAction, actionTag, ownerNote, commitTitle, shortSHA, reviewRefs, savedNote } from './changes-model.js';
 import { envDiffLines } from './env-diff-model.js';
@@ -38,7 +38,6 @@ import { agentContext, agentCwd } from './contexts.js';
 import { planChip } from './agentplan.js';
 import { FOCUSABLE, captureFocusTarget, findFocusTarget } from './focus.js';
 import { sameFileSection } from './overlap.js';
-import { extractMemberTimelineSteps } from './team-timeline-model.js';
 import { continueChip, continueBlock } from './agentcontinue.js';
 import { register } from './commands.js';
 import { planOf, currentStep } from './agentplan-model.js';
@@ -54,12 +53,11 @@ import { searchNote } from './websearch-model.js';
 import { keepUnread } from './seen-all.js';
 import { markAgentSeen } from './agent-seen.js';
 import { openWorkSummary } from './worksummary.js';
+import { renderMarkdown } from './session-markdown.js';
+import { plainMarkdownExcerpt } from './markdown-model.js';
 import { openSessionExport } from './session-export.js';
 import { saidParts, memberDuration, foldResult, TASK_LINES } from './agent-insight-model.js';
 import { beginNavigation, navigationIntent } from './navigation.js';
-import { renderTeamWorkspace, reconcileTeamWorkspace, firstTeamMember, teamMembers, memberModel, teamMemberById, teamReadingPosition, restoreTeamReading, normalTeamResult, teamResultKey, recordTeamResultOpened } from './team-workspace.js';
-import { canFindTeamDetail, openTeamDetailFind } from './team-detail-find.js';
-import { TeamReportSearch } from './team-report-search.js';
 
 let feed = null;              // agentEventsFeed: one subscription for every workspace
 let feedHost = null;          // host that owns feed
@@ -76,8 +74,21 @@ function visibleLists() {
   if (document.visibilityState !== 'visible' || !document.hasFocus()) return { runs: [], terminals: [] };
   const terminals = [];
   for (const t of app.terms.values()) if (t.id && visiblePane('terminal:' + t.id)) terminals.push(t.id);
+  const cards = [...app.agents.values()];
+  const ft = app.ui?.floatingTerminal;
+  if (ft?.id && !ft.collapsed && (!ft.hostID || ft.hostID === activeHostID()) && visiblePane('terminal:' + ft.id)) {
+    if (!terminals.includes(ft.id)) terminals.push(ft.id);
+    if (ft.ws && ft.ws !== app.wsId) {
+      const fPane = paneOf(ft.id, activeHostID());
+      for (const c of app.agentsByWs.get(ft.ws) || []) {
+        if ((c.terminal === ft.id || (fPane?.agent?.run && c.run === fPane.agent.run)) && !cards.some((x) => x.run === c.run)) {
+          cards.push(c);
+        }
+      }
+    }
+  }
   return {
-    runs: visibleRuns(app.agents.values(), (terminal) => visiblePane('terminal:' + terminal), (tab) => tabShown(tab)),
+    runs: visibleRuns(cards, (terminal) => visiblePane('terminal:' + terminal), (tab) => tabShown(tab)),
     terminals: terminals.sort(),
   };
 }
@@ -105,9 +116,11 @@ const notifySettings = createNotifySettingsSync({
   },
 });
 for (const event of ['focus', 'blur']) window.addEventListener(event, () => publishVisible(true));
-function expireResultVisits() {
-  for (const p of allPanes()) if (p.kind === 'agent-session' && p.memberOpenIntent
-    && (!p.detailVisible() || p.memberOpenIntent.scope !== `${workspaceKey(activeHostID(), app.wsId)}\0${p.run}`)) p.memberOpenIntent = null;
+// Session information is an on-demand dialog. It never becomes a leaf in
+// the terminal layout, and it cannot outlive the workspace it describes.
+let inspector = null;
+function closeForeignInspector() {
+  if (inspector && (!hostFocused(inspector.hostID) || inspector.ws !== app.wsId)) inspector.close(false);
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
@@ -117,21 +130,21 @@ document.addEventListener('visibilitychange', () => {
     scheduleExpiry();
     bus.emit('agents');
   }
-  expireResultVisits();
-  startClock(true);
+  if (!document.hidden) inspector?.ensureOpen();
+  startClock();
   publishVisible(true);
 });
 for (const event of ['agents', 'agents-changed', 'terminal-focus', 'terminal-will-focus', 'choose-focus',
-                     'context', 'workspace', 'workspace-updated', 'terminals-changed', 'toggle-code', 'code-visibility',
-                     'browser-shown', 'pane-zoom']) {
+                     'context', 'workspace', 'workspace-updated', 'terminals-changed',
+                     'browser-shown', 'pane-zoom', 'floating-terminal']) {
   bus.on(event, (detail) => {
-    if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId) return;
+    if (event === 'agents' && detail?.wsID && detail.wsID !== app.wsId && detail.wsID !== app.ui?.floatingTerminal?.ws) return;
     if (event === 'agents' && !detail) updateBadge();
-    if (event === 'workspace') expireResultVisits();
+    if (event === 'workspace') closeForeignInspector();
     publishVisible();
   });
 }
-bus.on('host', () => { expireResultVisits(); publishVisible(true); });
+bus.on('host', () => { closeForeignInspector(); publishVisible(true); });
 bus.on('host', () => updateBadge());
 bus.on('agent-seen', ({ hostID, run } = {}) => {
   const targetHost = hostID || activeHostID();
@@ -140,6 +153,66 @@ bus.on('agent-seen', ({ hostID, run } = {}) => {
     if (!run || list.some((a) => a.run === run)) invalidateAgentListing(targetHost, wsId);
   }
   if (hostFocused(targetHost)) updateBadge();
+});
+bus.on('seen-marked', ({ items } = {}) => {
+  if (!Array.isArray(items) || !items.length) return;
+  const touchedHosts = new Set();
+  for (const { run, hostID, at } of items) {
+    if (!run) continue;
+    const targetHost = hostID || activeHostID();
+    const cache = app.agentsByWs.bound(targetHost);
+    for (const [wsId, list] of cache) {
+      let hit = false;
+      for (const c of list || []) {
+        if (c?.run === run) {
+          hit = true;
+          if (c.state === 'done' && c.stateStartedAt === at) {
+            c.unread = false;
+            if (c.attention === 2) c.attention = 0;
+          }
+        }
+      }
+      if (hit) invalidateAgentListing(targetHost, wsId);
+    }
+    const agentMap = typeof app.agents?.bound === 'function'
+      ? app.agents.bound(targetHost)
+      : (hostFocused(targetHost) ? app.agents : null);
+    const liveCard = agentMap?.get?.(run);
+    if (liveCard && liveCard.state === 'done' && liveCard.stateStartedAt === at) {
+      liveCard.unread = false;
+      if (liveCard.attention === 2) liveCard.attention = 0;
+    }
+    touchedHosts.add(targetHost);
+  }
+  for (const targetHost of touchedHosts) {
+    if (hostFocused(targetHost)) {
+      updateBadge();
+      scheduleExpiry();
+    } else {
+      bus.emit('agents-host', { hostID: targetHost });
+    }
+  }
+});
+bus.on('seen-undone', ({ hostIDs } = {}) => {
+  const targets = Array.isArray(hostIDs) && hostIDs.length ? hostIDs : [activeHostID()];
+  for (const h of targets) {
+    const targetHost = h || activeHostID();
+    const cache = app.agentsByWs.bound(targetHost);
+    for (const [wsId, list] of cache) {
+      keepUnread(list, targetHost);
+      invalidateAgentListing(targetHost, wsId);
+    }
+    const agentMap = typeof app.agents?.bound === 'function'
+      ? app.agents.bound(targetHost)
+      : (hostFocused(targetHost) ? app.agents : null);
+    if (agentMap) keepUnread([...agentMap.values()], targetHost);
+    if (hostFocused(targetHost)) {
+      updateBadge();
+      scheduleExpiry();
+    } else {
+      bus.emit('agents-host', { hostID: targetHost });
+    }
+  }
 });
 // FT79-01: whether a turn ending with a question counts as 「等你回答」 here
 // (sidebar order, overview, badge) follows the same sub-switch.
@@ -250,6 +323,26 @@ export function retireHost(hostID) {
   feed = null;
   feedHost = null;
 }
+const closedAgentHosts = new Set();
+export function closeHost(hostID) {
+  closedAgentHosts.add(hostID);
+  retireHost(hostID);
+  const prefix = workspaceKey(hostID, '');
+  for (const key of [...pendingRuns.keys()]) if (key.startsWith(prefix)) pendingRuns.delete(key);
+  for (const m of [workspaceReads._seqs, workspaceReads._applied]) {
+    if (!m) continue;
+    for (const key of [...m.keys()]) if (key.startsWith(prefix)) m.delete(key);
+  }
+  app.agentsByWs?.bound?.(hostID)?.clear();
+  app.agents?.bound?.(hostID)?.clear();
+  for (const m of [followSeen, followSynced, followLoading, modelDrafts, autoLimitNotified]) m?.bound?.(hostID)?.clear();
+}
+if (typeof bus?.on === 'function') {
+  bus.on('hosts', (views) => {
+    if (!Array.isArray(views)) return;
+    for (const v of views) if (v?.id) closedAgentHosts.delete(v.id);
+  });
+}
 const flush = soon(() => {
   for (const [key, { hostID, wsID, runs }] of [...pendingRuns]) { pendingRuns.delete(key); refreshWs(wsID, runs, hostID); }
 }, 200);
@@ -283,9 +376,10 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
       let ok;
       do {
         const changed = read.runs;
+        const seq = seqs.get(key) || 0;
         read.runs = new Set();
         read.pending = false;
-        ok = await readWorkspaceAgents(wsId, changed, hostID);
+        ok = await readWorkspaceAgents(wsId, changed, hostID, seq, read);
         // An event received during this GET needs a read started after it.
         // Reusing the HTTP layer's in-flight promise would publish its old
         // snapshot twice and lose the final state until another event.
@@ -296,12 +390,14 @@ export async function refreshWs(wsId, runs, hostID = activeHostID()) {
   return read.promise;
 }
 function hasAgentWorkspace(hostID, wsId) {
+  if (typeof closedAgentHosts !== 'undefined' && closedAgentHosts.has(hostID)) return false;
   const workspaces = hostFocused(hostID) ? app.workspaces : catalogOf(hostID)?.workspaces;
   return !workspaces || workspaces.some((w) => w.id === wsId);
 }
-async function readWorkspaceAgents(wsId, runs, hostID) {
+async function readWorkspaceAgents(wsId, runs, hostID, seq = 0, read = null) {
   const key = workspaceKey(hostID, wsId);
   const cache = app.agentsByWs.bound(hostID);
+  const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
   // Only validate against a representation the page actually holds. With no
   // local cache there is nothing to preserve, so send no If-None-Match and
   // force a full 200 (an empty listing is itself a valid cached representation).
@@ -310,10 +406,21 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
   try { res = await apiFor(hostID).agents(wsId, { conditional: { etag } }); } catch { return false; }
   // Workspace deletion wins over both the reply and a queued reread.
   if (!hasAgentWorkspace(hostID, wsId)) return false;
+  if (appliedMap && seq && (appliedMap.get(key) || 0) > seq) return cache.has(wsId);
   if (res?.notModified) {
     // Defense in depth: a 304 with no local representation cannot preserve
     // anything. Drop the validator so the next pass re-reads a full 200.
     if (!cache.has(wsId)) { agentsEtags.delete(key); return false; }
+    if ((etag && agentsEtags.get(key) !== etag) || (etag && res.etag === '')) {
+      agentsEtags.delete(key);
+      if (read) {
+        read.pending = true;
+        if (!runs) read.runs = undefined;
+        else if (read.runs) for (const r of runs) read.runs.add(r);
+      }
+      return false;
+    }
+    if (appliedMap && seq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, seq));
     if (hostFocused(hostID)) {
       if (wsId === app.wsId) {
         // The summary listing is unchanged, but members=summary carries no detail
@@ -321,7 +428,7 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
         // while its summary stays equal. Drive the detail consumers from the
         // cached cards, but skip list reprocessing and the agents broadcast.
         confirmAgents(wsId);
-        for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs, { summaryChanged: false });
+        inspector?.onAgents(runs, { summaryChanged: false });
         for (const a of cache.get(wsId)) {
           if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
         }
@@ -330,6 +437,7 @@ async function readWorkspaceAgents(wsId, runs, hostID) {
     }
     return true;
   }
+  if (appliedMap && seq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, seq));
   applyWorkspaceAgents(wsId, res.data, res.etag || '', runs, hostID);
   return true;
 }
@@ -343,7 +451,7 @@ function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false
   if (!hostFocused(hostID)) {
     // A background feed writes only its own host cache.
     cache.set(wsId, list);
-    bus.emit('agents-host', { hostID, wsID: wsId });
+    if (!batch) bus.emit('agents-host', { hostID, wsID: wsId });
     return;
   }
   cache.set(wsId, list);
@@ -360,7 +468,7 @@ function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false
     confirmAgents(wsId);
     // Open session panes consume every model update; hidden headers/content
     // wait for visibility, and each pane owns its own run/view data.
-    for (const p of allPanes()) if (p.kind === 'agent-session') p.onAgents(runs);
+    inspector?.onAgents(runs);
     // “跟随” still needs details without an open pane; only followed agents,
     // and only when an event or reconnect asks for them.
     for (const a of list) if (app.ui.follow?.[a.run] && (!runs || runs.has(a.run))) loadFollowDetail(a.run);
@@ -380,6 +488,7 @@ async function refreshAllWorkspaces(wsIds, hostID) {
     return false;
   }
   const seqs = typeof workspaceReads !== 'undefined' ? (workspaceReads._seqs ||= new Map()) : null;
+  const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
   const started = new Map();
   if (seqs) {
     for (const wsId of list) {
@@ -405,14 +514,20 @@ async function refreshAllWorkspaces(wsIds, hostID) {
   for (const wsId of list) {
     if (!hasAgentWorkspace(hostID, wsId)) continue;
     const key = workspaceKey(hostID, wsId);
-    if (seqs && seqs.get(key) !== started.get(wsId)) continue;
+    const startedSeq = started.get(wsId) || 0;
+    if (seqs && seqs.get(key) !== startedSeq) continue;
+    if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
     applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', undefined, hostID, { batch: true });
     applied = true;
   }
-  if (applied && hostFocused(hostID)) {
-    updateBadge();
-    scheduleExpiry();
-    bus.emit('agents', { hostID });
+  if (applied) {
+    if (hostFocused(hostID)) {
+      updateBadge();
+      scheduleExpiry();
+      bus.emit('agents', { hostID });
+    } else {
+      bus.emit('agents-host', { hostID });
+    }
   }
   return applied;
 }
@@ -424,6 +539,14 @@ async function loadFollowDetail(run) {
   try { const d = await apiFor(hostID).agent(run); if (hostFocused(hostID)) follow(run, d); }
   catch { /* gone */ }
   finally { loading.delete(run); }
+}
+export function syncBackgroundHostAgents(hostID) {
+  if (!hostID || hostFocused(hostID) || closedAgentHosts.has(hostID)) return false;
+  const cat = catalogOf(hostID);
+  if (!cat?.workspaces?.length) return false;
+  const wsIds = cat.workspaces.map((w) => w.id).filter(Boolean);
+  if (!wsIds.length) return false;
+  return refreshAllWorkspaces(wsIds, hostID);
 }
 // attention changes by time alone (done-unseen after 30 min, fresh contexts
 // after 60 s), and so do the pane-head cache hint (each minute, FT7-01), the
@@ -440,15 +563,17 @@ function scheduleExpiry() {
   if (ts.length) expiryTimer = setTimeout(() => { scheduleExpiry(); bus.emit('agents'); }, Math.min(...ts) - now + 50);
 }
 export const rescheduleAttention = scheduleExpiry;
-async function resetState(run) {
-  // Both calls belong to the host and workspace the user reset on (M6/L7).
-  const hostID = activeHostID(), wsID = app.wsId;
+async function resetState(arg) {
+  const { run, hostID = activeHostID(), wsID = app.wsId } = typeof arg === 'string'
+    ? { run: arg, hostID: activeHostID(), wsID: app.wsId }
+    : (arg || {});
+  if (!run) return;
   try {
     await apiFor(hostID).agentReset(run);
     toast('已重置 Agent 状态');
-    await refreshWs(wsID, new Set([run]), hostID);
+    if (wsID) await refreshWs(wsID, new Set([run]), hostID);
     if (!hostFocused(hostID)) return;
-    for (const p of allPanes()) if (p.kind === 'agent-session' && p.run === run) p.load();
+    if (inspector?.run === run) inspector.load();
   } catch (e) { toastError('重置状态失败：', e); }
 }
 function updateBadge() {
@@ -461,26 +586,13 @@ function updateBadge() {
   }
   setBadge(waiting, error);
 }
-export function showWorkspace() {
-  const list = app.agentsByWs.get(app.wsId) || [];
+export function syncWorkspaceAgents(wsId = app.wsId) {
+  const list = wsId ? app.agentsByWs.get(wsId) || [] : [];
   app.agents = new HostScopedMap(undefined, list.map((a) => [a.run, a]));
-  refreshWs(app.wsId);
 }
-// Reconnect settle (keep): terminals stay in place, so unlike a navigation the
-// hidden Agent session panes are not reconstructed. A session pane in a
-// background tab is hidden, and onAgents only marks it needsRefresh; reload it
-// once here so its team board reflects post-reconnect state even before it is
-// shown (this is the unconditional load a freshly constructed pane did). Only
-// hidden panes are touched: a visible pane already reloads via onAgents, and
-// this is not the per-event path FT61-02 guards against.
-export function reloadHiddenSessionPanes() {
-  for (const p of allPanes()) {
-    // Only the current workspace's background session panes: a force
-    // switchContext reconstructed just this context's panes, never another
-    // workspace's.
-    if (p.kind === 'agent-session' && !p.disposed && app.agents.has(p.run) &&
-        p.el.isConnected && p.el.offsetParent === null) p.load();
-  }
+export function showWorkspace() {
+  syncWorkspaceAgents(app.wsId);
+  if (app.wsId) refreshWs(app.wsId);
 }
 // The cwd an agent's paths and operations follow: its CwdChanged value while
 // it is inside this workspace, else the terminal's own cwd.
@@ -512,30 +624,33 @@ export const waitingByWs = (wsId) => (app.agentsByWs.get(wsId) || []).filter((a)
 // ---------- follow ----------
 // loomd needs the switch too: it decides whether an openDiff preview opens
 // (v1.22). Restored localStorage state is re-sent once per run.
-function syncFollow(run) {
-  if (!app.ui.follow?.[run] || followSynced.has(run)) return;
-  followSynced.add(run);
-  api.setFollow(run, true).catch(() => followSynced.delete(run));
+function syncFollow(run, hostID = activeHostID()) {
+  const synced = followSynced.bound(hostID);
+  if (!app.ui.follow?.[run] || synced.has(run)) return;
+  synced.add(run);
+  apiFor(hostID).setFollow(run, true).catch(() => synced.delete(run));
 }
-function follow(run, d) {
-  const seen = followSeen.get(run) || new Map();
-  const first = !followSeen.has(run);
-  followSeen.set(run, seen);
-  syncFollow(run);
+function follow(run, d, hostID = activeHostID()) {
+  const seenMap = followSeen.bound(hostID);
+  const seen = seenMap.get(run) || new Map();
+  const first = !seenMap.has(run);
+  seenMap.set(run, seen);
+  syncFollow(run, hostID);
   const fresh = [];
   for (const c of d.changes || []) {
     const at = c.at || `${c.added}/${c.removed}`;
     if (seen.get(c.path) !== at) { if (!first) fresh.push(c); seen.set(c.path, at); }
   }
-  if (app.ui.follow?.[run] && fresh.length) bus.emit('code-open', { ctx: contextOfRun(run), path: fresh[0].path, preview: true });
+  if (hostFocused(hostID) && app.ui.follow?.[run] && fresh.length) bus.emit('code-open', { ctx: contextOfRun(run), path: fresh[0].path, preview: true });
 }
-function setFollow(run, on, detail) {
+function setFollow(run, on, detail, hostID = activeHostID()) {
   app.ui.follow = { ...(app.ui.follow || {}), [run]: on };
   saveUiNow();
-  if (on) followSynced.add(run); else followSynced.delete(run);
-  api.setFollow(run, on).catch(() => {});
+  const synced = followSynced.bound(hostID);
+  if (on) synced.add(run); else synced.delete(run);
+  apiFor(hostID).setFollow(run, on).catch(() => {});
   renderSessionPanes(run);
-  if (on) { const c = detail?.changes?.[0]; if (c) bus.emit('code-open', { ctx: contextOfRun(run), path: c.path, preview: true }); }
+  if (on && hostFocused(hostID)) { const c = detail?.changes?.[0]; if (c) bus.emit('code-open', { ctx: contextOfRun(run), path: c.path, preview: true }); }
 }
 
 // ---------- v1.22 续跑 ----------
@@ -545,7 +660,10 @@ function setFollow(run, on, detail) {
 // error identity across clients; the automatic claim is loomd's own (FT154-01).
 async function resume(a, focus = true) {
   const r = await claimResume(a);
-  if ((r.sent || r.reason === 'duplicate') && focus) focusTerminal(a.terminal);
+  if ((r.sent || r.reason === 'duplicate') && focus) {
+    if (typeof inspector !== 'undefined' && inspector?.run === a.run) inspector.close(false);
+    focusTerminal(a.terminal);
+  }
   if (r.sent) return true;
   toast(resumeRefusal(r), r.reason === 'failed' ? 'err' : 'warn');
   return false;
@@ -575,23 +693,17 @@ function noteAutoResume(a) {
 }
 
 // ---------- live elapsed time ----------
-function startClock(checkVisibility = false) {
-  // Renders already know their pane is visible; only lifecycle transitions
-  // need to check whether the last visible owner left.
-  if (checkVisibility && !allPanes().some(p => p.kind === 'agent-session' && p.detailVisible())) {
-    clearInterval(clock); clock = null; return;
+function startClock() {
+  if (!inspector?.detailVisible()) {
+    clearInterval(clock);
+    clock = null;
+  } else if (clock === null) {
+    clock = setInterval(() => {
+      if (!inspector?.detailVisible()) { startClock(); return; }
+      const now = Date.now();
+      for (const el of inspector.body.querySelectorAll('[data-since]')) el._tick?.(now);
+    }, 1000);
   }
-  if (clock !== null) return;
-  clock = setInterval(() => {
-    let any = false, now = 0;
-    for (const p of allPanes()) {
-      if (p.kind !== 'agent-session' || !p.detailVisible()) continue;
-      if (!any) { any = true; now = Date.now(); }
-      for (const el of p.el.querySelectorAll('[data-since]')) el._tick?.(now);
-    }
-    // A CSS-only hide may have no refit event; retire on this last tick.
-    if (!any) { clearInterval(clock); clock = null; }
-  }, 1000);
 }
 // FT97-01 (D78): what a working agent said last this turn, one gray line
 // under its activity; the age ticks with the pane's clock. The compact text
@@ -609,9 +721,30 @@ export function saidNode(said, working, p, owner = 'team') {
     type: 'button', 'aria-expanded': String(open), 'aria-label': open ? '收起回复' : '展开回复全文', 'data-key': `said:${owner}:toggle`,
     onclick: () => { if (open) replies.delete(owner); else replies.set(owner, key); p.render(); },
   };
-  const text = open
-    ? h('span.dr-said-text.is-open', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, parts.text)
-    : h('button.dr-said-text.dr-said-toggle', toggleAttrs, parts.text);
+  const hasPrefix = parts.text.startsWith('说：');
+  const rawText = hasPrefix ? parts.text.slice(2) : parts.text;
+  let text;
+  if (open) {
+    const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(rawText) : null;
+    if (Array.isArray(mdNodes) && mdNodes.length) {
+      if (hasPrefix) {
+        const prefix = h('span.dr-said-prefix', '说：');
+        if (mdNodes[0]?.tagName === 'P') {
+          if (typeof mdNodes[0].prepend === 'function') mdNodes[0].prepend(prefix);
+          else if (typeof mdNodes[0].insertBefore === 'function') mdNodes[0].insertBefore(prefix, mdNodes[0].firstChild || mdNodes[0].childNodes?.[0] || null);
+        } else {
+          mdNodes.unshift(prefix);
+        }
+      }
+      text = h('div.dr-said-text.is-open.sv-text', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, ...mdNodes);
+    } else {
+      text = h('span.dr-said-text.is-open', { tabindex: '0', 'aria-label': 'Agent 回复全文', 'data-key': `said:${owner}:full` }, parts.text);
+    }
+  } else {
+    const excerpt = typeof plainMarkdownExcerpt === 'function' ? plainMarkdownExcerpt(rawText, 200) : '';
+    const collapsedLabel = excerpt ? (hasPrefix ? `说：${excerpt}` : excerpt) : parts.text;
+    text = h('button.dr-said-text.dr-said-toggle', toggleAttrs, collapsedLabel);
+  }
   const toggle = open ? h('button.btn.sm.dr-said-toggle', toggleAttrs, '收起') : null;
   const copy = open ? h('button.btn.sm.dr-said-copy', { type: 'button', 'aria-label': '复制回复全文', 'data-key': `said:${owner}:copy`, onclick: () => copyText(parts.text, '已复制') }, icon('copy'), '复制') : null;
   return h('div.dr-said', { title: open ? null : parts.text }, text, toggle, copy, ago);
@@ -632,7 +765,11 @@ export function foldText(p, key, text, { label = '', limit = TASK_LINES } = {}) 
   const fold = foldResult(text, open, limit);
   const more = foldResult(text, false, limit).hidden;
   const copy = () => copyText(text, '已复制');
-  return h('div.dr-fold', h('pre.dr-result-text', { tabindex: '0', 'aria-label': label }, fold.text),
+  const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(fold.text) : null;
+  const contentNode = Array.isArray(mdNodes)
+    ? h('div.dr-result-text.sv-text', { tabindex: '0', 'aria-label': label }, ...mdNodes)
+    : h('pre.dr-result-text', { tabindex: '0', 'aria-label': label }, fold.text);
+  return h('div.dr-fold', contentNode,
     h('div.dr-fold-acts',
       more ? h('button.btn.sm', { type: 'button', 'aria-expanded': String(open), onclick: () => { if (open) p.foldOpen.delete(key); else p.foldOpen.add(key); p.render(); } }, open ? '收起' : `展开全部（另 ${more} 行）`) : null,
       h('button.btn.sm', { type: 'button', onclick: copy }, icon('copy'), '复制')));
@@ -645,15 +782,7 @@ function liveStatus(node, since, textAt) {
   return node;
 }
 
-// ---------- Agent session pane: live team / task capabilities ----------
-// The old absolutely positioned #drawer is gone. A team view is an ordinary
-// tab inside the current session context, created through the same pane/tab
-// machinery as transcript and browser panes. Each pane owns its run, member
-// selection and request generation, so two tabs never mix data. Native
-// transcripts are shown by the terminal itself; this pane never duplicates
-// replies, skill injections or tool logs — the one exception is an ended
-// member's handed-back result (D77, memberResults). Feature modules keep using
-// drawerExtras / drawerSections / memberExtras.
+// Session actions and member summaries share the same scoped detail read.
 export const drawerExtras = [];
 export const endedExtras = []; // (pane) → node: the session pane of a run no longer in the list
 export const drawerSections = [];
@@ -679,113 +808,95 @@ export const teamHeaderExtras = [];
 export const memberOrder = [];
 export const memberGroups = [];
 
-const SESSION_VIEW = 'team';
 const isLeader = (a, d) => a?.leader === true || d?.leader === true;
-// Only the current execution's scalar view state lives in its layout leaf.
-// Layouts can come from another client; never pass a stored arbitrary selector
-// or malformed position to the reading restorer.
-function savedMemberReading(leaf, owner, id) {
-  const saved = leaf.teamReading, position = saved?.position;
-  if (id == null || saved?.owner !== owner || saved.id !== String(id) || !position
-    || !Number.isFinite(position.top) || position.top < 0 || typeof position.bottom !== 'boolean'
-    || ![null, '[data-key="member-content"]', '.task-card', '.dr-result'].includes(position.selector)
-    || position.selector && !Number.isFinite(position.offset) || typeof saved.historyOpen !== 'boolean'
-    || !Array.isArray(saved.disclosures) || saved.disclosures.some(entry => !Array.isArray(entry)
-      || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'boolean')) return null;
-  return saved;
-}
-const sessionKeyOf = (run) => `agent-session:${run}@${SESSION_VIEW}`;
-const sessionLeaf = (run) => ({ k: 'agent-session', id: `${run}@${SESSION_VIEW}`, run, view: SESSION_VIEW });
-const sessionName = (p) => (p.agent ? displayName(p.run) : p.detail?.title || p.run);
-function activeSessionPane() {
-  return allPanes().find((p) => p.kind === 'agent-session' && visiblePane(p.key)) || null;
-}
-function renderSessionPanes(run, { reload = false } = {}) {
-  for (const p of allPanes()) {
-    if (p.kind !== 'agent-session' || p.run !== run) continue;
-    if (reload) p.load();
-    else { p.agent = app.agents.get(run) || null; p.updateHeader(); p.render(); }
-  }
+const sessionName = (p) => p.agent ? displayName(p.run) : p.detail?.title || p.run;
+
+function renderSessionPanes(run) {
+  if (inspector?.run !== run) return;
+  inspector.agent = app.agents.get(run) || null;
+  inspector.updateHeader();
+  inspector.render();
 }
 
-// patchSessionDetail applies a change the page just made (FT93-01: the
-// conclusion list a POST returned) to the open session panes of run, without
-// another read.
-export function patchSessionDetail(run, patch) {
-  for (const p of allPanes()) {
-    if (p.kind !== 'agent-session' || p.run !== run || !p.detail) continue;
-    p.detailConditional = null;
-    p.detailPatchSeq++;
-    Object.assign(p.detail, patch);
-    p.render();
-  }
+export function patchSessionDetail(run, patch, hostID = null) {
+  if (inspector?.run !== run || !inspector.detail || (hostID && inspector.hostID && inspector.hostID !== hostID)) return;
+  inspector.detailConditional = null;
+  inspector.detailPatchSeq++;
+  Object.assign(inspector.detail, patch);
+  inspector.render();
 }
 
-function ensureAgentSession(run, { focus = true, member, askQuery = '', intent = beginNavigation(), valid = () => true } = {}) {
-  if (intent && !intent() || !valid()) return null;
+export function openDrawer(run, { member = null, intent = beginNavigation(), valid = () => true } = {}) {
+  if (!run || !intent() || !valid()) return false;
   const card = app.agents.get(run);
-  // A terminal can name the run before its first summary is ready. The
-  // existing pane's detail read owns loading, errors and authoritative 404s.
   if (card && (isUnread(card) || (card.unread === true && card.state !== 'working'))) {
     markAgentSeen(card, card.hostID || activeHostID());
   }
-  const key = sessionKeyOf(run);
-  const open = allPanes().find((p) => p.kind === 'agent-session' && p.key === key);
-  // A team entry reveals the workspace without resetting its selection. The
-  // constructor chooses the first waiting/running member for a new workspace.
-  if (open) {
-    revealPane(key, { focus, intent, valid });
-    if (member != null) open.openMember(member, { askQuery });
-    return open;
+  closeForeignInspector();
+  if (inspector?.run === run) {
+    if (member != null) inspector.openMember(member);
+    else if (inspector.selected !== null) inspector.back();
+    return true;
   }
-  const ctx = contextOfRun(run) || app.ui.ctx;
-  if (!ctx) { toast('找不到这个 Agent 的会话', 'warn'); return null; }
-  const leaf = { ...sessionLeaf(run), ...(member != null ? { memberId: member } : {}) };
-  const p = addPane(leaf, { ctx, focus });
-  if (!p) { toast('无法打开会话信息', 'warn'); return null; }
-  revealPane(p.key, { focus, intent, valid });
-  if (member != null) {
-    if (String(p.selected) !== String(member)) p.openMember(member, { askQuery });
-    else {
-      // A cold explicit member leaf already started its one detail read in
-      // the constructor. Layout restoration of that leaf has no such intent.
-      p.noteMemberOpen(member, { askQuery });
-      p.renderSummary();
-    }
-  }
-  return p;
-}
-export function openAgentSession(run, options = {}) { return !!ensureAgentSession(run, { member: options?.member, askQuery: options?.askQuery, intent: options?.intent, valid: options?.valid }); }
-
-// review_ui (pane-head) only sends this event; it never imports this module.
-// A member payload selects inside the one existing team tab, never a new tab.
-// WOW-06: the pane head's state chip asks for its error or question block.
-const VIEW_BLOCK = { error: '.dr-fail, .heal', ask: '.ask' };
-bus.on('agent-session-view', (o) => {
-  if (!o || typeof o.run !== 'string' || !o.run) return;
-  const p = ensureAgentSession(o.run, { focus: true, member: o.member, intent: o.intent });
-  const block = p && VIEW_BLOCK[o.view] && p.body.querySelector(VIEW_BLOCK[o.view]);
-  if (block) block.scrollIntoView({ block: 'nearest' });
-});
-
-// Compatibility for main.js, attention.js, fork.js and the existing command:
-// explicit "open agent" now opens the team/session tab, never a fourth column.
-export function openDrawer(run, options) { return openAgentSession(run, options); }
-export function closeDrawer() {
-  const p = activeSessionPane();
-  if (!p) return false;
-  closePane(p.key); // a non-terminal pane: its dispose() only removes the view
+  inspector?.close(false);
+  const p = inspector = new SessionInfo(run, card, member);
+  modal({
+    title: sessionName(p), body: p.body, center: true, navigationIntent: intent,
+    init: ctl => {
+      ctl.box.classList.add('session-info');
+      p.dialog = ctl;
+      p.load();
+    },
+    onDispose: () => {
+      if (inspector === p) inspector = null;
+      p.dispose();
+    },
+  });
   return true;
 }
-export const drawerOpen = () => !!activeSessionPane();
+
+bus.on('agent-session-view', ({ run, hostID, ws, ctx, view, member, intent } = {}) => {
+  if (!run) return;
+  const openHere = (navIntent) => {
+    if (!openDrawer(run, { member, ...(navIntent ? { intent: navIntent } : {}) })) return;
+    const selector = { error: '.dr-fail, .heal', ask: '.ask' }[view];
+    if (selector) inspector.reveal(selector);
+  };
+  if ((hostID && hostID !== activeHostID()) || (ws && ws !== app.wsId)) {
+    if (!ws) return;
+    bus.emit('open-in-workspace', {
+      hostID: hostID || activeHostID(), ws, ctx: ctx || null,
+      then: () => { if ((!hostID || hostID === activeHostID()) && ws === app.wsId) openHere(); },
+    });
+    return;
+  }
+  openHere(intent);
+});
+
+export function closeDrawer(restoreFocus = true) {
+  if (!inspector) return false;
+  inspector.close(restoreFocus);
+  return true;
+}
+
+// A clicked artifact can open a file tab or a native preview. Only leave
+// session info for the actual workspace navigation.
+bus.on('file-selected', () => closeDrawer(false));
+bus.on('code-diff', () => closeDrawer(false));
+
 export function toggleDrawer() {
-  const active = activeSessionPane();
-  if (active) { closePane(active.key); return true; }
+  if (closeDrawer()) return true;
+  const fp = focusedPane();
+  if (fp?.agent?.run && ((fp.hostID && fp.hostID !== activeHostID()) || (fp.ws && fp.ws !== app.wsId))) {
+    bus.emit('agent-session-view', { run: fp.agent.run, hostID: fp.hostID, ws: fp.ws, ctx: fp.ctx });
+    return true;
+  }
   const ctx = app.ui.ctx;
   const list = [...app.agents.values()];
-  const a = list.find((x) => contextOfRun(x.run) === ctx && x.state === 'waiting') || list.find((x) => contextOfRun(x.run) === ctx) || list.find((x) => x.state === 'waiting') || list[0];
-  if (!a) { toast('当前工作区还没有 Agent', 'warn'); return true; }
-  return openDrawer(a.run);
+  const run = fp?.agent?.run || list.find(a => contextOfRun(a.run) === ctx && a.state === 'waiting')?.run
+    || list.find(a => contextOfRun(a.run) === ctx)?.run || list.find(a => a.state === 'waiting')?.run || list[0]?.run;
+  if (!run) { toast('当前工作区还没有 Agent', 'warn'); return true; }
+  return openDrawer(run);
 }
 
 // GET /api/agents/{run} (internal/server/agent_view.go teamView): the lead
@@ -847,217 +958,37 @@ async function renameAgentTitle(target, title, { native = false, pane } = {}) {
   }
 }
 
-function hasTextProgress(before = '', after = '') {
-  // 非空连续子串只是保留旧正文的裁剪；扩写或替换才是新正文。
-  return before !== after && after !== '' && !before.includes(after);
-}
-
-function hasNewProcessText(before, after) {
-  let k = 0;
-  while (k < before.length && k < after.length && before[k] === after[k]) k++;
-  if (k === after.length) return false;
-  const retained = before.slice(k);
-  for (let i = k; i < after.length; i++) {
-    const text = after[i];
-    if (!text) continue;
-    // 每个保留下来的旧步骤只消耗一次，避免删除/重排后的索引平移误报。
-    let matched = false;
-    for (let j = 0; j < retained.length; j++) {
-      const old = retained[j];
-      if (old && (old === text || old.includes(text))) {
-        retained[j] = null;
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return true;
+class SessionInfo {
+  constructor(run, agent, member) {
+    this.run = run;
+    this.agent = agent;
+    this.hostID = activeHostID();
+    this.ws = app.wsId;
+    this.ctx = contextOfRun(run);
+    this.selected = member;
+    this.detailPatchSeq = 0;
+    this.seq = this.memberSeq = 0;
+    this.body = h('div.agent-session-body', { tabindex: '-1', role: 'region', 'aria-label': '会话信息', dataset: { run } });
   }
-  return false;
-}
-
-function memberContentMark(rec) {
-  const files = new Set();
-  for (const item of rec.changes || []) if (item.path || item.rel) files.add(item.path || item.rel);
-  for (const path of rec.task?.report?.changed || []) files.add(path);
-  return {
-    steps: (rec.process || []).reduce((n, item) => n + (item.type === 'steps' ? (item.steps || []).length : 1), 0),
-    texts: (rec.process || []).flatMap(item => item.type === 'steps'
-      ? (item.steps || []).map(step => step.Text || step.text || '') : [item.Text || item.text || '']),
-    result: rec.result?.text || '', summary: rec.task?.report?.summary || '', files,
-  };
-}
-
-function hasMemberProgress(before, after) {
-  return after.steps > before.steps
-    || hasNewProcessText(before.texts, after.texts)
-    || hasTextProgress(before.result, after.result)
-    || hasTextProgress(before.summary, after.summary)
-    || [...after.files].some(path => !before.files.has(path));
-}
-
-class AgentSessionPane {
-  constructor(leaf, ctx) {
-    this.kind = 'agent-session';
-    this.id = leaf.id;
-    this.run = leaf.run || String(leaf.id || '').split('@')[0];
-    this.view = SESSION_VIEW;
-    this.ctx = ctx;
-    this.key = sessionKeyOf(this.run);
-    this.agent = app.agents.get(this.run) || null;
-    this.detail = null;          // this pane's snapshot for this.run
-    this.detailConditional = null; // one {key, data, etag} for this pane's current host/ws/run/kit representation
-    this.detailPatchSeq = 0;     // local POST results supersede reads already in flight
-    this.detailScope = null;     // host + workspace + run owning the snapshot
-    this.detailError = '';
-    this.loading = false;
-    this.seq = 0;
-    this.selected = leaf.memberId ?? null; // member id, restored with this pane's layout leaf
-    this.teamLayout = leaf.teamLayout === 'list' ? 'list' : leaf.teamLayout === 'board' ? 'board' : 'timeline';
-    this.member = null;          // {id, data, error, loading}
-    this.memberSeq = 0;          // invalidates older member requests in this pane
-    this.detailAbort = null;
-    this.memberAbort = null;
-    this.artifactsAbort = null;
-    this.memberNeedsRefresh = false;
-    this.memberReturn = null;   // source member and list scroll for this visit
-    this.memberPrevious = null;  // in-memory previous selection in this pane's scope
-    this.memberNavigation = null; // consumed by the next (possibly deferred) render
-    this.memberReadings = new Map(); // scoped execution -> scroll anchor and disclosure choices, for this pane only
-    this.memberReadingRestore = null; // waits for that execution's committed body
-    this.readingLeaf = leaf; // exact leaf, never a run-keyed cache shared by panes
-    this.readingContexts = app.ui.contexts;
-    this.readingScope = `${workspaceKey(activeHostID(), app.wsId)}\0${this.run}`;
-    this.readingOwner = JSON.stringify([this.readingScope, this.id, ctx]);
-    this.remountReading = savedMemberReading(leaf, this.readingOwner, this.selected);
-    this.memberOpenIntent = null; // explicit visit only, never restored in a layout
-    this.disposed = false;
-    this.needsRefresh = false;
-    this.needsRender = false;
-    this.needsHeader = false;
-    this.logoEl = h('span', { style: { display: 'inline-flex' } });
-    this.nameEl = h('span.nm');
-    this.viewEl = h('span.dir');
-    this.stEl = h('span.st.sm', { 'aria-hidden': 'true' });
-    this.body = h('div.agent-session-body', { tabindex: '-1', role: 'region', 'aria-label': 'Agent 会话信息' });
-    this.newOutPending = false;
-    this.memberProgress = null;
-    this.newOutScope = '';
-    this.newOut = h('button.term-newout', { type: 'button', hidden: true, title: '回到底部', 'aria-label': '有新输出，回到底部',
-      onclick: () => this.revealNewOut() }, icon('chevronDown'), h('span', '新输出'));
-    this.el = h('div.pane.agent-session-pane', { dataset: { pane: this.key, run: this.run, view: this.view } },
-      h('div.pane-head', this.logoEl, this.stEl, this.nameEl, this.viewEl, createPaneCloseButton(() => closePane(this.key))),
-      this.body, this.newOut);
-    this.el.addEventListener('scroll', (event) => {
-      const target = event.target;
-      if (target?.classList?.contains?.('team-selection')) {
-        const pending = this.memberReadingRestore;
-        if (!this.rendering && pending?.top != null && target.scrollTop !== pending.top) this.memberReadingRestore = null;
-        if (target.scrollHeight - target.clientHeight - target.scrollTop <= 1) this.clearNewOut();
-      }
-    }, true);
-    const cancelReadingRestore = (event) => {
-      if (!this.memberReadingRestore && !this.remountReading) return;
-      if (event.target?.closest?.('.team-selection, .team-history-toggle')) {
-        this.memberReadingRestore = null;
-        this.remountReading = null;
-      }
-    };
-    for (const type of ['wheel', 'touchmove']) this.el.addEventListener(type, cancelReadingRestore, { capture: true, passive: true });
-    const disclosureTarget = (event) => event.target.closest('summary') || event.target.closest('.team-history-toggle');
-    this.el.addEventListener('click', (event) => { if (disclosureTarget(event)) cancelReadingRestore(event); }, true);
-    this.el.addEventListener('keydown', (event) => {
-      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Tab'].includes(event.key)
-        || event.key === 'Enter' && disclosureTarget(event)) cancelReadingRestore(event);
-    }, true);
-    this.el.addEventListener('focusin', () => notePaneFocus(this.key));
-    this.el.addEventListener('mousedown', () => notePaneFocus(this.key));
-    // switchWorkspace saves before replacing app.ui; retireHost saves before
-    // changing host. Mutate only this exact layout's leaf during that save.
-    this.offReadingSave = bus.on('layout-saving', ({ hostID, wsID, contexts } = {}) => {
-      if (contexts === this.readingContexts && `${workspaceKey(hostID, wsID)}\0${this.run}` === this.readingScope) this.saveMemberReading();
-    });
-    this.updateHeader();
-    this.load();
+  close(restoreFocus = true) {
+    this.dialog?.close(null, { restoreFocus });
   }
-  labelParts() { return { prefix: isLeader(this.agent, this.detail) ? '团队 · ' : '', name: sessionName(this) }; }
-  label() {
-    const { prefix, name } = this.labelParts();
-    return prefix ? prefix + name : `${name} · ${this.viewLabel()}`;
+  reveal(selector) {
+    const target = this.body.querySelector(selector);
+    this.revealAfterLoad = !target && this.loading ? selector : null;
+    target?.scrollIntoView({ block: 'nearest' });
   }
-  // The view prefix is not part of the Agent's one stored title. The terminal
-  // tab, this session tab and the rename dialog all edit that same title.
-  renameTitle() { return (app.agents.get(this.run) || this.agent)?.title || sessionName(this); }
-  async rename(title) {
-    const a = this.agent;
-    if (!a) throw new Error('这个 Agent 已经不在了');
-    await renameAgentTitle(agentRenameTarget(a), title, { pane: this });
+  toTerminal(a) {
+    this.close(false);
+    return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws });
   }
-  viewLabel() { return isLeader(this.agent, this.detail) ? '团队' : '会话信息'; }
-  logo() { return isLeader(this.agent, this.detail) ? icon('agents', 'logo') : this.agent?.profile ? cliLogo(this.agent.profile) : icon('agents'); }
-  status() { return this.agent ? (typeof agentDisplayStatus === 'function' ? agentDisplayStatus(this.agent) : uiStatus(this.agent)) : null; }
-  card() { return this.agent || null; } // renderTabs reads agent panes the same way as terminal panes
-  clearNewOut() {
-    this.newOutPending = false;
-    this.newOut.hidden = true;
-    this.newOutScope = '';
-  }
-  resetNewOut() {
-    this.clearNewOut();
-    this.memberProgress = null;
-  }
-  updateNewOut() {
-    if (document.hidden) return; // keep pending progress until its body can be committed
-    const target = this.el.querySelector('.team-selection');
-    const visible = this.el.isConnected && this.el.offsetParent !== null;
-    const overflow = target && target.scrollHeight - target.clientHeight > 1;
-    const bottom = !overflow || target.scrollTop >= target.scrollHeight - target.clientHeight - 1;
-    if (!visible || bottom) { this.clearNewOut(); return; }
-    if (this.newOutPending) {
-      this.newOutScope = `${this.member?.scope}\0${this.selected}`;
-      this.newOut.hidden = false;
-    }
-  }
-  noteMemberProgress(data) {
-    const after = memberContentMark(data), scope = `${this.member.scope}\0${this.selected}`;
-    if (this.memberProgress?.scope === scope && hasMemberProgress(this.memberProgress, after)) this.newOutPending = true;
-    this.memberProgress = { scope, ...after };
-  }
-  revealNewOut() {
-    if (this.newOut.hidden || this.newOutScope !== `${this.member?.scope}\0${this.selected}`) return;
-    const target = this.el.querySelector('.team-selection');
-    if (!target) return;
-    target.scrollTop = target.scrollHeight;
-    target.tabIndex = -1;
-    target.focus({ preventScroll: true });
-    this.clearNewOut();
-  }
-  detailVisible() { return !this.disposed && !document.hidden && this.el.isConnected && this.el.offsetParent !== null; }
+  detailVisible() { return !this.disposed && !document.hidden && this.body.isConnected; }
   ensureOpen() {
     if (!this.detailVisible()) return;
-    startClock();
-    if (this.needsHeader) this.updateHeader();
-    if (this.needsRefresh || this.needsRender) this.ledgerView?.update();
-    if (this.needsRefresh || !this.detail && !this.loading) {
-      this.needsRefresh = false;
-      this.load();
-    } else if (this.needsRender) {
-      this.render();
-      if (!this.needsRender) this.updateNewOut();
-    }
-  }
-  refit() {
-    startClock(true);
-    if (!this.detailVisible()) { this.memberOpenIntent = null; return; }
-    this.ensureOpen(); // visibilitychange already resumes panes through refitAll
-    this.detailFind?.position();
-  }
-  canFindMember() { return canFindTeamDetail(this); }
-  openFind() { return openTeamDetailFind(this); }
-  focus() { this.body.focus(); notePaneFocus(this.key); }
-  update() {
-    this.agent = app.agents.get(this.run) || null;
     this.updateHeader();
-    if (!this.agent && !this.detail) this.render();
+    if (this.needsRefresh || this.needsRender) this.ledgerView?.update();
+    if (this.needsRefresh || !this.detail && !this.loading) this.load();
+    else if (this.needsRender) this.render();
   }
   onAgents(runs, { summaryChanged = true } = {}) {
     if (this.disposed) return;
@@ -1066,7 +997,6 @@ class AgentSessionPane {
     const relevant = !runs || runs.has(this.run);
     if (!changed && !relevant) return;
     const visible = this.detailVisible();
-    if (!visible) this.memberOpenIntent = null;
     let related = false;
     if (changed) {
       this.agent = nextAgent;
@@ -1112,50 +1042,21 @@ class AgentSessionPane {
   }
   dispose() {
     if (this.disposed) return;
-    this.saveMemberReading();
-    this.offReadingSave();
-    this.detailFind?.close(false);
     this.disposed = true;
-    startClock(true);
+    startClock();
     this.memberReportComparison?.dispose();
-    this.teamReportSearch?.close();
-    this.memberReadings.clear();
-    this.memberReadingRestore = null;
-    this.memberOpenIntent = null;
-    this.resetNewOut();
     this.ledgerView?.close();
+    this.teamReportSearch?.close();
     this.detailAbort?.abort();
     this.memberAbort?.abort();
     this.artifactsAbort?.abort();
     clearAskReply(this);
     clearTimeout(this.reloadTimer);
-    this.el.remove();
   }
   updateHeader() {
-    if (!this.detailVisible()) { this.needsHeader = true; return; }
-    this.needsHeader = false;
-    const { name } = this.labelParts();
-    const label = this.label();
-    const viewLabel = this.viewLabel();
-    if (this.nameEl.textContent !== name) this.nameEl.textContent = name;
-    if (this.nameEl.title !== label) this.nameEl.title = label;
-    if (this.viewEl.textContent !== viewLabel) this.viewEl.textContent = viewLabel;
-    const logoKey = `${isLeader(this.agent, this.detail)}:${this.agent?.profile || ''}`;
-    if (this._logoKey !== logoKey) {
-      this._logoKey = logoKey;
-      this.logoEl.replaceChildren(this.logo());
-    }
-    const st = this.status() || '';
-    if (this._stKey !== st) {
-      this._stKey = st;
-      this.stEl.className = 'st sm ' + (st ? stClass(st) : '');
-      this.stEl.hidden = !st;
-      this.stEl.replaceChildren(...(st ? stIcon(st) : []));
-    }
-    if (this._ariaLabel !== label) {
-      this._ariaLabel = label;
-      this.el.setAttribute('aria-label', label);
-    }
+    const title = this.dialog.box.querySelector('header > h2');
+    const name = sessionName(this);
+    if (title.textContent !== name) title.textContent = name;
   }
   async load() {
     if (this.disposed) return;
@@ -1168,32 +1069,18 @@ class AgentSessionPane {
     const hostID = activeHostID(), wsID = app.wsId, run = this.run;
     const needsIdentity = !this.agent;
     const scope = `${workspaceKey(hostID, wsID)}\0${run}`;
-    if (this.detailScope !== scope) {
-      this.memberReportComparison?.dispose();
-      this.teamReportSearch?.close();
-      this.memberOpenIntent = null;
-      this.memberReadings.clear();
-      this.memberReadingRestore = null;
-      this.detailFind?.close(false);
-      this.detail = null;
-      this.detailConditional = null;
+    if (this.detailScope && this.detailScope !== scope) {
       this.artifactsAbort?.abort();
       this.artifactsAbort = null;
-      this.detailError = '';
-      this.resetNewOut();
-      this.memberAbort?.abort();
-      this.memberSeq++;
-      this.memberNeedsRefresh = false;
-      this.member = null;
-      this.memberPrevious = null;
-      this.memberReturn = null;
-      this.memberNavigation = null;
+      this.detail = null;
+      this.detailConditional = null;
+      this.teamReportSearch?.close();
+      this.memberReportComparison?.dispose();
     }
     this.detailScope = scope;
     this.loading = true;
     const hadError = !!this.detailError;
     this.detailError = '';
-    this.initTeamSelection();
     const selection = this.selected;
     // Team members own their requests across Lead refreshes. Retain both
     // their current data and any read already in flight.
@@ -1240,7 +1127,6 @@ class AgentSessionPane {
       this.detailConditional = patched ? null : { key, data: d, etag: nextETag };
       this.detail = { ...d, artifacts: this.detail?.artifacts || [], artifactsError: this.detail?.artifactsError || '' };
       this.detailError = '';
-      this.initTeamSelection();
       follow(run, d);
       // Summaries may prune historical executions. The selected member's
       // detail response owns existence; its 404 returns to the team default.
@@ -1265,16 +1151,9 @@ class AgentSessionPane {
       return;
     }
     if (pending) this.needsRefresh = true;
-    // A member read started during this detail read (a tree member opening a
-    // new tab) belongs to this generation already; do not issue it twice.
+    // An explicit member selection may have started its own read during this request.
     if (d && this.selected !== null && !pending && String(independentMember) !== String(this.selected)
       && !(this.member?.loading && String(this.member.id) === String(this.selected))) this.loadMember(this.selected, seq);
-  }
-  initTeamSelection() {
-    if (this.teamSelectionMade || !isLeader(this.agent, this.detail)) return;
-    const first = firstTeamMember(teamMembers(this), this.run);
-    if (this.selected !== null) this.teamSelectionMade = true;
-    else if (first) this.selectMember(first.id);
   }
   async loadArtifacts(hostApi, { hostID, wsID, run, seq }) {
     // load() aborts on scope changes; same-scope Lead reads share this request.
@@ -1323,19 +1202,17 @@ class AgentSessionPane {
     // later retry can start. Older generations cannot release a newer read.
     this.memberAbort = null;
     this.member.loading = false;
-    if (!hostFocused(hostID) || app.wsId !== wsID) this.memberOpenIntent = null;
     if (this.disposed || (!independent && parentSeq !== this.seq) || this.run !== run || !hostFocused(hostID) || app.wsId !== wsID || this.selected === null || String(this.selected) !== String(id)) return;
     const lead = this.detailScope === scope ? leadRecord(this.detail, this.agent) : null;
     if (!data && !err && lead && String(lead.id) === String(id)) {
       data = { ...lead, changes: Array.isArray(this.detail?.changes) ? this.detail.changes : [], cwd: this.detail?.cwd };
     }
     if (!data && err?.status === 404 && !this.memberNeedsRefresh) {
-      this.selectMember(null, { invalidated: true });
+      this.selectMember(null);
       this.render();
       return;
     }
     this.member = { id, scope, data: data || previous, etag: data ? nextETag : '', error: data ? '' : (err?.message || '读取成员信息失败'), loading: false };
-    if (data) this.noteMemberProgress(data);
     // A deferred summary may already have committed this response. Reuse it
     // on replay; a changed data reference still commits the new member body.
     const committed = this.body.querySelector('[data-key="member-content"]')?._member;
@@ -1343,156 +1220,36 @@ class AgentSessionPane {
     // renders, navigation and error recovery still need their normal commit.
     if (!unchanged || hadError || committed?.data !== data || committed.scope !== scope
       || String(committed.id) !== String(id) || committed.workspace !== independent || this.needsRender
-      || this.memberNavigation || this.memberReadingRestore || this.remountReading || !this.detailVisible()) this.render({ retainMember: true });
-    else this.recordOpenedResult();
-    this.updateNewOut();
+      || this.memberNavigation || !this.detailVisible()) this.render({ retainMember: true });
     if (independent && this.memberNeedsRefresh) {
       this.memberNeedsRefresh = false;
       if (this.detailVisible()) this.loadMember(id);
       else this.needsRefresh = true;
     }
   }
-  memberReadingKey(id = this.selected) {
-    const scope = `${workspaceKey(activeHostID(), app.wsId)}\0${this.run}`;
-    return id !== null && isLeader(this.agent, this.detail) && this.detailScope === scope ? JSON.stringify([scope, String(id)]) : null;
-  }
-  saveMemberReading() {
-    const target = this.body.querySelector('.team-selection');
-    const committed = target?.querySelector('[data-key="member-content"]')?._member;
-    if (this.selected !== null && this.detailScope === this.readingScope
-      && this.readingOwner === JSON.stringify([this.detailScope, this.id, this.ctx])
-      && committed?.workspace && committed.scope === this.detailScope && committed.data
-      && String(committed.id) === String(this.selected) && String(committed.data.id) === String(this.selected)) {
-      this.readingLeaf.memberId = this.selected;
-      this.readingLeaf.teamReading = { owner: this.readingOwner, id: String(this.selected),
-        position: teamReadingPosition(target), historyOpen: !!this.teamHistoryOpen,
-        disclosures: [...target.querySelectorAll('details')].filter(el => el.dataset.key)
-          .map(el => [el.dataset.key, !!el.open]) };
-    } else if (!this.remountReading && !this.memberReadingRestore?.remount) {
-      delete this.readingLeaf.teamReading;
-    }
-  }
-  rememberMemberReading() {
-    const key = this.memberReadingKey(), target = this.body.querySelector('.team-selection');
-    const committed = target?.querySelector('[data-key="member-content"]')?._member;
-    if (key && committed?.workspace && committed.scope === this.detailScope && committed.data
-      && String(committed.id) === String(this.selected) && String(committed.data.id) === String(this.selected)) {
-      this.memberReadings.set(key, { position: teamReadingPosition(target),
-        disclosures: [...target.querySelectorAll('details')].filter(el => el.dataset.key)
-          .map(el => [el.dataset.key, !!el.open]) });
-    }
-  }
-  resumeMemberReading() {
-    const pending = this.memberReadingRestore;
-    if (!pending) return;
-    if (pending.key !== this.memberReadingKey()) { this.memberReadingRestore = null; return; }
-    const target = this.body.querySelector('.team-selection'), committed = target?.querySelector('[data-key="member-content"]')?._member;
-    if (committed?.workspace && committed.scope === this.detailScope && committed.data
-      && String(committed.id) === String(this.selected) && String(committed.data.id) === String(this.selected)) {
-      this.memberReadingRestore = null;
-      if (pending.disclosures) {
-        const disclosures = new Map(pending.disclosures);
-        for (const el of target.querySelectorAll('details')) if (disclosures.has(el.dataset.key)) el.open = disclosures.get(el.dataset.key);
-      }
-      restoreTeamReading(target, pending.position);
-    } else if (target) pending.top = target.scrollTop;
-  }
-  selectMember(id, { focus = false, invalidated = false } = {}) {
+  selectMember(id, { focus = false } = {}) {
     this.memberReportComparison?.dispose();
-    this.remountReading = null;
-    this.memberOpenIntent = null;
-    this.detailFind?.close(false);
-    const previous = this.selected;
-    if (invalidated) this.memberReadings.delete(this.memberReadingKey());
-    else this.rememberMemberReading();
-    const key = this.memberReadingKey(id), reading = this.memberReadings.get(key);
-    this.memberReadingRestore = reading ? { key, ...reading, top: null } : null;
-    // Authoritative removal is not navigation: never record the removed id.
-    // Keep an older distinct destination, but drop a stale self-reference.
-    if (invalidated) {
-      if (this.memberPrevious !== null && this.memberPrevious !== undefined && String(this.memberPrevious) === String(previous)) this.memberPrevious = null;
-    } else if (previous !== null && previous !== undefined && String(previous) !== String(id)) this.memberPrevious = previous;
-    this.teamSelectionMade = true;
     if (this.selected === null && id !== null) this.memberReturn = { id, scrollTop: this.body.scrollTop };
     const origin = this.memberReturn;
     this.memberNavigation = {
       // Automatic removal returns to the list entrance, including a 404
       // whose parent snapshot still contains the old row.
-      key: isLeader(this.agent, this.detail) ? (id === null ? 'team-lead' : 'member:' + id)
-        : id === null ? (focus ? 'member:' + (origin?.id ?? this.selected) : 'member-list') : 'member-back',
+      key: id === null ? (focus ? 'member:' + (origin?.id ?? this.selected) : 'member-list') : 'member-back',
       scrollTop: id === null ? (origin?.scrollTop ?? 0) : 0,
       active: document.activeElement,
       focus: focus || this.body.contains(document.activeElement),
     };
     if (id === null) this.memberReturn = null;
-    this.resetNewOut();
     this.selected = id;
     this.member = null;
     this.memberSeq++;
     this.memberAbort?.abort();
     this.memberAbort = null;
     this.memberNeedsRefresh = false;
-    savePaneLeaf(this.key, { memberId: id ?? undefined });
   }
-  openMember(id, options) {
+  openMember(id) {
     this.selectMember(id, { focus: true });
-    this.noteMemberOpen(id, options);
     this.loadMember(id);
-  }
-  noteMemberOpen(id, { askQuery = '' } = {}) {
-    this.memberOpenIntent = { scope: `${workspaceKey(activeHostID(), app.wsId)}\0${this.run}`, id: String(id), attempted: '',
-      ...(askQuery ? { askQuery } : {}) };
-  }
-  locateMemberAsk() {
-    const intent = this.memberOpenIntent;
-    if (!intent?.askQuery || intent.scope !== `${workspaceKey(activeHostID(), app.wsId)}\0${this.run}` || intent.id !== String(this.selected)) return;
-    const query = intent.askQuery.trim().toLocaleLowerCase();
-    delete intent.askQuery; // One explicit open, never a later feed refresh.
-    const target = this.body.querySelector('[data-key="team-member-ask"]');
-    if (!query || !target || target.dataset.member !== intent.id || !target.querySelector('p')?.textContent.toLocaleLowerCase().includes(query)) return;
-    this.memberReadingRestore = null;
-    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }
-  recordOpenedResult() {
-    const intent = this.memberOpenIntent, member = this.member;
-    if (!intent || !this.detailVisible() || !isLeader(this.agent, this.detail) || !member?.data || member.loading || member.error) return;
-    const hostID = activeHostID(), wsID = app.wsId;
-    const scope = `${workspaceKey(hostID, wsID)}\0${this.run}`;
-    const rec = member.data, committed = this.body.querySelector('[data-key="member-content"]')?._member;
-    if (intent.scope !== scope || this.detailScope !== scope || member.scope !== scope || intent.id !== String(this.selected)
-      || String(rec.id) !== intent.id || !committed?.workspace || committed.data !== rec || committed.scope !== scope
-      || String(committed.id) !== intent.id) return;
-    const key = teamResultKey(hostID, wsID, this.run, rec);
-    const summary = teamMembers(this).find((m) => String(m.id) === intent.id);
-    // A newer summary wins over an old full response; a missing ended value
-    // may be filled by the full record, never by a guessed local timestamp.
-    if (!key || summary && (!normalTeamResult(summary) || summary.task.id !== rec.task.id
-      || teamResultKey(hostID, wsID, this.run, summary)?.[4] && summary.ended !== rec.ended)) return;
-    const hasResult = typeof rec.task.report?.summary === 'string' && rec.task.report.summary.trim()
-      || !rec.result?.partial && typeof rec.result?.text === 'string' && rec.result.text.trim();
-    if (!hasResult) return;
-    const version = JSON.stringify(key);
-    if (intent.attempted === version) return;
-    intent.attempted = version;
-    if (!recordTeamResultOpened(key)) {
-      if (!this.resultOpenedStorageWarned) toast('浏览记录未保存，结果仍会列在“待看结果”。', 'warn');
-      this.resultOpenedStorageWarned = true;
-      return;
-    }
-    this.resultOpenedStorageWarned = false;
-    if (this.teamStateFilter === 'unopened') this.renderSummary();
-  }
-  previousMemberId() {
-    if (this.disposed || this.memberPrevious === null || this.memberPrevious === undefined || String(this.memberPrevious) === String(this.selected)) return null;
-    const scope = `${workspaceKey(activeHostID(), app.wsId)}\0${this.run}`;
-    if (this.detailScope !== scope) return null;
-    return teamMemberById(teamMembers(this), this.run, this.memberPrevious) ? this.memberPrevious : null;
-  }
-  openPreviousMember() {
-    const id = this.previousMemberId();
-    if (id === null) return false;
-    this.openMember(id);
-    return true;
   }
   back() {
     this.selectMember(null, { focus: true });
@@ -1500,42 +1257,14 @@ class AgentSessionPane {
     if (isLeader(this.agent, this.detail) && !this.detail?.kit) this.load();
   }
   renderSummary() {
-    // A session's selected member has no run-summary UI. The team still
-    // updates its outline and heading without committing the member body.
-    if (this.selected !== null && this.member?.data && !isLeader(this.agent, this.detail)) {
-      this.updateHeader();
-      return;
-    }
+    if (this.selected !== null && this.member?.data) { this.updateHeader(); return; }
     this.render({ retainMember: true });
   }
   render({ retainMember = false } = {}) {
     if (this.disposed) return;
-    if (this.teamSearchComposing) return;
-    // Agent events reload this pane; keep a pressed member/action button alive
-    // until its click has been dispatched.
     if (deferRender(() => this.render({ retainMember }))) return;
-    if (!this.detailVisible()) {
-      this.memberOpenIntent = null;
-      this.needsRender = true;
-      return;
-    }
+    if (!this.detailVisible()) { this.needsRender = true; return; }
     this.needsRender = false;
-    if (this.remountReading && isLeader(this.agent, this.detail)) {
-      const saved = this.remountReading, key = this.memberReadingKey();
-      this.remountReading = null;
-      if (key && saved.id === String(this.selected) && this.detailScope === this.readingScope) {
-        this.memberReadings.set(key, { position: saved.position, disclosures: saved.disclosures });
-        this.memberReadingRestore = { key, position: saved.position, top: null,
-          disclosures: saved.disclosures, historyOpen: saved.historyOpen, remount: true };
-      }
-    }
-    const pendingReading = this.memberReadingRestore;
-    if (pendingReading?.top != null && this.body.querySelector('.team-selection')?.scrollTop !== pendingReading.top) this.memberReadingRestore = null;
-    const restore = this.memberReadingRestore;
-    if (restore?.remount && restore.key === this.memberReadingKey() && this.member?.scope === this.detailScope
-      && this.member.data && String(this.member.data.id) === String(this.selected)) this.teamHistoryOpen = restore.historyOpen;
-    count('render.agentSession');
-    this.updateHeader();
     this.related = relatedRuns(this.agent); // what this rendering shows of other runs
     const navigation = this.memberNavigation;
     this.memberNavigation = null;
@@ -1565,22 +1294,18 @@ class AgentSessionPane {
       nextBody.append(h('div.asp-empty', { role: 'status' },
         h('p', this.loading ? '正在读取会话信息…' : (this.detailError || '会话信息尚未读取')),
         !this.loading && this.detailError ? h('button.btn.sm', { type: 'button', onclick: () => this.load() }, icon('refresh'), '重试') : null,
-        h('p.hint', '关闭这个标签只会关闭视图，不会结束 Agent 的终端。'),
         ...endedExtras.map((fn) => fn(this)).filter(Boolean)));
     } else {
-      renderTeamView(this, nextBody, { retainMember: !!keepMember });
+      renderSessionView(this, nextBody, { retainMember: !!keepMember });
     }
-    const oldWorkspace = this.body.querySelector('.team-workspace');
-    const newWorkspace = nextBody.querySelector('.team-workspace');
-    const workspace = oldWorkspace && newWorkspace ? reconcileTeamWorkspace(oldWorkspace, newWorkspace) : null;
-    const targetBody = workspace?.target || this.body;
-    const skipSelectionPatch = !!(workspace && workspace.sameSelection && keepMember && workspace.sameDetailSummary && !navigation);
-    if (!skipSelectionPatch) {
-      const restoreScroll = workspace
-        ? (navigation ? () => { targetBody.scrollTop = 0; } : workspace.captureScroll())
-        : null;
-      const children = [...(workspace?.next || nextBody).childNodes];
-      const nextContent = (workspace?.next || nextBody).querySelector('[data-key="member-content"]');
+    {
+      const children = [...nextBody.childNodes];
+      if (isLeader(this.agent, this.detail)) {
+        this.reportControl ||= reportControl(this);
+        const after = children.findIndex(node => node.classList?.contains('asp-actions') || node.classList?.contains('asp-back-row'));
+        children.splice(after + 1, 0, this.reportControl.el);
+      }
+      const nextContent = nextBody.querySelector('[data-key="member-content"]');
       if (nextContent) {
         nextContent._member = { ...this.member, workspace: isLeader(this.agent, this.detail) };
         // Both layouts keep this slot as a direct child. Passing the live node
@@ -1591,7 +1316,7 @@ class AgentSessionPane {
         }
       }
       const oldAsk = reply && reply === this.askReply ? reply.input.closest('.ask') : null;
-      const nextAsk = (workspace?.next || nextBody).querySelector('.ask-free')?.closest('.ask');
+      const nextAsk = nextBody.querySelector('.ask-free')?.closest('.ask');
       if (oldAsk && nextAsk) {
         // The question alone owns its morph hold/replay. The rest of the body
         // is rebuilt separately, so a later hold release cannot replay it.
@@ -1600,7 +1325,7 @@ class AgentSessionPane {
         morph(oldAsk, [...nextAsk.childNodes]);
         children[children.indexOf(nextAsk)] = oldAsk;
       }
-      if (!newWorkspace) {
+      {
         const oldMembers = this.body.querySelector('[data-key="member-list"]');
         const nextMembers = nextBody.querySelector('[data-key="member-list"]');
         if (oldMembers && nextMembers) {
@@ -1616,9 +1341,7 @@ class AgentSessionPane {
       }
       // Dynamic cards keep their own DOM/async lifetime. Summary refreshes keep
       // committed member content; explicit content actions render it afresh.
-      if (workspace?.memberDetail) morph(targetBody, children, { hold: 'none' });
-      else patchChildren(targetBody, children);
-      if (restoreScroll) restoreScroll();
+      patchChildren(this.body, children);
     }
     if (this.askReply && !this.body.contains(this.askReply.input)) {
       // A member view temporarily unmounts this question; its draft and
@@ -1628,8 +1351,7 @@ class AgentSessionPane {
     }
     this.rendering = false;
     if (this.body.scrollTop !== keep) this.body.scrollTop = keep;
-    // detailVisible() already confirmed offsetParent !== null synchronously at entry.
-    const canFocus = this.el.isConnected
+    const canFocus = this.body.isConnected
       && (document.activeElement === active || document.activeElement === document.body);
     if (canFocus && navigation?.focus && navigation.active === active) {
       // Explicit navigation owns one focus move. If the user moved to
@@ -1643,46 +1365,20 @@ class AgentSessionPane {
         || this.body.querySelector('[data-key="member-list"]') || this.body;
       next.focus({ preventScroll: true });
     }
-    this.resumeMemberReading();
-    this.locateMemberAsk();
-    this.detailFind?.refresh();
+    if (this.revealAfterLoad && !this.loading) this.reveal(this.revealAfterLoad);
     startClock();
-    // Only the visible committed body can consume a personal browsing match.
-    // Loading/error states and background reads cannot do so.
-    this.recordOpenedResult();
   }
 }
-registerPaneType('agent-session', { create: (leaf, ctx) => new AgentSessionPane(leaf, ctx) });
 setAgentRename((p, title) => renameAgentTitle(agentRenameTarget({ ...p.card(), hostID: p.hostID, ws: p.ws }), title));
-register('previousAgentMember', {
-  title: '返回上一个成员', icon: 'back', category: 'Agent',
-  // The focused team pane only; never fall back to the first visible one.
-  enabled: () => { const p = focusedPane(); return p?.kind === 'agent-session' && p.previousMemberId() !== null; },
-  why: () => focusedPane()?.kind === 'agent-session' ? '当前没有可返回的上一个成员' : '先点一下 Agent 会话窗格',
-  run: () => { const p = focusedPane(); return p?.kind === 'agent-session' ? p.openPreviousMember() : false; },
-});
-
 function recordMeta(status, name, cli, cwd) {
   return h('div.dr-meta', statusEl(status, { sm: true, label: statusText(status) }), h('b', { class: 'asp-name' }, name),
     h('span', statusText(status)), cli ? [h('span', '·'), h('span', cliLabel(cli))] : null,
     cwd ? [h('span', '·'), h('span', { title: cwd }, shortPath(cwd))] : null);
 }
-function renderTeamView(p, body, { retainMember = false } = {}) {
-  if (isLeader(p.agent, p.detail)) {
-    renderTeamWorkspace(p, body, { name: sessionName(p), retainMember, fileContext: contextOfRun(p.run), createReportSearch: () => new TeamReportSearch(p),
-      renderLead: (target) => renderSessionView(p, target, { leadOnly: true }),
-      renderMember: (target) => renderMemberView(p, target, { workspace: true }),
-    });
-    return;
-  }
-  renderSessionView(p, body, { retainMember });
-}
-function renderSessionView(p, body, { leadOnly = false, retainMember = false } = {}) {
+function renderSessionView(p, body, { retainMember = false } = {}) {
   const a = p.agent, d = p.detail;
   const leader = isLeader(a, d);
-  if (!leadOnly && p.selected !== null) { renderMemberView(p, body, { retainMember }); return; }
-  body.append(h('div.asp-title-row', h('h2.asp-title', leadOnly ? 'Lead · ' + sessionName(p) : leader ? '团队' : '会话信息'), ...(leader ? teamHeaderExtras.map((fn) => fn(p, d)) : [])));
-  if (leadOnly) body.append(h('div.team-eyebrow', '模型：' + memberModel(d, a)));
+  if (p.selected !== null) { renderMemberView(p, body, { retainMember }); return; }
   if (a) {
     const cwd = agentCwd(app.ws, d?.cwd, effectiveCwd(a));
     const st = typeof agentDisplayStatus === 'function' ? agentDisplayStatus(a) : uiStatus(a);
@@ -1692,12 +1388,19 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
       cwd ? [h('span', '·'), h('span', { title: cwd }, shortPath(cwd))] : null,
       planChip(d?.plan || a.plan, 'lead:' + a.run, () => (p.detail?.plan || p.agent?.plan), { tabStop: true }),
       continueChip((d?.continue) || a.continue, { full: true }), scheduledChip(a)));
+    const sessionOptions = (e) => {
+      const anchor = e.currentTarget, r = anchor.getBoundingClientRect();
+      contextMenu(r.left, r.bottom + 2, [
+        { label: '复制工作摘要', onClick: () => openWorkSummary(p) },
+        { label: '导出会话…', onClick: () => openSessionExport({ ws: app.wsId, run: a.run, title: displayName(a.run) }) },
+        { label: '重置状态', title: '把会话标为已完成，忽略之前的问题和卡住的运行状态', onClick: () => resetState(a.run) },
+      ], { anchor, label: '会话操作' });
+    };
     body.append(h('div.asp-actions',
-      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到这个 Agent 的终端', onclick: () => openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }) }, icon('terminal'), '切到终端') : null,
-      h('button.btn.sm', { type: 'button', title: '把这个 Agent 显示为已完成，忽略之前的问题和卡住的运行状态', onclick: () => resetState(a.run) }, icon('refresh'), '重置状态'),
-      h('button.btn.sm', { type: 'button', title: '重命名这个 Agent', onclick: () => renameAgentFromPane(p) }, icon('edit'), '重命名'),
-      h('button.btn.sm', { type: 'button', title: '生成这个 Agent 的工作摘要（Markdown，可先编辑再复制）', onclick: () => openWorkSummary(p) }, icon('copy'), '复制摘要'),
-      h('button.btn.sm', { type: 'button', title: '把这个 Agent 的会话导出成 Markdown 文件，先预览再保存', onclick: () => openSessionExport({ ws: app.wsId, run: a.run, title: displayName(a.run) }) }, icon('file'), '导出会话…')));
+      a.terminal ? h('button.btn.sm', { type: 'button', title: '切到这个 Agent 的终端', onclick: () => p.toTerminal(a) }, '切到终端') : null,
+      h('button.btn.sm', { type: 'button', title: '重命名这个 Agent', onclick: () => renameAgentFromPane(p) }, '重命名'),
+      ...(leader ? teamHeaderExtras.map(fn => fn(p, d)).filter(Boolean) : []),
+      h('button.btn.sm', { type: 'button', 'aria-label': '更多会话操作', 'aria-haspopup': 'menu', onclick: sessionOptions }, '更多')));
     const cont = continueBlock(a, d);
     if (cont) body.append(cont);
     if (a.activity && a.state !== 'waiting') body.append(h('div.dr-now', a.activity));
@@ -1734,7 +1437,7 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
       // B-01: answered on the page (log in, then 「完成」), never by typing here.
       body.append(h('div.ask', { role: 'alert' },
         h('b', icon('question'), '等你在浏览器里操作'), h('div.q', a.ask.text || '等你在浏览器里操作'),
-        h('div.opts', h('button.btn.sm', { type: 'button', onclick: async () => { if (!(await showTab(a.ask.tab, a.run))) toast('这个浏览器标签已经关闭', 'warn'); } }, '打开标签'))));
+        h('div.opts', h('button.btn.sm', { type: 'button', onclick: async () => { if (await showTab(a.ask.tab, a.run)) p.close(false); else toast('这个浏览器标签已经关闭', 'warn'); } }, '打开标签'))));
     } else if (a.state === 'waiting' && a.ask) {
       const choices = askChoices(a.ask), labels = askLabels(a.ask);
       const risk = askRiskClass(a.ask);
@@ -1748,17 +1451,23 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
         a.ask.changedSince > 0 ? h('div.ask-changed', `提问之后这个工作区有 ${a.ask.changedSince} 个文件被改过`) : null,
         // FT76-02: with notes the options stack as 「标题 / 灰字说明」 buttons;
         // BG124-02: each keeps its label as its morph key.
-        h('div.opts' + (choices.options.some((o) => o.note) ? '.with-notes' : ''),
-          ...(a.terminal ? choices.options.map((o) => h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null) focusTerminal(a.terminal); } },
-            h('span.ask-opt-label', o.label), o.note ? h('span.ask-opt-note', o.note) : null)) : []),
-          choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, ws: a.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }) }) }, icon('eye'), '查看计划') : null,
-          a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }) }, labels.go) : null),
+        h('div.opts' + (choices.options.some((o) => o.note || o.preview) ? '.with-notes' : ''),
+          ...(a.terminal ? choices.options.map((o) => {
+            const btn = h('button.btn.sm.ask-opt', { type: 'button', title: o.note || o.label, dataset: { key: 'ask:' + o.label }, onclick: async () => { if (await answerAsk(a, o.label, p) && p.selected === null && !(a.ask?.count > 1)) { p.close(false); focusTerminal(a.terminal); } } },
+              h('span.ask-opt-label', o.label),
+              o.note ? h('span.ask-opt-note', o.note) : null);
+            return typeof o.preview === 'string' && o.preview
+              ? h('div.ask-opt-row', { dataset: { key: 'ask-row:' + o.label } }, btn, h('pre.ask-opt-preview', null, o.preview))
+              : btn;
+          }) : []),
+          choices.plan ? h('button.btn.sm', { type: 'button', title: '只读查看 Agent 写好的计划；批准仍在终端里', onclick: () => openPlan({ run: a.run, hostID: a.hostID || p.hostID || activeHostID(), ws: a.ws || p.ws, terminal: a.terminal, ctx: a.context, plan: choices.plan, toTerminal: () => p.toTerminal(a) }) }, icon('eye'), '查看计划') : null,
+          a.terminal ? h('button.btn.sm', { type: 'button', dataset: { key: 'ask-terminal' }, onclick: () => p.toTerminal(a) }, labels.go) : null),
         a.terminal && a.ask.questionID && !choices.note && !choices.plan ? askReply(p, a) : null));
     }
-    const following = !!app.ui.follow?.[a.run] && hasCap(CAP.editor);
-    if (hasCap(CAP.editor)) body.append(h('div.asp-follow',
-      h('div.switch', { role: 'switch', tabindex: '0', 'aria-checked': following ? 'true' : 'false', 'aria-label': '跟随：Agent 改动的文件自动在 VS Code 里以预览打开',
-        title: '开启后，这个 Agent 改动的文件会自动在 VS Code 里以预览标签打开',
+    const following = !!app.ui.follow?.[a.run];
+    body.append(h('div.asp-follow',
+      h('div.switch', { role: 'switch', tabindex: '0', 'aria-checked': following ? 'true' : 'false', 'aria-label': '跟随：Agent 改动的文件自动在后台标签中打开',
+        title: '开启后，这个 Agent 改动的文件会自动在后台文件标签中打开',
         onclick: () => setFollow(a.run, !following, p.detail), onkeydown: (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setFollow(a.run, !following, p.detail); } } },
       h('span.knob'), '跟随'), ...drawerExtras.map((fn) => fn(a))));
   }
@@ -1767,6 +1476,8 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
     if (!p.loading && p.detailError) body.append(h('button.btn.sm', { type: 'button', onclick: () => p.load() }, icon('refresh'), '重试'));
     return;
   }
+  if (p.detailError) body.append(h('div.sub', { role: 'status' }, '会话详情读取失败：' + p.detailError,
+    h('button.btn.sm', { type: 'button', onclick: () => p.load() }, '重试')));
   if (d.artifactsError) body.append(h('div.sub', { role: 'status' }, '产物列表读取失败：' + d.artifactsError));
   // FT64-03: this launch did not get the login shell's environment.
   if (d.envNote) body.append(h('div.sub', { role: 'status' }, '环境：' + d.envNote));
@@ -1777,20 +1488,13 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
       h('ul.sub', ...lines.map((l) => h('li', l))),
       h('button.btn.sm', { type: 'button', onclick: () => copyText(lines.join('\n'), '已复制环境差异') }, icon('copy'), '复制')));
   }
-  if (leadOnly) {
-    if (a && d.changes?.length) body.append(changesList(a, d.changes, agentCwd(app.ws, d.cwd, effectiveCwd(a))));
-    const commits = a ? commitsList(a, d) : null;
-    if (commits) body.append(commits);
-    if (a) for (const fn of drawerSections) { const n = fn(a, d); if (n) body.append(n); }
-    return;
-  }
   const records = memberRecords(d, a);
   const childCount = Math.max(0, records.length - 1);
-  if (childCount > 0 || leader) {
-    const title = leader ? '团队成员' : '子 Agent 记录';
+  if (childCount > 0) {
+    const title = '子代理记录';
     const ordered = memberOrder.reduce((rs, fn) => fn(rs, p), records);
     const shown = ordered.filter((m) => !m.history).length;
-    body.append(h('div.sec', title, h('span.count-pill', String(leader ? shown : Math.max(0, shown - 1)))));
+    body.append(h('div.sec', title, h('span.count-pill', String(Math.max(0, shown - 1)))));
     const list = h('div.agent-list', { key: 'member-list', role: 'list', 'aria-label': title, tabindex: '-1', dataset: { key: 'member-list' } });
     list._x = []; // fresh plan chips/member extensions, excluded from reuse
     let box = list, boxKey = null;
@@ -1845,12 +1549,10 @@ function renderSessionView(p, body, { leadOnly = false, retainMember = false } =
   } else if (a && d.changes?.length) {
     // AG-19: without members show the Agent's changes once, even if its id is absent.
     body.append(changesList(a, d.changes, agentCwd(app.ws, d.cwd, effectiveCwd(a))));
-  } else if (a) {
-    body.append(h('div.asp-empty', h('p', '这个 Agent 没有子 Agent。')));
   }
   const commits = a ? commitsList(a, d) : null;
   if (commits) body.append(commits);
-  const same = sameFileSection(d, { ctx: contextOfRun(p.run), openMember: (id) => p.openMember(id) });
+  const same = sameFileSection(d, { ctx: contextOfRun(p.run), leave: () => p.close(false), openMember: (id) => p.openMember(id) });
   if (same) body.append(same);
   const fx = effectsSection(p, d, a);
   if (fx) body.append(fx);
@@ -1888,7 +1590,7 @@ function effectsSection(p, d, a) {
   const rows = h('div.agent-list', { role: 'list', 'aria-label': '对外操作' });
   for (const e of list) {
     const r = effectRow(e);
-    const open = () => { if (e.agent) p.openMember(e.agent); else if (a?.terminal) return openTerminal(a.terminal, { hostID: a.hostID, ws: a.ws }); else toast('这个 Agent 没有可打开的终端', 'warn'); };
+    const open = () => { if (e.agent) p.openMember(e.agent); else if (a?.terminal) return p.toTerminal(a); else toast('这个 Agent 没有可打开的终端', 'warn'); };
     rows.append(h('div.list-row.effect-row', {
       role: 'listitem', tabindex: '0', dataset: { kind: r.kind }, title: [r.text, r.failed ? '执行失败' : '', e.agent ? '查看这个成员' : '切到终端查看'].filter(Boolean).join('\n'),
       'aria-label': [r.time, r.who, r.what, r.failed ? '失败' : '', r.text].filter(Boolean).join('，'),
@@ -1927,8 +1629,8 @@ export async function renameAgentDialog(a, pane) {
 async function renameAgentFromPane(p) {
   if (p.agent) return renameAgentDialog(p.agent, p);
 }
-function renderMemberView(p, body, { workspace = false, retainMember = false } = {}) {
-  if (!workspace) body.append(h('div.asp-back-row', h('button.btn.sm', { type: 'button', dataset: { key: 'member-back' }, onclick: () => p.back() }, icon('back'), '返回')));
+function renderMemberView(p, body, { retainMember = false } = {}) {
+  body.append(h('div.asp-back-row', h('button.btn.sm', { type: 'button', dataset: { key: 'member-back' }, onclick: () => p.back() }, icon('back'), '返回')));
   const m = p.member;
   if (!m || (m.loading && !m.data)) { body.append(h('div.dr-now', '正在读取成员信息…')); return; }
   if (!m.data) {
@@ -1936,47 +1638,28 @@ function renderMemberView(p, body, { workspace = false, retainMember = false } =
       h('button.btn.sm', { type: 'button', onclick: () => { if (p.selected !== null) return p.loadMember(p.selected); } }, icon('refresh'), '重试')));
     return;
   }
-  if (m.error && !workspace) body.append(h('div.sub', { role: 'status' }, '成员信息刷新失败：' + m.error));
+  if (m.error) {
+    const fresh = p.agent?.members?.find(row => row.id === m.id);
+    if (fresh?.task?.progress && fresh.task.progress !== m.data.task?.progress) body.append(h('div.dr-now', '最新进展：' + fresh.task.progress));
+    body.append(h('div.sub', { role: 'status' }, '成员信息刷新失败：' + m.error));
+  }
   const a = p.agent || {};
   const rec = m.data;
   const cwd = agentCwd(app.ws, rec.cwd, effectiveCwd(a));
-  if (!workspace) body.append(recordMeta(rec.status, rec.name || rec.id, rec.cli || a.profile, cwd));
-  if (!workspace) {
+  body.append(recordMeta(rec.status, rec.name || rec.id, rec.cli || a.profile, cwd));
+  {
     const content = h('div.asp-member-content', { dataset: { key: 'member-content' } });
     body.append(content);
     if (retainMember) return;
     body = content;
   }
-  if (workspace) body.append(h('h3.team-result-heading', '改动与结果'));
-  if (a) for (const fn of memberExtras) { const x = fn(rec, a, { detail: true, open: (id) => p.openMember(id), pane: p, workspace }); if (x) body.append(x); }
-  if (workspace) {
-    const steps = typeof extractMemberTimelineSteps === 'function'
-      ? extractMemberTimelineSteps(rec)
-      : (rec.process || []).flatMap((item) => item.type === 'steps' ? item.steps || [] : []).slice(-6).map((item, i) => ({
-        id: `step-${i}`, timeText: '', durationText: '', badge: '步骤', tone: 'neutral',
-        summary: item.Text || item.text || item.Kind || item.kind || '操作', count: 0, failed: false, live: false,
-      }));
-    const processKey = 'member-process:' + (rec.task?.id || rec.id);
-    const summaryLabel = steps.length ? `执行时间线 · ${steps.length} 步` : '执行时间线';
-    const openTimeline = p.teamLayout !== 'board' && p.teamLayout !== 'list';
-    const processEl = h('details.team-detail-note.team-member-process', { ...(openTimeline ? { open: true } : {}), dataset: { key: processKey } },
-      h('summary', { dataset: { key: processKey + ':summary' } }, summaryLabel), steps.length
-        ? h('ul.team-vtl', ...steps.map((step) => h('li.team-agent-step' + (step.live ? '.is-live' : '') + (step.failed ? '.is-failed' : ''), { dataset: { tone: step.tone } },
-          h('span.team-vtl-time', step.timeText || '—'),
-          h('span.team-vtl-rail', { 'aria-hidden': 'true' }, h('span.team-agent-dot', { dataset: { state: step.live ? 'running' : step.failed ? 'error' : step.tone === 'done' ? 'complete' : 'neutral' } })),
-          h('div.team-vtl-card',
-            h('div.team-vtl-head',
-              h('span.team-vtl-badge', { dataset: { tone: step.tone } }, step.badge),
-              h('span.team-vtl-text', step.summary),
-              step.count ? h('span.team-vtl-count', `×${step.count}`) : null,
-              step.durationText ? h('span.team-vtl-dur', step.durationText) : null)))))
-        : h('p', rec.task ? '完整过程可在「在终端旁查看」中读取。' : '暂无操作记录'));
-    processEl.open = openTimeline;
-    body.append(processEl);
+  for (const fn of memberExtras) { const x = fn(rec, a, { detail: true, workspace: isLeader(p.agent, p.detail), open: (id) => p.openMember(id), pane: p }); if (x) body.append(x); }
+  if (isLeader(p.agent, p.detail) && rec.assigned) {
+    const key = 'goal:' + rec.id;
+    body.append(h('details.team-member-goal', { dataset: { key } },
+      h('summary', { dataset: { key: key + ':summary' } }, '任务说明'), h('p', rec.assigned)));
   }
-  const usageKey = 'member-usage:' + (rec.task?.id || rec.id);
-  body.append(workspace ? h('details.team-member-usage', { dataset: { key: usageKey } },
-    h('summary', { dataset: { key: usageKey + ':summary' } }, '模型与用量'), usageBlock(rec.usage)) : usageBlock(rec.usage));
+  body.append(usageBlock(rec.usage));
   const live = stuckBlock(rec);
   if (live) body.append(live);
   const resumeCard = memberResumeCard(rec, a);
@@ -2074,9 +1757,12 @@ function askReply(p, a) {
     const ok = await answerAsk(p.agent, text, p);
     // A member view can unmount the same input while this answer is pending.
     // Apply the receipt to its own draft and focus only the mounted reply.
-    if (ok && isCurrent() && p.el.isConnected && p.askDraft === draft && draft.id === questionID && draft.value === text && input.value === text) {
+    if (ok && isCurrent() && p.body.isConnected && p.askDraft === draft && draft.id === questionID && draft.value === text && input.value === text) {
       draft.value = ''; draft.focused = false; input.value = '';
-      if (input.isConnected && p.selected === null) focusTerminal(a.terminal);
+      if (input.isConnected && p.selected === null && !(a.ask?.count > 1)) {
+        p.close(false);
+        focusTerminal(a.terminal);
+      }
     }
   }
   return h('div.ask-free', attrs, input, btn);
@@ -2085,21 +1771,22 @@ function askReply(p, a) {
 // v1.22 Agent 用量卡片: context/window, compactions, prompt-cache hits and the
 // account's 5-hour window. A field the CLI did not report is a placeholder.
 function usageBlock(u) {
+  if (!u) return null;
   const m = usageMetrics(u);
   const row = (label, value, warn, title) => h('div.ur', h('span.k', label), h('span.v' + (warn ? '.warn' : ''), { title: title || undefined }, value));
   const meter = ctxMeter();
   paintCtxMeter(meter, m.percent, m.contextLevel);
   const context = m.percent === null ? (m.context || '—') : `${m.context || '?'} / ${m.window || '?'} · ${m.percent}%`;
-  const cache = m.cacheHit === null ? '—' : `${m.cacheHit}%${m.cacheCold ? ' · 未预热' : ''}${cacheExpiryNote(u)}`;
+  const cache = m.cacheHit === null ? '' : `${m.cacheHit}%${m.cacheCold ? ' · 未预热' : ''}${cacheExpiryNote(u)}`;
   const cacheTitle = m.cacheHit === null ? m.missingWhy : u?.cache ? `请求 ${u.cache.requests || 0} 次，未命中 ${u.cache.misses || 0} 次${u.cache.missCause ? '，最近原因：' + u.cache.missCause : ''}${m.cacheNote ? '，' + m.cacheNote : ''}` : '';
   return h('div.dr-usage', { role: 'group', 'aria-label': usageText(u) },
     h('div.sec', '用量'),
     h('div.ug',
       m.model === null ? null : row('模型', m.model),
-      row('上下文', [context, meter], m.contextWarn),
-      row('压缩', m.compactions === null ? '—' : `${m.compactions} 次`),
-      row('缓存命中', cache, false, cacheTitle),
-      row('5 小时额度', m.fiveHourText, m.fiveHourWarn, m.fiveHourTitle),
+      m.percent === null && !m.context ? null : row('上下文', [context, meter], m.contextWarn),
+      m.compactions ? row('压缩', `${m.compactions} 次`) : null,
+      cache ? row('缓存命中', cache, false, cacheTitle) : null,
+      m.fiveHour === null ? null : row('5 小时额度', m.fiveHourText, m.fiveHourWarn, m.fiveHourTitle),
       m.sevenDay === null ? null : row('7 天额度', m.sevenDayText, m.sevenDayWarn, m.sevenDayTitle),
       recacheNote(u?.recache) ? row('恢复', recacheNote(u.recache), u.recache.expired === true, 'Claude Code 恢复会话时报告的闲置时长和重新缓存估算') : null));
 }
@@ -2145,19 +1832,36 @@ function modelBlock(a) {
     h('button.btn.sm', { type: 'button', title: '在终端里打开 CLI 自己的模型选择，选好后点「续跑」', onclick: () => sendToAgent(a, '/model') }, '打开 /model'));
 }
 async function sendToAgent(a, text) {
+  const hostID = a?.hostID || activeHostID();
+  const wsID = a?.ws || app.wsId;
+  const valid = () => hostFocused(hostID) && app.wsId === wsID;
   const { deliver } = await import('./delivery.js');
-  return deliver({ run: a.run, text, submit: true, source: 'model', when: 'now' });
+  if (!valid()) return false;
+  return deliver({ run: a.run, hostID, valid, text, submit: true, source: 'model', when: 'now' });
 }
 // loomd types `/model X`, waits for Claude Code's own answer (it checks the
 // model first; a paste before that answer is lost), then claims 续跑.
+const switchingModels = new Set();
 async function switchModel(a, model) {
+  const hostID = a?.hostID || activeHostID();
+  const wsID = a?.ws || app.wsId;
+  const key = `${hostID}\0${a.run}`;
+  if (switchingModels.has(key)) return;
+  switchingModels.add(key);
+  const intent = typeof navigationIntent === 'function' ? navigationIntent() : () => true;
   toast(`正在换成 ${model}…`);
   try {
-    const r = await api.switchModel(a.run, model);
+    const r = await apiFor(hostID).switchModel(a.run, model);
     if (!r.switched) toast(r.message || `没有换成 ${model}`, 'warn');
-    else if (r.resume?.sent) { toast(`已换成 ${model} 并发送续跑`, 'ok'); focusTerminal(a.terminal); }
-    else toast(`已换成 ${model}；续跑没有发送${r.resume?.message ? '：' + r.resume.message : ''}`, 'warn');
+    else if (r.resume?.sent) {
+      toast(`已换成 ${model} 并发送续跑`, 'ok');
+      if (intent() && hostFocused(hostID) && app.wsId === wsID) {
+        if (typeof inspector !== 'undefined' && inspector?.run === a.run) inspector.close(false);
+        focusTerminal(a.terminal);
+      }
+    } else toast(`已换成 ${model}；续跑没有发送${r.resume?.message ? '：' + r.resume.message : ''}`, 'warn');
   } catch (e) { toastError('换模型失败：', e); }
+  finally { switchingModels.delete(key); }
 }
 
 // FT129-01: 「疑似原地打转」 shows what the failures said and puts a sentence
@@ -2173,8 +1877,13 @@ function loopActions(a) {
   const nudge = h('button.btn.sm', { type: 'button', title: '把一句纠偏的话放进它的输入框，你改好再发',
     onclick: () => {
       // delivery.js owns the composer (and imports this module): ask it by event.
+      const hostID = a.hostID || activeHostID();
+      if (a.terminal && typeof inspector !== 'undefined' && inspector?.run === a.run && typeof paneOf === 'function' && paneOf(a.terminal, hostID)) {
+        inspector.close(false);
+        if (typeof focusTerminal === 'function') focusTerminal(a.terminal);
+      }
       let placed = false;
-      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
+      if (a.terminal) bus.emit('draft-insert', { terminal: a.terminal, hostID, text: loopNudge(a.stuck), done: (ok) => { placed = ok; } });
       if (!placed) toast('这个 Agent 的终端不在当前页面', 'warn');
     } }, '让它停下来想想…');
   return h('div.dr-loop-acts', h('div.dr-loop-btns', show, nudge), list);
@@ -2200,11 +1909,19 @@ function resumeRow(a) {
     alive ? h('span.hint', auto?.text || (a.quota ? quotaNote(a.usage) : '写明何时、因何中断')) : null);
 }
 async function resumeAfterReset(a, at) {
+  const hostID = a?.hostID || (typeof activeHostID === 'function' ? activeHostID() : 'self');
+  const wsID = a?.ws || (typeof app !== 'undefined' ? app.wsId : undefined);
+  const busy = resumeAfterReset._busy ||= new Set();
+  const key = `${hostID}\0${a.run}`;
+  if (busy.has(key)) return;
+  busy.add(key);
   try {
-    const receipt = await api.enqueue(a.run, { text: a.resumeText || '继续', submit: true, source: 'composer', notBefore: new Date(at).toISOString() });
+    const hostApi = typeof apiFor === 'function' ? apiFor(hostID) : api;
+    const receipt = await hostApi.enqueue(a.run, { text: a.resumeText || '继续', submit: true, source: 'composer', notBefore: new Date(at).toISOString() });
     toast(receipt.item?.native ? nativeLabel(receipt.item) : isDeliveryUnknown(receipt) ? UNKNOWN_DELIVERY_MESSAGE : `已定时：${laterText(at)}续跑`);
-    bus.emit('agents-changed');
+    if (typeof hostFocused !== 'function' || (hostFocused(hostID) && (typeof app === 'undefined' || app.wsId === wsID))) bus.emit('agents-changed');
   } catch (e) { toastError('定时续跑失败：', e); }
+  finally { busy.delete(key); }
 }
 // FT84-01: files in the run's checkout first, the rest under 检出外. A file
 // HEAD has opens as a diff (照旧); a new file or one outside any repository
@@ -2226,10 +1943,11 @@ export function openChange(ch, ctx, terminal) {
   // menu choice on the path, never the default for a conversation's file.
   else if (action === 'markdown') {
     const intent = navigationIntent();
+    closeDrawer(false);
     const file = { hostID: activeHostID(), ws: app.wsId, ctx: agentContext(app.ws, ch.path, ctx), path: ch.path, terminal };
     import('./file-links.js').then((m) => m.openLocalPath(file, { intent }), (e) => toastError('打开文件失败：', e));
   }
-  else bus.emit('open-path', { ctx, path: ch.path, terminal });
+  else { closeDrawer(false); bus.emit('open-path', { ctx, path: ch.path, terminal }); }
 }
 function changeRow(a, ch, ctx, rel) {
   const action = openAction(ch);
@@ -2283,8 +2001,8 @@ function commitMenu(cm, repo, ctx, anchor) {
   const refs = reviewRefs(cm);
   contextMenu(r.left, r.bottom + 2, [
     { label: '复制完整提交号', icon: 'copy', onClick: () => copyText(cm.sha, '已复制提交号') },
-    hasCap(CAP.editor) ? { label: '审阅这个提交', icon: 'diff', disabled: !refs, title: refs ? `${refs.base} → ${refs.head}` : '首个提交没有父提交可对比',
-      onClick: () => bus.emit('commit-review', { ctx, repo, ...refs }) } : null,
+    { label: '审阅这个提交', icon: 'diff', disabled: !refs, title: refs ? `${refs.base} → ${refs.head}` : '首个提交没有父提交可对比',
+      onClick: () => bus.emit('commit-review', { ctx, repo, ...refs }) },
   ].filter(Boolean), { anchor, label: `提交 ${shortSHA(cm.sha)}` });
 }
 bus.on('agents-changed', () => app.wsId && refreshWs(app.wsId));
@@ -2297,22 +2015,37 @@ bus.on('agent-reset', (run) => resetState(run));
 // focusedAgentPane). It used to take the first visible Agent pane, so with
 // two Agents side by side it stopped the wrong one (AG-08). It stops the
 // plan continuation for that run only and says which run.
-function focusedAgentCard() {
+function focusedAgentTarget() {
+  const fp = focusedPane();
+  if (fp?.kind === 'terminal' && fp.agent?.run && fp.info?.alive !== false) {
+    const hostID = fp.hostID || activeHostID();
+    const wsID = fp.ws || app.wsId;
+    const card = (wsID && app.agentsByWs.bound(hostID).get(wsID)?.find((a) => a.run === fp.agent.run)) || fp.card?.() || fp.agent;
+    return card ? { card, run: fp.agent.run, hostID, wsID } : null;
+  }
   const t = targetTerminal(app.ui.ctx);
   const run = t && paneOf(t.id)?.agent?.run;
-  return (run && app.agents.get(run)) || null;
+  const card = (run && app.agents.get(run)) || null;
+  return card ? { card, run, hostID: activeHostID(), wsID: app.wsId } : null;
+}
+function focusedAgentCard() {
+  return focusedAgentTarget()?.card || null;
 }
 register('cancelAutoContinue', {
   title: '取消自动续跑', icon: 'x', category: 'Agent',
-  enabled: () => !!focusedAgentCard(),
+  enabled: () => !!focusedAgentTarget(),
   run: async () => {
-    const a = focusedAgentCard();
-    if (!a) return false;
+    const target = focusedAgentTarget();
+    if (!target) return false;
+    const { card: a, run, hostID, wsID } = target;
     try {
-      const v = await api.cancelAgentContinue(a.run);
-      a.continue = v;
-      bus.emit('agents');
-      toast(`已取消「${a.title || cliLabel(a.profile)}」的自动续跑`);
+      const v = await apiFor(hostID).cancelAgentContinue(run);
+      const live = (wsID && app.agentsByWs.bound(hostID).get(wsID)?.find((x) => x.run === run))
+        || (hostFocused(hostID) ? app.agents.get(run) : null) || a;
+      if (live) live.continue = v;
+      if (hostFocused(hostID)) bus.emit('agents', { wsID, hostID });
+      else bus.emit('agents-host', { hostID, wsID });
+      toast(`已取消「${live?.title || a.title || cliLabel(live?.profile || a.profile)}」的自动续跑`);
     } catch (e) { toastError('取消失败：', e); }
     return true;
   },

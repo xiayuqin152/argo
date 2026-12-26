@@ -38,13 +38,21 @@ test('external feed is dormant until expanded; close unsubscribes and drops stal
   assert.equal(p.seen.at(-1).sessions[0].id, 'fresh');
 });
 
-test('external rows include host and engine in their identity', () => {
+test('external rows include host, engine, and optional source in their identity', () => {
   const p = page();
-  const snapshot = { sessions: [{ engine: 'claude', id: 'same' }, { engine: 'codex', id: 'same' }] };
+  const snapshot = {
+    sessions: [
+      { engine: 'claude', id: 'same' },
+      { engine: 'codex', id: 'same' },
+      { engine: 'claude', id: 'dup', source: '/home/a/.claude/s1.jsonl' },
+      { engine: 'claude', id: 'dup', source: '/home/b/.claude/s1.jsonl' },
+    ],
+  };
   const a = p.externalRows(snapshot, 'host-a'), b = p.externalRows(snapshot, 'host-b');
-  assert.equal(new Set([...a, ...b].map((r) => r.key)).size, 4);
+  assert.equal(new Set([...a, ...b].map((r) => r.key)).size, 8);
   assert.equal(a[0].hostID, 'host-a');
   assert.equal(a[0].key, resourceKey('host-a', 'external', JSON.stringify(['claude', 'same'])));
+  assert.notEqual(a[2].key, a[3].key, 'multi-home sessions with distinct source get distinct keys');
 });
 
 test('external waiting notification opens only the read-only session view', async () => {

@@ -90,7 +90,7 @@ const deps = {
   './term-fit.js': { OverlayScrollbarFitAddon: class {} },
   './util.js': { h, put, bus, basename, icon: (s) => h('span', s), cliLogo: () => h('span') },
 
-  './host-client.js': { activeHostID: () => focusedHost, workspaceKey: (host, ws) => `${host}\0${ws}` },
+  './host-client.js': { SELF_HOST: 'self', activeHostID: () => focusedHost, workspaceKey: (host, ws) => `${host}\0${ws}` },
   './term-scheme.js': { bindXtermTheme: () => () => {} },
   './settings.js': { settingsSections: [] }, './agents.js': { memberExtras: extras, teamHeaderExtras: [], contextOfRun: () => 'root:/repo' },
   './api.js': { api: { taskTranscript: async (...args) => { calls.push(args); return responses.shift(); },
@@ -108,12 +108,10 @@ const deps = {
   './tasks.js': { progressExtras: progress },
   './seen-all.js': { unseenIn: (list) => seenModel.unseenOf(list, (run) => leadAgents.get(run)), markSeen: async (list) => { seenCalls.push(list.map((a) => a.run)); return list.length; } }, // FT51-02
   './board-model.js': await import('../js/board-model.js'),
-  './team-board-model.js': await import('../js/team-board-model.js'),
-  './team-timeline-model.js': await import('../js/team-timeline-model.js'),
   './settings.js': { addSettingsSection: (cat, fn) => sections.push(fn) }, './agents.js': { memberExtras: extras, memberOrder: orders, teamHeaderExtras: teamHeaders, contextOfRun: () => 'root:/repo', openChange: (ch, ctx, terminal) => openedChanges.push([ch.path, ctx, terminal]) },
   './changes-model.js': await import('../js/changes-model.js'),
   './navigation.js': await import('../js/navigation.js'),
-  './state.js': { app: pageState,
+  './state.js': { app: pageState, hostFocused: host => host === focusedHost,
     focusRef: () => ({ hostID: focusedHost, wsID: pageState.wsId }),
     stillFocused: (ref) => !!ref && ref.hostID === focusedHost && ref.wsID === pageState.wsId },
   './terminals.js': { registerPaneType: (kind, api) => types.set(kind, api), addPane() {}, revealPane() {}, closePane() {}, notePaneFocus() {}, paneOf: (id) => railPanes[id], allPanes: () => [], focusTerminal: (id) => focused.push(id), openTerminal: (id) => focused.push(id), visiblePane: () => true },
@@ -138,13 +136,16 @@ deps['./api.js'].apiFor = (host) => {
   assert.ok(hostApis.has(host), 'unexpected host: ' + host);
   return hostApis.get(host);
 };
+const catalogModule = new SourceTextModule(await readFile(new URL('../js/profiles-cache.js', import.meta.url), 'utf8'), { context });
+await catalogModule.link((path) => synthetic(path === './host-storage.js' ? { storageSlot: key => key } : deps[path]));
+await catalogModule.evaluate();
 const memberSnapshots = new SourceTextModule(await readFile(new URL('../js/agent-members-model.js', import.meta.url), 'utf8'), { context });
 await memberSnapshots.link((path) => path === './team-model.js' ? synthetic(model) : assert.fail('unexpected dependency ' + path));
 await memberSnapshots.evaluate();
 const counts = new SourceTextModule(await readFile(new URL('../js/lead-badge-model.js', import.meta.url), 'utf8'), { context });
 await counts.link((path) => path === './agent-members-model.js' ? memberSnapshots : assert.fail('unexpected dependency ' + path));
 await counts.evaluate();
-const workspace = new SourceTextModule(await readFile(new URL('../js/team-workspace.js', import.meta.url), 'utf8'), { context });
+const workspace = new SourceTextModule(await readFile(new URL('../js/team-search-model.js', import.meta.url), 'utf8'), { context });
 await workspace.link((path) => path === './util.js' ? util : path === './lead-badge-model.js' ? counts
   : deps[path] ? synthetic(deps[path]) : assert.fail('unexpected dependency ' + path));
 await workspace.evaluate();
@@ -152,11 +153,14 @@ const errors = new SourceTextModule(await readFile(new URL('../js/error-detail.j
 await errors.link((path) => path === './util.js' ? util : path === './error-model.js' ? synthetic(deps[path]) : assert.fail('unexpected dependency ' + path));
 await errors.evaluate();
 const comparison = new SourceTextModule(await readFile(new URL('../js/task-report-comparison.js', import.meta.url), 'utf8'), { context });
-await comparison.link((path) => path === './util.js' ? util : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
+await comparison.link((path) => path === './util.js' ? util
+  : path === './session-markdown.js' ? synthetic({ renderMarkdown: () => null })
+  : synthetic(deps[path] || assert.fail('unexpected dependency ' + path)));
 await comparison.evaluate();
 const mod = new SourceTextModule(await readFile(new URL('../js/team.js', import.meta.url), 'utf8'), { context });
 await mod.link(async (path) => {
-  if (path === './team-workspace.js') return workspace;
+  if (path === './profiles-cache.js') return catalogModule;
+  if (path === './team-search-model.js') return workspace;
   if (path === './error-detail.js') return errors;
   if (path === './task-report-comparison.js') return comparison;
   if (path === './polling.js') return new SourceTextModule(await readFile(new URL('../js/polling.js', import.meta.url), 'utf8'), { context });
@@ -166,10 +170,11 @@ await mod.link(async (path) => {
 await mod.evaluate();
 
 const attack = '<img src=x onerror="throw 1"><script>throw 2</script>';
+const sessionInfo = { toTerminal: a => focused.push(a.terminal) };
 const card = extras[0]({ task: { id: 't1', state: 'running', outcome: 'blocked', autonomy: 'readonly', workdir: '/repo',
   progress: attack, question: { id: 't1:r0:2', question: { text: attack } }, unacked: 1,
   artifacts: [{ path: 'notes.md', label: attack }], report: null,
-} }, { run: 'lead', terminal: 'term1' }, { detail: true, open() {} });
+} }, { run: 'lead', terminal: 'term1' }, { pane: sessionInfo, detail: true, open() {} });
 assert.ok(card.textContent.includes(attack));
 assert.ok(walk(card).some((n) => n.attrs?.title === '权限级别' && n.textContent === '只读'), 'the level badge uses the shared name');
 assert.ok(card.textContent.includes('未确认 1'));
@@ -181,10 +186,9 @@ await Promise.resolve();
 assert.equal(previews.length, 1);
 assert.equal(previews[0].path, '/repo/notes.md');
 assert.equal(previews[0].ctx, 'root:/repo', 'preview retains existing context authorization');
-// AG-21: the question says who answers it and goes to the Lead's terminal.
-assert.ok(card.textContent.includes('由 Lead 回答（argo task reply）'));
-walk(card).find((n) => n.tagName === 'button' && n.textContent === '切到 Lead').events.click({ stopPropagation() {} });
-assert.deepEqual(focused, ['term1']);
+assert.ok(card.textContent.includes('等待主会话处理'));
+assert.ok(!card.textContent.includes('待答复') && !card.textContent.includes('切到 Lead'));
+assert.deepEqual(focused, []);
 
 // UT-03: a family shows its round, and its history button expands the
 // older rounds through the team's member order.
@@ -216,24 +220,16 @@ assert.ok(old.textContent.includes('第 1 轮') && !walk(old).some((n) => n.tagN
 assert.doesNotMatch(walk(old).find((n) => n.textContent === '第 1 轮').attrs.title, /原任务：/);
 assert.ok(!walk(extras[0](expanded[1], { run: 'lead' }, { detail: true, open() {} })).some((n) => n.tagName === 'button' && /历史/.test(n.textContent)));
 
-// UT-13: in the list a task is one line: the question comes first, task data
-// stays text, and a click opens the member.
+// A blocked worker remains inspectable without asking the reader for a reply.
 let opened = null;
 const compact = extras[0]({ task: { id: 't9', state: 'running', outcome: 'blocked', autonomy: 'full', workdir: '/repo', progress: 'p',
   question: { id: 'q', question: { text: attack } }, report: null } }, { run: 'lead' }, { detail: false, open: (id) => { opened = id; } });
-assert.ok(walk(compact).some((n) => n.textContent === '待答复：' + attack), 'the question is the line');
+assert.ok(walk(compact).some((n) => n.textContent === '等待主会话处理'));
 assert.equal(walk(compact).filter((n) => ['img', 'script'].includes(n.tagName)).length, 0);
 assert.deepEqual(walk(compact).filter((n) => n.tagName === 'button').map((n) => n.textContent), ['更多'], 'only 「更多」 (FT29-05, a menu, not the member) in the one-line view');
 compact.events.click();
 assert.equal(opened, 'task:t9');
-// AG-21: with the Lead's terminal known, the line keeps 「切到 Lead」; it
-// focuses that terminal and does not open the member.
-opened = null;
-const asked = extras[0]({ task: { id: 't8', state: 'running', outcome: 'running', autonomy: 'full', workdir: '/repo', question: { id: 'q8', question: { text: 'Q' } }, report: null } },
-  { run: 'lead', terminal: 'term8' }, { detail: false, open: (id) => { opened = id; } });
-const focusedBefore = focused.length;
-walk(asked).find((n) => n.tagName === 'button' && n.textContent === '切到 Lead').events.click({ stopPropagation() {} });
-assert.deepEqual([focused.slice(focusedBefore), opened], [['term8'], null]);
+assert.ok(!compact.textContent.includes(attack) && !compact.textContent.includes('切到 Lead'));
 
 // FT51-02: the team header offers 「全部标为已看」 only while the team's
 // workspace has a finished-unseen Agent, and hands it the workspace's cards.
@@ -508,7 +504,7 @@ focusedHost = 'self'; pageState.ws = null; delete pageState.wsId; profilesNow = 
 // sends the edited lines, and refuses a done item before any request.
 {
   const jumps = [];
-  focused.length = 0; // AG-21 above focused the Lead's terminal already
+  focused.length = 0;
   const rail = { turnsLoaded: true, turns: [{ nativeId: 'u1' }, { nativeId: 'u2' }], locate: (i) => (i === 0 ? 7 : null), jumpTo: (row) => jumps.push(row), notFoundText: () => '这条用户消息已不在终端的回滚记录中', loadTurns: async () => {} };
   railPanes.leadterm = { rail };
   leadAgents.set('ld', { run: 'ld', terminal: 'leadterm' });
@@ -587,13 +583,20 @@ focusedHost = 'self'; pageState.ws = null; delete pageState.wsId; profilesNow = 
   const row = (running) => ({ key: 'mycc', running, limit: 30, queued: 0, free: 30 - running, keepFull: true });
   let cap = { total: 40, maxLoad: 0, maxCPU: 0.75, maxMem: 0.5, rows: [row(17), { key: 'dscc', running: 6, limit: 6, queued: 0, free: 0 }], other: 0, active: 23, fillText: '{cli} 运行 {running}/{limit}，空 {free} 个' };
   const lead = { run: 'ld', leader: true, state: 'done', stateStartedAt: new Date(Date.now() - 5 * 60000).toISOString(), queued: 0 };
+  const kfApi = {
+    enqueue: async (run, body) => { sent.push([run, body]); return { delivered: true }; },
+    taskCapacity: async () => cap,
+    hostResources: async () => null,
+    setTaskCapacity: async (body) => { put.push(body); return cap; },
+    setTaskLimits: async (base, next) => { limitsCalls.push([base, next]); const a = limitsAnswers.shift(); if (a instanceof Error) throw a; return a; },
+  };
+  const { HostScopedSet } = await import('../js/host-client.js');
   const kfDeps = {
     './delivery-model.js': deps['./delivery-model.js'],
-    './util.js': { h, icon: (s) => h('span', s), bus: { on: (ev, fn) => { listeners[ev] = fn; } } },
-    './api.js': { api: { enqueue: async (run, body) => { sent.push([run, body]); return { delivered: true }; },
-      taskCapacity: async () => cap, setTaskCapacity: async (body) => { put.push(body); return cap; },
-      setTaskLimits: async (base, next) => { limitsCalls.push([base, next]); const a = limitsAnswers.shift(); if (a instanceof Error) throw a; return a; } } },
-    './state.js': { app: { agents: new Map([['ld', lead]]) } },
+    './util.js': { h, icon: (s) => h('span', s), bus: { on: (ev, fn) => { listeners[ev] = fn; return () => { if (listeners[ev] === fn) delete listeners[ev]; }; } } },
+    './api.js': { api: kfApi, apiFor: () => kfApi },
+    './host-client.js': { activeHostID: () => 'self', HostScopedSet },
+    './state.js': { app: { agents: new Map([['ld', lead]]) }, hostFocused: () => true },
     './ui.js': { toast: (...a) => kfToasts.push(a), toastError: (s, e) => kfToasts.push([s + (e?.message || e), 'err']), modal: async (o) => kfModal(o) }, './settings.js': { addSettingsSection: (cat, fn) => kfSections.push(fn) }, './agents.js': { teamHeaderExtras: headerExtras },
     './error-model.js': await import('../js/error-model.js'),
     './sidebar.js': { addAgentRowExtra: (fn) => rowExtras.push(fn), render: () => sidebarRenders++ },

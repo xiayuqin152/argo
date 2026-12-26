@@ -97,11 +97,12 @@ func TextWithSpansContext(ctx context.Context, s string, spans [][2]int) (string
 		return s, spans, nil
 	}
 	spans = slices.Clone(spans)
-	for _, p := range passes {
+	features := scanRedactFeatures(s)
+	for _, p := range fastPasses {
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
-		edits := p(s)
+		edits := p(s, features)
 		index, shift := 0, 0
 		for i, sp := range spans {
 			if sp[0] < 0 {
@@ -118,7 +119,10 @@ func TextWithSpansContext(ctx context.Context, s string, spans [][2]int) (string
 				spans[i] = [2]int{sp[0] + shift, sp[1] + shift}
 			}
 		}
-		s = apply(s, edits)
+		if len(edits) > 0 {
+			s = apply(s, edits)
+			features = scanRedactFeatures(s)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
@@ -131,16 +135,199 @@ func TextWithSpansContext(ctx context.Context, s string, spans [][2]int) (string
 // (FT104-01, BG216-01), one-time codes. The window already masks most
 // labelled codes; that pass keeps the ones it leaves, such as a code after
 // several joiners (「验证码是：」, "code is:").
+//
+// fastPasses is the same ordered pipeline with a shared single-pass byte
+// feature scan; scan is rebuilt whenever a pass changes the text. passes
+// keeps the standalone form used by differential tests.
 var passes = func() []func(string) []edit {
 	out := []func(string) []edit{pemEdits} // private key blocks first (BG263-01)
 	for _, r := range structural {
-		out = append(out, r.edits)
+		r := r
+		out = append(out, func(s string) []edit { return r.edits(s) })
 	}
-	return append(out,
-		func(s string) []edit { return spanEdits(keywordSpans(s)) },
-		func(s string) []edit { return spanEdits(entropySpans(s)) },
-		otpEdits)
+	return append(out, keywordEdits, entropyEdits, otpEdits)
 }()
+
+var fastPasses = func() []func(string, redactFeatures) []edit {
+	out := []func(string, redactFeatures) []edit{pemEditsWith}
+	for _, r := range structural {
+		r := r
+		out = append(out, func(s string, f redactFeatures) []edit { return r.editsWith(s, f) })
+	}
+	return append(out, keywordEditsWith, entropyEditsWith, otpEditsWith)
+}()
+
+func keywordEdits(s string) []edit { return spanEdits(keywordSpans(s)) }
+func entropyEdits(s string) []edit { return spanEdits(entropySpans(s)) }
+
+func keywordEditsWith(s string, f redactFeatures) []edit {
+	if !f.keyword {
+		return nil
+	}
+	return spanEdits(keywordSpans(s))
+}
+
+func entropyEditsWith(s string, f redactFeatures) []edit {
+	if !f.entropyRun {
+		return nil
+	}
+	return spanEdits(entropySpans(s))
+}
+
+// redactFeatures records the byte-level triggers that any masking pass can
+// need. A false field guarantees its rule cannot match; true may
+// over-approximate, so the pass still runs and finds no match.
+type redactFeatures struct {
+	pemBegin, urlScheme, botHook, skPrefix, xox, ghToken bool
+	aklt, awsKey, eyJ, dashU, dashP, dashA               bool
+	foldMySQL, foldMariaDB, foldSSHPass                  bool
+	foldRedisCLI, foldDocker, keyword, entropyRun, otp   bool
+}
+
+const (
+	pemBeginNeed = "-----BEGIN "
+	botHookNeed  = "/open-apis/bot/v2/hook/"
+)
+
+// scanRedactFeatures classifies s in one allocation-free byte pass, so clean
+// text skips every rule pass that cannot match and structural prefilters do
+// not rescan the whole string once per literal.
+func scanRedactFeatures(s string) (f redactFeatures) {
+	n := len(s)
+	var entRun int
+	var fold4 uint32
+	const code4 = uint32('c')<<24 | uint32('o')<<16 | uint32('d')<<8 | uint32('e')
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if entropyChar[c] {
+			entRun++
+			if entRun >= 20 {
+				f.entropyRun = true
+			}
+		} else {
+			entRun = 0
+		}
+		lc := c | 0x20
+		fold4 = fold4<<8 | uint32(lc)
+		if lc == 'e' && fold4 == code4 {
+			f.otp = true
+		}
+		if c < utf8.RuneSelf {
+			if keywordASCIIStart[c] || c == '?' || c == '&' {
+				f.keyword = true
+			}
+		} else if !f.keyword && i+1 < n {
+			next := s[i+1]
+			if keywordNonASCIILead[c][next>>6]&(1<<(next&63)) != 0 {
+				f.keyword = true
+			}
+		}
+		switch c {
+		case '-':
+			if !f.pemBegin && i+len(pemBeginNeed) <= n && s[i:i+len(pemBeginNeed)] == pemBeginNeed {
+				f.pemBegin = true
+			}
+			if !f.dashP && i+1 < n && s[i+1] == 'p' {
+				f.dashP = true
+			}
+			if !f.dashA && i+1 < n && s[i+1] == 'a' {
+				f.dashA = true
+			}
+			if !f.dashU {
+				if i+1 < n && s[i+1] == 'u' {
+					f.dashU = true
+				} else if i+len("--user") <= n && s[i:i+len("--user")] == "--user" {
+					f.dashU = true
+				}
+			}
+		case ':':
+			if !f.urlScheme && i+2 < n && s[i+1] == '/' && s[i+2] == '/' {
+				f.urlScheme = true
+			}
+		case '/':
+			if !f.botHook && i+len(botHookNeed) <= n && s[i:i+len(botHookNeed)] == botHookNeed {
+				f.botHook = true
+			}
+		case 's':
+			if !f.skPrefix && i+2 < n && s[i:i+3] == "sk-" {
+				f.skPrefix = true
+			}
+			if !f.foldSSHPass && i+len("sshpass") <= n {
+				if _, ok := matchFoldPrefix(s, i, "sshpass"); ok {
+					f.foldSSHPass = true
+				}
+			}
+		case 'S':
+			if !f.foldSSHPass && i+len("sshpass") <= n {
+				if _, ok := matchFoldPrefix(s, i, "sshpass"); ok {
+					f.foldSSHPass = true
+				}
+			}
+		case 'x':
+			if !f.xox && i+2 < n && s[i:i+3] == "xox" {
+				f.xox = true
+			}
+		case 'g':
+			if !f.ghToken && i+3 < n && s[i+1] == 'h' && s[i+3] == '_' {
+				switch s[i+2] {
+				case 'p', 'o', 'u', 's', 'r':
+					f.ghToken = true
+				}
+			}
+			if !f.ghToken && i+len("github_pat_") <= n && s[i:i+len("github_pat_")] == "github_pat_" {
+				f.ghToken = true
+			}
+			if !f.ghToken && i+len("glpat-") <= n && s[i:i+len("glpat-")] == "glpat-" {
+				f.ghToken = true
+			}
+		case 'A':
+			if !f.aklt && i+3 < n && s[i:i+4] == "AKLT" {
+				f.aklt = true
+			}
+			if !f.awsKey && i+3 < n && (s[i:i+4] == "AKIA" || s[i:i+4] == "ASIA") {
+				f.awsKey = true
+			}
+		case 'e':
+			if !f.eyJ && i+2 < n && s[i:i+3] == "eyJ" {
+				f.eyJ = true
+			}
+		case 'm', 'M':
+			if !f.foldMySQL && i+len("mysql") <= n {
+				if _, ok := matchFoldPrefix(s, i, "mysql"); ok {
+					f.foldMySQL = true
+				}
+			}
+			if !f.foldMariaDB && i+len("mariadb") <= n {
+				if _, ok := matchFoldPrefix(s, i, "mariadb"); ok {
+					f.foldMariaDB = true
+				}
+			}
+		case 'r', 'R':
+			if !f.foldRedisCLI && i+len("redis-cli") <= n {
+				if _, ok := matchFoldPrefix(s, i, "redis-cli"); ok {
+					f.foldRedisCLI = true
+				}
+			}
+		case 'd', 'D':
+			if !f.foldDocker && i+len("docker") <= n {
+				if _, ok := matchFoldPrefix(s, i, "docker"); ok {
+					f.foldDocker = true
+				}
+			}
+		case 0xc5:
+			if !f.foldSSHPass && i+1 < n && s[i+1] == 0xbf && i+len("sshpass") <= n {
+				if _, ok := matchFoldPrefix(s, i, "sshpass"); ok {
+					f.foldSSHPass = true
+				}
+			}
+		case 0xe9:
+			if !f.otp && i+len("验证码") <= n && s[i:i+len("验证码")] == "验证码" {
+				f.otp = true
+			}
+		}
+	}
+	return f
+}
 
 // An edit replaces s[a:b] with repl.
 type edit struct {
@@ -174,28 +361,42 @@ func replaced(s string, a, b int, repl string) (edit, bool) {
 }
 
 func (r rule) edits(s string) []edit {
-	if len(r.need) > 0 {
-		found := false
-		for _, lit := range r.need {
-			if strings.Contains(s, lit) {
-				found = true
-				break
-			}
-		}
-		if !found {
+	return r.editsImpl(s, redactFeatures{}, false)
+}
+
+func (r rule) editsWith(s string, features redactFeatures) []edit {
+	return r.editsImpl(s, features, true)
+}
+
+func (r rule) editsImpl(s string, features redactFeatures, useFeatures bool) []edit {
+	if useFeatures && r.may != nil {
+		if !r.may(features) {
 			return nil
 		}
-	}
-	if len(r.needFold) > 0 {
-		found := false
-		for _, lit := range r.needFold {
-			if containsFoldASCII(s, lit) {
-				found = true
-				break
+	} else {
+		if len(r.need) > 0 {
+			found := false
+			for _, lit := range r.need {
+				if strings.Contains(s, lit) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil
 			}
 		}
-		if !found {
-			return nil
+		if len(r.needFold) > 0 {
+			found := false
+			for _, lit := range r.needFold {
+				if containsFoldASCII(s, lit) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil
+			}
 		}
 	}
 	var out []edit
@@ -249,7 +450,12 @@ func apply(s string, edits []edit) string {
 	if len(edits) == 0 {
 		return s
 	}
+	size := len(s)
+	for _, e := range edits {
+		size += len(e.repl) - (e.b - e.a)
+	}
 	var out strings.Builder
+	out.Grow(size)
 	cursor := 0
 	for _, e := range edits {
 		out.WriteString(s[cursor:e.a])
@@ -292,8 +498,9 @@ func Spans(s string) [][2]int {
 	s0Len := len(s)
 	var segs []spanSeg
 	var out [][2]int
-	for _, p := range passes {
-		edits := p(s)
+	features := scanRedactFeatures(s)
+	for _, p := range fastPasses {
+		edits := p(s, features)
 		if len(edits) == 0 {
 			continue
 		}
@@ -377,6 +584,7 @@ func Spans(s string) [][2]int {
 		advanceTo(len(s))
 		segs = next
 		s = apply(s, edits)
+		features = scanRedactFeatures(s)
 	}
 	if len(out) == 0 {
 		return nil
@@ -418,6 +626,7 @@ var (
 	keywordASCIIStart    [128]bool
 	keywordPairASCII     [128][128]bool
 	keywordNonASCIIStart map[rune]bool
+	keywordNonASCIILead  [256][4]uint64
 )
 
 func foldRunes(r rune, fold bool) []rune {
@@ -558,6 +767,11 @@ func init() {
 	for p := range pairs {
 		if p[0] < 128 && p[1] < 128 {
 			keywordPairASCII[p[0]][p[1]] = true
+		}
+	}
+	for r := range keywordNonASCIIStart {
+		if b := []byte(string(r)); len(b) >= 2 {
+			keywordNonASCIILead[b[0]][b[1]>>6] |= 1 << (b[1] & 63)
 		}
 	}
 }
@@ -1646,6 +1860,7 @@ type rule struct {
 	re       *regexp.Regexp
 	need     []string // fast literal prefilter: skip regex when none of these appear in s
 	needFold []string // fast case-insensitive prefilter: when set, at least one must appear in s
+	may      func(redactFeatures) bool
 	repl     string
 	// fn, when set, rewrites each match instead of repl; sub holds the
 	// submatches of that match.
@@ -1738,27 +1953,27 @@ func keepPrefix(m []string) string { return m[1] + maskValue(m[2]) }
 
 var structural = []rule{
 	// The password of a URL's userinfo (proxy, git remote): scheme://user:***@.
-	{re: regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s'"<>]+)`), need: []string{"://"}, fn: maskURLPassword},
+	{re: regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s'"<>]+)`), need: []string{"://"}, may: func(f redactFeatures) bool { return f.urlScheme }, fn: maskURLPassword},
 	// Bot webhook URLs that carry their token (a UUID) in the path.
-	{re: regexp.MustCompile(`(/open-apis/bot/v2/hook/)[\w-]+`), need: []string{"/open-apis/bot/v2/hook/"}, repl: "${1}" + Mask},
+	{re: regexp.MustCompile(`(/open-apis/bot/v2/hook/)[\w-]+`), need: []string{botHookNeed}, may: func(f redactFeatures) bool { return f.botHook }, repl: "${1}" + Mask},
 	// Vendor key prefixes, whatever the rest looks like (a short or test key
 	// is not random enough for rule 2): OpenAI/Anthropic sk-…, Slack xox?-…,
 	// GitHub/GitLab tokens, cloud access keys AKLT…, AWS AKIA/ASIA…, a JWT.
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), need: []string{"sk-"}, repl: Mask},
-	{re: regexp.MustCompile(`\bxox[abprs]-[\w-]{10,}`), need: []string{"xox"}, repl: Mask},
-	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), need: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-"}, repl: Mask},
-	{re: regexp.MustCompile(`\bAKLT[A-Za-z0-9_-]{16,}`), need: []string{"AKLT"}, repl: Mask},
-	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), need: []string{"AKIA", "ASIA"}, repl: Mask},
-	{re: regexp.MustCompile(`\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`), need: []string{"eyJ"}, repl: Mask},
+	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), need: []string{"sk-"}, may: func(f redactFeatures) bool { return f.skPrefix }, repl: Mask},
+	{re: regexp.MustCompile(`\bxox[abprs]-[\w-]{10,}`), need: []string{"xox"}, may: func(f redactFeatures) bool { return f.xox }, repl: Mask},
+	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,})`), need: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-"}, may: func(f redactFeatures) bool { return f.ghToken }, repl: Mask},
+	{re: regexp.MustCompile(`\bAKLT[A-Za-z0-9_-]{16,}`), need: []string{"AKLT"}, may: func(f redactFeatures) bool { return f.aklt }, repl: Mask},
+	{re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), need: []string{"AKIA", "ASIA"}, may: func(f redactFeatures) bool { return f.awsKey }, repl: Mask},
+	{re: regexp.MustCompile(`\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}`), need: []string{"eyJ"}, may: func(f redactFeatures) bool { return f.eyJ }, repl: Mask},
 	// curl -u / -uNAME:PASS / --user name:password, quoted or not.
-	{re: regexp.MustCompile(`(\s(?:-u\s*|--user(?:\s+|=)))` + value), need: []string{"-u", "--user"}, fn: func(m []string) string { return m[1] + maskUserPass(m[2]) }},
+	{re: regexp.MustCompile(`(\s(?:-u\s*|--user(?:\s+|=)))` + value), need: []string{"-u", "--user"}, may: func(f redactFeatures) bool { return f.dashU }, fn: func(m []string) string { return m[1] + maskUserPass(m[2]) }},
 	// -pPASSWORD / -a PASSWORD of the tools where that flag is the password.
 	// Only there, and only within that one command (not past | & ;): -p is a
 	// prompt or a port elsewhere (claude -p, ssh -p).
-	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), need: []string{"-p"}, needFold: []string{"mysql", "mariadb"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"sshpass"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), need: []string{"-a"}, needFold: []string{"redis-cli"}, fn: keepPrefix},
-	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"docker"}, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b)[^\n|&;]*?\s-p)` + value), need: []string{"-p"}, needFold: []string{"mysql", "mariadb"}, may: func(f redactFeatures) bool { return f.dashP && (f.foldMySQL || f.foldMariaDB) }, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bsshpass\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"sshpass"}, may: func(f redactFeatures) bool { return f.dashP && f.foldSSHPass }, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bredis-cli\b)[^\n|&;]*?\s-a\s*)` + value), need: []string{"-a"}, needFold: []string{"redis-cli"}, may: func(f redactFeatures) bool { return f.dashA && f.foldRedisCLI }, fn: keepPrefix},
+	{re: regexp.MustCompile(`((?i:\bdocker\s+login\b)[^\n|&;]*?\s-p\s*)` + value), need: []string{"-p"}, needFold: []string{"docker"}, may: func(f redactFeatures) bool { return f.dashP && f.foldDocker }, fn: keepPrefix},
 }
 
 // ---------- PEM private keys (BG263-01) ----------
@@ -1766,9 +1981,20 @@ var structural = []rule{
 // pemEdits replace each private key block: BEGIN to its END, or, with no
 // END after it, BEGIN and the key lines that follow it (pemBody).
 func pemEdits(s string) []edit {
-	if !strings.Contains(s, "-----BEGIN ") {
+	if !strings.Contains(s, pemBeginNeed) {
 		return nil
 	}
+	return pemEditsCore(s)
+}
+
+func pemEditsWith(s string, f redactFeatures) []edit {
+	if !f.pemBegin {
+		return nil
+	}
+	return pemEditsCore(s)
+}
+
+func pemEditsCore(s string) []edit {
 	begins := pemBegin.FindAllStringIndex(s, -1)
 	if len(begins) == 0 {
 		return nil

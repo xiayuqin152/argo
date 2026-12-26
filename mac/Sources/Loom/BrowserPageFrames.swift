@@ -21,6 +21,8 @@ struct BrowserPageFrames: Sendable {
     let view: LoomBrowserView
     /// Runs before and after each page call (the command's permission gate).
     var check: @MainActor () throws -> Void = {}
+    /// Monotonic timeout in seconds for each individual WKWebView IPC call.
+    var timeout: @MainActor () -> TimeInterval = { 15 }
 
     var map: BrowserFrameMap { view.frames }
 
@@ -61,7 +63,11 @@ struct BrowserPageFrames: Sendable {
             // Loading is an await: the grant may have changed before this page effect.
             try check()
             do {
-                _ = try await view.evaluateJavaScript(source, in: frame, contentWorld: BrowserTabsController.agentWorld)
+                _ = try await view.evaluateJavaScript(source, in: frame, contentWorld: BrowserTabsController.agentWorld, timeout: timeout())
+            } catch let error as BrowserError {
+                throw error
+            } catch is CancellationError {
+                throw BrowserError.cancelled
             } catch let e as NSError where Self.invalidFrame(e) {
                 throw BrowserFrameStale.removed
             } catch {
@@ -79,7 +85,7 @@ struct BrowserPageFrames: Sendable {
     private func run(_ body: String, _ args: [String: Any], _ frame: WKFrameInfo?) async throws -> [String: Any]? {
         try check()
         do {
-            let value = try await view.callAsyncJavaScript(body, arguments: args, in: frame, contentWorld: BrowserTabsController.agentWorld) as? [String: Any]
+            let value = try await view.callAsyncJavaScript(body, arguments: args, in: frame, contentWorld: BrowserTabsController.agentWorld, timeout: timeout()) as? [String: Any]
             try check()
             return value
         } catch let error as BrowserError {
@@ -237,7 +243,7 @@ struct BrowserPageFrames: Sendable {
         // A document that went away: removed or replaced (token check only).
         if !doc.alive { _ = try await refCallRaw(t, ref: ref) }
         try await refresh()
-        let m: Mapped
+        var m: Mapped
         do { m = try await mapped(map.doc(of: t) ?? doc) } catch let stale as BrowserFrameStale {
             throw BrowserFrameMap.staleError(ref: ref, stale, main: false)
         } catch let e as BrowserError where e.code == "frame_reloaded" {
@@ -259,6 +265,18 @@ struct BrowserPageFrames: Sendable {
             }
             return a
         }
+        // `actionable` may have scrolled the element into view inside its
+        // frame, which can also scroll parent documents. Re-map after the
+        // action so parent `frameHit` probes use the current iframe offsets
+        // instead of the pre-scroll ones.
+        do {
+            m = try await mapped(map.doc(of: t) ?? doc)
+        } catch let stale as BrowserFrameStale {
+            throw BrowserFrameMap.staleError(ref: ref, stale, main: false)
+        } catch let e as BrowserError where e.code == "frame_reloaded" {
+            throw BrowserFrameMap.staleError(ref: ref, .reloaded, main: false)
+        }
+        a.affine = m.affine
         var p = a.point
         for (L, aff) in m.levels.reversed() {
             p = aff.apply(p)
@@ -627,7 +645,8 @@ struct BrowserPageFrames: Sendable {
                 if mark.target.token != nil && frame == nil { return }
                 _ = try? await view.callAsyncJavaScript("globalThis.__loomAgent?.feedbackCancel(token); return null",
                                                         arguments: ["token": mark.token], in: frame,
-                                                        contentWorld: BrowserTabsController.agentWorld)
+                                                        contentWorld: BrowserTabsController.agentWorld,
+                                                        timeout: 1.5)
             }
             return
         }
@@ -638,7 +657,8 @@ struct BrowserPageFrames: Sendable {
                     if mark.target.token != nil && frame == nil { return }
                     _ = try? await self.view.callAsyncJavaScript("globalThis.__loomAgent?.feedbackCancel(token); return null",
                                                                  arguments: ["token": mark.token], in: frame,
-                                                                 contentWorld: BrowserTabsController.agentWorld)
+                                                                 contentWorld: BrowserTabsController.agentWorld,
+                                                                 timeout: 1.5)
                 }
             }
         }
@@ -698,7 +718,14 @@ struct BrowserPageFrames: Sendable {
     func hasText(_ text: String) async throws -> Bool {
         try await refresh()
         for t in try await allTargets() {
-            if (try? await agent(t, "return __loomAgent.hasText(text, key)", ["text": text, "key": t.key])) as? Bool == true { return true }
+            do {
+                if try await agent(t, "return __loomAgent.hasText(text, key)", ["text": text, "key": t.key]) as? Bool == true {
+                    return true
+                }
+            } catch is BrowserFrameStale {
+                try check()
+                continue
+            }
         }
         return false
     }

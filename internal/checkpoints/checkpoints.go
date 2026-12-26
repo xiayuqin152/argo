@@ -76,8 +76,9 @@ type Repo struct {
 	// CommonDir is the shared git directory that holds the checkpoint refs;
 	// for a linked worktree it is the main repository's, which outlives the
 	// worktree directory.
-	CommonDir string `json:"commonDir,omitempty"`
-	Head      string `json:"head,omitempty"` // HEAD commit, empty on an unborn branch
+	CommonDir  string `json:"commonDir,omitempty"`
+	CheckoutID string `json:"checkoutId,omitempty"` // absent on older checkpoints
+	Head       string `json:"head,omitempty"`       // HEAD commit, empty on an unborn branch
 	// Branch is the symbolic HEAD (refs/heads/<name>) or "HEAD" when detached.
 	Branch string `json:"branch,omitempty"`
 	Tree   string `json:"tree"`
@@ -154,8 +155,8 @@ type Checkpoint struct {
 	Created time.Time `json:"created"`
 	Trigger string    `json:"trigger"`
 	Note    string    `json:"note,omitempty"`
-	// RestoreOf names the checkpoint a TriggerRestore checkpoint was taken
-	// before restoring; it makes the undo relationship visible.
+	// RestoreOf names the checkpoint this snapshot was taken or reused before
+	// restoring; it makes the undo relationship visible.
 	RestoreOf string `json:"restoreOf,omitempty"`
 	// Run, Agent, CLI, Turn and Prompt name the managed Agent whose start of
 	// work (or continuation) took an automatic checkpoint: its run id, title,
@@ -176,6 +177,10 @@ type Checkpoint struct {
 	Pinned bool `json:"pinned,omitempty"`
 
 	unknown unknownFields // written by a newer loomd (newer.go)
+}
+
+func (cp Checkpoint) isPreRestore() bool {
+	return cp.Trigger == TriggerRestore || cp.RestoreOf != ""
 }
 
 // AutoError is the last automatic-checkpoint failure of one workspace. It is
@@ -311,6 +316,7 @@ const stateVersion = 1
 type stateFile struct {
 	Version     int          `json:"version"`
 	Checkpoints []Checkpoint `json:"checkpoints"`
+	origin      os.FileInfo  // nil if absent when read
 }
 
 // newer reports whether a newer loomd wrote the file (D68): its checkpoints
@@ -635,6 +641,16 @@ func (s *Service) readState(wsID string) (stateFile, error) {
 	unlock := s.lockState(wsID)
 	defer unlock()
 	st := stateFile{Version: indexKind.Current, Checkpoints: []Checkpoint{}}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if !info.Mode().IsRegular() {
+		return st, fmt.Errorf("%w：检查点记录不是普通文件", ErrInvalid)
+	}
 	doc, err := indexKind.Load(path)
 	if err != nil || doc.Data == nil {
 		return st, err
@@ -646,6 +662,7 @@ func (s *Service) readState(wsID string) (stateFile, error) {
 	if st.Checkpoints == nil {
 		st.Checkpoints = []Checkpoint{}
 	}
+	st.origin = info
 	return st, nil
 }
 
@@ -656,6 +673,9 @@ func (s *Service) writeState(wsID string, st stateFile) error {
 	}
 	unlock := s.lockState(wsID)
 	defer unlock()
+	if !paths.FileUnchanged(path, st.origin) {
+		return fmt.Errorf("%w：检查点记录已改变", ErrUnsafe)
+	}
 	if !st.newer() {
 		st.Version = indexKind.Current
 	}
@@ -949,7 +969,7 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 		}
 		snap := res.snap
 		pending = append(pending, snap)
-		cp.Repos = append(cp.Repos, Repo{Root: t.Root, Path: t.Path, Name: t.Name, CommonDir: snap.CommonDir, Head: snap.Head, Branch: snap.Branch,
+		cp.Repos = append(cp.Repos, Repo{Root: t.Root, Path: t.Path, Name: t.Name, CommonDir: snap.CommonDir, CheckoutID: snap.CheckoutID, Head: snap.Head, Branch: snap.Branch,
 			Tree: snap.Tree, Index: snap.Index, Files: snap.Files, SkippedFiles: snap.Oversize, SkippedDirs: snap.SkippedDirs,
 			SkippedSecrets: snap.Secrets, Untracked: capList(snap.Untracked, MaxUntrackedList), UntrackedCount: len(snap.Untracked),
 			Millis: res.millis})
@@ -965,7 +985,19 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 	// not create any commit or ref. A manual checkpoint with a note, after a
 	// non-manual one, or an automatic one for another Agent run is still
 	// recorded: what it says (the note, whose start it marks) is new.
-	if prev := previousFor(st, cp); prev != nil && reuses(*prev, cp) {
+	prev, err := s.previousFor(w.ID, st, cp)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if prev != nil {
+		if cp.Trigger == TriggerRestore && cp.RestoreOf != "" && !prev.isPreRestore() {
+			// Persist the undo relationship before Restore changes the work tree.
+			prev.RestoreOf = cp.RestoreOf
+			st.Checkpoints[0] = *prev
+			if err := s.writeState(w.ID, st); err != nil {
+				return CreateResult{}, err
+			}
+		}
 		return CreateResult{Checkpoint: *prev, Unchanged: true}, nil
 	}
 	prevTrees := map[string]string{}
@@ -1017,7 +1049,12 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 			ref = fmt.Sprintf("%s.%d", ref, n+1)
 		}
 		sharing[store]++
-		if err := s.updateRef(context.Background(), repo.Path, ref, cr.commit); err != nil {
+		err := gitx.CheckWorktreeID(repo.Path, repo.CheckoutID)
+		if err == nil {
+			// A checkpoint owns a fresh name. Never replace an existing ref.
+			_, err = s.git(context.Background(), store, nil, nil, "--git-dir="+store, "update-ref", "--no-deref", ref, cr.commit, "")
+		}
+		if err != nil {
 			cp.Skipped = append(cp.Skipped, Skipped{Root: repo.Root, Path: repo.Path, Name: repo.Name, Reason: err.Error()})
 			reasons = append(reasons, fmt.Sprintf("%s：%v", repo.Name, err))
 			repoErrs = append(repoErrs, err)
@@ -1046,17 +1083,21 @@ func (s *Service) createLocked(w workspace.Workspace, trigger, note, restoreOf s
 	if cp.Trigger == TriggerRestore {
 		protectID = cp.RestoreOf
 	}
-	drop, sweep := pruneState(&st, s.keepLimit(), false, nil, protectID)
+	cleanup, err := s.preparePrune(w.ID, &st, s.keepLimit(), nil, protectID)
+	if err != nil {
+		// Keep the records for a later retry, including the expected ref tips.
+		log.Printf("checkpoints: 保留旧检查点：%v", err)
+	}
 	if err := s.writeState(w.ID, st); err != nil {
 		for _, r := range cp.Repos {
 			if dir := refDir(r); dir != "" {
-				_ = s.deleteRef(context.Background(), dir, repoRef(w.ID, cp.ID, r))
+				_, _ = s.refGit(context.Background(), dir, "update-ref", "--no-deref", "-d", repoRef(w.ID, cp.ID, r), r.Commit)
 			}
 		}
 		return CreateResult{}, err
 	}
-	if sweep {
-		if err := s.deletePrunedRefs(w.ID, st, drop, false); err != nil {
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
 			// The new checkpoint and its metadata are already written; an over-limit
 			// old ref may remain until the next create retries the same cleanup.
 			log.Printf("checkpoints: 清理旧检查点引用失败：%v", err)
@@ -1193,13 +1234,13 @@ func promptSummary(p string) string {
 // was skipped. The staged tree matters: a restore's pre-checkpoint must
 // record the index it is about to reset. The left-out paths matter because a
 // newly skipped directory must be visible on its own record.
-func previousFor(st stateFile, cp Checkpoint) *Checkpoint {
+func (s *Service) previousFor(wsID string, st stateFile, cp Checkpoint) (*Checkpoint, error) {
 	if len(cp.Skipped) != 0 || len(st.Checkpoints) == 0 {
-		return nil
+		return nil, nil
 	}
 	prev := st.Checkpoints[0]
-	if len(prev.Repos) != len(cp.Repos) {
-		return nil
+	if len(prev.Repos) != len(cp.Repos) || !reuses(prev, cp) {
+		return nil, nil
 	}
 	byPath := map[string]Repo{}
 	for _, r := range prev.Repos {
@@ -1207,11 +1248,23 @@ func previousFor(st stateFile, cp Checkpoint) *Checkpoint {
 	}
 	for _, r := range cp.Repos {
 		old, ok := byPath[r.Path]
-		if !ok || old.Tree != r.Tree || old.Index != r.Index || !sameLeftOut(old, r) {
-			return nil
+		if !ok || old.CommonDir != r.CommonDir || old.CheckoutID != r.CheckoutID ||
+			old.Tree != r.Tree || old.Index != r.Index || !sameLeftOut(old, r) {
+			return nil, nil
 		}
 	}
-	return &prev
+	// Reusing a record as an undo snapshot requires its ref to still exist.
+	for _, r := range prev.Repos {
+		ref := repoRef(wsID, prev.ID, r)
+		refs, err := s.directRefs(context.Background(), r.CommonDir, ref)
+		if err != nil {
+			return nil, err
+		}
+		if refs[ref] != r.Commit {
+			return nil, nil
+		}
+	}
+	return &prev, nil
 }
 
 func capList(list []string, n int) []string {
@@ -1247,7 +1300,11 @@ func sortedRepos(repos []Repo) []Repo {
 // pruneLocked enforces the retention count and deletes the refs of removed
 // checkpoints. st is updated in memory.
 func (s *Service) pruneLocked(wsID string, st *stateFile) error {
-	return s.pruneKeep(wsID, st, s.keepLimit(), false, nil)
+	cleanup, err := s.preparePrune(wsID, st, s.keepLimit(), nil, "")
+	if err != nil || cleanup == nil {
+		return err
+	}
+	return cleanup()
 }
 
 // pruneSelect splits st's checkpoints (newest first) into the newest keep of
@@ -1257,7 +1314,7 @@ func (s *Service) pruneLocked(wsID string, st *stateFile) error {
 // never selected and takes no slot; a newer file selects nothing. protectID
 // (used when creating a pre-restore checkpoint) is also retained even if it
 // would otherwise exceed keep, so Restore never deletes its own target.
-func pruneSelect(st stateFile, keep int, explicit bool, protectID string) (retained, drop []Checkpoint) {
+func pruneSelect(st stateFile, keep int, explicit bool, protectID string, confirmed map[string]bool) (retained, drop []Checkpoint) {
 	if st.newer() {
 		return st.Checkpoints, nil
 	}
@@ -1268,14 +1325,14 @@ func pruneSelect(st stateFile, keep int, explicit bool, protectID string) (retai
 		case cp.Pinned:
 			retained = append(retained, cp)
 			continue
-		case cp.Trigger == TriggerManual:
-			n = &manual
-		case cp.Trigger == TriggerRestore && explicit:
+		case explicit && cp.isPreRestore():
 			retained = append(retained, cp)
 			continue
+		case cp.Trigger == TriggerManual:
+			n = &manual
 		}
 		*n++
-		if *n <= keep || (protectID != "" && cp.ID == protectID) {
+		if *n <= keep || (protectID != "" && cp.ID == protectID) || (confirmed != nil && !confirmed[cp.ID]) {
 			retained = append(retained, cp)
 		} else {
 			drop = append(drop, cp)
@@ -1284,170 +1341,77 @@ func pruneSelect(st stateFile, keep int, explicit bool, protectID string) (retai
 	return retained, drop
 }
 
-// pruneState selects over-limit checkpoints and updates st.Checkpoints in
-// memory without deleting any Git refs. Callers must persist st before calling
-// deletePrunedRefs so a failed metadata write never orphans retained records.
-func pruneState(st *stateFile, keep int, explicit bool, confirmed map[string]bool, protectID string) (drop []Checkpoint, sweep bool) {
-	if st.newer() {
-		return nil, false // nor its refs: the newer loomd's naming is not known here
+// Check ownership while the expected commits are still in the index. The
+// caller publishes the shorter index before running the returned deletions.
+func (s *Service) preparePrune(wsID string, st *stateFile, keep int, confirmed map[string]bool, protectID string) (func() error, error) {
+	explicit := confirmed != nil
+	retained, drop := pruneSelect(*st, keep, explicit, protectID, confirmed)
+	if st.newer() || len(drop) == 0 && !explicit {
+		return nil, nil
 	}
-	// Manual and automatic/restore checkpoints have independent quotas.
-	retainedCP, drop := pruneSelect(*st, keep, explicit, protectID)
-	if confirmed != nil {
-		var kept []Checkpoint
-		dropped := drop[:0]
-		for _, cp := range drop {
-			if confirmed[cp.ID] {
-				dropped = append(dropped, cp)
-			}
-		}
-		drop = dropped
-		gone := map[string]bool{}
-		for _, cp := range drop {
-			gone[cp.ID] = true
-		}
-		for _, cp := range st.Checkpoints {
-			if !gone[cp.ID] {
-				kept = append(kept, cp)
-			}
-		}
-		retainedCP = kept
+	cleanup, err := s.planRefCleanup(wsID, *st, retained, explicit)
+	if err != nil {
+		return nil, err
 	}
-	if len(drop) == 0 && !explicit {
-		return nil, false
+	if retained == nil {
+		retained = []Checkpoint{}
 	}
-	if retainedCP == nil {
-		retainedCP = []Checkpoint{}
-	}
-	st.Checkpoints = retainedCP
-	return drop, true
+	st.Checkpoints = retained
+	return cleanup, nil
 }
 
-// deletePrunedRefs deletes the Git refs of dropped checkpoints plus any refs
-// that metadata no longer lists (and compare refs when dropCompare is true).
-func (s *Service) deletePrunedRefs(wsID string, st stateFile, drop []Checkpoint, dropCompare bool) error {
-	retained := map[string]bool{}
+// Sweep orphan refs in the same private namespace. Missing refs are
+// normal on a retry, a changed tip is not.
+func (s *Service) planRefCleanup(wsID string, st stateFile, keep []Checkpoint, compare bool) (func() error, error) {
+	stores, err := s.checkpointStores(wsID, st)
+	if err != nil {
+		return nil, err
+	}
+	retain := map[string]bool{}
+	for _, cp := range keep {
+		for _, r := range cp.Repos {
+			retain[repoRef(wsID, cp.ID, r)] = true
+		}
+	}
+	for _, b := range stores {
+		for ref, tip := range b.refs {
+			if retain[ref] || !compare && strings.HasPrefix(ref, refPrefix(wsID)+"compare/") {
+				delete(b.refs, ref)
+			} else if expected, ok := b.recorded[ref]; ok && tip != expected {
+				return nil, fmt.Errorf("%w：%s 的检查点引用 %s 已改变", ErrUnsafe, b.name, ref)
+			}
+		}
+	}
+	return func() error {
+		var failures []error
+		for _, b := range stores {
+			if id, err := paths.StatID(b.dir); err != nil || id != b.id {
+				failures = append(failures, fmt.Errorf("%w：%s 仓库目录已改变", ErrUnsafe, b.name))
+				continue
+			}
+			for _, de := range s.deleteRefs(context.Background(), b.dir, b.refs) {
+				failures = append(failures, fmt.Errorf("%s：%w", b.name, de.err))
+			}
+		}
+		if len(failures) > 0 {
+			return fmt.Errorf("%w：%w", ErrBusy, errors.Join(failures...))
+		}
+		return nil
+	}, nil
+}
+
+// A reused worktree path can have records in more than one repository.
+func latestRepos(st stateFile) []Repo {
+	seen := map[[2]string]bool{}
+	var out []Repo
 	for _, cp := range st.Checkpoints {
 		for _, r := range cp.Repos {
-			retained[repoRef(wsID, cp.ID, r)] = true
-		}
-	}
-	type refDirKey struct {
-		commonDir string
-		path      string
-	}
-	dirCache := map[refDirKey]string{}
-	resolveDir := func(r Repo) string {
-		k := refDirKey{commonDir: r.CommonDir, path: r.Path}
-		if d, ok := dirCache[k]; ok {
-			return d
-		}
-		d := refDir(r)
-		dirCache[k] = d
-		return d
-	}
-	type dirBatch struct {
-		dir       string
-		name      string
-		refs      []string
-		seen      map[string]bool
-		repoNames map[string]string
-	}
-	var batches []*dirBatch
-	byDir := map[string]*dirBatch{}
-	addRef := func(dir, repoName, ref string) {
-		b := byDir[dir]
-		if b == nil {
-			b = &dirBatch{dir: dir, name: repoName, seen: map[string]bool{}, repoNames: map[string]string{}}
-			byDir[dir] = b
-			batches = append(batches, b)
-		}
-		if !b.seen[ref] {
-			b.seen[ref] = true
-			b.refs = append(b.refs, ref)
-			b.repoNames[ref] = repoName
-		}
-	}
-	for _, cp := range drop {
-		for _, r := range cp.Repos {
-			dir := resolveDir(r)
-			if dir == "" {
-				continue
-			}
-			addRef(dir, r.Name, repoRef(wsID, cp.ID, r))
-		}
-	}
-	// Remove refs that metadata already forgot (for example after a crash
-	// between ref creation and the metadata write).
-	listed := map[string]bool{}
-	comparePrefix := refPrefix(wsID) + "compare/"
-	for _, r := range latestRepos(st, drop) {
-		dir := resolveDir(r)
-		if dir == "" || listed[dir] {
-			continue
-		}
-		listed[dir] = true
-		names, err := s.listRefs(context.Background(), dir, wsID)
-		if err != nil {
-			continue
-		}
-		for _, name := range names {
-			if strings.HasPrefix(name, comparePrefix) && !dropCompare {
-				continue
-			}
-			if retained[name] {
-				continue
-			}
-			addRef(dir, r.Name, name)
-		}
-	}
-	var errs []string
-	for _, b := range batches {
-		for _, de := range s.deleteRefs(context.Background(), b.dir, b.refs) {
-			name := b.repoNames[de.ref]
-			if name == "" {
-				name = b.name
-			}
-			errs = append(errs, fmt.Sprintf("%s：%v", name, de.err))
-		}
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("%w：%s", ErrBusy, strings.Join(errs, "；"))
-	}
-	return nil
-}
-
-// pruneKeep keeps the newest keep checkpoints of each kind (0 keeps none).
-// explicit is the user's cleanup: pre-restore checkpoints are kept, the
-// compare ref is removed (the next comparison recreates it), and only the
-// checkpoints in confirmed are deleted (nil: no restriction, for the
-// automatic retention limit).
-func (s *Service) pruneKeep(wsID string, st *stateFile, keep int, explicit bool, confirmed map[string]bool) error {
-	drop, sweep := pruneState(st, keep, explicit, confirmed, "")
-	if !sweep {
-		return nil
-	}
-	return s.deletePrunedRefs(wsID, *st, drop, explicit)
-}
-
-// latestRepos collects the repository paths of retained and dropped records,
-// so orphan refs in every repository ever snapshotted are reachable.
-func latestRepos(st stateFile, drop []Checkpoint) []Repo {
-	seen := map[string]bool{}
-	var out []Repo
-	add := func(repos []Repo) {
-		for _, r := range repos {
-			if !seen[r.Path] {
-				seen[r.Path] = true
+			key := [2]string{r.Path, r.CommonDir}
+			if !seen[key] {
+				seen[key] = true
 				out = append(out, r)
 			}
 		}
-	}
-	for _, cp := range st.Checkpoints {
-		add(cp.Repos)
-	}
-	for _, cp := range drop {
-		add(cp.Repos)
 	}
 	return out
 }
@@ -1461,45 +1425,40 @@ func (s *Service) CleanupWorkspace(wsID string) error {
 	unlock := s.lock(wsID)
 	defer unlock()
 	defer s.forgetRuntime(wsID)
-	st, err := s.readState(wsID)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	path, err := s.statePath(wsID)
+	if err != nil {
 		return err
 	}
-	var errs []string
-	seen := map[string]bool{}
-	for _, r := range latestRepos(st, nil) {
-		// The shared git directory: a removed linked worktree's refs live in
-		// its main repository and must still be deleted.
-		dir := refDir(r)
-		if dir == "" {
-			errs = append(errs, fmt.Sprintf("%s：仓库目录不可用（%s）", r.Name, r.Path))
-			continue
-		}
-		if seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		names, err := s.listRefs(context.Background(), dir, wsID)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s：%v", r.Name, err))
-			continue
-		}
-		for _, de := range s.deleteRefs(context.Background(), dir, names) {
-			errs = append(errs, fmt.Sprintf("%s：%v", r.Name, de.err))
-		}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	if path, perr := s.statePath(wsID); perr == nil && len(errs) == 0 {
-		unlockState := s.lockState(wsID)
-		err := os.Remove(path)
-		unlockState()
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err.Error())
-		}
+	if err != nil {
+		return err
 	}
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "；"))
+	st, err := readOnlyIndex(path)
+	if err != nil {
+		return err
 	}
-	return nil
+	if st.newer() {
+		return fmt.Errorf("%w：检查点记录来自更新版本", ErrBusy)
+	}
+	cleanup, err := s.planRefCleanup(wsID, st, nil, true)
+	if err != nil {
+		return err
+	}
+	unlockState := s.lockState(wsID)
+	defer unlockState()
+	if !paths.FileUnchanged(path, info) {
+		return fmt.Errorf("%w：检查点记录已改变", ErrUnsafe)
+	}
+	if err := cleanup(); err != nil {
+		return err
+	}
+	if !paths.FileUnchanged(path, info) {
+		return fmt.Errorf("%w：检查点记录已改变", ErrUnsafe)
+	}
+	return os.Remove(path)
 }
 
 // Usage is the disk cost of one workspace's checkpoint refs.
@@ -1579,7 +1538,7 @@ func (s *Service) usage(ctx context.Context, wsID string) (Usage, error) {
 	}
 	var targets []dirTarget
 	seen := map[string]bool{}
-	for _, r := range latestRepos(st, nil) {
+	for _, r := range latestRepos(st) {
 		dir := refDir(r)
 		if dir == "" || seen[dir] {
 			continue
@@ -1670,7 +1629,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 	if err := ctx.Err(); err != nil {
 		return PrunePlan{}, err
 	}
-	retained, drop := pruneSelect(st, keep, true, "")
+	retained, drop := pruneSelect(st, keep, true, "", nil)
 	p := PrunePlan{Keep: keep, Remove: []PruneItem{}}
 	for _, cp := range drop {
 		p.Remove = append(p.Remove, PruneItem{ID: cp.ID, Created: cp.Created, Trigger: cp.Trigger, Note: cp.Note, Agent: cp.Agent})
@@ -1679,7 +1638,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 		switch {
 		case cp.Pinned:
 			p.PinnedKept++
-		case cp.Trigger == TriggerRestore:
+		case cp.isPreRestore():
 			p.RestoreKept++
 		}
 	}
@@ -1696,7 +1655,7 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 	}
 	var dirs []string
 	seen := map[string]bool{}
-	for _, r := range latestRepos(st, nil) {
+	for _, r := range latestRepos(st) {
 		dir := refDir(r)
 		if dir == "" || seen[dir] {
 			continue
@@ -1749,9 +1708,9 @@ func (s *Service) PlanPruneContext(ctx context.Context, wsID string, keep int) (
 // Prune is the explicit 「清理旧检查点」: of the checkpoints PlanPrune(keep)
 // selects, it deletes those in ids (the list the user confirmed) with their
 // refs, plus the compare ref and refs no record names. Pre-restore and
-// pinned checkpoints are never deleted. keep 0 deletes every manual and automatic
-// checkpoint and needs all (the second confirmation). It returns what is
-// left.
+// pinned checkpoints are kept. keep 0 deletes the remaining manual and
+// automatic checkpoints and needs all (the second confirmation). It returns
+// what is left.
 func (s *Service) Prune(wsID string, keep int, ids []string, all bool) ([]Checkpoint, error) {
 	if keep < 0 || keep > 200 {
 		return nil, fmt.Errorf("%w：保留数量只能是 0–200", ErrInvalid)
@@ -1762,28 +1721,27 @@ func (s *Service) Prune(wsID string, keep int, ids []string, all bool) ([]Checkp
 	if ids == nil {
 		return nil, fmt.Errorf("%w：清理需要附上确认过的检查点清单", ErrInvalid)
 	}
-	if _, err := s.ws.Get(wsID); err != nil {
-		return nil, err
-	}
 	confirmed := map[string]bool{}
 	for _, id := range ids {
 		confirmed[id] = true
 	}
 	unlock := s.lock(wsID)
 	defer unlock()
+	if _, err := s.ws.Get(wsID); err != nil {
+		return nil, err
+	}
 	st, err := s.readState(wsID)
 	if err != nil {
 		return nil, err
 	}
-	drop, sweep := pruneState(&st, keep, true, confirmed, "")
+	cleanup, err := s.preparePrune(wsID, &st, keep, confirmed, "")
+	if err != nil || cleanup == nil {
+		return st.Checkpoints, err
+	}
 	if err := s.writeState(wsID, st); err != nil {
 		return nil, err
 	}
-	var pruneErr error
-	if sweep {
-		pruneErr = s.deletePrunedRefs(wsID, st, drop, true)
-	}
-	return st.Checkpoints, pruneErr
+	return st.Checkpoints, cleanup()
 }
 
 // SweepDeletedWorkspaces finishes the cleanup of workspaces that no longer

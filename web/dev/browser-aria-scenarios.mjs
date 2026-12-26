@@ -221,7 +221,7 @@ export function ariaCases(env) {
       assert.equal(expanded.expanded, true); assert.equal(expanded.ref, undefined);
       assert.equal(expanded.trigger, undefined);
       await env.page.evaluate("document.querySelector('#east').setAttribute('aria-expanded','false')");
-      await assert.rejects(readTreeBranch(cli, '东区'), /尚无可操作 ref.*loomd browser find --role treeitem/);
+      await assert.rejects(readTreeBranch(cli, '东区'), /尚无可操作 ref.*browser find --role treeitem/);
     }],
     ['ARIA replacement: scoped semantic recovery is unique, once, and document-bound', async () => {
       const prepare = async (page = env.page) => {

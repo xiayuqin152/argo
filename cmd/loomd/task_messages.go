@@ -38,27 +38,34 @@ func taskList(args []string) error {
 	if err != nil {
 		return err
 	}
-	var problems []error
-	list := providers.ListTasksLenient
+	var tasks []providers.TaskMeta
+	var drainErr, listErr error
 	if *counts {
-		list = providers.ListTasksReadOnly
-	} else if err := providers.DrainQueue(); err != nil {
-		problems = append(problems, fmt.Errorf("队列检查失败，未启动排队任务：%w", err))
+		tasks, listErr = providers.ListTasksReadOnlyUnordered()
+	} else {
+		tasks, drainErr, listErr = providers.ListTasksAfterDrain()
 	}
-	tasks, err := list()
-	if err != nil {
+	if listErr != nil {
 		// One damaged record must not hide the readable tasks; print every
 		// broken id and file path and exit 1 after listing the rest.
-		for _, line := range strings.Split(err.Error(), "\n") {
-			fmt.Fprintln(os.Stderr, "argo: 跳过损坏的任务记录："+line)
+		for _, line := range strings.Split(listErr.Error(), "\n") {
+			if line != "" {
+				fmt.Fprintln(os.Stderr, "argo: 跳过损坏的任务记录："+line)
+			}
 		}
-		problems = append(problems, err)
+		if drainErr != nil {
+			for _, line := range strings.Split(drainErr.Error(), "\n") {
+				if line != "" {
+					fmt.Fprintln(os.Stderr, "argo: 队列检查失败，未启动排队任务："+line)
+				}
+			}
+		}
 	}
 	var latestIDs map[string]string
 	if *summary || *latest {
 		latestIDs = taskListLatest(tasks)
 	}
-	out := []providers.TaskMeta{}
+	out := tasks[:0]
 	for _, t := range tasks {
 		if *run != "" && !runs[t.Run] || *team != "" && t.Team != *team {
 			continue
@@ -104,8 +111,23 @@ func taskList(args []string) error {
 			}
 		}
 	}
-	if len(problems) > 0 {
-		return &control.Error{Msg: "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令", Code: control.CodeFailed}
+	if listErr != nil && drainErr != nil {
+		return &control.Error{
+			Msg:  "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令；队列检查失败，未启动排队任务：" + model.OneLine(drainErr.Error()),
+			Code: control.CodeFailed,
+		}
+	}
+	if listErr != nil {
+		return &control.Error{
+			Msg:  "部分后台任务记录无法读取，已跳过列表中的这些项（原文件保持原样）；每条后面写了只换回那一条的恢复命令",
+			Code: control.CodeFailed,
+		}
+	}
+	if drainErr != nil {
+		return &control.Error{
+			Msg:  "队列检查失败，未启动排队任务：" + model.OneLine(drainErr.Error()),
+			Code: control.CodeFailed,
+		}
 	}
 	return nil
 }
@@ -143,9 +165,10 @@ type taskListSummary struct {
 }
 
 func taskListLatest(tasks []providers.TaskMeta) map[string]string {
-	latest := make(map[string]string)
-	for family, rounds := range providers.TaskFamilies(tasks) {
-		latest[family] = rounds[len(rounds)-1].ID
+	rounds := providers.LatestTaskRounds(tasks)
+	latest := make(map[string]string, len(rounds))
+	for family, t := range rounds {
+		latest[family] = t.ID
 	}
 	return latest
 }
@@ -247,23 +270,77 @@ func taskAck(args []string) error {
 	f := flag.NewFlagSet("task ack", flag.ContinueOnError)
 	through := f.String("through", "", "complete message identity to acknowledge through")
 	runFlag := f.String("run", "", "owning run for a user terminal with no associated run; cannot override verified identity")
-	id, err := oneID(f, args)
+	pos, err := collectIDs(f, args)
 	if err != nil {
 		return err
 	}
+	if len(pos) == 0 {
+		return usageError(errors.New("usage: argo task ack <id> --through <message-id>"))
+	}
+	id := pos[0]
 	run, err := taskRunIdentity(*runFlag)
 	if err != nil {
 		return err
 	}
+	if len(pos) > 1 {
+		return taskAckUsageHint(id, run, "task ack 只接受 1 个任务 ID，多传了位置参数："+strings.Join(pos[1:], " "))
+	}
 	if *through == "" {
-		return usageError(errors.New("--through <message-id> is required"))
+		return taskAckUsageHint(id, run, "task ack 需要显式 --through <完整 message-id>（不会自动确认）")
+	}
+	if bareMessageNumber(*through) {
+		return taskAckUsageHint(id, run, fmt.Sprintf("--through 需要完整消息 ID，不能只传裸数字 %q", *through))
 	}
 	t, err := providers.AckTask(id, *through, run)
 	if err != nil {
+		if strings.Contains(err.Error(), "unknown message identity") {
+			return taskAckUsageHint(id, run, err.Error())
+		}
 		return err
 	}
 	fmt.Printf("%s received through %s; ack is collection only\n", t.ID, *through)
 	return nil
+}
+
+func bareMessageNumber(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// taskAckUsageHint keeps the explicit --through contract while showing the
+// task's current unacknowledged message ids and a directly copyable command.
+// A verified caller run that differs from the task's team is refused without
+// listing the other team's message ids; an unaffiliated human terminal gets
+// --run <task run> added to the copyable command.
+func taskAckUsageHint(id, run, problem string) error {
+	var hint string
+	pending, addRunFlag, hasCoord, mismatch, err := providers.UnacknowledgedTaskMessagesForHint(id, run)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return usageError(errors.New("任务不存在：" + model.OneLine(id)))
+	case err != nil:
+		hint = "读取当前未确认消息失败：" + model.OneLine(err.Error()) + "；确认任务 ID 后用 argo-cli task events " + id + " 查看消息"
+	case mismatch:
+		return usageError(errors.New(problem + "。任务 " + id + " 归属不匹配（当前 run 与任务团队不一致），不列出对方任务的消息 ID；请核对任务 ID 与 --run"))
+	case !hasCoord:
+		hint = "该任务没有消息协调记录；用 argo-cli task events " + id + " 查看消息"
+	case len(pending) == 0:
+		hint = "当前没有未确认消息；用 argo-cli task events " + id + " 查看消息"
+	default:
+		command := "argo-cli task ack " + id + " --through " + pending[0]
+		if addRunFlag != "" {
+			command += " --run " + addRunFlag
+		}
+		hint = "当前未确认消息：" + strings.Join(pending, "、") + "；可直接执行：" + command
+	}
+	return usageError(errors.New(problem + "。用法：argo-cli task ack <id> --through <message-id>；" + hint))
 }
 
 func taskAnswer(args []string) error {

@@ -13,6 +13,24 @@ import (
 
 const ErrTakeover = "用户已接管这个标签"
 
+// takeoverMessage explains a refused write on a tab the user holds. It keeps
+// the ErrTakeover prefix for existing callers, then names the tab, the rejected
+// operation, the read-only commands that still work and the next steps so an
+// Agent does not blindly retry writes on the same tab.
+func takeoverMessage(tab, op string) string {
+	if tab == "" {
+		tab = "当前"
+	}
+	return fmt.Sprintf("%s（标签 %s，被拒操作：%s）；仍可用的只读命令：tabs、snapshot、text、console、network；请勿对该标签重复重试写操作；可等待用户在 Argo 浏览器点「交还 Agent」，或用 open --new 新开独立标签操作而不打扰用户", ErrTakeover, tab, op)
+}
+
+// timeoutOps accept an explicit timeout in milliseconds (1..600000) that
+// extends the operation's wait budget and the host command deadline.
+var timeoutOps = map[string]bool{
+	"eval": true, "snapshot": true, "find": true, "type": true,
+	"scroll": true, "screenshot": true, "pdf": true, "upload": true,
+}
+
 type opSpec struct {
 	readOnly bool     // still allowed while the user has taken the tab over
 	keys     []string // args the op accepts
@@ -29,26 +47,26 @@ var ops = map[string]opSpec{
 	"back":       {keys: []string{"snapshot", "diff", "timeout"}},
 	"forward":    {keys: []string{"snapshot", "diff", "timeout"}},
 	"reload":     {keys: []string{"hard", "snapshot", "diff", "timeout"}},
-	"snapshot":   {readOnly: true, keys: []string{"interactive", "diff", "viewport", "max", "root"}},
-	"find":       {readOnly: true, keys: []string{"role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps"}},
+	"snapshot":   {readOnly: true, keys: []string{"interactive", "diff", "viewport", "max", "root", "timeout"}},
+	"find":       {readOnly: true, keys: []string{"role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps", "timeout"}},
 	"locate":     {readOnly: true, keys: []string{"target", "state", "timeout"}},
 	"click":      {keys: []string{"ref", "x", "y", "button", "clickCount", "timeout", "snapshot", "diff"}},
 	"fill":       {keys: []string{"ref", "text", "timeout", "snapshot", "diff"}},
-	"type":       {keys: []string{"text", "snapshot", "diff"}},
+	"type":       {keys: []string{"text", "snapshot", "diff", "timeout"}},
 	"press":      {keys: []string{"key", "ref", "timeout", "snapshot", "diff"}},
 	"hover":      {keys: []string{"ref", "x", "y", "timeout", "snapshot", "diff"}},
 	"select":     {keys: []string{"ref", "value", "values", "timeout", "snapshot", "diff"}},
-	"scroll":     {keys: []string{"ref", "dx", "dy", "snapshot", "diff"}},
+	"scroll":     {keys: []string{"ref", "dx", "dy", "snapshot", "diff", "timeout"}},
 	"drag":       {keys: []string{"ref", "to", "offset", "by", "timeout", "snapshot", "diff"}},
 	"downloads":  {readOnly: true, keys: []string{"wait", "since"}},
 	"wait":       {readOnly: true, keys: []string{"ms", "text", "url", "load", "timeout"}},
-	"screenshot": {readOnly: true, keys: []string{"full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector", "savePath"}},
-	"pdf":        {readOnly: true, keys: []string{"paper", "landscape"}},
-	"eval":       {keys: []string{"script"}},
+	"screenshot": {readOnly: true, keys: []string{"full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector", "savePath", "timeout"}},
+	"pdf":        {readOnly: true, keys: []string{"paper", "landscape", "timeout"}},
+	"eval":       {keys: []string{"script", "timeout"}},
 	"text":       {readOnly: true},
 	"console":    {readOnly: true, keys: []string{"errors", "since", "limit"}},
 	"dialog":     {keys: []string{"action", "text", "snapshot", "diff"}},
-	"upload":     {keys: []string{"ref", "paths", "snapshot", "diff"}},
+	"upload":     {keys: []string{"ref", "paths", "snapshot", "diff", "timeout"}},
 	"network":    {readOnly: true, keys: []string{"failed", "filter", "since", "limit"}},
 	"close":      {},
 }
@@ -444,12 +462,19 @@ func checkArgs(op string, spec opSpec, raw json.RawMessage) (map[string]any, err
 	}
 	if op != "wait" {
 		if v, ok := args["timeout"]; ok {
-			if op == "open" || navigates(op) {
+			switch {
+			case op == "open" || navigates(op):
 				if n, ok := v.(float64); !ok || n < 1 || n > float64(MaxNavigationTimeout.Milliseconds()) || n != math.Trunc(n) {
 					return nil, usage("%s 的 timeout 应为 1..%d 整数毫秒", op, MaxNavigationTimeout.Milliseconds())
 				}
-			} else if n, ok := v.(float64); !ok || n < 0 || n > float64(MaxTimeout.Milliseconds()) {
-				return nil, usage("%s 的 timeout 应为 0..600000 毫秒", op)
+			case timeoutOps[op]:
+				if n, ok := v.(float64); !ok || n < 1 || n > float64(MaxTimeout.Milliseconds()) || n != math.Trunc(n) {
+					return nil, usage("%s 的 timeout 应为 1..%d 整数毫秒", op, MaxTimeout.Milliseconds())
+				}
+			default:
+				if n, ok := v.(float64); !ok || n < 0 || n > float64(MaxTimeout.Milliseconds()) {
+					return nil, usage("%s 的 timeout 应为 0..600000 毫秒", op)
+				}
 			}
 		}
 	}

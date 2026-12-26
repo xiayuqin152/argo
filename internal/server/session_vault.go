@@ -69,6 +69,29 @@ func vaultReadEnd(row *vaultRow, run model.Manifest) error {
 	return nil
 }
 
+// vaultMatchesEnd populates row's end metadata and reports whether it matches
+// endFilter ("any" or "exit"), excluding live sessions and EndPTYDLost runs.
+func (s *Server) vaultMatchesEnd(row *vaultRow, endFilter string, runs map[string]model.Manifest, homes *canonicalHomes, live **liveSessionSet) (bool, error) {
+	if endFilter == "" {
+		return true, nil
+	}
+	if run, ok := row.lookupRun(runs, homes); ok {
+		if err := vaultReadEnd(row, run); err != nil {
+			return false, err
+		}
+	}
+	if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+		return false, nil
+	}
+	if *live == nil {
+		*live = s.liveSessionSet()
+	}
+	if (*live).has(row.Session) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func vaultEndedLess(a, b vaultRow) bool {
 	if !a.Ended.Equal(b.Ended) {
 		return a.Ended.After(b.Ended)
@@ -103,12 +126,16 @@ func vaultScopes(list []workspace.Workspace) []vaultScope {
 // vaultOwner chooses the deepest matching root across all workspaces. An
 // ancestor project can never steal a session from a nested worktree.
 func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
+	cwd = providers.SessionDir(cwd)
+	if cwd == "" {
+		return workspace.Workspace{}, ""
+	}
 	var owner workspace.Workspace
 	context, depth := "", 0
 	for _, scope := range scopes {
 		ws := scope.ws
 		for _, root := range scope.roots {
-			if workspace.Within(cwd, root.spelling) && cwd != "" && len(root.spelling) > depth {
+			if workspace.Within(cwd, root.spelling) && len(root.spelling) > depth {
 				owner, context, depth = ws, "root:"+root.path, len(root.spelling)
 			}
 		}
@@ -116,81 +143,70 @@ func vaultOwner(cwd string, scopes []vaultScope) (workspace.Workspace, string) {
 	return owner, context
 }
 
-// attributedVaultRows decorates every indexed session with its workspace
-// owner and display title. The owner lookup is the revision-pinned prefix
-// index (O(path depth) per session), so a refresh no longer scans every root
-// of every workspace for every session. Profile/run decoration is added
-// afterwards, only for the page that is returned.
-func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest) []vaultRow {
-	var homes canonicalHomes
-	return s.attributedVaultRowsWith(idx, list, runs, &homes)
+func (idx *vaultIndex) row(sess sessions.Session, ownerOf func(string) (workspace.Workspace, string)) vaultRow {
+	owner, context := ownerOf(sess.CWD)
+	names := idx.names[owner.ID]
+	project, name := vaultProject(owner, names.project)
+	return vaultRow{
+		Session: sess, WS: owner.ID, WSName: names.workspace,
+		Project: project, ProjectName: name, Context: context,
+	}
 }
 
-func (s *Server) attributedVaultRowsWith(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest, homes *canonicalHomes) []vaultRow {
-	if homes == nil {
-		var local canonicalHomes
-		homes = &local
+func (row *vaultRow) lookupRun(runs map[string]model.Manifest, homes *canonicalHomes) (model.Manifest, bool) {
+	if len(runs) == 0 {
+		return model.Manifest{}, false
 	}
-	out := make([]vaultRow, 0, len(list))
-	for _, sess := range list {
-		owner, context := idx.owner(sess.CWD)
-		projectName := idx.projectName[owner.ID]
-		project, name := vaultProject(owner, projectName)
-		run, hasRun := runs[homes.key(sess.Engine, sess.ID, sess.Home)]
-		sess.Title = displaySessionTitle(sess, run, hasRun, sessionWorker{}, name)
-		out = append(out, vaultRow{
-			Session: sess, WS: owner.ID, WSName: workspaceLabel(projectName, owner.Name),
-			Project: project, ProjectName: name, Context: context,
-		})
+	run, ok := runs[homes.key(row.Engine, row.ID, row.Home)]
+	return run, ok
+}
+
+func (row *vaultRow) displayTitle(runs map[string]model.Manifest, homes *canonicalHomes) string {
+	run, hasRun := row.lookupRun(runs, homes)
+	return displaySessionTitle(row.Session, run, hasRun, sessionWorker{}, row.ProjectName)
+}
+
+// Cleanup needs every supplied row, including its display title.
+func (s *Server) attributedVaultRows(idx *vaultIndex, list []sessions.Session, runs map[string]model.Manifest) []vaultRow {
+	var homes canonicalHomes
+	out := make([]vaultRow, len(list))
+	ownerOf := cachedVaultOwner(idx.owner)
+	for i, sess := range list {
+		out[i] = idx.row(sess, ownerOf)
+		out[i].Title = out[i].displayTitle(runs, &homes)
 	}
 	return out
 }
 
-// decorateVaultPage fills the CLI profile fields of the returned rows only.
-// The native-home lookup is memoized across rows that share a home.
-func (s *Server) decorateVaultPage(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest) {
-	var homes canonicalHomes
-	s.decorateVaultPageWith(rows, profiles, runs, &homes)
-}
-
-func (s *Server) decorateVaultPageWith(rows []vaultRow, profiles []model.Profile, runs map[string]model.Manifest, homes *canonicalHomes) {
-	if homes == nil {
-		var local canonicalHomes
-		homes = &local
-	}
-	originMatcher := newOriginProfileMatcher(profiles, homes)
-	usableByHome := map[sessionHome][]string{} // rows commonly share a home
-	for i := range rows {
-		sess := rows[i].Session
-		home := sessionHome{engine: sess.Engine, home: sess.Home}
-		usable, seen := usableByHome[home]
-		if !seen {
-			usable = sessionHomeProfiles(profiles, sess.Engine, sess.Home)
-			usableByHome[home] = usable
+// Resolve the launch directories before a slow body search. Only the
+// returned page needs titles and profile lists, even for a very large vault.
+func (s *Server) vaultPageDecorator(profiles []model.Profile, runs map[string]model.Manifest, homes *canonicalHomes) func([]vaultRow) {
+	origin := newOriginProfileMatcher(profiles, homes)
+	login := s.loginEnvSnapshot()
+	type sessionHome struct{ engine, home string }
+	resume := make(map[sessionHome][]string)
+	for _, p := range profiles {
+		home := homes.get(p.NativeHome)
+		if p.NativeHome == "" {
+			home, _ = providers.EffectiveHome(p, login)
 		}
-		rows[i].ResumeProfiles = usable
-		run, hasRun := runs[homes.key(sess.Engine, sess.ID, sess.Home)]
-		rows[i].Profile, rows[i].ProfileMissing = originMatcher.match(sess.Engine, sess.Home, run, hasRun)
-	}
-}
-
-// vaultFilterOptions returns the project filter (real projects first, then
-// the standalone-workspace and 「其他」 buckets that actually occur in the
-// rows) and the workspace filter, matching the pre-index option order.
-func vaultFilterOptions(idx *vaultIndex, rows []vaultRow) (projects, workspaces []vaultOption) {
-	projects = append(projects, idx.projects...)
-	workspaces = append(workspaces, idx.workspaces...)
-	seen := map[string]bool{}
-	for _, p := range projects {
-		seen[p.ID] = true
-	}
-	for _, row := range rows {
-		if !seen[row.Project] {
-			projects = append(projects, vaultOption{ID: row.Project, Name: row.ProjectName})
-			seen[row.Project] = true
+		if home != "" {
+			key := sessionHome{p.Engine, home}
+			resume[key] = append(resume[key], p.Name)
 		}
 	}
-	return projects, workspaces
+	return func(rows []vaultRow) {
+		for i := range rows {
+			row := &rows[i]
+			row.ResumeProfiles = resume[sessionHome{row.Engine, homes.get(row.Home)}]
+			if row.ResumeProfiles == nil {
+				row.ResumeProfiles = []string{}
+			}
+			run, hasRun := row.lookupRun(runs, homes)
+			row.Title = displaySessionTitle(row.Session, run, hasRun, sessionWorker{}, row.ProjectName)
+			row.Profile, row.ProfileMissing = origin.match(row.Engine, row.Home, run, hasRun)
+		}
+	}
 }
 
 func vaultInt(q url.Values, key string, def, max int) (int, error) {
@@ -250,6 +266,12 @@ func vaultFieldContains(field, lowerQuery string) bool {
 }
 
 func vaultMatches(v vaultRow, f vaultFilter) bool {
+	return f.matches(v, func() string { return v.Title })
+}
+
+// Formatting an automatic title can dominate a page read. A single-line
+// query that matches another field does not need it to establish membership.
+func (f vaultFilter) matches(v vaultRow, title func() string) bool {
 	if f.engine != "" && f.engine != v.Engine {
 		return false
 	}
@@ -270,13 +292,13 @@ func vaultMatches(v vaultRow, f vaultFilter) bool {
 	}
 	if f.queryText != "" {
 		if f.queryHasNewline {
-			return strings.Contains(strings.ToLower(v.Title+"\n"+v.FirstPrompt+"\n"+v.RecentPrompt+"\n"+v.CWD+"\n"+v.ID), f.queryText)
+			return strings.Contains(strings.ToLower(title()+"\n"+v.FirstPrompt+"\n"+v.RecentPrompt+"\n"+v.CWD+"\n"+v.ID), f.queryText)
 		}
-		return vaultFieldContains(v.Title, f.queryText) ||
-			vaultFieldContains(v.FirstPrompt, f.queryText) ||
-			vaultFieldContains(v.RecentPrompt, f.queryText) ||
+		return vaultFieldContains(v.FirstPrompt, f.queryText) ||
+			v.RecentPrompt != v.FirstPrompt && vaultFieldContains(v.RecentPrompt, f.queryText) ||
 			vaultFieldContains(v.CWD, f.queryText) ||
-			vaultFieldContains(v.ID, f.queryText)
+			vaultFieldContains(v.ID, f.queryText) ||
+			vaultFieldContains(title(), f.queryText)
 	}
 	return true
 }
@@ -294,12 +316,7 @@ func (s *Server) vaultTaskScope(q url.Values) (*sessionScope, error) {
 	if err != nil {
 		return nil, err
 	}
-	taskWS := workspace.Workspace{}
-	for _, root := range ws.Roots {
-		if root.Worktree == task {
-			taskWS.Roots = append(taskWS.Roots, root)
-		}
-	}
+	taskWS := workspace.Workspace{Roots: ws.TaskRoots(task)}
 	scope := newSessionScope(taskWS)
 	return &scope, nil
 }
@@ -342,9 +359,12 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.addProfileHomes()
+	homeSet := s.addProfileHomes()
 	s.sessions.Refresh(s.ctx, q.Get("refresh") == "1")
 	list, status := s.sessions.Snapshot()
+	if homeSet.Changed {
+		list = homeSet.Filter(list)
+	}
 	gen := status.Generation
 	attribution, err := s.vaultDecorator().index()
 	if err != nil {
@@ -356,10 +376,6 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	// Attribution and display titles run over the full snapshot; the expensive
-	// profile/run and favorite/source decoration runs only on surviving/page rows.
-	var homes canonicalHomes
-	rows := s.attributedVaultRowsWith(attribution, list, runs, &homes)
 	favorites, err := s.sessions.Favorites()
 	if err != nil {
 		fail(w, err)
@@ -373,14 +389,36 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	}
 	body := q.Get("body") == "1" && strings.TrimSpace(q.Get("q")) != ""
 	filter := newVaultFilter(q, !body, cutoff)
-	capHint := len(rows)
-	if filter.selective() || taskScope != nil || endFilter != "" {
-		capHint = min(len(rows), 64)
+	// Snapshot order is already the list order. Only body search and
+	// end-time sorting need candidates outside the requested window.
+	pageInOrder := !body && endFilter == ""
+	capHint := len(list)
+	switch {
+	case pageInOrder:
+		capHint = min(max(len(list)-offset, 0), limit)
+	case filter.selective() || taskScope != nil || endFilter != "":
+		capHint = min(len(list), 64)
 	}
+	projects := append([]vaultOption(nil), attribution.projects...)
+	workspaces := append([]vaultOption(nil), attribution.workspaces...)
+	seen := make(map[string]bool, len(projects))
+	for _, p := range projects {
+		seen[p.ID] = true
+	}
+	var homes canonicalHomes
 	var live *liveSessionSet
+	total := 0
 	filtered := make([]vaultRow, 0, capHint)
-	for _, row := range rows {
-		if !vaultMatches(row, filter) || (taskScope != nil && taskScope.context(row.CWD) == "") {
+	ownerOf := cachedVaultOwner(attribution.owner)
+	for _, sess := range list {
+		row := attribution.row(sess, ownerOf)
+		// Standalone workspaces and 「其他」 follow the real projects, in
+		// first-seen order across the whole snapshot, even on empty pages.
+		if !seen[row.Project] {
+			projects = append(projects, vaultOption{ID: row.Project, Name: row.ProjectName})
+			seen[row.Project] = true
+		}
+		if !filter.matches(row, func() string { return row.displayTitle(runs, &homes) }) || (taskScope != nil && taskScope.context(row.CWD) == "") {
 			continue
 		}
 		if filter.favorites {
@@ -391,35 +429,28 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if endFilter != "" {
-			if run, ok := runs[homes.key(row.Engine, row.ID, row.Home)]; ok {
-				if err := vaultReadEnd(&row, run); err != nil {
-					fail(w, err)
-					return
-				}
+			ok, err := s.vaultMatchesEnd(&row, endFilter, runs, &homes, &live)
+			if err != nil {
+				fail(w, err)
+				return
 			}
-			if row.Ended.IsZero() || row.EndReason == model.EndPTYDLost || endFilter == "exit" && (row.EndReason != model.EndExit || row.ExitCode == nil || *row.ExitCode != 0) {
+			if !ok {
 				continue
 			}
-			if live == nil {
-				live = s.liveSessionSet()
-			}
-			if live.has(row.Session) {
-				continue
-			}
+		}
+		total++
+		if pageInOrder && (total <= offset || total > offset+limit) {
+			continue
+		}
+		// A body search may outlive a native home directory switch.
+		if body {
+			homes.get(row.Home)
 		}
 		filtered = append(filtered, row)
 	}
-	if endFilter != "" {
-		if !filter.favorites {
-			decorateVaultFavorites(filtered, favorites)
-		}
-		sort.Slice(filtered, func(i, j int) bool { return vaultEndedLess(filtered[i], filtered[j]) })
-	}
-	projects, workspaces := vaultFilterOptions(attribution, rows)
-	truncated := false
 	if body {
 		if s.RG == nil || s.RG() == "" {
-			s.dependencyUnavailable(w, "rg")
+			s.rgUnavailable(w)
 			return
 		}
 		select {
@@ -429,6 +460,24 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, errors.New("正在进行的会话搜索过多"))
 			return
 		}
+	}
+	profiles, err := providers.Profiles()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if !filter.favorites {
+		decorateVaultFavorites(filtered, favorites)
+	}
+	decorate := s.vaultPageDecorator(profiles, runs, &homes)
+	writePage := func(page []vaultRow, total int, truncated bool) {
+		decorate(page)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sessions": page, "total": total, "offset": offset, "nextOffset": nextOffset(total, offset, limit),
+			"scan": status, "truncated": truncated, "projects": projects, "workspaces": workspaces,
+		})
+	}
+	if body {
 		key := vaultBodyKey{
 			favorites: q.Get("favorites"), favoritesRevision: favorites.Revision,
 			query: q.Get("q"), engine: q.Get("engine"), project: q.Get("project"), ws: q.Get("ws"),
@@ -437,14 +486,6 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		// The cache belongs to the attribution that produced filtered. A
 		// concurrent workspace edit must not stamp old scope with its revision.
 		rev := attribution.revision
-		profiles, err := providers.Profiles()
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		if !filter.favorites && endFilter == "" {
-			decorateVaultFavorites(filtered, favorites)
-		}
 		// Reuse body results only from a stable, successful scan. While a scan
 		// is pending or failed, a late search can replace the cache with old
 		// snippets under the same generation. A publish changes the generation
@@ -454,9 +495,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		// the default query may read or write its existing body-result cache.
 		if endFilter == "" {
 			if cached := s.vaultDecorator().bodyCache(gen, attribution, key, offset, limit); !force && !status.Scanning && status.Error == "" && cached != nil {
-				page := s.serveBodyHits(filtered, cached, offset, limit)
-				s.decorateVaultPageWith(page, profiles, runs, &homes)
-				writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": cached.total, "offset": offset, "nextOffset": nextOffset(cached.total, offset, limit), "scan": status, "truncated": cached.truncated, "projects": projects, "workspaces": workspaces})
+				writePage(s.serveBodyHits(filtered, cached, offset, limit), cached.total, cached.truncated)
 				return
 			}
 		}
@@ -488,7 +527,7 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		markAutoMatches(&result)
+		markAutoMatches(&result, &homes)
 		entry := &vaultBodyEntry{gen: gen, rev: rev, attribution: attribution, key: key, start: offset, total: result.Total, truncated: result.Truncated}
 		for _, hit := range result.Sessions {
 			entry.hits = append(entry.hits, vaultBodyHit{source: hit.Source, matches: hit.Matches})
@@ -496,28 +535,14 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		if endFilter == "" {
 			s.vaultDecorator().storeBodyCache(entry)
 		}
-		page := serveBodyHitsWithIndex(filtered, byID, entry, offset, limit)
-		s.decorateVaultPageWith(page, profiles, runs, &homes)
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": result.Total, "offset": offset, "nextOffset": nextOffset(result.Total, offset, limit), "scan": status, "truncated": result.Truncated, "projects": projects, "workspaces": workspaces})
+		writePage(serveBodyHitsWithIndex(filtered, byID, entry, offset, limit), result.Total, result.Truncated)
 		return
 	}
-	total := len(filtered)
-	end := min(total, offset+limit)
-	page := filtered[min(offset, total):end]
-	if !filter.favorites && endFilter == "" {
-		decorateVaultFavorites(page, favorites)
+	if endFilter != "" {
+		sort.Slice(filtered, func(i, j int) bool { return vaultEndedLess(filtered[i], filtered[j]) })
+		filtered = filtered[min(offset, total):min(offset+limit, total)]
 	}
-	profiles, err := providers.Profiles()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	s.decorateVaultPageWith(page, profiles, runs, &homes)
-	next := 0
-	if end < total {
-		next = end
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": page, "total": total, "offset": offset, "nextOffset": next, "scan": status, "truncated": truncated, "projects": projects, "workspaces": workspaces})
+	writePage(filtered, total, false)
 }
 
 // serveBodyHits re-resolves a cached body search's hits against the current
@@ -556,7 +581,7 @@ func serveBodyHitsWithIndex(filtered []vaultRow, byID map[string]int, cached *va
 	return out
 }
 
-// nextOffset mirrors the search result pagination for a cached body entry.
+// nextOffset returns zero when this page reaches or passes the end.
 func nextOffset(total, offset, limit int) int {
 	end := min(total, offset+limit)
 	if end < total {
@@ -624,7 +649,8 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	page, err := sessions.ReadPage(r.Context(), sess.Engine, path, 0, 6)
+	sess.Transcript = path
+	page, err := sess.ReadPage(r.Context(), 0, 6)
 	if err != nil {
 		fail(w, err)
 		return
@@ -634,21 +660,29 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request) {
 	// actual prompt's newlines without reading the whole transcript. The
 	// index also skips oversized records, so it cannot identify a missing edge.
 	const promptRunes = 16384
-	head, err := sessions.ReadPageAfter(r.Context(), sess.Engine, path, 0, 1)
-	if err != nil {
-		fail(w, err)
-		return
+	// A relay acknowledgement can precede the first prompt. When the
+	// preview covers the entire transcript, the prompt is already in it.
+	var firstEntries []model.Entry
+	var firstTruncated bool
+	if page.Start == 0 && page.Skipped == 0 {
+		firstEntries = entries
+	} else {
+		head, err := sess.ReadPageAfter(r.Context(), 0, 1)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		firstTruncated = head.Skipped > 0 || head.End < head.Size
+		if head.Skipped == 0 {
+			firstEntries, _ = head.Entries()
+		}
 	}
 	row.FirstPrompt, row.RecentPrompt = "", ""
-	firstTruncated := head.Skipped > 0 || head.End < head.Size
-	if head.Skipped == 0 {
-		firstEntries, _ := head.Entries()
-		for _, e := range firstEntries {
-			if e.Role == "user" {
-				row.FirstPrompt = model.Clip(e.Text, promptRunes)
-				firstTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
-				break
-			}
+	for _, e := range firstEntries {
+		if e.Role == "user" && e.Origin != model.EntryPersonaStop {
+			row.FirstPrompt = model.Clip(e.Text, promptRunes)
+			firstTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
+			break
 		}
 	}
 	recentTruncated := page.Skipped > 0 || page.Start > 0
@@ -662,7 +696,7 @@ recentPrompt:
 		}
 		for j := len(rec.Entries) - 1; j >= 0; j-- {
 			e := rec.Entries[j]
-			if e.Role == "user" {
+			if e.Role == "user" && e.Origin != model.EntryPersonaStop {
 				row.RecentPrompt = model.Clip(e.Text, promptRunes)
 				recentTruncated = e.Truncated || utf8.RuneCountInString(e.Text) > promptRunes
 				break recentPrompt
@@ -730,7 +764,7 @@ func (s *Server) sessionHolderReadOnly(ctx context.Context, sess sessions.Sessio
 			e.mu.Lock()
 			run.m = e.manifest
 			if len(e.snap.Agents) > 0 {
-				run.source = e.snap.Agents[0].Source
+				run.source, run.sourceID = e.snap.Agents[0].Source, e.snap.Agents[0].ID
 			}
 			e.mu.Unlock()
 		} else {
@@ -772,7 +806,7 @@ func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
 	if err != nil {
 		return vaultRow{}, err
 	}
-	rows := s.attributedVaultRows(attribution, []sessions.Session{sess}, runs)
+	rows := []vaultRow{attribution.row(sess, attribution.owner)}
 	favorites, err := s.sessions.FavoritesReadOnly()
 	if err != nil {
 		return vaultRow{}, err
@@ -782,7 +816,8 @@ func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
 	if err != nil {
 		return vaultRow{}, err
 	}
-	s.decorateVaultPage(rows, profiles, runs)
+	var homes canonicalHomes
+	s.vaultPageDecorator(profiles, runs, &homes)(rows)
 	return rows[0], nil
 }
 func errorString(err error) string {
@@ -811,6 +846,10 @@ func (s *Server) sessionLog(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := sess.CheckRecord(f, st); err != nil {
 		fail(w, err)
 		return
 	}

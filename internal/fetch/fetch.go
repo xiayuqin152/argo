@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,8 +48,14 @@ func ConfigPath() (string, error) {
 
 func parseProxy(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("「%s」不是有效的代理地址（如 http://127.0.0.1:7890）", redact(raw))
+	if err != nil || u.Hostname() == "" {
+		// A malformed URL can contain a password that redact cannot parse.
+		return nil, errors.New("代理地址无效（如 http://127.0.0.1:7890）")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("代理端口必须在 1 到 65535 之间")
+		}
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5", "socks5h":

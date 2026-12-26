@@ -216,7 +216,7 @@ func TestLazyDedupeParityAcrossForksDeltasAndResets(t *testing.T) {
 		{home: home, path: mainPath, info: mainInfo, prev: svc.files[mainPath], action: actionAppend},
 		{home: home, path: forkPath, info: forkInfo, prev: nil, action: actionReset},
 	}
-	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay, loc: loc}
+	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay}
 
 	// Item 0: mainPath hit ErrNativeUsageReset and now has 0 records/errors.
 	st0, changed0, err := mergeItem(items[0], scanReadResult{reset: true, hasHead: true}, &dedupe, cutoffDay, todayDay, loc)
@@ -224,17 +224,132 @@ func TestLazyDedupeParityAcrossForksDeltasAndResets(t *testing.T) {
 		t.Fatalf("reset mergeItem: st=%+v changed=%v err=%v", st0, changed0, err)
 	}
 	// Item 1: forkPath is read fresh and claims k1 and err-dup because mainPath released them!
-	res1 := readItem(items[1])
+	res1 := readItem(t.Context(), items[1])
 	st1, _, err := mergeItem(items[1], res1, &dedupe, cutoffDay, todayDay, loc)
 	if err != nil {
 		t.Fatalf("fork mergeItem: %v", err)
 	}
-	if len(st1.IDs) != 1 || len(st1.Buckets) != 1 || st1.Buckets[0].Output != 999 {
+	if len(st1.IDs) != 2 || len(st1.Buckets) != 1 || st1.Buckets[0].Output != 999 {
 		t.Fatalf("fork did not claim released k1 after main reset: ids=%+v buckets=%+v", st1.IDs, st1.Buckets)
 	}
 	if len(st1.Errors) != 1 || st1.Errors[0].Kind != providers.UpstreamQuota {
 		t.Fatalf("fork did not claim released error after main reset: %+v", st1.Errors)
 	}
+}
+
+func TestScanCountsSurvivingClaudeFork(t *testing.T) {
+	for _, mode := range []string{"warm", "restart", "bad-line", "replace"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			claude := filepath.Join(base, "claude")
+			dir := filepath.Join(claude, "projects", "-work-proj-a")
+			original := filepath.Join(dir, "01-original.jsonl")
+			fork := filepath.Join(dir, "02-fork.jsonl")
+			unrelated := filepath.Join(dir, "03-unrelated.jsonl")
+			stamp := fixedNow().Add(-time.Minute).Format(time.RFC3339)
+			const model, cwd = "vendor/model-a", "/work/proj-a"
+			pad := line(map[string]any{"type": "user", "message": map[string]any{"content": strings.Repeat("x", headBytes)}})
+			shared := claudeRecord("shared", stamp, cwd, model, 100, 0, 8, 4)
+			writeFile(t, original, pad+shared+claudeRecord("shared", stamp, cwd, model, 100, 20, 8, 4))
+			if mode == "bad-line" {
+				pad += `{"type":"assistant","message":{"usage":broken}}` + "\n"
+			}
+			writeFile(t, fork, pad+shared)
+			writeFile(t, unrelated, claudeRecord("unrelated", stamp, cwd, model, 7, 2, 0, 0))
+			svc := newTestService(t, claude, filepath.Join(base, "codex"), "")
+			scan(t, svc)
+			appendFile(t, fork, claudeRecord("shared", stamp, cwd, model, 100, 30, 8, 4))
+			scan(t, svc)
+			if got := svc.Summary(1).Today; got.Input != 107 || got.Output != 22 || got.Requests != 2 {
+				t.Fatalf("while both copies exist: %+v", got)
+			}
+			reopen := func() {
+				t.Helper()
+				if err := svc.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				svc, err = New(svc.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			unrelatedState := svc.files[unrelated]
+			if mode == "restart" {
+				reopen()
+			}
+			want := Bucket{Input: 107, Output: 32, CacheRead: 8, CacheWrite: 4, Requests: 2, Total: 151}
+			if mode == "replace" {
+				writeFile(t, original, claudeRecord("replacement", stamp, cwd, model, 6, 0, 0, 0))
+				want.Input += 6
+				want.Requests++
+				want.Total += 6
+			} else if err := os.Remove(original); err != nil {
+				t.Fatal(err)
+			}
+			scan(t, svc)
+			got := svc.Summary(1)
+			if got.Today != want {
+				t.Fatalf("after original deletion: surviving fork usage: got %+v, want %+v", got.Today, want)
+			}
+			if mode == "bad-line" && (len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], filepath.Base(fork))) {
+				t.Fatalf("missing malformed line warning: %v", got.Warnings)
+			}
+			if mode != "restart" && svc.files[unrelated] != unrelatedState {
+				t.Fatal("owner deletion rebuilt an unrelated transcript")
+			}
+			reopen()
+			scan(t, svc)
+			if got := svc.Summary(1).Today; got != want {
+				t.Fatalf("after flushing and reopening: got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestScanSuccessiveForkOwners(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "claude")
+	dir := filepath.Join(home, "projects", "-work")
+	a, b, c := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl"), filepath.Join(dir, "c.jsonl")
+	record := func(id string, in, out int64) string {
+		return claudeRecord(id, fixedNow().Format(time.RFC3339), "/work", "A", in, out, 0, 0)
+	}
+	shared := record("shared", 100, 10)
+	pad := line(map[string]any{"type": "user", "text": strings.Repeat("x", headBytes)})
+	writeFile(t, a, shared)
+	writeFile(t, b, pad+shared+record("b-only", 5, 1))
+	writeFile(t, c, shared+record("shared", 100, 60))
+	svc := newTestService(t, home, filepath.Join(base, "codex"), "")
+	check := func(want Bucket) {
+		t.Helper()
+		scan(t, svc)
+		if got := svc.Summary(1).Today; got != want {
+			t.Fatalf("surviving copies: got %+v, want %+v", got, want)
+		}
+	}
+	initial := Bucket{Input: 105, Output: 11, Requests: 2, Total: 116}
+	check(initial)
+	appendFile(t, b, shared+record("b-only", 5, 1))
+	check(initial)
+	if n := len(svc.files[b].Duplicates); n != 1 {
+		t.Fatalf("repeated copy stored %d times, want 1", n)
+	}
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	// A split line for an earlier message arrives on B just as A vanishes.
+	// The append alone lacks the original input and cannot replace it.
+	appendFile(t, b, record("shared", 0, 40))
+	check(Bucket{Input: 105, Output: 41, Requests: 2, Total: 146})
+	if err := os.Remove(b); err != nil {
+		t.Fatal(err)
+	}
+	check(Bucket{Input: 100, Output: 60, Requests: 1, Total: 160})
+	if err := os.Remove(c); err != nil {
+		t.Fatal(err)
+	}
+	check(Bucket{})
 }
 
 func TestPruneHelpersZeroAllocWhenNothingExpired(t *testing.T) {
@@ -245,8 +360,8 @@ func TestPruneHelpersZeroAllocWhenNothingExpired(t *testing.T) {
 	buckets := []aggregate{{Day: today, Model: "m", CWD: "/w", Input: 10, Requests: 1}}
 	ids := []fileID{{Day: today, Hash: 12345}}
 	errs := []UpstreamError{
-		{At: fixedNow(), Kind: providers.UpstreamQuota, Model: "m", Key: "k1"},
-		{At: fixedNow().Add(-24 * time.Hour), Kind: providers.UpstreamQuota, Model: "m", Key: "k2"},
+		{At: fixedNow(), Kind: providers.UpstreamQuota, Model: "m"},
+		{At: fixedNow().Add(-24 * time.Hour), Kind: providers.UpstreamQuota, Model: "m"},
 	}
 
 	if got, changed := pruneBuckets(buckets, cutoff); changed || len(got) != 1 {
@@ -269,16 +384,122 @@ func TestPruneHelpersZeroAllocWhenNothingExpired(t *testing.T) {
 	}
 
 	// Verify pruning removes expired entries without mutating the input slice.
-	oldErr := UpstreamError{At: fixedNow().AddDate(0, 0, -40), Kind: providers.UpstreamQuota, Key: "expired"}
+	oldErr := UpstreamError{At: fixedNow().AddDate(0, 0, -40), Kind: providers.UpstreamQuota}
 	mixed := []UpstreamError{errs[0], oldErr, errs[1]}
 	mixedOrig := append([]UpstreamError(nil), mixed...)
 	kept, changed := pruneUpstreamErrors(mixed, cutoff, loc)
-	if !changed || len(kept) != 2 || kept[0].Key != "k1" || kept[1].Key != "k2" {
+	if !changed || len(kept) != 2 || kept[0] != errs[0] || kept[1] != errs[1] {
 		t.Fatalf("pruneUpstreamErrors mixed: changed=%v kept=%+v", changed, kept)
 	}
 	for i := range mixedOrig {
 		if mixed[i] != mixedOrig[i] {
 			t.Fatalf("pruneUpstreamErrors mutated input slice at %d: %+v != %+v", i, mixed[i], mixedOrig[i])
 		}
+	}
+}
+
+func TestWarmScanModelOnlyAppendAndIncompleteTail(t *testing.T) {
+	codex := t.TempDir()
+	path := filepath.Join(codex, "sessions", "rollout.jsonl")
+	stamp := fixedNow().Format(time.RFC3339)
+	padding := line(map[string]string{"type": "response_item", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, padding+codexTurn(stamp, "/work", "A"))
+	svc := newTestService(t, t.TempDir(), codex, "")
+	scan(t, svc)
+	last := codexTokens(stamp, 50, 10, 5)
+	appendFile(t, path, codexTurn(stamp, "/work", "B")+strings.TrimSuffix(last, "\n"))
+	scan(t, svc)
+	if err := svc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	st := svc.files[path]
+	if saved := readCacheFile(t, svc.statePath).Files[path]; saved.Model != "B" || saved.Offset != st.Offset || saved.Offset >= st.Size {
+		t.Errorf("model-only append lost its cursor: saved=%+v in-memory=%+v", saved, st)
+	}
+	scan(t, svc)
+	if svc.files[path] != st {
+		t.Error("unchanged partial line re-read")
+	}
+	appendFile(t, path, "\n")
+	scan(t, svc)
+	if got := svc.Summary(1).ByModel; len(got) != 1 || got[0].Name != "B" || got[0].Requests != 1 || got[0].Total != 55 {
+		t.Fatalf("completed tail: %+v", got)
+	}
+}
+
+func TestWarmScanReplacementAfterDiscovery(t *testing.T) {
+	codex := t.TempDir()
+	path := filepath.Join(codex, "sessions", "rollout.jsonl")
+	stamp := fixedNow().Format(time.RFC3339)
+	pad := line(map[string]string{"type": "progress", "data": strings.Repeat("x", headBytes)})
+	writeFile(t, path, pad+codexTokens(stamp, 1, 0, 7))
+	svc := newTestService(t, t.TempDir(), codex, "")
+	defer svc.Close()
+	scan(t, svc)
+	appendFile(t, path, codexTokens(stamp, 1, 0, 3))
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := scanItem{home: svc.opts.Homes[1], path: path, info: info, prev: svc.files[path]}
+	it.action = classify(path, it.prev, info, time.Time{})
+	if it.action != actionAppend {
+		t.Fatal("expected a normal append before replacement")
+	}
+	legacy := *it.prev
+	legacy.Identity = fileIdentity{}
+	if classify(path, &legacy, info, time.Time{}) != actionReset {
+		t.Fatal("resumed from an index without file identity")
+	}
+	// The directory entry changes after classification but before open.
+	writeFile(t, path+".new", pad+codexTokens(stamp, 1, 0, 2)+codexTokens(stamp, 1, 0, 3))
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	got := readItem(t.Context(), it)
+	if got.readErr != nil || !got.reset || len(got.records) != 2 || got.records[0].Output != 2 || got.records[1].Output != 3 {
+		t.Fatalf("used a cursor from another file: %+v", got)
+	}
+	day := dayNumber(fixedNow(), svc.loc)
+	st, _, err := mergeItem(it, got, &scanDedupe{}, day, day, svc.loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Stat(path)
+	if err != nil || classify(path, st, current, time.Time{}) != actionKeep {
+		t.Fatalf("replacement cursor did not retain the opened file identity: %v", err)
+	}
+}
+
+func TestScanRetriesUnreadableSurvivingFork(t *testing.T) {
+	home := t.TempDir()
+	owner := filepath.Join(home, "projects", "-w", "a.jsonl")
+	fork := filepath.Join(home, "projects", "-w", "b.jsonl")
+	stamp := fixedNow().Format(time.RFC3339)
+	shared := claudeRecord("copied", stamp, "/work", "A", 10, 0, 0, 0)
+	writeFile(t, owner, shared)
+	writeFile(t, fork, shared+claudeRecord("unique", stamp, "/work", "A", 20, 0, 0, 0))
+	svc := newTestService(t, home, t.TempDir(), "")
+	scan(t, svc)
+	if err := os.Remove(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fork, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(fork); err == nil {
+		f.Close()
+		t.Skip("user can still read mode 000")
+	}
+	scan(t, svc)
+	if got := svc.Summary(1); len(got.Warnings) != 1 || got.Today.Input != 20 || got.Today.Requests != 1 {
+		t.Errorf("failed fork read lost independent calls: %+v warnings=%v", got.Today, got.Warnings)
+	}
+	if err := os.Chmod(fork, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	if got := svc.Summary(1); len(got.Warnings) != 0 || got.Today.Input != 30 || got.Today.Requests != 2 {
+		t.Fatalf("fork retry: %+v warnings=%v", got.Today, got.Warnings)
 	}
 }

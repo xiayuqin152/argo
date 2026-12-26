@@ -40,8 +40,9 @@ function open(pane) {
   const n = chips.get(pane)?.notice;
   if (!n) return;
   store.set(SEEN, rememberSeen(store.get(SEEN, []) || [], n.id));
-  if (noticeText(n).action === 'commit') bus.emit('commit-review', { repo: n.repo, commit: n.commit });
-  for (const p of allPanes()) paint(p); // the same notice in another pane of this run
+  if (noticeText(n).action === 'commit') bus.emit('commit-review', { hostID: pane.hostID, ws: pane.ws, ctx: pane.ctx, repo: n.repo, commit: n.commit });
+  paint(pane);
+  for (const p of allPanes()) if (p !== pane) paint(p); // the same notice in another pane of this run
 }
 
 paneChips.push((pane) => {

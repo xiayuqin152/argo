@@ -1,7 +1,7 @@
 package procid
 
 import (
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 )
@@ -43,7 +43,7 @@ func mergeCwds(snap *Snapshot, cwds map[int]string, startOf func(int) string, cw
 	if snap.Cwds == nil {
 		snap.Cwds = map[int]string{}
 	}
-	var missing error
+	var unreadable []error
 	for i := range snap.Processes {
 		p := &snap.Processes[i]
 		if startOf(p.PID) != p.Start {
@@ -51,15 +51,14 @@ func mergeCwds(snap *Snapshot, cwds map[int]string, startOf func(int) string, cw
 		}
 		cwd, ok := cwds[p.PID]
 		if !ok {
-			if missing == nil {
-				missing = fmt.Errorf("无法读取进程 %d 的工作目录", p.PID)
-			}
+			unreadable = append(unreadable, &UnreadableProcess{PID: p.PID, Comm: p.Name, Err: errors.New("无法读取工作目录")})
 			continue
 		}
 		snap.Cwds[p.PID] = cwd
 	}
+	missing := errors.Join(unreadable...)
 	if cwdErr != nil {
-		return cwdErr
+		return errors.Join(cwdErr, missing)
 	}
 	return missing
 }

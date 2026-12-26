@@ -4,8 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { contextRoots } from '../../../js/contexts.js';
-import { MarkdownEditModel, applySourceInput } from '../../../js/markdown-edit-model.js';
+import { containingRoot, contextRoots, launchRoot } from '../../../js/contexts.js';
+import { TextEditModel, applySourceInput } from '../../../js/text-edit-model.js';
 
 const sourceRoot = process.env.ARGO_FILE_BROWSER_SOURCE_ROOT || fileURLToPath(new URL('../../../js/', import.meta.url));
 export const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
@@ -29,6 +29,11 @@ class Element {
       node.parentNode = this; this.childNodes.push(node);
     }
   }
+  insertBefore(node, ref) {
+    node.remove();
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, node);
+    node.parentNode = this; node.isConnected = true;
+  }
   replaceChildren(...nodes) {
     for (const old of this.childNodes) {
       if (this.ownerDocument && old.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = this.ownerDocument.body;
@@ -42,8 +47,21 @@ class Element {
     if (k === 'class') this.className = String(v);
   }
   getAttribute(k) { return this.attrs[k] ?? null; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get firstElementChild() { return this.childNodes.find(n => n.nodeType === 1) || null; }
   get classList() {
-    return { add: (...names) => { this.className = [this.className, ...names].filter(Boolean).join(' '); } };
+    const tokens = () => this.className.split(/\s+/).filter(Boolean);
+    return {
+      add: (...names) => { this.className = [...new Set([...tokens(), ...names.filter(Boolean)])].join(' '); },
+      remove: (...names) => { const rm = new Set(names); this.className = tokens().filter(c => !rm.has(c)).join(' '); },
+      contains: (name) => tokens().includes(name),
+      toggle: (name, force) => {
+        const cur = tokens();
+        const on = force === undefined ? !cur.includes(name) : !!force;
+        this.className = (on ? [...new Set([...cur, name])] : cur.filter(c => c !== name)).join(' ');
+        return on;
+      },
+    };
   }
   get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
   contains(node) {
@@ -68,6 +86,7 @@ class Element {
   click() { return this.fire('click'); }
   input(value) { this.value = value; return this.fire('input'); }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  remove() { if (this.parentNode) this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); this.parentNode = null; this.isConnected = false; }
   scrollIntoView(options) { this.scrolledIntoView = true; this.scrollBlock = options?.block; }
   matches(selector) {
     if (selector.includes(',')) return selector.split(',').some(s => this.matches(s.trim()));
@@ -105,7 +124,7 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
   const timers = new Map(), intervals = new Map(), reads = [], opened = [], toasts = [], panes = [], types = new Map();
   const urls = [], revoked = [], recent = [], events = [], menus = [];
   const workspaces = [{ id: 'ws-a', roots: [{ path: '/fixture/repo-a' }] }, { id: 'ws-b', roots: [{ path: '/fixture/repo-b' }] }];
-  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a' }, settings: { rightPanel: 'files' }, workspaces };
+  const app = { wsId: 'ws-a', ui: { ctx: 'root:/fixture/repo-a', contexts: {} }, settings: { rightPanel: 'files' }, workspaces };
   Object.defineProperty(app, 'ws', { get: () => app.workspaces.find(w => w.id === app.wsId) });
   const request = (kind, args) => {
     const d = deferred(), read = { kind, hostID, ...args, ...d };
@@ -119,6 +138,8 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     fileTree: (ws, p, signal) => request('tree', { hostID: id, ws, path: p, signal }),
     fileSearch: (ws, p, q, mode, signal) => request('search', { hostID: id, ws, path: p, q, mode, signal }),
     stat: (ws, p, signal) => request('stat', { hostID: id, ws, path: p, signal }),
+    // Simulate a pre-text endpoint so the real bounded download path runs.
+    sourceContent() { throw Object.assign(new Error('text route unavailable'), { status: 404 }); },
     markdownContent: (ws, p, signal) => request('markdown', { hostID: id, ws, path: p, signal }),
     saveMarkdownContent: (ws, p, text, revision) => request('save', { hostID: id, ws, path: p, text, revision }),
   });
@@ -139,40 +160,46 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     createTreeWalker: root => textWalker(root),
   };
   document.body = new Element('body', document); document.activeElement = document.body;
+  const windowListeners = new Map();
   const context = vm.createContext({
     console, AbortController, AbortSignal, DOMException, URLSearchParams, TextDecoder, Uint8Array, Blob,
-    Node: Element, NodeFilter: { SHOW_TEXT: 4 }, CSS: { escape: String }, document, navigator: { platform: 'Linux' }, window: { addEventListener() {} },
+    Node: Element, NodeFilter: { SHOW_TEXT: 4 }, CSS: { escape: String }, document, navigator: { platform: 'Linux' },
+    window: { addEventListener(t, fn) { if (!windowListeners.has(t)) windowListeners.set(t, []); windowListeners.get(t).push(fn); } },
     setTimeout: (fn, ms) => { const id = ++timerID; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout: id => timers.delete(id),
     setInterval: fn => { const id = ++timerID; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
     requestAnimationFrame(fn) { fn(); },
     getComputedStyle: () => ({ lineHeight: '16' }),
     URL: { createObjectURL: blob => { const url = 'blob:file-test-' + urls.length; urls.push({ url, blob }); return url; }, revokeObjectURL: url => revoked.push(url) },
-    loadMarkdownEditModel: async () => ({ MarkdownEditModel, applySourceInput }),
+    loadTextEditModel: async () => ({ TextEditModel, applySourceInput }),
   });
   const noop = () => {};
   const terminal = {
     registerPaneType: (kind, def) => types.set(kind, def),
     addPane: (leaf, opts) => {
-      opened.push({ hostID, ...leaf, ctx: opts.ctx });
-      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, jump: noop };
+      const openedFile = file => { opened.push({ hostID, ...file, ws: leaf.ws, ctx: opts.ctx }); return file; };
+      const p = realPanes ? types.get(leaf.k).create(leaf, opts.ctx) : { key: `file:${leaf.id}`, open: openedFile };
+      if (realPanes) {
+        const create = p.create;
+        p.create = (file, parent) => create(openedFile(file), parent);
+      }
       panes.push(p); return p;
     },
-    allPanes: () => panes, revealPane: noop, notePaneFocus: noop, closePane: noop,
+    allPanes: () => panes, savePaneLeaf: noop, revealPane: noop, notePaneFocus: noop, closePane: noop,
   };
   const stubs = {
-    'state.js': { app, saveSettings: noop },
+    'state.js': { app, ctxUi: key => app.ui.contexts[key] ||= {}, saveSettings: noop, saveUi: noop },
     'host-client.js': { activeHostID: () => hostID, clientFor },
     'api.js': { apiFor }, 'terminals.js': terminal,
-    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { editor: 'editor' } },
+    'path-menu.js': { openPathMenu: (...args) => menus.push(args), downloadFile: noop }, 'caps.js': { hasCap: () => false, CAP: { source: 'files.source' } },
     'file-api-error.js': { fileApiErrorMessage: e => e.message },
     'pane-close.js': { createPaneCloseButton: () => new Element('button') },
     'images-model.js': { isImage: p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p), fileURL: f => `${f.hostID}|${f.ws}|${f.path}` },
-    'page-key.js': { mediaURL: (u) => u },
+    'page-key.js': { mediaURL: (u) => u, retryImageWithMediaKey: () => {} },
     'html-preview.js': { prepareHTMLPreview: (text, file, roots, options) => request('html-preview', { text, file, roots, ...options }) },
-    'file-markdown.js': { renderFileMarkdown: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
+    'file-markdown.js': { renderFileMarkdown: () => [], extractMarkdownHeadings: () => [], renderFileInlineNodes: () => [] }, 'file-markdown-model.js': { resolveDocPath: () => null },
     'quick-open-model.js': { noteRecentFile: value => recent.push(value) }, 'file-links.js': { openLocalPath: noop },
-    'bridge.js': { openExternal: noop }, 'clipboard.js': { copyText: noop },
+    'bridge.js': { openExternal: noop }, 'link-actions.js': { openSystem: noop }, 'clipboard.js': { copyText: noop },
     'ui.js': { toast: (...a) => toasts.push(a), modal: modal || noop, confirmDialog: confirmDialog || noop },
     'fuzzy.js': { fuzzy: noop }, 'git-op-model.js': { opText: noop },
     'clis.js': { cliIcon: noop }, 'cli-brand-icons.js': { CLI_BRAND_PATHS: {} },
@@ -181,18 +208,19 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     'agentstate.js': { uiStatus: noop, maxAttention: noop, topAgent: noop, freshSince: noop, isUnread: noop, isNeedsYou: noop },
     'skills-model.js': { skillHex: noop },
   };
-  Object.assign(context, ...Object.values(stubs), { contextRoots });
+  Object.assign(context, ...Object.values(stubs), { containingRoot, contextRoots, launchRoot });
   const strip = source => source.replace(/^import .*;\n/gm, '').replace(/^export \{[^}]+\} from .*;\n/gm, '').replace(/^export /gm, '');
   const evaluate = async (name, exports) => {
-    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./markdown-edit-model.js')", 'loadMarkdownEditModel()');
+    const source = (await fs.readFile(path.join(sourceRoot, name), 'utf8')).replace("import('./text-edit-model.js')", 'loadTextEditModel()');
     return vm.runInContext(`(() => { ${strip(source)}; return { ${exports} }; })()`, context, { filename: name });
   };
   // Run the complete real util module: declaration extraction breaks when a
   // helper grows beyond one line or gains dependencies outside the excerpt.
-  Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, icon, asset, ensureStylesheet, morph, memoChildren'));
+  Object.assign(context, await evaluate('util.js', 'h, bus, debounce, basename, fileRootLabels, icon, asset, ensureStylesheet, morph, memoChildren'));
   Object.assign(context, await evaluate('ime.js', 'createImeGuard, bindImeGuard'));
   Object.assign(context, await evaluate('file-read.js', 'readRange, lines'));
-  const view = await evaluate('file-view.js', 'openFileView');
+  Object.assign(context, await evaluate('file-group.js', 'FileGroup'));
+  const view = await evaluate('file-view.js', 'openFileView, fileDrafts');
   Object.assign(context, view);
   const explorer = await evaluate('file-explorer.js', 'initFileExplorer, renderFiles, setRightPanel');
   const bus = context.bus;
@@ -202,6 +230,12 @@ export async function fixture({ realPanes = false, honorSearchAbort = false, mod
     app, reads, opened, toasts, panes, types, urls, revoked, recent, events, menus, root, timers, intervals,
     explorer, view,
     bus, document, hostID: () => hostID,
+    beforeUnload() {
+      let prevented = false;
+      const ev = { preventDefault() { prevented = true; }, returnValue: undefined };
+      for (const fn of windowListeners.get('beforeunload') || []) fn(ev);
+      return prevented;
+    },
     search: root.querySelector('.files-search'), list: root.querySelector('.files-list'), hint: root.querySelector('.files-hint'),
     tick(ms) {
       now += ms;

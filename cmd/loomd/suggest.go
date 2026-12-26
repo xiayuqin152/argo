@@ -173,7 +173,7 @@ var topLevelCommands = []string{
 	"adb", "agent", "app", "autostart", "browser", "channel", "cli", "device", "devices",
 	"digest", "doctor", "hc", "hook", "index", "install", "ledger", "logs", "mac", "pair", "phone",
 	"ptyd", "review", "rg", "rollbacks", "serve", "sessions", "setup", "slot", "state", "status",
-	"statusline", "stop", "tailcat", "task", "terminal", "token", "ui", "uninstall", "upstream", "version", "vscode", "worktree",
+	"statusline", "stop", "tailcat", "task", "terminal", "token", "ui", "uninstall", "update", "upstream", "version", "worktree",
 }
 
 // suggestTopLevelError handles `argo <typo>` where no module matched at all.
@@ -187,5 +187,49 @@ func suggestTopLevelError(typed string) error {
 		msg = fmt.Sprintf("未知命令 %q；运行 argo --help 查看可用命令", typed)
 	}
 	details, _ := json.Marshal(suggestionDetails{Typed: typed, Suggestion: suggestion})
+	return &control.Error{Msg: msg, Code: control.CodeUsage, Details: details}
+}
+
+// suggestSubcommandAliasError handles well-known misspellings whose intended
+// command has a different name, naming both the suggestion and a runnable usage.
+func suggestSubcommandAliasError(groupPath, typed, suggestion, command string) error {
+	bin := cliBinName()
+	use := "argo-cli " + command
+	if bin != "argo-cli" {
+		use += "（或 " + bin + " " + command + "）"
+	}
+	msg := fmt.Sprintf("未知命令 %s %q；你是不是想用 %q？请改用：%s\n用法：%s %s --help", groupPath, typed, suggestion, use, bin, groupPath)
+	details, _ := json.Marshal(suggestionDetails{Group: groupPath, Typed: typed, Suggestion: suggestion})
+	return &control.Error{Msg: msg, Code: control.CodeUsage, Details: details}
+}
+
+// suggestCLILegacyGroupError keeps the compatible "你是不是想用" hint for the
+// plural terminal/host groups and appends the full canonical command.
+func suggestCLILegacyGroupError(typed, canonical string, rest []string) error {
+	args := rest
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		args = append([]string{"list"}, rest...)
+	}
+	command := "argo-cli " + canonical + " " + strings.Join(args, " ")
+	msg := fmt.Sprintf("未知命令组 %q；你是不是想用 %q？\n完整命令：%s\n用法：argo-cli %s --help", typed, canonical, command, canonical)
+	details, _ := json.Marshal(suggestionDetails{Group: "", Typed: typed, Suggestion: canonical})
+	return &control.Error{Msg: msg, Code: control.CodeUsage, Details: details}
+}
+
+// suggestCLIRedundantCLIError catches `argo-cli cli <subcmd>` instead of
+// suggesting an unrelated group such as "api".
+func suggestCLIRedundantCLIError(rest []string) error {
+	example := "argo-cli <命令> [参数]"
+	if len(rest) > 0 {
+		if strings.HasPrefix(rest[0], "-") {
+			// Flags before the subcommand cannot be run at the top level; show
+			// a legal form instead of joining an unparseable argo-cli --flag.
+			example = "argo-cli <命令> [参数]（选项写在子命令之后，例如 argo-cli task list --json）"
+		} else {
+			example = "argo-cli " + strings.Join(rest, " ")
+		}
+	}
+	msg := fmt.Sprintf("\"cli\" 是多余的；请去掉多余的 cli，直接运行：%s\n用法：argo-cli --help", example)
+	details, _ := json.Marshal(suggestionDetails{Group: "", Typed: "cli"})
 	return &control.Error{Msg: msg, Code: control.CodeUsage, Details: details}
 }

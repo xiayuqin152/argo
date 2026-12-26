@@ -677,14 +677,24 @@ final class AppUpdateTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: base) }
         let fm = FileManager.default
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
-        let staging = base.appendingPathComponent(".argo-update-" + UUID().uuidString, isDirectory: true)
+        let stagingName = ".argo-update-" + UUID().uuidString
+        let staging = base.appendingPathComponent(stagingName, isDirectory: true)
+        let backup = base.appendingPathComponent(stagingName + ".backup", isDirectory: true)
+        let file = base.appendingPathComponent(".argo-update-" + UUID().uuidString)
+        let link = base.appendingPathComponent(".argo-update-" + UUID().uuidString)
         let unrelated = base.appendingPathComponent(".keep-me", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         try fm.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try makeBundle(backup, "backup")
+        try Data().write(to: file)
+        try fm.createSymbolicLink(at: link, withDestinationURL: unrelated)
 
         XCTAssertEqual(AppUpdateInstaller.removeResidualStaging(in: base), [])
         XCTAssertFalse(fm.fileExists(atPath: staging.path))
-        XCTAssertTrue(fm.fileExists(atPath: unrelated.path), "only .argo-update-* is residue")
+        XCTAssertEqual(marker(backup), "backup", "the same-prefix backup must survive")
+        XCTAssertTrue(fm.fileExists(atPath: file.path), "a regular file with a staging name must survive")
+        XCTAssertTrue(fm.fileExists(atPath: link.path), "a symlink with a staging name must survive")
+        XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
     }
 
     // MARK: S-5 / S-13
@@ -1327,8 +1337,8 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(presentAlertFn.contains("defer { continuation.resume() }"))
         XCTAssertTrue(presentAlertFn.contains("guard AppDelegate.shared?.isTerminating != true else { return }"))
 
-        let runCheck = try LoomSource.slice(updateCenter, from: "private func runCheck(", to: "// MARK: Publish")
-        XCTAssertTrue(runCheck.contains("guard !Task.isCancelled, shouldPublish else { return }"))
+        let runCheck = try LoomSource.slice(updateCenter, from: "private func runCheck(", to: "// MARK: Install")
+        XCTAssertTrue(runCheck.contains("if Task.isCancelled { return }"))
 
         let staleBranch = try LoomSource.slice(updateCenter, from: "case .stalePackage:", to: "case .signatureRejected:")
         XCTAssertTrue(staleBranch.contains("guard !Task.isCancelled else { return }"))

@@ -70,6 +70,13 @@ const (
 
 var writeTimeout = 10 * time.Second
 
+// pingInterval is how often the connection's writer sends a WebSocket ping
+// on an otherwise idle socket. The regular traffic keeps cross-machine
+// tunnels from classifying a quiet /api/events stream as suspect, and a
+// missing pong reclaims a dead connection. Package variable so tests can
+// shorten it.
+var pingInterval = 20 * time.Second
+
 const (
 	// control bounds the error frames waiting for the writer; a page that
 	// floods bad frames then waits for its own reads instead of growing memory.
@@ -129,7 +136,35 @@ type Sink interface {
 	End(code, msg string)
 }
 
+// SnapshotSender is set up once in Open for a feed with one background
+// sender. The returned function waits for the writer to take the frame,
+// leaving the live queue available even for very large snapshots. Call it
+// only on the sender goroutine (the writer cannot start until Open returns)
+// and cancel ctx on Close.
+func SnapshotSender(ctx context.Context, sink Sink) func([]byte) bool {
+	s, ok := sink.(*sub)
+	if !ok {
+		return sink.Send
+	}
+	s.drained = make(chan struct{}, 1)
+	return func(data []byte) bool {
+		if ctx.Err() != nil || !s.Send(data) {
+			return false
+		}
+		for len(s.q) != 0 {
+			select {
+			case <-s.drained:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // Subscription is what a feed keeps for one page subscription.
+// On successful replacement on the same connection and feed, the mux
+// calls an optional ReplacedBy(Subscription) with the successor before Close.
 type Subscription interface {
 	// Close ends the subscription and releases what it holds. The mux calls
 	// it exactly once, never with its own locks held, and a feed's Close may
@@ -241,7 +276,7 @@ func (m *Mux) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(m.readLimit())
 	ctx, cancel := context.WithCancel(r.Context())
-	c := &conn{m: m, ws: ws, ctx: ctx, cancel: cancel, subs: map[string]*sub{}, wake: make(chan struct{}, 1), ctl: make(chan []byte, control), done: make(chan struct{})}
+	c := &conn{m: m, ws: ws, ctx: ctx, cancel: cancel, subs: map[string]*sub{}, wake: make(chan struct{}, 1), ctl: make(chan []byte, control), done: make(chan struct{}), pingDone: make(chan struct{})}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -253,6 +288,7 @@ func (m *Mux) serve(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	c.stopClose = context.AfterFunc(ctx, func() { ws.CloseNow() })
 	go c.writeLoop()
+	go c.pingLoop()
 	c.readLoop()
 	c.shutdown()
 }
@@ -266,25 +302,27 @@ type conn struct {
 	wake       chan struct{} // capacity 1: something is queued
 	ctl        chan []byte   // error frames, written before feed messages
 	done       chan struct{} // closed when the writer has returned
+	pingDone   chan struct{} // closed when the ping loop has returned
 	writeTimer *time.Timer   // owned exclusively by writeLoop
 	writeArmed *atomic.Bool  // paired 1:1 with writeTimer; owned by writeLoop
 
 	mu      sync.Mutex
 	closed  bool
-	subs    map[string]*sub       // by feed name
+	subs    map[string]*sub        // by feed name
 	list    atomic.Pointer[[]*sub] // copy-on-write snapshot of subs for lock-free writeLoop rounds
 	closeWG sync.WaitGroup
 }
 
 // sub is one subscription and its Sink.
 type sub struct {
-	c      *conn
-	src    string
-	ws     string
-	id     uint64 // the page's sub
-	prefix []byte // {"src":…,"ws":…,"sub":…,"data":
-	q      chan []byte
-	inner  Subscription
+	c       *conn
+	src     string
+	ws      string
+	id      uint64 // the page's sub
+	prefix  []byte // {"src":…,"ws":…,"sub":…,"data":
+	q       chan []byte
+	drained chan struct{} // optional wake-up for the snapshot sender
+	inner   Subscription
 
 	dead atomic.Bool               // replaced, unsubscribed or ended: write nothing more
 	end  atomic.Pointer[endReason] // End was called; the writer finishes the subscription
@@ -303,6 +341,21 @@ func (s *sub) Send(data []byte) bool {
 	default:
 		s.End(CodeOverflow, "页面没有及时读取，请重新订阅")
 		return false
+	}
+}
+
+func (s *sub) next() ([]byte, bool) {
+	select {
+	case data := <-s.q:
+		if s.drained != nil && len(s.q) == 0 {
+			select {
+			case s.drained <- struct{}{}:
+			default:
+			}
+		}
+		return data, true
+	default:
+		return nil, false
 	}
 }
 
@@ -422,6 +475,9 @@ func (c *conn) subscribe(src, ws string, id uint64, fd feed, raw []byte) {
 	}
 	c.mu.Unlock()
 	if old != nil && !old.dead.Swap(true) {
+		if prev, ok := old.inner.(interface{ ReplacedBy(Subscription) }); ok && err == nil && old.end.Load() == nil {
+			prev.ReplacedBy(inner)
+		}
 		old.inner.Close()
 	}
 	if err != nil {
@@ -498,12 +554,9 @@ func (c *conn) failFrame(src, ws string, sub, id uint64, code, msg string) {
 	}
 }
 
-func (c *conn) write(b []byte) bool {
-	select {
-	case <-c.ctx.Done():
-		return false
-	default:
-	}
+// armWriteTimer arms the per-connection write watchdog. Only writeLoop calls
+// it, so writeTimer and writeArmed need no lock.
+func (c *conn) armWriteTimer() {
 	if c.writeTimer == nil {
 		armed := new(atomic.Bool)
 		armed.Store(true)
@@ -517,7 +570,9 @@ func (c *conn) write(b []byte) bool {
 		c.writeArmed.Store(true)
 		c.writeTimer.Reset(writeTimeout)
 	}
-	err := c.ws.Write(context.Background(), websocket.MessageText, b)
+}
+
+func (c *conn) disarmWriteTimer() {
 	c.writeArmed.Store(false)
 	if !c.writeTimer.Stop() {
 		// The timer already fired (or its callback is running); discard both
@@ -525,11 +580,50 @@ func (c *conn) write(b []byte) bool {
 		c.writeTimer = nil
 		c.writeArmed = nil
 	}
+}
+
+func (c *conn) write(b []byte) bool {
+	select {
+	case <-c.ctx.Done():
+		return false
+	default:
+	}
+	c.armWriteTimer()
+	err := c.ws.Write(context.Background(), websocket.MessageText, b)
+	c.disarmWriteTimer()
 	if err != nil {
 		c.cancel() // a stalled page is gone for every feed
 		return false
 	}
 	return true
+}
+
+// pingLoop sends periodic WebSocket ping frames in its own goroutine so waiting
+// for a peer's pong over a high-RTT tunnel never stalls writeLoop message
+// delivery. coder/websocket serializes control-frame writes internally via
+// writeFrameMu while waiting for the pong outside the frame lock.
+func (c *conn) pingLoop() {
+	defer close(c.pingDone)
+	d := pingInterval
+	if d <= 0 {
+		return
+	}
+	ticker := time.NewTicker(d)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
+			err := c.ws.Ping(pctx)
+			cancel()
+			if err != nil {
+				c.cancel()
+				return
+			}
+		}
+	}
 }
 
 func assembleFrame(buf, prefix, data []byte) (retained, frame []byte) {
@@ -593,8 +687,7 @@ func (c *conn) writeLoop() {
 					progress = true
 					continue
 				}
-				select {
-				case data := <-s.q:
+				if data, ok := s.next(); ok {
 					if s.dead.Load() {
 						continue
 					}
@@ -604,7 +697,6 @@ func (c *conn) writeLoop() {
 						return
 					}
 					progress = true
-				default:
 				}
 			}
 		}
@@ -648,6 +740,7 @@ func (c *conn) shutdown() {
 	c.cancel()
 	c.ws.CloseNow()
 	<-c.done
+	<-c.pingDone
 	c.mu.Lock()
 	c.closed = true
 	subs := make([]*sub, 0, len(c.subs))

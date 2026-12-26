@@ -129,7 +129,29 @@ func Install(ctx context.Context, client *http.Client) (string, error) {
 	return install(ctx, client, artifact, requirements)
 }
 
+// InstallLocked installs using a per-tool lock already acquired by the caller
+// (e.g. handleDeviceToolsUpdate after TryAcquireLock).
+func InstallLocked(ctx context.Context, client *http.Client, toolLock *devicetools.ToolLock) (string, error) {
+	if toolLock == nil || toolLock.ID() != ID {
+		return "", fmt.Errorf("未持有设备工具 %s 的安装锁", ID)
+	}
+	artifact, err := RuntimeFor(devicetools.CurrentPlatform())
+	if err != nil {
+		return "", err
+	}
+	return installLocked(ctx, client, artifact, requirements)
+}
+
 func install(ctx context.Context, client *http.Client, artifact devicetools.Artifact, lock string) (string, error) {
+	toolLock, err := devicetools.AcquireLock(ctx, ID)
+	if err != nil {
+		return "", err
+	}
+	defer toolLock.Release()
+	return installLocked(ctx, client, artifact, lock)
+}
+
+func installLocked(ctx context.Context, client *http.Client, artifact devicetools.Artifact, lock string) (string, error) {
 	dir, err := devicetools.DataDir()
 	if err != nil {
 		return "", err

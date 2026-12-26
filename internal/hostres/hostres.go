@@ -1,8 +1,8 @@
 // Package hostres reports the dev machine's resources (docs/api.md v1.26
-// item 6, U164/D71): load average, CPU, memory, disk and the RSS of loomd,
-// ptyd and VS Code for the status bar item, and the machine monitor's
-// minute history (metrics.go). Linux reads /proc, /sys and statfs; Darwin
-// reads native sysctls and process info without starting an external command.
+// item 6, U164/D71). The status bar shows load average, CPU, memory, disk
+// and the RSS of loomd and ptyd. The machine monitor shows minute history
+// (metrics.go). Linux reads /proc, /sys and statfs. Darwin reads native
+// sysctls and process info without starting an external command.
 //
 // GET /api/host/resources and GET /api/host/metrics are plain
 // request/response endpoints. The web page fetches resources only while it is
@@ -25,16 +25,19 @@ import (
 	"loom/internal/binname"
 )
 
+// defaultCgroupRoot is the Linux cgroup mount root; Darwin ignores it.
+const defaultCgroupRoot = "/sys/fs/cgroup"
+
 // Options configure a Module. Zero values select platform defaults.
 type Options struct {
 	Proc     string // Linux procfs root; ignored on Darwin
+	Cgroup   string // Linux cgroup mount root; ignored on Darwin
 	DiskPath string // the one disk looked at when DiskUses is nil; / when empty
 	// DiskUses lists the paths Argo writes to (FT47-01: state dir, temp dir,
 	// project roots); each request stats them. nil: DiskPath only.
 	DiskUses func() []DiskUse
 	LoomdPID int               // loomd's own pid; os.Getpid() when zero
 	PTYD     func() int        // ptyd's pid, 0 when it is not running; may be nil
-	VSCode   func() int        // VS Code supervisor pid, 0 when not running; may be nil
 	Index    func() IndexStats // code index counters; nil omits the index object
 	Now      func() time.Time  // test hook
 	CPUs     func() int        // usable CPUs; nil selects runtime.NumCPU
@@ -92,10 +95,7 @@ type Disk struct {
 	Low            bool     `json:"low,omitempty"`
 }
 
-// Process is one Loom process. RSSBytes is the resident set of the process
-// itself for loomd and ptyd, and of the whole process tree for VS Code (its
-// server, extension host and helpers), which is what a user means by "VS
-// Code's memory". ProcessCount is the number of processes summed.
+// Process reports the resident set of loomd or ptyd itself.
 type Process struct {
 	Name         string `json:"name"`
 	PID          int    `json:"pid,omitempty"`
@@ -192,20 +192,21 @@ type Snapshot struct {
 type Module struct {
 	o Options
 
-	mu         sync.Mutex
-	history    *ring
-	minuteBase *counters    // the previous minute point's counters
-	recent     [2]*counters // the last two readings of any kind, newest last
-	current    *Point       // the last current reading, reused for currentReuse
-	stop, done chan struct{}
-	flushed    time.Time // newest point already in the store
-	ticks      int       // minute points since the last flush
-	topMu      sync.Mutex
-	topPrev    map[procKey]uint64 // FT25-03: the previous minute's process ticks
-	topPrevAt  time.Time
-	procMu     sync.Mutex
-	procPrev   map[procKey]uint64 // the previous /api/host/processes scan's CPU ticks
-	procPrevAt time.Time
+	mu            sync.Mutex
+	history       *ring
+	minuteBase    *counters    // the previous minute point's counters
+	recent        [2]*counters // the last two readings of any kind, newest last
+	current       *Point       // the last current reading, reused for currentReuse
+	stop, done    chan struct{}
+	flushed       time.Time // newest point already in the store
+	ticks         int       // minute points since the last flush
+	topMu         sync.Mutex
+	topPrev       map[procKey]uint64 // FT25-03: the previous minute's process ticks
+	topPrevAt     time.Time
+	procMu        sync.Mutex
+	procPrev      map[procKey]uint64 // the previous /api/host/processes scan's CPU ticks
+	procPrevAt    time.Time
+	procPrevTimes map[procKey]time.Time // when each procPrev baseline entry was sampled
 }
 
 // New returns a module. It reads nothing until a request arrives or Start
@@ -213,6 +214,9 @@ type Module struct {
 func New(o Options) *Module {
 	if o.Proc == "" {
 		o.Proc = "/proc"
+	}
+	if o.Cgroup == "" {
+		o.Cgroup = defaultCgroupRoot
 	}
 	if o.DiskPath == "" {
 		o.DiskPath = "/"
@@ -285,7 +289,7 @@ func (m *Module) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	mem, err := readMemory(m.o.Proc)
+	mem, err := m.memory()
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -300,20 +304,24 @@ func (m *Module) Snapshot() (Snapshot, error) {
 	if cur.CPU != nil {
 		s.CPU = &CPU{Percent: *cur.CPU, IOWait: cur.IOWait, SpanSec: cur.SpanSec}
 	}
-	for _, spec := range []struct {
-		name string
-		pid  int
-		tree bool
-	}{
-		{binname.Name, m.o.LoomdPID, false},
-		{"ptyd", pidOf(m.o.PTYD), false},
-		{"vscode", pidOf(m.o.VSCode), true},
-	} {
-		p, err := m.readProcess(spec.name, spec.pid, spec.tree)
-		if err != nil {
-			return Snapshot{}, fmt.Errorf("读取 %s 进程资源失败：%w", spec.name, err)
+	s.Processes = []Process{
+		{Name: binname.Name, PID: m.o.LoomdPID},
+		{Name: "ptyd", PID: pidOf(m.o.PTYD)},
+	}
+	for i := range s.Processes {
+		p := &s.Processes[i]
+		if p.PID <= 0 {
+			continue
 		}
-		s.Processes = append(s.Processes, p)
+		p.RSSBytes, p.Running, err = readProcessRSS(m.o.Proc, p.PID)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("读取 %s 进程资源失败：%w", p.Name, err)
+		}
+		if p.Running {
+			p.ProcessCount = 1
+		} else {
+			p.PID = 0
+		}
 	}
 	if m.o.Index != nil {
 		st := m.o.Index()
@@ -334,26 +342,6 @@ func pidOf(f func() int) int {
 		return 0
 	}
 	return f()
-}
-
-// readProcess reports one process, or the tree below it when tree is set.
-func (m *Module) readProcess(name string, pid int, tree bool) (Process, error) {
-	p := Process{Name: name, PID: pid}
-	if pid <= 0 {
-		return p, nil
-	}
-	rss, count, running, err := readProcessTree(m.o.Proc, pid, tree)
-	if err != nil {
-		// A process that exited is reported as not running by readProcessTree.
-		// Any other error, including permission/visibility failures, is
-		// surfaced instead of being disguised as a stopped process with 0 B.
-		return p, err
-	}
-	p.RSSBytes, p.ProcessCount, p.Running = rss, count, running
-	if !running {
-		p.PID = 0
-	}
-	return p, nil
 }
 
 // disks reads every disk Argo writes to; an error only when none could be

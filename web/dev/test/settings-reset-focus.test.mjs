@@ -13,8 +13,8 @@ function installSelectors() {
     if (selector === 'small') return nodes.filter((n) => n.tagName === 'SMALL');
     if (selector === '[data-key]') return nodes.filter((n) => n.dataset.key);
     if (selector === '[data-key]:not(.set-reset)') return nodes.filter((n) => n.dataset.key && !n.classList.contains('set-reset'));
-    if (selector === '.set-changed, .set-reset, .set-reset-slot, .set-read-err') {
-      return nodes.filter((n) => ['set-changed', 'set-reset', 'set-reset-slot', 'set-read-err'].some((key) => n.classList.contains(key)));
+    if (selector === '.set-changed, .set-reset, .set-read-err') {
+      return nodes.filter((n) => ['set-changed', 'set-reset',  'set-read-err'].some((key) => n.classList.contains(key)));
     }
     return queries.call(this, selector);
   };

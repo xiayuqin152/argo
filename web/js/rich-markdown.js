@@ -1,36 +1,31 @@
-import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode, katex } from '../vendor/rich-markdown/rich-markdown.mjs';
+import { EditorState, EditorView, TextSelection, Plugin, Decoration, DecorationSet, history, undo, redo, keymap, baseKeymap, setBlockType, toggleMark, wrapInList, splitListItem, liftListItem, sinkListItem, tableEditing, addRowAfter, deleteRow, addColumnAfter, deleteColumn, deleteTable, goToNextCell, exitCode } from '../vendor/rich-markdown/rich-markdown.mjs';
+import { katex } from '../vendor/rich-markdown/katex.mjs';
 import { parseRichMarkdown, richSchema as schema, safeDestination } from './rich-markdown-model.js';
-import { h } from './util.js';
-import { promptDialog, toast } from './ui.js';
-import { clientFor, pageHostID } from './host-client.js';
-import { ensureMediaKey, mediaURL, retryImageWithMediaKey } from './page-key.js';
+import { asset, bus, ensureStylesheet, h } from './util.js';
+import { promptDialog, toast, registerDialog, menuOpen } from './ui.js';
+import { mediaURL, retryImageWithMediaKey } from './page-key.js';
+import { renderMermaidSVG, mountNamespacedMermaidSVG } from './chat-mermaid.js';
+import { buildKaTeXDOM, parseAndSanitizeKaTeXHTML, sanitizeMathSource, MAX_MATH_TEX_LENGTH, getKaTeXRenderOptions } from './chat-math-model.js';
 
-let mermaidPromise, renderQueue = Promise.resolve(), diagramID = 0;
-function mermaidLibrary() {
-  if (!mermaidPromise) {
-    const load = (async () => {
-      await ensureMediaKey();
-      return await new Promise((resolve, reject) => {
-        const libraryURL = mediaURL(clientFor(pageHostID()).path('/api/files/mermaid.js'));
-        const script = h('script', {
-          src: libraryURL,
-          onload: () => globalThis.mermaid ? resolve(globalThis.mermaid) : (script.remove(), reject(new Error('Mermaid 发行包加载失败'))),
-          onerror: () => { script.remove(); reject(new Error('Mermaid 发行包加载失败')); },
-        });
-        document.head.append(script);
-      });
-    })().catch((err) => {
-      if (mermaidPromise === load) mermaidPromise = null;
-      throw err;
-    });
-    mermaidPromise = load;
-  }
-  return mermaidPromise;
-}
 const darkTheme = () => getComputedStyle(document.documentElement).colorScheme.includes('dark');
 function mathPreview(el, text, displayMode) {
-  // KaTeX only emits MathML; trust is disabled, no document HTML is accepted.
-  el.innerHTML = katex.renderToString(text, { output: 'mathml', displayMode, throwOnError: false, trust: false, strict: 'error' });
+  const clean = sanitizeMathSource(text);
+  if (!clean.trim()) { el.replaceChildren(); return; }
+  if (typeof MAX_MATH_TEX_LENGTH === 'number' && clean.length > MAX_MATH_TEX_LENGTH) {
+    el.textContent = clean.slice(0, MAX_MATH_TEX_LENGTH);
+    return;
+  }
+  ensureStylesheet('katex', asset('/vendor/rich-markdown/katex.css'));
+  try {
+    const opts = typeof getKaTeXRenderOptions === 'function'
+      ? getKaTeXRenderOptions(!!displayMode)
+      : { output: 'html', displayMode: !!displayMode, throwOnError: true, trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 100 };
+    const markup = katex.renderToString(clean, opts);
+    const tree = parseAndSanitizeKaTeXHTML(markup);
+    const node = tree && buildKaTeXDOM(tree);
+    if (node) { el.replaceChildren(node); return; }
+  } catch { /* fall through to safe text fallback */ }
+  el.textContent = clean;
 }
 
 function codeView(initial) {
@@ -47,15 +42,16 @@ function codeView(initial) {
     clearTimeout(timer); const current = ++generation, text = node.textContent;
     if (math) mathPreview(preview, text, true);
     if (mermaid) timer = setTimeout(() => {
-      renderQueue = renderQueue.catch(() => {}).then(async () => {
-        if (destroyed || current !== generation) return;
-        try {
-          const library = await mermaidLibrary();
-          library.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: darkTheme() ? 'dark' : 'default',
-            secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges'] });
-          const { svg } = await library.render(`argo-markdown-${++diagramID}`, text);
-          if (!destroyed && current === generation) { preview.innerHTML = svg; preview.dataset.rendered = 'true'; }
-        } catch (e) { if (!destroyed && current === generation) { preview.textContent = `Mermaid 渲染失败：${e.message}`; delete preview.dataset.rendered; } }
+      void renderMermaidSVG(text, darkTheme() ? 'dark' : 'default').then((svg) => {
+        if (!destroyed && current === generation) {
+          if (!mountNamespacedMermaidSVG(preview, svg)) throw new Error('图表 SVG 校验未通过');
+          preview.dataset.rendered = 'true';
+        }
+      }).catch((e) => {
+        if (!destroyed && current === generation) {
+          preview.textContent = `Mermaid 渲染失败：${e?.message || e}`;
+          delete preview.dataset.rendered;
+        }
       });
     }, 200);
   };
@@ -75,7 +71,11 @@ export class RichMarkdownEditor {
     this.el = h('div.rich-markdown-editor');
     this.toolbar = h('div.rmd-toolbar', { role: 'toolbar', 'aria-label': 'Markdown 编辑工具栏' });
     this.mount = h('div.rmd-mount'); this.el.append(this.toolbar, this.mount);
-    const run = (fn) => { if (this.isDead()) return; fn(); if (!this.isDead()) this.view.focus(); };
+    const run = (fn) => {
+      if (this.isDead()) return;
+      const res = fn();
+      if (!this.isDead() && typeof res?.then !== 'function') this.view.focus();
+    };
     this.commands = [
       ...[1, 2, 3].map((level) => ({ id: 'h' + level, label: '标题 ' + level, short: 'H' + level, run: () => this.command(setBlockType(schema.nodes.heading, { level })) })),
       { id: 'paragraph', label: '正文', short: '正文', run: () => this.command(setBlockType(schema.nodes.paragraph)) },
@@ -131,6 +131,7 @@ export class RichMarkdownEditor {
         this.view.updateState(this.view.state.apply(tr));
         if (tr.docChanged) this.onChange(this.model.serialize(this.view.state.doc));
         if (this.slash && !this.isDead()) this.slashMenu();
+        else if (this.menu && !this.slash && !this.isDead()) this.closeMenu();
       },
       handleKeyDown: (_view, e) => this.menuKey(e),
       handleClickOn: (_v, _pos, node, _nodePos, e) => {
@@ -157,10 +158,21 @@ export class RichMarkdownEditor {
         },
       },
     });
-    this.outside = (e) => { if (this.menu && !this.menu.contains(e.target) && !this.view.dom.contains(e.target)) this.closeMenu(); };
+    this.outside = (e) => {
+      if ((this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen())) return;
+      if (this.menu && !this.menu.contains(e.target) && (!this.slash || !this.view.dom.contains(e.target))) this.closeMenu();
+    };
     document.addEventListener('pointerdown', this.outside);
+    this.offHost = typeof bus?.on === 'function' ? bus.on('host', () => this.closeMenu()) : null;
+    this.offWorkspace = typeof bus?.on === 'function' ? bus.on('workspace', () => this.closeMenu()) : null;
+    this.onWindowBlur = () => this.closeMenu();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('blur', this.onWindowBlur);
+    let lastDark = darkTheme();
     this.themeObserver = new MutationObserver(() => {
       if (this.isDead()) return;
+      const nextDark = darkTheme();
+      if (nextDark === lastDark) return;
+      lastDark = nextDark;
       // Rebuild node previews for a theme change without changing the document.
       this.view.setProps({ nodeViews: { ...this.view.props.nodeViews, code_block: (n) => codeView(n) } });
     });
@@ -209,12 +221,12 @@ export class RichMarkdownEditor {
   async inlineMath() {
     const value = await promptDialog('行内数学', { value: 'x^2', code: true });
     if (this.isDead()) return;
-    if (value) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('inline_math', { value }))); this.view.focus(); }
+    if (value) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('inline_math', { value }), false)); this.view.focus(); }
   }
   async image() {
     const src = await promptDialog('图片路径或 URL', { placeholder: 'images/diagram.png', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的图片 URL' });
     if (this.isDead()) return;
-    if (src) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('image', { src, alt: src.split('/').at(-1) }))); this.view.focus(); }
+    if (src) { this.view.dispatch(this.view.state.tr.replaceSelectionWith(schema.node('image', { src, alt: src.split('/').at(-1) }), false)); this.view.focus(); }
   }
   async link() {
     const href = await promptDialog('链接地址', { placeholder: 'docs/guide.md 或 https://…', validate: (v) => safeDestination(v) ? '' : '请输入相对路径或安全的链接 URL' });
@@ -237,12 +249,52 @@ export class RichMarkdownEditor {
     this.openMenu(commands, rect, true);
   }
   openMenu(commands, rect, slash) {
+    if (this.isDead()) return;
     this.menu?.remove(); if (!slash) this.slash = null;
     this.menuCommands = commands; this.menuIndex = 0;
     this.menu = h('div.rmd-menu', { role: 'menu', 'aria-label': slash ? '插入 Markdown 块' : '表格行列操作', 'data-native-overlay': true, onkeydown: (e) => this.menuKey(e) });
     for (const [i, cmd] of commands.entries()) this.menu.append(h('button', { type: 'button', role: 'menuitem', tabindex: '-1', onmousedown: (e) => e.preventDefault(), onmouseenter: () => { this.menuIndex = i; this.highlightMenu(); }, onclick: () => this.pickMenu() }, cmd.label));
     if (!commands.length) this.menu.append(h('span', '没有匹配的块'));
-    document.body.append(this.menu);
+    (document.getElementById('overlays') || document.body).append(this.menu);
+    if (!this.menuDialog && typeof registerDialog === 'function') {
+      this.menuDialog = registerDialog({
+        close: () => this.closeMenu(),
+        onShortcut: (id) => {
+          if (id === 'closeTab') {
+            const restore = !!this.menu?.contains?.(document.activeElement) || !this.slash;
+            this.closeMenu();
+            if (restore && !this.isDead()) this.view.focus();
+          }
+        },
+      });
+    }
+    if (!this.onMenuKeyDown && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onMenuKeyDown = (e) => {
+        if (!this.menu || this.isDead() || (this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || e?.defaultPrevented) return;
+        const imeOwned = typeof isImeOwned === 'function' ? isImeOwned(e) : (e?.isComposing === true || e?.keyCode === 229);
+        if (imeOwned) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeMenu();
+          if (!this.isDead()) this.view.focus();
+          return;
+        }
+        if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (this.slash) {
+            this.closeMenu();
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (this.menuCommands.length) {
+            this.menuIndex = (this.menuIndex + (e.shiftKey ? -1 : 1) + this.menuCommands.length) % this.menuCommands.length;
+            this.highlightMenu();
+          }
+        }
+      };
+      document.addEventListener('keydown', this.onMenuKeyDown, true);
+    }
     this.menu.style.left = Math.max(8, Math.min(rect.left, innerWidth - 240)) + 'px';
     this.menu.style.top = Math.max(8, Math.min(rect.bottom + 4, innerHeight - this.menu.offsetHeight - 8)) + 'px';
     this.highlightMenu();
@@ -258,10 +310,11 @@ export class RichMarkdownEditor {
     this.closeMenu();
     if (!command || this.isDead()) return;
     if (slash) this.view.dispatch(this.view.state.tr.delete(slash.from, slash.to));
-    command.run(); if (!this.isDead()) this.view.focus();
+    const res = command.run();
+    if (!this.isDead() && typeof res?.then !== 'function') this.view.focus();
   }
   menuKey(e) {
-    if (!this.menu) return false;
+    if (!this.menu || (this.menuDialog && !this.menuDialog.isTop()) || (typeof menuOpen === 'function' && menuOpen()) || e?.isComposing || e?.keyCode === 229) return false;
     if (e.key === 'Escape') { this.closeMenu(); if (!this.isDead()) this.view.focus(); }
     else if (e.key === 'Enter') this.pickMenu();
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -269,13 +322,15 @@ export class RichMarkdownEditor {
     } else return false;
     e.preventDefault(); e.stopPropagation(); return true;
   }
-  closeMenu() { this.menu?.remove(); this.menu = null; this.slash = null; }
+  closeMenu() { clearTimeout(this.slashTimer); this.slashTimer = 0; const kd = this.onMenuKeyDown; this.onMenuKeyDown = null; if (kd && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', kd, true); const d = this.menuDialog; this.menuDialog = null; d?.remove(); this.menu?.remove(); this.menu = null; this.slash = null; }
   highlight(query) { if (this.isDead()) return; this.query = query; this.view.updateState(this.view.state); }
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
     clearTimeout(this.slashTimer); this.slashTimer = 0;
-    this.closeMenu(); this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy();
+    this.closeMenu(); this.offHost?.(); this.offWorkspace?.();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this.onWindowBlur) window.removeEventListener('blur', this.onWindowBlur);
+    this.themeObserver.disconnect(); document.removeEventListener('pointerdown', this.outside); this.view.destroy();
   }
   focus() { if (!this.isDead()) this.view.focus(); }
 }

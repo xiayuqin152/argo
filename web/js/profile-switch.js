@@ -1,16 +1,13 @@
-// 「切换默认 CLI」: one short status-bar entry for the CLIs new Agents start
-// on; its tooltip names the current default per engine that has two or more
-// to choose from. Its menu, opened above the item like the other status-bar
-// menus, switches it by hand and then lists
+// 「切换默认 CLI」 lives in the new Agent menu and command palette. It lists
 // the running Agents still on another CLI of that engine. The user ticks
 // the ones to restart in place on the new CLI (same session, same tab
 // place: restart.js); the rest are not touched. A ticked Agent that is
 // mid-turn or waiting is asked about once more before it is restarted.
 // Nothing switches or restarts on its own. No dialog: one menu, redrawn in
 // place for the three steps (pick, tick, confirm). Rules: profile-switch-model.js.
-import { h, icon, cliLabel, cliLogo } from './util.js';
+import { bus, cliLabel, cliLogo } from './util.js';
 import { app } from './state.js';
-import { api } from './api.js';
+import { apiFor } from './api.js';
 import { activeHostID } from './host-client.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { recentCLIs, useCLI } from './terminals.js';
@@ -19,7 +16,7 @@ import { restartOnProfile } from './restart.js';
 import { cardOf } from './interrupt.js';
 import { register } from './commands.js';
 import {
-  switchGroups, runningCounts, barState, pickRows, switchRows, plan,
+  switchGroups, runningCounts, pickRows, switchRows, plan,
   affectedHeader, AFFECTED_TITLE, actionLabel, confirmHeader, CONFIRM_TITLE, confirmLabel,
 } from './profile-switch-model.js';
 
@@ -27,37 +24,14 @@ const groups = () => switchGroups(cachedProfiles(), recentCLIs());
 const allCards = () => [...app.agentsByWs.values()].flat();
 const wsName = (id) => app.workspaces.find((w) => w.id === id)?.name || '';
 
-// The catalog is read once per host for the item; every later change of it
-// (the ＋ menu's refresh, 添加 CLI) reaches the bar through the 'profiles' event.
-let asked = '';
-function ensureCatalog() {
-  const host = activeHostID();
-  if (asked === host) return;
-  asked = host;
-  refreshProfiles(host).catch(() => {});
-}
-
-const ITEM = 'button.sb-item.profile-switch'; // h()'s form and the DOM selector at once
-
-// profileSwitchItem is the status-bar button; null while no engine has two
-// CLIs to choose from (or the catalog is not read yet).
-export function profileSwitchItem() {
-  ensureCatalog();
-  const state = barState(groups(), cliLabel);
-  if (!state) return null;
-  return h(ITEM, {
-    type: 'button', dataset: { key: 'profile-switch' }, title: state.title, 'aria-label': '新建 Agent 的默认 CLI，点击管理', 'aria-haspopup': 'menu',
-    onclick: (e) => openSwitchMenu(e.currentTarget),
-  }, icon('agents'), '新建默认');
-}
-
 // The one open menu: mode 'pick' (the CLIs; `reading` while loomd is asked who
 // is still on the old one), 'affected' (tick Agents) or 'confirm' (busy ones).
 let view = null;
 
 // A menu row closes the menu before it runs (unless it keeps it), and closing
 // forgets `view`: every handler works on the `state` it was drawn from.
-const live = (state) => view === state && state.el.isConnected;
+const live = (state) => view === state && state.el.isConnected && state.host === activeHostID();
+bus.on('host', () => { if (view?.el.isConnected && view.host !== activeHostID()) closeMenu('host'); });
 
 function items(state) {
   if (state.mode === 'pick') {
@@ -97,39 +71,34 @@ function items(state) {
   ];
 }
 
-// The menu grows upwards from the status bar: keep its bottom edge at the item.
-// The bar rebuilds its buttons on every event (switching the default changes
-// the item's text), so the item is found again when the one clicked is gone.
-function place(state) {
-  if (!state.anchor.isConnected) state.anchor = document.querySelector(ITEM) || state.anchor;
-  if (!state.anchor.isConnected) return;
-  const r = state.anchor.getBoundingClientRect();
-  // Near the right edge the menu is squeezed to the room left of it and widens once it moves
-  // left: measure it where there is room, so the clamp below sees its real width.
-  state.el.style.left = '4px';
-  const box = state.el.getBoundingClientRect();
-  state.el.style.left = Math.max(4, Math.min(r.left, innerWidth - box.width - 6)) + 'px';
-  state.el.style.top = Math.max(4, r.top - 8 - box.height) + 'px';
-}
-
 function redraw(state) {
-  if (!live(state)) return;
-  state.el._setItems(items(state));
-  place(state);
+  if (live(state)) state.el._setItems(items(state));
 }
 
-export function openSwitchMenu(anchor) {
-  if (!anchor?.isConnected) return false;
-  const r = anchor.getBoundingClientRect();
-  const state = { mode: 'pick', anchor, reading: false, rows: [], cards: new Map(), picked: new Set(), target: '' };
-  view = state;
-  const el = contextMenu(r.left, 0, [], { label: '默认 CLI', anchor });
+async function openSwitchMenu() {
+  const host = activeHostID();
+  const anchor = document.querySelector('.tab-new');
+  if (cachedProfiles(host) === null) {
+    try { await refreshProfiles(host); }
+    catch (e) {
+      if (host === activeHostID()) toastError('读取 CLI 列表失败：', e);
+      return;
+    }
+  }
+  if (host !== activeHostID()) return;
+  if (!groups().length) {
+    closeMenu('action');
+    toast('同一引擎至少需要两个可用的 CLI 才能切换');
+    return;
+  }
+  const r = anchor?.getBoundingClientRect();
+  const state = { host, mode: 'pick', reading: false, rows: [], picked: new Set() };
+  const el = contextMenu(r?.left ?? innerWidth / 2, r?.bottom + 4 || 40, items(state), { label: '默认 CLI', anchor });
   state.el = el;
+  view = state;
   const restore = el._restore;
   el._restore = (reason) => { if (view === state) view = null; restore(reason); };
-  redraw(state);
-  (el.querySelector('[aria-checked="true"]') || el.querySelector('[role^="menuitem"]:not([aria-disabled])'))?.focus();
-  return true;
+  el.querySelector('[aria-checked="true"]')?.focus();
 }
 
 // choose makes `name` the default (it may be it already: then only the list
@@ -137,22 +106,25 @@ export function openSwitchMenu(anchor) {
 // engine.
 async function choose(state, name) {
   const g = groups().find((x) => x.options.some((p) => p.name === name));
-  if (!g || state.reading) return;
+  if (!live(state) || !g || state.reading) return;
   if (g.current.name !== name) useCLI(name);
   state.target = name;
   state.reading = true;
   redraw(state);
+  const hostApi = apiFor(state.host);
   let check, cards;
-  try { [check, cards] = await Promise.all([api.profileSwitch(name), api.agents()]); }
+  try { [check, cards] = await Promise.all([hostApi.profileSwitch(name), hostApi.agents()]); }
   catch (e) {
-    if (live(state)) closeMenu('action');
+    if (!live(state)) return;
+    closeMenu('action');
     toastError(`默认已切到 ${cliLabel(name)}，但没能读取哪些 Agent 还在用别的 CLI：`, e);
     return;
   }
   if (!live(state)) return;
   state.reading = false;
-  state.cards = new Map(cards.map((a) => [a.run, a]));
-  state.rows = switchRows(check, cards, { label: cliLabel, wsName });
+  const stamped = (cards || []).map((a) => (a?.hostID ? a : { ...a, hostID: state.host }));
+  state.cards = new Map(stamped.map((a) => [a.run, a]));
+  state.rows = switchRows(check, stamped, { label: cliLabel, wsName });
   if (!state.rows.length) {
     closeMenu('action');
     toast(`新建 Agent 默认用 ${cliLabel(name)}`);
@@ -172,19 +144,20 @@ function go(state) {
 }
 
 function execute(state, list, confirmed) {
+  if (state.host !== activeHostID()) return;
   const { target, cards: read } = state;
   closeMenu('action');
   // The page's live cards say whether a turn started since the list was read.
-  const cards = list.map((r) => cardOf(r.run) || read.get(r.run)).filter(Boolean);
-  void restartOnProfile(cards, target, { confirmed, label: cliLabel(target) });
+  const cards = list.map((r) => {
+    const c = cardOf(r.run, state.host) || read.get(r.run);
+    return c ? (c.hostID ? c : { ...c, hostID: state.host }) : null;
+  }).filter(Boolean);
+  void restartOnProfile(cards, target, { confirmed, label: cliLabel(target), hostID: state.host });
 }
 
 register('switchProfile', {
   title: '切换默认 CLI（账号）…', icon: 'arrowsRightLeft', category: 'Agent',
-  enabled: () => groups().length > 0,
-  why: () => '没有可切换的 CLI：同一引擎（Claude 系或 Codex 系）至少要有两个可用的 CLI',
-  run: () => {
-    const anchor = document.querySelector(ITEM);
-    return anchor ? openSwitchMenu(anchor) : false;
-  },
+  enabled: () => cachedProfiles() === null || groups().length > 0,
+  why: () => '同一引擎至少需要两个可用的 CLI',
+  run: openSwitchMenu,
 });

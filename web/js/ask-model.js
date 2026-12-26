@@ -13,7 +13,12 @@ export function askChoices(ask) {
   if (ask.kind === 'permission' && ask.plan) return { options: [], note: '计划只在终端里批准；可以先在这里看看计划', plan: ask.plan, step };
   if (ask.terminalOnly) return { options: [], note: ask.terminalOnly, step };
   const notes = Array.isArray(ask.optionNotes) ? ask.optionNotes : [];
-  const options = (Array.isArray(ask.options) ? ask.options : []).map((label, i) => ({ label, note: notes[i] || '' }));
+  const previews = Array.isArray(ask.optionPreviews) ? ask.optionPreviews : [];
+  const options = (Array.isArray(ask.options) ? ask.options : []).map((label, i) => {
+    const opt = { label, note: notes[i] || '' };
+    if (previews[i]) opt.preview = previews[i];
+    return opt;
+  });
   return { options, note: '', step };
 }
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -121,6 +123,14 @@ func TestNewForkBeforeOriginalDoesNotDoubleCount(t *testing.T) {
 	if st := svc.files[fork]; st == nil || len(st.Buckets) != 0 {
 		t.Fatalf("duplicate fork contribution: %+v", st)
 	}
+	// A short append to both files must keep the owner, even though the
+	// fork sorts first. Only the original may finish its split message.
+	appendFile(t, fork, claudeRecord("shared", "2026-11-02T10:01:00+08:00", "/work/proj-a", "m1", 100, 99, 0, 0))
+	appendFile(t, original, claudeRecord("shared", "2026-11-02T10:01:00+08:00", "/work/proj-a", "m1", 100, 40, 0, 0))
+	scan(t, svc)
+	if got := svc.Summary(1).Today; got.Requests != 1 || got.Output != 40 {
+		t.Fatalf("short append changed ownership: %+v", got)
+	}
 }
 
 func TestCacheIsAggregatedNotPerEvent(t *testing.T) {
@@ -148,5 +158,245 @@ func TestCacheIsAggregatedNotPerEvent(t *testing.T) {
 	st := readCacheFile(t, state).Files[cf]
 	if st == nil || len(st.Buckets) != 1 || st.Buckets[0].Requests != 2 || st.Buckets[0].Input != 30 || len(st.IDs) != 2 {
 		t.Fatalf("aggregate: %+v", st)
+	}
+}
+
+func TestUsageCacheForkState(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "projects", "-w")
+	owner, fork := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+	const stamp = "2026-11-02T10:00:00+08:00"
+	const msg, failure = "private-message-id", "private-upstream-id"
+	body := line(map[string]any{"type": "user", "message": map[string]string{"content": "private-user-text"}}) +
+		claudeRecord(msg, stamp, "/work", "A", 10, 20, 0, 0) +
+		claudeUpstreamError(failure, stamp, "A", "API Error: 503 no eligible upstream account private-error-detail")
+	writeFile(t, owner, body)
+	writeFile(t, fork, body)
+	svc := newTestService(t, home, t.TempDir(), "")
+	scan(t, svc)
+	cache, err := os.ReadFile(svc.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{msg, failure, "private-user-text", "private-error-detail"} {
+		if bytes.Contains(cache, []byte(marker)) {
+			t.Errorf("raw transcript field in cache: %s", marker)
+		}
+	}
+	for path, perm := range map[string]os.FileMode{svc.statePath: 0600, filepath.Dir(svc.statePath): 0700} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != perm {
+			t.Errorf("expected %o permissions: %v %v", perm, info, err)
+		}
+	}
+	// Valid JSON with a damaged copy index must not pin a now-unowned
+	// message below the cached offset.
+	broken := bytes.Replace(cache, []byte(`"dup":"`), []byte(`"dup":"!`), 1)
+	if bytes.Equal(cache, broken) {
+		t.Fatal("fixture has no duplicate index")
+	}
+	writeFile(t, svc.statePath, string(broken))
+	if err := os.Remove(owner); err != nil {
+		t.Fatal(err)
+	}
+	again, err := New(svc.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, again)
+	if got := again.Summary(1).Today; got.Input != 10 || got.Requests != 1 {
+		t.Fatalf("lost call after corrupt duplicate index: %+v", got)
+	}
+}
+
+func TestCacheAggregateWireCounters(t *testing.T) {
+	// A bucket can sum multiple individually valid counts past 2^53.
+	want := aggregate{Day: 20759, Model: "A", CWD: "/work", Input: 1<<53 + 1, Requests: 2}
+	b, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got aggregate
+	if err := json.Unmarshal(b, &got); err != nil || got != want {
+		t.Errorf("cache counter changed on restart: %+v, %v", got, err)
+	}
+	for _, damaged := range []string{
+		`[20759,123,"/work",1,0,0,0,1]`,
+		`[20759,"A",{} ,1,0,0,0,1]`,
+		`[20759,"A","/work",1.5,0,0,0,1]`,
+		`[20759,"A","/work",null,0,0,0,1]`,
+	} {
+		if err := json.Unmarshal([]byte(damaged), &got); err == nil {
+			t.Errorf("accepted corrupt aggregate %s", damaged)
+		}
+	}
+}
+
+func TestTranscriptDiscoveryRegularFiles(t *testing.T) {
+	home := t.TempDir()
+	root := TranscriptRoot("claude", home)
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "target")
+	writeFile(t, target, "{}\n")
+	writeFile(t, filepath.Join(root, "a.jsonl"), "{}\n")
+	if err := os.Symlink(target, filepath.Join(root, "alias.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	pipe := filepath.Join(root, "pipe.jsonl")
+	if err := syscall.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pipe, filepath.Join(root, "link.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	// Opening either pipe would stall the whole scan.
+	files := ListTranscriptFiles("claude", home)
+	if len(files) != 2 || files[0].Path != filepath.Join(root, "a.jsonl") || files[1].Path != filepath.Join(root, "alias.jsonl") ||
+		files[1].Info == nil || !files[1].Info.Mode().IsRegular() {
+		t.Fatalf("regular files below linked transcript root: %+v", files)
+	}
+	// Keep a peer open while exercising the bound-session path directly.
+	peer, err := os.OpenFile(pipe, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	svc := newTestService(t, home, t.TempDir(), "")
+	if got, err := svc.UsageOfFiles("claude", []string{pipe}); err == nil {
+		t.Errorf("bound pipe accepted as an empty transcript: %+v", got)
+	}
+}
+
+func TestTranscriptAtomicReplacement(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "projects", "-work", "session.jsonl")
+	record := func(input int64) string {
+		return claudeRecord("id", fixedNow().Format(time.RFC3339), home, "A", input, 0, 0, 0)
+	}
+	writeFile(t, path, record(11))
+	svc := newTestService(t, home, t.TempDir(), "")
+	defer svc.Close()
+	check := func(want int64) {
+		t.Helper()
+		scan(t, svc)
+		session, err := svc.UsageOfFiles("claude", []string{path})
+		if got := svc.Summary(1).Today.Input; err != nil || got != want || session.Input != want {
+			t.Errorf("replacement: summary=%d session=%d err=%v want=%d", got, session.Input, err, want)
+		}
+	}
+	check(11)
+	restarted, err := New(svc.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	replaceFileKeepingMTime(t, path, record(22))
+	check(22)
+	scan(t, restarted)
+	if got := restarted.Summary(1).Today.Input; got != 22 {
+		t.Errorf("replacement after cache restore: got %d want 22", got)
+	}
+}
+
+func TestTranscriptAliasesAcrossHomes(t *testing.T) {
+	base := t.TempDir()
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	dir := TranscriptRoot("codex", a)
+	other := TranscriptRoot("codex", b)
+	stamp := fixedNow().Format(time.RFC3339)
+	data := codexTurn(stamp, base, "A") + codexTokensCumulative(stamp, 100, 10, 7, 100, 10, 7)
+	original := filepath.Join(dir, "rollout-original.jsonl")
+	independent := filepath.Join(other, "rollout-independent.jsonl")
+	writeFile(t, original, data)
+	writeFile(t, independent, data)
+	alias, link := filepath.Join(other, "alias.jsonl"), filepath.Join(other, "link.jsonl")
+	if err := os.Symlink(original, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(original, link); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestService(t, t.TempDir(), a, "")
+	defer svc.Close()
+	svc.opts.Homes = append(svc.opts.Homes, Home{Engine: "codex", Path: b, Label: "B"})
+	scan(t, svc)
+	check := func(got Bucket) {
+		t.Helper()
+		if got.Requests != 2 || got.Output != 14 || got.Input != 180 || got.CacheRead != 20 {
+			t.Errorf("aliases counted as independent calls: %+v", got)
+		}
+	}
+	check(svc.Summary(1).Today)
+	bill, err := svc.UsageOfFiles("codex", []string{original, alias, link, independent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(bill.Bucket)
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	check(svc.Summary(1).Today)
+}
+
+func TestTranscriptDiscoveryUnreadableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permission checks")
+	}
+	home := t.TempDir()
+	dir := filepath.Join(home, "projects", "inaccessible")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	writeFile(t, filepath.Join(home, "projects", "other", "x.jsonl"),
+		claudeRecord("x", fixedNow().Format(time.RFC3339), home, "A", 25, 0, 0, 0))
+	svc := newTestService(t, home, t.TempDir(), "")
+	scan(t, svc)
+	if got := svc.Summary(1); got.Today.Input != 25 || !strings.Contains(strings.Join(got.Warnings, " "), "inaccessible") {
+		t.Fatalf("incomplete coverage without warning: %+v, %v", got.Today, got.Warnings)
+	}
+}
+
+func TestScanPreservesUnreadableOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires Unix permission checks")
+	}
+	home := t.TempDir()
+	owner := filepath.Join(home, "projects", "z", "owner.jsonl")
+	fork := filepath.Join(home, "projects", "a", "fork.jsonl")
+	record := func(id string, in int64) string {
+		return claudeRecord(id, fixedNow().Format(time.RFC3339), home, "A", in, 0, 0, 0)
+	}
+	writeFile(t, owner, record("shared", 10)+record("unique", 20))
+	svc := newTestService(t, home, t.TempDir(), "")
+	defer svc.Close()
+	scan(t, svc)
+	writeFile(t, fork, record("shared", 10)+record("added", 40))
+	for _, path := range []string{filepath.Dir(owner), owner} {
+		if path == owner {
+			// A rewrite that needs a full read cannot relinquish the old
+			// contributions until the replacement can be read.
+			writeFile(t, owner, record("new", 80))
+		}
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		scan(t, svc)
+		if err := os.Chmod(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got := svc.Summary(1); len(got.Warnings) == 0 || got.Today.Requests != 3 || got.Today.Input != 70 {
+			t.Errorf("cached owner unavailable at %s: %+v warnings=%v", path, got.Today, got.Warnings)
+		}
+	}
+	scan(t, svc)
+	if got := svc.Summary(1); len(got.Warnings) != 0 || got.Today.Input != 130 || got.Today.Requests != 3 {
+		t.Errorf("readable replacement and surviving fork: %+v warnings=%v", got.Today, got.Warnings)
 	}
 }

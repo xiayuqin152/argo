@@ -6,7 +6,7 @@
 // very same node while it is connected (no unnecessary lookups).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { captureFocusTarget, findFocusTarget, restoreFocus, sameLogicalFocusTarget, editorMustGiveBack, EDITOR_QUIET_MS } from '../../js/focus.js';
+import { captureFocusTarget, findFocusTarget, restoreFocus, sameLogicalFocusTarget, activeInput, FILE_OPEN_QUIET_MS } from '../../js/focus.js';
 
 const camel = (k) => k.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 function node(attrs = {}, children = [], connected = true) {
@@ -84,20 +84,10 @@ test('sameLogicalFocusTarget compares the pane or row, never the node', () => {
   assert.equal(sameLogicalFocusTarget(node({ 'data-tab': 'tab-a' }), node({ 'data-tab': 'tab-a' })), false);
 });
 
-// PS-2: the editor iframe focused itself (the workbench boots, an Agent opens
-// a file). It gives the keyboard back only while the user works elsewhere
-// (main.js records any key or click outside the editor, chords included).
-test('an editor that focuses itself while the user types elsewhere gives the focus back', () => {
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 9_990, askedAt: 0 }), true);
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 10_000 - EDITOR_QUIET_MS + 1, askedAt: 0 }), true);
-});
-
-test('an editor that focuses itself while nobody types keeps the focus', () => {
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 0, askedAt: 0 }), false);
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 10_000 - EDITOR_QUIET_MS, askedAt: 0 }), false);
-});
-
-test('an editor the page asked for keeps the focus until the user types elsewhere again', () => {
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 9_000, askedAt: 9_500 }), false, 'a file link clicked after typing');
-  assert.equal(editorMustGiveBack({ now: 10_000, inputAt: 9_800, askedAt: 9_500 }), true, 'the user went on working elsewhere after the request');
+test('foreground input protects the active pane until the file-open quiet window ends', () => {
+  const now = 10_000;
+  assert.equal(activeInput(now, 0), false);
+  assert.equal(activeInput(now, now), true);
+  assert.equal(activeInput(now, now - FILE_OPEN_QUIET_MS + 1), true);
+  assert.equal(activeInput(now, now - FILE_OPEN_QUIET_MS), false);
 });

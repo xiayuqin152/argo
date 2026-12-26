@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/state"
 )
 
 // testdata/codex-async-ask.jsonl is a real Codex 0.163.0-alpha.5 TUI rollout
@@ -92,5 +94,530 @@ func TestCodexAsyncQuestionIsRetiredOnlyByAnAnswerOrANewerQuestion(t *testing.T)
 				t.Fatalf("pending question: %#v", a)
 			}
 		})
+	}
+}
+
+func TestCodexAsyncReplyScopingAndParallelSyncOutputs(t *testing.T) {
+	t.Parallel()
+	parsers := []struct {
+		name  string
+		parse func(*codexCollector, string, string) error
+	}{
+		{"wire", (*codexCollector).parse},
+		{"generic", codexParseReference},
+	}
+	ask := func(id, name, title string, sec int) object {
+		return call(id, name, object{"questions": []any{object{"title": title}}}, sec)
+	}
+	replyMsg := func(msgID, body string, sec int) object {
+		return native("response_item", object{
+			"type": "message",
+			"id":   msgID,
+			"role": "user",
+			"content": []any{object{
+				"type": "input_text",
+				"text": body,
+			}},
+		}, sec)
+	}
+	wrapReply := func(inner string) string {
+		return "<send_user_message_question_reply>\n" + inner + "\n</send_user_message_question_reply>"
+	}
+
+	cases := []struct {
+		name      string
+		lines     []any
+		wantID    string
+		wantAsync bool
+	}{
+		{
+			name: "late q1 reply double-encoded string tuple keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","question":"First?","questionItemId":"[\"request_user_input_async\",\"q1\",0]"}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 reply direct array tuple keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","questionItemId":["request_user_input_async","q1",0]}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 reply 2-element array tuple keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","questionItemId":["q1",0]}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 reply plain string keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","questionItemId":"q1"}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 reply object keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","question_item_id":{"call_id":"q1"}}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 reply single JSON object body keeps newer async q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r1", wrapReply(`{"answer":"red","callId":"q1"}`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "late q1 scoped reply keeps newer sync q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input", "Confirm?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red","questionItemId":"[\"request_user_input_async\",\"q1\",0]"}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: false,
+		},
+		{
+			name: "unscoped JSON reply keeps newer sync q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input", "Confirm?", 4),
+				replyMsg("r1", wrapReply(`[{"answer":"red"}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: false,
+		},
+		{
+			name: "plain text unscoped reply keeps newer sync q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input", "Confirm?", 4),
+				replyMsg("r1", "<send_user_message_question_reply>ok</send_user_message_question_reply>", 6),
+			},
+			wantID:    "q2",
+			wantAsync: false,
+		},
+		{
+			name: "matching q2 double-encoded reply clears q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]`), 6),
+			},
+		},
+		{
+			name: "matching q2 direct array reply clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":["request_user_input_async","q2",0]}]`), 6),
+			},
+		},
+		{
+			name: "matching q2 2-element array reply clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":["q2",0]}]`), 6),
+			},
+		},
+		{
+			name: "matching q2 plain string reply clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","call_id":"q2"}]`), 6),
+			},
+		},
+		{
+			name: "matching q2 object reply clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r2", wrapReply(`[{"answer":"blue","questionItemId":{"id":"q2"}}]`), 6),
+			},
+		},
+		{
+			name: "multi-item reply [q1, q2] clears q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r12", wrapReply(`[{"answer":"red","questionItemId":"[\"request_user_input_async\",\"q1\",0]"},{"answer":"blue","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]`), 6),
+			},
+		},
+		{
+			name: "malformed JSON reply keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-bad", wrapReply(`[{"answer":"blue"`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "empty body reply keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-empty", "<send_user_message_question_reply>   </send_user_message_question_reply>", 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "empty object array reply keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-empty-obj", wrapReply(`[{}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "bad questionItemId string keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-bad-id", wrapReply(`[{"answer":"blue","questionItemId":"[bad"}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "null questionItemId keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-null-id", wrapReply(`[{"answer":"blue","questionItemId":null}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "sync tool name in questionItemId tuple keeps async q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-sync-id", wrapReply(`[{"answer":"blue","questionItemId":["request_user_input","q2",0]}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "tool name only in 2-element tuple keeps async q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-tool-only", wrapReply(`[{"answer":"blue","questionItemId":["request_user_input_async",0]}]`), 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "legacy unscoped JSON reply clears async ask when timestamp is not before ask",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-unscoped", wrapReply(`[{"answer":"blue"}]`), 6),
+			},
+		},
+		{
+			name: "legacy plain text reply clears async ask when timestamp is not before ask",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-plain", "<send_user_message_question_reply>blue</send_user_message_question_reply>", 6),
+			},
+		},
+		{
+			name: "same-timestamp parallel sync q1+q2 output for q1 keeps q2",
+			lines: []any{
+				ask("q1", "request_user_input", "First?", 2),
+				ask("q2", "request_user_input", "Second?", 2),
+				native("response_item", object{"type": "function_call_output", "call_id": "q1", "output": `{"answer":"first"}`}, 3),
+			},
+			wantID:    "q2",
+			wantAsync: false,
+		},
+		{
+			name: "same-timestamp parallel sync q1+q2 output for q2 clears q2",
+			lines: []any{
+				ask("q1", "request_user_input", "First?", 2),
+				ask("q2", "request_user_input", "Second?", 2),
+				native("response_item", object{"type": "function_call_output", "call_id": "q1", "output": `{"answer":"first"}`}, 3),
+				native("response_item", object{"type": "function_call_output", "call_id": "q2", "output": `{"answer":"second"}`}, 4),
+			},
+		},
+		// PS-04: trailing text or extra content blocks after </send_user_message_question_reply>.
+		{
+			name: "scoped JSON reply with inline trailing user text clears q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-inline-trail", `<send_user_message_question_reply>[{"answer":"blue","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]</send_user_message_question_reply> please also run unit tests`, 6),
+			},
+		},
+		{
+			name: "late q1 scoped JSON reply with inline trailing user text keeps q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-q1-trail", `<send_user_message_question_reply>[{"answer":"red","questionItemId":"[\"request_user_input_async\",\"q1\",0]"}]</send_user_message_question_reply> extra note`, 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "multi-block response_item with reply block followed by system-reminder clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				native("response_item", object{
+					"type": "message",
+					"id":   "r-multi-block",
+					"role": "user",
+					"content": []any{
+						object{"type": "input_text", "text": wrapReply(`[{"answer":"blue","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]`)},
+						object{"type": "input_text", "text": "<system-reminder>hook context</system-reminder>"},
+					},
+				}, 6),
+			},
+		},
+		{
+			name: "two concatenated reply envelopes where second matches q2 clears q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-concat", wrapReply(`[{"answer":"red","questionItemId":"[\"request_user_input_async\",\"q1\",0]"}]`)+"\n"+wrapReply(`[{"answer":"blue","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]`), 6),
+			},
+		},
+		{
+			name: "empty reply followed by trailing text keeps q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-empty-trail", "<send_user_message_question_reply>   </send_user_message_question_reply> trailing text", 6),
+			},
+			wantID:    "q2",
+			wantAsync: true,
+		},
+		{
+			name: "JSON reply quoting closing tag inside answer string followed by trailing text clears q2",
+			lines: []any{
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("r-quoted-close", `<send_user_message_question_reply>[{"answer":"literal </send_user_message_question_reply> tag","questionItemId":"[\"request_user_input_async\",\"q2\",0]"}]</send_user_message_question_reply> trailing`, 6),
+			},
+		},
+	}
+
+	for _, parser := range parsers {
+		for _, tc := range cases {
+			t.Run(parser.name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "root.jsonl")
+				records := append([]any{
+					codexMeta("root", "", ""),
+					native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+				}, tc.lines...)
+				writeLines(t, path, records...)
+				col := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+				if err := parser.parse(col, path, "root"); err != nil {
+					t.Fatal(err)
+				}
+				ag := col.agents["root"]
+				if len(ag.UserTurns) != 0 {
+					t.Fatalf("question reply fell through to UserTurns: %+v", ag.UserTurns)
+				}
+				if tc.wantID == "" {
+					if ag.Ask != nil {
+						t.Fatalf("Ask = %#v, want nil", ag.Ask)
+					}
+					return
+				}
+				if ag.Ask == nil || ag.Ask.ID != tc.wantID || ag.Ask.Async != tc.wantAsync {
+					t.Fatalf("Ask = %#v, want ID=%q Async=%v", ag.Ask, tc.wantID, tc.wantAsync)
+				}
+			})
+		}
+
+		// Non-matching late reply must preserve c.answered[id] so turn completion
+		// still settles the steering-answered q2.
+		t.Run(parser.name+"/late reply preserves answered marker", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "root.jsonl")
+			writeLines(t, path,
+				codexMeta("root", "", ""),
+				native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 4),
+				replyMsg("u-steer", "steering reply for q2", 5),
+				replyMsg("r-late", wrapReply(`[{"answer":"red","questionItemId":"[\"request_user_input_async\",\"q1\",0]"}]`), 6),
+			)
+			col := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+			if err := parser.parse(col, path, "root"); err != nil {
+				t.Fatal(err)
+			}
+			ag := col.agents["root"]
+			if ag.Ask == nil || ag.Ask.ID != "q2" || !col.answered["root"] {
+				t.Fatalf("before task_complete: Ask=%#v answered=%v", ag.Ask, col.answered["root"])
+			}
+			appendRaw(t, path, encoded(t, native("event_msg", object{"type": "task_complete", "turn_id": "t1"}, 7)))
+			if err := parser.parse(col, path, "root"); err != nil {
+				t.Fatal(err)
+			}
+			if ag.Ask != nil {
+				t.Fatalf("after task_complete: Ask=%#v, want nil", ag.Ask)
+			}
+		})
+	}
+}
+
+func TestCodexAsyncAskRejectedClearsPendingAsk(t *testing.T) {
+	t.Parallel()
+	parsers := []struct {
+		name  string
+		parse func(*codexCollector, string, string) error
+	}{
+		{"wire", (*codexCollector).parse},
+		{"generic", codexParseReference},
+	}
+	ask := func(id, name, title string, sec int) object {
+		return call(id, name, object{"questions": []any{object{"title": title}}}, sec)
+	}
+	out := func(callID string, payload any, sec int) object {
+		return native("response_item", object{"type": "function_call_output", "call_id": callID, "output": payload}, sec)
+	}
+	done := func(sec int) object {
+		return native("event_msg", object{"type": "task_complete", "turn_id": "t1"}, sec)
+	}
+
+	cases := []struct {
+		name       string
+		lines      []any
+		wantAskID  string
+		wantState  state.State
+		wantFailed bool
+		wantErr    string
+	}{
+		{
+			name:       "rejected string output with error settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"accepted":false,"error":"closed"}`, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "closed",
+		},
+		{
+			name:       "rejected native object output with error settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", object{"accepted": false, "error": "closed"}, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "closed",
+		},
+		{
+			name:       "rejected output with structured error object settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", object{"accepted": false, "error": object{"message": "channel closed"}}, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "channel closed",
+		},
+		{
+			name:       "accepted false without error settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"accepted":false}`, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "rejected",
+		},
+		{
+			name:       "accepted false with reason populates error",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"accepted":false,"reason":"panel unavailable"}`, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "panel unavailable",
+		},
+		{
+			name:       "error only output settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"error":"closed"}`, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "closed",
+		},
+		{
+			name:       "status cancelled settles to Done",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"status":"CANCELLED"}`, 3), done(4)},
+			wantState:  state.Done,
+			wantFailed: true,
+			wantErr:    "CANCELLED",
+		},
+		{
+			name:       "accepted true keeps Ask",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"accepted":true}`, 3)},
+			wantAskID:  "q1",
+			wantState:  state.Waiting,
+			wantFailed: false,
+		},
+		{
+			name:       "accepted true with null error keeps Ask",
+			lines:      []any{ask("q1", "request_user_input_async", "Pick one?", 2), out("q1", `{"accepted":true,"error":null}`, 3)},
+			wantAskID:  "q1",
+			wantState:  state.Waiting,
+			wantFailed: false,
+		},
+		{
+			name: "late rejected q1 output does not clear newer q2",
+			lines: []any{
+				ask("q1", "request_user_input_async", "First?", 2),
+				ask("q2", "request_user_input_async", "Second?", 3),
+				out("q1", `{"accepted":false,"error":"closed"}`, 4),
+			},
+			wantAskID:  "q2",
+			wantState:  state.Waiting,
+			wantFailed: true,
+			wantErr:    "closed",
+		},
+	}
+
+	now := time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC)
+	for _, parser := range parsers {
+		for _, tc := range cases {
+			t.Run(parser.name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "root.jsonl")
+				records := append([]any{
+					codexMeta("root", "", ""),
+					native("event_msg", object{"type": "task_started", "turn_id": "t1"}, 1),
+				}, tc.lines...)
+				writeLines(t, path, records...)
+				col := newCodexCollector(model.Agent{ID: "root", Status: model.Unknown})
+				if err := parser.parse(col, path, "root"); err != nil {
+					t.Fatal(err)
+				}
+				ag := col.agents["root"]
+				if tc.wantAskID == "" {
+					if ag.Ask != nil {
+						t.Fatalf("Ask = %#v, want nil", ag.Ask)
+					}
+				} else if ag.Ask == nil || ag.Ask.ID != tc.wantAskID || !ag.Ask.Async {
+					t.Fatalf("Ask = %#v, want async ID=%q", ag.Ask, tc.wantAskID)
+				}
+				gotState := state.Of(model.Snapshot{Agents: []model.Agent{*ag}}, time.Time{}, now).State
+				if gotState != tc.wantState {
+					t.Fatalf("state = %v, want %v (agent status=%v ask=%#v)", gotState, tc.wantState, ag.Status, ag.Ask)
+				}
+				if len(ag.Results) != 1 {
+					t.Fatalf("Results = %+v, want 1", ag.Results)
+				}
+				r := ag.Results[0]
+				if r.Failed != tc.wantFailed || r.Error != tc.wantErr {
+					t.Fatalf("ToolResult = %+v, want failed=%v error=%q", r, tc.wantFailed, tc.wantErr)
+				}
+			})
+		}
 	}
 }

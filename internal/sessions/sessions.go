@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,18 +36,14 @@ import (
 )
 
 const (
-	// cacheVersion 10 keeps first prompts starting with <pasted_content> or
-	// <image> and aligns first_reply with the first kept user prompt. The index
-	// is cache state (D68): a cache older than minCacheVersion is dropped and
-	// rebuilt by the next normal scan.
-	cacheVersion = 10
-	// v9 and older dropped prompts beginning with '<' (including <pasted_content>
-	// and <image>), leaving first_prompt mismatched behind cached offsets.
-	minCacheVersion = 10
+	// Rebuild Claude for launch cwd (v13), replayed prompts and rename
+	// timestamps (v14). Codex offsets remain valid from v12.
+	cacheVersion    = 14
+	minCacheVersion = 12
 	// maxRecord bounds one decoded JSONL record. Longer records are skipped
 	// (their bytes still advance the offset); native attachments can be large.
 	maxRecord = 8 << 20
-	// headBytes identifies a file across replacements without hashing it all.
+	// headBytes bounds the prefix checked for in-place changes.
 	headBytes = 4096
 	// firstPromptLimit keeps a pasted message from being stored verbatim at
 	// an unbounded size in the private cache and API response.
@@ -86,11 +83,16 @@ type Session struct {
 	// Home and Transcript are for the daemon only: resume/fork launches need
 	// the native config directory and record path, which must never come from
 	// an HTTP client.
-	Home          string `json:"-"`
-	Transcript    string `json:"-"`
-	recordSize    int64
-	recordModTime time.Time
-	recordHead    string
+	Home       string `json:"-"`
+	Transcript string `json:"-"`
+	record     recordVersion
+}
+
+// Keep the index's file identity with the record through live and ended views.
+type recordVersion struct {
+	stamp      providers.TranscriptStamp
+	head, tail string
+	offset     int64
 }
 
 // Options overrides the detected native homes and cache location; all empty
@@ -113,11 +115,13 @@ type Index struct {
 	vaultSnapshot       []Session
 	lastPublishedStates map[string]publishedStateStamp
 	vaultGen            uint64 // bumped on every published snapshot; a vault body-search cache key
-	vaultStatus   ScanStatus
-	vaultQueued   bool
-	vaultRescan   bool // forced invalidation arriving during a background scan
-	opts          Options
-	purged        uint64 // purges seen
+	vaultStatus         ScanStatus
+	vaultScan           *scanCompletion // the current scan, including synchronous callers
+	vaultRefresh        *scanCompletion // a queued refresh and all of its passes
+	vaultRescan         bool            // forced invalidation arriving during a background scan
+	vaultDirty          bool            // native changes since the last scan began
+	opts                Options
+	purged              atomic.Uint64 // purges seen; atomic so vaultMu readers never take mu
 
 	favoritesMu       sync.Mutex
 	favoritesLoaded   bool
@@ -129,11 +133,18 @@ type Index struct {
 	cachePath   string
 	states      map[string]*fileState
 	loaded      bool
-	extraClaude []string // profile-native_home directories, from AddHome
+	extraClaude []string // additional homes from AddHome, independent of profile edits
 	extraCodex  []string
+
+	profileClaude  []string
+	profileCodex   []string
+	scannedClaude  []string // physical homes of the last completed scan
+	scannedCodex   []string
+	scanningClaude []string // physical homes of the currently running scan
+	scanningCodex  []string
+	homesGen       uint64 // bumped when profile or extra homes change
 	// unsaved marks states Touch advanced; the next scan persists them.
-	unsaved    bool
-	titleCache map[string]titleCache // session_index.jsonl by path; under mu
+	unsaved bool
 
 	// scanGate serializes scans without making a caller wait past its
 	// context. A first scan can take minutes; list/lookup requests (and the
@@ -192,18 +203,17 @@ type fileState struct {
 	FirstPrompt  string `json:"first_prompt,omitempty"`
 	RecentPrompt string `json:"recent_prompt,omitempty"`
 	// statefile:discard-safe sessions-index: 可由原生会话记录重建；旧版写回丢弃后，下一次普通索引扫描会重新生成。
-	FirstReply string    `json:"first_reply,omitempty"`
-	Messages   int       `json:"messages,omitempty"`
-	Created    time.Time `json:"created,omitempty"`
-	Updated    time.Time `json:"updated,omitempty"`
-	Root       bool      `json:"root"`
-	Origin     string    `json:"origin,omitempty"`
+	FirstReply string `json:"first_reply,omitempty"`
+	// statefile:discard-safe sessions-index: 旧版丢弃末尾摘要后，记录增长时会从头扫描并重建摘要。
+	Tail     string    `json:"tail,omitempty"`
+	Messages int       `json:"messages,omitempty"`
+	Created  time.Time `json:"created,omitempty"`
+	Updated  time.Time `json:"updated,omitempty"`
+	Root     bool      `json:"root"`
+	Origin   string    `json:"origin,omitempty"`
 	// Interactive: some record was written by a person at the CLI (BG120-01).
 	Interactive bool `json:"interactive,omitempty"`
-	// Size and ModTime are the file's stat at the last scan: an unchanged
-	// file is neither read nor hashed again (sessions_ux S11).
-	Size    int64     `json:"size,omitempty"`
-	ModTime time.Time `json:"mtime,omitzero"`
+	providers.TranscriptStamp
 
 	seenPrompts *promptSet `json:"-"`
 }
@@ -243,7 +253,11 @@ type cacheFile struct {
 
 // New returns an index. The cache is read on the first scan, after HOME and
 // XDG_* are known to the process.
-func New(opts Options) *Index { return &Index{opts: opts, purged: purges.Load()} }
+func New(opts Options) *Index {
+	ix := &Index{opts: opts}
+	ix.purged.Store(purges.Load())
+	return ix
+}
 
 // cacheKind is the history index in the D68 inventory: a cache rebuilt from
 // the native records, which copies their titles and first prompts, so the
@@ -253,8 +267,29 @@ var cacheKind = statefile.Register(statefile.Kind{
 	Text: statefile.UserText, Purge: purgeCache,
 })
 
-// purges counts purgeCache calls; an Index that saw fewer drops its cache.
+// purges counts purgeCache and statefile.TextRewritten notifications; an Index
+// that saw fewer drops its in-memory copy and cache before reading or saving.
 var purges atomic.Uint64
+
+var _ = statefile.OnTextRewritten(func() {
+	if err := purgeCache(); err != nil {
+		log.Printf("sessions: purge index after text rewrite: %v", err)
+	}
+})
+
+func (ix *Index) purgePending() bool {
+	return purges.Load() != ix.purged.Load()
+}
+
+func dropCacheFile(cache string) {
+	if cache == "" {
+		return
+	}
+	if err := os.Remove(cache); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("sessions: drop the purged index %s: %v", cache, err)
+	}
+	cleanCacheTemps(cache)
+}
 
 // purgeCache removes the default index file and makes every Index of this
 // process drop its in-memory copy and its own file before its next scan.
@@ -290,6 +325,13 @@ func (ix *Index) ListWithStatus(ctx context.Context, q string) ([]Session, ScanS
 		return nil, ScanStatus{}, err
 	}
 	ix.vaultMu.Lock()
+	if ix.purgePending() {
+		status := ix.vaultStatus
+		status.Updated = time.Time{}
+		status.SourceErrors = nil
+		ix.vaultMu.Unlock()
+		return []Session{}, status, nil
+	}
 	snap := ix.vaultSnapshot
 	status := ix.vaultStatus
 	status.SourceErrors = append([]SourceReadError(nil), status.SourceErrors...)
@@ -323,6 +365,9 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	if err := ix.scanGated(ctx); err != nil {
 		return Session{}, false, err
 	}
+	if ix.purgePending() {
+		return Session{}, false, nil
+	}
 	var selection Selection
 	if len(selections) > 0 {
 		selection = selections[0]
@@ -351,22 +396,109 @@ func (ix *Index) Lookup(ctx context.Context, engine, id string, selections ...Se
 	return Select(matches, engine, id, selection)
 }
 
-// AddHome adds a native home declared by an Agent profile (native_home). The
-// history library searches the same directories the CLIs actually write, so a
-// wrapper with its own CLAUDE_CONFIG_DIR/CODEX_HOME is not invisible here.
-// Invalid or duplicate paths are ignored; a home reached through a symlink
-// alias is stored as its canonical path (dedupe).
+// HomeSet is a single resolved snapshot of the index's physical native homes.
+type HomeSet struct {
+	Claude  []string
+	Codex   []string
+	Changed bool
+}
+
+// Has checks that a session's physical home belongs to this resolved set.
+func (h HomeSet) Has(s Session) bool {
+	return s.inHomes(h.Claude, h.Codex)
+}
+
+// Filter drops withdrawn sources from a snapshot copy without re-resolving
+// symlinks on disk.
+func (h HomeSet) Filter(list []Session) []Session {
+	return slices.DeleteFunc(list, func(s Session) bool { return !h.Has(s) })
+}
+
+// Select chooses a snapshot row and verifies its physical home against h.
+func (h HomeSet) Select(list []Session, engine, id string, selection Selection) (Session, bool, error) {
+	s, ok, err := Select(list, engine, id, selection)
+	if ok && !h.Has(s) {
+		return Session{}, false, ErrSourceChanged
+	}
+	return s, ok, err
+}
+
+// SetProfileHomes replaces the current configuration and login directories,
+// keeping independently registered launches. It returns the resolved physical
+// homes and reports whether the snapshot needs a scan before searching. A
+// symlink can move without a config edit.
+func (ix *Index) SetProfileHomes(profiles []model.Profile, env []string) HomeSet {
+	var claude, codex []string
+	if len(env) != 0 {
+		if c, _ := providers.NativeHomePath(model.Profile{Engine: "claude"}, env); filepath.IsAbs(c) {
+			claude = append(claude, c)
+		}
+		if x, _ := providers.NativeHomePath(model.Profile{Engine: "codex"}, env); filepath.IsAbs(x) {
+			codex = append(codex, x)
+		}
+	}
+	for _, p := range profiles {
+		if !filepath.IsAbs(p.NativeHome) {
+			continue
+		}
+		switch p.Engine {
+		case "claude":
+			claude = append(claude, p.NativeHome)
+		case "codex":
+			codex = append(codex, p.NativeHome)
+		}
+	}
+	ix.mu.Lock()
+	if !slices.Equal(claude, ix.profileClaude) || !slices.Equal(codex, ix.profileCodex) {
+		ix.profileClaude, ix.profileCodex = claude, codex
+		ix.homesGen++
+	}
+	gen := ix.homesGen
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	ix.mu.Unlock()
+
+	resolvedClaude, resolvedCodex := dedupe(rawClaude), dedupe(rawCodex)
+
+	ix.mu.Lock()
+	changed := !slices.Equal(resolvedClaude, ix.scannedClaude) || !slices.Equal(resolvedCodex, ix.scannedCodex)
+	if ix.homesGen == gen {
+		// A reader joining an unchanged scan still sees the previous homes.
+		// Only mark dirty when no scan is running and the published homes
+		// differ, or when a running scan targets different physical homes.
+		ix.vaultMu.Lock()
+		if ix.vaultScan == nil {
+			if changed {
+				ix.vaultDirty = true
+			}
+		} else if !slices.Equal(resolvedClaude, ix.scanningClaude) || !slices.Equal(resolvedCodex, ix.scanningCodex) {
+			ix.vaultDirty = true
+		}
+		ix.vaultMu.Unlock()
+	}
+	ix.mu.Unlock()
+	return HomeSet{Claude: resolvedClaude, Codex: resolvedCodex, Changed: changed}
+}
+
+// AddHome registers an additional native home for the lifetime of the index.
+// Keep distinct aliases even when they currently point at the same home.
+// homes resolves and deduplicates physical directories on each scan.
 func (ix *Index) AddHome(engine, home string) {
-	if home == "" {
+	if !filepath.IsAbs(home) {
 		return
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	switch engine {
 	case "claude":
-		ix.extraClaude = dedupe(append(ix.extraClaude, home))
+		if !slices.Contains(ix.extraClaude, home) {
+			ix.extraClaude = append(ix.extraClaude, home)
+			ix.homesGen++
+		}
 	case "codex":
-		ix.extraCodex = dedupe(append(ix.extraCodex, home))
+		if !slices.Contains(ix.extraCodex, home) {
+			ix.extraCodex = append(ix.extraCodex, home)
+			ix.homesGen++
+		}
 	}
 }
 
@@ -388,59 +520,110 @@ func (ix *Index) Scan(ctx context.Context) error {
 // The caller holds both scanGate and ix.mu on entry and on return.
 func (ix *Index) scanGated(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
-	claudeHomes, codexHomes := ix.homes()
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		ix.endVaultScan(err)
-		return err
-	}
-	ix.loadLocked(cache)
-	prevStates := maps.Clone(ix.states)
-	prevUnsaved := ix.unsaved
-	ix.publishVault(prevStates)
+	defer func() {
+		ix.scanningClaude, ix.scanningCodex = nil, nil
+		ix.endVaultScan(scanErr)
+	}()
+	for {
+		claudeHomes, codexHomes := ix.homes()
+		ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return err
+		}
+		ix.loadCacheLocked(cache, false)
+		startPurges := ix.purged.Load()
+		prevStates := maps.Clone(ix.states)
+		prevUnsaved := ix.unsaved
+		ix.publishVault(prevStates)
 
-	ix.mu.Unlock()
-	next, dirty, workErr := ix.scanWork(ctx, claudeHomes, codexHomes, prevStates, prevUnsaved)
-	var unsaved bool
-	if workErr == nil && dirty {
-		unsaved = saveCache(cache, next) != nil
+		ix.mu.Unlock()
+		next, dirty, workErr := ix.scanWork(ctx, claudeHomes, codexHomes, prevStates, prevUnsaved)
+		var unsaved bool
+		if workErr == nil && dirty && purges.Load() == startPurges {
+			unsaved = saveCache(cache, next) != nil
+		}
+		ix.mu.Lock()
+		if purges.Load() != startPurges {
+			// A purge arrived while scanWork or saveCache ran outside ix.mu.
+			// Drop any pre-purge cache file and snapshot before rebuilding.
+			ix.loadCacheLocked(cache, false)
+			if workErr != nil {
+				return workErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ix.resetVaultScanLocked()
+			continue
+		}
+		if workErr != nil {
+			return workErr
+		}
+		ix.states = next
+		ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
+		ix.publishVault(next)
+		if dirty {
+			ix.unsaved = unsaved
+		}
+		return nil
 	}
-	ix.mu.Lock()
-	defer func() { ix.endVaultScan(scanErr) }()
-	if workErr != nil {
-		return workErr
-	}
-	ix.states = next
-	ix.publishVault(next)
-	if dirty {
-		ix.unsaved = unsaved
-	}
-	return nil
 }
 
 // scanLocked is the synchronous scan helper used by white-box tests.
 func (ix *Index) scanLocked(ctx context.Context) (scanErr error) {
 	ix.beginVaultScan()
-	defer func() { ix.endVaultScan(scanErr) }()
-	claudeHomes, codexHomes := ix.homes()
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		return err
+	defer func() {
+		ix.scanningClaude, ix.scanningCodex = nil, nil
+		ix.endVaultScan(scanErr)
+	}()
+	for {
+		claudeHomes, codexHomes := ix.homes()
+		ix.scanningClaude, ix.scanningCodex = claudeHomes, codexHomes
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return err
+		}
+		ix.loadCacheLocked(cache, false)
+		startPurges := ix.purged.Load()
+		ix.publishVault(ix.states)
+		next, dirty, err := ix.scanWork(ctx, claudeHomes, codexHomes, ix.states, ix.unsaved)
+		if purges.Load() != startPurges {
+			ix.loadCacheLocked(cache, false)
+			if err != nil {
+				return err
+			}
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			ix.resetVaultScanLocked()
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var unsaved bool
+		if dirty {
+			// A cache failure must not hide the sessions; unsaved makes the next
+			// scan retry even when no transcript changed (a rebuild is minutes).
+			unsaved = saveCache(cache, next) != nil
+			if purges.Load() != startPurges {
+				ix.loadCacheLocked(cache, false)
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				ix.resetVaultScanLocked()
+				continue
+			}
+		}
+		ix.states = next
+		ix.scannedClaude, ix.scannedCodex = claudeHomes, codexHomes
+		ix.publishVault(next)
+		if dirty {
+			ix.unsaved = unsaved
+		}
+		return nil
 	}
-	ix.loadLocked(cache)
-	ix.publishVault(ix.states)
-	next, dirty, err := ix.scanWork(ctx, claudeHomes, codexHomes, ix.states, ix.unsaved)
-	if err != nil {
-		return err
-	}
-	ix.states = next
-	ix.publishVault(next)
-	if dirty {
-		// A cache failure must not hide the sessions; unsaved makes the next
-		// scan retry even when no transcript changed (a rebuild is minutes).
-		ix.unsaved = saveCache(cache, ix.states) != nil
-	}
-	return nil
 }
 
 func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string, prevStates map[string]*fileState, prevUnsaved bool) (map[string]*fileState, bool, error) {
@@ -468,7 +651,7 @@ func (ix *Index) scanWork(ctx context.Context, claudeHomes, codexHomes []string,
 			ix.recordSourceReadErrorFrom("codex", home, err, prevStates, next)
 		}
 		ix.vaultTotal(len(files))
-		titles := ix.threadTitles(home)
+		titles := providers.CodexThreadTitles(home)
 		if err := ix.scanHomeFiles(ctx, "codex", home, files, titles, prevStates, next, &dirty); err != nil {
 			return nil, false, err
 		}
@@ -626,11 +809,20 @@ func (ix *Index) scanHomeFiles(ctx context.Context, engine, home string, files [
 // (tests, or a daemon restarted with XDG_CACHE_HOME changed) must not reuse
 // another location's offsets.
 func (ix *Index) loadLocked(cache string) {
-	if n := purges.Load(); n != ix.purged {
-		ix.purged, ix.loaded = n, false
-		if err := os.Remove(cache); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("sessions: drop the purged index %s: %v", cache, err)
+	ix.loadCacheLocked(cache, true)
+}
+
+func (ix *Index) loadCacheLocked(cache string, markVaultDirty bool) {
+	if n := purges.Load(); n != ix.purged.Load() {
+		if ix.cachePath != "" && ix.cachePath != cache {
+			dropCacheFile(ix.cachePath)
 		}
+		dropCacheFile(cache)
+		ix.states = map[string]*fileState{}
+		ix.loaded, ix.cachePath, ix.unsaved = true, cache, false
+		ix.clearVaultLocked(markVaultDirty)
+		ix.purged.Store(n)
+		return
 	}
 	if ix.loaded && ix.cachePath == cache {
 		return
@@ -659,39 +851,62 @@ func (ix *Index) Touch(ctx context.Context, engine, home, path string) (Session,
 		return Session{}, false, err
 	}
 	defer unlock()
-	cache, err := ix.cacheLocation()
-	if err != nil {
-		return Session{}, false, err
-	}
-	ix.loadLocked(cache)
-	prev := ix.states[path]
-	// Keep the scan gate so states stay serialized, but do not hold ix.mu
-	// while a cold record read blocks. Other observers can still read homes
-	// and published metadata; peek/recent remain non-blocking as before.
-	ix.mu.Unlock()
-	st, changed, readErr := ix.update(ctx, engine, home, path, prev)
-	ix.mu.Lock()
-	if readErr != nil {
-		return Session{}, false, readErr
-	}
-	if st == nil {
-		if prev != nil {
-			delete(ix.states, path)
-			ix.unsaved = true
+	for {
+		cache, err := ix.cacheLocation()
+		if err != nil {
+			return Session{}, false, err
 		}
-		return Session{}, false, nil
+		ix.loadLocked(cache)
+		startPurges := ix.purged.Load()
+		prev := ix.states[path]
+		// Keep the scan gate so states stay serialized, but do not hold ix.mu
+		// while a cold record read blocks. Other observers can still read homes
+		// and published metadata; peek/recent remain non-blocking as before.
+		ix.mu.Unlock()
+		st, changed, readErr := ix.updateDirect(ctx, engine, home, path, prev)
+		ix.mu.Lock()
+		if purges.Load() != startPurges {
+			ix.loadLocked(cache)
+			if readErr != nil {
+				return Session{}, false, readErr
+			}
+			if err := ctx.Err(); err != nil {
+				return Session{}, false, err
+			}
+			continue
+		}
+		if readErr != nil {
+			return Session{}, false, readErr
+		}
+		if st == nil {
+			if prev != nil {
+				delete(ix.states, path)
+				ix.unsaved = true
+				if prev.Root {
+					ix.InvalidateVault()
+				}
+			}
+			return Session{}, false, nil
+		}
+		if engine == "codex" && st.ID != "" {
+			// A native rename need not append to the rollout. Reuse the same
+			// title index as a full library scan. A failed read keeps the last title.
+			if titles := providers.CodexThreadTitles(home); titles != nil {
+				title := titles[st.ID]
+				changed = changed || st.CustomTitle != title
+				st.CustomTitle = title
+			}
+		}
+		ix.states[path] = st
+		if changed || prev == nil {
+			ix.unsaved = true
+			if st.Root || (prev != nil && prev.Root) {
+				ix.InvalidateVault()
+			}
+		}
+		s, ok := sessionOf(st)
+		return s, ok, nil
 	}
-	if engine == "codex" && st.ID != "" {
-		// A native rename need not append to the rollout. Reuse the same
-		// size/mtime-keyed title index as a full library scan.
-		title := ix.threadTitles(home)[st.ID]
-		changed = changed || st.CustomTitle != title
-		st.CustomTitle = title
-	}
-	ix.states[path] = st
-	ix.unsaved = ix.unsaved || changed || prev == nil
-	s, ok := sessionOf(st)
-	return s, ok, nil
 }
 
 // SyncNativeTitle refreshes an already-indexed session after Argo wrote a
@@ -712,7 +927,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			ix.Refresh(ctx, true)
 		} else {
 			ix.vaultMu.Lock()
-			if ix.vaultQueued {
+			if ix.vaultRefresh != nil {
 				ix.vaultRescan = true
 			}
 			ix.vaultMu.Unlock()
@@ -723,22 +938,20 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return
+	}
+	startPurges := ix.purged.Load()
 	changed := false
 	switch engine {
 	case "codex":
-		if ix.titleCache != nil && home != "" {
-			delete(ix.titleCache, filepath.Join(home, "session_index.jsonl"))
-			if canon := paths.Canonical(home); canon != "" && canon != home {
-				delete(ix.titleCache, filepath.Join(canon, "session_index.jsonl"))
-			}
-		}
 		if len(ix.states) > 0 && sessionID != "" {
 			var titlesByHome map[string]map[string]string
 			for path, st := range ix.states {
 				if st == nil || st.Engine != "codex" || st.ID != sessionID {
 					continue
 				}
-				if home != "" && !paths.SameDir(st.Home, home) {
+				if home != "" && !providers.SameSessionDir(st.Home, home) {
 					continue
 				}
 				if titlesByHome == nil {
@@ -746,13 +959,10 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 				}
 				titles, ok := titlesByHome[st.Home]
 				if !ok {
-					if ix.titleCache != nil {
-						delete(ix.titleCache, filepath.Join(st.Home, "session_index.jsonl"))
-					}
-					titles = ix.threadTitles(st.Home)
+					titles = providers.CodexThreadTitles(st.Home)
 					titlesByHome[st.Home] = titles
 				}
-				if title := titles[st.ID]; st.CustomTitle != title {
+				if title := titles[st.ID]; titles != nil && st.CustomTitle != title {
 					cp := *st
 					cp.CustomTitle = title
 					ix.states[path] = &cp
@@ -766,19 +976,22 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			var prev *fileState
 			if st := ix.states[transcript]; st != nil {
 				key, prev = transcript, st
-			} else if canon := paths.Canonical(transcript); canon != "" {
+			} else if canon := providers.SessionDir(transcript); canon != "" {
 				for k, st := range ix.states {
-					if st != nil && st.Engine == "claude" && paths.Canonical(k) == canon {
+					if st != nil && st.Engine == "claude" && st.ID == sessionID && providers.SessionDir(k) == canon {
 						key, prev = k, st
 						break
 					}
 				}
 			}
-			if prev != nil {
+			if prev != nil && prev.Engine == engine && prev.ID == sessionID && (home == "" || providers.SameSessionDir(prev.Home, home)) {
 				homeDir, path := prev.Home, prev.Path
 				ix.mu.Unlock()
-				st, ch, err := ix.update(ctx, "claude", homeDir, path, prev)
+				st, ch, err := ix.updateDirect(ctx, "claude", homeDir, path, prev)
 				ix.mu.Lock()
+				if purges.Load() != startPurges {
+					return
+				}
 				if err == nil && st != nil {
 					ix.states[key] = st
 					changed = ch
@@ -786,7 +999,7 @@ func (ix *Index) SyncNativeTitle(ctx context.Context, engine, home, sessionID, t
 			}
 		}
 	}
-	if !changed {
+	if !changed || purges.Load() != startPurges {
 		return
 	}
 	ix.unsaved = true
@@ -811,6 +1024,9 @@ func (ix *Index) peek(path string) (s Session, ok, busy bool) {
 	defer func() { gate <- struct{}{} }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return Session{}, false, false
+	}
 	if st := ix.states[path]; st != nil {
 		s, ok = sessionOf(st)
 	}
@@ -828,6 +1044,9 @@ func (ix *Index) recent(since time.Time) ([]Session, bool) {
 	defer func() { gate <- struct{}{} }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.purgePending() {
+		return nil, false
+	}
 	return ix.sessionsSince(since), false
 }
 
@@ -859,20 +1078,43 @@ func recordOf(engine, home, path string) bool {
 	return false
 }
 
-// Homes are the native homes the index reads: the default or environment
-// homes plus every profile native_home added so far.
+// Homes combines default, environment, launch and current profile homes.
 func (ix *Index) Homes() (claude, codex []string) {
 	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	return ix.homes()
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	ix.mu.Unlock()
+	return dedupe(rawClaude), dedupe(rawCodex)
 }
 
-func (ix *Index) homes() (claude, codex []string) {
+// HomeSet resolves the registered homes once for repeated membership checks.
+func (ix *Index) HomeSet() HomeSet {
+	claude, codex := ix.Homes()
+	return HomeSet{Claude: claude, Codex: codex}
+}
+
+// HasHome checks that a snapshot's physical home is still registered.
+func (ix *Index) HasHome(s Session) bool {
+	return ix.HomeSet().Has(s)
+}
+
+// FilterHomes drops withdrawn sources from a snapshot copy while a new
+// scan is pending. Resolve the directories once for the whole list.
+func (ix *Index) FilterHomes(list []Session) []Session {
+	return ix.HomeSet().Filter(list)
+}
+
+func (s Session) inHomes(claude, codex []string) bool {
+	return s.Engine == "claude" && slices.Contains(claude, s.Home) ||
+		s.Engine == "codex" && slices.Contains(codex, s.Home)
+}
+
+func (ix *Index) rawHomesLocked() (claude, codex []string) {
 	claude = append([]string(nil), ix.opts.ClaudeHomes...)
 	codex = append([]string(nil), ix.opts.CodexHomes...)
+	// Leave link/.. intact until dedupe resolves the directory on disk.
 	if len(claude) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			claude = append(claude, filepath.Join(h, ".claude"))
+			claude = append(claude, h+"/.claude")
 		}
 		if h := os.Getenv("CLAUDE_CONFIG_DIR"); h != "" {
 			claude = append(claude, h)
@@ -880,7 +1122,7 @@ func (ix *Index) homes() (claude, codex []string) {
 	}
 	if len(codex) == 0 {
 		if h, err := os.UserHomeDir(); err == nil {
-			codex = append(codex, filepath.Join(h, ".codex"))
+			codex = append(codex, h+"/.codex")
 		}
 		if h := os.Getenv("CODEX_HOME"); h != "" {
 			codex = append(codex, h)
@@ -888,20 +1130,32 @@ func (ix *Index) homes() (claude, codex []string) {
 	}
 	claude = append(claude, ix.extraClaude...)
 	codex = append(codex, ix.extraCodex...)
-	return dedupe(claude), dedupe(codex)
+	claude = append(claude, ix.profileClaude...)
+	codex = append(codex, ix.profileCodex...)
+	return claude, codex
+}
+
+func (ix *Index) homes() (claude, codex []string) {
+	rawClaude, rawCodex := ix.rawHomesLocked()
+	return dedupe(rawClaude), dedupe(rawCodex)
 }
 
 // dedupe returns each home once, as an absolute canonical path. A home is
 // commonly reached through a symlink alias (/home -> /real/home, a macOS
 // /tmp), and the same directory must not be indexed twice: the list would
 // collapse the duplicate rows, but Delete would then find two records for one
-// session and refuse. Canonical also resolves the nearest existing ancestor
+// session and refuse. SessionDir also resolves the nearest existing ancestor
 // for a home that does not exist yet.
 func dedupe(homes []string) []string {
-	seen := map[string]bool{}
+	seenRaw := make(map[string]bool, len(homes))
+	seen := make(map[string]bool, len(homes))
 	out := make([]string, 0, len(homes))
 	for _, home := range homes {
-		home = paths.Canonical(home)
+		if home == "" || seenRaw[home] {
+			continue
+		}
+		seenRaw[home] = true
+		home = providers.SessionDir(home)
 		if home == "" || seen[home] {
 			continue
 		}
@@ -956,44 +1210,119 @@ func readSessionDir(ctx context.Context, dir string, visit func(os.DirEntry) err
 	}
 }
 
+// Only native files are sources. A symlink would index its target twice.
+func transcriptEntry(e os.DirEntry) bool {
+	return e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".jsonl") && !strings.HasPrefix(e.Name(), ".")
+}
+
 // claudeFiles lists main session transcripts. Subagent records below a
 // session's subagents/ directory are part of another conversation's team,
 // not entries of the history library.
+//
+// Old, unchanged project directories reuse their cached sorted manifest without
+// opening the directory; recently modified directories are always enumerated
+// normally. A cached root still re-checks each project directory's own Lstat
+// stamp, because adding a transcript below a project changes only that
+// project's stamp, not its parent's.
 func claudeFiles(ctx context.Context, home string) ([]string, error) {
-	projects := filepath.Join(home, "projects")
-	var files []string
-	var failures []error
-	err := readSessionDir(ctx, projects, func(d os.DirEntry) error {
-		if !d.IsDir() {
-			return nil
-		}
-		dir := filepath.Join(projects, d.Name())
-		err := readSessionDir(ctx, dir, func(e os.DirEntry) error {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") || strings.HasPrefix(e.Name(), ".") {
-				return nil
-			}
-			files = append(files, filepath.Join(dir, e.Name()))
-			return nil
-		})
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				failures = append(failures, err)
-			}
-		}
-		return nil
-	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root := filepath.Join(home, "projects")
+	info, err := os.Lstat(root)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			failures = append(failures, err)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.Mode().IsDir() {
+		return nil, nil // Do not follow a symlinked or non-directory root.
+	}
+	now := time.Now()
+	var files []string
+	var failures []error
+	var projectDirs []string
+	if cached, ok := codexDirManifests.lookup(root, info, now); ok {
+		projectDirs = cached.subdirs
+	} else {
+		walkErr := claudeReadDir(ctx, root, func(d os.DirEntry) error {
+			if d.IsDir() && !strings.HasPrefix(d.Name(), ".") {
+				projectDirs = append(projectDirs, filepath.Join(root, d.Name()))
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
+			}
+		}
+		sort.Strings(projectDirs)
+		if walkErr == nil && now.Sub(info.ModTime()) > codexDirStableAge {
+			// Cache only a stable directory whose stamp was unchanged across
+			// the read, so a concurrent mutation is never recorded as stable.
+			if after, aerr := os.Lstat(root); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(info) {
+				codexDirManifests.store(root, info, nil, projectDirs)
+			}
 		}
 	}
-	sort.Strings(files)
+	for _, dir := range projectDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if !dirInfo.Mode().IsDir() {
+			continue // Never follow a symlinked or replaced project directory.
+		}
+		if cached, ok := codexDirManifests.lookup(dir, dirInfo, now); ok {
+			files = append(files, cached.files...)
+			continue
+		}
+		var dirFiles []string
+		walkErr := claudeReadDir(ctx, dir, func(e os.DirEntry) error {
+			if transcriptEntry(e) {
+				dirFiles = append(dirFiles, filepath.Join(dir, e.Name()))
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
+			}
+		}
+		if !slices.IsSorted(dirFiles) {
+			sort.Strings(dirFiles)
+		}
+		files = append(files, dirFiles...)
+		if walkErr == nil && now.Sub(dirInfo.ModTime()) > codexDirStableAge {
+			if after, aerr := os.Lstat(dir); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(dirInfo) {
+				codexDirManifests.store(dir, dirInfo, dirFiles, nil)
+			}
+		}
+	}
+	if !slices.IsSorted(files) {
+		sort.Strings(files)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1002,6 +1331,12 @@ func claudeFiles(ctx context.Context, home string) ([]string, error) {
 
 // codexFiles lists the root session rollouts below sessions/YYYY/MM/DD.
 // Subagent threads are filtered after their session_meta is read.
+//
+// Old, unchanged date directories reuse their cached sorted manifest without
+// opening the directory; recently modified directories are always enumerated
+// normally. A cached intermediate directory still re-checks each child's own
+// Lstat stamp, because adding a file below a date directory changes only that
+// day's stamp, not its ancestors'.
 func codexFiles(ctx context.Context, home string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1017,165 +1352,241 @@ func codexFiles(ctx context.Context, home string) ([]string, error) {
 		}
 		return nil, err
 	}
-	if !info.IsDir() {
+	if !info.Mode().IsDir() {
 		return nil, nil // Do not follow a symlinked or non-directory root.
 	}
+	now := time.Now()
 	var files []string
 	var failures []error
 	pending := []string{root}
 	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		dir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		err := readSessionDir(ctx, dir, func(d os.DirEntry) error {
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if !dirInfo.Mode().IsDir() {
+			continue // Never follow a symlinked or replaced entry.
+		}
+		if cached, ok := codexDirManifests.lookup(dir, dirInfo, now); ok {
+			files = append(files, cached.files...)
+			// Push in reverse so the stack pops sorted directory names.
+			for i := len(cached.subdirs) - 1; i >= 0; i-- {
+				pending = append(pending, cached.subdirs[i])
+			}
+			continue
+		}
+		var dirFiles []string
+		var dirSubdirs []string
+		walkErr := codexReadDir(ctx, dir, func(d os.DirEntry) error {
 			path := filepath.Join(dir, d.Name())
 			if d.IsDir() {
 				if !strings.HasPrefix(d.Name(), ".") {
-					pending = append(pending, path)
+					dirSubdirs = append(dirSubdirs, path)
 				}
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasPrefix(d.Name(), ".") {
-				files = append(files, path)
+			if transcriptEntry(d) {
+				dirFiles = append(dirFiles, path)
 			}
 			return nil
 		})
-		if err != nil {
+		if walkErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
 			// WalkDir still visits partial entries after a ReadDir error, so
 			// keep files and subdirectories collected before the error too.
-			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				failures = append(failures, err)
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
 			}
 		}
+		sort.Strings(dirFiles)
+		sort.Strings(dirSubdirs)
+		files = append(files, dirFiles...)
+		if walkErr == nil && now.Sub(dirInfo.ModTime()) > codexDirStableAge {
+			// Cache only a stable directory whose stamp was unchanged across
+			// the read, so a concurrent mutation is never recorded as a stable
+			// manifest.
+			if after, aerr := os.Lstat(dir); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(dirInfo) {
+				codexDirManifests.store(dir, dirInfo, dirFiles, dirSubdirs)
+			}
+		}
+		// Push in reverse so the stack pops sorted directory names.
+		for i := len(dirSubdirs) - 1; i >= 0; i-- {
+			pending = append(pending, dirSubdirs[i])
+		}
 	}
-	sort.Strings(files)
+	if !slices.IsSorted(files) {
+		sort.Strings(files)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return files, errors.Join(failures...)
 }
 
+func (st *fileState) version() recordVersion {
+	return recordVersion{stamp: st.TranscriptStamp, head: st.Head, tail: st.Tail, offset: st.Offset}
+}
+
+// Truncation and regrowth can preserve the header. Also sample the bytes
+// before the last complete record boundary when the head doesn't cover it.
+func tailHash(f *os.File, end int64) (string, error) {
+	if end <= headBytes {
+		return "", nil
+	}
+	return offsetHash(f, end)
+}
+
+func offsetHash(f *os.File, end int64) (string, error) {
+	var b [headBytes]byte
+	sample := b[:min(end, headBytes)]
+	if _, err := f.ReadAt(sample, end-int64(len(sample))); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", ErrSourceChanged
+		}
+		return "", err
+	}
+	return hashBytes(sample), nil
+}
+
+func (st *fileState) appendHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
+	if st == nil || stamp.Size < st.Offset || st.Offset < min(st.Size, headBytes) {
+		return "", nil
+	}
+	return st.version().appendedHead(f, stamp)
+}
+
+// Only resume on growth of the same file with both old samples intact.
+func (v recordVersion) appendedHead(f *os.File, stamp providers.TranscriptStamp) (string, error) {
+	old := min(v.stamp.Size, headBytes)
+	if old == 0 || v.stamp.Identity != stamp.Identity || stamp.Size <= v.stamp.Size {
+		return "", nil
+	}
+	var b [headBytes]byte
+	n, err := f.ReadAt(b[:min(stamp.Size, headBytes)], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if int64(n) < old || hashBytes(b[:old]) != v.head {
+		return "", nil
+	}
+	if tail, err := tailHash(f, v.offset); err != nil || tail != v.tail {
+		return "", err
+	}
+	if int64(n) == old {
+		return v.head, nil
+	}
+	return hashBytes(b[:n]), nil
+}
+
+// Direct lookups bypass the directory scan's filtering of aliases. In
+// particular a predicted registry path can point into a different home.
+func (ix *Index) updateDirect(ctx context.Context, engine, home, path string, prev *fileState) (*fileState, bool, error) {
+	if _, _, err := localRecordPath(home, path); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrUnownedRecord) {
+			return nil, prev != nil, nil
+		}
+		return prev, false, err
+	}
+	return ix.update(ctx, engine, home, path, prev)
+}
+
 // update returns path's state after reading what was appended since prev.
 // It parses into a copy: prev is the published state (ix.states), and a read
 // that fails midway (a cancelled scan, an I/O error) must not leave records
 // counted under an offset that did not advance (BG488-01). On such a failure
-// prev is kept unchanged, and its old size makes the next scan retry.
+// prev is kept unchanged, and its old stamp makes the next scan retry.
 func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fileState) (*fileState, bool, error) {
-	info, err := os.Stat(path)
+	var cached providers.TranscriptStamp
+	if prev != nil {
+		cached = prev.TranscriptStamp
+	}
+	f, info, err := providers.OpenChangedTranscript(path, cached)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, prev != nil, nil
 		}
 		return prev, false, err
 	}
+	if f == nil {
+		return prev, false, nil
+	}
+	defer f.Close()
 	if info.IsDir() {
 		return nil, prev != nil, nil
 	}
-	if prev != nil && !prev.ModTime.IsZero() && info.Size() == prev.Size && info.ModTime().Equal(prev.ModTime) {
-		// Unchanged since the last scan. A rewrite to the same length that
-		// also restores the exact mtime is not noticed; the CLIs only append.
-		return prev, false, nil
-	}
-	var f *os.File
-	defer func() {
-		if f != nil {
-			_ = f.Close()
-		}
-	}()
-	var computedHead string
-	good := prev
-	if prev != nil {
-		reset := info.Size() < prev.Offset
-		if !reset && prev.Offset < headBytes && info.Size() != prev.Offset {
-			if prev.Offset > 0 && prev.Size == prev.Offset && info.Size() > prev.Offset && prev.Head != "" {
-				f, err = os.Open(path)
-				if err != nil {
-					return good, false, readFailure(path, err)
-				}
-				var b [headBytes]byte
-				n, rerr := f.ReadAt(b[:], 0)
-				if rerr != nil && !errors.Is(rerr, io.EOF) {
-					return good, false, readFailure(path, rerr)
-				}
-				if int64(n) < prev.Size {
-					reset = true
-				} else {
-					sumOld := sha256.Sum256(b[:prev.Size])
-					var hexOld [sha256.Size * 2]byte
-					hex.Encode(hexOld[:], sumOld[:])
-					if string(hexOld[:]) != prev.Head {
-						reset = true
-					} else {
-						sumNew := sha256.Sum256(b[:n])
-						var hexNew [sha256.Size * 2]byte
-						hex.Encode(hexNew[:], sumNew[:])
-						computedHead = string(hexNew[:])
-					}
-				}
-			} else {
-				reset = true
-			}
-		} else if !reset && prev.Head != "" && (info.Size() == prev.Offset || prev.Offset >= headBytes) {
-			// A replaced file can keep its length; the head hash tells it
-			// apart from an unchanged one. An append leaves the head alone.
-			f, err = os.Open(path)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
-			computedHead, err = headHashFile(f)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
-			if computedHead != prev.Head {
-				reset = true
-			}
-		}
-		if reset {
-			prev = nil
-			computedHead = ""
+	stamp := providers.StampTranscript(info)
+	if stamp.Size > 0 {
+		if err := stamp.WaitStable(ctx); err != nil {
+			return prev, false, readFailure(path, err)
 		}
 	}
-	if prev == nil {
-		prev = &fileState{Path: path, Engine: engine, Home: home, Root: engine == "claude"}
+	head, err := prev.appendHead(f, stamp)
+	if err != nil {
+		return prev, false, readFailure(path, err)
+	}
+	var st *fileState
+	if head == "" {
+		st = &fileState{Path: path, Engine: engine, Home: home, Root: engine == "claude"}
 	} else {
 		cp := *prev
 		cp.seenPrompts = prev.seenPrompts.clone()
-		prev = &cp
+		cp.Head = head
+		st = &cp
 	}
-	hadUpdated := !prev.Updated.IsZero()
-	startOffset := prev.Offset
-	sawTitle := false
+	hadUpdated := !st.Updated.IsZero()
+	// Check the physical end for concurrent changes, then keep the
+	// complete-record boundary for the next incremental scan.
+	tail, err := tailHash(f, stamp.Size)
+	if err != nil {
+		return prev, false, readFailure(path, err)
+	}
+	startOffset := st.Offset
 	sawNonTitle := false
 	lastType := ""
-	changed := false
-	if info.Size() > prev.Offset {
-		if f == nil {
-			f, err = os.Open(path)
-			if err != nil {
-				return good, false, readFailure(path, err)
-			}
+	if stamp.Size > st.Offset {
+		// A concurrent append belongs to the next scan, even if it
+		// completes a line that began in this snapshot.
+		if _, err := f.Seek(st.Offset, io.SeekStart); err != nil {
+			return prev, false, readFailure(path, err)
 		}
-		if computedHead != "" {
-			prev.Head = computedHead
-		}
+		window := &io.LimitedReader{R: recordReader(f), N: stamp.Size - st.Offset}
+		var src io.Reader = window
 		var hr *headHashReader
-		if prev.Head == "" {
-			if prev.Offset == 0 {
-				hr = &headHashReader{}
-			} else {
-				prev.Head, err = headHashFile(f)
-				if err != nil {
-					return good, false, readFailure(path, err)
-				}
-			}
+		if st.Offset == 0 {
+			hr = &headHashReader{r: window}
+			src = hr
 		}
-		offset, err := consumeFileHead(ctx, f, prev.Offset, hr, func(line []byte) {
-			recType := parseLine(engine, prev, line)
+		// Prompt IDs are absent after a restart or a scan too large to
+		// cache. Rebuild them only when another prompt can change the count.
+		needIDs := st.Messages > 0 && st.seenPrompts == nil
+		var replayErr error
+		offset, err := consumeRecords(ctx, src, st.Offset, func(line []byte) {
+			if needIDs && navRecordWanted(engine, "user", line) {
+				st.seenPrompts, replayErr = priorPrompts(ctx, engine, f, startOffset)
+				needIDs = false
+			}
+			created, updated := st.Created, st.Updated
+			recType := parseLine(engine, st, line)
 			lastType = recType
 			if engine == "claude" && isClaudeTitleType(recType) {
-				sawTitle = true
+				// A timestamped rename preserves conversation activity times.
+				if !updated.IsZero() {
+					st.Created, st.Updated = created, updated
+				}
 			} else {
 				sawNonTitle = true
 			}
@@ -1184,33 +1595,64 @@ func (ix *Index) update(ctx context.Context, engine, home, path string, prev *fi
 			lastType = ""
 		})
 		if err != nil {
-			return good, false, readFailure(path, err)
+			return prev, false, readFailure(path, err)
+		}
+		if replayErr != nil {
+			return prev, false, readFailure(path, replayErr)
+		}
+		if window.N != 0 {
+			return prev, false, readFailure(path, ErrSourceChanged)
+		}
+		if engine == "codex" && st.seenPrompts != nil && len(st.seenPrompts.seen) > maxSeenPrompts {
+			st.seenPrompts = nil
 		}
 		if hr != nil {
-			prev.Head = hr.hash()
+			st.Head = hashBytes(hr.buf[:hr.n])
 		}
-		if offset != prev.Offset {
-			prev.Offset = offset
-			changed = true
-		}
+		st.Offset = offset
 	}
-	if prev.ID == "" {
+	if st.ID == "" {
 		if engine == "claude" {
-			prev.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
-		} else if id := codexMetaID(path); id != "" {
-			prev.ID = id
+			st.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		} else {
+			st.ID = codexMetaIDFile(io.NewSectionReader(f, 0, stamp.Size))
 		}
 	}
-	titleOnlyAppend := hadUpdated && prev.Offset > startOffset && sawTitle && !sawNonTitle
-	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !prev.Updated.IsZero() && lastType == "custom-title"
-	if !titleOnlyAppend && !coldTrailingCustomTitle && (prev.Updated.IsZero() || info.ModTime().After(prev.Updated)) {
-		prev.Updated = info.ModTime()
+	st.TranscriptStamp, st.Tail = stamp, tail
+	snapshot := Session{Transcript: path, record: st.version()}
+	snapshot.record.offset = stamp.Size
+	if st.Offset != stamp.Size {
+		st.Tail, err = tailHash(f, st.Offset)
+		if err != nil {
+			return prev, false, readFailure(path, err)
+		}
 	}
-	if prev.Size != info.Size() || !prev.ModTime.Equal(info.ModTime()) {
-		prev.Size, prev.ModTime = info.Size(), info.ModTime()
-		changed = true
+	if err := snapshot.checkSource(f); err != nil {
+		return prev, false, readFailure(path, err)
 	}
-	return prev, changed, nil
+	// Until a non-title record is complete, the new mtime may belong
+	// entirely to a rename, including the first half of a split write.
+	noNewActivity := engine == "claude" && hadUpdated && stamp.Size > startOffset && !sawNonTitle
+	coldTrailingCustomTitle := !hadUpdated && engine == "claude" && !st.Updated.IsZero() && lastType == "custom-title"
+	if !noNewActivity && !coldTrailingCustomTitle && (st.Updated.IsZero() || info.ModTime().After(st.Updated)) {
+		st.Updated = info.ModTime()
+	}
+	// Codex titles come from a different file. Keep the last good title
+	// for this thread if that index fails to load during a rebuild.
+	if engine == "codex" && prev != nil && st.ID == prev.ID {
+		st.CustomTitle = prev.CustomTitle
+	}
+	return st, true, nil
+}
+
+func priorPrompts(ctx context.Context, engine string, f *os.File, end int64) (*promptSet, error) {
+	var prior fileState
+	want := func(line []byte) bool { return navRecordWanted(engine, "user", line) }
+	err := walkReplay(ctx, f, max(0, end-maxRecord), end, maxRecord, want, func(_, _ int64, line []byte) (bool, error) {
+		parseLine(engine, &prior, line)
+		return true, nil
+	})
+	return prior.seenPrompts, err
 }
 
 func defaultRecordReader(f *os.File) io.Reader { return f }
@@ -1236,8 +1678,8 @@ func (h *headHashReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (h *headHashReader) hash() string {
-	sum := sha256.Sum256(h.buf[:h.n])
+func hashBytes(b []byte) string {
+	sum := sha256.Sum256(b)
 	var hexBuf [sha256.Size * 2]byte
 	hex.Encode(hexBuf[:], sum[:])
 	return string(hexBuf[:])
@@ -1252,22 +1694,13 @@ func consume(ctx context.Context, path string, offset int64, visit func([]byte))
 		return offset, err
 	}
 	defer f.Close()
-	return consumeFileHead(ctx, f, offset, nil, visit, nil)
-}
-
-func consumeFile(ctx context.Context, f *os.File, offset int64, visit func([]byte)) (int64, error) {
-	return consumeFileHead(ctx, f, offset, nil, visit, nil)
-}
-
-func consumeFileHead(ctx context.Context, f *os.File, offset int64, hr *headHashReader, visit func([]byte), onSkipped func()) (int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
 	}
-	src := recordReader(f)
-	if hr != nil {
-		hr.r = src
-		src = hr
-	}
+	return consumeRecords(ctx, recordReader(f), offset, visit, nil)
+}
+
+func consumeRecords(ctx context.Context, src io.Reader, offset int64, visit func([]byte), onSkipped func()) (int64, error) {
 	r := consumeReaderPool.Get().(*bufio.Reader)
 	r.Reset(src)
 	defer func() {
@@ -1356,10 +1789,7 @@ func headHashFile(f *os.File) (string, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	sum := sha256.Sum256(b[:n])
-	var hexBuf [sha256.Size * 2]byte
-	hex.Encode(hexBuf[:], sum[:])
-	return string(hexBuf[:]), nil
+	return hashBytes(b[:n]), nil
 }
 
 type sourceKey struct {
@@ -1430,7 +1860,7 @@ func projectSession(st *fileState, native string) Session {
 		Engine: st.Engine, ID: st.ID, NativeTitle: native, FirstPrompt: st.FirstPrompt, RecentPrompt: st.RecentPrompt, FirstReply: st.FirstReply, Empty: st.Messages == 0 && st.FirstPrompt == "",
 		CWD: st.CWD, Created: st.Created, Updated: st.Updated, Messages: st.Messages,
 		Origin: st.Origin, Kind: KindOf(st.Engine, st.Origin), Home: st.Home, Transcript: st.Path,
-		recordSize: st.Size, recordModTime: st.ModTime, recordHead: st.Head,
+		record: st.version(),
 	}
 	if st.Interactive {
 		s.Kind = KindInteractive
@@ -1485,11 +1915,6 @@ func (r *sessionRawJSON) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-type indexTextBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
 type claudeIndexWire struct {
 	Type              string         `json:"type"`
 	Timestamp         string         `json:"timestamp"`
@@ -1514,9 +1939,12 @@ type codexIndexWire struct {
 	Type      string         `json:"type"`
 	Timestamp string         `json:"timestamp"`
 	Payload   sessionRawJSON `json:"payload"`
+	Metadata  struct {
+		CompactionOutput bool `json:"compaction_output"`
+	} `json:"metadata"`
 }
 
-func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []indexTextBlock, fallback bool) {
+func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks []providers.TextBlock, fallback bool) {
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
 		return false, "", nil, false
@@ -1538,7 +1966,7 @@ func decodeIndexContent(raw sessionRawJSON) (isStr bool, strVal string, blocks [
 	return false, "", nil, false
 }
 
-func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+func replyPreviewWire(isStr bool, strVal string, blocks []providers.TextBlock) string {
 	oneLine := func(raw string) string {
 		return model.OneLineBounded(redact.Text(raw), firstReplyLimit)
 	}
@@ -1556,57 +1984,11 @@ func replyPreviewWire(isStr bool, strVal string, blocks []indexTextBlock) string
 	return ""
 }
 
-func codexUserContentTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
+func codexUserMessageWire(isStr bool, strVal string, blocks []providers.TextBlock) providers.CodexUserMessage {
 	if isStr {
-		return strVal
+		blocks = []providers.TextBlock{{Type: "text", Text: strVal}}
 	}
-	var parts []string
-	blockType := func(k int) string { return blocks[k].Type }
-	blockText := func(k int) string { return blocks[k].Text }
-	for i := range blocks {
-		switch blocks[i].Type {
-		case "text", "input_text", "output_text":
-			if providers.IsCodexImageFramingBlock(i, len(blocks), blockType, blockText) {
-				continue
-			}
-			if blocks[i].Text != "" {
-				parts = append(parts, blocks[i].Text)
-			}
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-func claudeUserPromptTextWire(isStr bool, strVal string, blocks []indexTextBlock) string {
-	if isStr {
-		if strVal == "" || providers.IsHarnessInjectedUserText(strVal) {
-			return ""
-		}
-		return strVal
-	}
-	var first string
-	var parts []string
-	for i := range blocks {
-		if blocks[i].Type != "text" {
-			continue
-		}
-		t := blocks[i].Text
-		if strings.TrimSpace(t) == "" || providers.IsHarnessInjectedUserText(t) {
-			continue
-		}
-		if first == "" && parts == nil {
-			first = t
-		} else {
-			if parts == nil {
-				parts = []string{first}
-			}
-			parts = append(parts, t)
-		}
-	}
-	if parts != nil {
-		return strings.Join(parts, "\n")
-	}
-	return first
+	return providers.CodexUserChunks(blocks)
 }
 
 func noteClaudeSessionPromptKeys(st *fileState, uuid, originMsgID string) bool {
@@ -1709,7 +2091,7 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	}
 	var isStr bool
 	var strVal string
-	var blocks []indexTextBlock
+	var blocks []providers.TextBlock
 	needContent := (w.Type == "user" && !w.IsSidechain && !w.IsCompactSummary && !w.IsMeta && !(origin.Kind == "task-notification" && w.PromptSource == "system" && w.TurnOrigin == "task_notification")) ||
 		(w.Type == "assistant" && st.FirstReply == "" && st.FirstPrompt != "" && !w.IsSidechain && !w.IsAPIErrorMessage)
 	if needContent {
@@ -1742,7 +2124,8 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 	if w.SessionID != "" {
 		st.ID = w.SessionID
 	}
-	if w.CWD != "" {
+	// A virtual cd changes later records, not the session's launch directory.
+	if st.CWD == "" && w.CWD != "" {
 		st.CWD = w.CWD
 	}
 	noteOrigin(st, "claude", w.Entrypoint)
@@ -1767,7 +2150,7 @@ func parseClaudeWire(st *fileState, line []byte) (string, bool) {
 		if !needContent {
 			return w.Type, true
 		}
-		raw := claudeUserPromptTextWire(isStr, strVal, blocks)
+		raw := providers.ClaudeUserText(strVal, blocks)
 		if strings.TrimSpace(raw) == "" {
 			return w.Type, true
 		}
@@ -1796,6 +2179,16 @@ func parseCodexWire(st *fileState, line []byte) bool {
 	pb := bytes.TrimSpace(w.Payload)
 	isObj := len(pb) > 0 && pb[0] == '{'
 
+	if w.Metadata.CompactionOutput && (w.Type == "response_item" || w.Type == "event_msg") {
+		stamp := parseTimestamp(w.Timestamp)
+		if stamp.After(st.Updated) {
+			st.Updated = stamp
+		}
+		if !stamp.IsZero() && (st.Created.IsZero() || stamp.Before(st.Created)) {
+			st.Created = stamp
+		}
+		return true
+	}
 	switch w.Type {
 	case "session_meta":
 		var p struct {
@@ -1815,6 +2208,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		}
 		origin := p.Originator
 		parent := p.ParentThreadID
+		hasSpawn := false
 		if sb := bytes.TrimSpace(p.Source); len(sb) > 0 {
 			switch sb[0] {
 			case '"':
@@ -1824,11 +2218,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			case '{':
 				if parent == "" {
 					var src struct {
-						Subagent struct {
-							ThreadSpawn struct {
-								ParentThreadID string `json:"parent_thread_id"`
-							} `json:"thread_spawn"`
-						} `json:"subagent"`
+						Subagent sessionRawJSON `json:"subagent"`
 					}
 					if err := json.Unmarshal(sb, &src); err != nil {
 						var te *json.UnmarshalTypeError
@@ -1836,7 +2226,20 @@ func parseCodexWire(st *fileState, line []byte) bool {
 							return false
 						}
 					}
-					parent = src.Subagent.ThreadSpawn.ParentThreadID
+					if sub := bytes.TrimSpace(src.Subagent); len(sub) > 0 && sub[0] == '{' {
+						var sa struct {
+							ThreadSpawn sessionRawJSON `json:"thread_spawn"`
+						}
+						if err := json.Unmarshal(sub, &sa); err != nil {
+							var te *json.UnmarshalTypeError
+							if errors.As(err, &te) {
+								return false
+							}
+						}
+						if ts := bytes.TrimSpace(sa.ThreadSpawn); len(ts) > 0 && ts[0] == '{' {
+							hasSpawn = true
+						}
+					}
 				}
 			}
 		}
@@ -1854,12 +2257,13 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			st.CWD = p.CWD
 		}
 		noteOrigin(st, "codex", origin)
-		st.Root = parent == ""
+		st.Root = parent == "" && !hasSpawn
 		return true
 
 	case "response_item":
 		var p struct {
 			Type    string         `json:"type"`
+			ID      string         `json:"id"`
 			Role    string         `json:"role"`
 			Content sessionRawJSON `json:"content"`
 		}
@@ -1873,7 +2277,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		}
 		var isStr bool
 		var strVal string
-		var blocks []indexTextBlock
+		var blocks []providers.TextBlock
 		if p.Type == "message" && (p.Role == "user" || (p.Role == "assistant" && st.FirstReply == "" && st.FirstPrompt != "")) {
 			var fb bool
 			isStr, strVal, blocks, fb = decodeIndexContent(p.Content)
@@ -1900,15 +2304,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 		if p.Role != "user" {
 			return true
 		}
-		text, ok := promptText(codexUserContentTextWire(isStr, strVal, blocks))
-		if !ok {
-			return true
-		}
-		st.Messages++
-		st.RecentPrompt = text
-		if st.FirstPrompt == "" {
-			st.FirstPrompt = text
-		}
+		noteCodexPrompt(st, p.ID, codexUserMessageWire(isStr, strVal, blocks))
 		return true
 
 	case "event_msg":
@@ -1927,10 +2323,7 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			}
 		}
 		var turnTrigger string
-		var itemType string
-		var isStr bool
-		var strVal string
-		var blocks []indexTextBlock
+		var reply string
 		switch p.Type {
 		case "task_started":
 			if tb := bytes.TrimSpace(p.TurnAttribution); len(tb) > 0 && tb[0] == '{' {
@@ -1949,8 +2342,9 @@ func parseCodexWire(st *fileState, line []byte) bool {
 			if st.FirstReply == "" && st.FirstPrompt != "" {
 				if ib := bytes.TrimSpace(p.Item); len(ib) > 0 && ib[0] == '{' {
 					var item struct {
-						Type    string         `json:"type"`
-						Content sessionRawJSON `json:"content"`
+						Type     string         `json:"type"`
+						Delivery string         `json:"delivery"`
+						Content  sessionRawJSON `json:"content"`
 					}
 					if err := json.Unmarshal(ib, &item); err != nil {
 						var te *json.UnmarshalTypeError
@@ -1958,13 +2352,12 @@ func parseCodexWire(st *fileState, line []byte) bool {
 							return false
 						}
 					}
-					itemType = item.Type
-					if itemType == "AgentMessage" {
-						var fb bool
-						isStr, strVal, blocks, fb = decodeIndexContent(item.Content)
+					if item.Type == "AgentMessage" && item.Delivery != "async" {
+						isStr, strVal, blocks, fb := decodeIndexContent(item.Content)
 						if fb {
 							return false
 						}
+						reply = replyPreviewWire(isStr, strVal, blocks)
 					}
 				}
 			}
@@ -1986,8 +2379,8 @@ func parseCodexWire(st *fileState, line []byte) bool {
 				st.FirstReply = replyPreviewWire(true, p.Message, nil)
 			}
 		case "item_completed":
-			if st.FirstReply == "" && st.FirstPrompt != "" && itemType == "AgentMessage" {
-				st.FirstReply = replyPreviewWire(isStr, strVal, blocks)
+			if reply != "" {
+				st.FirstReply = reply
 			}
 		case "user_message":
 			if text, ok := promptText(p.Message); ok {
@@ -2019,8 +2412,8 @@ func parseCodexWire(st *fileState, line []byte) bool {
 // A record's type is not always a leading field: Claude writes an assistant
 // record's top-level type after message.content, so a long answer sits past
 // the head window. providers.SearchRecordRole reads only the leading fields
-// and answers "?" when they do not decide; such a record is decoded until the
-// first reply is known instead of being mistaken for tool traffic. The decoded
+// and answers "?" when they do not decide. After the first reply, the same
+// user-record filter as chat navigation can skip known assistant lines. The decoded
 // type then decides what it is, so text that merely contains a type spelling
 // can never classify a record.
 var (
@@ -2029,12 +2422,10 @@ var (
 	typeTagAITitle      = []byte(`"type":"ai-title"`)
 	typeTagSummary      = []byte(`"type":"summary"`)
 	typeTagSessionMeta  = []byte(`"type":"session_meta"`)
-	typeTagMessage      = []byte(`"type":"message"`)
 	typeTagEventMsg     = []byte(`"type":"event_msg"`)
 	typeTagUserMessage  = []byte(`"type":"user_message"`)
 	typeTagTaskStarted  = []byte(`"type":"task_started"`)
 	typeTagAgentMessage = []byte(`"type":"agent_message"`)
-	typeTagAgentMsgCap  = []byte(`"type":"AgentMessage"`)
 )
 
 func relevant(engine string, st *fileState, line []byte) bool {
@@ -2050,11 +2441,7 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "assistant":
 			return st.FirstReply == ""
 		case "?":
-			// "?" is an assistant record whose type follows its content (the
-			// CLI's own order), or an attachment whose nested object precedes
-			// its top-level type. Decode assistant lines until the first reply
-			// is known, and always keep queued_command attachments.
-			return st.FirstReply == "" || providers.ClaudeQueuedAttachmentPrefix(head)
+			return st.FirstReply == "" || navRecordWanted("claude", "user", head)
 		}
 		// A title or system record: those write their type as a leading field.
 		return bytes.Contains(head, typeTagSystem) || bytes.Contains(head, typeTagCustomTitle) ||
@@ -2069,13 +2456,13 @@ func relevant(engine string, st *fileState, line []byte) bool {
 		case "assistant":
 			return st.FirstReply == ""
 		case "?":
-			// A message-shaped record whose role is missing; tool traffic and
-			// inter-agent messages stay out of the decode path.
-			return bytes.Contains(head, typeTagMessage)
+			// Content can precede both type and role. A payload with an
+			// undecided prefix can still hold a new prompt after the first reply.
+			return bytes.Contains(line, []byte(`"payload"`))
 		}
 		if bytes.Contains(head, typeTagEventMsg) {
 			return bytes.Contains(head, typeTagUserMessage) || bytes.Contains(head, typeTagTaskStarted) ||
-				st.FirstReply == "" && (bytes.Contains(head, typeTagAgentMessage) || bytes.Contains(head, typeTagAgentMsgCap))
+				st.FirstReply == "" && bytes.Contains(head, typeTagAgentMessage)
 		}
 	}
 	return false
@@ -2085,7 +2472,7 @@ func parseClaude(st *fileState, o map[string]any) {
 	if id := str(o["sessionId"]); id != "" {
 		st.ID = id
 	}
-	if cwd := str(o["cwd"]); cwd != "" {
+	if cwd := str(o["cwd"]); st.CWD == "" && cwd != "" {
 		st.CWD = cwd
 	}
 	noteOrigin(st, "claude", str(o["entrypoint"]))
@@ -2161,9 +2548,41 @@ func noteClaudeSessionPrompt(st *fileState, o map[string]any) bool {
 	return true
 }
 
+func noteCodexPrompt(st *fileState, id string, m providers.CodexUserMessage) {
+	// Native blocks were classified before joining. Reapplying the generic
+	// harness filter would hide quoted or incomplete question envelopes.
+	if strings.HasPrefix(strings.TrimSpace(m.Raw), "Caveat:") {
+		return
+	}
+	text := model.OneLineBounded(stripLeadingPastedTags(m.Text), firstPromptLimit)
+	if text == "" {
+		return
+	}
+	// Keep all IDs during this scan. The published index retains at most
+	// maxSeenPrompts, and never stores these IDs on disk.
+	if id != "" {
+		if st.seenPrompts == nil {
+			st.seenPrompts = &promptSet{seen: map[string]bool{}}
+		}
+		if st.seenPrompts.seen[id] {
+			return
+		}
+		st.seenPrompts.seen[id] = true
+	}
+	st.Messages++
+	st.RecentPrompt = text
+	if st.FirstPrompt == "" {
+		st.FirstPrompt = text
+	}
+}
+
 func parseCodex(st *fileState, o map[string]any) {
 	p := obj(o["payload"])
-	switch str(o["type"]) {
+	kind := str(o["type"])
+	if (kind == "response_item" || kind == "event_msg") && obj(o["metadata"])["compaction_output"] == true {
+		return
+	}
+	switch kind {
 	case "session_meta":
 		if id := str(p["id"]); id != "" {
 			st.ID = id
@@ -2173,10 +2592,8 @@ func parseCodex(st *fileState, o map[string]any) {
 		}
 		noteOrigin(st, "codex", codexOrigin(p))
 		parent := str(p["parent_thread_id"])
-		if parent == "" {
-			parent = str(nested(p["source"], "subagent", "thread_spawn", "parent_thread_id"))
-		}
-		st.Root = parent == ""
+		spawn := obj(nested(p["source"], "subagent", "thread_spawn"))
+		st.Root = parent == "" && spawn == nil
 	case "response_item":
 		if str(p["type"]) != "message" {
 			return
@@ -2194,15 +2611,7 @@ func parseCodex(st *fileState, o map[string]any) {
 		if str(p["role"]) != "user" {
 			return
 		}
-		text, ok := promptText(codexUserContentText(p["content"]))
-		if !ok {
-			return
-		}
-		st.Messages++
-		st.RecentPrompt = text
-		if st.FirstPrompt == "" {
-			st.FirstPrompt = text
-		}
+		noteCodexPrompt(st, str(p["id"]), providers.CodexUserContent(p["content"]))
 	case "event_msg":
 		if str(p["type"]) == "task_started" {
 			// A TUI turn: codex resume writes no new session_meta, only
@@ -2369,38 +2778,17 @@ func replyPreview(v any) string {
 	return ""
 }
 
-func codexUserContentText(v any) string {
-	switch value := v.(type) {
-	case string:
-		return value
-	case []any:
-		var parts []string
-		blockType := func(k int) string { return str(obj(value[k])["type"]) }
-		blockText := func(k int) string { return str(obj(value[k])["text"]) }
-		for i, chunk := range value {
-			c := obj(chunk)
-			switch str(c["type"]) {
-			case "text", "input_text", "output_text":
-				if providers.IsCodexImageFramingBlock(i, len(value), blockType, blockText) {
-					continue
-				}
-				if t := str(c["text"]); t != "" {
-					parts = append(parts, t)
-				}
-			}
-		}
-		return strings.Join(parts, "\n")
-	}
-	return ""
-}
-
 func codexMetaID(path string) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(io.LimitReader(f, maxRecord+1), 64*1024)
+	return codexMetaIDFile(f)
+}
+
+func codexMetaIDFile(f io.ReaderAt) string {
+	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, maxRecord+1), 64*1024)
 	line, err := r.ReadString('\n')
 	if len(line) > maxRecord || err != nil && line == "" {
 		return ""
@@ -2425,78 +2813,6 @@ func codexMetaID(path string) string {
 		return ""
 	}
 	return meta.Payload.ID
-}
-
-// threadTitles is codexThreadTitles, read again only when session_index.jsonl
-// changed size or mtime (S11: it was read on every scan).
-func (ix *Index) threadTitles(home string) map[string]string {
-	path := filepath.Join(home, "session_index.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil
-	}
-	if c, ok := ix.titleCache[path]; ok && c.size == info.Size() && c.mtime.Equal(info.ModTime()) {
-		return c.titles
-	}
-	titles := codexThreadTitles(home)
-	if ix.titleCache == nil {
-		ix.titleCache = map[string]titleCache{}
-	}
-	ix.titleCache[path] = titleCache{size: info.Size(), mtime: info.ModTime(), titles: titles}
-	return titles
-}
-
-type titleCache struct {
-	size   int64
-	mtime  time.Time
-	titles map[string]string
-}
-
-// codexThreadTitles reads the CLI's own session index, where a Codex thread
-// may have a native name. Failure is silent: titles then fall back to the
-// first prompt.
-func codexThreadTitles(home string) map[string]string {
-	path := filepath.Join(home, "session_index.jsonl")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	out := map[string]string{}
-	type indexRow struct {
-		ID         string `json:"id"`
-		ThreadName string `json:"thread_name"`
-	}
-	for len(b) > 0 {
-		var line []byte
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line = b[:i]
-			b = b[i+1:]
-		} else {
-			line = b
-			b = nil
-		}
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var row indexRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			var te *json.UnmarshalTypeError
-			if errors.As(err, &te) {
-				var o map[string]any
-				if json.Unmarshal(line, &o) == nil {
-					if id := str(o["id"]); id != "" {
-						out[id] = model.TitleLine(str(o["thread_name"]))
-					}
-				}
-			}
-			continue
-		}
-		if row.ID != "" {
-			out[row.ID] = model.TitleLine(row.ThreadName)
-		}
-	}
-	return out
 }
 
 func str(v any) string { s, _ := v.(string); return s }
@@ -2540,14 +2856,20 @@ func (ix *Index) cacheLocation() (string, error) {
 }
 
 // loadCache reads a reusable index. needsPersist is true for a cache written
-// by an older compatible version: its states are valid as-is but must be
-// rewritten to the current version on the next scan save. A cache below
-// minCacheVersion, or an unreadable one, yields an empty index.
+// by an older compatible version. The next scan saves retained states at
+// the new version. Unreadable and incompatible caches yield an empty index.
 func loadCache(path string) (files map[string]*fileState, needsPersist bool) {
 	var c cacheFile
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Files == nil || c.Version < minCacheVersion || c.Version > cacheVersion {
 		return map[string]*fileState{}, false
+	}
+	if c.Version < 14 {
+		for path, st := range c.Files {
+			if st == nil || st.Engine == "claude" {
+				delete(c.Files, path)
+			}
+		}
 	}
 	return c.Files, c.Version != cacheVersion
 }

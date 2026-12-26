@@ -12,11 +12,73 @@ package procid
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 )
+
+// UnreadableProcess is one live same-user process whose working directory
+// could not be read during SnapshotProcesses. SnapshotProcesses still returns
+// a non-nil error carrying every such process, so callers that already know
+// the process is theirs (or excluded) can decide whether occupancy is really
+// unknown. It is an error value so callers can extract it with errors.As.
+type UnreadableProcess struct {
+	PID  int
+	Comm string
+	Err  error
+}
+
+func (p *UnreadableProcess) Error() string {
+	if p == nil {
+		return ""
+	}
+	who := fmt.Sprintf("%d", p.PID)
+	if p.Comm != "" {
+		who = fmt.Sprintf("%d(%s)", p.PID, p.Comm)
+	}
+	msg := fmt.Sprintf("无法读取进程 %s 的工作目录", who)
+	if p.Err != nil {
+		msg += "：" + p.Err.Error()
+	}
+	return msg
+}
+
+func (p *UnreadableProcess) Unwrap() error {
+	if p == nil {
+		return nil
+	}
+	return p.Err
+}
+
+// UnreadableProcesses returns every UnreadableProcess carried by err.
+func UnreadableProcesses(err error) []UnreadableProcess {
+	var out []UnreadableProcess
+	collectUnreadable(err, &out)
+	return out
+}
+
+func collectUnreadable(err error, out *[]UnreadableProcess) {
+	if err == nil {
+		return
+	}
+	if up, ok := err.(*UnreadableProcess); ok {
+		if up != nil {
+			*out = append(*out, *up)
+		}
+		return
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			collectUnreadable(child, out)
+		}
+		return
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		collectUnreadable(single.Unwrap(), out)
+	}
+}
 
 // Info is one process's identity and scheduling metadata. Session is 0 on
 // platforms where the kernel does not expose it as a number (Darwin).
@@ -57,12 +119,13 @@ type TreeSnapshot struct {
 }
 
 // PIDs returns every process id observed in the snapshot. ok is false when
-// the snapshot could not be taken.
+// the snapshot could not be taken. The returned slice is a copy so callers
+// sharing a coalesced snapshot cannot mutate its internals.
 func (s TreeSnapshot) PIDs() ([]int, bool) {
 	if !s.ok {
 		return nil, false
 	}
-	return s.pids, true
+	return append([]int(nil), s.pids...), true
 }
 
 // Tree returns pid and every descendant present in the snapshot.

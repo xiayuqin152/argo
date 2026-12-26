@@ -7,27 +7,34 @@ const now = Date.parse('2026-11-05T12:00:00Z');
 const at = (min) => new Date(now - min * 60000).toISOString();
 const task = (id, extra = {}) => ({ id, name: id, cli: 'dscc', autonomy: 'workspace-shell', state: 'running', outcome: 'running', created: at(1), workdir: '/w', ...extra });
 
-test('lists tasks without a leader run, newest first, grouped by team', () => {
-  const g = B.taskGroups([
-    task('lead-member', { run: 'run-1' }),
+test('active tasks go under their owning session, unattached tasks remain at workspace level', () => {
+  const rows = [
+    task('lead-member', { run: 'lead' }),
     task('a', { team: 'nightly', created: at(5) }),
-    task('b', { created: at(3) }),
-    task('c', { team: 'nightly', created: at(1), state: 'queued', outcome: 'running', queueMessage: '等 dscc 名额（已运行 6/6）' }),
-    task('old', { state: 'done', outcome: 'reported_done', created: at(3000), finished: at(2000) }),
-    task('old-continuing', { state: 'done', outcome: 'unreported', created: at(3000), finished: at(2000), autoPending: true }),
-  ], now);
-  assert.deepEqual(g.groups.map((x) => [x.label, x.tasks.map((t) => t.id)]), [['nightly', ['c', 'a']], ['未分组', ['b', 'old-continuing']]]);
-  assert.equal(g.total, 4);
-  assert.equal(g.active, 2);
-  assert.equal(g.queued, 1);
-  assert.equal(B.groupSummary(g), '2 运行中，1 排队');
+    task('unattached', { run: 'closed', created: at(3) }),
+    task('queued', { team: 'nightly', state: 'queued' }),
+    task('done', { state: 'done', outcome: 'reported_done' }),
+    task('old', { state: 'done', outcome: 'failed', finished: at(2000) }),
+    task('ask', { state: 'done', outcome: 'blocked', finished: at(3) }),
+    task('continuing', { state: 'done', outcome: 'unreported', created: at(3000), finished: at(2000), autoPending: true }),
+  ];
+  const items = [{ run: 'lead' }];
+  const ids = (filter, needle) => [...B.sidebarTasks(rows, items, { now, filter, needle })].map(([k, g]) => [k, g.map(t => t.id)]);
+  assert.deepEqual(ids('all'), [['lead', ['lead-member']], ['', ['ask', 'queued', 'unattached', 'a', 'continuing']]]);
+  assert.deepEqual(ids('working', 'nightly'), [['', ['queued', 'a']]]);
+  assert.deepEqual(ids('attention'), [['', ['ask']]]);
+  assert.deepEqual(ids('unseen'), []);
 });
 
-test('caps the rows and counts the rest', () => {
-  const many = Array.from({ length: B.MAX_ROWS + 4 }, (_, i) => task('t' + i, { created: at(i) }));
-  const g = B.taskGroups(many, now);
-  assert.equal(g.groups[0].tasks.length, B.MAX_ROWS);
-  assert.equal(g.hidden, 4);
+test('agent feed and workspace poll collapse rounds and do not revive completed work', () => {
+  const rows = [task('old', { taskID: 'f', run: 'lead', created: at(3), state: 'failed' }), task('ended', { run: 'lead' })];
+  const items = [{ run: 'lead', agent: { run: 'lead', members: [
+    { name: 'now', started: at(1), task: task('now', { taskID: 'f', latest: 'now' }) },
+    { name: 'ended', started: at(1), task: task('ended', { state: 'done', outcome: 'reported_done' }) },
+    { name: 'outside', started: at(2), task: task('outside') },
+    { name: 'native' },
+  ] } }];
+  assert.deepEqual(B.sidebarTasks(rows, items, { now }).get('lead').map(t => t.name), ['now', 'outside']);
 });
 
 test('row words: queue, auto-continue, outcome, attention', () => {
@@ -41,28 +48,20 @@ test('row words: queue, auto-continue, outcome, attention', () => {
   assert.equal(B.rowTone(task('b', { state: 'done', outcome: 'blocked' })), 'waiting');
   assert.equal(B.rowTone(task('n', { state: 'done', outcome: 'unreported', autoNext: 'x' })), 'done');
   assert.equal(B.rowTone(task('q', { state: 'queued' })), 'queued');
-  const g = B.taskGroups([task('u', { state: 'done', outcome: 'unreported', finished: at(1) }), task('c', { state: 'cancelled', outcome: 'cancelled', finished: at(1) })], now);
-  assert.equal(g.attention, 1);
+  const g = B.sidebarTasks([task('u', { state: 'done', outcome: 'unreported', finished: at(1) }), task('c', { state: 'cancelled', outcome: 'cancelled', finished: at(1) })], [], { now });
+  assert.deepEqual(g.get('').map(t => t.id), ['u']);
   const detail = B.rowDetail(task('q', { state: 'queued', queueMessage: '负载 30.0/48 超过阈值 0.50', autoRound: 1, autoLimit: 2 }));
   assert.match(detail, /排队原因：负载 30\.0\/48/);
   assert.match(detail, /自动续跑第 1\/2 次/);
   assert.match(detail, /dscc · 改文件 \+ 跑命令/, 'the level by its shared name, not the raw id');
 });
 
-test('tasks without a lead waiting on the user reach the status bar (FT20-05)', () => {
-  const { waitingTasks, waitingItem } = B;
-  const t = (id, extra) => ({ id, name: id, state: 'done', outcome: 'blocked', ask: '选哪个？', created: '2026-11-06T00:00:00Z', ...extra });
-  const tasks = [
-    t('older', { finished: '2026-11-06T01:00:00Z' }), t('newer', { finished: '2026-11-06T02:00:00Z' }),
-    t('led', { run: 'lead' }), t('dep', { state: 'queued', ask: '' }), t('running', { state: 'running' }),
-    t('auto', { autoPending: true }), t('done', { outcome: 'reported_done', ask: '' }),
-  ];
-  assert.deepEqual(waitingTasks(tasks).map((x) => x.id), ['newer', 'older']);
-  const item = waitingItem(tasks);
-  assert.equal(item.text, '2 个后台任务等你回答');
-  assert.equal(item.first, 'newer');
-  assert.match(item.title, /^newer：选哪个？\nolder：选哪个？\n/);
-  assert.equal(waitingItem([t('led', { run: 'x' })]), null);
+test('blocked tasks show status without a question or a reply command', () => {
+  for (const run of ['lead', '']) {
+    const t = task('blocked', { run, state: 'done', outcome: 'blocked', ask: '选哪个？' });
+    assert.equal(B.rowState(t), '受阻');
+    assert.doesNotMatch(B.rowDetail(t), /选哪个|task answer/);
+  }
 });
 
 // FT89-01: 「mycc 17/30 · dscc 6/6」; CLIs without a limit merge into one count.
@@ -108,12 +107,6 @@ test('fill reminders', () => {
 test('FT30-03 the row tooltip carries the base distance', () => {
   const t = { id: 't1', name: 'n', cli: 'claude', autonomy: 'full', state: 'running', workdir: '/w', worktree: { base: 'main', distance: { behind: 2, ahead: 1 } } };
   assert.match(B.rowDetail(t), /\n落后 main 2 · 领先 1\n/);
-});
-
-test('rows the server left out still count (BG1-19)', () => {
-  const g = B.taskGroups([task('a')], now, 7);
-  assert.equal(g.total, 8);
-  assert.equal(g.hidden, 7);
 });
 
 test('a continuation that will not happen needs the lead (BG1-18)', () => {

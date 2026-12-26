@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,23 +22,19 @@ import (
 	"loom/internal/procid"
 	"loom/internal/server"
 	"loom/internal/statefile"
-	"loom/internal/vscode"
+	"loom/internal/supervise"
 )
 
 // stackArgs are the serve flags a restarted serve stack starts with.
 type stackArgs struct {
 	supervisor int    // pid, 0 when serve is not supervised
 	sdir       string // the supervisor's state (identity records)
-	port       int
-	tokenFile  string
-	local      bool
-	link       string
+	serveOptions
 }
 
 // newDrift is the 设置 › 关于 component board (UD-03): serve itself, its
 // supervisor (restartable with serve when nothing is in flight), ptyd
-// (restartable when it has no terminal), the editor's supervisor
-// (restartable when no editor window is open) and the Agent wrappers (never:
+// (restartable when it has no terminal) and the Agent wrappers (never:
 // they end with their Agent).
 func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 	id, err := drift.NewProc()
@@ -59,12 +54,6 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 		{Name: "agents", Label: "Agent 包装进程", PIDs: liveWrapperPIDs,
 			Why: "包装进程随 Agent 一起运行，不能单独重启；结束这个 Agent 并续接后，它会用新版本启动"},
 	}
-	if f.vscode != nil {
-		sources = append(sources, drift.Source{Name: "vscode", Label: "编辑器守护进程",
-			PIDs: func() []int { return pidList(vscode.SupervisorPID(f.vscode.Layout())) },
-			Restart: &drift.Restarter{Idle: f.editorIdle, Run: func(context.Context) error { return f.vscode.RestartIfIdle() },
-				Why: "没有打开的编辑器窗口时才重启；下次打开编辑器时用新版本启动"}})
-	}
 	return drift.New(id, drift.SelfLabel(server.Version, server.Commit), sources...), nil
 }
 
@@ -72,17 +61,13 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 // its recorded start time and executable on every call (BG60-02): after it
 // died its pid may name any other program.
 func (a stackArgs) supervisorPIDs() []int {
-	if a.supervisor <= 0 || verifySupervisorPID(a.supervisor, a.sdir) != nil {
+	if a.supervisor <= 0 {
+		return nil
+	}
+	if _, err := verifySupervisorPID(a.supervisor, a.sdir); err != nil {
 		return nil
 	}
 	return []int{a.supervisor}
-}
-
-func pidList(pid int) []int {
-	if pid <= 0 {
-		return nil
-	}
-	return []int{pid}
 }
 
 func (f *features) ptydPIDs() []int {
@@ -91,10 +76,10 @@ func (f *features) ptydPIDs() []int {
 		return nil
 	}
 	pid, err := s.PTY.PingWithin(time.Second, time.Second)
-	if err != nil {
+	if err != nil || pid <= 0 {
 		return nil
 	}
-	return pidList(pid)
+	return []int{pid}
 }
 
 func (f *features) ptydIdle() (bool, string) {
@@ -106,8 +91,14 @@ func (f *features) ptydIdle() (bool, string) {
 	if err != nil {
 		return false, "读不到终端列表：" + err.Error()
 	}
-	if len(list) > 0 {
-		return false, fmt.Sprintf("还有 %d 个终端", len(list))
+	ownedCount := 0
+	for _, t := range list {
+		if !t.External {
+			ownedCount++
+		}
+	}
+	if ownedCount > 0 {
+		return false, fmt.Sprintf("还有 %d 个终端", ownedCount)
 	}
 	return true, ""
 }
@@ -125,13 +116,6 @@ func (f *features) restartPTYD(context.Context) error {
 	})
 }
 
-func (f *features) editorIdle() (bool, string) {
-	if n := f.vscode.OpenWindows(); n > 0 {
-		return false, fmt.Sprintf("%d 个编辑器窗口开着", n)
-	}
-	return true, ""
-}
-
 // stackIdle: nothing would notice serve going away for a few seconds. Agents
 // keep running in ptyd, but a working one may be in the middle of a browser
 // or task call to serve.
@@ -144,9 +128,7 @@ func (f *features) stackIdle() (bool, string) {
 	if f.sched != nil {
 		b.scheduled = f.sched.Running()
 	}
-	if g := f.gateway.Load(); g != nil {
-		b.upgrading = g.Upgrading()
-	}
+	b.upgrading = f.updating.Load()
 	return b.idle()
 }
 
@@ -328,6 +310,29 @@ func liveWrapperPIDs() []int {
 	return out
 }
 
+// stripLoomCallerEnv removes outer Argo task/run/terminal caller identity
+// variables so a daemon-spawned helper does not forward stale launcher claims
+// to `cli.operator`. Kept for compatibility; daemon spawns use
+// stripDaemonCallerEnv to strip every caller-scoped variable.
+func stripLoomCallerEnv(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, e := range env {
+		key, _, _ := strings.Cut(e, "=")
+		switch key {
+		case "LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID":
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+// stripDaemonCallerEnv removes every per-terminal, per-run and per-task
+// caller environment variable before a daemon helper is spawned.
+func stripDaemonCallerEnv(env []string) []string {
+	return supervise.StripCallerEnv(env)
+}
+
 // spawnStackRestart starts `loomd _restart-stack` detached. The supervisor
 // and `loomd stop` signal serve's pid only, so the helper outlives serve.
 func spawnStackRestart(a stackArgs) error {
@@ -351,29 +356,20 @@ func spawnStackRestart(a stackArgs) error {
 	}
 	defer log.Close()
 	cmd := exec.Command(exe, append([]string{"_restart-stack"}, a.serveFlags()...)...)
+	cmd.Env = stripDaemonCallerEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = log, log
+	daemonLeaveTermScope(cmd, "restart-stack")
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	return cmd.Process.Release()
 }
 
-func (a stackArgs) serveFlags() []string {
-	out := []string{"--port", strconv.Itoa(a.port), "--token-file", a.tokenFile}
-	if a.local {
-		out = append(out, "--local")
-	}
-	if a.link != "" {
-		out = append(out, "--link", a.link)
-	}
-	return out
-}
-
 // The steps of `_restart-stack`, vars for failure injection.
 var (
 	stopStack          = stopCommand
-	startStack         = func(a stackArgs) error { return serveCommand(append([]string{"--daemon"}, a.serveFlags()...)) }
-	stackSupervisorUp  = supervisorVerified
+	startStack         = func(a stackArgs) error { return runServeArgs(append([]string{"--daemon"}, a.serveFlags()...)) }
+	stackSupervisorUp  = func() bool { return buildSupervisorStatus().Verified }
 	restartStackSettle = 500 * time.Millisecond // let serve answer the request that asked for this
 )
 
@@ -385,12 +381,17 @@ var (
 // recorded for the next serve to show (BG60-05).
 func restartStackCommand(args []string) error {
 	f := flag.NewFlagSet("argo _restart-stack", flag.ContinueOnError)
-	port := f.Int("port", 0, "")
-	tokenFile := f.String("token-file", "", "")
-	local := f.Bool("local", false, "")
-	link := f.String("link", "", "")
-	if err := parseCommand(f, args); err != nil || *port <= 0 || *tokenFile == "" {
+	var a stackArgs
+	a.bindServeFlags(f, 0)
+	if err := parseCommand(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || a.port <= 0 || a.port > 65535 || a.tokenFile == "" {
 		return usageError(errors.New("usage: argo _restart-stack --port N --token-file FILE [--local] [--link PATH]"))
+	}
+	ignoreInheritedTermScopeIfVerifiedServeParent()
+	if err := requireOperatorCLIWithTargets("argo _restart-stack", false, "重启本地 Argo 服务与看护进程属于破坏性运维操作，仅允许服务自身或用户交互终端执行", a.tokenFile); err != nil {
+		return err
 	}
 	time.Sleep(restartStackSettle)
 	fmt.Fprintf(os.Stderr, "%s restart-stack: 重启看护进程与 Argo 服务（UD-03）\n", time.Now().Format(time.RFC3339))
@@ -402,7 +403,6 @@ func restartStackCommand(args []string) error {
 		}
 		return err
 	}
-	a := stackArgs{port: *port, tokenFile: *tokenFile, local: *local, link: *link}
 	err := startStack(a)
 	failed := err
 	if err != nil && stackSupervisorUp() {
@@ -424,13 +424,6 @@ func restartStackCommand(args []string) error {
 }
 
 func stackRestartFile() (string, error) { return paths.State("restart-stack-failed.json") }
-
-// supervisorVerified reports a running supervisor whose identity checks.
-func supervisorVerified() bool {
-	pid := supervisorRunning()
-	sdir, err := superviseDir()
-	return pid > 0 && err == nil && verifySupervisorPID(pid, sdir) == nil
-}
 
 // recordStackRestart keeps a failed restart for the next serve (stopped:
 // the stack was down when it failed); a successful one clears an older

@@ -7,6 +7,7 @@ package worktrees
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -852,6 +853,112 @@ func TestScriptInterpreterMatches(t *testing.T) {
 			t.Errorf("scriptInterpreter(%q) = %v, want %v", name, got, want)
 		}
 	}
+}
+
+func TestOccupantScanFiltersExcludedUnreadableProcesses(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "wt")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(os.Getuid())
+
+	t.Run("own and excluded descendants are ignored", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.args = func(int) []string { return nil }
+		scanner.startOf = func(int) string { return "s" }
+		excludedRoot := fakePIDBase + 403
+		excludedChild := fakePIDBase + 404
+		selfChild := fakePIDBase + 401
+		visible := fakePIDBase + 402
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: os.Getpid(), PPID: 1, UID: uid, Start: "self", Name: "go", TTY: 1},
+					{PID: selfChild, PPID: os.Getpid(), UID: uid, Start: "s", Name: "helper", TTY: 1},
+					{PID: excludedRoot, PPID: 1, UID: uid, Start: "s", Name: "bash", TTY: 1},
+					{PID: excludedChild, PPID: excludedRoot, UID: uid, Start: "s", Name: "helper", TTY: 1},
+					{PID: visible, PPID: 1, UID: uid, Start: "s", Name: "sleep", TTY: 1},
+				},
+				Cwds: map[int]string{visible: root},
+			}, errors.Join(
+				&procid.UnreadableProcess{PID: selfChild, Comm: "helper", Err: errors.New("permission denied")},
+				&procid.UnreadableProcess{PID: excludedChild, Comm: "helper", Err: errors.New("permission denied")},
+			)
+		}
+		got, err := scanner.Scan(context.Background(), []string{root}, []int{excludedRoot})
+		if err != nil {
+			t.Fatalf("已排除进程树中的不可读进程不应让占用未知：%v", err)
+		}
+		if len(got[root]) != 1 || got[root][0].PID != visible {
+			t.Fatalf("可见占用者丢失：%+v", got[root])
+		}
+	})
+
+	t.Run("external unreadable process keeps unknown and names pid comm", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.args = func(int) []string { return nil }
+		scanner.startOf = func(int) string { return "s" }
+		excludedChild := fakePIDBase + 406
+		external := fakePIDBase + 405
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: fakePIDBase + 407, PPID: 1, UID: uid, Start: "s", Name: "bash", TTY: 1},
+					{PID: excludedChild, PPID: fakePIDBase + 407, UID: uid, Start: "s", Name: "helper", TTY: 1},
+					{PID: external, PPID: 1, UID: uid, Start: "s", Name: "secret", TTY: 1},
+				},
+			}, errors.Join(
+				&procid.UnreadableProcess{PID: excludedChild, Comm: "helper", Err: errors.New("permission denied")},
+				&procid.UnreadableProcess{PID: external, Comm: "secret", Err: errors.New("permission denied")},
+			)
+		}
+		_, err := scanner.Scan(context.Background(), []string{root}, []int{fakePIDBase + 407})
+		if err == nil {
+			t.Fatal("外部不可读进程必须保持占用未知")
+		}
+		var up *procid.UnreadableProcess
+		if !errors.As(err, &up) || up.PID != external {
+			t.Fatalf("外部不可读进程应保留在错误中：%v", err)
+		}
+		want := fmt.Sprintf("%d(secret)", external)
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误文案没有具体 pid(comm)：%v", err)
+		}
+		if strings.Contains(err.Error(), fmt.Sprintf("%d(helper)", excludedChild)) {
+			t.Fatalf("已排除的不可读进程仍留在错误里：%v", err)
+		}
+	})
+
+	t.Run("reused exclude pid is not trusted", func(t *testing.T) {
+		scanner := newTestOccupantScanner(t)
+		scanner.env = noEnv
+		scanner.args = func(int) []string { return nil }
+		reused := fakePIDBase + 408
+		scanner.startOf = func(pid int) string {
+			if pid == reused {
+				return "new-incarnation"
+			}
+			return "s"
+		}
+		scanner.snapshot = func(context.Context) (procid.Snapshot, error) {
+			return procid.Snapshot{
+				Processes: []procid.Info{
+					{PID: reused, PPID: 1, UID: uid, Start: "old-incarnation", Name: "oldterm", TTY: 1},
+				},
+			}, &procid.UnreadableProcess{PID: reused, Comm: "external", Err: errors.New("permission denied")}
+		}
+		_, err := scanner.Scan(context.Background(), []string{root}, []int{reused})
+		if err == nil {
+			t.Fatal("PID 复用的排除根不可过滤其不可读进程")
+		}
+		var up *procid.UnreadableProcess
+		if !errors.As(err, &up) || up.PID != reused {
+			t.Fatalf("复用的排除 PID 不可读进程应保留：%v", err)
+		}
+	})
 }
 
 func TestDropHostsAboveAgentsPerRootAndPreservesParentAgent(t *testing.T) {

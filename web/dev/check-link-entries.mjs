@@ -29,12 +29,14 @@ await model.evaluate();
 const routing = new SourceTextModule(await readFile(new URL('../js/link-routing.js', import.meta.url), 'utf8'), { context });
 await routing.link((path) => (path === './host-egress-model.js' ? model : assert.fail(`unexpected import: ${path}`)));
 await routing.evaluate();
+let lastToast = null;
 const deps = {
   './util.js': { bus: { emit: (name, ev) => argo.push({ name, ...ev }) }, isMac: true },
   './bridge.js': { inNativeShell: () => shell, openExternal: (u) => external.push(u), post: (m) => posts.push(m) },
   './host-client.js': { activeHostID: () => active, pageHostID: () => PAGE },
   './hosts.js': { hostView: (id) => views[id] || null },
-  './ui.js': { contextMenu: () => assert.fail('no menu for a modifier click'), toast() {} },
+  './ui.js': { contextMenu: () => assert.fail('no menu for a modifier click'), toast: (_m, _k, opts) => { lastToast = opts; } },
+  './clipboard.js': { writeClipboard: async () => {} },
 };
 const mod = new SourceTextModule(await readFile(new URL('../js/link-actions.js', import.meta.url), 'utf8'), { context });
 await mod.link((path) => (path === './host-egress-model.js' ? model : path === './link-routing.js' ? routing : (assert.ok(deps[path], path), synthetic(deps[path]))));
@@ -98,4 +100,17 @@ got = ask('http://localhost:3000/', { claim: 'c1', reuse: 't3' }, DIRECT);
 assert.equal(got.r.reused, false, 'Argo cannot open it: loomd must not navigate to this Mac\'s port');
 got = ask('http://localhost:3000/', { claim: 'c1', reuse: 't3' }, VIA);
 assert.equal(got.r.reused, true, 'a remote host whose Argo reaches its own loopback: moved');
+assert.equal(got.emitted[0].hostID, VIA, 'open-url carries target hostID');
+
+// Cross-host background loopback offer: clicking toast after switching active host preserves originating hostID.
+active = PAGE;
+posts.length = 0; external.length = 0; argo.length = 0; lastToast = null;
+const offered = openRequestedLink('http://127.0.0.1:4000/app', { native: true, foreground: false, hostID: VIA, where: 'remote' });
+same(offered, { opened: 'offer', reused: false });
+assert.ok(lastToast?.action?.run);
+lastToast.action.run();
+assert.deepEqual(external, [], 'remote loopback offer clicked while on PAGE never opens local Mac port');
+assert.equal(posts.length, 1);
+assert.equal(posts[0].hostID, VIA);
+assert.equal(posts[0].port, 4000);
 console.log('link entries passed');

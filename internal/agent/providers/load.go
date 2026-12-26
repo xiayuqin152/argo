@@ -63,7 +63,7 @@ type runState struct {
 	semOnce sync.Once
 	sem     chan struct{}
 	codex   *codexCollector
-	claude *claudeSession
+	claude  *claudeSession
 	// external tasks the main agents launched, by task id
 	launches        []externalLaunch
 	external        map[string]*externalTask
@@ -75,6 +75,7 @@ type runState struct {
 	runtimeCache    runtimeFileCache
 	statuslineCache statuslineFileCache
 	rebound         time.Time // last Codex process re-check for a /new
+	unboundChecked  time.Time // last unbound Codex process discovery with no session found
 	// exitCutoff is runtime.Exited + exitFlushGrace for an ended managed run;
 	// once past the cutoff (or after hitting a post-cutoff record), nativeFrozen
 	// freezes native transcript/subagent/workflow disk reads so a later manual
@@ -85,11 +86,7 @@ type runState struct {
 	// was replaced, truncated or the run rebound to another session, it sets
 	// rebuild and returns, leaving the parser as it was (see Loader.Refresh).
 	keep, rebuild bool
-	// prompts are LoadTurns' boundaries in order; take receives the lead
-	// right after the record of prompts[taken] was applied.
-	prompts []string
-	take    func(i int, lead model.Agent)
-	taken   int
+	history       map[string]*model.Agent
 }
 
 func (st *runState) maxNativeTime() time.Time {
@@ -122,23 +119,6 @@ func (st *runState) maxNativeTime() time.Time {
 		}
 	}
 	return latest
-}
-
-// boundary hands take the lead once the next boundary's prompt is its
-// latest user turn. Prompts are matched by native id, never by time: two
-// prompts can share an instant (queued messages flushed together).
-func (st *runState) boundary(lead *model.Agent) {
-	for n := len(lead.UserTurns); st.taken < len(st.prompts) && n > 0 && lead.UserTurns[n-1].NativeID == st.prompts[st.taken]; st.taken++ {
-		st.take(st.taken, lead.Clone())
-	}
-}
-
-// mark is the main transcript's record hook; nil outside LoadTurns.
-func (st *runState) mark(lead func() *model.Agent) func() {
-	if st.take == nil {
-		return nil
-	}
-	return func() { st.boundary(lead()) }
 }
 
 // revision fingerprints everything a snapshot is derived from: the read
@@ -265,15 +245,44 @@ func Load(m model.Manifest) model.Snapshot {
 	return loader.Load(m)
 }
 
-// LoadTurns reads m's main transcript once, like Load, and hands take the
-// lead as the parser held it right after the record of each of prompts (user
-// turn native ids, in transcript order) was applied: there the bounded entry
-// and step windows end at that prompt (FT93-01 reads earlier turns this way).
-// Only transcript records are in it; hooks and telemetry are not applied yet.
-func LoadTurns(m model.Manifest, prompts []string, take func(i int, lead model.Agent)) {
+// LoadTranscript returns the identity of the lead record actually opened
+// for a history handoff. No run or hook can redirect this read.
+func LoadTranscript(ctx context.Context, m model.Manifest) (model.Snapshot, os.FileInfo) {
 	var loader Loader
-	loader.state.prompts, loader.state.take = prompts, take
-	loader.Load(m)
+	snap, _, _ := loader.loadFor(ctx, m, false, "")
+	if c := loader.state.claude; c != nil {
+		return snap, c.main.jsonl.identity
+	}
+	if c := loader.state.codex; c != nil && c.files[c.rootID] != nil {
+		return snap, c.files[c.rootID].jsonl.identity
+	}
+	return snap, nil
+}
+
+// LoadAnswerTurns groups the lead's records in one pass. A prompt can still
+// receive replies after the next input and after leaving the entry window.
+func LoadAnswerTurns(m model.Manifest, source string, prompts []model.Entry) map[string]*model.Agent {
+	var l Loader
+	history := make(map[string]*model.Agent, len(prompts))
+	for _, p := range prompts {
+		history[p.NativeID] = &model.Agent{}
+	}
+	l.state.history = history
+	s := l.Load(m)
+	if len(s.Agents) == 0 || s.Agents[0].Source != source {
+		return nil
+	}
+	// This is a one-shot reader. Publish an unpaired last message just as
+	// agentSnapshot does for a live reader at EOF.
+	if c := l.state.codex; c != nil && c.files[c.rootID] != nil {
+		c.flushAnswer(c.files[c.rootID], c.agents[c.rootID])
+	}
+	for _, p := range s.Agents[0].UserTurns {
+		if a := history[p.NativeID]; a != nil {
+			a.UserTurns = []model.Entry{p}
+		}
+	}
+	return history
 }
 
 func (loader *Loader) Load(m model.Manifest) model.Snapshot {
@@ -386,9 +395,15 @@ func (st *runState) applyStatuslineCached(m model.Manifest, u *model.Usage, now 
 		st.statuslineCache = statuslineFileCache{}
 		return
 	}
+	current := store.CurrentSession(m)
+	if st.nativeFrozen && st.claude != nil && st.claude.root.ID != "" {
+		current = st.claude.root.ID
+	}
 	stamp := taskFileStamp(info)
 	if st.statuslineCache.valid && st.statuslineCache.path == path && st.statuslineCache.stamp == stamp {
-		usage.ApplyStatus(st.statuslineCache.status, u, now)
+		if st.statuslineCache.status.MatchesSession(current) {
+			usage.ApplyStatus(st.statuslineCache.status, u, now)
+		}
 		return
 	}
 	st.statuslineCache = statuslineFileCache{}
@@ -399,7 +414,9 @@ func (st *runState) applyStatuslineCached(m model.Manifest, u *model.Usage, now 
 	if after, err := os.Stat(path); err == nil && taskFileStamp(after) == stamp {
 		st.statuslineCache = statuslineFileCache{valid: true, path: path, stamp: stamp, status: status}
 	}
-	usage.ApplyStatus(status, u, now)
+	if status.MatchesSession(current) {
+		usage.ApplyStatus(status, u, now)
+	}
 }
 
 func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, member string) (model.Snapshot, map[string]TaskMeta, bool) {
@@ -435,6 +452,10 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	}
 	files := fileRevision(m)
 	runtime, runtimeErr := state.readLaunchRuntimeCached(m)
+	hookSince := m.Created
+	if runtimeErr == nil && runtime.Started.After(hookSince) {
+		hookSince = runtime.Started
+	}
 	var exitCutoff time.Time
 	if runtimeErr == nil && runtime.Exited != nil && !runtime.Exited.IsZero() {
 		exitCutoff = runtime.Exited.Add(exitFlushGrace)
@@ -457,7 +478,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	state.exitCutoff = exitCutoff
 	switch m.Profile.Engine {
 	case "claude":
-		loadClaude(m, &s, state, ctx)
+		loadClaude(m, &s, state, ctx, hookSince)
 	case "codex":
 		loadCodex(m, &s, state, ctx)
 	}
@@ -481,7 +502,9 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	if runtimeErr == nil {
 		settleBeforeLaunch(&s, runtime.Started)
 	}
-	state.loadTelemetry(m, &s)
+	if !state.loadTelemetry(m, &s) {
+		return model.Snapshot{}, nil, false
+	}
 	marked := state.markAutoInputs(m, &s)
 	// A team run records every real user turn as it is parsed, so the ledger
 	// is durable even when no team card is open. NativeID dedup makes this
@@ -561,6 +584,7 @@ func (loader *Loader) loadFor(ctx context.Context, m model.Manifest, keep bool, 
 	for i := range s.Agents {
 		if s.Agents[i].Status.Ended() {
 			s.Agents[i].Ask = nil
+			s.Agents[i].Permission = nil
 			s.Agents[i].Compacting = false
 			s.Agents[i].CompactingAt = time.Time{}
 		}
@@ -601,6 +625,9 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 		if a.Ask != nil && a.Ask.At.Before(launched) {
 			a.Ask = nil
 		}
+		if a.Permission != nil && a.Permission.At.Before(launched) {
+			a.Permission = nil
+		}
 	}
 	var settledWF map[string]bool
 	for i := range s.Workflows {
@@ -625,7 +652,7 @@ func settleBeforeLaunch(s *model.Snapshot, launched time.Time) {
 			a := &s.Agents[i]
 			if settledWF[a.Workflow] && !a.Status.Ended() {
 				a.Status, a.StatusAt = model.Stopped, launched
-				a.Open, a.Compacting, a.CompactingAt, a.Ask = nil, false, time.Time{}, nil
+				a.Open, a.Compacting, a.CompactingAt, a.Ask, a.Permission = nil, false, time.Time{}, nil, nil
 			}
 		}
 	}
@@ -668,7 +695,18 @@ func (st *runState) markAutoInputs(m model.Manifest, s *model.Snapshot) bool {
 	}
 	s.AutoInputs = inputs
 	if len(s.Agents) > 0 {
-		s.Agents[0].UserTurns = model.MarkAutoTurns(s.Agents[0].UserTurns, inputs)
+		lead := &s.Agents[0]
+		lead.UserTurns = model.MarkAutoTurns(lead.UserTurns, inputs)
+		if c := st.claude; c != nil && len(c.main.resumePrompts) > 0 {
+			for _, turn := range lead.UserTurns {
+				if turn.Auto == nil && c.main.resumePrompts[turn.NativeID] {
+					// Commit the release to the incremental parser as well.
+					lead.AutoContinueHeld, c.root.AutoContinueHeld = false, false
+					break
+				}
+			}
+			clear(c.main.resumePrompts)
+		}
 	}
 	return true
 }

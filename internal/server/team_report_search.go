@@ -387,22 +387,12 @@ func scanTeamReports(ctx context.Context, ws workspace.Workspace, team providers
 	return rows, c, nil
 }
 
-// The same authorization as taskInWorkspace, with the query's context at
-// every path lookup. A managed worktree may still belong through its repo;
-// a missing directory alone never grants membership.
 func taskInWorkspaceContext(ctx context.Context, ws workspace.Workspace, task providers.TaskMeta) (bool, error) {
 	return taskInWorkspaceContextCached(ctx, ws, task, nil)
 }
 
 func taskInWorkspaceContextCached(ctx context.Context, ws workspace.Workspace, task providers.TaskMeta, cache map[string]error) (bool, error) {
-	var locations [2]string
-	n := 1
-	locations[0] = task.Workdir
-	if task.Worktree != nil {
-		locations[1] = task.Worktree.Repo
-		n = 2
-	}
-	for _, path := range locations[:n] {
+	return matchTaskWorkspace(&task, ws.ID, func(path string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -419,14 +409,11 @@ func taskInWorkspaceContextCached(ctx context.Context, ws workspace.Workspace, t
 		} else {
 			_, err = ws.ResolveContext(ctx, path)
 		}
-		if err == nil {
-			return true, nil
+		if errors.Is(err, workspace.ErrForbidden) || errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		if !errors.Is(err, workspace.ErrForbidden) && !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-	}
-	return false, nil
+		return err == nil, err
+	})
 }
 
 func reportSearchError(err error) string {

@@ -346,7 +346,7 @@ test('UX-26: nested in-place split keeps ancestor _splitMount and outer divider 
   };
   const visibleCode = section('function addTreeKeys(', 'function replaceLeaf(')
     + section('const visibleCache = {', 'export function refreshAgentState()')
-    + section('export function visiblePane(key)', 'export const contextsWithTerminals');
+    + section('export function visiblePane(', 'export const contextsWithTerminals');
   const { split: splitFn, visiblePane } = vm.runInNewContext(
     `${visibleCode}\n${section('async function split(key,', '// FT110-01 均分窗格')}\n({ split, visiblePane })`,
     splitEnv,

@@ -34,20 +34,10 @@ const requirements = {
   'e2e-term-more.mjs': ['webgl2'],
 };
 
-// page-engine's WebKit adapter has a smaller protocol surface on every platform.
-// Keep adapter limits separate from the WPE native capability audit above.
-const webkitAdapterRequirements = {
-  'e2e-review-open.mjs': [
-    { capability: 'cdp-fetch', reason: 'page-engine WebKit 适配层未实现 Fetch 请求暂停、继续和响应注入' },
-    { capability: 'outgoing-websocket', reason: 'page-engine WebKit 适配层未提供 Network.webSocketFrameSent 事件' },
-  ],
-};
-
 export function unsupportedCapabilities(engine, script, platform = process.platform) {
   if (engine !== 'webkit') return [];
   const name = path.basename(script);
   return [
-    ...(webkitAdapterRequirements[name] || []),
     ...(platform === 'linux' ? requirements[name] || [] : []).map(capability => ({ capability, reason: WPE_UNSUPPORTED[capability] })),
   ];
 }

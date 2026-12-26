@@ -77,10 +77,10 @@ func TestTokenLinkSetsAStrictHttpOnlyCookie(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	w := e.do(http.MethodGet, "/?t="+testToken, nil)
 	cookies := w.Result().Cookies()
-	if w.Code != http.StatusSeeOther || len(cookies) != 1 || w.Header().Get("Location") != "/#loom-key="+e.s.BrowserSessions.PageKey(cookies[0].Value)+"&loom-editor="+e.s.BrowserSessions.EditorKey(cookies[0].Value) {
+	if w.Code != http.StatusSeeOther || len(cookies) != 1 || w.Header().Get("Location") != "/#loom-key="+e.s.BrowserSessions.PageKey(cookies[0].Value) {
 		t.Fatalf("token link: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	if len(cookies) != 1 || cookies[0].Name != auth.CookieName(e.host) || !strings.HasPrefix(cookies[0].Name, "loom_") || cookies[0].Value == testToken || !e.s.BrowserSessions.Valid(cookies[0].Value) || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" {

@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,14 +23,15 @@ import (
 	"loom/internal/herdrcore"
 	"loom/internal/install"
 	"loom/internal/paths"
+	"loom/internal/procid"
 	"loom/internal/ptyd"
 )
 
 const (
+	fgDirPrefix         = ".fg-"
 	fgBinSubdir         = "fg-bin"
 	fgClaimedFile       = "fg.claimed"
 	fgSessionFile       = "fg.sid"
-	shellHandoffFile    = "shell-handoff.json"
 	fgOrigAgyRealBinEnv = "ARGO_FG_AGY_REAL_BIN"
 )
 
@@ -53,28 +56,19 @@ func isKnownFGAgentName(name string) bool {
 	return false
 }
 
-type shellHandoffRecord struct {
-	Command []string `json:"command"`
-	Env     []string `json:"env"`
-}
-
-func writeShellHandoffFallback(run string, terminalID string) {
-	if terminalID == "" {
-		return
+// Only the live wrapper needs a fallback. Its own environment predates the
+// CLI's PATH shims and can contain credentials, so keep it out of the run files.
+func releaseAgentShell(terminalID string) ([]string, []string, error) {
+	socket, err := ptyd.SocketPath()
+	if err != nil {
+		return nil, nil, err
 	}
-	cmd, env := ptyd.FallbackShellHandoff(terminalID, os.Getenv("LOOM_CONTEXT"), os.Environ())
-	if len(cmd) == 0 {
-		return
+	argv, env, err := (&ptyd.Client{Socket: socket}).ReleaseAgent(terminalID)
+	if errors.Is(err, ptyd.ErrUnavailable) || errors.Is(err, ptyd.ErrNoAnswer) {
+		argv, env = ptyd.FallbackShellHandoff(terminalID, os.Getenv("LOOM_CONTEXT"), os.Environ())
+		return argv, env, nil
 	}
-	_ = store.WriteCache(run, shellHandoffFile, shellHandoffRecord{Command: cmd, Env: env})
-}
-
-func readShellHandoffFallback(run string) ([]string, []string, bool) {
-	var rec shellHandoffRecord
-	if err := store.Read(run, shellHandoffFile, &rec); err != nil || len(rec.Command) == 0 {
-		return nil, nil, false
-	}
-	return rec.Command, rec.Env, true
+	return argv, env, err
 }
 
 func preserveHCIntoEnv(env []string) []string {
@@ -124,106 +118,141 @@ func clearHCTerminalAgentLabels() {
 	})
 }
 
-// prepareForegroundShim writes <runDir>/fg-bin shims and prepends <runDir>/fg-bin
-// to env's PATH so real agent CLI binaries (claude, codex, agy, traex, traecli,
-// trae-cli, trae_cli) promote themselves into the terminal's foreground process
-// group even through non-exec bash or Node wrappers.
-func prepareForegroundShim(run, engine, directArgv0 string, env []string) ([]string, string, error) {
+// Wrappers can overlap for one run, so each gets its own shims and claim.
+type foregroundShim struct {
+	dir, bin *os.Root
+	names    []string
+}
+
+func (fg *foregroundShim) close() {
+	if fg.bin != nil {
+		fg.bin.Close()
+	}
+	if fg.dir != nil {
+		fg.dir.Close()
+	}
+}
+
+func (fg *foregroundShim) prepare(run, engine string, env []string) ([]string, error) {
 	runDir, err := store.Dir(run)
 	if err != nil {
-		return env, "", err
+		return env, err
 	}
-	_ = os.Remove(filepath.Join(runDir, fgClaimedFile))
-	_ = os.Remove(filepath.Join(runDir, fgSessionFile))
-	if sid, serr := unix.Getsid(0); serr == nil && sid > 0 {
-		_ = os.WriteFile(filepath.Join(runDir, fgSessionFile), []byte(strconv.Itoa(sid)+"\n"), 0600)
-	}
-
 	exe, err := paths.Executable()
 	if err != nil {
-		return env, "", err
+		return env, err
 	}
-	stableExe := install.StablePath(exe)
-	fgDir := filepath.Join(runDir, fgBinSubdir)
-	fgDirExisted := false
-	if err := os.Mkdir(fgDir, 0700); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			fgDirExisted = true
-		}
-		if err := os.MkdirAll(fgDir, 0700); err != nil {
-			return env, "", err
-		}
+	dir, err := os.MkdirTemp(runDir, fgDirPrefix)
+	if err != nil {
+		return env, err
 	}
-
-	writeShim := func(name, modeName string) error {
-		shimPath := filepath.Join(fgDir, name)
-		body := "#!/bin/sh\nexec " + shellQuoteSingle(stableExe) + " _fg " + shellQuoteSingle(runDir) + " " + shellQuoteSingle(modeName) + " \"$@\"\n"
-		if fgDirExisted {
-			if st, err := os.Lstat(shimPath); err == nil && st.Mode().IsRegular() && st.Mode().Perm() == 0700 && st.Size() == int64(len(body)) {
-				if existing, err := os.ReadFile(shimPath); err == nil && string(existing) == body {
-					return nil
-				}
-			}
-		}
-		tmp := shimPath + ".tmp"
-		if err := os.WriteFile(tmp, []byte(body), 0700); err != nil {
-			return err
-		}
-		return os.Rename(tmp, shimPath)
+	fg.dir, err = os.OpenRoot(dir)
+	if err != nil {
+		return env, err
+	}
+	if err := fg.dir.Mkdir(fgBinSubdir, 0700); err != nil {
+		return env, err
+	}
+	fg.bin, err = os.OpenRoot(filepath.Join(dir, fgBinSubdir))
+	if err != nil {
+		return env, err
+	}
+	sid, err := unix.Getsid(0)
+	if err != nil {
+		return env, err
+	}
+	if err := writeForegroundFile(fg.dir, fgSessionFile, strconv.Itoa(sid)+"\n", 0600); err != nil {
+		return env, err
 	}
 
-	emitAgy := false
+	path := fg.bin.Name()
+	if old, _ := envPath(env); old != "" {
+		path += string(os.PathListSeparator) + old
+	}
+	out := replaceOrAppendEnv(env, "PATH", path)
 	switch engine {
 	case "claude":
-		if err := writeShim("claude", "claude"); err != nil {
-			return env, "", err
-		}
+		fg.names = []string{"claude"}
 	case "codex":
-		if err := writeShim("codex", "codex"); err != nil {
-			return env, "", err
-		}
-		if err := writeShim("node", "codex-node"); err != nil {
-			return env, "", err
-		}
+		fg.names = []string{"codex", "node"}
 	default:
-		// Cover engine == "other" (and any custom engine) with shims for all
-		// known Persona agent CLI binary names plus node for codex-node.
-		for _, name := range knownFGAgentNames {
-			if err := writeShim(name, name); err != nil {
-				return env, "", err
-			}
+		fg.names = append([]string{"node"}, knownFGAgentNames...)
+		// Non-exec agy wrappers may invoke AGY_REAL_BIN directly.
+		if orig := resolveOrigAgyRealBin(env, fg.bin.Name()); orig != "" {
+			fg.names = append(fg.names, "agy-real")
+			out = replaceOrAppendEnv(out, fgOrigAgyRealBinEnv, orig)
+			out = replaceOrAppendEnv(out, "AGY_REAL_BIN", filepath.Join(fg.bin.Name(), "agy-real"))
 		}
-		if err := writeShim("node", "codex-node"); err != nil {
-			return env, "", err
-		}
-		emitAgy = true
 	}
+	// Preserve the _fg arguments and O_EXCL claim protocol across upgrades.
+	stableExe := shellQuoteSingle(install.StablePath(exe))
+	for _, name := range fg.names {
+		mode := name
+		if name == "node" {
+			mode = "codex-node"
+		}
+		body := "#!/bin/sh\nexec " + stableExe + " _fg " + shellQuoteSingle(dir) + " " + shellQuoteSingle(mode) + " \"$@\"\n"
+		if err := writeForegroundFile(fg.bin, name, body, 0700); err != nil {
+			return env, err
+		}
+	}
+	return out, nil
+}
 
-	curPath := ""
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
-			curPath = v
+func writeForegroundFile(dir *os.Root, name, body string, mode os.FileMode) error {
+	f, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(body)
+	return errors.Join(err, f.Close())
+}
+
+// Only remove known entries in this launch's original directories. Remove
+// directories when empty so unexpected content stays available.
+func (fg *foregroundShim) cleanup() error {
+	for _, dir := range []*os.Root{fg.dir, fg.bin} {
+		opened, err := dir.Stat(".")
+		if err != nil {
+			return err
+		}
+		current, err := os.Lstat(dir.Name())
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(opened, current) {
+			return fmt.Errorf("foreground directory changed: %s", dir.Name())
 		}
 	}
-	newPath := fgDir
-	if curPath != "" {
-		newPath = fgDir + string(os.PathListSeparator) + curPath
+	if err := removeForegroundFiles(fg.bin, fg.names...); err != nil {
+		return err
 	}
-	outEnv := replaceOrAppendEnv(append([]string(nil), env...), "PATH", newPath)
+	if err := removeForegroundFiles(fg.dir, fgSessionFile, fgClaimedFile); err != nil {
+		return err
+	}
+	if err := fg.dir.Remove(fgBinSubdir); err != nil {
+		return err
+	}
+	return os.Remove(fg.dir.Name())
+}
 
-	// Support non-exec agy bash wrappers that invoke ${AGY_REAL_BIN:-$HOME/.local/bin/agy-real}.
-	if emitAgy {
-		if origAgyReal := resolveOrigAgyRealBin(env, fgDir); origAgyReal != "" {
-			if err := writeShim("agy-real", "agy-real"); err != nil {
-				return env, "", err
-			}
-			outEnv = replaceOrAppendEnv(outEnv, fgOrigAgyRealBinEnv, origAgyReal)
-			outEnv = replaceOrAppendEnv(outEnv, "AGY_REAL_BIN", filepath.Join(fgDir, "agy-real"))
+func removeForegroundFiles(dir *os.Root, names ...string) error {
+	for _, name := range names {
+		info, err := dir.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !isForegroundFile(info) {
+			return fmt.Errorf("unexpected foreground file: %s", filepath.Join(dir.Name(), name))
+		}
+		if err := dir.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-
-	_ = directArgv0
-	return outEnv, runDir, nil
+	return nil
 }
 
 func resolveOrigAgyRealBin(env []string, fgDir string) string {
@@ -259,11 +288,7 @@ func resolveOrigAgyRealBin(env []string, fgDir string) string {
 	return cleanCand
 }
 
-func maybePreclaimDirectNativeCLI(runDir, engine, execPath string, childPID int) {
-	_ = engine
-	if runDir == "" || childPID <= 0 || execPath == "" {
-		return
-	}
+func preclaimDirectNativeCLI(dir, execPath string, childPID int) {
 	base := filepath.Base(execPath)
 	if !isKnownFGAgentName(base) {
 		return
@@ -278,13 +303,22 @@ func maybePreclaimDirectNativeCLI(runDir, engine, execPath string, childPID int)
 	if isShellWrapperScript(execPath) {
 		return
 	}
-	claimPath := filepath.Join(runDir, fgClaimedFile)
-	f, err := os.OpenFile(claimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return
+	claimForeground(dir, childPID)
+}
+
+func claimForeground(dir string, pid int) bool {
+	f, err := os.OpenFile(filepath.Join(dir, fgClaimedFile), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return false
 	}
-	_, _ = f.WriteString(strconv.Itoa(childPID) + "\n")
-	_ = f.Close()
+	if err == nil {
+		_, err = f.WriteString(strconv.Itoa(pid) + "\n")
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "argo: 认领前台进程组失败：%v\n", err)
+	}
+	return err == nil
 }
 
 func isShellWrapperScript(path string) bool {
@@ -302,15 +336,42 @@ func isShellWrapperScript(path string) bool {
 	return !bytes.Contains(line, []byte("node")) && !bytes.Contains(line, []byte("bun"))
 }
 
-func readClaimedFGPGID(runDir string) int {
-	if runDir == "" {
-		return 0
-	}
-	b, err := os.ReadFile(filepath.Join(runDir, fgClaimedFile))
+func readClaimedFGPGID(dir string) int {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	defer root.Close()
+	return foregroundClaimPID(root)
+}
+
+func isForegroundFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1
+}
+
+// Read the claim in the original launch directory, even if it was renamed.
+func foregroundClaimPID(dir *os.Root) int {
+	if dir == nil {
+		return 0
+	}
+	info, err := dir.Lstat(fgClaimedFile)
+	if err != nil || !isForegroundFile(info) {
+		return 0
+	}
+	f, err := dir.OpenFile(fgClaimedFile, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return 0
+	}
+	var b [32]byte
+	n, err := f.ReadAt(b[:], 0)
+	if err != io.EOF {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b[:n])))
 	if err != nil || pid <= 0 {
 		return 0
 	}
@@ -496,15 +557,10 @@ func tryClaimAndPromoteFG(runDir string) bool {
 		return false
 	}
 	selfPID := os.Getpid()
-	claimPath := filepath.Join(runDir, fgClaimedFile)
-	f, err := os.OpenFile(claimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		// Already claimed: if claimed by this exact PID (e.g. fg-bin/codex exec'd
-		// a shell wrapper which then exec'd codex-real -> fg-bin/node), keep it!
+	if !claimForeground(runDir, selfPID) {
+		// An exec chain such as codex -> codex-real -> node keeps its PID.
 		return readClaimedFGPGID(runDir) == selfPID
 	}
-	_, _ = f.WriteString(strconv.Itoa(selfPID) + "\n")
-	_ = f.Close()
 
 	_ = syscall.Setpgid(0, 0)
 	if isTTY(0) {
@@ -589,4 +645,264 @@ func resolveCodexVendorFromEntryScript(scriptPath string) (vendorBin, pkgRoot st
 		}
 	}
 	return "", "", false
+}
+
+// Test hooks for verifying that agent wrapper process-group signals are never
+// sent after cmd.Wait has reaped the child leader PID or to an unverified fgPGID.
+var (
+	agentHangupGrace      = hangupGrace
+	killAgentProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitAgentCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type agentChildExit struct {
+	sighup bool
+	err    error
+}
+
+type agentChildGroup struct {
+	mu              sync.Mutex
+	pid             int
+	wrapperPGID     int
+	wrapperSID      int
+	fgDir           *os.Root
+	verifiedFGPID   int
+	verifiedFGStart string
+	reaped          bool
+}
+
+func (g *agentChildGroup) signal(sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.signalLocked(sig)
+}
+
+func (g *agentChildGroup) signalIfAlive(p *os.Process, sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	if p != nil && errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return
+	}
+	g.signalLocked(sig)
+}
+
+func (g *agentChildGroup) signalLocked(sig syscall.Signal) {
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	// Verify any claimed foreground grandchild PGID before signaling g.pid:
+	// if g.pid exits immediately on sig, its grandchild can be reparented
+	// before a subsequent tree check runs.
+	fgPGID := g.verifiedFGPGIDLocked()
+	_ = killAgentProcessGroup(g.pid, sig)
+	if fgPGID > 0 {
+		_ = killAgentProcessGroup(fgPGID, sig)
+	}
+}
+
+func (g *agentChildGroup) finishAndRelease(killGroups bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killGroups {
+		g.signalLocked(syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
+func (g *agentChildGroup) verifiedFGPGIDLocked() int {
+	fgPGID := foregroundClaimPID(g.fgDir)
+	if fgPGID <= 0 || fgPGID == g.wrapperPGID || fgPGID == g.pid {
+		return 0
+	}
+	if g.fgPGIDOwnedLocked(fgPGID) {
+		return fgPGID
+	}
+	return 0
+}
+
+func (g *agentChildGroup) fgPGIDOwnedLocked(fgPGID int) bool {
+	if fgPGID <= 0 || g.wrapperSID <= 0 {
+		return false
+	}
+	// Fast path: the claimed foreground group leader itself still exists.
+	sid, sErr := unix.Getsid(fgPGID)
+	pgid, pErr := unix.Getpgid(fgPGID)
+	if sErr == nil && pErr == nil {
+		if sid != g.wrapperSID || pgid != fgPGID {
+			return false
+		}
+		if g.wrapperSID == os.Getpid() {
+			// This wrapper is the session leader, so only descendants of this
+			// terminal session can share g.wrapperSID.
+			return true
+		}
+		if g.verifiedFGPID == fgPGID && g.verifiedFGStart != "" && procid.Start(fgPGID) == g.verifiedFGStart {
+			return true
+		}
+		if slices.Contains(procid.Tree(g.pid), fgPGID) {
+			g.verifiedFGPID = fgPGID
+			g.verifiedFGStart = procid.Start(fgPGID)
+			return true
+		}
+		if fg, ok := tcgetpgrp(0); ok && fg == fgPGID {
+			g.verifiedFGPID = fgPGID
+			g.verifiedFGStart = procid.Start(fgPGID)
+			return true
+		}
+		return false
+	}
+	// If the leader itself was reaped by its parent wrapper shell, a descendant
+	// may still keep PGID fgPGID alive inside this session.
+	if !errors.Is(sErr, syscall.ESRCH) && !errors.Is(pErr, syscall.ESRCH) {
+		return false
+	}
+	if syscall.Kill(-fgPGID, 0) != nil {
+		return false
+	}
+	for _, p := range procid.Tree(g.pid) {
+		if p == g.pid {
+			continue
+		}
+		if pPGID, err := unix.Getpgid(p); err == nil && pPGID == fgPGID {
+			if pSID, err := unix.Getsid(p); err == nil && pSID == g.wrapperSID {
+				return true
+			}
+		}
+	}
+	if g.wrapperSID == os.Getpid() {
+		if pids, ok := procid.TakeTreeSnapshot().PIDs(); ok {
+			for _, p := range pids {
+				if p == g.wrapperPGID || p == g.pid {
+					continue
+				}
+				if pPGID, err := unix.Getpgid(p); err == nil && pPGID == fgPGID {
+					if pSID, err := unix.Getsid(p); err == nil && pSID == g.wrapperSID {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// waitAgentChild forwards SIGTERM/SIGHUP to the agent's process groups while
+// keeping cmd.Process.Pid pinned as an unreaped zombie until all group signals
+// have finished and the hangupGrace timer is stopped.
+func waitAgentChild(cmd *exec.Cmd, fgDir *os.Root, signals <-chan os.Signal) (err error, hungUp bool, ttyGone bool) {
+	wrapperSID, _ := unix.Getsid(0)
+	group := &agentChildGroup{
+		pid:         cmd.Process.Pid,
+		wrapperPGID: syscall.Getpgrp(),
+		wrapperSID:  wrapperSID,
+		fgDir:       fgDir,
+	}
+	var hangupTimer *time.Timer
+	stopHangupTimer := func() {
+		if hangupTimer != nil {
+			hangupTimer.Stop()
+		}
+	}
+	defer stopHangupTimer()
+
+	drainSIGHUP := func() {
+		for {
+			select {
+			case sig := <-signals:
+				if sig == syscall.SIGHUP && !hungUp {
+					hungUp, ttyGone = true, ttyHungUp(0)
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() {
+			werr := waitAgentCmd(cmd)
+			group.finishAndRelease(false)
+			done <- werr
+		}()
+	waitFallback:
+		for {
+			select {
+			case err = <-done:
+				stopHangupTimer()
+				drainSIGHUP()
+				break waitFallback
+			case sig := <-signals:
+				switch sig {
+				case syscall.SIGTERM:
+					group.signalIfAlive(cmd.Process, syscall.SIGTERM)
+				case syscall.SIGHUP:
+					if !hungUp {
+						hungUp = true
+						ttyGone = ttyHungUp(0)
+						group.signalIfAlive(cmd.Process, syscall.SIGHUP)
+						group.signalIfAlive(cmd.Process, syscall.SIGCONT)
+						hangupTimer = time.AfterFunc(agentHangupGrace, func() {
+							group.signalIfAlive(cmd.Process, syscall.SIGKILL)
+						})
+					}
+				}
+			}
+		}
+		return err, hungUp, ttyGone
+	}
+
+	exited := make(chan agentChildExit, 1)
+	go func() {
+		sighup, werr := waitChildExitNoReap(group.pid)
+		exited <- agentChildExit{sighup: sighup, err: werr}
+	}()
+	var exitInfo agentChildExit
+wait:
+	for {
+		select {
+		case exitInfo = <-exited:
+			// A group kill signals the whole terminal at once: the agent can
+			// die of it before this loop reads the wrapper's own copy.
+			drainSIGHUP()
+			if !hungUp && (exitInfo.sighup || ttyHungUp(0)) {
+				hungUp, ttyGone = true, ttyHungUp(0)
+			} else if hungUp && !ttyGone && ttyHungUp(0) {
+				ttyGone = true
+			}
+			break wait
+		case sig := <-signals:
+			switch sig {
+			case syscall.SIGTERM:
+				group.signal(syscall.SIGTERM)
+			case syscall.SIGHUP:
+				if !hungUp {
+					hungUp = true
+					ttyGone = ttyHungUp(0)
+					group.signal(syscall.SIGHUP)
+					group.signal(syscall.SIGCONT)
+					hangupTimer = time.AfterFunc(agentHangupGrace, func() {
+						group.signal(syscall.SIGKILL)
+					})
+				}
+			}
+		}
+	}
+	stopHangupTimer()
+	// While cmd.Process.Pid is still an unreaped zombie pinning PGID pid, kill
+	// any surviving processes in the agent's process groups on hangup and
+	// disable further group signals before cmd.Wait reaps pid.
+	group.finishAndRelease(hungUp && exitInfo.err == nil)
+	err = waitAgentCmd(cmd)
+	return err, hungUp, ttyGone
 }

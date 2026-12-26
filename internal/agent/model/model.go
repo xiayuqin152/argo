@@ -42,6 +42,8 @@ type Profile struct {
 	Args    []string `json:"args,omitempty"`
 	// Path is the executable the profile starts, when it was detected.
 	Path string `json:"path,omitempty"`
+	// Links are alternate command names of that file in this catalog only.
+	Links []string `json:"-"`
 	// NativeHome explicitly declares a wrapper's native session directory.
 	// It contains no provider credentials and is never inferred from scripts.
 	NativeHome string `json:"native_home,omitempty"`
@@ -56,9 +58,11 @@ type Profile struct {
 	FallbackModels []string `json:"fallback_models,omitempty"`
 	// Hidden profiles are left out of the ＋ menu.
 	Hidden bool `json:"hidden,omitempty"`
-	// Alias entries only exist in the login shell; they are launched through
-	// `$SHELL -ilc` so the alias or function definition expands.
+	// Alias requires a login-shell alias or function. A complete profile
+	// without it names an executable, even if the shell shadows that file.
 	Alias bool `json:"alias,omitempty"`
+	// NamedAlias distinguishes an explicit name from a detector label.
+	NamedAlias bool `json:"-"`
 }
 
 type Manifest struct {
@@ -289,7 +293,11 @@ type Runtime struct {
 	LaunchID     string     `json:"launch_id,omitempty"`
 	PID          int        `json:"pid"`
 	ProcessStart string     `json:"process_start_ticks,omitempty"`
-	Started      time.Time  `json:"started"`
+	// TerminalID records the ptyd terminal hosting this wrapper so terminal
+	// scope checks keep enforcing the run's autonomy cap and team identity
+	// even after _agent exits or execs the fallback shell.
+	TerminalID string     `json:"terminal_id,omitempty"`
+	Started    time.Time  `json:"started"`
 	Exited       *time.Time `json:"exited,omitempty"`
 	ExitCode     *int       `json:"exit_code,omitempty"`
 	Error        string     `json:"error,omitempty"`
@@ -431,19 +439,54 @@ type Main struct {
 	RecordVisible bool   `json:"record_visible,omitempty"`
 }
 
+// EntryOrigin marks native controls that can also occur as ordinary roles
+// or quoted text. The zero value is an ordinary entry.
+type EntryOrigin uint8
+
+const (
+	EntryHarness EntryOrigin = iota + 1
+	EntryPersonaStop
+	EntryPersonaRelay
+)
+
+// PromptRef identifies one real input, including a steer within a native
+// turn. Entries in a snapshot share this immutable reference. Two anonymous
+// inputs have distinct references even when their text and time coincide.
+type PromptRef struct {
+	ID       string // native rail ID, empty for an unindexed input
+	Detached bool   // a control branch or a missing parent
+}
+
 type Entry struct {
 	Time time.Time
 	Role string
 	Text string
-	// Truncated records an actual text cut, independently of a natural ellipsis.
-	Truncated bool `json:"truncated,omitempty"`
 	// NativeID is the message's identity in its native transcript (Claude's
 	// record uuid, Codex's message/item id); empty when the record carries
 	// no identity.
 	NativeID string
-	Images   []Image `json:"images,omitempty"`
+	Owner    *PromptRef `json:"-"`
+	// NativeOrder orders messages and tool steps even on a coarse CLI clock.
+	NativeOrder uint64 `json:"-"`
+	// Shared across snapshots. Only replace the pointer, never edit the record.
+	answerRecord *AnswerRecord
+	Images       []Image `json:"images,omitempty"`
 	// Auto is set on a user turn Argo typed itself (MarkAutoTurns).
 	Auto *AutoInput `json:"auto,omitempty"`
+	// Truncated records an actual text cut, independently of a natural ellipsis.
+	Truncated bool `json:"truncated,omitempty"`
+	// Commentary is an assistant progress update, kept in the turn's process.
+	Commentary bool `json:"-"`
+	// NativeFinalAnswer records an explicit final-answer phase from Codex.
+	NativeFinalAnswer bool `json:"-"`
+	// UnindexedPrompt starts a real turn that has no place on the user rail.
+	UnindexedPrompt bool        `json:"-"`
+	Origin          EntryOrigin `json:"-"`
+	// Interrupted is retained on the prompt after the agent moves on.
+	Interrupted bool `json:"-"`
+	// Call identifies a single invocation across snapshots. Its native
+	// ID, timestamp and display text can all be reused.
+	Call *ToolCall `json:"-"`
 	// Failed marks a step whose latest call returned an error (FT7-03).
 	Failed bool `json:"failed,omitempty"`
 	// Ended marks a step whose latest call has a recorded result, so a step
@@ -451,6 +494,23 @@ type Entry struct {
 	// (FT17-01: 通过 needs a result).
 	Ended bool `json:"ended,omitempty"`
 }
+
+// AnswerRecord identifies the original Codex answer across replay.
+type AnswerRecord struct {
+	Start, End int64 // complete JSONL record, including its newline
+	TurnID     string
+	TextHash   string // SHA-256 bytes only when display text differs from the original
+}
+
+// AnswerRecord returns a copy. Its zero value denotes an entry without a range.
+func (e *Entry) AnswerRecord() AnswerRecord {
+	if e.answerRecord == nil {
+		return AnswerRecord{}
+	}
+	return *e.answerRecord
+}
+
+func (e *Entry) SetAnswerRecord(r AnswerRecord) { e.answerRecord = &r }
 
 type Image struct {
 	Type string `json:"type"`
@@ -480,6 +540,10 @@ type Agent struct {
 	// notifications, tool results, compaction summaries); the rail indexes
 	// these, never assistant output or synthetic transcript machinery.
 	UserTurns []Entry
+	// Unindexed holds the latest prompt only while it has no rail position.
+	Unindexed *Entry `json:"-"`
+	// EarlierRevision changes only when a record updates a previous input.
+	EarlierRevision int64 `json:"-"`
 	// Activity is the latest native action: a command, an edited file or a
 	// delegation. It is what the agent is doing while it is active.
 	Activity   string
@@ -506,6 +570,9 @@ type Agent struct {
 	// Interrupted marks a Done or Stopped turn that ended without the agent
 	// finishing it (aborted, PTY exited, foreground went back to the shell).
 	Interrupted bool
+	// AutoContinueHeld records an explicit user stop across turns. A reply
+	// acknowledging it can finish or fail without lifting the hold.
+	AutoContinueHeld bool `json:"-"`
 	// PTYInterrupted marks an unfinished turn settled only by loom:interrupted
 	// (PTY exit / shell handoff) so exit finalization keeps it Stopped rather
 	// than promoting it to Complete.
@@ -538,9 +605,9 @@ type Agent struct {
 	CompactingAt time.Time
 	// Effort is the reasoning/effort level the CLI last reported (e.g. "low",
 	// "medium", "high", "xhigh", "max", "auto").
-	Effort string
-	Usage  Usage
-	Changes    []Change // one entry per file, latest first
+	Effort  string
+	Usage   Usage
+	Changes []Change // one entry per file, latest first
 	// HookAt is the latest hook event for this agent. Hooks arrive while the
 	// native transcript is still being written, so it is evidence of life
 	// even when Seen is old (v1.22 卡住检测).
@@ -700,7 +767,8 @@ func (a *Agent) AddSCMBuilds(call string, at time.Time, builds []SCMBuild) {
 // exit code or failed status). A background start's result only says it
 // started, so it stays running (Done false). ExitCode is set when the CLI reports one (Codex).
 type Command struct {
-	ID         string // native call or item id
+	ID         string    // native call or item id
+	Call       *ToolCall `json:"-"`
 	Command    string
 	Cwd        string
 	Started    time.Time
@@ -818,32 +886,23 @@ const maxSearches = 20
 // Unsearched marks the step of a WebSearch call that ran no search.
 const Unsearched = "（没有真正搜索）"
 
-// NoteSearch records a WebSearch result at `at` for the call made at callAt,
-// whose step text was text. A call that ran no search gets Unsearched on its
-// step, and on the activity line while that is still this call.
-func (a *Agent) NoteSearch(id, text string, callAt, at time.Time, ran bool) {
-	for _, s := range a.WebSearch.Recent {
-		if s.ID == id {
-			return
-		}
-	}
+// NoteSearch receives each resolved WebSearch invocation once.
+func (a *Agent) NoteSearch(call *ToolCall, at time.Time, ran bool) {
 	a.WebSearch.Known++
-	a.WebSearch.Recent = appendBounded(a.WebSearch.Recent, Search{ID: id, At: at, Ran: ran}, maxSearches)
+	a.WebSearch.Recent = appendBounded(a.WebSearch.Recent, Search{ID: call.ID, At: at, Ran: ran}, maxSearches)
 	if ran {
 		return
 	}
 	a.WebSearch.Empty++
-	text = OneLine(text)
-	step := ClipMasked(text, 160)
-	marked := ClipMasked(text, 160-utf8.RuneCountInString(Unsearched)) + Unsearched
+	marked := ClipMasked(call.Activity, 160-utf8.RuneCountInString(Unsearched)) + Unsearched
 	for i := len(a.Steps) - 1; i >= 0; i-- {
-		if a.Steps[i].Time.Equal(callAt) && a.Steps[i].Text == step {
+		if a.Steps[i].Call == call {
 			a.Steps[i].Text = marked
+			if i == len(a.Steps)-1 && a.ActivityAt.Equal(call.At) && a.Activity == call.Activity {
+				a.Activity = marked
+			}
 			break
 		}
-	}
-	if a.ActivityAt.Equal(callAt) && a.Activity == step {
-		a.Activity = marked
 	}
 }
 
@@ -855,7 +914,7 @@ type BackgroundTask struct {
 	Output string
 }
 
-// ToolCall is a tool call that has started and not yet returned.
+// ToolCall identifies one invocation of a tool.
 type ToolCall struct {
 	ID       string // native tool use / call id; "" when the record has none
 	Name     string
@@ -923,6 +982,9 @@ type Ask struct {
 	// OptionNotes is the description written under each option, in option
 	// order ("" where one has none); nil when no option has one.
 	OptionNotes []string
+	// OptionPreviews is the multi-line preview written for each option, in
+	// option order ("" where one has none); nil when no option has one.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	// Multi: the first question takes several options (Claude multiSelect).
 	// Preview: a single-select first question whose options carry a preview
 	// (Claude renders another dialog for it). Questions: how many questions
@@ -951,11 +1013,12 @@ type Ask struct {
 
 // AskItem is one question of a request that asks several.
 type AskItem struct {
-	Text        string
-	Options     []string
-	OptionNotes []string
-	Multi       bool
-	Preview     bool
+	Text           string
+	Options        []string
+	OptionNotes    []string
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
+	Multi          bool
+	Preview        bool
 }
 
 // Usage is an agent's latest native token accounting.
@@ -969,6 +1032,8 @@ type Usage struct {
 	CompactionNote string
 	At             time.Time
 	Telemetry      *TelemetryUsage // session OTLP accounting, separate from context tokens
+	// ByModel is the matching billing breakdown, private to the server.
+	ByModel UsageByModel `json:"-"`
 	// Cache is the session's prompt-cache health from Claude Code's
 	// statusLine or Codex's token_count totals; nil without either.
 	Cache *PromptCache
@@ -1109,16 +1174,25 @@ func (a *Agent) NoteHook(at time.Time) {
 
 // Act records the agent's latest native action.
 func (a *Agent) Act(text string, at time.Time) {
+	a.ActTool(nil, text, at)
+}
+
+// ActTool keeps separate invocations even when their activity labels coincide.
+func (a *Agent) ActTool(call *ToolCall, text string, at time.Time) {
 	text = OneLine(text)
-	if text == "" || at.Before(a.ActivityAt) {
+	if text == "" || call == nil && at.Before(a.ActivityAt) {
 		return
 	}
-	a.Activity = ClipMasked(text, 160)
-	a.ActivityAt = at
-	if n := len(a.Steps); n > 0 && a.Steps[n-1].Text == a.Activity {
+	text = ClipMasked(text, 160)
+	if !at.Before(a.ActivityAt) {
+		a.Activity, a.ActivityAt = text, at
+	}
+	if call != nil {
+		call.Activity, call.At = text, at
+	} else if n := len(a.Steps); n > 0 && a.Steps[n-1].Call == nil && a.Steps[n-1].Text == text {
 		return // polling the same action again is not a new step
 	}
-	a.Steps = appendBounded(a.Steps, Entry{Time: at, Role: "step", Text: a.Activity}, MaxSteps)
+	a.Steps = appendBounded(a.Steps, Entry{Time: at, Role: "step", Text: text, Call: call}, MaxSteps)
 }
 
 // MaxSteps bounds the actions each agent keeps; the snapshot holds every
@@ -1127,7 +1201,7 @@ const MaxSteps = 60
 
 // Effect is one command with an outside or irreversible effect.
 type Effect struct {
-	ID     string // native tool call id; replays of the same call update it
+	ID     string // stable command identity; replays of the same call update it
 	At     time.Time
 	Kind   string // "external" or "destructive"
 	What   string // what it does, e.g. 强制推送
@@ -1160,7 +1234,8 @@ func (a *Agent) FailEffect(id string) {
 
 // ToolResult is how one tool call ended.
 type ToolResult struct {
-	Text string // the call's activity, as Act describes it
+	Call *ToolCall `json:"-"`
+	Text string    // the call's activity, as Act describes it
 	// Action tells apart calls that Text describes alike (「看 git diff」 for
 	// every git diff): an opaque key of what the call was given, its
 	// arguments and directory (ActionKey). 原地打转 counts the failures of one
@@ -1190,19 +1265,27 @@ func ActionKey(parts ...string) string {
 	return strconv.FormatUint(h.Sum64(), 36)
 }
 
-// Result records how a call ended and marks the latest step with its text
-// ended, failed or not.
+// Result records how a call ended and marks the corresponding step.
 func (a *Agent) Result(r ToolResult) {
 	r.Text = ClipMasked(OneLine(r.Text), 160)
 	r.Error = ClipMasked(OneLine(r.Error), 200)
 	if r.Text == "" {
 		return
 	}
-	text, failed := r.Text, r.Failed
 	a.Results = appendBounded(a.Results, r, MaxResults)
+	a.EndStep(r)
+}
+
+// Matches uses the activity label only for providers without invocation references.
+func (r ToolResult) Matches(call *ToolCall, text string) bool {
+	return r.Call == call && (call != nil || r.Text == text)
+}
+
+// EndStep also updates a historical copy after the live step was evicted.
+func (a *Agent) EndStep(r ToolResult) {
 	for i := len(a.Steps) - 1; i >= 0; i-- {
-		if a.Steps[i].Text == text {
-			a.Steps[i].Failed, a.Steps[i].Ended = failed, true
+		if s := &a.Steps[i]; r.Matches(s.Call, s.Text) {
+			s.Failed, s.Ended = r.Failed, true
 			return
 		}
 	}
@@ -1223,8 +1306,13 @@ func (a Agent) Clone() Agent {
 		}
 		a.Background = background
 	}
+	a.Usage.ByModel = slices.Clone(a.Usage.ByModel)
 	a.Entries = slices.Clone(a.Entries)
 	a.UserTurns = slices.Clone(a.UserTurns)
+	if a.Unindexed != nil {
+		p := *a.Unindexed
+		a.Unindexed = &p
+	}
 	for i := range a.Entries {
 		if len(a.Entries[i].Images) > 0 {
 			a.Entries[i].Images = slices.Clone(a.Entries[i].Images)
@@ -1249,11 +1337,13 @@ func (a Agent) Clone() Agent {
 		ask := *a.Ask
 		ask.Options = slices.Clone(ask.Options)
 		ask.OptionNotes = slices.Clone(ask.OptionNotes)
+		ask.OptionPreviews = slices.Clone(ask.OptionPreviews)
 		if ask.Items != nil {
 			ask.Items = slices.Clone(ask.Items)
 			for i := range ask.Items {
 				ask.Items[i].Options = slices.Clone(ask.Items[i].Options)
 				ask.Items[i].OptionNotes = slices.Clone(ask.Items[i].OptionNotes)
+				ask.Items[i].OptionPreviews = slices.Clone(ask.Items[i].OptionPreviews)
 			}
 		}
 		a.Ask = &ask
@@ -1851,19 +1941,39 @@ func ClipMaskedWithSpans(s string, max int, spans [][2]int) (string, [][2]int) {
 	return Clip(s, max), spans
 }
 
+// LatestPrompt includes real inputs omitted from the numbered rail.
+func (a *Agent) LatestPrompt() *Entry {
+	if a.Unindexed != nil {
+		return a.Unindexed
+	}
+	if n := len(a.UserTurns); n > 0 {
+		return &a.UserTurns[n-1]
+	}
+	return nil
+}
+
+// BelongsTo uses the native parser's decision when available. Entries
+// without ownership information (such as hook records) retain time order.
+func (e *Entry) BelongsTo(prompt *Entry) bool {
+	if e.Owner == nil {
+		return prompt == nil || !e.Time.Before(prompt.Time)
+	}
+	if prompt == nil {
+		return !e.Owner.Detached && e.Owner.ID == ""
+	}
+	return e.Owner == prompt.Owner
+}
+
 // LastTurnNote returns the latest non-blank assistant entry written since the
 // agent's latest real user prompt without allocating a TurnNotes slice.
 func LastTurnNote(a *Agent) (Entry, bool) {
 	if a == nil {
 		return Entry{}, false
 	}
-	var start time.Time
-	if n := len(a.UserTurns); n > 0 {
-		start = a.UserTurns[n-1].Time
-	}
+	prompt := a.LatestPrompt()
 	for i := len(a.Entries) - 1; i >= 0; i-- {
 		e := &a.Entries[i]
-		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+		if e.Role == "assistant" && e.BelongsTo(prompt) && strings.TrimSpace(e.Text) != "" {
 			return *e, true
 		}
 	}
@@ -1875,14 +1985,11 @@ func LastTurnNote(a *Agent) (Entry, bool) {
 // Codex commentary, a Claude text block between tool calls). FT97-01's 「说」
 // line and the hand-off's 「做到哪了」 (FT98-01) both read it.
 func TurnNotes(a Agent) []Entry {
-	var start time.Time
-	if n := len(a.UserTurns); n > 0 {
-		start = a.UserTurns[n-1].Time
-	}
+	prompt := a.LatestPrompt()
 	var out []Entry
 	for i := range a.Entries {
 		e := &a.Entries[i]
-		if e.Role == "assistant" && !e.Time.Before(start) && strings.TrimSpace(e.Text) != "" {
+		if e.Role == "assistant" && e.BelongsTo(prompt) && strings.TrimSpace(e.Text) != "" {
 			out = append(out, *e)
 		}
 	}
@@ -1914,7 +2021,21 @@ func AddUserTurn(turns []Entry, e Entry) []Entry {
 			return turns
 		}
 	}
+	e.Owner = &PromptRef{ID: e.NativeID}
 	return appendBounded(turns, e, 100)
+}
+
+const maxEntries = 100
+
+// RetainTurn collects already clipped entries for one requested historical
+// prompt, with the same limits as the live parser.
+func (a *Agent) RetainTurn(entries, steps []Entry) {
+	for _, e := range entries {
+		a.Entries = appendBounded(a.Entries, e, maxEntries)
+	}
+	for _, s := range steps {
+		a.Steps = appendBounded(a.Steps, s, MaxSteps)
+	}
 }
 
 func AddEntry(entries []Entry, e Entry) []Entry {
@@ -1923,7 +2044,7 @@ func AddEntry(entries []Entry, e Entry) []Entry {
 	if strings.TrimSpace(e.Text) == "" && len(e.Images) == 0 {
 		return entries
 	}
-	return appendBounded(entries, e, 100)
+	return appendBounded(entries, e, maxEntries)
 }
 
 func clipEntry(e Entry) Entry {

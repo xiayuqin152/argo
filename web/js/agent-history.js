@@ -5,9 +5,12 @@
 // scope/host, typing or a changed title on the shared Agent feed is what reads.
 import { h, icon, cliLogo, cliLabel, bus, timeTag, soon, morph } from './util.js';
 import { apiFor } from './api.js';
+import { localSearchHint } from './dependency-error.js';
+import { externalSessionsPanel } from './external-sessions.js';
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
 import { modal, toast, toastError, contextMenu, confirmDialog } from './ui.js';
+import { isImeOwned, createImeGuard, bindImeGuard } from './ime.js';
 import { copyText } from './clipboard.js';
 import { cachedProfiles, refreshProfiles } from './profiles-cache.js';
 import { sessionCliChoice, snippetParts, matchRoleLabel } from './sessions-model.js';
@@ -27,6 +30,7 @@ let root = null, listEl, countEl, bannerEl, moreEl, searchEl, bodyBtn, sortBtn, 
 let mounted = false;
 let active = false;
 let generation = 0, request = null, timer = 0, searchTimer = 0;
+let searchSetup = '';
 let rows = [], total = 0, nextOffset = 0, loadedOffset = 0, loading = false, error = '', scan = {};
 let rowQuery = '';
 let rowScan = {};
@@ -38,7 +42,7 @@ let selectedKey = '';
 let panelHost = activeHostID(), hostPinned = false;
 let sort = 'updated', scope = 'workspace';
 let profiles = [];
-let pendingOpen = null;
+let pendingOpen = null, external = null;
 const filters = { engine: '', project: '', ws: '', who: '', hideEmpty: true, favorites: false, q: '', body: false, task: '', end: '' };
 const collapsed = new Set();
 const picked = new Map();
@@ -54,7 +58,7 @@ const availability = () => historyScopeAvailability({
 const currentScope = () => historyScope(scope, availability());
 const effectiveFilters = () => ({ ...filters, ...historyScopeFilters(currentScope(), { wsId: app.wsId, projectId: app.ws?.projectId }) });
 const visible = () => mounted && active && !document.hidden && root?.isConnected
-  && !root.closest('[hidden], #main.settings-active, #main.code-focus');
+  && !root.closest('[hidden], #main.settings-active');
 
 // A normal working/state/clock event leaves history alone. Remember only the
 // resolved title, and merge actual changes per host/workspace on the existing
@@ -145,6 +149,7 @@ function setActive(next) {
 }
 
 function syncPanelVisibility() {
+  if (external) return external.sync();
   const next = !!visible();
   // Layout events also fire on resize and sash moves. Only a real visibility
   // transition may interrupt a read or resume its pending replacement.
@@ -197,7 +202,7 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
     for (const ws of titleRefresh.splice(0)) rememberTitleChange(host, ws);
   };
   ctl.signal.addEventListener('abort', restoreTitleChanges, { once: true });
-  loading = true; error = '';
+  loading = true; error = ''; searchSetup = '';
   paintLive();
   if (!rows.length) paintRows();
   try {
@@ -272,9 +277,10 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
     if (e?.name === 'AbortError') return;
     if (mine !== generation || host !== currentHost() || !visible()) return;
     loading = false;
-    error = e?.body?.dependency === 'rg'
-      ? '搜索对话正文需要 ripgrep（rg）；可以到整页的会话库里安装。'
-      : `读取失败：${e?.message || e}`;
+    if (e?.body?.dependency === 'rg') {
+      searchSetup = e.body.installation?.managed === false ? 'local' : 'managed';
+      error = searchSetup === 'local' ? localSearchHint : '搜索对话正文需要 ripgrep（rg），可在会话库安装。';
+    } else error = `读取失败：${e?.message || e}`;
     paint();
   } finally {
     // Hidden successes, failures and AbortError share the same recovery state.
@@ -293,8 +299,8 @@ async function load({ offset = 0, append = false, refresh = false } = {}) {
 const reload = () => load({ offset: 0 });
 
 function retry() {
-  if (error.includes('ripgrep')) { bus.emit('run', 'sessionLibraryManage'); return; }
-  reload();
+  if (searchSetup === 'managed') bus.emit('run', 'sessionLibraryManage');
+  else reload();
 }
 
 // ---------- host ----------
@@ -303,7 +309,11 @@ function refreshHostChoices() {
   if (!hostSel) return;
   const choices = historyHosts(hostDirectory().list(), activeHostID());
   hostSel.replaceChildren(...choices.map((c) => h('option', { value: c.id }, c.label)));
-  if (!choices.some((c) => c.id === panelHost)) panelHost = activeHostID();
+  if (!choices.some((c) => c.id === panelHost)) {
+    panelHost = activeHostID();
+    profiles = cachedProfiles(panelHost) || [];
+    refreshProfilesSoon();
+  }
   hostSel.value = panelHost;
   hostSel.hidden = choices.length <= 1;
   hostSel.title = `读取 ${choices.find((c) => c.id === panelHost)?.label || panelHost} 上的会话`;
@@ -359,7 +369,7 @@ function rowNode(s) {
     h('span.ahp-row-title', { title }, s.favorite ? h('span.ahp-favorite-mark', { 'aria-hidden': 'true' }, '★') : null, title),
     h('div.ahp-row-acts',
       sessionFavoriteButton(s, { hostID: host, className: 'ahp-row-act', isCurrent: () => visible() && host === currentHost() }),
-      rowAction('在新终端里续接', 'terminal', () => void resumeSession(s), !canResume, resumeReason),
+      rowAction('在新终端里续接', 'terminal', () => void resumeSession(s, null, host), !canResume, resumeReason),
       rowAction('查看记录', 'eye', () => openRecord(s, recordOptions), !s.ws, s.ws ? '只读打开这条会话' : '这个会话没有归属工作区'),
       rowAction('更多操作', 'more', (e) => showMore(s, e.currentTarget.closest('.ahp-row'))))),
   preview ? h('div.ahp-row-preview', { title: preview }, preview) : null,
@@ -406,8 +416,9 @@ function groupHeader(group) {
 
 function emptyNode() {
   const state = historyEmpty({ loading, error, q: filters.q, body: filters.body, hiddenEmpty: filters.hideEmpty, end: filters.end });
+  const retryLabel = searchSetup === 'managed' ? '去整页安装' : searchSetup === 'local' ? '重新检测' : '重试';
   const action = state.kind === 'error'
-    ? h('button.btn.sm', { type: 'button', onclick: retry }, error.includes('ripgrep') ? '去整页安装' : '重试')
+    ? h('button.btn.sm', { type: 'button', onclick: retry }, retryLabel)
     : state.kind === 'empty' && filters.q
       ? h('button.btn.sm', { type: 'button', onclick: () => { searchEl.value = ''; filters.q = ''; reload(); searchEl.focus(); } }, '清除搜索')
       : state.kind === 'empty' && filters.hideEmpty
@@ -472,13 +483,17 @@ function paint() {
 
 // ---------- actions ----------
 
-function chosen(s) { return picked.get(vaultKey(s)) ?? s.profile ?? ''; }
+function chosen(s) {
+  const host = arguments[1] ?? currentHost();
+  return picked.get(`${host}\0${vaultKey(s)}`) ?? s.profile ?? '';
+}
 
-async function chooseProfile(s) {
-  const known = chosen(s);
+async function chooseProfile(s, host = currentHost()) {
+  const known = chosen(s, host);
   if (known) return known;
-  const list = profiles.length ? profiles : await profilesFor(currentHost());
-  profiles = list;
+  const list = host === currentHost() && profiles.length ? profiles : await profilesFor(host);
+  if (host === currentHost()) profiles = list;
+  if (host !== currentHost() || (typeof visible === 'function' && !visible())) return '';
   const choice = sessionCliChoice(list, s, cliLabel);
   const usable = choice.options.filter((o) => !o.disabled);
   if (usable.length === 1) return usable[0].value;
@@ -489,19 +504,20 @@ async function chooseProfile(s) {
     body: h('div', h('p.hint', '这条会话没有记录原来用的 CLI。'), select),
     buttons: [{ label: '取消', value: null }, { label: '续接', value: 'resume', primary: true }],
   });
-  if (answer !== 'resume' || !select.value) return '';
-  picked.set(vaultKey(s), select.value);
+  if (answer !== 'resume' || !select.value || host !== currentHost() || (typeof visible === 'function' && !visible())) return '';
+  picked.set(`${host}\0${vaultKey(s)}`, select.value);
   return select.value;
 }
 
 async function resumeSession(s, drop = null, host = currentHost()) {
   if (s.empty) { toast('空会话没有可续接的内容', 'warn'); return; }
-  const profile = await chooseProfile(s);
+  const profile = await chooseProfile(s, host);
   if (!profile) return;
-  const targetWS = hostIsActive() && app.wsId ? app.wsId : s.ws;
+  const onActiveHost = typeof activeHostID === 'function' ? host === activeHostID() : hostIsActive();
+  const targetWS = onActiveHost && app.wsId ? app.wsId : s.ws;
   const target = vaultResumeTarget(s, targetWS, true);
   if (!target?.ws) { toast('这个会话没有归属工作区，无法续接', 'warn'); return; }
-  const explicit = picked.has(vaultKey(s));
+  const explicit = picked.has(`${host}\0${vaultKey(s)}`);
   bus.emit('session-launch', {
     hostID: host, session: { ...s, context: target.context }, mode: 'resume', profile: explicit ? profile : '',
     ...(!explicit && !s.profile ? { autoProfile: profile } : {}),
@@ -509,19 +525,18 @@ async function resumeSession(s, drop = null, host = currentHost()) {
   });
 }
 
-function showLocation(detail, kind) {
-  const host = currentHost();
+function showLocation(detail, kind, host = currentHost()) {
   apiFor(host).sessionLocation(detail.id, detail.engine, kind, detail.source).then((v) => {
-    if (host !== currentHost()) return;
+    if (host !== currentHost() || (typeof visible === 'function' && !visible())) return;
     modal({
       title: kind === 'log' ? '日志所在文件夹' : '工作目录',
       body: h('div', h('p.ahp-location-path', v.path),
-        h('div.ahp-location', ...(v.items || []).map((item) => h('div', { class: item.selected ? 'selected' : '' }, `${item.dir ? '▸ ' : ''}${item.name}${item.selected ? ' ← 当前日志' : ''}`))),
+        h('div', { class: 'ahp-location' }, ...(v.items || []).map((item) => h('div', { class: item.selected ? 'selected' : '' }, `${item.dir ? '▸ ' : ''}${item.name}${item.selected ? ' ← 当前日志' : ''}`))),
         v.truncated ? h('p.hint', '当前目录仅显示前 200 项') : null,
         h('button.btn', { type: 'button', onclick: () => copyText(v.path) }, '复制文件夹路径')),
       buttons: [{ label: '关闭', value: null }],
     });
-  }).catch((e) => { if (host === currentHost()) toastError('读取位置失败：', e); });
+  }).catch((e) => { if (host === currentHost() && (typeof visible !== 'function' || visible())) toastError('读取位置失败：', e); });
 }
 
 async function removeSession(s, host) {
@@ -557,22 +572,22 @@ async function showMore(s, row) {
   const recordOptions = { hostID: host, query: resultQuery };
   let detail;
   try {
-    detail = await apiFor(host).sessionDetails(s.id, s.engine, chosen(s), undefined, s.source);
+    detail = await apiFor(host).sessionDetails(s.id, s.engine, chosen(s, host), undefined, s.source);
   } catch (e) {
-    if (host === currentHost()) toastError('读取会话详情失败：', e);
+    if (host === currentHost() && (typeof visible !== 'function' || visible())) toastError('读取会话详情失败：', e);
     return;
   }
-  if (host !== currentHost()) return;
+  if (host !== currentHost() || (typeof visible === 'function' && !visible()) || row?.isConnected === false) return;
   if (!sameFavorite(s, detail) || !rows.some(row => sameFavorite(row, s))) { toast('会话来源已变化，请刷新后重新选择', 'warn'); return; }
   const rect = row.getBoundingClientRect();
-  const profile = chosen(s) || s.profile || '';
+  const profile = chosen(s, host) || s.profile || '';
   const items = [
     { label: '查看记录', disabled: !s.ws, onClick: () => openRecord(s, recordOptions) },
     { label: '复制 Session ID', onClick: () => copyText(s.id) },
     detail.resumeCommand ? { label: '复制恢复命令', title: detail.resumeError || '', onClick: () => copyText(detail.resumeCommand) } : null,
     { label: '复制日志路径', onClick: () => copyText(detail.logPath) },
-    { label: '显示日志位置', onClick: () => showLocation(detail, 'log') },
-    { label: '打开工作目录', disabled: !detail.cwd, onClick: () => showLocation(detail, 'cwd') },
+    { label: '显示日志位置', onClick: () => showLocation(detail, 'log', host) },
+    { label: '打开工作目录', disabled: !detail.cwd, onClick: () => showLocation(detail, 'cwd', host) },
     '-',
     { label: '跳到工作区', disabled: !s.ws, onClick: () => bus.emit('open-in-workspace', { hostID: host, ws: s.ws, ctx: s.context }) },
     { label: '分叉', disabled: !s.ws || s.empty || !profile, onClick: () => bus.emit('session-launch', { hostID: host, session: s, mode: 'fork', profile, ws: s.ws }) },
@@ -630,6 +645,7 @@ function filterMenu(anchor) {
 }
 
 function searchRow() {
+  const searchIme = typeof createImeGuard === 'function' ? createImeGuard() : null;
   searchEl = h('input.text.ahp-search', {
     type: 'search', placeholder: '搜索会话', 'aria-label': '搜索会话', spellcheck: 'false',
     oninput: () => {
@@ -637,8 +653,22 @@ function searchRow() {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(reload, 200);
     },
-    onkeydown: (e) => { if (e.key === 'Escape') { searchEl.value = ''; filters.q = ''; reload(); } },
+    onkeydown: (e) => {
+      if ((typeof isImeOwned === 'function' && isImeOwned(e)) || searchIme?.ownsKeyDown(e)) {
+        if (e.key === 'Escape') e.stopPropagation?.();
+        return;
+      }
+      if (e.key === 'Escape' && (searchEl.value || filters.q)) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        clearTimeout(searchTimer);
+        searchEl.value = '';
+        filters.q = '';
+        reload();
+      }
+    },
   });
+  if (searchIme && typeof bindImeGuard === 'function') bindImeGuard(searchEl, searchIme);
   bodyBtn = h('button.ahp-body-btn', {
     type: 'button', 'aria-pressed': String(filters.body), title: '搜索对话正文（更慢）',
     onclick: () => { filters.body = !filters.body; bodyBtn.setAttribute('aria-pressed', String(filters.body)); reload(); },
@@ -653,19 +683,16 @@ function build() {
     profiles = cachedProfiles(panelHost) || [];
     refreshProfilesSoon();
     rows = []; total = 0; nextOffset = 0; loadedOffset = 0; error = '';
+    scan = {}; rowScan = {}; resultQuery = ''; searchSetup = '';
     replacementPending = false;
     reload(); paintControls();
   } });
   const filterBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '筛选', 'aria-label': '筛选会话', onclick: () => filterMenu(filterBtn) }, icon('filter'));
   refreshBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '刷新会话历史', 'aria-label': '刷新会话历史', onclick: () => load({ offset: 0, refresh: true }) }, icon('refresh'));
-  const closeBtn = h('button.icon-btn.ahp-icon', { type: 'button', title: '收起会话历史', 'aria-label': '收起会话历史', onclick: () => setRightPanel('none') }, icon('x'));
-
   const manage = h('button.ahp-manage', { type: 'button', title: '打开整页的会话库：回收站、批量清理等', onclick: () => bus.emit('run', 'sessionLibraryManage') }, '在整页中管理');
   const head = h('header.ahp-head',
-    h('div.ahp-head-copy',
-      h('h2.ahp-title', '智能体会话历史'),
-      h('div.ahp-sub', h('span', '索引历史记录'), h('span.ahp-sub-dot', ' · '), manage)),
-    h('div.ahp-head-acts', hostSel, filterBtn, refreshBtn, closeBtn));
+    manage,
+    h('div.ahp-head-acts', hostSel, filterBtn, refreshBtn));
 
   searchEl = null; bodyBtn = null;
   const search = searchRow();
@@ -693,6 +720,16 @@ function show(options) {
   if (options !== undefined) pendingOpen = options;
   const opts = pendingOpen || {};
   pendingOpen = null;
+  closeExternal();
+  if (opts.external) {
+    root.hidden = true;
+    setActive(true);
+    suspendRead();
+    external = externalSessionsPanel(() => show());
+    root.after(external.group);
+    external.sync();
+    return;
+  }
   if (opts.query !== undefined) { searchEl.value = opts.query; filters.q = opts.query; }
   if (opts.engine !== undefined) {
     filters.engine = (opts.engine === 'claude' || opts.engine === 'codex') ? opts.engine : '';
@@ -709,7 +746,17 @@ function show(options) {
   reload();
 }
 
-function pause() { setActive(false); }
+function closeExternal() {
+  if (!external) return;
+  external.close();
+  external = null;
+  root.hidden = false;
+}
+
+function pause() {
+  setActive(false);
+  closeExternal();
+}
 
 function syncPanelMode() {
   if (!mounted) return;
@@ -753,22 +800,67 @@ export function initAgentHistoryPanel(node) {
   bus.on('right-panel', (mode) => { if (mode === 'history') show(); else pause(); });
   bus.on('settings-external', syncPanelMode);
   bus.on('settings-visibility', syncPanelMode);
-  bus.on('code-visibility', syncPanelMode);
+  bus.on('hosts-removed', (ids = []) => {
+    if (!Array.isArray(ids)) return;
+    for (const id of ids) {
+      const prefix = `${id}\0`;
+      for (const k of [...picked.keys()]) if (k.startsWith(prefix)) picked.delete(k);
+    }
+  });
   bus.on('hosts', () => {
     const before = panelHost;
     refreshHostChoices();
     if (active && (panelHost !== before || followActiveHost())) reload();
   });
+  const currentSourceKey = (host = currentHost()) => {
+    const query = historyQuery({ ...effectiveFilters(), body: filters.body }, 0);
+    const source = { ...query };
+    delete source.offset;
+    return JSON.stringify([host, source]);
+  };
   const onWorkspace = soon(() => {
     if (!active) return;
     followActiveHost();
     refreshHostChoices();
-    rows = []; total = 0; nextOffset = 0; loadedOffset = 0;
-    replacementPending = false;
+    if ((loadedOnce || loading) && currentSourceKey() === rowQuery) {
+      paintControls();
+      return;
+    }
     reload();
   }, 80);
-  bus.on('workspace', onWorkspace);
-  bus.on('workspaces-changed', onWorkspace);
+  bus.on('host', () => {
+    closeExternal();
+    const changed = followActiveHost();
+    refreshHostChoices();
+    if (!changed) return;
+    profiles = cachedProfiles(currentHost()) || [];
+    refreshProfilesSoon();
+    suspendRead();
+    clearTimeout(searchTimer); searchTimer = 0;
+    rows = []; total = 0; nextOffset = 0; loadedOffset = 0; selectedKey = ''; rowQuery = ''; error = '';
+    scan = {}; rowScan = {}; resultQuery = ''; searchSetup = '';
+    loadedOnce = false; replacementPending = true;
+    if (active) {
+      if (visible()) {
+        loading = true;
+        paint();
+        loading = false;
+      } else {
+        listEl?.replaceChildren();
+        paintControls();
+      }
+      onWorkspace();
+    }
+  });
+  bus.on('workspace', () => { closeExternal(); onWorkspace(); });
+  const onHostWorkspaces = ({ hostID } = {}) => {
+    if (!active) return;
+    if (hostID && hostID !== currentHost()) return;
+    if (!hostID && !followActiveHost() && currentHost() !== activeHostID()) return;
+    reload();
+  };
+  bus.on('workspace-lists', () => onHostWorkspaces());
+  bus.on('workspace-deleted', onHostWorkspaces);
   document.addEventListener('visibilitychange', () => {
     if (active) syncPanelVisibility();
   });

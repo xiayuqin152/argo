@@ -16,84 +16,171 @@ package userscope
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+// probeTimeout bounds every probe command so a stuck user manager or D-Bus
+// cannot block Unavailable (and every caller of it) forever.
+const probeTimeout = 3 * time.Second
 
 // Probe is why this host cannot start commands in user scopes, "" when it
 // can: the manager's PID namespace, one empty scope, then lingering.
 // Uncached; see Unavailable.
 func Probe() string {
+	why, _ := probe()
+	return why
+}
+
+// probe is Probe plus whether the answer came from a command timeout, which
+// Unavailable caches only briefly.
+func probe() (why string, timedOut bool) {
 	bin, err := exec.LookPath("systemd-run")
 	if err != nil {
-		return "没有 systemd-run"
+		return "没有 systemd-run", false
 	}
 	// The manager's PID namespace first: from another one a scope can "work"
 	// by adopting whatever process of the user has our number on the host.
-	if why := otherPIDNamespace(bin); why != "" {
-		return why
+	if why, timedOut := otherPIDNamespaceProbe(bin); why != "" {
+		return why, timedOut
 	}
 	// Then the scope: where there is no user manager (a container, the
 	// tests) it fails at once, and loginctl, which can take long on a loaded
 	// host, is not asked at all.
-	out, err := exec.Command(bin, "--user", "--scope", "--quiet", "--collect", "--", "true").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--user", "--scope", "--quiet", "--collect", "--", "true")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "systemd 用户实例不可用：" + firstLine(string(out), err.Error())
+		if ctx.Err() == context.DeadlineExceeded {
+			return "systemd 用户实例不可用：探测超时", true
+		}
+		return "systemd 用户实例不可用：" + firstLine(string(out), err.Error()), false
 	}
-	return lingerMissing()
+	return lingerMissingProbe()
 }
 
 // otherPIDNamespace is why the user manager cannot be given this process's
-// PIDs, "" when it can. systemd-run --scope (systemd 252) sends its own PID
-// and the manager reads it in its own PID namespace: from inside another
-// one (a container, a test sandbox) the scope fails with "Process … does
-// not exist" or "is a kernel thread", or adopts whatever process of the
-// user has that number on the host. A transient service started by the
-// manager reports the manager's namespace without passing any PID.
+// PIDs, "" when it can.
 func otherPIDNamespace(bin string) string {
+	why, _ := otherPIDNamespaceProbe(bin)
+	return why
+}
+
+// otherPIDNamespaceProbe is otherPIDNamespace plus whether it timed out.
+// systemd-run --scope (systemd 252) sends its own PID and the manager reads
+// it in its own PID namespace: from inside another one (a container, a test
+// sandbox) the scope fails with "Process … does not exist" or "is a kernel
+// thread", or adopts whatever process of the user has that number on the
+// host. A transient service started by the manager reports the manager's
+// namespace without passing any PID.
+func otherPIDNamespaceProbe(bin string) (string, bool) {
 	own, err := os.Readlink("/proc/self/ns/pid")
 	if err != nil {
-		return "读不到本进程的 PID 命名空间：" + err.Error()
+		return "读不到本进程的 PID 命名空间：" + err.Error(), false
 	}
-	out, err := exec.Command(bin, "--user", "--wait", "--pipe", "--quiet", "--collect", "--", "readlink", "/proc/self/ns/pid").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--user", "--wait", "--pipe", "--quiet", "--collect", "--", "readlink", "/proc/self/ns/pid")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "systemd 用户实例不可用：探测超时", true
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return "systemd 用户实例不可用：" + firstLine(string(exit.Stderr), err.Error()), false
+		}
+		return "systemd 用户实例不可用：" + err.Error(), false
+	}
+	if theirs := strings.TrimSpace(string(out)); theirs != own {
+		return "systemd 用户实例在另一个 PID 命名空间（" + theirs + "，本进程 " + own + "），进程号对不上，不能放进 scope", false
+	}
+	return "", false
+}
+
+// unavailableTimeoutRetry is how long a timeout probe result is cached before
+// the host is probed again.
+const unavailableTimeoutRetry = 5 * time.Second
+
+var (
+	unavailableMu    sync.Mutex
+	unavailableWhy   string
+	unavailableDone  bool
+	unavailableRetry time.Time
+	probeFn          = probe
+	unavailableNow   = time.Now
+)
+
+// Unavailable is Probe cached per process. Deterministic results (available,
+// missing binary, PID namespace mismatch, lingering off) are cached for the
+// process lifetime; a timeout is cached only for unavailableTimeoutRetry so a
+// transient loaded-host timeout can recover.
+func Unavailable() string {
+	unavailableMu.Lock()
+	defer unavailableMu.Unlock()
+	if unavailableDone && (unavailableRetry.IsZero() || unavailableNow().Before(unavailableRetry)) {
+		return unavailableWhy
+	}
+	why, timedOut := probeFn()
+	unavailableWhy = why
+	unavailableDone = true
+	if timedOut {
+		unavailableRetry = unavailableNow().Add(unavailableTimeoutRetry)
+	} else {
+		unavailableRetry = time.Time{}
+	}
+	return why
+}
+
+// lingerMissing is why the user's systemd instance may stop under a scoped
+// process, "" when lingering is on (BG176-01).
+func lingerMissing() string {
+	why, _ := lingerMissingProbe()
+	return why
+}
+
+// lingerMissingProbe is lingerMissing plus whether it timed out. Without
+// lingering the instance ends about 10 s after the user's last session (the
+// last ssh logout), and every scope in it with it: processes that loomd
+// started from crontab used to survive that, so they must not move into it.
+func lingerMissingProbe() (string, bool) {
+	bin, err := exec.LookPath("loginctl")
+	if err != nil {
+		return "没有 loginctl，无法确认 lingering", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "show-user", strconv.Itoa(os.Getuid()), "-p", "Linger", "--value")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		return "loginctl 查询 lingering 超时", true
+	}
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			return "systemd 用户实例不可用：" + firstLine(string(exit.Stderr), err.Error())
+			return "无法确认 lingering：" + firstLine(string(exit.Stderr), err.Error()), false
 		}
-		return "systemd 用户实例不可用：" + err.Error()
+		return "无法确认 lingering：" + err.Error(), false
 	}
-	if theirs := strings.TrimSpace(string(out)); theirs != own {
-		return "systemd 用户实例在另一个 PID 命名空间（" + theirs + "，本进程 " + own + "），进程号对不上，不能放进 scope"
+	if strings.TrimSpace(string(out)) != "yes" {
+		return "没有开启 lingering（loginctl enable-linger 后可隔离）：最后一次登出后 systemd 用户实例会停止，scope 里的进程会被一起结束", false
 	}
-	return ""
-}
-
-// Unavailable is Probe once per process.
-var Unavailable = sync.OnceValue(Probe)
-
-// lingerMissing is why the user's systemd instance may stop under a scoped
-// process, "" when lingering is on (BG176-01). Without lingering the
-// instance ends about 10 s after the user's last session (the last ssh
-// logout), and every scope in it with it: processes that loomd started from
-// crontab used to survive that, so they must not move into it.
-func lingerMissing() string {
-	bin, err := exec.LookPath("loginctl")
-	if err != nil {
-		return "没有 loginctl，无法确认 lingering"
-	}
-	out, err := exec.Command(bin, "show-user", strconv.Itoa(os.Getuid()), "-p", "Linger", "--value").Output()
-	if err != nil || strings.TrimSpace(string(out)) != "yes" {
-		return "没有开启 lingering（loginctl enable-linger 后可隔离）：最后一次登出后 systemd 用户实例会停止，scope 里的进程会被一起结束"
-	}
-	return ""
+	return "", false
 }
 
 func firstLine(s, fallback string) string {
@@ -152,6 +239,73 @@ func IsTerminalUnit(unit, id string) bool {
 	return unit == TerminalUnit(id) || unit == legacyPrefix+"-term-"+id+".scope"
 }
 
+// IsTerminalScopeUnit reports whether unit is any Argo/Loom terminal scope
+// (`argo-term-*.scope` or `loom-term-*.scope`).
+func IsTerminalScopeUnit(unit string) bool {
+	if !strings.HasSuffix(unit, ".scope") {
+		return false
+	}
+	body := strings.TrimSuffix(unit, ".scope")
+	if id, ok := strings.CutPrefix(body, prefix+"-term-"); ok && id != "" {
+		return true
+	}
+	if id, ok := strings.CutPrefix(body, legacyPrefix+"-term-"); ok && id != "" {
+		return true
+	}
+	return false
+}
+
+// CurrentUnit returns this process's systemd scope/service unit name on Linux,
+// or "" outside Linux or when no systemd cgroup is present.
+func CurrentUnit() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	b, err := os.ReadFile(procDir + "/self/cgroup")
+	if err != nil {
+		return ""
+	}
+	_, cg, ok := SystemdCgroup(b)
+	if !ok {
+		return ""
+	}
+	return Unit(cg)
+}
+
+var (
+	daemonScopeSeq   atomic.Uint64
+	daemonScopeProbe = Unavailable
+	daemonScopeWrap  = Wrap
+)
+
+// DaemonUnit returns a unique non-terminal user scope unit name for a detached
+// Argo daemon process (distinct from argo-term-*, argo-task-*, and argo-runner-*).
+func DaemonUnit(role string) string {
+	now := time.Now().UnixNano()
+	if now < 0 {
+		now = 0
+	}
+	return fmt.Sprintf("%s-daemon-%s-%d-%d-%d.scope", prefix, role, os.Getpid(), now, daemonScopeSeq.Add(1))
+}
+
+// LeaveTerminalScope rewrites cmd to start in a dedicated non-terminal user
+// scope when the current process is inside an argo-term-*/loom-term-* scope on
+// Linux and systemd user scopes are available. When not in a terminal scope or
+// when user scopes are unavailable, cmd is left unchanged.
+func LeaveTerminalScope(cmd *exec.Cmd, role string) (unit, why string) {
+	if runtime.GOOS != "linux" || !IsTerminalScopeUnit(CurrentUnit()) {
+		return "", ""
+	}
+	if why = daemonScopeProbe(); why != "" {
+		return "", why
+	}
+	unit = DaemonUnit(role)
+	if why = daemonScopeWrap(cmd, unit); why != "" {
+		return "", why
+	}
+	return unit, ""
+}
+
 // SystemdCgroup returns the systemd hierarchy line of a /proc/<pid>/cgroup
 // file: hierarchy is "name=systemd" on cgroup v1 (hybrid included, where
 // the 0:: line is "/") and "" on v2, path the cgroup path in it.
@@ -180,6 +334,59 @@ func Unit(cgroup string) string { return path.Base(cgroup) }
 // (<pid>/cgroup, self/mountinfo).
 var procDir = "/proc"
 
+// mountinfoTTL bounds how long the real host mountinfo is reused so one
+// ports.Scan over many terminals does not read it once per terminal.
+const mountinfoTTL = time.Second
+
+var (
+	mountinfoMu    sync.Mutex
+	mountinfoAt    time.Time
+	mountinfoBytes []byte
+)
+
+// readMountinfo returns this process's mountinfo through a short cache so one
+// ports.Scan over many terminals does not read it once per terminal. Only the
+// real /proc is cached; a custom/test procDir is always read directly so
+// rewritten fixtures never see stale data. Errors are never cached.
+func readMountinfo() ([]byte, error) {
+	if procDir != "/proc" {
+		return os.ReadFile(procDir + "/self/mountinfo")
+	}
+	mountinfoMu.Lock()
+	defer mountinfoMu.Unlock()
+	if !mountinfoAt.IsZero() && time.Since(mountinfoAt) < mountinfoTTL {
+		return mountinfoBytes, nil
+	}
+	b, err := os.ReadFile(procDir + "/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	mountinfoAt, mountinfoBytes = time.Now(), b
+	return b, nil
+}
+
+// UnitOf returns the systemd unit named by pid's cgroup, reading only
+// /proc/<pid>/cgroup: no mountinfo and no cgroup.procs. ok is false when the
+// process cannot be read or has no systemd cgroup unit.
+func UnitOf(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	b, err := os.ReadFile(fmt.Sprintf("%s/%d/cgroup", procDir, pid))
+	if err != nil {
+		return "", false
+	}
+	_, cgroup, ok := SystemdCgroup(b)
+	if !ok || cgroup == "" {
+		return "", false
+	}
+	unit := Unit(cgroup)
+	if unit == "" || unit == "/" || unit == "." {
+		return "", false
+	}
+	return unit, true
+}
+
 // Members returns the unit pid's systemd cgroup is named after and every
 // process in that cgroup (its cgroup.procs), adopted ones included. The
 // cgroup directory is found through this process's mountinfo, so a mount
@@ -193,7 +400,7 @@ func Members(pid int) (unit string, pids []int, err error) {
 	if !ok {
 		return "", nil, fmt.Errorf("进程 %d 没有 systemd cgroup", pid)
 	}
-	mi, err := os.ReadFile(procDir + "/self/mountinfo")
+	mi, err := readMountinfo()
 	if err != nil {
 		return "", nil, err
 	}
