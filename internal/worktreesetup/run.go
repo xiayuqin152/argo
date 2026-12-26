@@ -145,6 +145,9 @@ func startSetup(repoPath, path string, mode setupMode, expected *Status) (Status
 		}
 		port := prev.Port
 		if !exists {
+			if err := reclaimOrphanAllocationsLocked(f, c.Path, time.Now()); err != nil {
+				return err
+			}
 			var err error
 			port, err = allocateLocked(f)
 			if err != nil {
@@ -204,6 +207,46 @@ func (r *localRun) release(path string) {
 	}
 	runMu.Unlock()
 	r.cancel(nil)
+}
+
+// reclaimOrphanAllocationsLocked drops allocation rows whose worktree
+// directory is definitively gone (os.ErrNotExist) and whose setup is not
+// running in this process or another live owner, freeing their port segment
+// and derived logs before a new segment is allocated. Other Lstat errors keep
+// the row. f is locked by the caller.
+func reclaimOrphanAllocationsLocked(f *file, keep string, now time.Time) error {
+	keepCanon := paths.Canonical(keep)
+	for key, a := range f.Allocations {
+		if key == "" || key == keep {
+			continue
+		}
+		if _, err := os.Lstat(key); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if keepCanon != "" && paths.Canonical(key) == keepCanon {
+			continue
+		}
+		if currentRun(key) != nil {
+			continue
+		}
+		if next, changed := reconcile(a, now, activeRun(key, a)); changed {
+			a = next
+		}
+		if a.State == StatePending || a.State == StateRunning {
+			continue
+		}
+		for _, kind := range []string{"init", "archive"} {
+			lp, err := logPath(key, kind)
+			if err != nil {
+				return err
+			}
+			if err := os.Remove(lp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		delete(f.Allocations, key)
+	}
+	return nil
 }
 
 var errStaleRun = fmt.Errorf("%w：初始化记录已被新的执行取代", ErrConflict)
@@ -612,15 +655,21 @@ func Release(worktreePath string) error {
 		_, absErr := os.Lstat(abs)
 		_, keyErr := os.Lstat(key)
 		exists := !errors.Is(absErr, os.ErrNotExist) || !errors.Is(keyErr, os.ErrNotExist)
-		if exists {
-			if !hasRow {
-				return errUnchanged
+		if exists && !hasRow {
+			return errUnchanged
+		}
+		if hasRow {
+			if exists {
+				c := checkoutAt(key)
+				if err := c.checkAllocation(a); err != nil {
+					return err
+				}
 			}
-			c := checkoutAt(key)
-			if err := c.checkAllocation(a); err != nil {
-				return err
-			}
-			if next, _ := reconcile(a, time.Now(), false); next.State == StatePending || next.State == StateRunning {
+			// A running setup still owns the segment even when its directory
+			// was deleted mid-run (the command may be writing to its log or
+			// other paths). Reconcile first so a dead owner's stale row can
+			// still be released.
+			if next, _ := reconcile(a, time.Now(), activeRun(key, a)); next.State == StatePending || next.State == StateRunning {
 				return fmt.Errorf("%w：工作树正在初始化：%s", ErrConflict, key)
 			}
 		}

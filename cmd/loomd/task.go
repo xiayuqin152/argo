@@ -168,6 +168,8 @@ const taskHelp = `argo task — hand work to another CLI in the background
       Pages observe current metadata; restart from the first page after collection.
   argo task ack <id> --through <message-id> [--run RUN]
       Confirms receipt through that message; grants no review/merge authority.
+      --through is always required; a missing or bare-number value prints the
+      task's current unacknowledged message ids with a copyable command.
   argo task answer <id> --question <message-id> (-t TEXT | -f FILE) [--run RUN]
       Answers an ended execution's question in its same native session.
       ack/answer determine identity from the calling process; LOOM_RUN_ID is only
@@ -196,7 +198,9 @@ const taskHelp = `argo task — hand work to another CLI in the background
       Wait again on the pending ids to take the next one.
       A wait that times out adds, for a worker that looks stuck, the line
       status prints (below); it never returns early for it.
-  argo task status <id> [--json|--summary] Prints its process state and report.
+  argo task status <id…> [--json|--summary] Prints its process state and report.
+      One id keeps the single text/JSON/summary shape; several ids print
+      separated blocks and --json/--summary arrays (like task wait).
       wait/status --summary implies JSON, with compact metadata and counts.
       Long text ends in … when clipped; question ids stay complete. For full
       evidence use task status <id> --json and task read <id> --report.
@@ -219,7 +223,8 @@ const taskHelp = `argo task — hand work to another CLI in the background
                                          --stat counts untracked files; --name-only
                                          lists all paths. JSON keeps every untracked path.
   argo task result <id>                 Prints its answer so far.
-  argo task read <id> [-n 60] [-f]      Prints its transcript (the last n lines; -f follows).
+  argo task read <id> [-n 60 | --tail 60] [-f]
+                                         Prints its transcript (the last n lines; -f follows).
   argo task read <id> --report          Prints its declared report, without a diff scan.
   argo task list [--run RUN] [--team NAME] [--json|--summary|--counts] [--active] [--latest]
       Lists executions, newest first. --summary prints compact JSON metadata
@@ -346,6 +351,12 @@ func taskCommand(args []string) error {
 	case "stop":
 		return taskStop(args[1:])
 	}
+	switch args[0] {
+	case "cancel":
+		return suggestSubcommandAliasError("task", args[0], "stop", "task stop <id>")
+	case "continue":
+		return suggestSubcommandAliasError("task", args[0], "send", "task send <id> -t <追加指令>")
+	}
 	return suggestSubcommandError("task", args[0], nativeSubcommandNames("task"))
 }
 
@@ -381,32 +392,78 @@ func taskStatus(args []string) error {
 	f := flag.NewFlagSet("task status", flag.ContinueOnError)
 	asJSON := f.Bool("json", false, "print the task's metadata as JSON")
 	summary := f.Bool("summary", false, "print compact JSON state and counts; full evidence: status --json / read --report")
-	ids, err := addTaskRefs(f).ids(f, args, false)
+	ids, err := addTaskRefs(f).ids(f, args, true)
 	if err != nil {
 		return err
 	}
-	t, err := providers.RefreshTask(ids[0])
-	if err != nil {
-		return err
+	if len(ids) > 1 {
+		// Precheck every multi-ID target read-only before RefreshTask can
+		// converge or mutate any record; missing IDs are usage errors (exit 2)
+		// aligned with task wait.
+		for _, id := range ids {
+			if _, err := readRequiredTask(id); err != nil {
+				return err
+			}
+		}
 	}
-	shown := withStuck([]providers.TaskMeta{t})[0]
-	if *summary {
-		row := summarizeTask(t)
-		if shown.Stuck != nil {
-			stuck := *shown.Stuck
+	seen := make(map[string]bool, len(ids))
+	tasks := make([]providers.TaskMeta, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		t, err := providers.RefreshTask(id)
+		if err != nil {
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	shown := withStuck(tasks)
+	summarize := func(i int) taskSummary {
+		row := summarizeTask(tasks[i])
+		if shown[i].Stuck != nil {
+			stuck := *shown[i].Stuck
 			stuck.Action, stuck.Tool = taskSummaryText(stuck.Action), taskSummaryText(stuck.Tool)
 			row.Stuck = &stuck
 		}
-		return json.NewEncoder(os.Stdout).Encode(row)
+		return row
+	}
+	if len(tasks) == 1 {
+		if *summary {
+			return json.NewEncoder(os.Stdout).Encode(summarize(0))
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(shown[0])
+		}
+		printStatus(tasks[0])
+		if shown[0].Stuck != nil {
+			fmt.Println(shown[0].Stuck.Line())
+		}
+		return nil
+	}
+	if *summary {
+		rows := make([]taskSummary, 0, len(tasks))
+		for i := range tasks {
+			rows = append(rows, summarize(i))
+		}
+		return json.NewEncoder(os.Stdout).Encode(rows)
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(shown)
 	}
-	printStatus(t)
-	if shown.Stuck != nil {
-		fmt.Println(shown.Stuck.Line())
+	for i, t := range tasks {
+		if i > 0 {
+			fmt.Println("---")
+		}
+		printStatus(t)
+		if shown[i].Stuck != nil {
+			fmt.Println(shown[i].Stuck.Line())
+		}
 	}
 	return nil
 }
@@ -1046,7 +1103,9 @@ func statusError(t providers.TaskMeta) string {
 
 func taskRead(args []string) error {
 	f := flag.NewFlagSet("task read", flag.ContinueOnError)
-	lines := f.Int("n", 60, "print the last n lines (0 for all)")
+	lines := 60
+	f.IntVar(&lines, "n", 60, "print the last n lines (0 for all)")
+	f.IntVar(&lines, "tail", 60, "alias of -n: print the last n lines")
 	follow := f.Bool("f", false, "keep printing until the task ends")
 	report := f.Bool("report", false, "read the declared report in full (worker claim, not review acceptance)")
 	ids, err := addTaskRefs(f).ids(f, args, false)
@@ -1057,12 +1116,12 @@ func taskRead(args []string) error {
 	if *report {
 		var incompatible bool
 		f.Visit(func(option *flag.Flag) {
-			if option.Name == "n" || option.Name == "f" {
+			if option.Name == "n" || option.Name == "tail" || option.Name == "f" {
 				incompatible = true
 			}
 		})
 		if incompatible {
-			return usageError(errors.New("--report cannot be combined with -n or -f"))
+			return usageError(errors.New("--report cannot be combined with -n/--tail or -f"))
 		}
 		text, err := readTaskReport(id)
 		if err != nil {
@@ -1104,7 +1163,7 @@ func taskRead(args []string) error {
 			continue
 		}
 		if initial {
-			writeTailLines(os.Stdout, all.String(), *lines)
+			writeTailLines(os.Stdout, all.String(), lines)
 			all.Reset()
 			initial = false
 		}
@@ -1131,7 +1190,7 @@ func protocolRecoveryHint(t providers.TaskMeta) string {
 	}
 	return "protocol recovery: 原生会话已完成；严格报告未接纳，进程状态与格式错误分别保留，这不是权限/额度结论。\n" +
 		"  先核对已发生动作、已有产物及真实 done/partial/blocked，原失败保留，已发生的写操作不要重做。\n" +
-		"  若 " + t.ID + " 仍是最新已结束 execution，可用 argo task send " + t.ID + " -t '只修协议报告，保留真实 done/partial/blocked 和原失败，不重做写操作' 在同 session 修正；有后继先查后继，有未答 question 用 answer。按原 schema、帧 <8KiB，长文写 report_file；不要用 --again 重放原 prompt，blocked 仍须如实 blocked。\n"
+		"  若 " + t.ID + " 仍是最新已结束 execution，可用 argo task send " + t.ID + " -t '只修协议报告，保留真实 done/partial/blocked 和原失败，不重做写操作' 在同 session 修正；有后继先查后继，有未答 question 用 answer。按原 schema、帧 <64KiB，长文写 report_file；不要用 --again 重放原 prompt，blocked 仍须如实 blocked。\n"
 }
 
 func printStatus(t providers.TaskMeta) {
@@ -1160,6 +1219,9 @@ func printStatus(t providers.TaskMeta) {
 	}
 	if t.Error != "" {
 		fmt.Println("error:", statusError(t))
+	}
+	if t.CleanupWarning != "" {
+		fmt.Println("cleanup_warning:", model.Clean(t.CleanupWarning))
 	}
 	if t.Prev != "" {
 		fmt.Println("continues:", t.Prev)

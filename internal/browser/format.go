@@ -99,6 +99,9 @@ func Format(op string, out map[string]any) string {
 			if tk, _ := m["takeover"].(bool); tk {
 				extra += " [用户接管中]"
 			}
+			if aw, _ := m["agentWaiting"].(bool); aw {
+				extra += " [Agent 等待交还]"
+			}
 			line("%s %s\t%s%s\t%s\t%s", mark, id, owner, extra, title, u)
 		}
 	case "open", "use":

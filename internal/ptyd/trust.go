@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,6 +100,9 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 	// and caps scrollback) so managed Claude launches avoid allocating a fresh
 	// ~4.5 MiB emulator per launch.
 	slot := acquireScreenEmulator(cols, rows)
+	if slot == nil || slot.emu == nil {
+		return nil, errors.New("screen emulator unavailable")
+	}
 	tr := &trustObserver{slot: slot, emu: slot.emu, path: clean, run: spec.Run, cols: cols, rows: rows, feedEnd: -1}
 	tr.mu.Lock()
 	tr.armLocked(trustStartupWindow)
@@ -107,39 +111,78 @@ func newTrustObserver(spec *TrustSpec, argv []string, agent json.RawMessage, cwd
 }
 
 func (t *trustObserver) timeout() {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
-	t.timeoutLocked()
+	locked := true
+	var slot *screenEmuSlot
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust timeout: %v\n%s", r, debug.Stack())
+			if locked {
+				t.abortPanicLocked("vt observer timeout panic")
+				t.mu.Unlock()
+			}
+			slot = nil
+		}
+		releaseScreenEmulatorSlot(slot)
+	}()
+	slot = t.timeoutLocked()
+	reason := t.reason
+	t.mu.Unlock()
+	locked = false
+	if slot != nil {
+		log.Printf("ptyd: native trust not confirmed: %s", reason)
+	}
 }
 
 func (t *trustObserver) timeoutGen(gen uint64) {
-	t.mu.Lock()
-	if t.closed || t.timerGen != gen {
-		t.mu.Unlock()
+	if t == nil {
 		return
 	}
-	t.timeoutLocked()
+	t.mu.Lock()
+	locked := true
+	var slot *screenEmuSlot
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust timer: %v\n%s", r, debug.Stack())
+			if locked {
+				t.abortPanicLocked("vt observer timer panic")
+				t.mu.Unlock()
+			}
+			slot = nil
+		}
+		releaseScreenEmulatorSlot(slot)
+	}()
+	if t.closed || t.timerGen != gen {
+		t.mu.Unlock()
+		locked = false
+		return
+	}
+	slot = t.timeoutLocked()
+	reason := t.reason
+	t.mu.Unlock()
+	locked = false
+	if slot != nil {
+		log.Printf("ptyd: native trust not confirmed: %s", reason)
+	}
 }
 
 // timeoutLocked finishes the observer on lifecycle timeout; caller holds t.mu
-// and timeoutLocked releases it before returning the emulator slot to the pool.
-func (t *trustObserver) timeoutLocked() {
+// and must release the returned slot outside the lock.
+func (t *trustObserver) timeoutLocked() *screenEmuSlot {
 	if t.closed {
-		t.mu.Unlock()
-		return
+		return nil
 	}
-	var slot *screenEmuSlot
 	switch t.phase {
 	case trustWaitFocus:
-		slot = t.finishLocked(trustRejected, "native focus did not move after Down")
+		return t.finishLocked(trustRejected, "native focus did not move after Down")
 	case trustWaitComposer:
-		slot = t.finishLocked(trustRejected, "composer did not appear after Enter")
+		return t.finishLocked(trustRejected, "composer did not appear after Enter")
 	default:
-		slot = t.finishLocked(trustRejected, "native trust startup timed out")
+		return t.finishLocked(trustRejected, "native trust startup timed out")
 	}
-	reason := t.reason
-	t.mu.Unlock()
-	releaseScreenEmulatorSlot(slot)
-	log.Printf("ptyd: native trust not confirmed: %s", reason)
 }
 
 func (t *trustObserver) armLocked(d time.Duration) {
@@ -168,36 +211,65 @@ func (t *trustObserver) armRefusalLocked(d time.Duration) {
 }
 
 func (t *trustObserver) refusalExpired() {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
+	locked := true
+	var slot *screenEmuSlot
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust refusal timer: %v\n%s", r, debug.Stack())
+			if locked {
+				t.abortPanicLocked("vt emulator panic")
+				t.mu.Unlock()
+			}
+			slot = nil
+		}
+		releaseScreenEmulatorSlot(slot)
+	}()
 	if t.closed || t.term == nil || t.phase != trustWaitScreen || t.seenAt.IsZero() || t.feedEnd < 0 {
 		t.mu.Unlock()
+		locked = false
 		return
 	}
 	if left := claudeTrustRefusalMs - time.Since(t.seenAt); left > 0 {
 		t.armRefusalLocked(left)
 		t.mu.Unlock()
+		locked = false
 		return
 	}
-	slot := t.evaluateLocked()
+	slot = t.evaluateLocked()
 	t.mu.Unlock()
-	releaseScreenEmulatorSlot(slot)
+	locked = false
 }
 
 // resizeLocked is called while holding trust.mu. A same-size resize is
 // idempotent. Before any key, a real geometry change invalidates the current
 // screen/feed boundary and waits for a real output chunk; after a key it aborts
 // the confirmation and returns any detached slot to release outside trust.mu.
-func (t *trustObserver) resizeLocked(cols, rows int) *screenEmuSlot {
+func (t *trustObserver) resizeLocked(cols, rows int) (slot *screenEmuSlot) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust resize: %v\n%s", r, debug.Stack())
+			t.abortPanicLocked("vt resize failed")
+			slot = nil
+		}
+	}()
 	if t.closed || t.slot == nil || t.emu == nil || (t.cols == cols && t.rows == rows) {
 		return nil
 	}
 	if t.phase == trustWaitScreen {
+		if err := t.slot.resize(cols, rows); err != nil {
+			log.Printf("ptyd: native trust observer stopped: %v", err)
+			t.abortPanicLocked("vt resize failed")
+			return nil
+		}
 		t.cols, t.rows = cols, rows
-		t.slot.resize(cols, rows)
 		t.feedEnd = -1
 		return nil
 	}
-	slot := t.finishLocked(trustRejected, "terminal geometry changed after confirmation started")
+	slot = t.finishLocked(trustRejected, "terminal geometry changed after confirmation started")
 	log.Printf("ptyd: native trust not confirmed: %s", t.reason)
 	return slot
 }
@@ -253,6 +325,17 @@ func (t *trustObserver) finishLocked(phase trustPhase, reason string) *screenEmu
 	return slot
 }
 
+// abortPanicLocked rejects the observer and drops a damaged emulator without
+// returning it to the pool. Caller holds t.mu.
+func (t *trustObserver) abortPanicLocked(reason string) {
+	t.phase, t.reason, t.closed = trustRejected, reason, true
+	t.done.Store(true)
+	t.stopTimersLocked()
+	t.slot = nil
+	t.emu = nil
+	t.term = nil
+}
+
 // observe feeds the terminal output into the approved VT emulator. feedEnd is
 // the daemon output boundary that this exact emulator snapshot represents.
 func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
@@ -260,8 +343,22 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 		return
 	}
 	t.mu.Lock()
+	locked := true
+	var slot *screenEmuSlot
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust observe: %v\n%s", r, debug.Stack())
+			if locked {
+				t.abortPanicLocked("vt emulator panic")
+				t.mu.Unlock()
+			}
+			slot = nil
+		}
+		releaseScreenEmulatorSlot(slot)
+	}()
 	if t.closed || t.emu == nil {
 		t.mu.Unlock()
+		locked = false
 		return
 	}
 	if err := writeSlotOrEmu(t.slot, t.emu, chunk); err != nil {
@@ -269,20 +366,28 @@ func (t *trustObserver) observe(term *terminal, chunk []byte, outputEnd int64) {
 		t.slot = nil
 		t.finishLocked(trustRejected, "vt write failed")
 		t.mu.Unlock()
+		locked = false
 		log.Printf("ptyd: native trust observer stopped: %v", err)
 		return
 	}
 	t.feedEnd = outputEnd
-	slot := t.evaluateLocked()
+	slot = t.evaluateLocked()
 	t.mu.Unlock()
-	releaseScreenEmulatorSlot(slot)
+	locked = false
 }
 
-func (t *trustObserver) evaluateLocked() *screenEmuSlot {
+func (t *trustObserver) evaluateLocked() (slot *screenEmuSlot) {
 	if t.feedEnd < 0 || t.term == nil || t.emu == nil {
 		return nil
 	}
-	match := claudeTrustMatchText(t.emu.String(), t.path)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in trust evaluation: %v\n%s", r, debug.Stack())
+			t.abortPanicLocked("vt emulator panic")
+			slot = nil
+		}
+	}()
+	match := claudeTrustMatchText(emulatorString(t.emu), t.path)
 	switch t.phase {
 	case trustWaitScreen:
 		switch match.action {

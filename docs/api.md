@@ -38,7 +38,7 @@ automatic-continuation following and queue dispatch.
 `argo task read <id> --report` prints the declared `report_file` in full,
 without refreshing the task, reading its transcript, scanning untracked files or
 starting Git. The existing `--family` / `--name` / `--run` / `--team` task selectors
-also apply. `-n` and `-f` are transcript-only and cannot accompany `--report`.
+also apply. `-n` / `--tail` and `-f` are transcript-only and cannot accompany `--report`.
 No path argument is accepted. Only the selected execution's metadata declaration
 is read, using the current non-empty declaration recorded by the engine.
 Progress-only and unaccepted-result evidence remain readable even if execution
@@ -52,6 +52,21 @@ open, regular-file restriction and 20 MiB bounded read; escaping symlinks and
 non-UTF-8/NUL text are rejected. Reports are text, without an extension restriction.
 Missing declarations, unsafe paths and unreadable files are errors, never a
 fallback to `task diff` or a transcript search. Plain `task read` is unchanged.
+
+### CLI task observation and typo hints
+
+`argo task read <id> -n N` and `--tail N` are equivalent (`--tail` shares the
+same line count and conflict checks as `-n`). `argo task status <id…>` keeps the
+single-ID text/JSON/summary object shape; with multiple IDs it prints separated
+blocks and `--json` / `--summary` JSON arrays, aligned with `task wait`.
+`argo task ack` still requires an explicit `--through <message-id>`; when
+`--through` is missing, a bare number, or extra positional arguments are passed,
+the usage error reads the task read-only and shows its current unacknowledged
+message IDs plus a copyable `argo-cli task ack <id> --through <message-id>`
+command. `task cancel` hints `task stop`, `task continue` hints `task send`,
+`argo-cli terminals …` / `hosts …` keep the `"terminal"` / `"host"` hint and add
+the full canonical command, and `argo-cli cli <subcmd>` says to drop the
+redundant `cli` instead of suggesting `"api"`.
 
 Argo brings local and remote workspaces, terminals, code and conversations
 into one window. The Mac app runs its own local service and connects to remote
@@ -2612,7 +2627,7 @@ Ghostty ≥1.2 / iTerm2 ≥3.6.6 下每轮开始和结束都发），不是通�
   `progress/question/blocked` 必须带非空顶层 `summary`；`question` 的非空 `text` 和 `blocking:true` 都放在 `question` 对象内；`blocked` 带非空 `blockers` 数组。一次只问一个真实阻塞问题，发出后结束本轮；普通信息缺口按已知条件继续并列 assumptions。
   `result.report.changed` 是路径字符串数组，例如 `"changed":["research/report.md"]`，没有改动时用 `[]`。`changed` 每项和 `artifacts` 每项的 `path` 只填写纯相对文件路径；不要附加行号、说明、SHA 或命令（如 `文件:30：说明SHA`）。`head/base/tree` 等核验元信息只写入 `report.summary` 或 Markdown 报告正文，不新增 JSON 字段。产物标签放 `label`；路径引用不授予额外访问权限。
   `report_file` 只允许放在 `progress/result` 顶层，`question/blocked` 带它是协议错误。需要带报告提问或报告受阻时，先保存文件并单独发上述 `progress`，再单独发不含 `report_file` 的 `question` 或 `blocked` 并结束本轮。
-  `result.report` 是必需对象，`report.summary` 必须非空，顶层 `summary` 不能替代它。`report.status` 只能选 `done`、`partial`、`blocked` 中一个值。`report` 内只允许 `status`、`summary`、`changed`、`commits`、`verified`、`assumptions`、`blockers` 七个字段；未覆盖范围写入 `report.summary` 或报告正文，不新增“未覆盖”等字段。`changed/commits/verified/assumptions/blockers` 五个数组必须全部存在，空值写 `[]`，不能省略或用 `null`。`verified` 每项含非空 `cmd` 和布尔值 `ok`，只填本轮真实验证结果；上例尚未验证，故写 `partial`。`verified.ok` 描述是否达到该检查的期望，不只表示原始进程是否 exit 0。预期失败的负例：原始非零 exit 和日志保留在 summary/report，原始负例命令不要作为最终 `verified` 的 `ok:false`；另实际执行能同时核对 expected exit 与目标 assertion 的命令，按核对结果把该核对命令写为 `ok:true` 或 `ok:false`，不得把原负例命令改报成成功。未解决的正向验证失败仍必须写 `partial`，真实受阻写 `blocked`；绝不能为了 `done` 隐藏失败、篡改日志或省略必要检查。frame ≤8 KiB、重要消息 ≤128、meta ≤1 MiB；progress 合并最新快照，重要消息不静默丢弃，超限显示 protocol_error。
+  `result.report` 是必需对象，`report.summary` 必须非空，顶层 `summary` 不能替代它。`report.status` 只能选 `done`、`partial`、`blocked` 中一个值。`report` 内只允许 `status`、`summary`、`changed`、`commits`、`verified`、`assumptions`、`blockers` 七个字段；未覆盖范围写入 `report.summary` 或报告正文，不新增“未覆盖”等字段。`changed/commits/verified/assumptions/blockers` 五个数组必须全部存在，空值写 `[]`，不能省略或用 `null`。`verified` 每项含非空 `cmd` 和布尔值 `ok`，只填本轮真实验证结果；上例尚未验证，故写 `partial`。`verified.ok` 描述是否达到该检查的期望，不只表示原始进程是否 exit 0。预期失败的负例：原始非零 exit 和日志保留在 summary/report，原始负例命令不要作为最终 `verified` 的 `ok:false`；另实际执行能同时核对 expected exit 与目标 assertion 的命令，按核对结果把该核对命令写为 `ok:true` 或 `ok:false`，不得把原负例命令改报成成功。未解决的正向验证失败仍必须写 `partial`，真实受阻写 `blocked`；绝不能为了 `done` 隐藏失败、篡改日志或省略必要检查。frame ≤64 KiB、重要消息 ≤128、meta ≤1 MiB；progress 合并最新快照，重要消息不静默丢弃，超限显示 protocol_error。只发一个 argo-task 块、禁止 `\xNN` 转义、结尾括号配平。标准严格解码因语法错失败时，仅对 JSON 双引号字符串字面量内部的非法反斜杠转义做单遍修复：`\xNN`（两位十六进制）无损转为 `\u00NN`，其余非标准转义按字面双反斜杠 `\\` 处理，随后仍走完整 DisallowUnknownFields 与 schema 校验；对象外结构不改动。完整对象通过 schema 校验后，帧尾空白外仅容忍 1~2 个多余的 `}`，其余尾部内容（第二个对象、普通文本或更多括号）仍拒绝。
   首次坏帧的 protocol_error 保留到本执行结束，后续合法帧不会清除它。来源仍属于本执行、当前 retry 和原生 session 的合法 progress/result 继续保存在 coordination 中供 `status/events` 读取；错误后的 result 仅作原轮证据，不写入顶层 `report`，CLI 标明未采纳，并按原轮命令核对 verified。它不改变严格 wait=1、依赖放行或自动续跑判定；question/blocked 在错误后不接纳为控制消息。实时收件和结束核验共享原生身份边界：一旦失配，该条及后续帧不收件，命令及工具结果也不参与 crosscheck，即使之后重现原 session 也不恢复；失配前的有效命令保留，原始事件和 native 失败诊断仍保留。带非空 `parent_tool_use_id` 的子 Agent 记录沿用根流隔离规则，不改变根会话身份，也不提供根任务的命令或工具结果证据；相同 tool id 不能跨此边界关联。子 Agent 的 raw 记录和既有空搜索计数保留。帧来源去重、每轮一个 result、容量限制和真实 native/进程失败判定照旧。
 - **消息与续跑**：runner 赋予 `<execution>:r<retry>:<seq>` message id、retry/byte-offset/part/native_id 来源。`task events <id> --after <seq> [--wait --timeout 540] --json` 返回 cursor、重要消息和最新 progress；`task ack <id> --through <完整 message-id>` 仅确认收件，不代表 review/merge 授权。`task answer <id> --question <message-id> -t <答复>` 只在执行结束后沿原 session/profile/autonomy 创建唯一后继。ack/answer 按 LOOM_RUN_ID 校验归属；人工可显式 --run，lead 不能用 --run 切换身份。`task send` 用于最新已结束轮次的追加指令；有未答问题需用 answer。`start --again` 显式重做原 prompt，不自动重派写任务。
 - **进程与 outcome**：进程仍为 queued/starting/running/done/failed/cancelled/crashed。Codex turn.failed、Claude result.is_error 即使 exit0 也失败；非致命 Codex item.error 留过程。outcome 为 running/blocked/reported_done/partial/unreported/protocol_error/failed/cancelled/unsupported。reported_done 要 native 成功终态、进程结束、合法 result、无 blocker 且至少一项验证全部通过；它仍是 worker 自报，由 lead 独立验收。无验证/未解决的正向验证失败为 partial；缺帧/缺 native 终态为 unreported；旧协议不迁移，显示 unsupported 并保留全部历史文件。starting 任务的 runner 已退出（进程消失或僵尸，且 start token 对得上）时，最多等 2 秒 missing 宽限即收敛：请求过 stop 的记为 cancelled，否则记为 crashed，错误写明「runner 在启动 CLI 前退出」，不再等满 90 秒启动超时；还没有记录 runner 的 starting 任务仍按启动超时处理。runner 异常退出时，它已启动的 CLI 继续运行；之后对该任务 stop，由调用方先 TERM、10 秒后 KILL 结束它。runner 由启动它的进程回收（serve 内启动的不会留僵尸）；短命 CLI 先退出时由 init 收养。

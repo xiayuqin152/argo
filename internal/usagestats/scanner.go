@@ -80,18 +80,21 @@ type Service struct {
 	mu        sync.RWMutex
 	// loc and tz are the current day-cutting zone; tzGen counts changes so a
 	// scan that ran in the previous zone is never published.
-	loc           *time.Location
-	tz            string
-	tzGen         int
-	files         map[string]*fileState
-	loaded        bool
-	scanning      bool
-	lastScan      time.Time
-	lastDuration  time.Duration
-	warnings      []string
-	coverage      Coverage
-	homeSet       map[homeKey]Home // from the last scan
-	dirty         bool
+	loc          *time.Location
+	tz           string
+	tzGen        int
+	files        map[string]*fileState
+	loaded       bool
+	scanning     bool
+	lastScan     time.Time
+	lastDuration time.Duration
+	warnings     []string
+	coverage     Coverage
+	homeSet      map[homeKey]Home // from the last scan
+	dirty        bool
+	// dataGen advances whenever a scan publishes a changed file snapshot,
+	// so Summary/UpstreamStatus can reuse their read-only aggregate.
+	dataGen       uint64
 	lastCacheSave time.Time
 
 	// Persistent deduplication tables reused across consecutive warm scans when
@@ -140,6 +143,12 @@ type Service struct {
 	lastUpstreamGateKey string
 	upstreamGateMode    string
 	upstreamGateEvents  []UpstreamGateEvent
+
+	// Read-only derived aggregates keyed by the published snapshot generation
+	// and its external metadata fingerprints.
+	aggMu         sync.Mutex
+	summaryCache  map[string]cachedSummary
+	upstreamCache map[string]cachedUpstreamAggregate
 }
 
 // presentTTL keeps the scanner running across a missed poll: the usage page
@@ -816,6 +825,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 
 	next := make(map[string]*fileState, len(items))
 	changedAny := !fromCache || len(items) != len(prev)
+	snapshotChanged := changedAny
 	// Reusing the ownership map means no owner was removed or reset by
 	// classification. A replacement discovered during a read can still change it.
 	checkForks := dedupe.owners == nil
@@ -832,6 +842,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 		}
 		next[it.path] = st
 		changedAny = changedAny || changed
+		snapshotChanged = snapshotChanged || changed || st != it.prev
 		checkForks = checkForks || res.reset
 	}
 	if len(ioIndices) <= 1 || workers <= 1 {
@@ -985,6 +996,9 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	s.lastScan = s.now()
 	s.lastDuration = time.Since(begin)
 	s.dirty = s.dirty || changedAny
+	if snapshotChanged || !loaded {
+		s.dataGen++
+	}
 	s.cachedOwners = dedupe.owners
 	if retryForks {
 		s.cachedOwners = nil
@@ -1108,7 +1122,7 @@ func canReuseExpired(it scanItem) bool {
 	}
 	return p.Path == it.path &&
 		p.Engine == it.home.Engine &&
-		p.Home == it.home.Path &&
+		(p.Home == "" || p.Home == it.home.Path) &&
 		p.Label == it.home.Label &&
 		(it.info.Size() > 0 || p.Head == "") &&
 		p.Model == "" &&
@@ -1233,6 +1247,9 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 	}
 	if it.action == actionExpired {
 		if canReuseExpired(it) {
+			if it.prev.Home == "" {
+				it.prev.Home = it.home.Path
+			}
 			return it.prev, false, nil
 		}
 		st := &fileState{
@@ -1249,8 +1266,12 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 	// Model changes and skipped records also advance the durable cursor.
 	changed := it.action != actionKeep
 	p := it.prev
-	sameFile := it.action == actionKeep && p.Path == it.path && p.Engine == it.home.Engine && p.Home == it.home.Path && p.Label == it.home.Label
+	sameHome := p != nil && (p.Home == "" || p.Home == it.home.Path)
+	sameFile := it.action == actionKeep && p != nil && p.Path == it.path && p.Engine == it.home.Engine && sameHome && p.Label == it.home.Label
 	if sameFile && dedupe.sameDay {
+		if p.Home == "" {
+			p.Home = it.home.Path
+		}
 		return p, false, res.readErr
 	}
 	st := &fileState{Path: it.path, Engine: it.home.Engine, Home: it.home.Path, Label: it.home.Label}
@@ -1270,6 +1291,9 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 		}
 		if it.action == actionKeep {
 			if !changed && sameFile {
+				if p.Home == "" {
+					p.Home = it.home.Path
+				}
 				return p, false, res.readErr
 			}
 			return st, changed || p.Label != st.Label, res.readErr

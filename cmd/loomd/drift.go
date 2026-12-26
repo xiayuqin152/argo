@@ -22,6 +22,7 @@ import (
 	"loom/internal/procid"
 	"loom/internal/server"
 	"loom/internal/statefile"
+	"loom/internal/supervise"
 )
 
 // stackArgs are the serve flags a restarted serve stack starts with.
@@ -310,8 +311,9 @@ func liveWrapperPIDs() []int {
 }
 
 // stripLoomCallerEnv removes outer Argo task/run/terminal caller identity
-// variables so daemon-spawned helpers like `_restart-stack` do not forward a
-// stale launcher identity to `cli.operator`.
+// variables so a daemon-spawned helper does not forward stale launcher claims
+// to `cli.operator`. Kept for compatibility; daemon spawns use
+// stripDaemonCallerEnv to strip every caller-scoped variable.
 func stripLoomCallerEnv(env []string) []string {
 	kept := make([]string, 0, len(env))
 	for _, e := range env {
@@ -323,6 +325,12 @@ func stripLoomCallerEnv(env []string) []string {
 		kept = append(kept, e)
 	}
 	return kept
+}
+
+// stripDaemonCallerEnv removes every per-terminal, per-run and per-task
+// caller environment variable before a daemon helper is spawned.
+func stripDaemonCallerEnv(env []string) []string {
+	return supervise.StripCallerEnv(env)
 }
 
 // spawnStackRestart starts `loomd _restart-stack` detached. The supervisor
@@ -348,7 +356,7 @@ func spawnStackRestart(a stackArgs) error {
 	}
 	defer log.Close()
 	cmd := exec.Command(exe, append([]string{"_restart-stack"}, a.serveFlags()...)...)
-	cmd.Env = stripLoomCallerEnv(os.Environ())
+	cmd.Env = stripDaemonCallerEnv(os.Environ())
 	cmd.Stdout, cmd.Stderr = log, log
 	daemonLeaveTermScope(cmd, "restart-stack")
 	if err := cmd.Start(); err != nil {
@@ -360,7 +368,7 @@ func spawnStackRestart(a stackArgs) error {
 // The steps of `_restart-stack`, vars for failure injection.
 var (
 	stopStack          = stopCommand
-	startStack = func(a stackArgs) error { return runServeArgs(append([]string{"--daemon"}, a.serveFlags()...)) }
+	startStack         = func(a stackArgs) error { return runServeArgs(append([]string{"--daemon"}, a.serveFlags()...)) }
 	stackSupervisorUp  = func() bool { return buildSupervisorStatus().Verified }
 	restartStackSettle = 500 * time.Millisecond // let serve answer the request that asked for this
 )

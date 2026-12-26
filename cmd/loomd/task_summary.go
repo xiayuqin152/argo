@@ -24,6 +24,7 @@ type taskSummary struct {
 	Error           string                `json:"error,omitempty"`
 	ErrorSummary    string                `json:"error_summary,omitempty"`
 	ErrorCode       string                `json:"error_code,omitempty"`
+	CleanupWarning  string                `json:"cleanup_warning,omitempty"`
 	Gateway         bool                  `json:"gateway,omitempty"`
 	ProtocolVersion int                   `json:"protocol_version"`
 	ProtocolError   string                `json:"protocol_error,omitempty"`
@@ -124,7 +125,7 @@ func summarizeTaskMode(t providers.TaskMeta, snapshot bool) taskSummary {
 		ID: t.ID, TaskID: providers.FamilyID(t), Status: t.Status, Outcome: t.Outcome,
 		Prev: t.Prev, Again: t.Again, AutoNext: t.AutoNext, AutoPending: pending, AutoError: taskSummaryText(autoErr),
 		QueueReason: t.QueueReason, QueueMessage: taskSummaryText(t.QueueMessage), BlockedReason: taskSummaryText(t.BlockedReason),
-		Error: taskSummaryText(t.Error), ErrorSummary: taskSummaryText(t.ErrorSummary), ErrorCode: t.ErrorCode, Gateway: t.Gateway,
+		Error: taskSummaryText(t.Error), ErrorSummary: taskSummaryText(t.ErrorSummary), ErrorCode: t.ErrorCode, CleanupWarning: taskSummaryText(t.CleanupWarning), Gateway: t.Gateway,
 		ProtocolVersion: t.ProtocolVersion, ReportFile: t.ReportFile, ReportError: taskSummaryText(t.ReportError),
 		Check:     taskSummaryCheck{State: check.State, ExitCode: check.ExitCode, Error: taskSummaryText(check.Error), Log: check.Log, Queue: taskSummaryText(check.Queue)},
 		Questions: []taskSummaryQuestion{}, Blockers: []string{},

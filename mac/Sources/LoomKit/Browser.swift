@@ -321,18 +321,18 @@ public struct BrowserRequest {
     public static let argKeys: [String: [String]] = [
         "history": ["limit"], "ask-user": ["message", "timeout", "untilUrl", "point"], "open": ["url", "owner", "timeout"], "goto": ["url", "snapshot", "diff", "timeout"], "back": ["snapshot", "diff", "timeout"],
         "forward": ["snapshot", "diff", "timeout"], "reload": ["hard", "snapshot", "diff", "timeout"],
-        "snapshot": ["interactive", "diff", "viewport", "max", "root"],
-        "find": ["role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps"],
+        "snapshot": ["interactive", "diff", "viewport", "max", "root", "timeout"],
+        "find": ["role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps", "timeout"],
         "locate": ["target", "state", "timeout"],
         "click": ["ref", "x", "y", "button", "clickCount", "timeout", "snapshot", "diff"],
         "hover": ["ref", "x", "y", "timeout", "snapshot", "diff"],
         "fill": ["ref", "text", "timeout", "snapshot", "diff"], "select": ["ref", "value", "values", "timeout", "snapshot", "diff"],
-        "type": ["text", "snapshot", "diff"], "press": ["key", "ref", "timeout", "snapshot", "diff"],
-        "scroll": ["ref", "dx", "dy", "snapshot", "diff"], "wait": ["ms", "text", "url", "load", "timeout"],
-        "screenshot": ["full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector"],
-        "pdf": ["paper", "landscape"], "eval": ["script"], "text": [], "close": [],
+        "type": ["text", "timeout", "snapshot", "diff"], "press": ["key", "ref", "timeout", "snapshot", "diff"],
+        "scroll": ["ref", "dx", "dy", "timeout", "snapshot", "diff"], "wait": ["ms", "text", "url", "load", "timeout"],
+        "screenshot": ["full", "annotate", "ref", "selector", "clip", "dpr", "padding", "waitIdle", "copy", "width", "height", "hideSelectors", "scrollSelector", "timeout"],
+        "pdf": ["paper", "landscape", "timeout"], "eval": ["script", "timeout"], "text": [], "close": [],
         "console": ["errors", "since", "limit"], "network": ["failed", "filter", "since", "limit"],
-        "dialog": ["action", "text", "snapshot", "diff"], "upload": ["ref", "files", "snapshot", "diff"],
+        "dialog": ["action", "text", "snapshot", "diff"], "upload": ["ref", "files", "timeout", "snapshot", "diff"],
         "drag": ["ref", "to", "offset", "by", "timeout", "snapshot", "diff"],
     ]
     public static let mutating: Set<String> = [
@@ -356,6 +356,29 @@ public struct BrowserRequest {
         return nil
     }
     public func bool(_ key: String) -> Bool { (args[key] as? Bool) ?? false }
+}
+
+/// Per-IPC timeout budget for WebKit calls inside one browser command.
+/// The default cap is 15 s, lifted by an explicit `args.timeout` (milliseconds)
+/// or by a generous remaining command deadline, never past 600 s.
+public enum BrowserCallBudget {
+    public static let defaultCap: TimeInterval = 15
+    public static let maximum: TimeInterval = 600
+
+    public static func timeout(
+        cap: TimeInterval = defaultCap,
+        requestedMilliseconds: Double?,
+        remainingSeconds: TimeInterval?
+    ) -> TimeInterval {
+        let requested = requestedMilliseconds.flatMap { $0.isFinite ? max(0, $0) / 1_000 : nil } ?? 0
+        let generous = (remainingSeconds ?? 0) > cap
+        guard requested > 0 || generous else {
+            guard let remainingSeconds else { return cap }
+            return min(cap, max(0, remainingSeconds))
+        }
+        let budget = remainingSeconds ?? max(cap, requested)
+        return min(maximum, max(0, budget))
+    }
 }
 
 /// Where a click target points: a snapshot ref or viewport coordinates.

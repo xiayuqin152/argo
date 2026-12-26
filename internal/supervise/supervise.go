@@ -56,6 +56,39 @@ const EnvSupervised = "LOOM_SUPERVISED"
 // A supervisor can outlive many versions of serve.
 const EnvStageUpdate = "LOOM_SUPERVISE_STAGE_UPDATE"
 
+// CallerEnv lists per-terminal, per-run and per-task environment variables
+// that belong to the process that launched a daemon. They must never leak
+// into serve or the processes serve starts. Daemon control variables such as
+// EnvSupervised and EnvStageUpdate are deliberately absent and are injected
+// explicitly by the supervisor.
+var CallerEnv = []string{
+	"LOOM_TERMINAL_ID",
+	"LOOM_RUN_ID",
+	"LOOM_RUN_DIR",
+	"LOOM_LAUNCH_ID",
+	"LOOM_TASK_ID",
+	"LOOM_CONTEXT",
+	"LOOM_WORKSPACE_ID",
+	"ARGO_WORKSPACE_ID",
+	"LOOM_USER_ZDOTDIR",
+	"HC_TERMINAL_ID",
+	"HC_TERMINAL_SOCKET",
+	"HC_SCOPE",
+}
+
+// StripCallerEnv returns env without any CallerEnv entry.
+func StripCallerEnv(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, e := range env {
+		key, _, _ := strings.Cut(e, "=")
+		if slices.Contains(CallerEnv, key) {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
 // Event kinds; the ones in alertKinds are pushed to the Mac.
 const (
 	KindCrash   = "crash"   // serve panicked, was killed or exited
@@ -188,7 +221,7 @@ func (o *Options) defaults() {
 	set(&o.PTYDEvery, 3*time.Second)
 	set(&o.NotifyEvery, 10*time.Second)
 	if o.Env == nil {
-		o.Env = os.Environ()
+		o.Env = StripCallerEnv(os.Environ())
 	}
 }
 
@@ -290,12 +323,65 @@ type supervisor struct {
 	flushCh chan struct{}
 	flushWG sync.WaitGroup
 
-	mu            sync.Mutex
-	status        Status
-	pending       []string // ids of alerts not yet shown on the Mac
-	healthy       bool     // the running serve answered
-	flushCtx      context.Context
-	lastReportErr string
+	mu         sync.Mutex
+	status     Status
+	pending    []string // ids of alerts not yet shown on the Mac
+	healthy    bool     // the running serve answered
+	flushCtx   context.Context
+	reportErrs map[string]*reportErrState // per-message windows for Report failures
+}
+
+// reportErrorWindow bounds how often the same status-report failure is
+// logged. Package variable so tests can shorten it.
+var reportErrorWindow = 60 * time.Second
+
+// reportErrState is the logging window of one Report error message.
+type reportErrState struct {
+	windowStart time.Time
+	suppressed  int
+}
+
+func reportSuppressedLine(n int, msg string) string {
+	return fmt.Sprintf("向 serve 报告状态失败（此前 %d 次重复已抑制；最近错误：%s）", n, msg)
+}
+
+// noteReportError records a failed status report at now. It reports whether
+// msg should be logged now and any summaries of suppressed repeats whose
+// windows ended.
+func (s *supervisor) noteReportError(msg string, now time.Time) (bool, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reportErrs == nil {
+		s.reportErrs = map[string]*reportErrState{}
+	}
+	var summaries []string
+	for m, st := range s.reportErrs {
+		if now.Sub(st.windowStart) >= reportErrorWindow {
+			if st.suppressed > 0 {
+				summaries = append(summaries, reportSuppressedLine(st.suppressed, m))
+			}
+			delete(s.reportErrs, m)
+		}
+	}
+	if st := s.reportErrs[msg]; st != nil {
+		st.suppressed++
+		return false, summaries
+	}
+	s.reportErrs[msg] = &reportErrState{windowStart: now}
+	return true, summaries
+}
+
+// resetReportErrorsLocked clears the per-message windows and returns the
+// summaries of suppressed repeats. s.mu is held.
+func (s *supervisor) resetReportErrorsLocked() []string {
+	var summaries []string
+	for m, st := range s.reportErrs {
+		if st.suppressed > 0 {
+			summaries = append(summaries, reportSuppressedLine(st.suppressed, m))
+		}
+	}
+	s.reportErrs = nil
+	return summaries
 }
 
 // Run supervises serve until ctx ends, then stops serve and undoes any
@@ -631,7 +717,7 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode, watchUnti
 	}
 	cmd := exec.Command(exe, o.Args...)
 	parent := strconv.Itoa(os.Getpid())
-	cmd.Env = append(append([]string(nil), o.Env...), EnvSupervised+"="+parent, EnvStageUpdate+"="+parent)
+	cmd.Env = append(StripCallerEnv(o.Env), EnvSupervised+"="+parent, EnvStageUpdate+"="+parent)
 	cmd.Dir = o.Dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
 	started := time.Now()
@@ -645,9 +731,12 @@ func (s *supervisor) runChild(ctx context.Context, exe string, m mode, watchUnti
 	pid := cmd.Process.Pid
 	s.mu.Lock()
 	s.healthy = false
-	s.lastReportErr = ""
+	summaries := s.resetReportErrorsLocked()
 	s.status.Serve, s.status.Exe = pid, exe
 	s.mu.Unlock()
+	for _, line := range summaries {
+		s.logf("%s", line)
+	}
 	s.logf("serve %d 已启动（%s）", pid, exe)
 
 	done := make(chan error, 1)
@@ -1327,18 +1416,20 @@ func (s *supervisor) flush(ctx context.Context) {
 		cancel()
 		if ctx.Err() == nil {
 			if err != nil {
-				msg := err.Error()
-				s.mu.Lock()
-				dup := s.lastReportErr == msg
-				s.lastReportErr = msg
-				s.mu.Unlock()
-				if !dup {
+				log, summaries := s.noteReportError(err.Error(), time.Now())
+				for _, line := range summaries {
+					s.logf("%s", line)
+				}
+				if log {
 					s.logf("向 serve 报告状态失败：%v", err)
 				}
 			} else {
 				s.mu.Lock()
-				s.lastReportErr = ""
+				summaries := s.resetReportErrorsLocked()
 				s.mu.Unlock()
+				for _, line := range summaries {
+					s.logf("%s", line)
+				}
 			}
 		}
 	}

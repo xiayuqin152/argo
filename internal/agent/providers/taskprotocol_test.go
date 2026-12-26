@@ -463,3 +463,84 @@ func TestTaskWaitsOnUser(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTaskFrame64KiBBoundary(t *testing.T) {
+	t.Parallel()
+	// A real frame larger than the old 8 KiB limit still decodes.
+	big := "```argo-task\n" + `{"v":1,"kind":"progress","summary":"` + strings.Repeat("x", 20<<10) + `"}` + "\n```"
+	frame, err := parseTaskFrame(big)
+	if err != nil || frame == nil || frame.Kind != "progress" || len(frame.Summary) != 20<<10 {
+		t.Fatalf("20 KiB frame: %+v %v", frame, err)
+	}
+	tooBig := "```argo-task\n" + `{"v":1,"kind":"progress","summary":"` + strings.Repeat("x", 64<<10) + `"}` + "\n```"
+	if _, err := parseTaskFrame(tooBig); err == nil || !strings.Contains(err.Error(), "exceeds 64 KiB") {
+		t.Fatalf("oversized frame: %v", err)
+	}
+}
+
+func TestParseTaskFrameRepairsIllegalStringEscapes(t *testing.T) {
+	t.Parallel()
+	text := "```argo-task\n" + `{"v":1,"kind":"progress","summary":"正则 \d+ 与 \x41 和 \q"}` + "\n```"
+	frame, err := parseTaskFrame(text)
+	if err != nil || frame == nil {
+		t.Fatalf("repaired frame rejected: %+v %v", frame, err)
+	}
+	if want := `正则 \d+ 与 A 和 \q`; frame.Summary != want {
+		t.Fatalf("summary = %q, want %q", frame.Summary, want)
+	}
+	// Valid JSON escapes stay intact, including escaped quote/backslash pairs.
+	valid := protocolFrame(t, TaskFrame{Kind: "progress", Summary: "a\nb\t\"c\"\\d"})
+	if got, err := parseTaskFrame(valid); err != nil || got == nil || got.Summary != "a\nb\t\"c\"\\d" {
+		t.Fatalf("valid escapes changed: %+v %v", got, err)
+	}
+	// Repair still goes through the full strict schema checks.
+	unknown := "```argo-task\n" + `{"v":1,"kind":"progress","summary":"\d","run":"forged"}` + "\n```"
+	if _, err := parseTaskFrame(unknown); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("repaired unknown field accepted: %v", err)
+	}
+	// Illegal escapes outside string literals are never rewritten.
+	outside := "```argo-task\n" + `{"v":1\,"kind":"progress","summary":"x"}` + "\n```"
+	if _, err := parseTaskFrame(outside); err == nil {
+		t.Fatal("accepted illegal escape outside string")
+	}
+	// strictJSON itself stays strict for other callers such as taskinbox.
+	var target map[string]any
+	if err := strictJSON(`{"a":"\d"}`, &target); err == nil {
+		t.Fatal("strictJSON accepted illegal escape")
+	}
+}
+
+func TestParseTaskFrameTrailingBraceTolerance(t *testing.T) {
+	t.Parallel()
+	base := `{"v":1,"kind":"blocked","summary":"x","blockers":["y"]}`
+	for _, suffix := range []string{"", "}", "}}", " \n}}", "}} "} {
+		text := "```argo-task\n" + base + suffix + "\n```"
+		frame, err := parseTaskFrame(text)
+		if err != nil || frame == nil || frame.Kind != "blocked" {
+			t.Fatalf("suffix %q rejected: %+v %v", suffix, frame, err)
+		}
+	}
+	// Illegal escapes combine with the narrow trailing-brace tolerance.
+	both := "```argo-task\n" + `{"v":1,"kind":"progress","summary":"\d"}}` + "\n```"
+	if frame, err := parseTaskFrame(both); err != nil || frame == nil || frame.Summary != `\d` {
+		t.Fatalf("repair + trailing braces rejected: %+v %v", frame, err)
+	}
+	for suffix, wantErr := range map[string]string{
+		"}}}":       "多出 3 个",
+		"{}":        "多余内容",
+		" {}":       "多余内容",
+		"} {}":      "多余内容",
+		" extra":    "多余内容",
+		"}}trailer": "多余内容",
+	} {
+		text := "```argo-task\n" + base + suffix + "\n```"
+		if frame, err := parseTaskFrame(text); err == nil || frame != nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("suffix %q: frame=%+v err=%v, want %q", suffix, frame, err, wantErr)
+		}
+	}
+	// Tail tolerance only applies after the object passes schema validation.
+	invalid := "```argo-task\n" + `{"v":1,"kind":"progress"}}` + "\n```"
+	if frame, err := parseTaskFrame(invalid); err == nil || frame != nil || !strings.Contains(err.Error(), "summary is required") {
+		t.Fatalf("invalid frame with extra braces: %+v %v", frame, err)
+	}
+}

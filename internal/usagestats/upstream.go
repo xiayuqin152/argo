@@ -2,6 +2,7 @@ package usagestats
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -108,6 +109,21 @@ func (s *Service) UpstreamStatus(days int) UpstreamStatus {
 	return s.upstreamStatus(days, upstreamBurstWindow, upstreamBurstErrors, upstreamBurstSessions)
 }
 
+func upstreamCacheKey(gen uint64, files map[string]*fileState, tzGen int, tz string, firstDay, todayDay uint32, warnings []string, homeSet map[homeKey]Home, runs map[runSource]Run) string {
+	fp := newFingerprint()
+	fp.str("upstream-v1")
+	fp.u64(gen)
+	fp.u64(uint64(len(files)))
+	fp.i64(int64(tzGen))
+	fp.str(tz)
+	fp.u64(uint64(firstDay))
+	fp.u64(uint64(todayDay))
+	hashStrings(fp, warnings)
+	hashHomeSet(fp, homeSet)
+	hashRuns(fp, runs)
+	return fp.finish()
+}
+
 func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstErrors, burstSessions int) UpstreamStatus {
 	if days < 1 {
 		days = 1
@@ -115,30 +131,39 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 	if days > historyDays {
 		days = historyDays
 	}
-	loc, tz, _ := s.zone()
+	loc, tz, tzGen := s.zone()
 	now := s.now().In(loc)
 	todayDay := dayNumber(now, loc)
 	firstDay := todayDay - uint32(days-1)
 
 	s.mu.RLock()
 	files, homeSet, scanning := s.files, s.homeSet, s.scanning
+	gen := s.dataGen
 	s.mu.RUnlock()
 	var warnings []string
 	runs, err := s.runsBySource(files)
 	if err != nil {
 		warnings = append(warnings, "读取 Agent 记录失败，上游错误按目录归属："+err.Error())
 	}
+	key := upstreamCacheKey(gen, files, tzGen, tz, firstDay, todayDay, warnings, homeSet, runs)
+	agg, ok := s.upstreamCacheGet(key)
+	if !ok {
+		agg = computeUpstreamAggregate(files, homeSet, runs, firstDay, todayDay, loc, warnings)
+		s.upstreamCachePut(key, agg)
+	}
+	hourly, burst := upstreamHourlyAndBurst(files, now, burstWindow, burstErrors, burstSessions)
+	return UpstreamStatus{
+		GeneratedAt: s.now().UTC(), Timezone: tz, Days: days, Scanning: scanning,
+		Requests: agg.requests, Errors: agg.errors, ErrorRate: upstreamErrorRate(agg.errors, agg.requests),
+		ByCLI: agg.byCLI, ByModel: agg.byModel, ByKind: agg.byKind,
+		Hourly: hourly, Burst: burst, Warnings: dedupeStrings(slices.Clone(agg.warnings)),
+	}
+}
 
+func computeUpstreamAggregate(files map[string]*fileState, homeSet map[homeKey]Home, runs map[runSource]Run, firstDay, todayDay uint32, loc *time.Location, warnings []string) cachedUpstreamAggregate {
 	byCLI, byModel, byKind := map[string]*upstreamAccum{}, map[string]*upstreamAccum{}, map[string]*upstreamAccum{}
 	var totalRequests int64
 	totalErrors := 0
-	curHour := now.Add(-time.Duration(now.Minute())*time.Minute - time.Duration(now.Second())*time.Second - time.Duration(now.Nanosecond()))
-	hourStart := curHour.Add(-23 * time.Hour)
-	hourly := make([]UpstreamHour, 24)
-	for i := range hourly {
-		hourly[i] = UpstreamHour{At: hourStart.Add(time.Duration(i) * time.Hour), ByKind: map[string]int{}}
-	}
-	bursts := map[string]*upstreamBurstAccum{}
 	for path, st := range files {
 		if st == nil {
 			continue
@@ -170,28 +195,56 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 			}
 		}
 		for _, e := range st.Errors {
-			at := e.At
-			day := dayNumber(at, loc)
+			day := dayNumber(e.At, loc)
+			if day < firstDay || day > todayDay {
+				continue
+			}
+			totalErrors++
 			cli, _, _ := cliOf(st, home, run, isRun, e.Model)
 			model := e.Model
 			if model == "" {
 				model = "未知"
 			}
-			if day >= firstDay && day <= todayDay {
-				totalErrors++
-				for _, item := range []struct {
-					set  map[string]*upstreamAccum
-					name string
-				}{{byCLI, cli}, {byModel, model}, {byKind, e.Kind}} {
-					a := item.set[item.name]
-					if a == nil {
-						a = &upstreamAccum{sessions: map[runSource]bool{}}
-						item.set[item.name] = a
-					}
-					a.errors++
-					a.sessions[session] = true
+			for _, item := range []struct {
+				set  map[string]*upstreamAccum
+				name string
+			}{{byCLI, cli}, {byModel, model}, {byKind, e.Kind}} {
+				a := item.set[item.name]
+				if a == nil {
+					a = &upstreamAccum{sessions: map[runSource]bool{}}
+					item.set[item.name] = a
 				}
+				a.errors++
+				a.sessions[session] = true
 			}
+		}
+	}
+	return cachedUpstreamAggregate{
+		requests: totalRequests, errors: totalErrors,
+		byCLI: upstreamRanks(byCLI, false), byModel: upstreamRanks(byModel, false), byKind: upstreamRanks(byKind, true),
+		warnings: slices.Clone(warnings),
+	}
+}
+
+// upstreamHourlyAndBurst recomputes the time-sensitive hourly histogram and
+// burst window on every read; only the expensive day-filtered ranking
+// aggregation is cached by snapshot generation.
+func upstreamHourlyAndBurst(files map[string]*fileState, now time.Time, burstWindow time.Duration, burstErrors, burstSessions int) ([]UpstreamHour, *UpstreamBurst) {
+	curHour := now.Add(-time.Duration(now.Minute())*time.Minute - time.Duration(now.Second())*time.Second - time.Duration(now.Nanosecond()))
+	hourStart := curHour.Add(-23 * time.Hour)
+	hourly := make([]UpstreamHour, 24)
+	for i := range hourly {
+		hourly[i] = UpstreamHour{At: hourStart.Add(time.Duration(i) * time.Hour), ByKind: map[string]int{}}
+	}
+	bursts := map[string]*upstreamBurstAccum{}
+	burstCutoff := now.Add(-burstWindow)
+	for path, st := range files {
+		if st == nil || len(st.Errors) == 0 {
+			continue
+		}
+		session := upstreamSession(st, path)
+		for _, e := range st.Errors {
+			at := e.At
 			if !at.Before(hourStart) && !at.After(now) {
 				index := int(at.Sub(hourStart) / time.Hour)
 				if index >= 0 && index < len(hourly) {
@@ -199,7 +252,7 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 					hourly[index].ByKind[e.Kind]++
 				}
 			}
-			if !at.Before(now.Add(-burstWindow)) && !at.After(now) {
+			if !at.Before(burstCutoff) && !at.After(now) {
 				b := bursts[e.Kind]
 				if b == nil {
 					b = &upstreamBurstAccum{burst: UpstreamBurst{Kind: e.Kind, WindowSec: int(burstWindow / time.Second)}, sessions: map[runSource]bool{}}
@@ -213,15 +266,7 @@ func (s *Service) upstreamStatus(days int, burstWindow time.Duration, burstError
 			}
 		}
 	}
-
-	out := UpstreamStatus{
-		GeneratedAt: s.now().UTC(), Timezone: tz, Days: days, Scanning: scanning,
-		Requests: totalRequests, Errors: totalErrors, ErrorRate: upstreamErrorRate(totalErrors, totalRequests),
-		ByCLI: upstreamRanks(byCLI, false), ByModel: upstreamRanks(byModel, false), ByKind: upstreamRanks(byKind, true),
-		Hourly: hourly, Warnings: dedupeStrings(warnings),
-	}
-	out.Burst = selectUpstreamBurst(bursts, burstWindow, burstErrors, burstSessions)
-	return out
+	return hourly, selectUpstreamBurst(bursts, burstWindow, burstErrors, burstSessions)
 }
 
 // upstreamBurst is the opt-in gate's decision input. It deliberately does not

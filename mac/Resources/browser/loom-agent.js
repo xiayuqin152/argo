@@ -188,10 +188,14 @@
     const width = (iframe.clientWidth - parseFloat(cs.paddingLeft || '0') - parseFloat(cs.paddingRight || '0')) * sx;
     const height = (iframe.clientHeight - parseFloat(cs.paddingTop || '0') - parseFloat(cs.paddingBottom || '0')) * sy;
     const content = { x: r.left + left, y: r.top + top, width, height };
-    const kx = childWidth > 0 ? width / childWidth : sx;
-    const ky = childHeight > 0 ? height / childHeight : sy;
+    const rawKx = childWidth > 0 ? width / childWidth : sx;
+    const rawKy = childHeight > 0 ? height / childHeight : sy;
+    const kx = Number.isFinite(rawKx) && rawKx > 0 ? rawKx : 1;
+    const ky = Number.isFinite(rawKy) && rawKy > 0 ? rawKy : 1;
     return { content, kx, ky };
   }
+
+  const positiveScale = (v) => (Number.isFinite(v) && v > 0 ? v : 1);
 
   const mapPoint = (m, x, y) => ({ x: m.content.x + x * m.kx, y: m.content.y + y * m.ky });
   const mapRect = (m, r) => ({ x: m.content.x + r.x * m.kx, y: m.content.y + r.y * m.ky, width: r.width * m.kx, height: r.height * m.ky });
@@ -210,7 +214,8 @@
     const r = el.getBoundingClientRect();
     let clip = intersect({ x: r.left, y: r.top, width: r.width, height: r.height }, viewRect(win));
     let pos = win.getComputedStyle(el).position;
-    for (let p = el.parentElement; p && p !== doc.documentElement && p !== doc.body && clip.width > 0 && clip.height > 0; p = p.parentElement) {
+    const parentOf = (node) => node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+    for (let p = parentOf(el); p && p !== doc.documentElement && p !== doc.body && clip.width > 0 && clip.height > 0; p = parentOf(p)) {
       const cs = win.getComputedStyle(p);
       const createsFixedCB = (cs.transform && cs.transform !== 'none')
         || (cs.perspective && cs.perspective !== 'none')
@@ -220,11 +225,13 @@
       if (pos === 'absolute' && cs.position === 'static' && !createsFixedCB) continue;
       if (/(hidden|clip|scroll|auto)/.test(`${cs.overflowX} ${cs.overflowY}`)) {
         const pr = p.getBoundingClientRect();
+        const sx = p.offsetWidth > 0 ? pr.width / p.offsetWidth : 1;
+        const sy = p.offsetHeight > 0 ? pr.height / p.offsetHeight : 1;
         clip = intersect(clip, {
-          x: pr.left + p.clientLeft,
-          y: pr.top + p.clientTop,
-          width: p.clientWidth,
-          height: p.clientHeight,
+          x: pr.left + p.clientLeft * sx,
+          y: pr.top + p.clientTop * sy,
+          width: p.clientWidth * sx,
+          height: p.clientHeight * sy,
         });
       }
       pos = cs.position;
@@ -282,7 +289,9 @@
       const win = el.contentWindow;
       let m = frameMap(el, win.innerWidth, win.innerHeight);
       if (outer) m = { content: mapRect(outer, m.content), kx: m.kx * outer.kx, ky: m.ky * outer.ky };
+      const visible = fallbackIntersectionRect(el, el.ownerDocument.defaultView);
       clip = intersect(clip, m.content);
+      clip = intersect(clip, outer ? mapRect(outer, visible) : visible);
       maps.push(m);
       outer = m;
     }
@@ -594,7 +603,7 @@
   }
 
   function relocateInScope(id, info) {
-    const used = () => { const err = new Error(`@${id} 已提交过写操作，不重定位；下一步：loomd browser snapshot --max 80`); err.loomCode = 'not_found'; err.noRecover = true; throw err; };
+    const used = () => { const err = new Error(`@${id} 已提交过写操作，不重定位；下一步：argo-cli browser snapshot --max 80`); err.loomCode = 'not_found'; err.noRecover = true; throw err; };
     if (info.used) used();
     const resolve = (key, seen = new Set()) => {
       const entry = refInfo.get(key);
@@ -608,7 +617,7 @@
         if (entry.locator) {
           const root = entry.locator.root ? resolve(entry.locator.root, seen) : doc;
           const s = scriptFor(win), matches = s.querySelectorAll(s.parseSelector(queryFor(entry.locator.named || entry.locator.query)), root);
-          if (matches.length !== 1 || matches[0] !== current) fail('not_found', '重定位作用域不唯一；下一步：loomd browser snapshot --max 80');
+          if (matches.length !== 1 || matches[0] !== current) fail('not_found', '重定位作用域不唯一；下一步：argo-cli browser snapshot --max 80');
         }
         return current;
       }
@@ -623,8 +632,8 @@
     // Resolving a named scope anchor may search its document. The target
     // itself must always be searched inside a concrete local element scope.
     const doc = info.doc.deref(), win = localWindow(info.key), s = scriptFor(win);
-    const root = info.locator.root ? resolve(info.locator.root) : fail('not_found', `@${id} 缺少具名或显式局部范围，不重定位；下一步：loomd browser snapshot --max 80，再 find --root @范围`);
-    if (root === doc.body || root === doc.documentElement) fail('not_found', '整个文档不能作为重定位范围；下一步：loomd browser snapshot --max 80，再 find --root @局部范围');
+    const root = info.locator.root ? resolve(info.locator.root) : fail('not_found', `@${id} 缺少具名或显式局部范围，不重定位；下一步：argo-cli browser snapshot --max 80，再 find --root @范围`);
+    if (root === doc.body || root === doc.documentElement) fail('not_found', '整个文档不能作为重定位范围；下一步：argo-cli browser snapshot --max 80，再 find --root @局部范围');
     const matches = s.querySelectorAll(s.parseSelector(queryFor(info.locator.query)), root);
     if (matches.length !== 1) fail('not_found', `重定位在原语义范围匹配 ${matches.length} 个元素；请重新 snapshot`);
     const el = matches[0];
@@ -668,11 +677,11 @@
     return b.x >= 0 && b.y >= 0 && b.x + b.width <= innerWidth && b.y + b.height <= innerHeight;
   }
 
-  // The click point: the center of the first part of the element that is
-  // visible through every frame viewport on the way, and inside `clip` (the
-  // part of this instance's viewport the parent frames show; the Mac passes
-  // it for remote frames).
-  function clickPoint(el, key, clip) {
+  // Every candidate click point inside the visible parts of the element,
+  // through every frame viewport on the way and inside `clip` (the part of
+  // this instance's viewport the parent frames show; the Mac passes it for
+  // remote frames). The first point is the center of the first visible part.
+  function clickCandidates(el, key, clip) {
     const rects = Array.from(el.getClientRects()).filter(r => r.width > 0 && r.height > 0);
     let visible = viewRect(window);
     if (clip) visible = intersect(visible, clip);
@@ -682,31 +691,124 @@
       visible = intersect(visible, l.clip);
       outer = l.outer;
     }
+    const parts = [];
     for (const r of rects) {
-      const b = intersect(visible, outer ? mapRect(outer, { x: r.left, y: r.top, width: r.width, height: r.height })
-        : { x: r.left, y: r.top, width: r.width, height: r.height });
-      if (b.width >= 1 && b.height >= 1) return { x: b.x + b.width / 2, y: b.y + b.height / 2, width: r.width, height: r.height };
+      const mapped = outer ? mapRect(outer, { x: r.left, y: r.top, width: r.width, height: r.height })
+        : { x: r.left, y: r.top, width: r.width, height: r.height };
+      const b = intersect(visible, mapped);
+      if (b.width >= 1 && b.height >= 1) parts.push({ b, width: r.width, height: r.height });
     }
-    return null;
+    const out = [];
+    const seen = new Set();
+    const fracs = [0.5, 0.25, 0.75, 0.1, 0.9];
+    for (const { b, width, height } of parts) {
+      for (const fy of fracs) {
+        for (const fx of fracs) {
+          const x = b.x + b.width * fx, y = b.y + b.height * fy;
+          const key2 = `${x.toFixed(2)},${y.toFixed(2)}`;
+          if (seen.has(key2)) continue;
+          seen.add(key2);
+          out.push({ x, y, width, height });
+        }
+      }
+    }
+    return out;
+  }
+
+  function hitElementAt(doc, x, y) {
+    let e = null;
+    try { e = doc.elementFromPoint(x, y); } catch { return null; }
+    while (e && e.shadowRoot) {
+      let inner = null;
+      try { inner = e.shadowRoot.elementFromPoint(x, y); } catch { inner = null; }
+      if (!inner || inner === e) break;
+      e = inner;
+    }
+    return e;
+  }
+
+  // Cross-layer iframe hit: a point outside the parent viewport, or outside
+  // the iframe's clipped visible rect (ancestor overflow) whose hit element is
+  // an ancestor of the iframe, is not a floating overlay. Inside the visible
+  // rect (or a sibling/pseudo-element/modal hit) still counts as covered.
+  function iframeHitAllowed(el, s, px, py) {
+    const hit = hitElementAt(s.document, px, py);
+    if (!hit) return { allowed: true, hit: null };
+    const visible = fallbackIntersectionRect(el, el.ownerDocument.defaultView || s.window);
+    const inside = visible.width > 0 && visible.height > 0
+      && px >= visible.x && px < visible.x + visible.width
+      && py >= visible.y && py < visible.y + visible.height;
+    if (!inside && containsDeep(hit, el)) return { allowed: true, hit };
+    return { allowed: false, hit };
   }
 
   // Hit target at a point of this instance's viewport must be the element or
   // its descendant, through every local frame on the way (Playwright
-  // expectHitTarget).
+  // expectHitTarget). Only the cross-layer iframe container check allows
+  // ancestor-overflow clipping; the final target is always strict.
   function hitCheck(el, key, x, y) {
     let s = scriptFor(window);
     let px = x, py = y;
     for (const f of localChain(key)) {
       const r = s.expectHitTarget({ x: px, y: py }, f);
-      if (r !== 'done') return r.hitTargetDescription;
+      if (r !== 'done') {
+        const { allowed, hit } = iframeHitAllowed(f, s, px, py);
+        if (allowed) return null;
+        return { description: r.hitTargetDescription, hit, x: px, y: py };
+      }
       const win = f.contentWindow;
       const m = frameMap(f, win.innerWidth, win.innerHeight);
-      px = (px - m.content.x) / m.kx; py = (py - m.content.y) / m.ky;
+      px = (px - m.content.x) / positiveScale(m.kx);
+      py = (py - m.content.y) / positiveScale(m.ky);
       s = scriptFor(win);
     }
     const target = s.retarget(el, 'button-link') || el;
     const r = s.expectHitTarget({ x: px, y: py }, target);
-    return r === 'done' ? null : r.hitTargetDescription;
+    if (r === 'done') return null;
+    return { description: r.hitTargetDescription, hit: hitElementAt(s.document, px, py), x: px, y: py };
+  }
+
+  // A sticky element, or a fixed header/footer bar, covering the target. A
+  // modal dialog/popover/backdrop is never treated as a bar: its coverage is
+  // a real blocker and must stay reported as covered.
+  function coveringBar(hit) {
+    let e = hit && hit.hit;
+    if (!e || e.nodeType !== 1) return null;
+    const doc = e.ownerDocument;
+    const win = doc.defaultView;
+    const parentOf = (node) => node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+    for (let anc = e; anc && anc.nodeType === 1; anc = parentOf(anc)) {
+      if (anc === doc.documentElement || anc === doc.body) break;
+      if (anc.matches && anc.matches('dialog,[popover],[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) return null;
+    }
+    for (let cur = e; cur && cur.nodeType === 1; cur = parentOf(cur)) {
+      if (cur === doc.documentElement || cur === doc.body) return null;
+      const cs = win.getComputedStyle(cur);
+      if (cs.position !== 'sticky' && cs.position !== 'fixed') continue;
+      if (cs.position === 'sticky') return cur;
+      const r = cur.getBoundingClientRect();
+      const vw = win.innerWidth || doc.documentElement.clientWidth || 1;
+      const vh = win.innerHeight || doc.documentElement.clientHeight || 1;
+      const wide = r.width >= vw * 0.5;
+      const edge = r.top <= 1 || r.bottom >= vh - 1;
+      const thin = r.height <= vh * 0.5;
+      return wide && edge && thin ? cur : null;
+    }
+    return null;
+  }
+
+  function scrollableAncestors(el) {
+    const out = [];
+    const doc = el.ownerDocument;
+    const parentOf = (node) => node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+    for (let p = parentOf(el); p && p.nodeType === 1 && p !== doc.documentElement && p !== doc.body; p = parentOf(p)) {
+      const win = p.ownerDocument.defaultView;
+      const cs = win.getComputedStyle(p);
+      const y = /(auto|scroll|overlay)/.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 1;
+      const x = /(auto|scroll|overlay)/.test(cs.overflowX) && p.scrollWidth > p.clientWidth + 1;
+      if (x || y) out.push(p);
+    }
+    return out;
   }
 
   // The iframe element of child `slot` under the local frame at `rel` (index
@@ -766,14 +868,65 @@
       }
       if (state === 'stable' && !(await stable(el))) return { ok: false, reason: 'not_stable' };
     }
-    const visible = toInstance(key, await intersectionRect(el));
-    const p = clickPoint(el, key, clip ? intersect(clip, visible) : visible);
-    if (!p) return { ok: false, reason: 'outside_viewport', rect: box(el, key) };
-    if (states.includes('hit')) {
-      const covered = hitCheck(el, key, p.x, p.y);
-      if (covered) return { ok: false, reason: 'covered', detail: covered };
+    const candidatesNow = async () => {
+      const visible = toInstance(key, await intersectionRect(el));
+      return clickCandidates(el, key, clip ? intersect(clip, visible) : visible);
+    };
+    let candidates = await candidatesNow();
+    if (!candidates.length) {
+      // Nested scrollports: bring every scrollable ancestor into this window's
+      // viewport too, then re-measure (an outer scrollport may itself be off-screen).
+      const ancestors = scrollableAncestors(el);
+      for (const sc of ancestors) {
+        sc.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        candidates = await candidatesNow();
+        if (candidates.length) break;
+      }
+      if (!candidates.length && ancestors.length) {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        candidates = await candidatesNow();
+      }
     }
-    return { ok: true, ...p, rect: box(el, key), name: cueName(s, control) };
+    if (!candidates.length) return { ok: false, reason: 'outside_viewport', rect: box(el, key) };
+    const done = (p) => ({ ok: true, ...p, rect: box(el, key), name: cueName(s, control) });
+    if (!states.includes('hit')) return done(candidates[0]);
+    let covered = hitCheck(el, key, candidates[0].x, candidates[0].y);
+    if (!covered) return done(candidates[0]);
+    if (!coveringBar(covered)) return { ok: false, reason: 'covered', detail: covered.description };
+    let lastCovered = covered;
+    // Center covered by a sticky/fixed header or footer bar: pick another
+    // uncovered point inside the target's visible part first.
+    for (let i = 1; i < candidates.length; i++) {
+      const p = candidates[i];
+      const hit = hitCheck(el, key, p.x, p.y);
+      if (!hit) return done(p);
+      lastCovered = hit;
+    }
+    // Still covered by the bar: alternate scroll alignments (as Playwright
+    // does to slide targets out from under sticky headers/footers).
+    for (const block of ['end', 'start', 'nearest']) {
+      el.scrollIntoView({ block, inline: 'center', behavior: 'instant' });
+      await nextFrame();
+      let list = await candidatesNow();
+      if (!list.length) {
+        const ancestors = scrollableAncestors(el);
+        for (const sc of ancestors) {
+          sc.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          list = await candidatesNow();
+          if (list.length) break;
+        }
+        if (!list.length && ancestors.length) {
+          el.scrollIntoView({ block, inline: 'center', behavior: 'instant' });
+          list = await candidatesNow();
+        }
+      }
+      for (const p of list) {
+        const hit = hitCheck(el, key, p.x, p.y);
+        if (!hit) return done(p);
+        lastCovered = hit;
+      }
+    }
+    return { ok: false, reason: 'covered', detail: lastCovered.description };
   }
 
   const TABLE_ROWS = 500;
@@ -1817,7 +1970,9 @@
         const win = last ? null : el.contentWindow;
         let m = frameMap(el, last ? 0 : win.innerWidth, last ? 0 : win.innerHeight);
         if (outer) m = { content: mapRect(outer, m.content), kx: m.kx * outer.kx, ky: m.ky * outer.ky };
+        const visible = fallbackIntersectionRect(el, el.ownerDocument.defaultView);
         clip = intersect(clip, m.content);
+        clip = intersect(clip, outer ? mapRect(outer, visible) : visible);
         outer = m;
       }
       return { content: outer.content, clip };
@@ -1831,11 +1986,16 @@
       for (let i = 0; i < levels.length; i++) {
         const el = levels[i];
         const r = s.expectHitTarget({ x: px, y: py }, el);
-        if (r !== 'done') return r.hitTargetDescription;
+        if (r !== 'done') {
+          const { allowed } = iframeHitAllowed(el, s, px, py);
+          if (allowed) return null;
+          return r.hitTargetDescription;
+        }
         if (i === levels.length - 1) break;
         const win = el.contentWindow;
         const m = frameMap(el, win.innerWidth, win.innerHeight);
-        px = (px - m.content.x) / m.kx; py = (py - m.content.y) / m.ky;
+        px = (px - m.content.x) / positiveScale(m.kx);
+        py = (py - m.content.y) / positiveScale(m.ky);
         s = scriptFor(win);
       }
       return null;
@@ -1917,7 +2077,7 @@
     select(ref, values) {
       const { el, s } = find(ref);
       const target = s.retarget(el, 'follow-label');
-      if (!target || target.localName !== 'select') fail('bad_target', `${ref} 不是原生 select；若快照中是 combobox，先 loomd browser snapshot --root @${parseRef(ref)}，按快照中可见触发器的 ref 执行 click，再用 loomd browser find --text "选项文本" --exact --scroll 定位并 click；可用 snapshot 找 listbox 的 ref 后加 --root 缩小范围`);
+      if (!target || target.localName !== 'select') fail('bad_target', `${ref} 不是原生 select；若快照中是 combobox，先 argo-cli browser snapshot --root @${parseRef(ref)}，按快照中可见触发器的 ref 执行 click，再用 argo-cli browser find --text "选项文本" --exact --scroll 定位并 click；可用 snapshot 找 listbox 的 ref 后加 --root 缩小范围`);
       const wanted = Array.isArray(values) ? values.map(String) : [String(values)];
       if (!target.multiple && wanted.length > 1) fail('usage', `${ref} 只能选一个值`);
       const options = Array.from(target.options);

@@ -208,8 +208,8 @@ func runServeOptions(o serveOptions) error {
 	hostenv.EnsureToolPath()
 	// Clear inherited outer caller claims once requireOperatorCLIWithTargets
 	// has passed so serve, restarted children, and spawned extensions never
-	// carry stale LOOM_* terminal/run/task claims after leaving the launcher.
-	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TERMINAL_ID", "LOOM_TASK_ID"} {
+	// carry stale terminal/run/task/workspace claims after leaving the launcher.
+	for _, key := range supervise.CallerEnv {
 		_ = os.Unsetenv(key)
 	}
 	supervisor := supervisedBy()
@@ -680,7 +680,7 @@ func spawnSupervisor(o serveOptions, token string) error {
 		name = "本地 Argo"
 	}
 	cmd := exec.Command(exe, append([]string{"_supervise"}, o.serveFlags()...)...)
-	cmd.Env = stripLoomCallerEnv(os.Environ())
+	cmd.Env = stripDaemonCallerEnv(os.Environ())
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logFile, logFile
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home

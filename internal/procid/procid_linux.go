@@ -958,10 +958,10 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 	}
 	uid := uint32(os.Getuid())
 	snap := Snapshot{Processes: make([]Info, 0, 64), Cwds: make(map[int]string, len(listing.PIDs))}
-	var scanErr error
+	var scanErrs []error
 	for _, pid := range listing.PIDs {
 		if err := ctx.Err(); err != nil {
-			return snap, errors.Join(scanErr, err)
+			return snap, errors.Join(errors.Join(scanErrs...), err)
 		}
 		info, ok := Read(pid, nil)
 		if !ok || info.UID != uid || info.Start == "" {
@@ -975,12 +975,13 @@ func SnapshotProcesses(ctx context.Context) (Snapshot, error) {
 			continue
 		}
 		if err != nil || !filepath.IsAbs(cwd) {
-			if scanErr == nil {
-				scanErr = fmt.Errorf("无法读取进程 %d 的工作目录", pid)
+			if err == nil {
+				err = errors.New("工作目录不是绝对路径")
 			}
+			scanErrs = append(scanErrs, &UnreadableProcess{PID: pid, Comm: info.Name, Err: err})
 			continue
 		}
 		snap.Cwds[pid] = cwd
 	}
-	return snap, scanErr
+	return snap, errors.Join(scanErrs...)
 }

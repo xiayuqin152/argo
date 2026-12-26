@@ -1385,6 +1385,19 @@ func removeTaskWorktree(id string, requireMerged bool, o RemoveOptions) (TaskMet
 	return removeTaskWorktreeWithAuth(id, requireMerged, o, nil)
 }
 
+// releaseGoneWorktree forgets a deleted checkout's port allocation and setup
+// logs idempotently. It only acts when the directory is definitively gone, so
+// a live checkout is never released here.
+func releaseGoneWorktree(path string) error {
+	if path == "" {
+		return nil
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return worktreesetup.Release(path)
+}
+
 func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, auth *taskTeamAuth) (TaskMeta, error) {
 	var out TaskMeta
 	first, err := ReadTask(id)
@@ -1418,10 +1431,22 @@ func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, 
 	if pre.Worktree != nil && pre.Worktree.Repo != first.Worktree.Repo {
 		return out, errors.New("任务的工作树记录在删除期间发生变化，请重试")
 	}
+	var cleanupErr error
 	if err := checkTaskWorktreeRemovable(context.Background(), pre, requireMerged, o, false); err != nil {
-		return out, err
+		// The caller passed authorization, but the task refused removal (for
+		// example the directory is already gone or was removed outside Argo).
+		// Release a vanished checkout's stale port row idempotently; Release
+		// itself refuses while its setup is still running.
+		if pre.Worktree != nil {
+			cleanupErr = releaseGoneWorktree(pre.Worktree.Path)
+		}
+		return out, errors.Join(err, cleanupErr)
 	}
 	w := pre.Worktree
+	// A previous removal may have deleted the directory but failed to release
+	// its port segment, or the checkout may have been removed outside Argo
+	// (git worktree remove / rm -rf). Clean up idempotently in both cases.
+	cleanupErr = releaseGoneWorktree(w.Path)
 	// BG2-02: the checks above judged a quiet checkout. The user may
 	// resume the task or open a terminal there while the archive runs, so
 	// HEAD, the status and live terminals are read again after it, right
@@ -1504,7 +1529,7 @@ func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, 
 		})
 	})
 	if !removed {
-		return out, err
+		return out, errors.Join(err, cleanupErr)
 	}
 	writeErr := err
 	// All rounds sharing this checkout must remember its removal, even if
@@ -1514,7 +1539,7 @@ func removeTaskWorktreeWithAuth(id string, requireMerged bool, o RemoveOptions, 
 	if writeErr == nil {
 		_, markErr = MarkWorktreeRemoved(out.Worktree.Path)
 	}
-	return out, errors.Join(writeErr, markErr, releaseErr)
+	return out, errors.Join(writeErr, markErr, releaseErr, cleanupErr)
 }
 
 // TerminalsIn lists the live terminals (ptyd) whose start or current

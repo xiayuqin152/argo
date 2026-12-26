@@ -204,11 +204,18 @@ type TaskMeta struct {
 	ProcessOwnerStart string `json:"process_owner_start,omitempty"`
 	// Scope is the systemd user scope the CLI runs in (D75); ScopeError says
 	// why it runs without one, so loomd cannot tell its adopted processes
-	// from the user's.
-	Scope         string `json:"scope,omitempty"`
-	ScopeError    string `json:"scope_error,omitempty"`
-	ProcessStart  string `json:"process_start,omitempty"`
-	StopRequested bool   `json:"stop_requested,omitempty"`
+	// from the user's. ScopeOwned records that this attempt created its
+	// transient scope itself, with ScopeInvocationID as the unit invocation
+	// observed at launch; only a matching invocation may be reaped.
+	Scope             string `json:"scope,omitempty"`
+	ScopeError        string `json:"scope_error,omitempty"`
+	ScopeOwned        bool   `json:"scope_owned,omitempty"`
+	ScopeInvocationID string `json:"scope_invocation_id,omitempty"`
+	// CleanupWarning records residual scope cleanup that could not reclaim
+	// every process while preserving the worker's valid terminal report.
+	CleanupWarning string `json:"cleanup_warning,omitempty"`
+	ProcessStart   string `json:"process_start,omitempty"`
+	StopRequested  bool   `json:"stop_requested,omitempty"`
 	// StopSignaled is the first TERM for explicit cancellation. A replacement
 	// observer preserves this grace-period deadline.
 	StopSignaled *time.Time `json:"stop_signaled,omitempty"`
@@ -415,7 +422,7 @@ func decodeTaskMeta(path string, doc statefile.Doc, readOnly bool) (TaskMeta, er
 	return t, nil
 }
 
-const taskListedCacheMax = 1024
+const taskListedCacheMax = 16384
 
 type taskMetaCacheEntry struct {
 	stamp string
@@ -437,6 +444,19 @@ func (c *taskMetaCache) maxEntries() int {
 	return taskListedCacheMax
 }
 
+// grow raises the capacity for a directory whose record count exceeds the
+// current limit so one full scan never evicts its own earlier entries.
+func (c *taskMetaCache) grow(entries int) {
+	if entries <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entries > c.maxEntries() {
+		c.limit = entries
+	}
+}
+
 func (c *taskMetaCache) get(path, stamp string) (TaskMeta, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -445,6 +465,21 @@ func (c *taskMetaCache) get(path, stamp string) (TaskMeta, bool) {
 			c.order.MoveToBack(entry.elem)
 		}
 		return taskCloneMeta(entry.meta), true
+	}
+	return TaskMeta{}, false
+}
+
+// getRaw returns the cached value without cloning for internal read-only
+// callers such as hasQueuedTasks; callers must not mutate or retain shared
+// slices and pointers from the result.
+func (c *taskMetaCache) getRaw(path, stamp string) (TaskMeta, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.tasks[path]; ok && entry.stamp == stamp {
+		if entry.elem != nil {
+			c.order.MoveToBack(entry.elem)
+		}
+		return entry.meta, true
 	}
 	return TaskMeta{}, false
 }
@@ -554,6 +589,32 @@ func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta,
 	} else {
 		taskListedCache.delete(path)
 	}
+	return t, err
+}
+
+// taskCachedMetaQueued is taskCachedMeta for hasQueuedTasks: a cache hit
+// returns a read-only view without cloning, matching the same stamp and disk
+// fallback rules as the cloned path.
+func taskCachedMetaQueued(path string, seen map[string]bool) (TaskMeta, error) {
+	if seen != nil {
+		seen[path] = true
+	}
+	info, statErr := os.Lstat(path)
+	if statErr == nil && info.Mode().IsRegular() {
+		stamp := taskFileStamp(info)
+		if cached, ok := taskListedCache.getRaw(path, stamp); ok {
+			return cached, nil
+		}
+		t, doc, _, err := taskReadPath(path, true, 0)
+		if err == nil && doc.Data != nil && doc.Warning == nil && !doc.ReadOnly {
+			taskListedCache.set(path, stamp, t)
+		} else {
+			taskListedCache.delete(path)
+		}
+		return t, err
+	}
+	t, _, _, err := taskReadPath(path, true, 0)
+	taskListedCache.delete(path)
 	return t, err
 }
 
@@ -1009,6 +1070,7 @@ func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadPr
 	if err != nil {
 		return nil, nil, err
 	}
+	taskListedCache.grow(len(entries))
 	seen := make(map[string]bool, len(entries))
 	var tasks []TaskMeta
 	var problems []taskReadProblem
@@ -1035,6 +1097,45 @@ func scanTaskRecords(readOnly bool, mode taskScanMode) ([]TaskMeta, []taskReadPr
 	}
 	taskListedCache.forget(seen)
 	return tasks, problems, nil
+}
+
+// scanTaskRecordsQueued scans leniently for a runnable queued task without
+// cloning every cached record. It shares taskListedCache and stamp rules so a
+// second pass over unchanged records performs no disk reads or JSON decoding.
+func scanTaskRecordsQueued() (bool, error) {
+	dir, err := TasksDir()
+	if err != nil {
+		return false, err
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		taskListedCache.forget(nil)
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	taskListedCache.grow(len(entries))
+	seen := make(map[string]bool, len(entries))
+	queued := false
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name(), "meta.json")
+		t, err := taskCachedMetaQueued(path, seen)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if t.Status == TaskQueued && !t.Ended() && t.BlockedReason == "" {
+			queued = true
+		}
+	}
+	taskListedCache.forget(seen)
+	return queued, nil
 }
 
 // errNoProfile reports that cli matches no profile in the current list. It is
@@ -2549,6 +2650,8 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 	// Its own systemd scope, which identifies the task to loomd even after
 	// a process of it was adopted (D75).
 	scope, scopeErr := inScope(cmd, taskScopeUnit(t.ID, fmt.Sprintf("r%d", t.Attempts)))
+	scopePreexisting := false
+	scopeChecked := false
 	launch := func(env []string) error {
 		cur, err := ReadTask(t.ID)
 		if err != nil {
@@ -2609,6 +2712,10 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 			}
 		}
 		if cmd.Process == nil {
+			if !scopeChecked && scope != "" && scopeErr == "" {
+				scopePreexisting = taskScopePreexists(scope)
+				scopeChecked = true
+			}
 			// An alias starts just the login shell first.
 			// startTaskAlias waits outside the lock, then comes back to
 			// publish the launch after it has checked the actual home.
@@ -2623,6 +2730,10 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 		t.Status, t.PID, t.RetryAt = TaskRunning, cmd.Process.Pid, nil
 		t.setError("", "", "")
 		t.Scope, t.ScopeError = scope, scopeErr
+		t.ScopeOwned, t.ScopeInvocationID, t.CleanupWarning = false, "", ""
+		if owned, invocation := taskScopeCreatedOwnershipPID(scope, scopeErr, scopePreexisting, cmd.Process != nil, t.PID); owned {
+			t.ScopeOwned, t.ScopeInvocationID = true, invocation
+		}
 		t.ProcessStart = ProcessStart(t.PID)
 		return writeTask(t)
 	}
@@ -2647,6 +2758,10 @@ func runTaskAttempt(ctx context.Context, t TaskMeta) (TaskMeta, error) {
 				waitErr = nil
 			}
 			t.Scope = scope
+			// A failed launch never claims scope ownership: another process
+			// may have created this same-name unit between the existence
+			// check and Start, and its invocation must not be reaped.
+			t.ScopeOwned, t.ScopeInvocationID = false, ""
 			cleanupErr := errors.Join(killErr, waitErr, (&taskCleanup{}).checkScopeEmpty(context.Background(), t))
 			if cleanupErr != nil || !p.Alias {
 				return t, failTaskCleanup(t.ID, errors.Join(err, cleanupErr))
@@ -2697,6 +2812,7 @@ func planTaskRetry(t *TaskMeta) bool {
 	t.setError(fmt.Sprintf("上游暂时不可用，%s 后第 %d 次重试", delay.Round(time.Second), t.Attempts), "", "")
 	t.PID, t.Finished, t.ExitCode = 0, nil, nil
 	t.Scope, t.ScopeError, t.ProcessStart, t.StopSignaled = "", "", "", nil
+	t.ScopeOwned, t.ScopeInvocationID, t.CleanupWarning = false, "", ""
 	t.StopKilled = nil
 	t.Report, t.ReportError, t.Gateway = nil, "", false
 	t.Crosscheck, t.EmptySearches = nil, 0
@@ -3026,6 +3142,7 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 	metaPath, _ := TaskFile(id, "meta.json")
 	lastStamp := ""
 	stopping := false
+	var scopeFailure error
 	for {
 		workerExitedNow := false
 		tickOnly := false
@@ -3060,7 +3177,8 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 				return fmt.Errorf("task %s worker PID changed from %d to %d", id, process.pid, t.PID)
 			}
 			if t.ID != launched.ID || t.PID != launched.PID || t.ProcessStart != launched.ProcessStart ||
-				t.Attempts != launched.Attempts || t.Scope != launched.Scope {
+				t.Attempts != launched.Attempts || t.Scope != launched.Scope ||
+				t.ScopeOwned != launched.ScopeOwned || t.ScopeInvocationID != launched.ScopeInvocationID {
 				return fmt.Errorf("task %s worker identity changed since launch", id)
 			}
 			if ctx.Err() != nil && !t.StopRequested {
@@ -3108,11 +3226,17 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 			if err := cleanup.closeGroup(); err != nil {
 				return err
 			}
-			if err := cleanup.checkScopeEmpty(context.Background(), launched); err != nil {
-				return err
+			scopeErr := cleanup.checkScopeEmpty(context.Background(), launched)
+			if scopeErr != nil && !launched.ScopeOwned {
+				scopeFailure = scopeErr
+				return scopeErr
 			}
 			finished = true
 			if t.Ended() {
+				if scopeErr != nil {
+					scopeFailure = scopeErr
+					return scopeErr
+				}
 				return nil
 			}
 			at := time.Now().UTC()
@@ -3121,6 +3245,17 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 			finishTask(&t, waitErr)
 			if lostRunner {
 				finishLostTaskRunner(&t, context.Cause(ctx))
+			}
+			if scopeErr != nil {
+				// Only an exclusively created scope reaches this branch. Keep a
+				// valid terminal report and record the residual scope as a warning
+				// instead of overwriting reported_done/partial/blocked with failed.
+				if !taskHasTerminalReport(t) {
+					scopeFailure = scopeErr
+					return scopeErr
+				}
+				t.CleanupWarning = scopeErr.Error()
+				fmt.Fprintf(os.Stderr, "argo: task %s cleanup warning: %v\n", id, scopeErr)
 			}
 			if t.Status == TaskFailed && retry != nil && retry(&t) {
 				return writeTask(t)
@@ -3141,6 +3276,9 @@ func waitTaskProcessResult(launched TaskMeta, process taskProcessResult, stopTim
 			closeErr := cleanup.closeGroup()
 			if !exited {
 				waitErr = waitTaskCleanup(done)
+			}
+			if scopeFailure != nil {
+				return failTaskCleanup(id, errors.Join(err, killErr, closeErr, waitErr))
 			}
 			return failTaskCleanup(id, errors.Join(err, killErr, closeErr, waitErr, cleanup.checkScopeEmpty(context.Background(), launched)))
 		}

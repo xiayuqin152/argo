@@ -29,7 +29,7 @@ const (
 	OutcomeCancelled     = "cancelled"
 	OutcomeUnsupported   = "unsupported"
 	maxTaskMessages      = 128
-	maxTaskFrame         = 8 << 10
+	maxTaskFrame         = 64 << 10
 	maxTaskMeta          = 1 << 20
 )
 
@@ -134,63 +134,183 @@ func parseTaskFrame(text string) (*TaskFrame, error) {
 		return nil, nil
 	}
 	if len(text) > maxTaskFrame {
-		return nil, errors.New("argo-task frame exceeds 8 KiB")
+		return nil, errors.New("argo-task frame exceeds 64 KiB")
 	}
 	const head = "```argo-task\n"
 	if !strings.HasPrefix(text, head) || !strings.HasSuffix(text, "\n```") {
 		return nil, errors.New("argo-task must be one complete fenced text part")
 	}
 	body := strings.TrimSuffix(strings.TrimPrefix(text, head), "\n```")
-	var frame TaskFrame
-	if err := strictJSON(body, &frame); err != nil {
+	frame, tail, err := decodeTaskFrameBody(body)
+	if err != nil {
 		return nil, taskFrameJSONError(err)
 	}
+	if err := validateTaskFrame(&frame); err != nil {
+		return nil, err
+	}
+	if tail = strings.TrimSpace(tail); tail != "" {
+		// A complete, schema-valid object followed by at most two extra closing
+		// braces is a common LLM bracket-balance slip (e.g. "blockers":[]}}}).
+		// Everything else after the object stays a protocol error.
+		if len(tail) > 2 || strings.Trim(tail, "}") != "" {
+			return nil, taskFrameTailError(tail)
+		}
+	}
+	return &frame, nil
+}
+
+func validateTaskFrame(frame *TaskFrame) error {
 	if frame.Version != TaskProtocolVersion {
-		return nil, fmt.Errorf("unsupported argo-task version %d", frame.Version)
+		return fmt.Errorf("unsupported argo-task version %d", frame.Version)
 	}
 	if frame.Kind != "result" && strings.TrimSpace(frame.Summary) == "" {
-		return nil, errors.New("argo-task summary is required")
+		return errors.New("argo-task summary is required")
 	}
 	switch frame.Kind {
 	case "progress":
 		if frame.Question != nil || frame.Report != nil || len(frame.Blockers) > 0 || len(frame.Artifacts) > 0 {
-			return nil, errors.New("progress only accepts summary and report_file")
+			return errors.New("progress only accepts summary and report_file")
 		}
 	case "question":
 		if frame.Question == nil || !frame.Question.Blocking || strings.TrimSpace(frame.Question.Text) == "" || frame.Report != nil {
-			return nil, errors.New("question needs blocking=true and nonempty text")
+			return errors.New("question needs blocking=true and nonempty text")
 		}
 	case "blocked":
 		if len(frame.Blockers) == 0 || frame.Report != nil || frame.Question != nil {
-			return nil, errors.New("blocked needs blockers")
+			return errors.New("blocked needs blockers")
 		}
 	case "result":
 		if frame.Question != nil || len(frame.Blockers) > 0 {
-			return nil, errors.New("result must carry blockers in report")
+			return errors.New("result must carry blockers in report")
 		}
 		if err := validateTaskReport(frame.Report); err != nil {
-			return nil, err
+			return err
 		}
 	default:
-		return nil, fmt.Errorf("unknown argo-task kind %q", frame.Kind)
+		return fmt.Errorf("unknown argo-task kind %q", frame.Kind)
 	}
 	if frame.ReportFile != "" {
 		if frame.Kind != "progress" && frame.Kind != "result" {
-			return nil, errors.New("report_file belongs to progress or result")
+			return errors.New("report_file belongs to progress or result")
 		}
 		if err := validateTaskPath(frame.ReportFile); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, artifact := range frame.Artifacts {
 		if err := validateTaskPath(artifact.Path); err != nil {
-			return nil, err
+			return err
 		}
 		if strings.ContainsFunc(artifact.Label, unicode.IsControl) {
-			return nil, errors.New("artifact label contains control characters")
+			return errors.New("artifact label contains control characters")
 		}
 	}
-	return &frame, nil
+	return nil
+}
+
+// decodeTaskFrameBody decodes exactly one TaskFrame and returns the remaining
+// tail after that object. strictJSON is intentionally left strict for other
+// callers (e.g. taskinbox cursors); frame-only recovery runs here.
+func decodeTaskFrameBody(body string) (TaskFrame, string, error) {
+	frame, tail, err := decodeOneTaskFrame(body)
+	if err == nil {
+		return frame, tail, nil
+	}
+	var syntax *json.SyntaxError
+	if !errors.As(err, &syntax) {
+		return TaskFrame{}, "", err
+	}
+	repaired := repairTaskFrameEscapes(body)
+	if repaired == body {
+		return TaskFrame{}, "", err
+	}
+	frame, tail, repairErr := decodeOneTaskFrame(repaired)
+	if repairErr != nil {
+		return TaskFrame{}, "", repairErr
+	}
+	return frame, tail, nil
+}
+
+func decodeOneTaskFrame(text string) (TaskFrame, string, error) {
+	var frame TaskFrame
+	d := json.NewDecoder(strings.NewReader(text))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&frame); err != nil {
+		return TaskFrame{}, "", err
+	}
+	end := d.InputOffset()
+	if end < 0 || end > int64(len(text)) {
+		return TaskFrame{}, "", errors.New("expected one JSON object")
+	}
+	return frame, text[end:], nil
+}
+
+// repairTaskFrameEscapes runs one state-machine pass over body and rewrites
+// only illegal backslash escapes inside double-quoted JSON string literals:
+// \xNN (two hex digits) becomes the lossless \u00NN escape, and any other
+// non-standard escape keeps its backslash as a literal \\. Everything outside
+// strings (braces, keys, quotes) is copied verbatim.
+func repairTaskFrameEscapes(body string) string {
+	var out strings.Builder
+	out.Grow(len(body) + 8)
+	inString := false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if !inString {
+			out.WriteByte(c)
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			out.WriteByte(c)
+			continue
+		}
+		if c != '\\' {
+			out.WriteByte(c)
+			continue
+		}
+		if i+1 >= len(body) {
+			out.WriteByte(c)
+			continue
+		}
+		next := body[i+1]
+		switch next {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u':
+			out.WriteByte(c)
+			out.WriteByte(next)
+			i++
+		case 'x':
+			if i+3 < len(body) && isHexDigit(body[i+2]) && isHexDigit(body[i+3]) {
+				out.WriteString(`\u00`)
+				out.WriteByte(body[i+2])
+				out.WriteByte(body[i+3])
+				i += 3
+			} else {
+				out.WriteString(`\\`)
+			}
+		default:
+			out.WriteString(`\\`)
+		}
+	}
+	return out.String()
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func taskFrameTailError(tail string) error {
+	preview := model.Clip(model.OneLine(redact.Text(tail)), 120)
+	var message string
+	if strings.Trim(tail, "}") == "" {
+		message = fmt.Sprintf("JSON 对象后多出 %d 个多余的 \"}\"（最多容忍 1~2 个；请检查结尾括号配平，只发一个 argo-task 块）", len(tail))
+	} else {
+		message = `JSON 对象后还有多余内容（只允许一个 JSON 对象，帧尾最多容忍 1~2 个多余的 "}"）：` + preview
+	}
+	return &taskFrameDecodeError{cause: errors.New("expected one JSON object"), message: "argo-task JSON: " + message}
 }
 
 func validateTaskPath(path string) error {
@@ -502,6 +622,45 @@ func taskRunMatches(t TaskMeta, run string) error {
 		return fmt.Errorf("task %s belongs to run %q, not %q", t.ID, t.Run, run)
 	}
 	return nil
+}
+
+// UnacknowledgedTaskMessagesForHint inspects id read-only for CLI usage hints,
+// enforcing the exact same team/caller isolation as AckTask so scoped tasks
+// never see another team's message IDs while same-team runs and unaffiliated
+// human terminals get an accurate copyable command.
+func UnacknowledgedTaskMessagesForHint(id, run string) (pending []string, addRunFlag string, hasCoordination bool, mismatch bool, err error) {
+	teamAuth, err := callerTaskTeamAuth()
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	verified, err := TaskRunIdentity(os.Getpid(), run, "")
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	t, err := ReadTaskReadOnly(id)
+	if err != nil {
+		return nil, "", false, false, err
+	}
+	if teamAuth.scoped || verified != "" {
+		ok, serr := sameTaskTeam(verified, t.Run)
+		if serr != nil {
+			return nil, "", false, false, serr
+		}
+		if !ok {
+			return nil, "", false, true, nil
+		}
+	} else if t.Run != "" {
+		addRunFlag = t.Run
+	}
+	if t.Coordination == nil {
+		return nil, addRunFlag, false, false, nil
+	}
+	for _, m := range t.Coordination.Messages {
+		if m.ID != "" && m.Seq > t.Coordination.AckedThrough {
+			pending = append(pending, m.ID)
+		}
+	}
+	return pending, addRunFlag, true, false, nil
 }
 
 // AckTask confirms collection of a message identity, never acceptance of work.

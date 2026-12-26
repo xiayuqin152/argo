@@ -576,8 +576,9 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 			if !asking {
 				h.markAgentWaiting(c.WS, id)
 			}
-			h.historyRejected(c, id, p.Op, a, ErrTakeover)
-			return nil, fault(409, "takeover", ErrTakeover)
+			msg := takeoverMessage(id, p.Op)
+			h.historyRejected(c, id, p.Op, a, msg)
+			return nil, fault(409, "takeover", msg)
 		}
 	}
 	if p.Op == "ask-user" {
@@ -661,11 +662,39 @@ func (h *Hub) Do(ctx context.Context, c Caller, p Params) (any, error) {
 	return obj, nil
 }
 
+// tabMissingMessage says the tab does not exist or was closed. Empty id means
+// the caller had no current or explicit tab at all.
+func tabMissingMessage(id string) string {
+	if id == "" {
+		return "标签不存在或已关闭；可用 tabs 查看当前 workspace 可用标签，或用 open --new 新开"
+	}
+	return fmt.Sprintf("标签 %s 不存在或已关闭；可用 tabs 查看当前 workspace 可用标签，或用 open --new 新开", id)
+}
+
+// tabForeignMessage says the tab belongs to another workspace without naming
+// that workspace or exposing any of its page data. The legacy substring
+// "找不到本 workspace 的标签" stays for existing callers that recognize it.
+func tabForeignMessage(id string) string {
+	return fmt.Sprintf("标签 %s 属于其他工作区，不能跨工作区操作（找不到本 workspace 的标签）；请切到对应工作区或在当前工作区用 open --new 新开", id)
+}
+
+// tabLookupFault distinguishes a missing/closed tab from a tab that exists in
+// another workspace; both keep the tab_not_found fault code.
+func tabLookupFault(id, ws string, t *Tab) error {
+	if t == nil {
+		return faultFor("tab_not_found", tabMissingMessage(id))
+	}
+	if t.WS != ws {
+		return faultFor("tab_not_found", tabForeignMessage(id))
+	}
+	return nil
+}
+
 // A page hand-off allows operation but not closing another owner's page.
 func (h *Hub) commandPageLocked(c Caller, id, op string) (*Tab, error) {
 	t := h.findLocked(id)
-	if t == nil || t.WS != c.WS {
-		return nil, faultFor("tab_not_found", "找不到本 workspace 的标签")
+	if err := tabLookupFault(id, c.WS, t); err != nil {
+		return nil, err
 	}
 	if !h.canOperateLocked(c, t) {
 		return nil, foreignPageFault()
@@ -727,8 +756,16 @@ func (h *Hub) open(ctx context.Context, c Caller, p Params, a map[string]any) (a
 	explicitTab := tab != ""
 	if tab != "" {
 		id, valid := NormalizeTab(tab)
+		if !valid {
+			h.mu.Unlock()
+			return nil, faultFor("tab_not_found", tabMissingMessage(tab))
+		}
 		t := h.findLocked(id)
-		if !valid || t == nil || t.WS != c.WS || !h.canOperateLocked(c, t) {
+		if err := tabLookupFault(id, c.WS, t); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+		if !h.canOperateLocked(c, t) {
 			h.mu.Unlock()
 			return nil, faultFor("tab_not_found", "找不到你自己的浏览器 tab 内的页面")
 		}

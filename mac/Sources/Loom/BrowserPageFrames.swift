@@ -243,7 +243,7 @@ struct BrowserPageFrames: Sendable {
         // A document that went away: removed or replaced (token check only).
         if !doc.alive { _ = try await refCallRaw(t, ref: ref) }
         try await refresh()
-        let m: Mapped
+        var m: Mapped
         do { m = try await mapped(map.doc(of: t) ?? doc) } catch let stale as BrowserFrameStale {
             throw BrowserFrameMap.staleError(ref: ref, stale, main: false)
         } catch let e as BrowserError where e.code == "frame_reloaded" {
@@ -265,6 +265,18 @@ struct BrowserPageFrames: Sendable {
             }
             return a
         }
+        // `actionable` may have scrolled the element into view inside its
+        // frame, which can also scroll parent documents. Re-map after the
+        // action so parent `frameHit` probes use the current iframe offsets
+        // instead of the pre-scroll ones.
+        do {
+            m = try await mapped(map.doc(of: t) ?? doc)
+        } catch let stale as BrowserFrameStale {
+            throw BrowserFrameMap.staleError(ref: ref, stale, main: false)
+        } catch let e as BrowserError where e.code == "frame_reloaded" {
+            throw BrowserFrameMap.staleError(ref: ref, .reloaded, main: false)
+        }
+        a.affine = m.affine
         var p = a.point
         for (L, aff) in m.levels.reversed() {
             p = aff.apply(p)

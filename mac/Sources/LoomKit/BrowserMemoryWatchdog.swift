@@ -102,7 +102,10 @@ public enum BrowserMemoryWatchdog {
     public static let parkedSoftLimitBytes: UInt64 = 2_000 * 1024 * 1024
 
     public static let evictionLoadError =
-        "网页内存占用异常（超过 3.5 GB）已自动中止，避免耗尽系统内存；点击重试可重新加载"
+        "网页内存占用异常（超过 3.5 GB）已自动中止，避免耗尽系统内存；点击重试可重新加载（CLI/MCP 可执行 reload 或 goto 重新加载）"
+
+    /// Agent-facing alias kept explicit at the throw site.
+    public static let agentEvictionLoadError = evictionLoadError
 
     public static let ephemeralEvictionError =
         "离屏截图网页内存占用超过 1.5 GB，已自动中止"

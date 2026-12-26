@@ -630,9 +630,9 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 		t := h.findLocked(tab)
 		var run string
 		if t != nil {
-			if t.WS != ws {
+			if err := tabLookupFault(tab, ws, t); err != nil {
 				h.mu.Unlock()
-				writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
+				writeFault(w, err)
 				return
 			}
 			run = h.tabRunLocked(t)
@@ -640,7 +640,7 @@ func (h *Hub) receiveDownload(w http.ResponseWriter, r *http.Request) {
 			run = existing.Run
 		} else {
 			h.mu.Unlock()
-			writeFault(w, fault(404, "tab_not_found", "找不到本 workspace 的标签 "+tab))
+			writeFault(w, faultFor("tab_not_found", tabMissingMessage(tab)))
 			return
 		}
 		if curGen := h.dl.completedGen[ws]; curGen != gen {

@@ -396,11 +396,37 @@ func (s *Service) rangeDays(from, to time.Time) (uint32, uint32, int) {
 	return uint32(firstDay), uint32(lastDay), int(lastDay-firstDay) + 1
 }
 
-// aggregate sums the buckets of [firstDay,lastDay]; keep, when set, admits a
-// bucket by its cwd.
-func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd string) bool) Summary {
-	loc, tz, _ := s.zone()
-	now := s.now().In(loc)
+// aggregateInputs is the complete read-only input snapshot for one Summary
+// aggregation. It is prepared once so the expensive per-bucket traversal can
+// be reused while the published snapshot generation and metadata are stable.
+type aggregateInputs struct {
+	tz           string
+	tzGen        int
+	todayDay     uint32
+	today        string
+	firstDay     uint32
+	lastDay      uint32
+	days         int
+	first        string
+	keep         func(cwd string) bool
+	files        map[string]*fileState
+	gen          uint64
+	homeSet      map[homeKey]Home
+	coverage     Coverage
+	scanning     bool
+	lastScan     time.Time
+	lastDuration time.Duration
+	warnings     []string
+	table        priceTable
+	projects     []Project
+	runs         map[runSource]Run
+	titleRev     uint64
+	cacheKey     string
+}
+
+func (s *Service) prepareAggregate(loc *time.Location, now time.Time, firstDay, lastDay uint32, days int, keep func(cwd string) bool) aggregateInputs {
+	_, tz, tzGen := s.zone()
+	now = now.In(loc)
 	todayDay := dayNumber(now, loc)
 	today := dayString(todayDay)
 	if days < 0 || (days > 0 && firstDay > lastDay) {
@@ -419,6 +445,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 	lastScan := s.lastScan
 	lastDuration := s.lastDuration
 	warnings := slices.Clone(s.warnings)
+	gen := s.dataGen
 	s.mu.RUnlock()
 
 	table, priceWarnings := s.pricesWithWarnings()
@@ -432,16 +459,104 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 			projects = list
 		}
 	}
-	resolve := newResolver(projects)
 	runs, err := s.runsBySource(files)
 	if err != nil {
 		warnings = append(warnings, "读取 Agent 记录失败，用量按目录归属："+err.Error())
 	}
+	titleRev := s.titles.revision()
+	in := aggregateInputs{
+		tz: tz, tzGen: tzGen, todayDay: todayDay, today: today,
+		firstDay: firstDay, lastDay: lastDay, days: days, first: first, keep: keep,
+		files: files, gen: gen, homeSet: homeSet, coverage: coverage,
+		scanning: scanning, lastScan: lastScan, lastDuration: lastDuration,
+		warnings: warnings, table: table, projects: projects, runs: runs, titleRev: titleRev,
+	}
+	if keep == nil {
+		fp := newFingerprint()
+		fp.str("summary-v1")
+		fp.u64(gen)
+		fp.u64(uint64(len(files)))
+		fp.i64(int64(tzGen))
+		fp.str(tz)
+		fp.u64(uint64(firstDay))
+		fp.u64(uint64(lastDay))
+		fp.i64(int64(days))
+		fp.str(first)
+		fp.str(today)
+		fp.u64(uint64(todayDay))
+		hashStrings(fp, warnings)
+		hashHomeSet(fp, homeSet)
+		hashCoverage(fp, coverage)
+		hashPriceTable(fp, table)
+		hashProjects(fp, projects)
+		hashRuns(fp, runs)
+		fp.u64(titleRev)
+		in.cacheKey = fp.finish()
+	}
+	return in
+}
+
+// aggregate sums the buckets of [firstDay,lastDay]; keep, when set, admits a
+// bucket by its cwd.
+func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd string) bool) Summary {
+	loc, _, _ := s.zone()
+	now := s.now().In(loc)
+	in := s.prepareAggregate(loc, now, firstDay, lastDay, days, keep)
+	if in.cacheKey != "" {
+		if cached, probe, ok := s.summaryCacheGet(in.cacheKey); ok && s.summaryProbeValid(probe) {
+			cached.GeneratedAt = s.now().UTC()
+			cached.Scanning = in.scanning
+			cached.LastScan = in.lastScan
+			cached.ScanDurationMs = in.lastDuration.Milliseconds()
+			return cached
+		}
+	}
+	out, probe := s.aggregateFromInputs(in)
+	if in.cacheKey != "" {
+		s.summaryCachePut(in.cacheKey, out, probe)
+	}
+	return out
+}
+
+func (s *Service) aggregateFromInputs(in aggregateInputs) (Summary, *summaryProbe) {
+	tz := in.tz
+	todayDay := in.todayDay
+	today := in.today
+	days := in.days
+	first := in.first
+	firstDay, lastDay := in.firstDay, in.lastDay
+	keep := in.keep
+	files := in.files
+	homeSet := in.homeSet
+	coverage := in.coverage
+	scanning := in.scanning
+	lastScan := in.lastScan
+	lastDuration := in.lastDuration
+	warnings := slices.Clone(in.warnings)
+	table := in.table
+	projects := in.projects
+	resolve := newResolver(projects)
+	runs := in.runs
 	byAgent := map[string]*accum{}
 	agentRows := map[string]AgentRank{}
 	agentRuns := map[string]Run{}
 	byOther := map[string]*otherAccum{}
 	top := newTopLevel(s.opts.UserHome)
+	probe := newSummaryProbe(projects, top)
+	label := func(cwd string) string {
+		got := resolve.label(cwd)
+		probe.labels[cwd] = got
+		return got
+	}
+	baseExists := top.exists
+	top.exists = func(p string) bool {
+		if v, ok := probe.exists[p]; ok {
+			return v
+		}
+		v := baseExists(p)
+		probe.exists[p] = v
+		return v
+	}
 	// Resolve each cwd once per read: the cache validates .git per call, and
 	// one day × model × cwd bucket would otherwise repeat that stat.
 	resolvedRepos := map[string]repoInfo{}
@@ -451,6 +566,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 		}
 		info := s.repos.repoOf(cwd)
 		resolvedRepos[cwd] = info
+		probe.repos[cwd] = info
 		return info
 	}
 
@@ -501,12 +617,12 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 			}
 			workspace, cachedWS := cwdLabels[b.CWD]
 			if !cachedWS {
-				workspace = resolve.label(b.CWD)
+				workspace = label(b.CWD)
 				// Adding the main repository as a Project also brings in its
 				// linked worktrees. An explicit cwd Project still wins.
 				if workspace == "其他" {
 					if info := repoOf(b.CWD); info.ok {
-						workspace = resolve.label(info.repo)
+						workspace = label(info.repo)
 					}
 				}
 				cwdLabels[b.CWD] = workspace
@@ -688,7 +804,7 @@ func (s *Service) aggregate(firstDay, lastDay uint32, days int, keep func(cwd st
 			out.Daily = append(out.Daily, Day{Date: dayString(day), Bucket: daily[day].result()})
 		}
 	}
-	return out
+	return out, probe
 }
 
 // topLevel maps a cwd outside every Project to its top-level directory: the

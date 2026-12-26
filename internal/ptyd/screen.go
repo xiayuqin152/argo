@@ -99,6 +99,20 @@ type screenEmuSlot struct {
 	oscState emuOSCState
 }
 
+// Indirections over third-party emulator calls let panic-recovery tests inject
+// faults at each boundary without changing production call sites.
+var (
+	emulatorResize         = func(emu *termvt.Emulator, cols, rows int) { emu.Resize(cols, rows) }
+	emulatorIsAltScreen    = func(emu *termvt.Emulator) bool { return emu.IsAltScreen() }
+	emulatorCursorPosition = func(emu *termvt.Emulator) uv.Position { return emu.CursorPosition() }
+	emulatorString         = func(emu *termvt.Emulator) string { return emu.String() }
+	emulatorCursorHidden   = func(emu *termvt.Emulator) bool { return emu.CursorHidden() }
+	emulatorCellAt         = func(emu *termvt.Emulator, x, y int) *uv.Cell { return emu.CellAt(x, y) }
+	emulatorSanitizeOSC    = sanitizeEmulatorOSC
+)
+
+var errScreenEmulatorUnavailable = fmt.Errorf("screen emulator unavailable")
+
 // sanitizeEmulatorOSC replaces non-ASCII bytes (>= 0x80) inside OSC payloads
 // (\x1b] / 0x9D ... \x07 or \x1b\\) with '?' before feeding charmbracelet/x/vt@v0.1.0,
 // tracking transitions with ansiparser.Table.Transition + UTF-8 continuation length
@@ -153,10 +167,21 @@ func (s *screenEmuSlot) recordSize(cols, rows int) {
 	}
 }
 
-func (s *screenEmuSlot) resize(cols, rows int) {
+func (s *screenEmuSlot) resize(cols, rows int) (err error) {
+	if s == nil || s.emu == nil {
+		return errScreenEmulatorUnavailable
+	}
 	cols, rows = max(cols, 1), max(rows, 1)
-	s.emu.Resize(cols, rows)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in resize: %v\n%s", r, debug.Stack())
+			s.emu = nil // discard the damaged emulator; never return it to the pool
+			err = fmt.Errorf("vt emulator resize panic: %v", r)
+		}
+	}()
+	emulatorResize(s.emu, cols, rows)
 	s.recordSize(cols, rows)
+	return nil
 }
 
 var screenEmuPool sync.Pool
@@ -176,18 +201,35 @@ func newScreenEmulatorSlot(cols, rows int) *screenEmuSlot {
 	return slot
 }
 
-func acquireScreenEmulator(cols, rows int) *screenEmuSlot {
+func acquireScreenEmulator(cols, rows int) (slot *screenEmuSlot) {
 	cols, rows = max(cols, 1), max(rows, 1)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in acquire: %v\n%s", r, debug.Stack())
+			slot = nil
+		}
+	}()
 	if v := screenEmuPool.Get(); v != nil {
-		slot := v.(*screenEmuSlot)
-		slot.resize(cols, rows)
-		return slot
+		s := v.(*screenEmuSlot)
+		if err := s.resize(cols, rows); err == nil {
+			return s
+		}
+		// resize discarded the damaged pooled emulator; allocate a fresh one.
 	}
 	return newScreenEmulatorSlot(cols, rows)
 }
 
 func releaseScreenEmulatorSlot(slot *screenEmuSlot) {
-	if slot == nil || slot.emu == nil || slot.altUsed || slot.emu.IsAltScreen() || slot.maxCells > maxPooledScreenCells {
+	if slot == nil || slot.emu == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic while releasing slot: %v\n%s", r, debug.Stack())
+			slot.emu = nil // discard the damaged emulator; never return it to the pool
+		}
+	}()
+	if slot.altUsed || emulatorIsAltScreen(slot.emu) || slot.maxCells > maxPooledScreenCells {
 		return
 	}
 	slot.oscState = emuOSCState{}
@@ -195,7 +237,7 @@ func releaseScreenEmulatorSlot(slot *screenEmuSlot) {
 		return
 	}
 	slot.oscState = emuOSCState{}
-	if slot.altUsed || slot.emu.IsAltScreen() {
+	if slot.altUsed || emulatorIsAltScreen(slot.emu) {
 		return
 	}
 	screenEmuPool.Put(slot)
@@ -624,13 +666,13 @@ func safeEmulatorWriteWithOSC(emu *termvt.Emulator, p []byte, oscState *emuOSCSt
 	if emu == nil || len(p) == 0 {
 		return nil
 	}
-	clean := sanitizeEmulatorOSC(p, oscState)
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("ptyd: recovered VT emulator panic: %v\n%s", r, debug.Stack())
 			err = fmt.Errorf("vt emulator panic: %v", r)
 		}
 	}()
+	clean := emulatorSanitizeOSC(p, oscState)
 	_, err = emu.Write(clean)
 	return err
 }
@@ -666,7 +708,7 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 		x := 0
 		hasLeadingBorder := false
 		for x < w {
-			c := emu.CellAt(x, y)
+			c := emulatorCellAt(emu, x, y)
 			if c == nil || c.Width <= 0 {
 				x++
 				continue
@@ -682,11 +724,11 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 		}
 		hasPrompt := false
 		if x < w {
-			if c := emu.CellAt(x, y); c != nil && (c.Content == "❯" || c.Content == "›") {
+			if c := emulatorCellAt(emu, x, y); c != nil && (c.Content == "❯" || c.Content == "›") {
 				hasPrompt = true
 				x += max(c.Width, 1)
 				for x < w {
-					sc := emu.CellAt(x, y)
+					sc := emulatorCellAt(emu, x, y)
 					if sc == nil || sc.Width <= 0 {
 						x++
 						continue
@@ -702,7 +744,7 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 		endX := w
 		if hasLeadingBorder {
 			for endX > x {
-				c := emu.CellAt(endX-1, y)
+				c := emulatorCellAt(emu, endX-1, y)
 				if c == nil || c.Width <= 0 || isDimSpaceCell(c.Content) {
 					endX--
 					continue
@@ -718,7 +760,7 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 		firstCellReverse := false
 		remainingAllFaint := true
 		for ; x < endX; x++ {
-			c := emu.CellAt(x, y)
+			c := emulatorCellAt(emu, x, y)
 			if c == nil || c.Width <= 0 || isDimSpaceCell(c.Content) {
 				continue
 			}
@@ -744,16 +786,31 @@ func dimRowsOf(emu *termvt.Emulator, cols, rows int) []int {
 }
 
 func snapshotEmulator(emu *termvt.Emulator, cols, rows int) Screen {
-	pos := emu.CursorPosition()
+	sc, _ := snapshotEmulatorChecked(emu, cols, rows)
+	return sc
+}
+
+func snapshotEmulatorChecked(emu *termvt.Emulator, cols, rows int) (sc Screen, err error) {
+	if emu == nil {
+		return fallbackScreen(cols, rows), errScreenEmulatorUnavailable
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in snapshot: %v\n%s", r, debug.Stack())
+			sc = fallbackScreen(cols, rows)
+			err = fmt.Errorf("vt emulator snapshot panic: %v", r)
+		}
+	}()
+	pos := emulatorCursorPosition(emu)
 	return Screen{
 		Cols:         cols,
 		Rows:         rows,
-		Lines:        strings.Split(emu.String(), "\n"),
+		Lines:        strings.Split(emulatorString(emu), "\n"),
 		CursorX:      pos.X,
 		CursorY:      pos.Y,
-		CursorHidden: emu.CursorHidden(),
+		CursorHidden: emulatorCursorHidden(emu),
 		DimRows:      dimRowsOf(emu, cols, rows),
-	}
+	}, nil
 }
 
 func cloneScreen(sc Screen) Screen {
@@ -1196,9 +1253,34 @@ func (t *terminal) screen() (result Screen) {
 	var victims []*terminalScreen
 	var releaseSlot *screenEmuSlot
 	var scratchBuf *[]byte
+	var cols, rows int
+	var keys KeyboardState
 	st.mu.Lock()
 	stLocked := true
+	tLocked := false
+	unlockT := func() {
+		if tLocked {
+			t.mu.Unlock()
+			tLocked = false
+		}
+	}
 	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in terminal screen: %v\n%s", r, debug.Stack())
+			if stLocked {
+				st.discardEmuLocked()
+				screenCacheRemove(st)
+				if st.valid && (cols == 0 && rows == 0 || st.cols == cols && st.rows == rows) {
+					result = cloneScreen(st.screen)
+				} else {
+					result = fallbackScreen(cols, rows)
+				}
+			} else {
+				result = fallbackScreen(cols, rows)
+			}
+			result.Keyboard = keys
+		}
+		unlockT()
 		if stLocked {
 			st.mu.Unlock()
 		}
@@ -1208,16 +1290,17 @@ func (t *terminal) screen() (result Screen) {
 	}()
 
 	t.mu.Lock()
+	tLocked = true
 	// Input can change without an echo. Never cache it with the pixels.
-	keys := t.keyboardLocked()
+	keys = t.keyboardLocked()
 	defer func() { result.Keyboard = keys }()
 	start := t.replay.Start()
 	end := t.replay.End()
-	cols, rows := t.meta.Cols, t.meta.Rows
+	cols, rows = t.meta.Cols, t.meta.Rows
 	done := !t.meta.Alive && t.outputDone
 
 	if st.valid && st.end == end && st.cols == cols && st.rows == rows {
-		t.mu.Unlock()
+		unlockT()
 		if done {
 			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
@@ -1235,10 +1318,29 @@ func (t *terminal) screen() (result Screen) {
 	}
 
 	hasResizeSince := t.vt != nil && len(t.vt.sizes) > 0 && t.vt.sizes[len(t.vt.sizes)-1].Offset > st.end
-	if st.emu != nil && st.cols == cols && st.rows == rows && st.end >= start && st.end < end && !hasResizeSince && (!st.emu.IsAltScreen() || st.fedBytes < effectiveAltScreenIncrementalBytes()) {
+	incremental := false
+	if st.emu != nil && st.cols == cols && st.rows == rows && st.end >= start && st.end < end && !hasResizeSince {
+		alt, altErr := emulatorIsAltScreenChecked(st.emu)
+		if altErr != nil {
+			st.discardEmuLocked()
+			screenCacheRemove(st)
+			unlockT()
+			if st.valid && st.cols == cols && st.rows == rows {
+				out := cloneScreen(st.screen)
+				st.mu.Unlock()
+				stLocked = false
+				return out
+			}
+			st.mu.Unlock()
+			stLocked = false
+			return fallbackScreen(cols, rows)
+		}
+		incremental = !alt || st.fedBytes < effectiveAltScreenIncrementalBytes()
+	}
+	if incremental {
 		readStart, readLen := st.end, int(end-st.end)
 		t.replay.RLock()
-		t.mu.Unlock()
+		unlockT()
 		var delta []byte
 		if readLen >= screenScratchIncrementalMin {
 			scratchBuf, delta = readReplayScratchLocked(t.replay, readStart, readLen)
@@ -1264,7 +1366,7 @@ func (t *terminal) screen() (result Screen) {
 			// and drop the emulator so the next safe rebuild starts clean.
 			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
-			t.mu.Unlock()
+			unlockT()
 			if st.valid && st.cols == cols && st.rows == rows {
 				out := cloneScreen(st.screen)
 				st.mu.Unlock()
@@ -1284,7 +1386,7 @@ func (t *terminal) screen() (result Screen) {
 		prefix := cp.modes.Restore()
 		g0, sizes := t.vt.GeometryFrom(cp.off)
 		t.replay.RLock()
-		t.mu.Unlock()
+		unlockT()
 		var data []byte
 		if end > cp.off {
 			scratchBuf, data = readReplayScratchLocked(t.replay, cp.off, int(end-cp.off))
@@ -1321,10 +1423,15 @@ func (t *terminal) screen() (result Screen) {
 		curCols, curRows := max(initCols, 1), max(initRows, 1)
 		// Acquire replacement before releasing old st.emuSlot so st.emu != oldEmu.
 		slot := acquireScreenEmulator(curCols, curRows)
-		emu := slot.emu
+		var emu *termvt.Emulator
 		var writeErr error
-		if len(prefix) > 0 {
-			writeErr = slot.write(prefix)
+		if slot == nil || slot.emu == nil {
+			writeErr = errScreenEmulatorUnavailable
+		} else {
+			emu = slot.emu
+			if len(prefix) > 0 {
+				writeErr = slot.write(prefix)
+			}
 		}
 		dataEnd := cp.off + int64(len(data))
 		curOff := cp.off
@@ -1340,7 +1447,10 @@ func (t *terminal) screen() (result Screen) {
 			if writeErr == nil && sz.Cols > 0 && sz.Rows > 0 {
 				nc, nr := max(sz.Cols, 1), max(sz.Rows, 1)
 				if nc != curCols || nr != curRows {
-					slot.resize(nc, nr)
+					if err := slot.resize(nc, nr); err != nil {
+						writeErr = err
+						break
+					}
 					curCols, curRows = nc, nr
 				}
 			}
@@ -1351,7 +1461,9 @@ func (t *terminal) screen() (result Screen) {
 		if writeErr == nil {
 			targetCols, targetRows := max(cols, 1), max(rows, 1)
 			if curCols != targetCols || curRows != targetRows {
-				slot.resize(targetCols, targetRows)
+				if err := slot.resize(targetCols, targetRows); err != nil {
+					writeErr = err
+				}
 			}
 		}
 		if writeErr != nil {
@@ -1368,7 +1480,7 @@ func (t *terminal) screen() (result Screen) {
 		st.fedBytes = int64(len(prefix) + len(data))
 	} else {
 		t.replay.RLock()
-		t.mu.Unlock()
+		unlockT()
 		var full []byte
 		scratchBuf, full = readReplayScratchLocked(t.replay, t.replay.startLocked(), t.replay.bufferedLenLocked())
 		t.replay.RUnlock()
@@ -1378,7 +1490,13 @@ func (t *terminal) screen() (result Screen) {
 		}
 		// Acquire replacement before releasing old st.emuSlot so st.emu != oldEmu.
 		slot := acquireScreenEmulator(cols, rows)
-		if err := slot.write(full); err != nil {
+		var writeErr error
+		if slot == nil || slot.emu == nil {
+			writeErr = errScreenEmulatorUnavailable
+		} else {
+			writeErr = slot.write(full)
+		}
+		if writeErr != nil {
 			releaseSlot = st.detachEmuLocked()
 			screenCacheRemove(st)
 			if st.valid && st.cols == cols && st.rows == rows {
@@ -1392,7 +1510,21 @@ func (t *terminal) screen() (result Screen) {
 		st.fedBytes = int64(len(full))
 	}
 
-	sc := snapshotEmulator(st.emu, cols, rows)
+	sc, snapErr := snapshotEmulatorChecked(st.emu, cols, rows)
+	if snapErr != nil {
+		st.discardEmuLocked()
+		screenCacheRemove(st)
+		unlockT()
+		if st.valid && st.cols == cols && st.rows == rows {
+			out := cloneScreen(st.screen)
+			st.mu.Unlock()
+			stLocked = false
+			return out
+		}
+		st.mu.Unlock()
+		stLocked = false
+		return fallbackScreen(cols, rows)
+	}
 	st.valid = true
 	st.end = end
 	st.cols = cols
@@ -1414,17 +1546,42 @@ func (t *terminal) screen() (result Screen) {
 	return out
 }
 
+func emulatorIsAltScreenChecked(emu *termvt.Emulator) (alt bool, err error) {
+	if emu == nil {
+		return false, errScreenEmulatorUnavailable
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in IsAltScreen: %v\n%s", r, debug.Stack())
+			err = fmt.Errorf("vt emulator alt-screen panic: %v", r)
+		}
+	}()
+	return emulatorIsAltScreen(emu), nil
+}
+
 // RenderScreen replays terminal output into a cols×rows emulator and returns
 // what it shows at the end.
-func RenderScreen(out []byte, cols, rows int) Screen {
+func RenderScreen(out []byte, cols, rows int) (sc Screen) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ptyd: recovered VT emulator panic in RenderScreen: %v\n%s", r, debug.Stack())
+			sc = fallbackScreen(cols, rows)
+		}
+	}()
 	if cut, _ := fastForwardScrollingTail(out, defaultModes, max(rows, 1), 0); cut > 0 {
 		out = out[cut:]
 	}
 	slot := acquireScreenEmulator(cols, rows)
+	if slot == nil || slot.emu == nil {
+		return fallbackScreen(cols, rows)
+	}
 	if err := slot.write(out); err != nil {
 		return fallbackScreen(cols, rows)
 	}
-	sc := snapshotEmulator(slot.emu, cols, rows)
+	got, err := snapshotEmulatorChecked(slot.emu, cols, rows)
+	if err != nil {
+		return fallbackScreen(cols, rows)
+	}
 	releaseScreenEmulatorSlot(slot)
-	return sc
+	return got
 }

@@ -1615,7 +1615,7 @@ func TestControlGateBrowserWorkspaceIsolation(t *testing.T) {
 		// Own-workspace upload passes CallerWorkspace + BrowserUpload (fails only
 		// later at tab lookup since no tab is open).
 		ws2UploadArgs, _ := json.Marshal(map[string]any{"paths": []string{okWS2}})
-		if err := callBrowser(browser.Params{Op: "upload", WS: ws2, Args: ws2UploadArgs}); err == nil || !strings.Contains(err.Error(), "找不到本 workspace 的标签") {
+		if err := callBrowser(browser.Params{Op: "upload", WS: ws2, Args: ws2UploadArgs}); err == nil || !strings.Contains(err.Error(), "不存在或已关闭") {
 			t.Fatalf("%s upload(ws2, okWS2): got %v, want tab_not_found after upload validation passed", label, err)
 		}
 		// Cross-workspace screenshot --save into ws1 must fail both with explicit
@@ -3885,7 +3885,7 @@ func TestControlGateBrowserExternalHostedPeerIsolation(t *testing.T) {
 	if !strings.Contains(errAt(4), "只能上传工作区") {
 		t.Fatalf("omitted-ws upload(secretWSB): got %+v, want forbidden upload path", replies[4])
 	}
-	if !strings.Contains(errAt(5), "找不到本 workspace 的标签") {
+	if !strings.Contains(errAt(5), "不存在或已关闭") {
 		t.Fatalf("own-ws upload(okWSA): got %+v, want tab_not_found after validation passed", replies[5])
 	}
 	if !strings.Contains(errAt(6), "不一致") {

@@ -23,6 +23,43 @@ var openTaskCleanupScope = func(ctx context.Context, unit string) (taskCleanupSc
 	return scope, err
 }
 
+// taskScopeUnitExists reports whether unit was already loaded before this
+// attempt started its own scope. Tests replace it to model a preset unit.
+var taskScopeUnitExists = func(ctx context.Context, unit string) (bool, error) {
+	return userscope.UnitExists(ctx, unit)
+}
+
+// A short-lived child can outlive the CLI by a few milliseconds while it
+// exits. Poll before treating a populated scope as residue, and bound the
+// exclusive reaping window after TERM and after KILL+stop.
+var (
+	taskScopeGraceWait = 300 * time.Millisecond
+	taskScopeGracePoll = 30 * time.Millisecond
+	taskScopeReapWait  = 2 * time.Second
+	taskScopeReapPoll  = 30 * time.Millisecond
+)
+
+type taskCleanupScopeIdentity interface {
+	InvocationID() string
+}
+
+type taskCleanupScopeUnit interface {
+	Unit() string
+}
+
+type taskCleanupSignaler interface {
+	Signal(context.Context, syscall.Signal) error
+}
+
+type taskCleanupStopper interface {
+	Stop(context.Context) error
+}
+
+// taskCleanupLiveVerifier re-reads the live unit identity before signalling.
+type taskCleanupLiveVerifier interface {
+	LivePresent(context.Context) (bool, error)
+}
+
 var taskCleanupGroupAlive = func(pid int) bool {
 	return pid > 0 && !errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
 }
@@ -117,10 +154,234 @@ func waitTaskCleanup(done <-chan error) error {
 	}
 }
 
-// checkScopeEmpty observes residual processes without signalling them. A
-// detached service may serve other tasks even while it remains in this scope.
-// Until its owner provides independent service supervision, scope membership
-// cannot authorize termination. Read failures never widen the signal target.
+// taskScopePreexists is true when the target scope unit may already belong to
+// something else. An unreadable manager is treated as pre-existing so this
+// attempt never claims exclusive ownership of a unit it cannot prove it made.
+func taskScopePreexists(unit string) bool {
+	if runtime.GOOS != "linux" || unit == "" {
+		return false
+	}
+	exists, err := taskScopeUnitExists(context.Background(), unit)
+	if err != nil {
+		return true
+	}
+	return exists
+}
+
+// systemd-run --scope can register its transient unit a few milliseconds after
+// the parent process returns from Start, so reading the new scope identity is
+// retried briefly before giving up on ownership.
+var (
+	taskScopeInvocationRetryDelay  = 20 * time.Millisecond
+	taskScopeInvocationRetryWindow = 150 * time.Millisecond
+)
+
+var taskScopePIDUnit = userscope.UnitOf
+
+// taskScopeCreatedInvocation reads the invocation identity of a scope this
+// attempt just created. Open returning nil or a transient error while systemd
+// is still activating/assigning ControlGroup is retried at 20ms intervals up to
+// 150ms. Empty still means ownership cannot be proven and the scope is observed
+// read-only.
+func taskScopeCreatedInvocation(unit string) string {
+	return taskScopeCreatedInvocationForPID(unit, 0)
+}
+
+func taskScopeCreatedInvocationForPID(unit string, pid int) string {
+	deadline := time.Now().Add(taskScopeInvocationRetryWindow)
+	for {
+		scope, err := openTaskCleanupScope(context.Background(), unit)
+		if err == nil && scope != nil {
+			ident, ok := scope.(taskCleanupScopeIdentity)
+			if !ok {
+				return ""
+			}
+			if named, ok := scope.(taskCleanupScopeUnit); ok && named.Unit() != unit {
+				return ""
+			}
+			if invocation := ident.InvocationID(); invocation != "" {
+				pidJoined := true
+				if pid > 0 {
+					if gotUnit, hasUnit := taskScopePIDUnit(pid); hasUnit && gotUnit != unit {
+						pidJoined = false
+					}
+				}
+				if pidJoined {
+					return invocation
+				}
+			}
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			return ""
+		}
+		wait := taskScopeInvocationRetryDelay
+		if remaining := deadline.Sub(now); remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		<-timer.C
+	}
+}
+
+// taskScopeCreatedOwnership returns exclusive ownership only for a started,
+// non-preexisting scope created by this attempt. A failed Start never claims
+// ownership even if the unit name was created externally in the meantime.
+func taskScopeCreatedOwnership(unit, scopeErr string, preexisting, started bool) (bool, string) {
+	return taskScopeCreatedOwnershipPID(unit, scopeErr, preexisting, started, 0)
+}
+
+func taskScopeCreatedOwnershipPID(unit, scopeErr string, preexisting, started bool, pid int) (bool, string) {
+	if !started || unit == "" || scopeErr != "" || preexisting {
+		return false, ""
+	}
+	if invocation := taskScopeCreatedInvocationForPID(unit, pid); invocation != "" {
+		return true, invocation
+	}
+	return false, ""
+}
+
+func waitTaskScopeEmpty(ctx context.Context, scope taskCleanupScope, wait, poll time.Duration) (bool, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		alive, err := scope.Populated()
+		if err != nil {
+			return false, err
+		}
+		if !alive {
+			return true, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, nil
+		}
+		delay := poll
+		if remaining < delay {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *taskCleanup) scopeExclusive(t TaskMeta, unit string) bool {
+	if !t.ScopeOwned || t.ScopeInvocationID == "" {
+		return false
+	}
+	ident, ok := c.scope.(taskCleanupScopeIdentity)
+	if !ok {
+		return false
+	}
+	current := ident.InvocationID()
+	if current == "" || current != t.ScopeInvocationID {
+		return false
+	}
+	if named, ok := c.scope.(taskCleanupScopeUnit); ok && named.Unit() != unit {
+		return false
+	}
+	return true
+}
+
+// taskScopeLivePresent re-reads the live identity. False means the original
+// scope vanished or its unit name now belongs to another invocation, which is
+// equivalent to the original scope being gone. Errors keep the check closed.
+func taskScopeLivePresent(ctx context.Context, scope taskCleanupScope, t TaskMeta, unit string) (bool, error) {
+	if named, ok := scope.(taskCleanupScopeUnit); ok && named.Unit() != unit {
+		return false, nil
+	}
+	if verifier, ok := scope.(taskCleanupLiveVerifier); ok {
+		return verifier.LivePresent(ctx)
+	}
+	ident, ok := scope.(taskCleanupScopeIdentity)
+	if !ok {
+		return false, nil
+	}
+	current := ident.InvocationID()
+	if current == "" || current != t.ScopeInvocationID {
+		return false, nil
+	}
+	return true, nil
+}
+
+// reapTaskScope terminates the members of an exclusively created scope:
+// TERM, up to taskScopeReapWait, then KILL plus a manager stop, then another
+// bounded wait. The live invocation identity is re-checked before TERM, KILL
+// and stop so a recreated same-name unit is never signalled.
+func reapTaskScope(ctx context.Context, scope taskCleanupScope, t TaskMeta, unit string) error {
+	signaler, ok := scope.(taskCleanupSignaler)
+	if !ok {
+		return fmt.Errorf("task scope %s ownership verified but signalling is unavailable", unit)
+	}
+	present, err := taskScopeLivePresent(ctx, scope, t, unit)
+	if err != nil || !present {
+		return err
+	}
+	termErr := signaler.Signal(ctx, syscall.SIGTERM)
+	empty, waitErr := waitTaskScopeEmpty(ctx, scope, taskScopeReapWait, taskScopeReapPoll)
+	if waitErr != nil {
+		return errors.Join(termErr, waitErr)
+	}
+	if empty {
+		return nil
+	}
+	present, err = taskScopeLivePresent(ctx, scope, t, unit)
+	if err != nil {
+		return errors.Join(termErr, err)
+	}
+	if !present {
+		return nil
+	}
+	killErr := signaler.Signal(ctx, syscall.SIGKILL)
+	var stopErr error
+	if stopper, ok := scope.(taskCleanupStopper); ok {
+		present, err = taskScopeLivePresent(ctx, scope, t, unit)
+		if err != nil {
+			stopErr = err
+		} else if !present {
+			return nil
+		} else {
+			stopErr = stopper.Stop(ctx)
+		}
+	}
+	empty, waitErr = waitTaskScopeEmpty(ctx, scope, taskScopeReapWait, taskScopeReapPoll)
+	if waitErr != nil {
+		return errors.Join(termErr, killErr, stopErr, waitErr)
+	}
+	if !empty {
+		present, err = taskScopeLivePresent(ctx, scope, t, unit)
+		if err == nil && !present {
+			return nil
+		}
+		return errors.Join(termErr, killErr, stopErr, err, fmt.Errorf("task scope %s still has processes after SIGKILL and stop", unit))
+	}
+	return nil
+}
+
+// taskHasTerminalReport reports whether the worker finished normally with a
+// valid terminal report/question. Residual scope cleanup must not overwrite
+// such a result with task_cleanup_failed.
+func taskHasTerminalReport(t TaskMeta) bool {
+	if t.Status != TaskDone || t.StopRequested {
+		return false
+	}
+	switch taskOutcome(t) {
+	case OutcomeReportedDone, OutcomePartial, OutcomeBlocked:
+		return true
+	}
+	return false
+}
+
+// checkScopeEmpty observes residual processes without signalling them unless
+// this attempt created the scope exclusively and its recorded invocation
+// identity still matches. A detached service may serve other tasks even while
+// it remains in this scope. Until its owner provides independent service
+// supervision, unverified scope membership cannot authorize termination.
+// Read failures never widen the signal target.
 func (c *taskCleanup) checkScopeEmpty(ctx context.Context, t TaskMeta) error {
 	unit, err := taskWorkerScope(t)
 	if err != nil || unit == "" {
@@ -136,8 +397,42 @@ func (c *taskCleanup) checkScopeEmpty(ctx context.Context, t TaskMeta) error {
 	if err != nil {
 		return err
 	}
-	if alive {
+	if !alive {
+		return nil
+	}
+	empty, err := waitTaskScopeEmpty(ctx, c.scope, taskScopeGraceWait, taskScopeGracePoll)
+	if err != nil {
+		return err
+	}
+	if empty {
+		return nil
+	}
+	if !c.scopeExclusive(t, unit) {
 		return fmt.Errorf("task scope %s still has processes; exclusive ownership is unknown, left untouched", unit)
+	}
+	present, err := taskScopeLivePresent(ctx, c.scope, t, unit)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	if err := reapTaskScope(ctx, c.scope, t, unit); err != nil {
+		return err
+	}
+	present, err = taskScopeLivePresent(ctx, c.scope, t, unit)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	alive, err = c.scope.Populated()
+	if err != nil {
+		return err
+	}
+	if alive {
+		return fmt.Errorf("task scope %s still has processes after exclusive cleanup", unit)
 	}
 	return nil
 }

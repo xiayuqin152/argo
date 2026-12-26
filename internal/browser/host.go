@@ -5,12 +5,15 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,6 +43,9 @@ type pendingCall struct {
 	caller     Caller
 	cancel     context.CancelCauseFunc
 	agentWrite bool
+	// phase tracks how far the command got on the wire (timeoutPhase* values)
+	// so a deadline diagnostic reports the state at the moment the caller leaves.
+	phase *atomic.Int32
 }
 
 func (h *Hub) checkCallPageLocked(p *pendingCall) error {
@@ -51,7 +57,7 @@ func (h *Hub) checkCallPageLocked(p *pendingCall) error {
 		return err
 	}
 	if p.agentWrite && (t.Takeover || h.asks[p.tab]) {
-		return faultFor("takeover", ErrTakeover)
+		return faultFor("takeover", takeoverMessage(p.tab, p.op))
 	}
 	return nil
 }
@@ -1255,6 +1261,59 @@ func (h *Hub) handleReply(hs *host, m hostMessage) {
 	h.mu.Unlock()
 }
 
+const (
+	timeoutPhaseQueued  int32 = iota // waiting for the outbound queue
+	timeoutPhaseSending              // acquired the queue, writing to the WebSocket
+	timeoutPhaseSent                 // written; waiting for the Mac's reply
+)
+
+func timeoutPhaseName(phase int32) string {
+	switch phase {
+	case timeoutPhaseSending:
+		return "正在发往 Mac"
+	case timeoutPhaseSent:
+		return "已发往 Mac 等待页面或脚本响应"
+	default:
+		return "排队未发出"
+	}
+}
+
+// timeoutHint returns the valid CLI timeout advice for op, or a generic next
+// step when the operation does not accept --timeout at all.
+func timeoutHint(op string) string {
+	switch {
+	case op == "ask-user":
+		return "可传 --timeout <秒>（1..3600）调大等待时间，请勿原样盲目重试"
+	case op == "open" || navigates(op):
+		return "若页面加载较慢，可传 --timeout <毫秒>（最高 585000）调大，请勿原样盲目重试"
+	case slices.Contains(ops[op].keys, "timeout"):
+		return "若页面加载或异步脚本耗时较长，可传 --timeout <毫秒>（最高 600000）调大，请勿原样盲目重试"
+	default:
+		return "请检查本地客户端页面状态，请勿原样盲目重试"
+	}
+}
+
+// timeoutDiagnostic explains a browser command that ran out of budget: what
+// was attempted, which tab, how long it waited and whether the command ever
+// reached the Mac. The "浏览器命令超时" prefix stays for existing callers.
+func timeoutDiagnostic(op, tab string, budget time.Duration, phase int32) string {
+	if tab == "" {
+		tab = "当前"
+	}
+	return fmt.Sprintf("浏览器命令超时：操作 %s（标签 %s，预算 %gs，阶段：%s）；%s", op, tab, budget.Seconds(), timeoutPhaseName(phase), timeoutHint(op))
+}
+
+// takeBufferedReply returns a Mac reply that already arrived when the caller's
+// deadline fired, so a concrete error wins over the generic timeout.
+func takeBufferedReply(p *pendingCall) (hostReply, bool) {
+	select {
+	case rep := <-p.ch:
+		return rep, true
+	default:
+		return hostReply{}, false
+	}
+}
+
 func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, op string, args map[string]any, timeout time.Duration, rev uint64, tabMeta *Tab) (hostResult, int64, error) {
 	if ctx.Err() != nil {
 		return hostResult{}, 0, fault(409, "cancelled", "浏览器命令已取消")
@@ -1262,7 +1321,12 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, op s
 	// One deadline covers both outbound queues, the write and the reply.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	timer := time.AfterFunc(timeout, func() { cancel(faultFor("timeout", "浏览器命令超时")) })
+	var phase atomic.Int32
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		cancel(faultFor("timeout", "浏览器命令超时"))
+	})
 	defer timer.Stop()
 	h.mu.Lock()
 	if h.host != hs || h.closed {
@@ -1283,7 +1347,7 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, op s
 	if op == "reload" && args["hard"] == true {
 		c.auditAction = "hard_reload"
 	}
-	p := &pendingCall{id: id, epoch: hs.epoch, tab: tab, op: op, token: token, ch: make(chan hostReply, 1), caller: c, cancel: cancel}
+	p := &pendingCall{id: id, epoch: hs.epoch, tab: tab, op: op, token: token, ch: make(chan hostReply, 1), caller: c, cancel: cancel, phase: &phase}
 	// ask-user itself reserves the page for the user.
 	p.agentWrite = !c.User && op != "ask-user" && !commandReadOnly(op, args)
 	if err := h.checkCallPageLocked(p); err != nil {
@@ -1310,18 +1374,36 @@ func (h *Hub) callHost(ctx context.Context, c Caller, hs *host, token, tab, op s
 			cancel(err)
 		}
 	}()
+	// A concrete Mac reply (page error, script exception, ...) beats a generic
+	// timeout when the deadline and the reply become ready together, while a
+	// non-timeout cancellation (user takeover, revoke, caller cancel) wins.
+	useReply := func(rep hostReply) (hostResult, int64, error, bool) {
+		if ctx.Err() != nil && !(timedOut.Load() && faultCode(context.Cause(ctx)) == "timeout") {
+			return hostResult{}, id, nil, false
+		}
+		if !rep.OK {
+			return hostResult{}, id, hostError(rep), true
+		}
+		return rep.result, id, nil, true
+	}
 	select {
 	case rep := <-p.ch:
-		if ctx.Err() == nil {
-			if !rep.OK {
-				return hostResult{}, id, hostError(rep)
-			}
-			return rep.result, id, nil
+		if res, cid, rerr, ok := useReply(rep); ok {
+			return res, cid, rerr
 		}
 	case <-ctx.Done():
+		if rep, ok := takeBufferedReply(p); ok {
+			if res, cid, rerr, ok := useReply(rep); ok {
+				return res, cid, rerr
+			}
+		}
 	}
 	err := context.Cause(ctx)
-	if _, ok := err.(*Fault); !ok {
+	if timedOut.Load() && faultCode(err) == "timeout" {
+		// Read the latest phase here instead of freezing it when the timer
+		// fired: the command may have reached the wire during the race.
+		err = faultFor("timeout", timeoutDiagnostic(op, tab, timeout, phase.Load()))
+	} else if _, ok := err.(*Fault); !ok {
 		err = faultFor("cancelled", "浏览器命令已取消")
 	}
 	h.cancelPending(hs, p, sent, err)
@@ -1352,13 +1434,22 @@ func (h *Hub) sendCommand(ctx context.Context, hs *host, p *pendingCall, grantSe
 		catalogMsg = map[string]any{"type": "catalog", "epoch": hs.epoch, "revision": latest, "catalog": h.catalogLocked()}
 	}
 	h.mu.Unlock()
+	if p.phase != nil {
+		p.phase.Store(timeoutPhaseSending)
+	}
 	if catalogMsg != nil {
 		if err := hs.send(ctx, catalogMsg); err != nil {
 			return err
 		}
 		hs.sentRevision = latest
 	}
-	return hs.send(ctx, msg)
+	if err := hs.send(ctx, msg); err != nil {
+		return err
+	}
+	if p.phase != nil {
+		p.phase.Store(timeoutPhaseSent)
+	}
+	return nil
 }
 
 func (h *Hub) rollbackOpen(hs *host, id int64, tab, reason string) {

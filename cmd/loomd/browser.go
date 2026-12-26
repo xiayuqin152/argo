@@ -51,7 +51,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                停在 about:blank、HTTP 4xx/5xx、被重定向到登录页），最终 URL 与是否重定向；
                                timeout/failed 时不要按“已到达”继续操作
                                reload --hard 忽略缓存刷新，会重置页面内未保存的状态；操作会记入时间线
-  snapshot [-i|--interactive] [--diff] [--viewport] [--max <行数>] [--root @eN]
+  snapshot [-i|--interactive] [--diff] [--viewport] [--max <行数>] [--root @eN] [--timeout <ms>]
                                可访问性快照，元素带 [ref=eN]；--diff 只返回相对上次快照的变化（省 token；页面大半被换掉、diff 比重读还长时，
                                改为按上次的读法重读：上次是 -i 就只列可交互元素，开头会说明），
                                --viewport 只保留视口附近的元素，--max 截断行数，--root 只看某个元素的子树；
@@ -61,18 +61,21 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                iframe（含跨源、多层）的内容缩进在 iframe 行下，行尾 [frame f2 <地址>]；
                                其中元素的 ref 带 frame 名（@f2e15），所有命令都能直接用
   find --role <角色> [--name <名称>] | --text <文本> | --label <标签> | --placeholder <文本> | --testid <id>
-       [--exact] [--limit N] [--root @eN] [--frame fN] [--scroll [--scroll-steps N]]
+       [--exact] [--limit N] [--root @eN] [--frame fN] [--scroll [--scroll-steps N]] [--timeout <ms>]
                                按 Playwright getByRole/getByText/getByLabel/getByPlaceholder 语义找元素并返回 ref；
                                默认不区分大小写的子串匹配，--exact 精确匹配；find button 提交 等同 --role button --name 提交；
                                数值控件会附页面声明的 ARIA value/min/max；默认搜所有 frame，--frame f2 只搜该 iframe；--scroll 沿滚动容器找虚拟列表中的元素，
                                默认最多滚动 80 次（--scroll-steps 1..200），输出范围；会滚动页面，用户接管时禁用
   click <@eN|x,y>   hover <@eN|x,y>   fill <@eN> <文本>   select <@eN> <值>
-  type <文本>   press [@eN] <键，如 Enter、Control+A>   scroll [@eN] <dx> <dy>
+  type <文本> [--timeout <ms>]   press [@eN] <键，如 Enter、Control+A>   scroll [@eN] <dx> <dy> [--timeout <ms>]
   drag <@eA> <@eB> | drag <@eA> --to <@eB> [--offset x,y] | drag <@eA> --by <dx,dy>
                                拖放：拖到 @eB 中心、@eB 左上角偏移 x,y 处，或从起点移动 dx,dy（页面像素）；
                                指针/鼠标类拖拽库和滑块用真实鼠标事件，draggable 元素的 HTML5 拖放用脚本事件（结果会说明）
                                click/hover/fill/select/press/drag 按 ref 操作前自动滚动到可见，并等元素可见、可用、
                                位置稳定且没被遮挡（--timeout <ms>，默认 5000；0 只检查一次），超时报告具体原因；
+                               snapshot/find/type/scroll/screenshot/pdf/upload/eval 也接受 --timeout <ms>（1..600000），
+                               调大内部等待或脚本预算；命令总预算取默认值与 timeout+15 秒的较大者并封顶 600000 毫秒。
+                               超时报错会写明操作、标签、预算和阶段（排队未发出 / 已发往 Mac 等待页面或脚本响应），不要原样盲目重试
                                iframe 里的元素同样检查父页面的遮挡；iframe 重新加载后旧 ref 会报错，需重新 snapshot
                                ref 失效（节点被替换）：click/hover 在具名语义祖先或显式 --root 的唯一局部范围内重定位一次；
                                没有作用域、签发时整页唯一的 role+name 控件在整页仍唯一时按 role/name 重定位，
@@ -88,7 +91,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
   wait <ms> | wait --text <文本> | wait --load   [--timeout <ms>]
   screenshot [--full | --ref @eN | --selector <css> | --clip x,y,w,h] [--annotate]
              [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>]
-             [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] <png 路径>
+             [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] [--timeout <ms>] <png 路径>
                                默认截当前可见区域；--ref/--selector 只截该元素（--padding 外扩），
                                --clip 截页面坐标区域（CSS 像素），--full 原生整页捕获（自动识别 SPA 内部滚动容器，
                                可用 --scroll-selector 指定容器；上限 4000 万像素）；
@@ -97,7 +100,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                （宽屏/隐藏模式不能与 --annotate 或 --ref 联用，局部截图用 --selector）；
                                --dpr 2 出 Retina 清晰图（默认跟随本地 viewport）；--wait-idle 先等网络空闲和字体加载；
                                --copy 同时放进 Mac 剪贴板（需打开 Mac 能力的剪贴板开关）。上限 8 MiB
-  pdf [--paper A4|Letter] [--landscape] <pdf 路径>   整页 PDF（上限 8 MiB）
+  pdf [--paper A4|Letter] [--landscape] [--timeout <ms>] <pdf 路径>   整页 PDF（上限 8 MiB）
   console [--errors] [--since <序号>] [--limit N]
                                授权期间记录的 console 输出与未捕获异常（每个标签最多 500 条，最新在后）
   network [--failed] [--filter <子串>] [--since <序号>] [--limit N]
@@ -108,7 +111,8 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
   dialog [accept [--text <文本>] | dismiss]
                                Agent 控制的标签里，网页的 alert/confirm/prompt 不弹窗而是等待 Agent 处理；
                                不带参数查看待处理的对话框，accept/dismiss 回答（--text 回答 prompt）
-  upload [@eN] <文件>…         把远程文件（workspace、Agent 启动目录或 Agent 下载目录内，单个 ≤50 MiB，合计 ≤100 MiB，
+  upload [@eN] <文件>… [--timeout <ms>]
+                               把远程文件（workspace、Agent 启动目录或 Agent 下载目录内，单个 ≤50 MiB，合计 ≤100 MiB，
                                最多 10 个）传到 Mac 并交给网页的文件选择框：@eN 指向 <input type=file> 或会打开它的按钮；
                                页面已打开文件选择框时可省略 @eN
   downloads [--wait <秒>] [--since <序号>]
@@ -124,7 +128,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
                                --point：用户要操作的控件（snapshot/find 的 ref）：等待期间 Mac 里这个标签持续描边并跟着控件走，
                                请求结束（完成、无法完成、超时、取消、撤销授权）或页面跳转后消失；控件取不到框时不描边，返回里说明；
                                用户要去哪里点、改，就用 --point 指出，不要只用文字描述位置
-  eval <js>   text   close [tN]
+  eval <js> [--timeout <ms>]   text   close [tN]
   batch [--bail] "<命令>" …     依次执行多条命令（不给命令时从标准输入每行读一条）；默认某条失败后其余照常执行，
                                后面的步骤依赖前面时加 --bail：失败即停止并报告未执行的条数（有依赖的 fill → click 序列应加）
   replay <demo.json|demo:<id|名称>> [--from N] [--to N] [--var name=value]… [--dry-run]
@@ -132,7 +136,7 @@ const browserHelp = `argo browser — 操作本地 Argo 客户端里的浏览器
   mcp [--print-config]         通过 stdio 提供 browser_snapshot、browser_click 等 MCP 工具。
                                开启自动注册后，Argo 启动 Claude/Codex 时按会话注册。
                                启动服务时可在 mcp 前传 --workspace id 和 --grant-wait 秒。--print-config 只打印默认注册参数。
-ref 可写 @e12、e12、ref=e12，iframe 里的写 @f2e15。本地客户端未连接、用户拒绝或等待授权超时、授权已被撤销时退出码 3，绝不回退到 server 浏览器；用户接管标签时写命令失败（只读命令仍可用）。`
+ref 可写 @e12、e12、ref=e12，iframe 里的写 @f2e15。本地客户端未连接、用户拒绝或等待授权超时、授权已被撤销时退出码 3，绝不回退到 server 浏览器；用户接管标签时写命令失败（只读命令仍可用）。接管拒绝会写明标签和被拒操作，并提示仍可用的只读命令（tabs/snapshot/text/console/network）：请勿重复重试写操作，可等用户点「交还 Agent」或用 open --new 新开独立标签。`
 
 // browserStep is one parsed command; shot/pdf is where its file goes.
 type browserStep struct {
@@ -488,6 +492,12 @@ func stripReplayCommonFlags(words []string) (filtered []string, asJSON bool, hel
 // actionOps wait for their ref to become actionable (--timeout).
 var actionOps = map[string]bool{"click": true, "hover": true, "fill": true, "select": true, "press": true, "drag": true}
 
+// timeoutOps accept --timeout <ms> (1..600000) as their own wait/script budget.
+var timeoutOps = map[string]bool{
+	"eval": true, "snapshot": true, "find": true, "type": true,
+	"scroll": true, "screenshot": true, "pdf": true, "upload": true,
+}
+
 var navigationOps = map[string]bool{"open": true, "goto": true, "back": true, "forward": true, "reload": true}
 
 // feedbackOps report the page after the action and take --snapshot/--diff.
@@ -809,6 +819,16 @@ func parseBrowserStep(words []string) (browserStep, error) {
 				return st, usageErr("--timeout 应为毫秒数：%q", v)
 			}
 			args["timeout"] = ms
+		case timeoutOps[op] && w == "--timeout":
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			ms, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || ms < 1 || ms > browser.MaxTimeout.Milliseconds() {
+				return st, usageErr("--timeout 应为 1..%d 整数毫秒：%q", browser.MaxTimeout.Milliseconds(), v)
+			}
+			args["timeout"] = ms
 		default:
 			pos = append(pos, w)
 		}
@@ -828,7 +848,7 @@ func parseBrowserStep(words []string) (browserStep, error) {
 		hasKind := args["role"] != nil || args["text"] != nil || args["label"] != nil || args["placeholder"] != nil || args["testId"] != nil
 		switch {
 		case len(pos) > 2 || len(pos) > 0 && hasKind:
-			err = usageErr("用法：argo browser find --role <角色> [--name <名称>] | --text <文本> | --label <标签> | --placeholder <文本> | --testid <id> [--exact] [--limit N] [--root @eN] [--frame fN] [--scroll [--scroll-steps N]]")
+			err = usageErr("用法：argo browser find --role <角色> [--name <名称>] | --text <文本> | --label <标签> | --placeholder <文本> | --testid <id> [--exact] [--limit N] [--root @eN] [--frame fN] [--scroll [--scroll-steps N]] [--timeout <ms>]")
 		case len(pos) > 0:
 			args["role"] = pos[0]
 			if len(pos) == 2 {
@@ -883,7 +903,7 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			args["ref"], pos = pos[0], pos[1:]
 		}
 		if len(pos) == 0 {
-			err = usageErr("用法：argo browser upload [@eN] <文件>…")
+			err = usageErr("用法：argo browser upload [@eN] <文件>… [--timeout <ms>]")
 			break
 		}
 		paths := make([]string, 0, len(pos))
@@ -936,11 +956,11 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			err = usageErr("用法：argo browser wait <ms> | --text <文本> | --load")
 		}
 	case "screenshot":
-		if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>] [--annotate] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] <png 路径>"); err == nil {
+		if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>] [--annotate] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] [--timeout <ms>] <png 路径>"); err == nil {
 			st.shot, err = filepath.Abs(pos[0])
 		}
 	case "pdf":
-		if err = need(1, "[--paper A4|Letter] [--landscape] <pdf 路径>"); err == nil {
+		if err = need(1, "[--paper A4|Letter] [--landscape] [--timeout <ms>] <pdf 路径>"); err == nil {
 			st.pdf, err = filepath.Abs(pos[0])
 		}
 	case "eval":

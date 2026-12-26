@@ -210,12 +210,34 @@ final class BrowserProtocolTests: XCTestCase {
     }
 
     func testArgKeysCoverEveryHostOpAndEvalUsesScript() {
-        XCTAssertEqual(BrowserRequest.argKeys["eval"], ["script"])
-        for key in ["copy", "waitIdle", "clip", "dpr", "padding", "selector", "ref", "width", "height", "hideSelectors", "scrollSelector"] {
+        XCTAssertEqual(BrowserRequest.argKeys["eval"], ["script", "timeout"])
+        for key in ["copy", "waitIdle", "clip", "dpr", "padding", "selector", "ref", "width", "height", "hideSelectors", "scrollSelector", "timeout"] {
             XCTAssertTrue(BrowserRequest.argKeys["screenshot"]?.contains(key) == true, key)
         }
-        XCTAssertEqual(BrowserRequest.argKeys["pdf"], ["paper", "landscape"])
+        XCTAssertEqual(BrowserRequest.argKeys["pdf"], ["paper", "landscape", "timeout"])
         XCTAssertTrue(Set(BrowserRequest.argKeys.keys).isSubset(of: BrowserRequest.ops))
+    }
+
+    func testLongHeavyOpsAcceptTimeoutBudget() {
+        for op in ["snapshot", "eval", "find", "type", "scroll", "screenshot", "pdf", "upload"] {
+            XCTAssertTrue(BrowserRequest.argKeys[op]?.contains("timeout") == true, op)
+        }
+    }
+
+    func testCallBudgetLiftsFifteenSecondCapForExplicitTimeoutOrGenerousDeadline() {
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: nil, remainingSeconds: nil), 15)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 60_000, remainingSeconds: nil), 60)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 60_000, remainingSeconds: 75), 75)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 60_000, remainingSeconds: 120), 120)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 600_000, remainingSeconds: 600), 600)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 900_000, remainingSeconds: 600), 600)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 900_000, remainingSeconds: nil), 600)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: nil, remainingSeconds: 30), 30)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: nil, remainingSeconds: 10), 10)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: 60_000, remainingSeconds: 4), 4)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: nil, remainingSeconds: 0), 0)
+        XCTAssertEqual(BrowserCallBudget.timeout(requestedMilliseconds: .nan, remainingSeconds: nil), 15)
+        XCTAssertEqual(BrowserCallBudget.timeout(cap: 6, requestedMilliseconds: 60_000, remainingSeconds: 30), 30)
     }
 
     func testMutatingCommandsAreRefusedDuringTakeoverButReadsAreNot() {

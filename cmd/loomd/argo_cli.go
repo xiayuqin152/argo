@@ -156,6 +156,12 @@ func argoCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 	group, rest := args[0], args[1:]
+	if group == "terminals" || group == "hosts" {
+		return suggestCLILegacyGroupError(group, strings.TrimSuffix(group, "s"), rest)
+	}
+	if group == "cli" {
+		return suggestCLIRedundantCLIError(rest)
+	}
 	switch group {
 	case "version", "--version":
 		return versionCommand(rest, stdout)

@@ -46,6 +46,10 @@ const (
 	headerTimeout = 10 * time.Second
 	maxHeader     = 64 << 10
 	dialTimeout   = 10 * time.Second
+	// tcpKeepAlive matches the Mac tunnel's 30s probe so a half-open
+	// connection is noticed quickly instead of after the OS default (often
+	// two hours).
+	tcpKeepAlive = 30 * time.Second
 )
 
 var osHostname = os.Hostname
@@ -151,7 +155,8 @@ func (g *Gateway) Devices() *Devices { return g.devices }
 
 // Listen binds the listen address; a port in use is an error.
 func (g *Gateway) Listen() error {
-	ln, err := net.Listen("tcp", g.o.Listen)
+	lc := net.ListenConfig{KeepAlive: tcpKeepAlive}
+	ln, err := lc.Listen(context.Background(), "tcp", g.o.Listen)
 	if err != nil {
 		if errors.Is(err, syscall.EADDRINUSE) {
 			return fmt.Errorf("网关端口 %s 已被占用；在 ~/.config/loom/config.json 的 gateway.listen 换一个", g.o.Listen)
@@ -160,6 +165,15 @@ func (g *Gateway) Listen() error {
 	}
 	g.ln = ln
 	return nil
+}
+
+// setTCPKeepAlive turns on OS-level TCP keepalive probes for an accepted
+// connection so a half-open tunnel is reaped quickly.
+func setTCPKeepAlive(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(tcpKeepAlive)
+	}
 }
 
 // Addr is the bound address (after Listen).
@@ -223,6 +237,7 @@ func (g *Gateway) serve() {
 			continue
 		}
 		ip := remoteIP(raw)
+		setTCPKeepAlive(raw)
 		key := ipKey(ip)
 		now := g.o.Now()
 		known := g.known.hasKey(key, now)
@@ -715,7 +730,7 @@ func (g *Gateway) dialUpstream(addr, op string) (net.Conn, error) {
 	if op == "connect" {
 		return dialBrowserTarget(g.ctx, addr)
 	}
-	d := net.Dialer{Timeout: dialTimeout}
+	d := net.Dialer{Timeout: dialTimeout, KeepAlive: tcpKeepAlive}
 	ctx, cancel := context.WithTimeout(g.ctx, dialTimeout)
 	defer cancel()
 	return d.DialContext(ctx, "tcp", addr)

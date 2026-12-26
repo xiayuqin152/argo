@@ -71,6 +71,11 @@ func superviseCommand(args []string) error {
 	if err := requireOperatorCLIWithTargets("argo _supervise", false, "启动本地 Argo 看护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行", v.tokenFile); err != nil {
 		return err
 	}
+	// The supervisor outlives its launcher: drop every caller-scoped terminal,
+	// run, task and workspace variable before it starts serve or ptyd.
+	for _, key := range supervise.CallerEnv {
+		_ = os.Unsetenv(key)
+	}
 	if err := pinStateHome(); err != nil {
 		return err
 	}

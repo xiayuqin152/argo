@@ -279,6 +279,12 @@ func warmTaskUsageOpt(ctx context.Context, caller drainCallerScope, requireQueue
 	if ctx.Err() != nil || !taskUsageHooksDefault() || !taskUsageWarmDue() {
 		return
 	}
+	// Do not start a 500ms cold sample under a short poll deadline (such as
+	// waitTasks' 100ms ready-peer grace): it would expire ctx before
+	// drainTasksLocked can record fast dependency/cancellation transitions.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < taskUsageSampleSpan+100*time.Millisecond {
+		return
+	}
 	limits, err := loadTaskLimitsForCaller(caller)
 	if err != nil || limits.MaxCPU <= 0 && limits.MaxMem <= 0 {
 		return
@@ -1103,16 +1109,11 @@ func (c *drainCallerScope) canDrainTask(t TaskMeta) bool {
 }
 
 func hasQueuedTasks() bool {
-	tasks, _, err := scanTaskRecords(true, taskScanLenient)
+	queued, err := scanTaskRecordsQueued()
 	if err != nil {
 		return false
 	}
-	for _, t := range tasks {
-		if t.Status == TaskQueued && !t.Ended() && t.BlockedReason == "" {
-			return true
-		}
-	}
-	return false
+	return queued
 }
 
 // drainQueueAfterRunner drains the queue when a `task _run` or `task _check`
