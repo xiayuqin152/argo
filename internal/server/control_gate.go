@@ -225,13 +225,17 @@ func (s *Server) terminalHasAgentCLI(term ptyd.Info, scopeMemberPIDs []int) bool
 	if !term.Alive || term.PID <= 0 {
 		return false
 	}
-	if _, ok := providers.AnyAgentProcessInTree(term.PID); ok {
+	tree := procid.TakeTreeSnapshot()
+	if _, ok := providers.AnyAgentProcessInTreeSnapshot(term.PID, tree); ok {
 		return true
 	}
 	if _, ok := providers.AnyAgentProcessInPIDs(scopeMemberPIDs); ok {
 		return true
 	}
-	return s.unmanagedOf(term) != nil
+	// Reuse the same /proc snapshot for the foreground job instead of taking
+	// a second full process-table pass.
+	u, _ := s.unmanagedReadWithCache(context.Background(), term, providers.ForegroundProcessesInTree(term.PID, tree), unmanagedReadOpts{wantUsage: true}, nil)
+	return u != nil
 }
 
 // cliScopeIdentity identifies an Agent even after its process is reparented.
@@ -380,7 +384,7 @@ func (s *Server) ControlGate(peer int, req *control.Request) error {
 	ownedTask := false
 	var target struct{ Method, Path string }
 	reportRead := req.Method == "cli.request" && json.Unmarshal(req.Params, &target) == nil && isTaskReportComparison(target.Method, target.Path)
-	readOnlyCap := reportRead || req.Method == "ui.terminal.diagnostics" || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall
+	readOnlyCap := reportRead || isTaskRequestAllowed(req) || req.Method == "ui.terminal.diagnostics" || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall
 	needCaller := cli || uiCall || reviewCall || indexCall || browserCall || agentContinue || taskStuckCall || taskWakeQueueCall || taskUpstreamGateCall || worktreeProtectCall || strings.HasPrefix(req.Method, "terminal.")
 	var peerTask providers.TaskPeerCap
 	if needCaller {

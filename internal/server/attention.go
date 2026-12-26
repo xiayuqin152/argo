@@ -439,14 +439,26 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 // mutating cached slices.
 func currentMembers(members []memberView, snap model.Snapshot, engine string, reset, now time.Time) []memberView {
 	hasLive := false
+	staleStuck := false
 	for i := range members {
 		if members[i].Ask || members[i].Status == model.Active || members[i].Status == model.Waiting {
 			hasLive = true
-			break
+		}
+		if stuckBeforeReset(members[i].Stuck, reset) {
+			staleStuck = true
 		}
 	}
 	if !hasLive {
-		return members
+		if !staleStuck {
+			return members
+		}
+		out := slices.Clone(members)
+		for i := range out {
+			if stuckBeforeReset(out[i].Stuck, reset) {
+				out[i].Stuck = nil
+			}
+		}
+		return out
 	}
 	idxByID := make(map[string]int, len(snap.Agents))
 	for i := range snap.Agents {
@@ -495,6 +507,21 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 		m.Now, m.Tone = text, tone
 		m.Busy, m.Stuck = agentBusyStuck(reconciled, now)
 		m.Said = saidLine(reconciled)
+	}
+	if out != nil {
+		members = out
+	}
+	if !reset.IsZero() {
+		for i := range members {
+			if !stuckBeforeReset(members[i].Stuck, reset) {
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(members)
+				members = out
+			}
+			members[i].Stuck = nil
+		}
 	}
 	if out != nil {
 		return out

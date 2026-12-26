@@ -410,9 +410,45 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 		}
 	}
 	preferCurrentLaunch(chosen)
-	seen := map[string]string{} // dedup key -> first entry
+	// Within one native session keep the newest run: resuming an older run
+	// would hold the session so the newer one cannot continue it. Only the
+	// first entry of each run (its current launch after preferCurrentLaunch)
+	// competes; older launches of the same run never replace it.
+	keys := make([]string, len(chosen))
+	type dedupWinner struct {
+		index   int
+		run     string
+		created time.Time
+	}
+	winners := map[string]dedupWinner{}
+	seenRun := map[string]bool{}
+	for i, e := range chosen {
+		a := agentOf(e)
+		if a == nil {
+			continue
+		}
+		firstOfRun := !seenRun[a.Run]
+		seenRun[a.Run] = true
+		key := dedupKey(e, a)
+		if key == "" {
+			continue
+		}
+		keys[i] = key
+		if !firstOfRun {
+			continue
+		}
+		created := runCreated(a.Run, e.Created)
+		cur, ok := winners[key]
+		if !ok {
+			winners[key] = dedupWinner{index: i, run: a.Run, created: created}
+			continue
+		}
+		if a.Run != cur.run && created.After(cur.created) {
+			winners[key] = dedupWinner{index: i, run: a.Run, created: created}
+		}
+	}
 	launched := 0
-	for _, e := range chosen {
+	for i, e := range chosen {
 		if ctx.Err() != nil {
 			res.Failed = append(res.Failed, Failed{From: e.ID, Error: "请求已取消"})
 			continue
@@ -423,12 +459,11 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 				res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "running"})
 				continue
 			}
-			if key := dedupKey(e, a); key != "" {
-				if first, dup := seen[key]; dup {
-					res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "duplicate", Of: first})
+			if key := keys[i]; key != "" {
+				if w, dup := winners[key]; dup && w.index != i {
+					res.Skipped = append(res.Skipped, Skipped{From: e.ID, Reason: "duplicate", Of: chosen[w.index].ID})
 					continue
 				}
-				seen[key] = e.ID
 			}
 		}
 		if launched > 0 && s.o.Gap > 0 {
@@ -436,6 +471,8 @@ func (s *Service) reopen(ctx context.Context, ws workspace.Workspace, chosen []p
 			select {
 			case <-ctx.Done():
 				gapTimer.Stop()
+				res.Failed = append(res.Failed, Failed{From: e.ID, Error: "请求已取消"})
+				continue
 			case <-gapTimer.C:
 			}
 		}
@@ -481,6 +518,16 @@ func BoundSession(m model.Manifest, b providers.Binding) SessionKey {
 		return SessionKey{}
 	}
 	return SessionKey{m.Profile.Engine, providers.SessionDir(providers.RunSessionHomeFor(m, b)), b.SessionID}
+}
+
+// runCreated is the run's creation time for session deduplication: the
+// manifest is authoritative, falling back to the terminal entry only when the
+// manifest cannot be read.
+func runCreated(run string, fallback time.Time) time.Time {
+	if m, err := store.ManifestReadOnly(run); err == nil && !m.Created.IsZero() {
+		return m.Created
+	}
+	return fallback
 }
 
 // A session ID is local to an engine and native home. Shells have no
@@ -872,11 +919,14 @@ func (s *Service) reopenAgentWithContext(ws workspace.Workspace, e ptyd.Manifest
 // resumeLaunch is the manifest the shared launch path starts: the run itself
 // resumed on native session sid ("" starts the session fresh in place). A fork
 // resumes its own session, it is not forked again, and the terminal directory
-// is the one Codex's scoped trust must name.
+// is the one Codex's scoped trust must name. A fork that never got a native
+// session of its own keeps ForkSourceID so the fresh launch still forks from
+// its source instead of losing the parent conversation.
 func resumeLaunch(m model.Manifest, sid, cwd string) model.Manifest {
-	m.ForkSourceID, m.CWD = "", cwd
+	m.CWD = cwd
 	m.Resume = sid != ""
 	if sid != "" {
+		m.ForkSourceID = ""
 		m.RootSessionID = sid
 	}
 	return m

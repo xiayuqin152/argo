@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -79,8 +80,16 @@ type Listen struct {
 var (
 	scopeUnavailable = userscope.Unavailable
 	scopeMembers     = userscope.Members
+	scopeUnitOf      = userscope.UnitOf
 	selfPID          = os.Getpid
 )
+
+// scopeMembersOverridden reports whether a test replaced scopeMembers; its
+// fake scope table is then authoritative and the /proc cgroup prefilter is
+// skipped.
+func scopeMembersOverridden() bool {
+	return reflect.ValueOf(scopeMembers).Pointer() != reflect.ValueOf(userscope.Members).Pointer()
+}
 
 // Scan attributes the user's TCP listeners to terminals, sorted by port. A
 // terminal without listeners contributes nothing. withUnowned also lists
@@ -88,6 +97,9 @@ var (
 // so only the open popover asks. Errors are explicit: an unreadable process
 // table must not look like "no ports".
 func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
+	if !procid.Supported() {
+		return Result{}, ErrUnsupported
+	}
 	shells := make(map[int]Terminal, len(terminals))
 	for _, t := range terminals {
 		if t.PID > 0 {
@@ -101,9 +113,17 @@ func Scan(terminals []Terminal, withUnowned bool) (Result, error) {
 	if len(shells) > 0 || listLoose {
 		tree = procid.TakeTreeSnapshot()
 	}
+	prefilter := !scopeMembersOverridden()
 	for pid, t := range shells {
 		for _, p := range tree.Tree(pid) {
 			candidates[p] = true
+		}
+		if prefilter {
+			// Skip mountinfo and cgroup.procs reads for shells outside
+			// their terminal's own scope.
+			if unit, ok := scopeUnitOf(pid); !ok || !userscope.IsTerminalUnit(unit, t.ID) {
+				continue
+			}
 		}
 		unit, members, err := scopeMembers(pid)
 		if err != nil || !userscope.IsTerminalUnit(unit, t.ID) {

@@ -158,22 +158,25 @@ func (s *Store) Create(d Debate) (Debate, error) {
 	}
 	now := s.now().UTC()
 	d.Created, d.Updated = now, now
+	prev := slices.Clone(s.items)
+	// Leave room for the new entry so pruning can never drop &d itself, even
+	// when every older entry is protected.
+	s.pruneLocked(maxKept - 1)
 	s.items = append(s.items, &d)
 	if err := s.saveLocked(); err != nil {
-		s.items = s.items[:len(s.items)-1]
+		s.items = prev
 		s.mu.Unlock()
 		return Debate{}, err
 	}
-	s.pruneLocked()
 	out := d.Clone()
 	s.mu.Unlock()
 	s.publish(out)
 	return out, nil
 }
 
-func (s *Store) pruneLocked() {
-	for len(s.items) > maxKept {
-		drop := slices.IndexFunc(s.items, func(d *Debate) bool { return !d.Active() && d.Status != StatusBriefReady })
+func (s *Store) pruneLocked(limit int) {
+	for len(s.items) > limit {
+		drop := slices.IndexFunc(s.items, func(d *Debate) bool { return !d.Busy() && d.Status != StatusBriefReady })
 		if drop < 0 {
 			return
 		}

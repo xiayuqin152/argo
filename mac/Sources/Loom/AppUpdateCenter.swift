@@ -78,26 +78,55 @@ final class AppUpdateCenter {
         signingResolved ? signingReason : nil
     }
 
-    /// Synchronous fallback used only by manual `check(...)` if the startup
-    /// code-signing check has not finished yet.
-    private func ensureSigningResolved() -> String? {
+    /// Waits for the background code-signing check instead of running SecCode
+    /// on the main actor when a manual `check(...)` arrives before startup's
+    /// check has finished. Startup and early checks share one task.
+    private func ensureSigningResolved() async -> String? {
         if !signingResolved {
-            signingReason = AppUpdateSigning.unavailableReason()
-            signingResolved = true
-            if signingReason != nil { onChange?() }
+            if signingTask == nil { beginSigningResolution() }
+            await signingTask?.value
         }
         return signingReason
     }
 
-    /// SHA-256 of this app's signing certificate (BG97-02), read once.
+    /// SHA-256 of this app's signing certificate (BG97-02), resolved off the
+    /// main actor together with the signing check.
     private var signerResolved = false
     private var signerDigest: String?
     private var ownSigner: String? {
-        if !signerResolved {
-            signerDigest = AppUpdateSigning.currentSigner()
-            signerResolved = true
+        signerResolved ? signerDigest : nil
+    }
+
+    /// Runs the blocking SecCode checks and leftover cleanup off the main
+    /// actor. Startup and an early manual check share one task.
+    @discardableResult
+    private func beginSigningResolution() -> Task<Void, Never> {
+        if let signingTask, !signingTask.isCancelled { return signingTask }
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        let resolvedAlready = signingResolved
+        let signerAlready = signerResolved
+        let task = Task { [weak self] in
+            let (leftovers, reason, signer) = await Task.detached(priority: .utility) { () -> ([String], String?, String?) in
+                let leftovers = AppUpdateInstaller.removeResidualStaging(in: appParent)
+                let reason = resolvedAlready ? nil : AppUpdateSigning.unavailableReason()
+                let signer = signerAlready ? nil : AppUpdateSigning.currentSigner()
+                return (leftovers, reason, signer)
+            }.value
+            for path in leftovers { NSLog("Argo: 无法清理残留的更新目录 %@", path) }
+            guard !Task.isCancelled, let self else { return }
+            self.signingTask = nil
+            if !self.signerResolved {
+                self.signerDigest = signer
+                self.signerResolved = true
+            }
+            if !self.signingResolved {
+                self.signingReason = reason
+                self.signingResolved = true
+                self.onChange?()
+            }
         }
-        return signerDigest
+        signingTask = task
+        return task
     }
 
     private var unavailableReason: String? {
@@ -156,30 +185,7 @@ final class AppUpdateCenter {
         guard timer == nil else { return }
         // A killed update could leave `.argo-update-<uuid>` next to the app, and
         // SecCode verification can block launch. Run both off the main actor.
-        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        let resolvedAlready = signingResolved
-        let signerAlready = signerResolved
-        signingTask?.cancel()
-        signingTask = Task { [weak self] in
-            let (leftovers, reason, signer) = await Task.detached(priority: .utility) { () -> ([String], String?, String?) in
-                let leftovers = AppUpdateInstaller.removeResidualStaging(in: appParent)
-                let reason = resolvedAlready ? nil : AppUpdateSigning.unavailableReason()
-                let signer = signerAlready ? nil : AppUpdateSigning.currentSigner()
-                return (leftovers, reason, signer)
-            }.value
-            for path in leftovers { NSLog("Argo: 无法清理残留的更新目录 %@", path) }
-            guard !Task.isCancelled, let self else { return }
-            self.signingTask = nil
-            if !self.signerResolved {
-                self.signerDigest = signer
-                self.signerResolved = true
-            }
-            if !self.signingResolved {
-                self.signingReason = reason
-                self.signingResolved = true
-                self.onChange?()
-            }
-        }
+        beginSigningResolution()
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -253,8 +259,21 @@ final class AppUpdateCenter {
         }
         // D50 Q2: refuse before downloading anything when this Argo cannot
         // prove the signer. The menu already shows this sentence; a manual
-        // check shows the same text without a wrapper.
-        if let reason = ensureSigningResolved() {
+        // check shows the same text without a wrapper. SecCode runs off the
+        // main actor, so an early manual check waits for the shared task.
+        if !signingResolved {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let reason = await self.ensureSigningResolved() {
+                    if manual { self.alert(reason) }
+                    return
+                }
+                guard self.signingResolved else { return }
+                self.check(manual: manual, reconfirm: reconfirm, requestedHost: requestedHost)
+            }
+            return
+        }
+        if let reason = signingUnavailableReason {
             if manual { alert(reason) }
             return
         }
@@ -281,6 +300,10 @@ final class AppUpdateCenter {
     private func runCheck(hosts: [(UUID, String, AppUpdateEndpoint)],
                           intent: AppUpdateCheckIntent, requestedHost: UUID?) async {
         defer { checkTask = nil }
+        if !signingResolved || !signerResolved {
+            if signingTask == nil { beginSigningResolution() }
+            await signingTask?.value
+        }
         guard let build = currentBuild else { return }
         let arch = AppUpdateManifest.currentArch
         var result = AppUpdateCheckResult()

@@ -556,6 +556,7 @@ func waitCheckSlot(id string) (time.Time, error) {
 		if err != nil {
 			return time.Time{}, err
 		}
+		warmTaskUsageForAdmission(context.Background(), caller)
 		var started, wake time.Time
 		var message string
 		err = withQueueLock(func() (err error) {

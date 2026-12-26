@@ -2312,8 +2312,14 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         overlayRects = []
         lastSleepingPushed = nil
         lastHostPushed = nil
-        for view in views.values { park(view) }
-        for view in provisional.values { park(view) }
+        for view in views.values {
+            yieldKeyboard(of: view, pageFocus: true)
+            park(view)
+        }
+        for view in provisional.values {
+            yieldKeyboard(of: view, pageFocus: true)
+            park(view)
+        }
         layout()
     }
 
@@ -3250,6 +3256,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
             catalog.tabs.sort { $0.order < $1.order }
         }
         syncObservation(view)
+        if view.crashPending {
+            // The provisional WebContent crashed before adoption: reset the
+            // crash recovery flag and allow loadInitial to load the page again.
+            view.crashPending = false
+            view.loaded = false
+        }
         loadInitial(view, tab: tab)
         refresh(view, trigger: .resync)
         pushTabs()
@@ -4171,6 +4183,12 @@ final class BrowserTabsController: NSObject, WKNavigationDelegate, WKUIDelegate 
         for (id, waiting) in remoteChoosers where waiting.tab == view.tabID { finishRemoteChooser(id, nil) }
         view.promptEpoch &+= 1
         sheetPrompts.abort(tag: view.promptTag)
+        // A provisional view is not in `views` yet: remember its WebContent
+        // crashed so adoption reloads it instead of leaving a white page.
+        if provisional[view.tabID] === view {
+            view.crashPending = true
+            return
+        }
         guard !memoryEvicted.contains(view.tabID), views[view.tabID] === view else { return }
         let agentUsing = catalog.tab(view.tabID).map { $0.isAgent || actors.agentRecent($0.id, now: DispatchTime.now().uptimeNanoseconds) } ?? false
         switch BrowserCrashAction.after(crash: view.crashes.shouldReload(), visible: !view.parked && view.window != nil, agentUsing: agentUsing) {

@@ -314,6 +314,9 @@ func (e *Extension) start(ctx context.Context) error {
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderr, max: 4096}
+	// A daemon child may inherit the stderr pipe; bound Wait after the main
+	// process is killed so Close cannot block forever on the pipe EOF.
+	cmd.WaitDelay = 2 * time.Second
 
 	e.mu.Lock()
 	if e.stopped || ctx.Err() != nil {

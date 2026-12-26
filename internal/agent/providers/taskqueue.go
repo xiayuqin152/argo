@@ -152,12 +152,141 @@ type TaskUsage struct {
 }
 
 // readTaskUsage is replaced by tests.
-var readTaskUsage = func(ctx context.Context) (TaskUsage, error) {
+var readTaskUsage = defaultReadTaskUsage
+
+// taskUsageSampleSpan matches hostres's CPU sampling window. A cached sample
+// younger than this is shared by concurrent read-only queries and blocking
+// rechecks; any admission invalidates it so the next task never starts on a
+// reading taken before the previous task.
+const (
+	taskUsageSampleSpan = 500 * time.Millisecond
+	// taskUsageWarmAge is below hostres's 10s baseline reuse window; warming
+	// one second before the window expires keeps the next hostres call from
+	// taking a fresh 500ms baseline inside .queue.lock.
+	taskUsageWarmAge = 9 * time.Second
+)
+
+func defaultSampleHostTaskUsage(ctx context.Context) (TaskUsage, error) {
 	u, err := hostres.ReadUsageContext(ctx)
 	if err != nil {
 		return TaskUsage{}, err
 	}
 	return TaskUsage{CPU: u.CPUPercent, Mem: u.MemPercent}, nil
+}
+
+var (
+	// sampleHostTaskUsage is the production hostres call; tests may replace
+	// it to observe the cache without touching the machine.
+	sampleHostTaskUsage = defaultSampleHostTaskUsage
+	taskUsageCache      struct {
+		mu    sync.Mutex
+		gen   uint64
+		at    time.Time
+		usage TaskUsage
+	}
+	taskUsageGate = make(chan struct{}, 1)
+)
+
+var (
+	defaultTaskUsageReadPC = fmt.Sprintf("%p", defaultReadTaskUsage)
+	defaultTaskUsageHostPC = fmt.Sprintf("%p", defaultSampleHostTaskUsage)
+)
+
+// taskUsageHooksDefault reports whether neither test hook replaced the
+// production reader. Warmup is skipped when either hook is replaced so tests
+// keep their own call counts and sampling.
+func taskUsageHooksDefault() bool {
+	return readTaskUsage != nil && sampleHostTaskUsage != nil &&
+		fmt.Sprintf("%p", readTaskUsage) == defaultTaskUsageReadPC &&
+		fmt.Sprintf("%p", sampleHostTaskUsage) == defaultTaskUsageHostPC
+}
+
+// defaultReadTaskUsage samples CPU/memory through hostres with a short
+// process-wide cache shared by concurrent read-only queries and blocking
+// rechecks. Admission calls invalidate the cache after every task or check
+// admission so the next admission reads the machine again instead of reusing
+// a reading taken before the started task. hostres itself reuses a baseline
+// for up to 10s, so a call after the 500ms cache window measures without
+// sleeping; only a cold baseline or one older than 10s waits 500ms.
+func defaultReadTaskUsage(ctx context.Context) (TaskUsage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case taskUsageGate <- struct{}{}:
+	case <-ctx.Done():
+		return TaskUsage{}, ctx.Err()
+	}
+	defer func() { <-taskUsageGate }()
+	now := time.Now()
+	taskUsageCache.mu.Lock()
+	if !taskUsageCache.at.IsZero() && now.Sub(taskUsageCache.at) < taskUsageSampleSpan {
+		usage := taskUsageCache.usage
+		taskUsageCache.mu.Unlock()
+		return usage, nil
+	}
+	gen := taskUsageCache.gen
+	taskUsageCache.mu.Unlock()
+	usage, err := sampleHostTaskUsage(ctx)
+	if err != nil {
+		return TaskUsage{}, err
+	}
+	taskUsageCache.mu.Lock()
+	if taskUsageCache.gen == gen {
+		taskUsageCache.at = time.Now()
+		taskUsageCache.usage = usage
+	}
+	taskUsageCache.mu.Unlock()
+	return usage, nil
+}
+
+// invalidateTaskUsageCache drops the cached sample and bumps the generation so
+// an in-flight sample started before an admission is never stored afterwards.
+func invalidateTaskUsageCache() {
+	taskUsageCache.mu.Lock()
+	taskUsageCache.gen++
+	taskUsageCache.at = time.Time{}
+	taskUsageCache.usage = TaskUsage{}
+	taskUsageCache.mu.Unlock()
+}
+
+func taskUsageWarmDue() bool {
+	taskUsageCache.mu.Lock()
+	due := taskUsageCache.at.IsZero() || time.Since(taskUsageCache.at) >= taskUsageWarmAge
+	taskUsageCache.mu.Unlock()
+	return due
+}
+
+// warmTaskUsage takes the first hostres CPU baseline before the queue lock
+// when dispatch limits are active, queued work exists and tests have not
+// replaced either sampling hook. It is called only by real queue-drain entry
+// points before they acquire .queue.lock.
+func warmTaskUsage(ctx context.Context, caller drainCallerScope) {
+	warmTaskUsageOpt(ctx, caller, true)
+}
+
+// warmTaskUsageForAdmission warms a cold hostres CPU baseline before an
+// admission lock when the caller itself is about to admit a new task or check
+// (even when no older task is queued yet).
+func warmTaskUsageForAdmission(ctx context.Context, caller drainCallerScope) {
+	warmTaskUsageOpt(ctx, caller, false)
+}
+
+func warmTaskUsageOpt(ctx context.Context, caller drainCallerScope, requireQueued bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || !taskUsageHooksDefault() || !taskUsageWarmDue() {
+		return
+	}
+	limits, err := loadTaskLimitsForCaller(caller)
+	if err != nil || limits.MaxCPU <= 0 && limits.MaxMem <= 0 {
+		return
+	}
+	if requireQueued && !hasQueuedTasks() {
+		return
+	}
+	_, _ = readTaskUsage(ctx)
 }
 
 // TaskLimits is the parsed "tasks" section of config.json.
@@ -378,6 +507,7 @@ func (a *admission) gate(ctx context.Context) (reason, message string, err error
 // they do not see this admission, so the spacing is best-effort then; the
 // limits and maxLoad still hold.
 func (a *admission) admitted() {
+	invalidateTaskUsageCache()
 	a.usage, a.usageRead, a.usageErr = nil, false, nil
 	a.upstream, a.upstreamRead, a.upstreamErr = nil, false, nil
 	if a.limits.MaxLoad <= 0 || a.limits.AdmitGap <= 0 {
@@ -1005,6 +1135,7 @@ func drainQueueAfterRunner(sourceTask TaskMeta) error {
 		src := sourceTask
 		caller.runnerSource = &src
 	}
+	warmTaskUsage(context.Background(), caller)
 	var wakeTarget *TaskMeta
 	drainErr := withQueueLock(func() error {
 		held, _, err := drainQueueLockedWithCaller(context.Background(), caller)
@@ -1029,6 +1160,7 @@ func DrainQueue() error {
 	if err != nil {
 		return err
 	}
+	warmTaskUsage(context.Background(), caller)
 	var wakeTarget *TaskMeta
 	drainErr := withQueueLock(func() error {
 		held, _, err := drainQueueLockedWithCaller(context.Background(), caller)
@@ -1050,6 +1182,7 @@ func tryDrainQueue(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	warmTaskUsage(ctx, caller)
 	f, ok, err := tryQueueFile(".queue.lock")
 	if err != nil || !ok {
 		return false, err
@@ -1826,6 +1959,7 @@ func RunQueueWaker() error {
 		}
 		done := false
 		wake := time.Now().Add(taskLoadRecheck)
+		warmTaskUsage(context.Background(), caller)
 		err := withQueueLock(func() error {
 			held, at, err := drainQueueLocked(context.Background())
 			if err != nil {

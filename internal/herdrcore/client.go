@@ -629,6 +629,14 @@ func (c *Client) performHello(ctx context.Context, conn net.Conn, wantFramed boo
 		if err := env.decode(&out); err != nil {
 			return nil, nil, err
 		}
+		// Generation 0 is a legacy hello that omits the field; any server
+		// naming another generation cannot speak this protocol.
+		if out.Generation > 0 && out.Generation != requiredGenerationVal {
+			return nil, nil, fmt.Errorf("herdr-core protocol generation %d != %d", out.Generation, requiredGenerationVal)
+		}
+		if wantFramed && !out.Framed {
+			return nil, nil, errors.New("herdr-core refused framed transport")
+		}
 		keepReader = true
 		return br, &out, nil
 	}
@@ -832,6 +840,15 @@ func buildServerStartEnv(sockPath string, owned bool) ([]string, error) {
 
 func shouldStripForServerStart(key, val string, owned bool) bool {
 	upper := strings.ToUpper(key)
+	if upper == "CLAUDE_CONFIG_DIR" || upper == "CODEX_HOME" {
+		if owned {
+			return true
+		}
+		// A shared core serves the user's own terminals too, so keep a
+		// user-level CLI config home only outside Agent/Task runs and away
+		// from Argo's own isolated runtime/state/config trees.
+		return !sharedServerKeepsNativeHome(val)
+	}
 	for _, prefix := range []string{"HERDR_", "ORCA_", "LOOM_RUN_", "CLAUDE", "CODEX_"} {
 		if strings.HasPrefix(upper, prefix) {
 			return true
@@ -860,6 +877,117 @@ func shouldStripForServerStart(key, val string, owned bool) bool {
 	}
 	if strings.HasPrefix(upper, "XDG_") && IsArgoLocalRuntimePath(val) {
 		return true
+	}
+	return false
+}
+
+// sharedServerKeepsNativeHome reports whether a shared (!owned) herdr-core
+// may inherit a process-level native CLI config home. Agent/Task runs carry
+// per-run or per-profile homes that must not leak to the global shared core,
+// and Argo's own runtime/state/config trees are isolated for the same reason.
+func sharedServerKeepsNativeHome(val string) bool {
+	if strings.TrimSpace(val) == "" {
+		return false
+	}
+	for _, key := range []string{"LOOM_RUN_ID", "LOOM_TASK_ID", "LOOM_RUN_DIR", "LOOM_LAUNCH_ID", "ARGO_CLI_COMMAND"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return false
+		}
+	}
+	return !isArgoIsolatedNativeHome(val)
+}
+
+// isArgoIsolatedNativeHome reports whether p is a native CLI config home
+// inside Argo's own runtime, state or config trees (for example a profile or
+// run isolated home) rather than a user-level directory.
+func isArgoIsolatedNativeHome(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	if IsArgoLocalRuntimePath(p) {
+		return true
+	}
+	var roots []string
+	addRoot := func(dir string) {
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if !slices.Contains(roots, dir) {
+			roots = append(roots, dir)
+		}
+		if canon := paths.Canonical(dir); canon != "" {
+			canon = filepath.Clean(canon)
+			if !slices.Contains(roots, canon) {
+				roots = append(roots, canon)
+			}
+		}
+	}
+	for _, fn := range []func() (string, error){paths.StateDir, paths.ConfigDir, paths.DataDir} {
+		if dir, err := fn(); err == nil && dir != "" {
+			addRoot(dir)
+			parent := filepath.Dir(filepath.Clean(dir))
+			addRoot(filepath.Join(parent, "loom"))
+			addRoot(filepath.Join(parent, "argo"))
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, rel := range []string{
+			filepath.Join(home, ".local", "state", "loom"),
+			filepath.Join(home, ".local", "state", "argo"),
+			filepath.Join(home, ".local", "share", "loom"),
+			filepath.Join(home, ".local", "share", "argo"),
+			filepath.Join(home, ".config", "loom"),
+			filepath.Join(home, ".config", "argo"),
+			filepath.Join(home, "Library", "Application Support", "loom"),
+			filepath.Join(home, "Library", "Application Support", "Argo"),
+		} {
+			addRoot(rel)
+		}
+	}
+	candidates := []string{filepath.Clean(p)}
+	if canon := paths.Canonical(p); canon != "" {
+		canon = filepath.Clean(canon)
+		if canon != candidates[0] {
+			candidates = append(candidates, canon)
+		}
+	}
+	for _, c := range candidates {
+		for _, root := range roots {
+			if pathWithinRoot(c, root) {
+				return true
+			}
+		}
+		if hasArgoIsolatedNativePathSegment(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathWithinRoot(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func hasArgoIsolatedNativePathSegment(path string) bool {
+	parts := strings.Split(strings.ToLower(filepath.ToSlash(path)), "/")
+	for i, part := range parts {
+		switch part {
+		case "profiles", "runs":
+			return true
+		case "loom", "argo":
+			if i+1 < len(parts) {
+				switch parts[i+1] {
+				case "profiles", "runs", "state", "config":
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -949,6 +1077,8 @@ func buildServerStartEnvForRestart(sockPath string, owned bool, preserved map[st
 			if err != nil {
 				return nil, err
 			}
+			env = unsetEnvKV(env, "CLAUDE_CONFIG_DIR")
+			env = unsetEnvKV(env, "CODEX_HOME")
 			env = unsetEnvKV(env, "DBUS_SESSION_BUS_ADDRESS")
 			env = unsetEnvKV(env, "INVOCATION_ID")
 			env = setEnvKV(env, "HC_SOCKET", sockPath)
@@ -962,10 +1092,25 @@ func buildServerStartEnvForRestart(sockPath string, owned bool, preserved map[st
 		return nil, err
 	}
 	if owned {
+		env = unsetEnvKV(env, "CLAUDE_CONFIG_DIR")
+		env = unsetEnvKV(env, "CODEX_HOME")
 		env = unsetEnvKV(env, "DBUS_SESSION_BUS_ADDRESS")
 		env = unsetEnvKV(env, "INVOCATION_ID")
 	}
-	for _, key := range []string{"HOME", "HC_SOCKET", "HC_SESSION", "HC_LAUNCHD_DIRECT", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"} {
+	keys := []string{"HOME", "HC_SOCKET", "HC_SESSION", "HC_LAUNCHD_DIRECT", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}
+	if !owned {
+		keys = append(keys, "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+	}
+	for _, key := range keys {
+		if key == "CLAUDE_CONFIG_DIR" || key == "CODEX_HOME" {
+			v := strings.TrimSpace(preserved[key])
+			if v != "" && !isArgoIsolatedNativeHome(v) {
+				env = setEnvKV(env, key, preserved[key])
+			} else {
+				env = unsetEnvKV(env, key)
+			}
+			continue
+		}
 		if v, ok := preserved[key]; ok && v != "" {
 			env = setEnvKV(env, key, v)
 		} else {
@@ -1126,6 +1271,7 @@ func (c *Client) HotRestart(ctx context.Context, newBin string) (bool, error) {
 				if env, ok := procid.Env(int(oldPID), oldStart,
 					"HOME", "HC_SOCKET", "HC_SESSION", "HC_LAUNCHD_DIRECT",
 					"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+					"CLAUDE_CONFIG_DIR", "CODEX_HOME",
 				); ok {
 					preservedEnv = env
 					hasPreservedEnv = true

@@ -422,8 +422,7 @@ func (s *Service) httpEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		fail(w, errors.New("不支持事件流"))
 		return
 	}
@@ -432,8 +431,19 @@ func (s *Service) httpEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprint(w, ": ok\n\n")
-	flusher.Flush()
+	rc := http.NewResponseController(w)
+	writeFrame := func(format string, args ...any) error {
+		deadline := time.Now().Add(sseWriteTimeout)
+		_ = rc.SetWriteDeadline(deadline)
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return err
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+		return rc.Flush()
+	}
+	if err := writeFrame(": ok\n\n"); err != nil {
+		return
+	}
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 	for {
@@ -441,13 +451,28 @@ func (s *Service) httpEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
+			if err := writeFrame(": ping\n\n"); err != nil {
+				return
+			}
 		case ev := <-ch:
 			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "data: %s\n\n", b)
+			if err := writeFrame("data: %s\n\n", b); err != nil {
+				return
+			}
 		}
-		flusher.Flush()
 	}
+}
+
+// SSE frame writes and flushes are bounded so a peer that stops reading
+// cannot block the handler and its subscription forever.
+const sseWriteTimeout = 30 * time.Second
+
+// submitCleanupContext keeps draft adoption, rollback and publish outcome
+// checks alive briefly after the main submit deadline has expired.
+const submitCleanupTimeout = 30 * time.Second
+
+func submitCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), submitCleanupTimeout)
 }
 
 func (s *Service) httpViewed(w http.ResponseWriter, r *http.Request) {
@@ -875,7 +900,9 @@ func (s *Service) httpMRSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.unlockMR(ref.URL)
-	res, err := s.submit(context.WithoutCancel(r.Context()), b, ref, req)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
+	res, err := s.submit(ctx, b, ref, req)
 	if err != nil {
 		fail(w, err)
 		return
@@ -1031,7 +1058,10 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 	// confirm removing keeps its id on the note for the next submit.
 	rollback := func() {
 		for note, id := range drafted {
-			if b.DeleteDraft(ctx, ref, id) == nil {
+			cctx, cancel := submitCleanupContext(ctx)
+			err := b.DeleteDraft(cctx, ref, id)
+			cancel()
+			if err == nil {
 				if _, err := s.Notes.SetMR(note, func(m *MRLink) { m.Draft, m.DraftID = false, "" }); err != nil {
 					log.Printf("review: clear draft %s for %s: %v", id, note, err)
 				}
@@ -1043,7 +1073,10 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 		if err != nil {
 			// The draft may exist although the call failed: adopt it by its
 			// text so the rollback removes it too.
-			if l, lerr := b.List(ctx, ref); lerr == nil {
+			cctx, cancel := submitCleanupContext(ctx)
+			l, lerr := b.List(cctx, ref)
+			cancel()
+			if lerr == nil {
 				body := b.SentBody(n.Messages[0].Body)
 				draftIDs := make(map[string]bool, len(drafted))
 				for _, did := range drafted {
@@ -1094,7 +1127,9 @@ func (s *Service) submit(ctx context.Context, b MRBackend, ref MRRef, req mrPost
 // draft still on the MR was not published and is removed; a comment the MR
 // shows was; anything else keeps its draft id for the next submit.
 func (s *Service) afterPublishError(ctx context.Context, b MRBackend, ref MRRef, batch []Note, drafted map[string]string, pubErr error, res *submitResult) error {
-	l, err := b.List(ctx, ref)
+	cctx, cancel := submitCleanupContext(ctx)
+	l, err := b.List(cctx, ref)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("%w（无法确认评论是否已发布；再次提交会先核对，不会重复发布）", pubErr)
 	}
@@ -1107,7 +1142,10 @@ func (s *Service) afterPublishError(ctx context.Context, b MRBackend, ref MRRef,
 		id := drafted[n.ID]
 		switch {
 		case still[id]:
-			if b.DeleteDraft(ctx, ref, id) == nil {
+			cctx, cancel := submitCleanupContext(ctx)
+			derr := b.DeleteDraft(cctx, ref, id)
+			cancel()
+			if derr == nil {
 				if _, err := s.Notes.SetMR(n.ID, func(m *MRLink) { m.Draft, m.DraftID = false, "" }); err != nil {
 					log.Printf("review: clear draft %s for %s: %v", id, n.ID, err)
 				}

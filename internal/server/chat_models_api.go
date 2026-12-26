@@ -156,7 +156,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 				fail(w, err)
 				return
 			}
-			canRestartFresh = !isResumable && providers.BindExplicit(m).SessionID == "" && providers.LiveCodexThread(m) == ""
+			canRestartFresh = m.ForkSourceID == "" && !isResumable && providers.BindExplicit(m).SessionID == "" && providers.LiveCodexThread(m) == ""
 		}
 	} else {
 		if !info.Alive || info.PID <= 0 {

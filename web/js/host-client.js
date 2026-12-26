@@ -326,6 +326,18 @@ export class HostClient {
     if (typeof leaf !== 'string' || !leaf.startsWith(API_ROOT)) {
       throw new HostError(HOST_MISSING, `只接受 /api/ 路径：${String(leaf)}`, this.hostID, 400);
     }
+    // Browser URL resolution strips ASCII controls (TAB/CR/LF) and normalizes
+    // dot segments and backslashes; /api/x/.\t./hosts would otherwise become
+    // /api/hosts after normalization. Validate the raw and once-decoded path
+    // (not query values); %252e decodes to the literal %2e, not a dot segment.
+    const queryAt = leaf.search(/[?#]/);
+    const pathname = queryAt >= 0 ? leaf.slice(0, queryAt) : leaf;
+    let decodedPath;
+    try { decodedPath = decodeURIComponent(pathname); } catch { decodedPath = null; }
+    const unsafePath = (p) => /[\x00-\x1f\x7f]/.test(p) || /\\/.test(p) || /(?:^|\/)\.\.?(?:\/|$)/.test(p);
+    if (decodedPath === null || unsafePath(pathname) || unsafePath(decodedPath)) {
+      throw new HostError(HOST_MISSING, `非法路径：${String(leaf)}`, this.hostID, 400);
+    }
     if (leaf.startsWith('hosts', API_ROOT.length)) {
       const ch = leaf.length === API_HOSTS_END ? 0 : leaf.charCodeAt(API_HOSTS_END);
       if (ch === 0 || ch === 47 || ch === 63 || ch === 35) { // end, '/', '?', '#'
@@ -364,15 +376,41 @@ export class HostClient {
       const native = globalThis.window?.webkit?.messageHandlers?.loomApproval;
       const approval = native ? APPROVAL_RE.exec(leaf) : null;
       if (approval) {
-        if (init.signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        const signal = init.signal;
+        if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
         // WebKit binds the reply to this message/document. The native handler
         // validates the actual main-frame origin and resolves this exact host;
         // no HTTP-token-derived session can enter that channel.
-        return Promise.resolve().then(() => native.postMessage({ hostID: this.hostID, approvalID: approval[1], action: approval[2] })).then((reply) => {
-          if (!Number.isInteger(reply?.status) || reply.status < 200 || reply.status > 599 || typeof reply.text !== 'string') {
-            throw new HostError(HOST_UNREACHABLE, '原生审批响应无效，请回读审批状态', this.hostID, 502);
-          }
-          return new Response(reply.text, { status: reply.status, headers: { 'Content-Type': 'application/json', ...(reply.status === 401 ? { 'X-Loom-Remote-Host': this.hostID } : {}) } });
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener?.('abort', onAbort);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          const cleanup = () => signal?.removeEventListener?.('abort', onAbort);
+          signal?.addEventListener?.('abort', onAbort, { once: true });
+          Promise.resolve().then(() => {
+            if (settled) return;
+            return native.postMessage({ hostID: this.hostID, approvalID: approval[1], action: approval[2] });
+          }).then((reply) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try {
+              if (!Number.isInteger(reply?.status) || reply.status < 200 || reply.status > 599 || typeof reply.text !== 'string') {
+                reject(new HostError(HOST_UNREACHABLE, '原生审批响应无效，请回读审批状态', this.hostID, 502));
+                return;
+              }
+              resolve(new Response(reply.text, { status: reply.status, headers: { 'Content-Type': 'application/json', ...(reply.status === 401 ? { 'X-Loom-Remote-Host': this.hostID } : {}) } }));
+            } catch (error) { reject(error); }
+          }, (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(error);
+          });
         });
       }
     }

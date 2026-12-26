@@ -906,6 +906,7 @@ func ListTasksAfterDrain() (tasks []TaskMeta, drainErr, listErr error) {
 		tasks, listErr = ListTasksLenient()
 		return tasks, err, listErr
 	}
+	warmTaskUsage(context.Background(), caller)
 	var queueEmpty bool
 	var wakeTarget *TaskMeta
 	drainErr = withQueueLock(func() error {
@@ -1614,6 +1615,9 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 	t.ForceShared = spec.ForceShared
 	if p.Engine == "claude" && t.SessionID == "" {
 		t.SessionID = store.UUID()
+	}
+	if len(t.After) == 0 {
+		warmTaskUsageForAdmission(context.Background(), drainCaller)
 	}
 	var autoContinueOrig *TaskMeta
 	err = withQueueLock(func() error {

@@ -19,9 +19,16 @@ export function isChatFeedLive(chat) {
 export function syncChatFeed(chat) {
   const { hostID, ws, id } = chat.p;
   const session = chat.identity?.session;
-  const enabled = chat.canPoll() && chat.mode === 'latest' && session && !chat.waiting
-    && !chat.clearedSession && !chat.isDead() && (hostID === activeHostID()
-      ? hasCap(CAP.chatChanges) : hostDirectory().get(hostID)?.capabilities.includes(CAP.chatChanges));
+  const capable = hostID === activeHostID()
+    ? hasCap(CAP.chatChanges) : hostDirectory().get(hostID)?.capabilities.includes(CAP.chatChanges);
+  const pollable = chat.canPoll();
+  // A same-workspace tab switch hides a live pane (visible=false) without
+  // disposing it or disconnecting its element. Keep its feed so switching back
+  // does not re-open the socket and the unread badge keeps updating; a closed,
+  // disposed, or detached cross-workspace pane still leaves.
+  const parkedTab = !pollable && chat.active === true && !chat.disposed && chat.visible === false && chat.p?.el?.isConnected !== false && chat.el?.isConnected !== false;
+  const enabled = (pollable || parkedTab) && chat.mode === 'latest' && session && !chat.waiting
+    && !chat.clearedSession && !chat.isDead() && capable;
   let host = hosts.get(hostID);
   if (!enabled && !host?.panes.has(chat)) return;
   if (!host) hosts.set(hostID, host = { panes: new Map(), pending: false, feed: null });

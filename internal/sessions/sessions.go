@@ -1218,40 +1218,111 @@ func transcriptEntry(e os.DirEntry) bool {
 // claudeFiles lists main session transcripts. Subagent records below a
 // session's subagents/ directory are part of another conversation's team,
 // not entries of the history library.
+//
+// Old, unchanged project directories reuse their cached sorted manifest without
+// opening the directory; recently modified directories are always enumerated
+// normally. A cached root still re-checks each project directory's own Lstat
+// stamp, because adding a transcript below a project changes only that
+// project's stamp, not its parent's.
 func claudeFiles(ctx context.Context, home string) ([]string, error) {
-	projects := filepath.Join(home, "projects")
-	var files []string
-	var failures []error
-	err := readSessionDir(ctx, projects, func(d os.DirEntry) error {
-		if !d.IsDir() {
-			return nil
-		}
-		dir := filepath.Join(projects, d.Name())
-		err := readSessionDir(ctx, dir, func(e os.DirEntry) error {
-			if transcriptEntry(e) {
-				files = append(files, filepath.Join(dir, e.Name()))
-			}
-			return nil
-		})
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				failures = append(failures, err)
-			}
-		}
-		return nil
-	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root := filepath.Join(home, "projects")
+	info, err := os.Lstat(root)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			failures = append(failures, err)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.Mode().IsDir() {
+		return nil, nil // Do not follow a symlinked or non-directory root.
+	}
+	now := time.Now()
+	var files []string
+	var failures []error
+	var projectDirs []string
+	if cached, ok := codexDirManifests.lookup(root, info, now); ok {
+		projectDirs = cached.subdirs
+	} else {
+		walkErr := claudeReadDir(ctx, root, func(d os.DirEntry) error {
+			if d.IsDir() && !strings.HasPrefix(d.Name(), ".") {
+				projectDirs = append(projectDirs, filepath.Join(root, d.Name()))
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
+			}
+		}
+		sort.Strings(projectDirs)
+		if walkErr == nil && now.Sub(info.ModTime()) > codexDirStableAge {
+			// Cache only a stable directory whose stamp was unchanged across
+			// the read, so a concurrent mutation is never recorded as stable.
+			if after, aerr := os.Lstat(root); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(info) {
+				codexDirManifests.store(root, info, nil, projectDirs)
+			}
 		}
 	}
-	sort.Strings(files)
+	for _, dir := range projectDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dirInfo, err := os.Lstat(dir)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		if !dirInfo.Mode().IsDir() {
+			continue // Never follow a symlinked or replaced project directory.
+		}
+		if cached, ok := codexDirManifests.lookup(dir, dirInfo, now); ok {
+			files = append(files, cached.files...)
+			continue
+		}
+		var dirFiles []string
+		walkErr := claudeReadDir(ctx, dir, func(e os.DirEntry) error {
+			if transcriptEntry(e) {
+				dirFiles = append(dirFiles, filepath.Join(dir, e.Name()))
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if !errors.Is(walkErr, os.ErrNotExist) && !errors.Is(walkErr, syscall.ENOTDIR) {
+				failures = append(failures, walkErr)
+			}
+		}
+		if !slices.IsSorted(dirFiles) {
+			sort.Strings(dirFiles)
+		}
+		files = append(files, dirFiles...)
+		if walkErr == nil && now.Sub(dirInfo.ModTime()) > codexDirStableAge {
+			if after, aerr := os.Lstat(dir); aerr == nil && after.Mode().IsDir() &&
+				providers.StampTranscript(after) == providers.StampTranscript(dirInfo) {
+				codexDirManifests.store(dir, dirInfo, dirFiles, nil)
+			}
+		}
+	}
+	if !slices.IsSorted(files) {
+		sort.Strings(files)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

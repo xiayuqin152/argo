@@ -931,7 +931,16 @@ func (h *agentHub) teamForDigest(m model.Manifest, now time.Time) (teamView, err
 		v.View = handedView(v.View, v.HandedTo)
 		v.observed = raw
 		v.processExited = snap.ProcessExited
-		applyWakeup(&v, now)
+		applyWakeup(&v, now, track.ResetAt)
+		v.Members = currentMembers(v.Members, snap, manifest.Profile.Engine, track.ResetAt, now)
+		if stuckBeforeReset(v.Stuck, track.ResetAt) {
+			v.Stuck = nil
+		}
+		if v.Stuck != nil && v.Stuck.Suspected && v.State == state.Working {
+			v.Attention = state.AttentionStuck
+		} else if v.Attention == state.AttentionStuck && (v.Stuck == nil || !v.Stuck.Suspected) {
+			v.Attention = state.Attention(v.State, v.Unread, v.StateStartedAt, now)
+		}
 		return v
 	}
 
@@ -1165,15 +1174,10 @@ retry:
 		if needPerm {
 			permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
 			if manifest.Profile.Engine == "claude" {
-				if !permAnsweredAt.IsZero() {
-					for _, a := range snap.Agents {
-						if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
-							c := e.dialog
-							if !(c.terminal == terminal && c.inputAt.Equal(permAnsweredAt) && time.Since(c.at) < dialogCheckAge) {
-								needPermScreen = true
-							}
-							break
-						}
+				if !permAnsweredAt.IsZero() && snapshotPermissionDialogAfter(snap, permAnsweredAt) {
+					c := e.dialog
+					if !(c.terminal == terminal && c.inputAt.Equal(permAnsweredAt) && time.Since(c.at) < dialogCheckAge) {
+						needPermScreen = true
 					}
 				}
 				if !needPermScreen && hasStaleIdlePermissionAsk(snap, info, permAnsweredAt, probeNow) {
@@ -1262,14 +1266,9 @@ retry:
 			if needInfoFetch && needPerm {
 				permAnsweredAt = h.permissionAnsweredAt(terminal, info.InputAt, false)
 				if manifest.Profile.Engine == "claude" {
-					if !permAnsweredAt.IsZero() {
-						for _, a := range snap.Agents {
-							if a.Ask != nil && a.Ask.Kind == "permission" && permAnsweredAt.After(a.Ask.At) {
-								if !(curDialog.terminal == terminal && curDialog.inputAt.Equal(permAnsweredAt) && time.Since(curDialog.at) < dialogCheckAge) {
-									needPermScreen = true
-								}
-								break
-							}
+					if !permAnsweredAt.IsZero() && snapshotPermissionDialogAfter(snap, permAnsweredAt) {
+						if !(curDialog.terminal == terminal && curDialog.inputAt.Equal(permAnsweredAt) && time.Since(curDialog.at) < dialogCheckAge) {
+							needPermScreen = true
 						}
 					}
 					if !needPermScreen && hasStaleIdlePermissionAsk(snap, info, permAnsweredAt, probeNow) {
@@ -1536,14 +1535,7 @@ retry:
 		answeredAt := h.permissionAnsweredAt(terminal, info.InputAt, false) // under e.mu: never wait
 		open := false
 		if !answeredAt.IsZero() && manifest.Profile.Engine == "claude" {
-			after := false
-			for _, a := range snap.Agents {
-				if a.Ask != nil && a.Ask.Kind == "permission" && answeredAt.After(a.Ask.At) {
-					after = true
-					break
-				}
-			}
-			if after {
+			if snapshotPermissionDialogAfter(snap, answeredAt) {
 				if e.dialog.terminal == terminal && e.dialog.inputAt.Equal(answeredAt) && time.Since(e.dialog.at) < dialogCheckAge {
 					open = e.dialog.open
 				} else {
@@ -1640,13 +1632,18 @@ retry:
 	}
 	v.seenAt, v.resetAt = e.track.SeenAt, e.track.ResetAt
 	v.endUnseen = !v.endedAt.IsZero() && v.endedAt.After(v.seenAt)
-	applyWakeup(&v, time.Now())
+	applyWakeup(&v, time.Now(), e.track.ResetAt)
 	if v.Background > 0 {
 		v.BackgroundNames = bgCommandNames(snap.Agents)
 	}
 	if v.State == state.Error {
 		v.View.ErrorAt = raw.At.UTC() // the 「续跑」 claim identity
 		v.ResumeText = h.s.errorResumeText(raw.At, v.Error, time.Now())
+	}
+	if stuckBeforeReset(v.Stuck, e.track.ResetAt) {
+		// A reset ignores evidence before it (state.Of); an old stuck notice
+		// must not survive it.
+		v.Stuck = nil
 	}
 	if v.Stuck != nil && v.Stuck.Suspected && v.Stuck.Reason == "silent" && v.Stuck.Agent == "" && info != nil && info.Alive {
 		if e.workingChild.terminal == terminal && e.workingChild.pid == info.PID && e.workingChild.since.Equal(v.Stuck.Since) && e.workingChild.alive {
@@ -1656,6 +1653,10 @@ retry:
 	}
 	if v.Stuck != nil && v.Stuck.Suspected && v.State == state.Working {
 		v.Attention = state.AttentionStuck // v1.22: after error, before done-unread and working
+	} else if v.Attention == state.AttentionStuck && (v.Stuck == nil || !v.Stuck.Suspected) {
+		// A cleared reset/wakeup stuck notice must not leave an orphaned
+		// AttentionStuck behind.
+		v.Attention = state.Attention(v.State, v.Unread, v.StateStartedAt, now)
 	}
 	// A managed agent of another engine has no native hooks; the terminal's
 	// generic signals are the only evidence (v1.21). claude/codex keep their
@@ -1816,11 +1817,41 @@ retry:
 	return res, manifest, nil
 }
 
+// permissionDialogAfter reports whether at came after a permission dialog in
+// a.Ask or the side a.Permission.
+func permissionDialogAfter(a *model.Agent, at time.Time) bool {
+	for _, p := range []*model.Ask{a.Ask, a.Permission} {
+		if p != nil && p.Kind == "permission" && at.After(p.At) {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotPermissionDialogAfter(s model.Snapshot, at time.Time) bool {
+	for i := range s.Agents {
+		if permissionDialogAfter(&s.Agents[i], at) {
+			return true
+		}
+	}
+	return false
+}
+
+// stuckBeforeReset reports whether stuck evidence predates the last reset.
+func stuckBeforeReset(stuck *stuckView, resetAt time.Time) bool {
+	return !resetAt.IsZero() && stuck != nil && !stuck.Since.After(resetAt)
+}
+
 func hasPermissionAsk(s model.Snapshot) bool {
 	for i := range s.Agents {
 		a := &s.Agents[i]
-		if a.Ask != nil && a.Ask.Kind == "permission" && !a.Status.Ended() {
-			return true
+		if a.Status.Ended() {
+			continue
+		}
+		for _, p := range []*model.Ask{a.Ask, a.Permission} {
+			if p != nil && p.Kind == "permission" {
+				return true
+			}
 		}
 	}
 	return false
@@ -1836,8 +1867,10 @@ func hasStaleIdlePermissionCandidate(s model.Snapshot, answeredAt, now time.Time
 		if a.Status.Ended() {
 			continue
 		}
-		if a.Ask != nil && a.Ask.Kind == "permission" && !answeredAt.After(a.Ask.At) && now.Sub(a.Ask.At) >= stalePermissionIdleGrace {
-			return true
+		for _, p := range []*model.Ask{a.Ask, a.Permission} {
+			if p != nil && p.Kind == "permission" && !answeredAt.After(p.At) && now.Sub(p.At) >= stalePermissionIdleGrace {
+				return true
+			}
 		}
 	}
 	return false
@@ -1852,8 +1885,10 @@ func hasStaleIdlePermissionAsk(s model.Snapshot, info *ptyd.Info, answeredAt, no
 		if a.Status.Ended() {
 			continue
 		}
-		if a.Ask != nil && a.Ask.Kind == "permission" && !answeredAt.After(a.Ask.At) && info.OutputAt.After(a.Ask.At) && now.Sub(a.Ask.At) >= stalePermissionIdleGrace {
-			return true
+		for _, p := range []*model.Ask{a.Ask, a.Permission} {
+			if p != nil && p.Kind == "permission" && !answeredAt.After(p.At) && info.OutputAt.After(p.At) && now.Sub(p.At) >= stalePermissionIdleGrace {
+				return true
+			}
 		}
 	}
 	return false
@@ -2021,12 +2056,29 @@ func answeredPermissions(s model.Snapshot, inputAt time.Time, open bool) model.S
 		return s
 	}
 	agents := append([]model.Agent(nil), s.Agents...)
+	changed := false
 	for i := range agents {
 		a := &agents[i]
+		clearedAsk := false
 		if a.Ask != nil && a.Ask.Kind == "permission" && inputAt.After(a.Ask.At) {
 			a.Ask = nil
+			clearedAsk = true
+			changed = true
+		}
+		clearedPermission := false
+		if a.Permission != nil && a.Permission.Kind == "permission" && inputAt.After(a.Permission.At) {
+			a.Permission = nil
+			clearedPermission = true
+			changed = true
+		}
+		// A side permission dialog may share the turn with a question; only
+		// revive the agent when no question remains waiting.
+		if !a.Status.Ended() && (clearedAsk || (clearedPermission && a.Ask == nil)) {
 			model.SetAgentStatus(a, model.Active, inputAt)
 		}
+	}
+	if !changed {
+		return s
 	}
 	s.Agents = agents
 	return s
@@ -2061,13 +2113,7 @@ func (h *agentHub) permissionDialogOpen(ctx context.Context, e *agentRun, termin
 	if inputAt.IsZero() || e.manifest.Profile.Engine != "claude" {
 		return false
 	}
-	after := false
-	for _, a := range e.snap.Agents {
-		if a.Ask != nil && a.Ask.Kind == "permission" && inputAt.After(a.Ask.At) {
-			after = true
-		}
-	}
-	if !after {
+	if !snapshotPermissionDialogAfter(e.snap, inputAt) {
 		return false
 	}
 	c := e.dialog
@@ -2094,6 +2140,7 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 			return memberDetail{}, false, err
 		}
 		m, l := e.manifest, e.loader
+		resetAt := e.track.ResetAt
 		private := !e.loaded() && !e.memberHandoff
 		if private {
 			e.refreshAfterLoad = true
@@ -2106,7 +2153,7 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 			if err != nil {
 				return memberDetail{}, false, err
 			}
-			v, ok := buildMemberWithMetadata(m, snap, id, metadata)
+			v, ok := buildMemberWithMetadata(m, snap, id, metadata, resetAt)
 			return v, ok, nil
 		}
 	}
@@ -2133,7 +2180,7 @@ func (h *agentHub) member(ctx context.Context, run, id string) (memberDetail, bo
 			}
 		}
 	}
-	v, ok := buildMemberWithMetadata(e.manifest, snap, id, e.metadata)
+	v, ok := buildMemberWithMetadata(e.manifest, snap, id, e.metadata, e.track.ResetAt)
 	return v, ok, nil
 }
 

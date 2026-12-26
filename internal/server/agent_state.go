@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -309,8 +310,17 @@ func (h *agentHub) mark(ctx context.Context, run, terminal string, reset bool, i
 		// the questions just observed until this entry has a newer view.
 		e.waitingCurrent = waitingQuestionIDs(viewed)
 	}
-	if err := e.acknowledgeWaiting(ids); err != nil {
+	beforeWaiting := e.marks.WaitingSeen
+	nextWaiting, _ := waitingSeen(e.waitingCurrent, beforeWaiting, ids)
+	if e.track.SeenAt.Equal(prevTrack.SeenAt) && slices.Equal(nextWaiting, beforeWaiting) {
+		// Nothing about the persisted marks changed; avoid rewriting and
+		// fsyncing attention.json for every repeated /seen.
+		return nil
+	}
+	e.marks.WaitingSeen = nextWaiting
+	if err := e.saveMarks(); err != nil {
 		e.track = prevTrack
+		e.marks.WaitingSeen = beforeWaiting
 		return err
 	}
 	return nil

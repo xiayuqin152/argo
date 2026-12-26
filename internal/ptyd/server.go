@@ -1094,7 +1094,7 @@ func (s *Server) request(req Request) Response {
 		sortTerminals(terms)
 		list := make([]Info, len(terms))
 		if len(terms) == 1 {
-			list[0] = terms[0].info()
+			list[0] = terms[0].infoCached()
 		} else if len(terms) > 1 {
 			workers := min(len(terms), 8)
 			var next atomic.Int64
@@ -1105,7 +1105,7 @@ func (s *Server) request(req Request) Response {
 					if idx >= len(terms) {
 						return
 					}
-					list[idx] = terms[idx].info()
+					list[idx] = terms[idx].infoCached()
 				}
 			}
 			wg.Add(workers - 1)
@@ -2535,7 +2535,14 @@ var (
 // last reported with OSC 7; otherwise, or without OSC 7, that of the
 // foreground process group's leader (what the shell or the program running
 // in it has cd'ed to); else the start directory.
-func (t *terminal) info() Info {
+func (t *terminal) info() Info { return t.infoMode(true) }
+
+// infoCached is info for bulk reads (list, manifest): it may reuse a freshly
+// verified foreground directory for a short interval instead of probing every
+// terminal's process on every scan.
+func (t *terminal) infoCached() Info { return t.infoMode(false) }
+
+func (t *terminal) infoMode(fresh bool) Info {
 	t.mu.Lock()
 	info := t.infoLocked()
 	alive := t.meta.Alive
@@ -2546,8 +2553,16 @@ func (t *terminal) info() Info {
 		pgrp := t.foregroundGroup()
 		if osc != "" && pgrp == info.PID && isDirectory(osc) {
 			info.CwdNow = osc
-		} else if dir := t.foregroundCwd(pgrp); dir != "" {
-			info.CwdNow = dir
+		} else {
+			var dir string
+			if fresh {
+				dir = t.foregroundCwdFresh(pgrp)
+			} else {
+				dir = t.foregroundCwd(pgrp)
+			}
+			if dir != "" {
+				info.CwdNow = dir
+			}
 		}
 	}
 	return info
@@ -2563,9 +2578,16 @@ type cwdLookup struct {
 	ttl    time.Duration
 }
 
+// cwdCacheTTL is how long a verified foreground directory is reused by bulk
+// reads before probing the process again.
+const cwdCacheTTL = 750 * time.Millisecond
+
 func (l cwdLookup) resolve() (func(pgrp int) string, bool, time.Duration) {
 	if l.proc == nil {
-		return procCwd, runtime.GOOS == "darwin", 5 * time.Second
+		if runtime.GOOS == "darwin" {
+			return procCwd, true, 5 * time.Second
+		}
+		return procCwd, false, cwdCacheTTL
 	}
 	return l.proc, l.costly, l.ttl
 }
@@ -2573,34 +2595,90 @@ func (l cwdLookup) resolve() (func(pgrp int) string, bool, time.Duration) {
 // cwdCache is a terminal's last foreground-process directory.
 type cwdCache struct {
 	mu         sync.Mutex
+	gen        uint64
 	valid      bool
 	refreshing bool
 	pgrp       int
+	start      string
 	dir        string
 	at         time.Time
+}
+
+func cwdStart(pgrp int) string {
+	if pgrp <= 0 {
+		return ""
+	}
+	return procid.Start(pgrp)
+}
+
+func cwdStartMatches(cached string, pgrp int) bool {
+	if cached == "" {
+		return true
+	}
+	current := cwdStart(pgrp)
+	return current == "" || current == cached
 }
 
 // foregroundCwd is the directory of the foreground group's leader. Where that
 // is costly it is looked up at once only when the foreground group changed;
 // otherwise the cached directory is returned and, once older than cwdCacheTTL,
 // refreshed in the background (a `cd` shows up one refresh later), so neither
-// list nor the manifest writer ever waits for a lsof.
-func (t *terminal) foregroundCwd(pgrp int) string {
+// list nor the manifest writer ever waits for a lsof. On platforms where the
+// probe is cheap the verified directory is reused for cwdCacheTTL before a
+// synchronous refresh, while explicit single-terminal reads use
+// foregroundCwdFresh.
+func (t *terminal) foregroundCwd(pgrp int) string { return t.lookupForegroundCwd(pgrp, false) }
+
+// foregroundCwdFresh probes the foreground group now and updates the short
+// cache for subsequent bulk reads.
+func (t *terminal) foregroundCwdFresh(pgrp int) string {
+	return t.lookupForegroundCwd(pgrp, true)
+}
+
+func (t *terminal) lookupForegroundCwd(pgrp int, fresh bool) string {
 	proc, costly, ttl := t.cwd.resolve()
-	if !costly {
+	if !costly && ttl <= 0 {
 		return proc(pgrp)
 	}
 	c := &t.cwdCache
+	if !costly {
+		now := time.Now()
+		c.mu.Lock()
+		if !fresh && c.valid && c.pgrp == pgrp && c.dir != "" && now.Sub(c.at) < ttl &&
+			(c.start == "" || cwdStartMatches(c.start, pgrp)) {
+			dir := c.dir
+			c.mu.Unlock()
+			return dir
+		}
+		c.mu.Unlock()
+		dir := proc(pgrp)
+		start := cwdStart(pgrp)
+		c.mu.Lock()
+		c.valid, c.pgrp, c.start, c.dir, c.at = true, pgrp, start, dir, time.Now()
+		c.mu.Unlock()
+		return dir
+	}
+	if fresh {
+		dir := proc(pgrp)
+		start := cwdStart(pgrp)
+		c.mu.Lock()
+		c.gen++
+		c.valid, c.pgrp, c.start, c.dir, c.at = true, pgrp, start, dir, time.Now()
+		c.mu.Unlock()
+		return dir
+	}
 	c.mu.Lock()
-	if c.valid && c.pgrp == pgrp {
+	if c.valid && c.pgrp == pgrp && (c.start == "" || cwdStartMatches(c.start, pgrp)) {
 		dir := c.dir
 		if time.Since(c.at) >= ttl && !c.refreshing {
 			c.refreshing = true
+			gen := c.gen
 			go func() {
-				fresh := proc(pgrp)
+				freshDir := proc(pgrp)
+				start := cwdStart(pgrp)
 				c.mu.Lock()
-				if c.pgrp == pgrp {
-					c.dir, c.at = fresh, time.Now()
+				if c.pgrp == pgrp && c.gen == gen {
+					c.dir, c.start, c.at = freshDir, start, time.Now()
 				}
 				c.refreshing = false
 				c.mu.Unlock()
@@ -2611,8 +2689,10 @@ func (t *terminal) foregroundCwd(pgrp int) string {
 	}
 	c.mu.Unlock()
 	dir := proc(pgrp)
+	start := cwdStart(pgrp)
 	c.mu.Lock()
-	c.valid, c.pgrp, c.dir, c.at = true, pgrp, dir, time.Now()
+	c.gen++
+	c.valid, c.pgrp, c.start, c.dir, c.at = true, pgrp, start, dir, time.Now()
 	c.mu.Unlock()
 	return dir
 }
@@ -2906,6 +2986,19 @@ func (t *terminal) endGroup() {
 	if pid <= 0 {
 		return
 	}
+	leaderStart := t.shellStart
+	// A new process may reuse the leader's pid while its old group's signal
+	// window is still open; its start token differs and it must not be hit.
+	reused := func() bool {
+		if leaderStart == "" {
+			return false
+		}
+		current := procid.Start(pid)
+		return current != "" && current != leaderStart
+	}
+	if reused() {
+		return
+	}
 	if syscall.Kill(-pid, 0) != nil {
 		return
 	}
@@ -2914,11 +3007,16 @@ func (t *terminal) endGroup() {
 	go func() {
 		deadline := time.Now().Add(grace)
 		for {
+			if reused() {
+				return
+			}
 			if syscall.Kill(-pid, 0) != nil {
 				return
 			}
 			if !time.Now().Before(deadline) {
-				syscall.Kill(-pid, syscall.SIGKILL)
+				if !reused() {
+					syscall.Kill(-pid, syscall.SIGKILL)
+				}
 				return
 			}
 			step := 50 * time.Millisecond

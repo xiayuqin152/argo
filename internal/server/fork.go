@@ -160,6 +160,16 @@ func (s *Server) fork(run string, req forkRequest) (forkView, error) {
 			return forkView{}, err
 		}
 	}
+	// A fork on the same CLI keeps the source session's explicit model (for
+	// example the model picked for that launch); the catalog profile alone does
+	// not carry it. Another CLI or engine keeps its own settings.
+	if target.Engine == source.Profile.Engine && target.Name == source.Profile.Name && (target.Engine == "claude" || target.Engine == "codex") {
+		if modelName := providers.ProfileModel(source.Profile); modelName != "" && providers.ProfileModel(target) != modelName {
+			if target, err = providers.WithModel(target, modelName); err != nil {
+				return forkView{}, invalid("%s", err.Error())
+			}
+		}
+	}
 	// Resolved here: ptyd may have been started with another PATH. The
 	// detected path first (api.md v1.21), else the command looked up.
 	cli, err := profileExecutable(target)

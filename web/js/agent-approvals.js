@@ -20,10 +20,22 @@ const states = new Map(); // hostID -> pending cache and snapshot/event ordering
 const keyOf = (hostID, item) => `${hostID}:${item.id}`;
 function stateOf(hostID) {
   let state = states.get(hostID);
-  if (!state) { state = { items: new Map(), decisions: new Map(), versions: new Map(), seq: 0, request: 0, applied: 0 }; states.set(hostID, state); }
+  if (!state) { state = { items: new Map(), decisions: new Map(), versions: new Map(), seq: 0, request: 0, applied: 0, readySnapshot: 0 }; states.set(hostID, state); }
   return state;
 }
 export function approvalSnapshotVersion(hostID) { return stateOf(hostID).request; }
+
+// Read-only view of the host-wide approval cache once an authoritative list
+// refresh has both completed and published its full item set. Returns null
+// before that point, while a newer refresh is in flight, or after a failed
+// refresh so callers fall back to their own request.
+export function getCachedApprovalItems(hostID) {
+  const state = states.get(hostID);
+  if (!state || !(state.readySnapshot > 0) || state.readySnapshot !== state.request) return null;
+  const items = new Map(state.items);
+  for (const [id, decision] of state.decisions) items.set(id, decision.item);
+  return { items: [...items.values()], snapshot: state.readySnapshot };
+}
 
 function sessionUndo(hostApi, result) {
   if (!result?.trash) return;
@@ -218,9 +230,13 @@ async function refresh(client) {
     // request order; per-item feed events remain on the live path above.
     const items = new Map(state.items);
     for (const [id, decision] of state.decisions) items.set(id, decision.item);
+    // Only publish this snapshot as cache-ready at the same synchronous point
+    // as the bus echo, after every pending and resolved-missing item landed.
+    state.readySnapshot = request;
     bus.emit('agent-approval', { hostID, live: false, snapshot: request, items: [...items.values()] });
   } catch (e) {
     if (request < state.applied) return;
+    state.readySnapshot = 0;
     if (activeClient().hostID === hostID) toastError('读取审批卡失败：', e);
   }
 }

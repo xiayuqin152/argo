@@ -205,6 +205,7 @@ type Page struct {
 	chat       bool
 	nav        bool
 	navRole    string
+	navSearch  bool
 	scanLimit  int64
 }
 
@@ -370,8 +371,10 @@ func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (P
 		return Page{}, err
 	}
 	// A search can land on a valid JSON object at physical EOF. Only the
-	// explicit jump reads it. Live cursors still wait for the newline.
-	if !chat && offset == size && stamp.Size > size && stamp.Size-size <= maxSearchLine {
+	// explicit jump reads it. Live cursors still wait for the newline, so
+	// End/Size stay on the last newline boundary: once the writer adds the
+	// newline, End remains a valid cursor for ReadPageAfter.
+	if offset == size && stamp.Size > size && stamp.Size-size <= maxSearchLine {
 		line, err := readChatSpan(ctx, f, size, stamp.Size)
 		if err != nil {
 			return Page{}, err
@@ -380,7 +383,6 @@ func (s Session) readPageAround(ctx context.Context, offset int64, chat bool) (P
 			return Page{}, err
 		} else if ok {
 			after.Records = append(after.Records, rec)
-			after.End, after.Size = stamp.Size, stamp.Size
 		}
 	}
 	before.Records = append(before.Records, after.Records...)
@@ -613,7 +615,7 @@ func recordWanted(engine string, p *Page, head []byte) bool {
 
 func decodePageRecord(engine string, start int64, line []byte, p *Page) (PageRecord, bool, error) {
 	if p.nav && len(line) <= maxRecord {
-		return decodeNavPageRecord(engine, p.navRole, start, line)
+		return decodeNavPageRecord(engine, p.navRole, start, line, p.navSearch)
 	}
 	o, err := DecodeChatRecord(line)
 	if p.chat {

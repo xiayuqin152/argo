@@ -193,7 +193,8 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			}
 			note, err := store.ReadEndNote(m)
 			if err != nil {
-				return nil, nil, err
+				log.Printf("restore: read end note of %s: %v", m.ID, err)
+				note = model.EndNote{}
 			}
 			reason, ended := rt.End(note)
 			if note.Dismissed || !offered(reason) {

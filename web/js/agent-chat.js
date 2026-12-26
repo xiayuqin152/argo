@@ -2,7 +2,7 @@
 // remains mounted and connected; only this presentation and its polling pause.
 import { h, bus, asset, icon, isMac } from './util.js';
 import { apiFor } from './api.js';
-import { approvalSnapshotVersion, agentApprovalCard } from './agent-approvals.js';
+import { approvalSnapshotVersion, agentApprovalCard, getCachedApprovalItems } from './agent-approvals.js';
 import { app } from './state.js';
 import { activeHostID, hostDirectory } from './host-client.js';
 import { registerDialog, menuOpen } from './ui.js';
@@ -154,18 +154,44 @@ function flashCopyButton(btn) {
 function onCommentFlashEnd(e) {
   const node = e.currentTarget || e.target;
   if (!e.animationName || e.animationName === 'chat-comment-flash') {
-    if (node?.dataset) delete node.dataset.commentFlash;
-    node?.removeEventListener?.('animationend', onCommentFlashEnd);
+    clearCommentFlash(node);
+  }
+}
+function clearCommentFlash(node) {
+  if (node?._commentFlashTimer && typeof clearTimeout === 'function') {
+    clearTimeout(node._commentFlashTimer);
+    node._commentFlashTimer = 0;
+  }
+  if (node?.dataset) delete node.dataset.commentFlash;
+  node?.removeEventListener?.('animationend', onCommentFlashEnd);
+}
+function prefersReducedMotion() {
+  try {
+    return typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
   }
 }
 function flashCommentSource(node) {
   if (!node?.dataset) return;
+  if (node._commentFlashTimer && typeof clearTimeout === 'function') {
+    clearTimeout(node._commentFlashTimer);
+    node._commentFlashTimer = 0;
+  }
   if (node.dataset.commentFlash === 'true') {
     delete node.dataset.commentFlash;
     void node.offsetWidth;
   }
   node.dataset.commentFlash = 'true';
   node.addEventListener?.('animationend', onCommentFlashEnd);
+  // Reduced motion sets `animation: none`, so animationend never fires and
+  // the highlight attribute/listener would stay stuck on the message node.
+  if (prefersReducedMotion() && typeof setTimeout === 'function') {
+    node._commentFlashTimer = setTimeout(() => {
+      node._commentFlashTimer = 0;
+      clearCommentFlash(node);
+    }, 1000);
+  }
 }
 function dispatchDisclosureToggle(det) {
   if (typeof det.dispatchEvent === 'function' && typeof Event === 'function') {
@@ -417,6 +443,7 @@ export class AgentChat {
     this.api = apiFor(pane.hostID);
     this.scope = chatScope(pane);
     this.active = false;
+    this.disposed = false;
     this.items = new Map();
     this.windowPage = new ChatWindow();
     this.pending = [];
@@ -544,7 +571,13 @@ export class AgentChat {
         return;
       }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
-      const scope = det.closest?.('.chat-turn-body') || det.closest?.('.chat-process') || this.list;
+      let scope = det.closest?.('.chat-turn-body');
+      if (!scope) {
+        scope = det.closest?.('.chat-process');
+        // Element.closest includes the element itself; a standalone .chat-process
+        // must walk its siblings through the parent container instead.
+        if (!scope || scope === det) scope = det.parentElement || this.list;
+      }
       const summaries = [...(scope.querySelectorAll?.('summary') || [])].filter(isVisibleSummary);
       const idx = summaries.indexOf(e.target);
       if (idx < 0 || !summaries.length) return;
@@ -1023,6 +1056,17 @@ export class AgentChat {
           this.renderQuestion(); this.renderBackgroundStatus?.(this.currentCard());
         }
         this.syncQueue();
+        if (this.mode === 'history' && this.canPoll()) {
+          if (this.hasObservedSessionChange()) {
+            if (!this.loading) this.schedulePoll(120);
+          } else {
+            this.pendingIdentityCheck = true;
+            if (!this.loading) {
+              const card = this.currentCard();
+              this.schedulePoll(card?.state === 'working' || !!card?.compacting ? null : 150);
+            }
+          }
+        }
         if (!this.loading && this.canPoll() && this.pollDelay > 1200) {
           const card = this.currentCard();
           if (card?.state === 'working' || !!card?.compacting) this.schedulePoll();
@@ -1770,7 +1814,7 @@ export class AgentChat {
         const refs = Array.isArray(draft.refs) ? draft.refs : [];
         if (text || refs.length) {
           this.pendingDraft = { text, caretStart: draft.caret || 0, caretEnd: draft.caret || 0,
-            inc: ((this.pendingDraft?.inc) || 0) + 1, gen: this.draftGen || 0 };
+            refs: [...refs], inc: ((this.pendingDraft?.inc) || 0) + 1, gen: this.draftGen || 0 };
         } else {
           this.pendingDraft = null;
         }
@@ -1824,7 +1868,8 @@ export class AgentChat {
     const resumed = this.resumedDraft?.session === curSession ? this.resumedDraft : null;
     const pending = this.pendingDraftTarget() && !this.draftTargetRun();
     const memory = pending && this.pendingDraft && (this.pendingDraft.gen || 0) === (this.draftGen || 0)
-      ? { text: this.pendingDraft.text, caret: this.pendingDraft.caretStart, refs: [] } : null;
+      ? { text: this.pendingDraft.text, caret: this.pendingDraft.caretStart,
+        refs: Array.isArray(this.pendingDraft.refs) ? [...this.pendingDraft.refs] : [] } : null;
     const d = resumed || memory || (typeof store !== 'undefined' && typeof loadDrafts === 'function'
       ? loadDrafts(store, this.draftStoreKey).get(this.draftID) : null);
     this.draftRun = this.identity?.run || this.unboundWritable?.run || this.waitingRun || this.p?.agent?.run || '';
@@ -2057,7 +2102,17 @@ export class AgentChat {
     if (!this.canPoll()) this.syncChatFeed?.(this);
   }
   transcriptChanged() {
-    if (!this.canPoll() || this.mode !== 'latest') return;
+    if (!this.canPoll()) return;
+    if (this.mode === 'history') {
+      // A history page is pinned: light the jump indicator and probe
+      // identity/EOF lazily on the next tick instead of restarting periodic
+      // tail polling.
+      this.markHistoryNewActivity();
+      this.pendingIdentityCheck = true;
+      this.schedulePoll(150);
+      return;
+    }
+    if (this.mode !== 'latest') return;
     // A write during a read can belong to the next page. Remember it once,
     // without interrupting the request or starting concurrent reads.
     if (this.loading) this.dirtyTranscript = true;
@@ -2138,6 +2193,7 @@ export class AgentChat {
       const ctl = new AbortController();
       this.identityProbeController = ctl;
       let switched = false;
+      let transcriptGrew = false;
       try {
         const probe = await this.api.terminalChat(this.p.id, { identity: 1 }, ctl.signal);
         if (ctl.signal.aborted || this.disposed || seq !== this.seq || this.mode !== 'history') return;
@@ -2146,6 +2202,7 @@ export class AgentChat {
         switched = !!probe?.cleared || !!probe?.waiting
           || (nextKey !== null && nextKey !== expectedKey)
           || (nextSource && nextSource !== expectedSource);
+        transcriptGrew = !switched && typeof probe?.end === 'number' && this.transcriptSize > 0 && probe.end > this.transcriptSize;
       } catch { /* keep history page undisturbed on transient probe error */ }
       finally {
         if (this.identityProbeController === ctl) this.identityProbeController = null;
@@ -2155,8 +2212,12 @@ export class AgentChat {
         await this.load('latest');
         return;
       }
+      if (transcriptGrew) this.markHistoryNewActivity();
       if (this.pendingIdentityCheck) this.schedulePoll(150);
-      else this.schedulePoll();
+      else if (this.mode !== 'history' || this.hasObservedSessionChange()) this.schedulePoll();
+    } else if (this.mode === 'history' && !this.pendingIdentityCheck && !this.hasObservedSessionChange()) {
+      // A pinned history page has nothing to tail; agent-event, terminal-state
+      // or returning to latest re-arms polling when the session changes.
     } else this.schedulePoll();
   }
   applyWaitingPage(page) {
@@ -2458,7 +2519,7 @@ export class AgentChat {
     if (dir === 'around' || dir === 'latest' || ((dir === 'before' || dir === 'after') && this.loading && this.loadingDir === 'tail')) this.cancelRead();
     if (this.loading || this.disposed) return;
     if (dir !== 'tail') this.pendingJumpLatest = false;
-    this.pendingIdentityCheck = false;
+    if (dir !== 'before' && dir !== 'after' && dir !== 'around') this.pendingIdentityCheck = false;
     const winOpts = this.windowReadOpts();
     if (this.windowPage.move(dir, this.continuousHistory, winOpts)) { this.showWindow(dir, true, true, fill); this.schedulePoll(); return; }
     clearTimeout(this.timer);
@@ -2927,6 +2988,14 @@ export class AgentChat {
       this.jumpLabel.textContent = '回到最新';
     }
     this.tailEnd = undefined;
+  }
+  markHistoryNewActivity() {
+    if (this.mode !== 'history') return;
+    if (this.jump) {
+      if (this.jump.hidden !== false) this.jump.hidden = false;
+      if (this.jump.dataset && this.jump.dataset.unseen !== 'true') this.jump.dataset.unseen = 'true';
+    }
+    if (this.jumpLabel && this.jumpLabel.textContent !== '有新消息') this.jumpLabel.textContent = '有新消息';
   }
   invalidateSession(reason = 'cursor', nextTargetRun = '') {
     this.flushCommentEdit?.({ restoreFocus: false, silentInvalid: true, render: true });
@@ -5259,7 +5328,11 @@ export class AgentChat {
     const disabled = !!this.modelSwitching && !this.modelSwitching.dialog;
     if (this.modelBtn.disabled !== disabled) this.modelBtn.disabled = disabled;
     const permission = (bound || launchUnbound) && card?.permission || '';
-    const modelKey = `${observed || ''}\0${selected || ''}\0${defaultModel || ''}\0${effort}\0${permission}`;
+    const permissionArgs = Array.isArray(card?.permissionArgs) ? card.permissionArgs.filter(Boolean).join('\0') : '';
+    const permissionAllowed = Array.isArray(card?.permissionAllowed) ? card.permissionAllowed.filter(Boolean).join('\0') : '';
+    const permissionFrom = (bound || launchUnbound) && card?.permissionFrom || '';
+    const engine = this.currentEngine();
+    const modelKey = `${engine}\0${observed || ''}\0${selected || ''}\0${defaultModel || ''}\0${effort}\0${permission}\0${permissionArgs}\0${permissionAllowed}\0${permissionFrom}`;
     if (this.lastModelKey === modelKey) return;
     this.lastModelKey = modelKey;
     const model = observed || (selected ? `预选 ${selected}` : (defaultModel || '选择模型'));
@@ -6674,10 +6747,11 @@ export class AgentChat {
     this.approvalsLoading = true;
     this.approvalsInFlight = (this.approvalsInFlight || 0) + 1;
     const context = this.sessionContext();
-    const snapshot = approvalSnapshotVersion(this.p.hostID);
+    const cached = typeof getCachedApprovalItems === 'function' ? getCachedApprovalItems(this.p.hostID) : null;
+    const snapshot = cached ? cached.snapshot : approvalSnapshotVersion(this.p.hostID);
     const seq = this.approvalSeq || 0, request = this.approvalRequestSeq = (this.approvalRequestSeq || 0) + 1;
     try {
-      const response = await this.api.agentApprovals();
+      const response = cached || await this.api.agentApprovals();
       if (!this.sameSession(context) || request < (this.approvalAppliedSeq || 0) || (this.approvalGlobalSnapshot || 0) > snapshot) return;
       this.approvalAppliedSeq = request;
       const pending = new Map((response.items || []).map((it) => this.normalizeApprovalItem(it)).filter((item) => item.status === 'pending').map((item) => [item.id, item]));

@@ -6,13 +6,58 @@ import { modal } from './ui.js';
 import { copyText } from './clipboard.js';
 import { clientFor, pageHostID } from './host-client.js';
 import { ensureMediaKey, mediaURL } from './page-key.js';
-import { sanitizeMermaidSVG, namespaceMermaidSVGIds } from './chat-code-model.js';
+import { sanitizeMermaidSVG, namespaceMermaidSVGIds as sanitizeNamespaceMermaidSVGIds } from './chat-code-model.js';
 
 const SVG_CACHE_MAX = 64;
+const TRUSTED_SVG_MAX = 128;
 const svgCache = new Map(); // "${theme}\0${source}" -> sanitized SVG string
+// Strings produced by our own sanitizer/namespacer for this module. External
+// input always goes through sanitizeMermaidSVG; only identical strings that
+// already passed it skip the repeated DOMParser + attribute walk on mount/zoom.
+const trustedSVGs = new Map();
 let mermaidLoadPromise = null;
 let renderChain = Promise.resolve();
 let mermaidSeq = 0;
+
+function rememberTrustedSVG(svg) {
+  if (!svg) return svg;
+  trustedSVGs.delete(svg);
+  trustedSVGs.set(svg, true);
+  while (trustedSVGs.size > TRUSTED_SVG_MAX) trustedSVGs.delete(trustedSVGs.keys().next().value);
+  return svg;
+}
+
+function isTrustedSVG(svg) {
+  if (!trustedSVGs.has(svg)) return false;
+  trustedSVGs.delete(svg);
+  trustedSVGs.set(svg, true);
+  return true;
+}
+
+function sanitizeTrustedSVG(rawSvg) {
+  if (isTrustedSVG(rawSvg)) return rawSvg;
+  const clean = sanitizeMermaidSVG(rawSvg);
+  return clean ? rememberTrustedSVG(clean) : '';
+}
+
+// Same ID namespacing as chat-code-model's namespaceMermaidSVGIds, but skips
+// re-running the full sanitizer for already-sanitized module-local strings.
+function namespaceMermaidSVGIds(svg, suffix) {
+  if (!isTrustedSVG(svg)) return rememberTrustedSVG(sanitizeNamespaceMermaidSVGIds(svg, suffix));
+  if (!svg || !suffix) return svg;
+  const ids = new Set();
+  for (const m of svg.matchAll(/\bid="([A-Za-z0-9_.:-]+)"/g)) ids.add(m[1]);
+  if (!ids.size) return svg;
+  const out = svg
+    .replace(/(<style(?=[\s>])[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, (_, open, css, close) => {
+      const nextCss = css.replace(/(^|[^A-Za-z0-9_.:-])#([A-Za-z0-9_.:-]+)(?![A-Za-z0-9_.:-])/g, (m, pre, id) => (ids.has(id) ? `${pre}#${id}-${suffix}` : m));
+      return `${open}${nextCss}${close}`;
+    })
+    .replace(/\bid="([A-Za-z0-9_.:-]+)"/g, (full, id) => (ids.has(id) ? `id="${id}-${suffix}"` : full))
+    .replace(/url\((['"]?)#([A-Za-z0-9_.:-]+)\1\)/g, (full, q, id) => (ids.has(id) ? `url(${q}#${id}-${suffix}${q})` : full))
+    .replace(/\b((?:[A-Za-z_:][\w:.-]*:)?href)="#([A-Za-z0-9_.:-]+)"/gi, (full, attr, id) => (ids.has(id) ? `${attr}="#${id}-${suffix}"` : full));
+  return rememberTrustedSVG(out);
+}
 
 function isDarkTheme() {
   if (typeof document === 'undefined') return true;
@@ -71,7 +116,7 @@ export function loadMermaidLibrary() {
 let zoomModalSeq = 0;
 
 function mountSanitizedSVG(container, rawSvg) {
-  const clean = sanitizeMermaidSVG(rawSvg);
+  const clean = sanitizeTrustedSVG(rawSvg);
   if (!clean) {
     container.replaceChildren?.();
     return false;
@@ -96,11 +141,11 @@ export function mountNamespacedMermaidSVG(container, rawSvg) {
 
 export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'default') {
   const cached = getCachedSVG(theme, text);
-  if (cached) return cached;
+  if (cached) return rememberTrustedSVG(cached);
   let result = '';
   renderChain = renderChain.catch(() => {}).then(async () => {
     const again = getCachedSVG(theme, text);
-    if (again) { result = again; return; }
+    if (again) { result = rememberTrustedSVG(again); return; }
     const lib = await loadMermaidLibrary();
     lib.initialize({
       startOnLoad: false,
@@ -118,7 +163,7 @@ export async function renderMermaidSVG(text, theme = isDarkTheme() ? 'dark' : 'd
       ],
     });
     const out = await lib.render(`argo-chat-mmd-${++mermaidSeq}`, text);
-    const clean = sanitizeMermaidSVG(out?.svg || '');
+    const clean = sanitizeTrustedSVG(out?.svg || '');
     if (!clean) throw new Error('未生成有效图表 SVG');
     putCachedSVG(theme, text, clean);
     result = clean;

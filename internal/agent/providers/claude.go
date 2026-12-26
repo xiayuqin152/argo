@@ -2102,11 +2102,11 @@ func (f *claudeFile) applyUserOrAssistantWire(
 		}
 	case w.IsAPIErrorMessage:
 		f.clearAsk(agent, stamp)
-		text := claudeContentTextBlocks(blocks)
+		text := firstNonEmpty(claudeContentTextBlocks(blocks), contentStr)
 		claudeFail(agent, stamp, classifyAPIError(errStr, text, stamp, true), text)
 	case stopReason == "refusal":
 		f.clearAsk(agent, stamp)
-		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(claudeContentTextBlocks(blocks), "模型拒绝了这次请求"))
+		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(claudeContentTextBlocks(blocks), contentStr, "模型拒绝了这次请求"))
 	case claudeTurnEnd(stopReason):
 		if !asked {
 			f.clearAsk(agent, stamp)
@@ -2931,11 +2931,11 @@ func (f *claudeFile) applyRecord(o object, agent *model.Agent, s *model.Snapshot
 		// stream) as a synthetic assistant message and ends the turn.
 		// The record's "error" is the kind StopFailure reports too.
 		f.clearAsk(agent, stamp)
-		text := contentText(content)
+		text := firstNonEmpty(contentText(content), str(content))
 		claudeFail(agent, stamp, classifyAPIError(str(o["error"]), text, stamp, true), text)
 	case str(message["stop_reason"]) == "refusal":
 		f.clearAsk(agent, stamp)
-		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(contentText(content), "模型拒绝了这次请求"))
+		claudeFail(agent, stamp, policyRefusal, firstNonEmpty(contentText(content), str(content), "模型拒绝了这次请求"))
 	case claudeTurnEnd(str(message["stop_reason"])):
 		// An assistant turn ended; a subagent can receive another prompt, so
 		// only a parent's completion result or native Stop hook completes it.

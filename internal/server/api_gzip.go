@@ -128,7 +128,12 @@ func (rw *apiGzipResponseWriter) Write(p []byte) (int, error) {
 	}
 	if rw.deferPlain {
 		rw.deferPlain = false
-		if len(p) > 0 {
+		ct := rw.Header().Get("Content-Type")
+		if ct != "" {
+			if apiCompressibleContentType(ct) {
+				ensureVaryAcceptEncoding(rw.Header())
+			}
+		} else if len(p) > 0 {
 			sample := p
 			if len(sample) > 512 {
 				sample = sample[:512]
@@ -149,12 +154,18 @@ func (rw *apiGzipResponseWriter) Write(p []byte) (int, error) {
 		rw.buf = append(rw.buf, p...)
 		return len(p), nil
 	}
+	if rw.Header().Get("Content-Encoding") != "" {
+		return rw.emitPlainAndWrite(p)
+	}
 	if rw.Header().Get("Content-Type") == "" {
 		sniffed := http.DetectContentType(combinedSample(rw.buf, p))
 		if !apiCompressibleContentType(sniffed) {
+			rw.Header().Set("Content-Type", sniffed)
 			return rw.emitPlainAndWrite(p)
 		}
 		rw.Header().Set("Content-Type", sniffed)
+	} else if ct := rw.Header().Get("Content-Type"); !apiCompressibleContentType(ct) {
+		return rw.emitPlainAndWrite(p)
 	}
 	return rw.startGzipAndWrite(p)
 }
@@ -222,6 +233,9 @@ func (rw *apiGzipResponseWriter) FlushError() error {
 		}
 	case rw.deferPlain:
 		rw.deferPlain = false
+		if apiCompressibleContentType(rw.Header().Get("Content-Type")) {
+			ensureVaryAcceptEncoding(rw.Header())
+		}
 		rw.w.WriteHeader(rw.status)
 	}
 	return http.NewResponseController(rw.w).Flush()
@@ -280,6 +294,9 @@ func (rw *apiGzipResponseWriter) finish(completed bool) {
 		_ = rw.emitBufferedPlain()
 	case rw.deferPlain:
 		rw.deferPlain = false
+		if apiCompressibleContentType(rw.Header().Get("Content-Type")) {
+			ensureVaryAcceptEncoding(rw.Header())
+		}
 		rw.w.WriteHeader(rw.status)
 	}
 }

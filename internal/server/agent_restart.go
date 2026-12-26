@@ -138,6 +138,9 @@ func (s *Server) restartAgentWithModelOptions(run string, force, fresh bool, col
 		if m.Profile.Engine != "codex" {
 			return restartResult{}, invalid("仅 0 轮 Codex 新会话支持 fresh 模式切换模型")
 		}
+		if m.ForkSourceID != "" {
+			return restartResult{}, errHeld{"这个 Codex 是分叉会话，带有父会话上下文，不能使用新建会话切换模型；请刷新后按续接方式切换"}
+		}
 		if s.AgentResumable(m) || providers.BindExplicit(m).SessionID != "" || providers.LiveCodexThread(m) != "" {
 			return restartResult{}, errHeld{"这个 Codex 已有原生会话，不能使用新建会话切换模型；请刷新后按续接方式切换"}
 		}

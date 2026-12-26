@@ -36,6 +36,7 @@ export function createSourceLinkProber({
   let observer = null;
   let timer = 0;
   let inflight = false;
+  let flushGen = 0;
   const inflightCtls = new Set();
   let disposed = false;
   let epoch = 0;
@@ -289,11 +290,12 @@ export function createSourceLinkProber({
     }
     if (!entries.length) return;
     inflight = true;
+    const myGen = ++flushGen;
     const ctl = new AbortController();
     inflightCtls.add(ctl);
     try {
       const results = await probeLocalPaths(entries.map(([, b]) => b.file), { signal: ctl.signal });
-      if (disposed || ctl.signal.aborted || !Array.isArray(results)) return;
+      if (disposed || ctl.signal.aborted || myGen !== flushGen || !Array.isArray(results)) return;
       const now = Date.now();
       const applyBatch = () => {
         for (let i = 0; i < entries.length; i++) {
@@ -320,11 +322,15 @@ export function createSourceLinkProber({
       };
       withMutate(applyBatch);
     } catch (e) {
-      if (ctl.signal.aborted || e?.name === 'AbortError') return;
+      if (ctl.signal.aborted || e?.name === 'AbortError' || myGen !== flushGen) return;
     } finally {
       inflightCtls.delete(ctl);
-      inflight = false;
-      if (!disposed && pendingByKey.size) scheduleFlush();
+      // clearPending() advanced flushGen and released the lock; a stale probe
+      // settling later must not clear a newer flush's inflight flag or reschedule.
+      if (myGen === flushGen) {
+        inflight = false;
+        if (!disposed && pendingByKey.size) scheduleFlush();
+      }
     }
   }
 
@@ -369,6 +375,8 @@ export function createSourceLinkProber({
     },
     clearPending() {
       epoch++;
+      flushGen++;
+      inflight = false;
       if (timer && typeof clearTimeout === 'function') {
         clearTimeout(timer);
         timer = 0;

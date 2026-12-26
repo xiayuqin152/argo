@@ -75,6 +75,7 @@ type runState struct {
 	runtimeCache    runtimeFileCache
 	statuslineCache statuslineFileCache
 	rebound         time.Time // last Codex process re-check for a /new
+	unboundChecked  time.Time // last unbound Codex process discovery with no session found
 	// exitCutoff is runtime.Exited + exitFlushGrace for an ended managed run;
 	// once past the cutoff (or after hitting a post-cutoff record), nativeFrozen
 	// freezes native transcript/subagent/workflow disk reads so a later manual

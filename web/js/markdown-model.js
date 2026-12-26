@@ -1159,6 +1159,7 @@ export function repairStreamingTail(suffix) {
   let firstMutatedLine = Infinity;
 
   // Step 1: hold back an incomplete trailing table divider or incomplete trailing body row (no trailing \n yet).
+  let truncatedTableTail = false;
   if (!s.endsWith('\n') && nLines >= 2) {
     const lastIdx = nLines - 1;
     const lastLine = workingLines[lastIdx];
@@ -1167,6 +1168,7 @@ export function repairStreamingTail(suffix) {
       || /^[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(lastLine);
     if (inProgressDivider && hasUnescapedTablePipe(prevLine) && parseTableDivider(prevLine) === 0) {
       workingLines = workingLines.slice(0, lastIdx);
+      truncatedTableTail = true;
       mutated = true;
       firstMutatedLine = Math.min(firstMutatedLine, lastIdx - 1);
     } else if (/^[ \t]*\|/.test(lastLine) || hasUnescapedTablePipe(lastLine)) {
@@ -1176,6 +1178,7 @@ export function repairStreamingTail(suffix) {
       }
       if (k >= 1 && parseTableDivider(workingLines[k]) > 0 && hasUnescapedTablePipe(workingLines[k - 1])) {
         workingLines = workingLines.slice(0, lastIdx);
+        truncatedTableTail = true;
         mutated = true;
         firstMutatedLine = Math.min(firstMutatedLine, k - 1);
       }
@@ -1187,9 +1190,17 @@ export function repairStreamingTail(suffix) {
   }
 
   // Step 2: repair the final line's trailing half-written link/image or unclosed emphasis (outside code/math).
+  // When Step 1 rolled back an incomplete trailing table row, the new final line is a completed table
+  // row: appending a closing marker after its trailing `|` would corrupt the table's right boundary.
+  // Ordinary prose lines that merely contain `|` still converge through Step 2.
   const tailIdx = workingLines.length - 1;
   let tail = workingLines[tailIdx];
-  if (tail) {
+  const tailIsCompletedTableRow = truncatedTableTail && hasUnescapedTablePipe(tail) && (
+    /^[ \t]*\|/.test(tail)
+    || (hasTrailingUnescapedPipe(tail) && splitTableRow(tail).length >= 2)
+    || (tailIdx >= 1 && parseTableDivider(workingLines[tailIdx - 1]) > 0)
+  );
+  if (tail && !tailIsCompletedTableRow) {
     const st = makeInlineScanState();
     const len = tail.length;
     let masked = '';

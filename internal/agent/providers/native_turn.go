@@ -399,5 +399,7 @@ func (t *nativeTurn) agent() model.Agent {
 	if t.codex != nil {
 		return t.codex.agentSnapshot(t.lead.ID, t.cfile)
 	}
-	return t.lead.Clone()
+	a := t.lead.Clone()
+	markQuota(&a, "claude")
+	return a
 }

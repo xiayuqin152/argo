@@ -302,6 +302,7 @@ export function sessionStart({ hostID, wsID, ctx, cwd, recent, launch, valid, do
   };
   modelMenu.addEventListener('keydown', onMenuKeyDown);
   menuInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key !== 'Enter') return;
     e.preventDefault?.(); e.stopPropagation?.();
     applyCustomModel();

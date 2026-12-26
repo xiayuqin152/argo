@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -87,6 +91,10 @@ type taskIndex struct {
 
 	historyOnce sync.Once
 	historyID   string // per-server cursor namespace
+
+	listCacheMu   sync.Mutex
+	listCache     map[taskListCacheKey]taskListCacheEntry
+	listCacheKeys []taskListCacheKey
 }
 
 // Once published, a scan's maps are immutable. Overlapping requests can
@@ -127,6 +135,7 @@ type taskWindow struct {
 	broken     map[string]error
 	oldIDs     map[string]oldTask
 	successors []providers.TaskMeta // includes ended successors outside the window
+	entries    []*taskEntry         // parallel to tasks, for the response cache fingerprint
 }
 
 // recentTasks is how long an ended task stays in GET /api/tasks (the
@@ -258,7 +267,10 @@ func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 		}
 	}
 
-	window := taskWindow{tasks: make([]providers.TaskMeta, 0, len(prev.known))}
+	window := taskWindow{
+		tasks:   make([]providers.TaskMeta, 0, len(prev.known)),
+		entries: make([]*taskEntry, 0, len(prev.known)),
+	}
 	pendingAuto := false
 	check := func(id string, needSuccessor bool) {
 		// IDs come from directory entries in this exact TasksDir, not a request.
@@ -308,6 +320,7 @@ func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 		pendingAuto = pendingAuto || t.AutoPending
 		next.known[id] = entry
 		window.tasks = append(window.tasks, *t)
+		window.entries = append(window.entries, entry)
 	}
 	for _, id := range toCheck {
 		if err := ctx.Err(); err != nil {
@@ -603,6 +616,339 @@ func (w taskWindow) latestVisibleRounds() map[string]*providers.TaskMeta {
 	return latest
 }
 
+// GET /api/tasks responses are cached per query scope. A hit still runs the
+// scan and re-verifies every input the previous response depended on: task
+// file stamps, workspace roots, included-location representatives, worktree
+// ref distances, liveness-sensitive row facts and capacity. When all of them
+// are unchanged the exact encoded body and ETag are served without projecting
+// rows, encoding JSON or hashing again.
+const (
+	maxTaskListCacheEntries = 32
+	maxTaskListCacheBody    = 8 << 20
+)
+
+type taskListCacheKey struct {
+	wsID       string
+	parentSet  bool
+	parent     string
+	teamRunSet bool
+	teamRun    string
+}
+
+// taskListIncludeKey is every task field locations.includes reads. Tasks
+// sharing one key always share its workspace-visibility answer.
+type taskListIncludeKey struct {
+	hasParent    bool
+	parent       string
+	run          string
+	workspaceID  string
+	workdir      string
+	hasWorktree  bool
+	wtRepo       string
+	wtBranch     string
+	wtPath       string
+	wtGitDir     string
+	wtCheckoutID string
+	wtAdopted    bool
+	wtRemoved    bool
+}
+
+func taskListIncludeKeyOf(t *providers.TaskMeta) taskListIncludeKey {
+	k := taskListIncludeKey{run: t.Run, workspaceID: t.WorkspaceID, workdir: t.Workdir}
+	if t.ParentTaskID != nil {
+		k.hasParent, k.parent = true, *t.ParentTaskID
+	}
+	if w := t.Worktree; w != nil {
+		k.hasWorktree = true
+		k.wtRepo, k.wtBranch, k.wtPath = w.Repo, w.Branch, w.Path
+		k.wtGitDir, k.wtCheckoutID, k.wtAdopted = w.GitDir, w.CheckoutID, w.Adopted
+		k.wtRemoved = w.RemovedAt != nil
+	}
+	return k
+}
+
+func (k taskListIncludeKey) task() providers.TaskMeta {
+	m := providers.TaskMeta{Run: k.run, WorkspaceID: k.workspaceID, Workdir: k.workdir}
+	if k.hasParent {
+		parent := k.parent
+		m.ParentTaskID = &parent
+	}
+	if k.hasWorktree {
+		w := &providers.TaskWorktree{
+			Repo: k.wtRepo, Branch: k.wtBranch, Path: k.wtPath,
+			GitDir: k.wtGitDir, CheckoutID: k.wtCheckoutID, Adopted: k.wtAdopted,
+		}
+		if k.wtRemoved {
+			removed := time.Unix(0, 0).UTC()
+			w.RemovedAt = &removed
+		}
+		m.Worktree = w
+	}
+	return m
+}
+
+type taskListIncludeRep struct {
+	key      taskListIncludeKey
+	included bool
+}
+
+type taskListRefKey struct {
+	repo, base, branch string
+}
+
+type taskListRefCheck struct {
+	key  taskListRefKey
+	dist taskDistance
+}
+
+// taskListAutoCheck re-runs AutoStateLookup on a cached hit: a pending
+// automatic continuation depends on its runner still being alive.
+type taskListAutoCheck struct {
+	meta    providers.TaskMeta
+	pending bool
+	autoErr string
+}
+
+// taskListCheckCheck re-runs TaskCheckSnapshot on a cached hit: a running or
+// unstarted check depends on its runner still being alive.
+type taskListCheckCheck struct {
+	meta        providers.TaskMeta
+	state       string
+	hasExitCode bool
+	exitCode    int
+}
+
+type taskListCacheEntry struct {
+	fingerprint     [sha256.Size]byte
+	body            []byte
+	etag            string
+	reps            []taskListIncludeRep
+	refs            []taskListRefCheck
+	autoChecks      []taskListAutoCheck
+	checkChecks     []taskListCheckCheck
+	scopeIncomplete bool
+}
+
+func (x *taskIndex) cachedTaskList(key taskListCacheKey, fp [sha256.Size]byte) (taskListCacheEntry, bool) {
+	x.listCacheMu.Lock()
+	defer x.listCacheMu.Unlock()
+	entry, ok := x.listCache[key]
+	if !ok || entry.fingerprint != fp {
+		return taskListCacheEntry{}, false
+	}
+	return entry, true
+}
+
+func (x *taskIndex) storeTaskList(key taskListCacheKey, entry taskListCacheEntry) {
+	if len(entry.body) > maxTaskListCacheBody {
+		return
+	}
+	x.listCacheMu.Lock()
+	defer x.listCacheMu.Unlock()
+	if x.listCache == nil {
+		x.listCache = make(map[taskListCacheKey]taskListCacheEntry)
+	}
+	if _, exists := x.listCache[key]; !exists {
+		if len(x.listCacheKeys) >= maxTaskListCacheEntries {
+			delete(x.listCache, x.listCacheKeys[0])
+			x.listCacheKeys = x.listCacheKeys[1:]
+		}
+		x.listCacheKeys = append(x.listCacheKeys, key)
+	}
+	x.listCache[key] = entry
+}
+
+type taskListFingerprint struct {
+	buf []byte
+}
+
+func (f *taskListFingerprint) u64(v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	f.buf = append(f.buf, b[:]...)
+}
+
+func (f *taskListFingerprint) i64(v int64) { f.u64(uint64(v)) }
+
+func (f *taskListFingerprint) bool(v bool) {
+	if v {
+		f.u64(1)
+	} else {
+		f.u64(0)
+	}
+}
+
+func (f *taskListFingerprint) str(s string) {
+	f.u64(uint64(len(s)))
+	f.buf = append(f.buf, s...)
+}
+
+func (f *taskListFingerprint) raw(p []byte) {
+	f.u64(uint64(len(p)))
+	f.buf = append(f.buf, p...)
+}
+
+func (f *taskListFingerprint) stamp(s fileStamp) {
+	f.bool(s.ok)
+	f.i64(s.mod)
+	f.i64(s.size)
+	f.u64(s.dev)
+	f.u64(s.ino)
+	f.i64(s.ctimeSec)
+	f.i64(s.ctimeNsec)
+	f.u64(uint64(s.mode))
+	f.u64(uint64(s.uid))
+	f.u64(uint64(s.gid))
+}
+
+func taskListFingerprintOf(key taskListCacheKey, ws workspace.Workspace, locations *taskLocations, window taskWindow, capValue providers.TaskCapacity, capErr error, now time.Time) [sha256.Size]byte {
+	f := taskListFingerprint{buf: make([]byte, 0, 4096+len(window.tasks)*128)}
+	f.str("argo-tasklist-v1")
+	f.str(key.wsID)
+	f.bool(key.parentSet)
+	f.str(key.parent)
+	f.bool(key.teamRunSet)
+	f.str(key.teamRun)
+	f.str(ws.ID)
+	f.str(ws.ProjectID)
+	f.u64(uint64(len(locations.roots)))
+	for _, root := range locations.roots {
+		f.str(root.path)
+		f.str(root.real)
+	}
+	siblings := slices.Sorted(maps.Keys(locations.siblings))
+	f.u64(uint64(len(siblings)))
+	for _, id := range siblings {
+		f.str(id)
+	}
+	if locations.teamRuns == nil {
+		f.bool(false)
+	} else {
+		f.bool(true)
+		runs := slices.Sorted(maps.Keys(locations.teamRuns))
+		f.u64(uint64(len(runs)))
+		for _, run := range runs {
+			f.str(run)
+			f.bool(locations.teamRuns[run])
+		}
+	}
+	f.bool(locations.scopeIncomplete)
+
+	order := make([]int, len(window.tasks))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(window.tasks[a].ID, window.tasks[b].ID)
+	})
+	f.u64(uint64(len(order)))
+	for _, idx := range order {
+		f.str(window.tasks[idx].ID)
+		var stamp fileStamp
+		if idx < len(window.entries) && window.entries[idx] != nil {
+			stamp = window.entries[idx].stamp
+		}
+		f.stamp(stamp)
+	}
+	oldIDs := slices.Sorted(maps.Keys(window.oldIDs))
+	f.u64(uint64(len(oldIDs)))
+	for _, id := range oldIDs {
+		past := window.oldIDs[id]
+		f.str(id)
+		f.stamp(past.stamp)
+		f.str(past.family)
+		f.i64(past.created.UnixNano())
+		f.str(past.autoPrev)
+	}
+	broken := slices.Sorted(maps.Keys(window.broken))
+	f.u64(uint64(len(broken)))
+	for _, id := range broken {
+		f.str(id)
+		f.str(window.broken[id].Error())
+	}
+	// A superseded waiting-on-user round leaves the list once it crosses the
+	// 24h window; record that state so a crossing invalidates the cache.
+	type waitingExpiry struct {
+		id      string
+		expired bool
+	}
+	var waiting []waitingExpiry
+	for i := range window.tasks {
+		t := &window.tasks[i]
+		if providers.TaskWaitsOnUser(*t) {
+			waiting = append(waiting, waitingExpiry{id: t.ID, expired: old(*t, now)})
+		}
+	}
+	slices.SortFunc(waiting, func(a, b waitingExpiry) int { return strings.Compare(a.id, b.id) })
+	f.u64(uint64(len(waiting)))
+	for _, w := range waiting {
+		f.str(w.id)
+		f.bool(w.expired)
+	}
+	if capErr != nil {
+		f.bool(true)
+		f.str(model.OneLine(capErr.Error()))
+	} else {
+		f.bool(false)
+		b, _ := json.Marshal(capValue)
+		f.raw(b)
+	}
+	return sha256.Sum256(f.buf)
+}
+
+func verifyTaskListCache(ctx context.Context, locations *taskLocations, entry *taskListCacheEntry, window taskWindow) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var distances gitx.BaseDistances
+	for _, ref := range entry.refs {
+		if ctx.Err() != nil {
+			return false
+		}
+		d, err := distances.Compare(ctx, ref.key.repo, ref.key.base, ref.key.branch)
+		var got taskDistance
+		if err != nil {
+			got.Error = err.Error()
+		} else {
+			got.Distance = d
+		}
+		if got != ref.dist {
+			return false
+		}
+	}
+	for i := range entry.reps {
+		rep := &entry.reps[i]
+		meta := rep.key.task()
+		if locations.includes(&meta) != rep.included {
+			return false
+		}
+	}
+	if locations.scopeIncomplete != entry.scopeIncomplete {
+		return false
+	}
+	if len(entry.autoChecks) != 0 {
+		auto := providers.AutoStateLookup{Snapshot: slices.Values(window.successors)}
+		for i := range entry.autoChecks {
+			c := &entry.autoChecks[i]
+			pending, autoErr := auto.State(c.meta)
+			if pending != c.pending || autoErr != c.autoErr {
+				return false
+			}
+		}
+	}
+	for i := range entry.checkChecks {
+		c := &entry.checkChecks[i]
+		got := providers.TaskCheckSnapshot(c.meta)
+		if got.State != c.state {
+			return false
+		}
+		if (got.ExitCode != nil) != c.hasExitCode || c.hasExitCode && *got.ExitCode != c.exitCode {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if ctx.Err() != nil {
@@ -662,6 +1008,21 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tasks := window.tasks
+	capValue, capErr := taskCapacity(tasks)
+	now := time.Now()
+	cacheKey := taskListCacheKey{
+		wsID: wsID, parentSet: params.Has("parentTaskId"), parent: params.Get("parentTaskId"),
+		teamRunSet: params.Has("teamRun"), teamRun: params.Get("teamRun"),
+	}
+	fp := taskListFingerprintOf(cacheKey, ws, &locations, window, capValue, capErr, now)
+	if entry, ok := s.tasks.cachedTaskList(cacheKey, fp); ok {
+		if verifyTaskListCache(ctx, &locations, &entry, window) {
+			if ctx.Err() == nil {
+				writeConditionalJSONBytes(w, r, entry.body, entry.etag)
+			}
+			return
+		}
+	}
 	broken := []string{}
 	if !locations.scoped() && len(window.broken) != 0 {
 		broken = slices.Sorted(maps.Keys(window.broken))
@@ -675,6 +1036,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		keep bool
 	}
 	candidates := make([]candidate, 0, len(tasks))
+	repIncluded := make(map[taskListIncludeKey]bool)
+	var repOrder []taskListIncludeKey
 	var latest map[string]*providers.TaskMeta
 	isLatest := func(t *providers.TaskMeta) bool {
 		if latest == nil {
@@ -682,13 +1045,18 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		return latest[providers.FamilyID(*t)] == t
 	}
-	now := time.Now()
 	for i := range tasks {
 		if ctx.Err() != nil {
 			return
 		}
 		t := &tasks[i]
-		if !locations.includes(t) {
+		repKey := taskListIncludeKeyOf(t)
+		included := locations.includes(t)
+		if _, seen := repIncluded[repKey]; !seen {
+			repOrder = append(repOrder, repKey)
+		}
+		repIncluded[repKey] = included
+		if !included {
 			continue
 		}
 		c := candidate{task: t, keep: !t.Ended()}
@@ -714,12 +1082,18 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	rows := make([]taskRow, 0, n)
 	var distances gitx.BaseDistances
 	auto := providers.AutoStateLookup{Snapshot: slices.Values(window.successors)}
+	var refsMap map[taskListRefKey]taskDistance
+	var autoChecks []taskListAutoCheck
+	var checkChecks []taskListCheckCheck
 	for _, selected := range candidates[:n] {
 		if ctx.Err() != nil {
 			return
 		}
 		t := *selected.task
 		pending, autoErr := auto.State(t)
+		if t.AutoPending && t.Ended() {
+			autoChecks = append(autoChecks, taskListAutoCheck{meta: t, pending: pending, autoErr: autoErr})
+		}
 		// Stored and computed errors can name tasks outside this scope.
 		if autoErr != "" && locations.scoped() {
 			autoErr = "自动续跑异常"
@@ -751,8 +1125,23 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		row.Worktree = taskWorktreeOf(ctx, &distances, t.Worktree)
-		if c := providers.TaskCheckSnapshot(t); c.State != "none" {
+		if wt := t.Worktree; wt != nil && wt.Base != "" && wt.Base != wt.Branch && wt.RemovedAt == nil &&
+			row.Worktree != nil && row.Worktree.Distance != nil {
+			if refsMap == nil {
+				refsMap = make(map[taskListRefKey]taskDistance)
+			}
+			refsMap[taskListRefKey{repo: wt.Repo, base: wt.Base, branch: wt.Branch}] = *row.Worktree.Distance
+		}
+		c := providers.TaskCheckSnapshot(t)
+		if c.State != "none" {
 			row.Check = &taskRowCheck{State: c.State, ExitCode: c.ExitCode}
+		}
+		if t.CheckSpec != nil || t.Race != nil {
+			chk := taskListCheckCheck{meta: t, state: c.State}
+			if c.ExitCode != nil {
+				chk.hasExitCode, chk.exitCode = true, *c.ExitCode
+			}
+			checkChecks = append(checkChecks, chk)
 		}
 		rows = append(rows, row)
 	}
@@ -764,17 +1153,57 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	if locations.scopeIncomplete {
 		out["scopeIncomplete"] = true
 	}
-	if c, err := taskCapacity(tasks); err != nil {
-		out["capacityError"] = model.OneLine(err.Error())
+	if capErr != nil {
+		out["capacityError"] = model.OneLine(capErr.Error())
 	} else {
-		out["capacity"] = c
+		out["capacity"] = capValue
 	}
-	// Validate the complete representation we just built, including capacity,
-	// visibility and ref-derived distances, rather than a task revision. This
-	// saves unchanged response bodies; it still scans and encodes the list.
-	if ctx.Err() == nil {
-		writeConditionalJSON(w, r, out)
+	if ctx.Err() != nil {
+		return
 	}
+	// Validate and encode the complete representation once; later requests
+	// with the same inputs reuse these exact bytes and ETag.
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(out); err != nil {
+		fail(w, err)
+		return
+	}
+	body := buf.Bytes()
+	etag := formatStrongETag(sha256.Sum256(body))
+	if ctx.Err() != nil {
+		return
+	}
+	reps := make([]taskListIncludeRep, 0, len(repOrder))
+	for _, key := range repOrder {
+		reps = append(reps, taskListIncludeRep{key: key, included: repIncluded[key]})
+	}
+	var refs []taskListRefCheck
+	if len(refsMap) != 0 {
+		refs = make([]taskListRefCheck, 0, len(refsMap))
+		for key, dist := range refsMap {
+			refs = append(refs, taskListRefCheck{key: key, dist: dist})
+		}
+		slices.SortFunc(refs, func(a, b taskListRefCheck) int {
+			if c := strings.Compare(a.key.repo, b.key.repo); c != 0 {
+				return c
+			}
+			if c := strings.Compare(a.key.base, b.key.base); c != 0 {
+				return c
+			}
+			return strings.Compare(a.key.branch, b.key.branch)
+		})
+	}
+	s.tasks.storeTaskList(cacheKey, taskListCacheEntry{
+		fingerprint:     fp,
+		body:            body,
+		etag:            etag,
+		reps:            reps,
+		refs:            refs,
+		autoChecks:      autoChecks,
+		checkChecks:     checkChecks,
+		scopeIncomplete: locations.scopeIncomplete,
+	})
+	writeConditionalJSONBytes(w, r, body, etag)
 }
 
 // taskCapacity is FT89-01's machine-wide limit use: every task counts, not

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -780,10 +781,21 @@ func codexHome(m model.Manifest) string {
 	return cleanCLIPath(home)
 }
 
+// codexTitleEntry caches one stable parse of session_index.jsonl. A later
+// incremental read seeks to offset only when the previous entry was stored
+// under a stable timestamp (stamp.Stable()) and the consumed prefix's first
+// and last 4 KiB SHA-256 hashes still match the file; otherwise it reads from
+// offset 0.
 type codexTitleEntry struct {
-	stamp TranscriptStamp
-	names map[string]string
+	stable   bool
+	stamp    TranscriptStamp
+	offset   int64 // end of the last newline-terminated row parsed
+	headHash [32]byte
+	tailHash [32]byte
+	names    map[string]string
 }
+
+const codexTitleHashSpan = 4096
 
 var codexTitleCache = struct {
 	sync.Mutex
@@ -820,7 +832,7 @@ func CodexThreadTitles(home string) map[string]string {
 	defer f.Close()
 	stamp := StampTranscript(info)
 	stable := stamp.Stable()
-	names, err := codexThreadTitles(f)
+	names, offset, head, tail, err := codexThreadTitlesRead(f, info.Size(), cached, stamp, stable)
 	if err != nil {
 		return nil
 	}
@@ -829,14 +841,92 @@ func CodexThreadTitles(home string) map[string]string {
 		if len(codexTitleCache.byPath) >= 32 {
 			clear(codexTitleCache.byPath)
 		}
-		codexTitleCache.byPath[path] = codexTitleEntry{stamp: stamp, names: names}
+		codexTitleCache.byPath[path] = codexTitleEntry{stable: true, stamp: stamp, offset: offset, headHash: head, tailHash: tail, names: names}
 		codexTitleCache.Unlock()
 	}
 	return names
 }
 
+// codexThreadTitlesRead parses only appended complete rows when the current
+// and cached timestamps were stable and the cached entry still belongs to the
+// same inode with matching first/last 4 KiB hashes over its consumed prefix.
+// An unstable timestamp, truncation, inode change or in-place rewrite falls
+// back to reading from 0.
+func codexThreadTitlesRead(f *os.File, size int64, cached codexTitleEntry, stamp TranscriptStamp, stable bool) (map[string]string, int64, [32]byte, [32]byte, error) {
+	var zero [32]byte
+	if stable && cached.stable && cached.offset > 0 && cached.names != nil && cached.offset == cached.stamp.Size &&
+		size > cached.offset && stamp.Identity == cached.stamp.Identity &&
+		codexTitleHashesMatch(f, cached.offset, cached.headHash, cached.tailHash) {
+		names := maps.Clone(cached.names)
+		if _, err := f.Seek(cached.offset, io.SeekStart); err != nil {
+			return nil, 0, zero, zero, err
+		}
+		offset, err := codexThreadTitlesInto(f, cached.offset, names)
+		if err != nil {
+			return nil, 0, zero, zero, err
+		}
+		head, tail, err := codexTitleHashes(f, offset)
+		if err != nil {
+			return nil, 0, zero, zero, err
+		}
+		return names, offset, head, tail, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, zero, zero, err
+	}
+	names := map[string]string{}
+	offset, err := codexThreadTitlesInto(f, 0, names)
+	if err != nil {
+		return nil, 0, zero, zero, err
+	}
+	head, tail, err := codexTitleHashes(f, offset)
+	if err != nil {
+		return nil, 0, zero, zero, err
+	}
+	return names, offset, head, tail, nil
+}
+
+func codexTitleHashesMatch(f *os.File, offset int64, head, tail [32]byte) bool {
+	h, t, err := codexTitleHashes(f, offset)
+	return err == nil && h == head && t == tail
+}
+
+func codexTitleHashes(f *os.File, offset int64) ([32]byte, [32]byte, error) {
+	var head, tail [32]byte
+	if offset <= 0 {
+		return head, tail, nil
+	}
+	n := int(min(offset, int64(codexTitleHashSpan)))
+	buf := make([]byte, n)
+	if read, err := f.ReadAt(buf, 0); err != nil || read != n {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return head, tail, err
+	}
+	head = sha256.Sum256(buf)
+	if read, err := f.ReadAt(buf, offset-int64(n)); err != nil || read != n {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return head, tail, err
+	}
+	tail = sha256.Sum256(buf)
+	return head, tail, nil
+}
+
 func codexThreadTitles(f *os.File) (map[string]string, error) {
 	out := map[string]string{}
+	if _, err := codexThreadTitlesInto(f, 0, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// codexThreadTitlesInto reads rows from the current position (starting at
+// offset) into out and returns the end of the last newline-terminated row.
+// The final row may lack a newline, matching the whole-file reader.
+func codexThreadTitlesInto(f *os.File, offset int64, out map[string]string) (int64, error) {
 	type indexRow struct {
 		ID         string `json:"id"`
 		ThreadName string `json:"thread_name"`
@@ -846,22 +936,30 @@ func codexThreadTitles(f *os.File) (map[string]string, error) {
 	r := acquireJSONLReader(f, jsonlBufSmall)
 	defer releaseJSONLReader(r)
 	var long bytes.Buffer
+	completed := offset
+	pos := offset
 	for {
 		line, err := r.ReadSlice('\n')
+		n := int64(len(line))
 		if err == bufio.ErrBufferFull {
 			long.Reset()
 			long.Write(line)
 			for err == bufio.ErrBufferFull {
 				line, err = r.ReadSlice('\n')
+				n += int64(len(line))
 				long.Write(line)
 			}
 			line = long.Bytes()
 		}
 		if err != nil && err != io.EOF {
-			return nil, err
+			return 0, err
 		}
 		if len(line) == 0 {
-			return out, nil
+			return completed, nil
+		}
+		pos += n
+		if line[len(line)-1] == '\n' {
+			completed = pos
 		}
 		line = bytes.TrimSpace(line)
 		if len(line) > 0 {
@@ -884,7 +982,7 @@ func codexThreadTitles(f *os.File) (map[string]string, error) {
 			long = bytes.Buffer{}
 		}
 		if err == io.EOF {
-			return out, nil
+			return completed, nil
 		}
 	}
 }
@@ -916,6 +1014,13 @@ func codexRebindInterval(goos string) time.Duration {
 // codexRebindEvery bounds how often a poll re-reads the process's open files.
 // The check before a delivery (LiveCodexThread) does not wait for it.
 var codexRebindEvery = codexRebindInterval(runtime.GOOS)
+
+// codexUnboundDiscoverEvery bounds repeated unbound process discovery. A
+// freshly created run skips this throttle for its first 15 seconds so the
+// first rollout it opens is observed immediately on every platform.
+var codexUnboundDiscoverEvery = time.Second
+
+const codexUnboundFreshWindow = 15 * time.Second
 
 func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context.Context) {
 	if state.nativeFrozen && state.codex != nil {
@@ -959,11 +1064,19 @@ func loadCodex(m model.Manifest, s *model.Snapshot, state *runState, ctx context
 	}
 	b := BindExplicit(m)
 	if b.Transcript == "" {
-		if state.exitCutoff.IsZero() {
+		// A fresh run discovers without delay; an older unbound run retries at
+		// codexUnboundDiscoverEvery. Only a successful empty discovery arms
+		// the throttle, so errors retry on the next poll with their warning.
+		now := time.Now()
+		fresh := !m.Created.IsZero() && now.Sub(m.Created) < codexUnboundFreshWindow
+		due := fresh || state.unboundChecked.IsZero() || now.Sub(state.unboundChecked) >= codexUnboundDiscoverEvery
+		if state.exitCutoff.IsZero() && due {
 			var err error
 			b, err = discoverCodexProcess(m)
 			if err != nil {
 				s.Warnings = append(s.Warnings, err.Error())
+			} else if b.Transcript == "" {
+				state.unboundChecked = now
 			}
 		}
 	} else if m.ID != "" && state.exitCutoff.IsZero() && time.Since(state.rebound) >= codexRebindEvery {

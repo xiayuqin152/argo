@@ -158,6 +158,8 @@ type userTurnsEvent struct {
 	wantUser      bool
 	wantAssistant bool
 	mayParent     bool
+	parentAt      int64
+	parentInf     int64
 	uuid          string
 	parent        string
 	typ           string
@@ -183,6 +185,7 @@ const (
 	evClaudeTurn
 	evClaudeStopRelay
 	evCodexRecord
+	evClaudeParentMarker
 )
 
 type codexHeadInfo struct {
@@ -357,6 +360,8 @@ func readChatUserTurnsCached(ctx context.Context, engine, path string) ([]ChatUs
 func readChatUserTurnsFresh(ctx context.Context, f *os.File, engine, path string, stamp providers.TranscriptStamp, size int64) ([]ChatUserTurn, int64, error) {
 	scanStart := max(int64(0), size-userTurnsScanBudget)
 	state := newUserTurnsScanState(engine, scanStart)
+	state.upper = size
+	state.file = f
 	tape := &userTurnsTape{}
 	if err := scanUserTurnsRange(ctx, f, engine, scanStart, size, state, tape); err != nil {
 		return nil, 0, err
@@ -392,6 +397,8 @@ func readChatUserTurnsFresh(ctx context.Context, f *os.File, engine, path string
 
 func readChatUserTurnsIncremental(ctx context.Context, f *os.File, engine, path string, stamp providers.TranscriptStamp, size int64, prev *userTurnsCacheEntry, newScanStart int64) ([]ChatUserTurn, int64, error) {
 	state := newUserTurnsScanState(engine, newScanStart)
+	state.upper = size
+	state.file = f
 	newTape := &userTurnsTape{}
 
 	if err := scanUserTurnsRange(ctx, f, engine, prev.size, size, state, newTape); err != nil {
@@ -408,7 +415,9 @@ func readChatUserTurnsIncremental(ctx context.Context, f *os.File, engine, path 
 			if ev.offset < newScanStart {
 				break
 			}
-			state.applyEvent(ev)
+			if err := state.applyEvent(ev); err != nil {
+				return nil, 0, err
+			}
 			oldCount = i + 1
 			if state.stopped {
 				coveredFrom = ev.offset
@@ -502,6 +511,13 @@ type userTurnsScanState struct {
 	stopped    bool
 	stopOffset int64
 	scanStart  int64
+
+	// upper is the complete-record EOF used to recover the reverse scan's
+	// 256 KiB chunk boundaries when replaying cached Claude events.
+	upper       int64
+	chunkEnd    int64
+	chunkParent bool
+	file        *os.File
 }
 
 func newUserTurnsScanState(engine string, scanStart int64) *userTurnsScanState {
@@ -547,16 +563,21 @@ func finishUserTurns(state *userTurnsScanState) []ChatUserTurn {
 	return state.rev
 }
 
-func (state *userTurnsScanState) applyEvent(ev *userTurnsEvent) {
+func (state *userTurnsScanState) applyEvent(ev *userTurnsEvent) error {
 	switch state.engine {
 	case "claude":
-		applyClaudeEvent(state, ev)
+		return applyClaudeEvent(state, ev)
 	case "codex":
 		applyCodexEvent(state, ev)
 	}
+	return nil
 }
 
-func applyClaudeEvent(state *userTurnsScanState, ev *userTurnsEvent) {
+func applyClaudeEvent(state *userTurnsScanState, ev *userTurnsEvent) error {
+	spanning, linkParent, err := state.trackClaudeChunk(ev)
+	if err != nil {
+		return err
+	}
 	a := &state.answers
 	switch ev.kind {
 	case evClaudeStopRelay:
@@ -572,7 +593,7 @@ func applyClaudeEvent(state *userTurnsScanState, ev *userTurnsEvent) {
 			if len(state.rev) >= maxChatUserTurns {
 				state.stopped = true
 				state.stopOffset = ev.offset
-				return
+				return nil
 			}
 			idx = len(state.rev)
 			state.seenIdx[key] = idx
@@ -586,19 +607,128 @@ func applyClaudeEvent(state *userTurnsScanState, ev *userTurnsEvent) {
 	case evClaudeObserve:
 		if !ev.wantUser && (!ev.wantAssistant || a.pending[""].text != "" && len(a.tools) == 0) {
 			if len(a.pending) == 0 {
-				return
+				return nil
 			}
-			if !ev.mayParent {
-				if ev.uuid == "" {
-					return
+			if ev.wantAssistant {
+				if !spanning {
+					if !ev.mayParent {
+						return nil
+					}
+				} else if !linkParent {
+					return nil
 				}
-				if _, ok := a.pending[ev.uuid]; !ok {
-					return
+			} else if len(a.tools) == 0 && !spanning {
+				if !ev.mayParent {
+					return nil
 				}
+			} else if !linkParent {
+				return nil
 			}
 		}
 		applyClaudeObserve(a, ev)
+	case evClaudeParentMarker:
+		// Chunk visibility was already recorded by trackClaudeChunk.
 	}
+	return nil
+}
+
+// trackClaudeChunk mirrors readChatUserTurnsDirect's reverse-scan gating:
+// a record within a chunk inherits the parent-key visibility of the same
+// chunk suffix, while a record spanning a 256 KiB boundary is judged by its
+// own line and the prefix visible in its chunk. It also records whether older
+// records in this chunk can see this record's parent key.
+func (state *userTurnsScanState) trackClaudeChunk(ev *userTurnsEvent) (spanning, linkParent bool, err error) {
+	if state.upper <= 0 {
+		return false, ev.mayParent, nil
+	}
+	const chunk = int64(pageChunk)
+	var end int64
+	switch {
+	case ev.offset >= state.upper:
+		end = state.upper
+	case ev.offset <= 0:
+		end = state.upper - ((state.upper-1)/chunk)*chunk
+	default:
+		end = state.upper - ((state.upper-ev.offset)/chunk)*chunk
+	}
+	if end != state.chunkEnd {
+		state.chunkEnd = end
+		state.chunkParent = false
+	}
+	spanning = ev.offset+ev.size > end
+	contrib := ev.mayParent
+	if spanning {
+		prefix, perr := state.claudePrefixParent(ev, end-ev.offset)
+		if perr != nil {
+			return false, false, perr
+		}
+		linkParent = prefix || state.chunkParent
+		if !linkParent {
+			spanParent, serr := state.claudeSpanParent(ev, end-ev.offset)
+			if serr != nil {
+				return false, false, serr
+			}
+			linkParent = spanParent
+		}
+		contrib = prefix
+	} else {
+		linkParent = ev.mayParent || state.chunkParent
+	}
+	if contrib {
+		state.chunkParent = true
+	}
+	return spanning, linkParent, nil
+}
+
+// claudeSpanParent evaluates mayHaveChatParent over each newer 256 KiB chunk
+// slice of a spanning record, matching the direct scanner's parentInTail.
+func (state *userTurnsScanState) claudeSpanParent(ev *userTurnsEvent, from int64) (bool, error) {
+	if from >= ev.size {
+		return false, nil
+	}
+	if state.file == nil {
+		return ev.mayParent, nil
+	}
+	const chunk = int64(pageChunk)
+	for pos := from; pos < ev.size; {
+		next := min(ev.size, pos+chunk)
+		buf := make([]byte, next-pos)
+		if _, err := state.file.ReadAt(buf, ev.offset+pos); err != nil {
+			return false, err
+		}
+		if mayHaveChatParent(buf) {
+			return true, nil
+		}
+		pos = next
+	}
+	return false, nil
+}
+
+// claudePrefixParent reports whether mayHaveChatParent sees a match in the
+// first limit bytes of ev's line, matching the direct scanner's chunk slice.
+func (state *userTurnsScanState) claudePrefixParent(ev *userTurnsEvent, limit int64) (bool, error) {
+	if limit <= 0 {
+		return false, nil
+	}
+	if ev.size > 0 && limit >= ev.size {
+		return ev.mayParent, nil
+	}
+	if ev.parentInf >= 0 && limit >= ev.parentInf {
+		return true, nil
+	}
+	if state.file == nil {
+		return ev.mayParent, nil
+	}
+	maxKey := max(len(chatParentKey), len(chatLogicalParentKey))
+	start := limit - int64(maxKey)
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, limit-start)
+	if _, err := state.file.ReadAt(buf, ev.offset+start); err != nil {
+		return false, err
+	}
+	return mayHaveChatParent(buf), nil
 }
 
 func applyClaudeObserve(a *claudeTurnAnswers, ev *userTurnsEvent) {
@@ -857,9 +987,40 @@ func scanUserTurnsRange(ctx context.Context, f *os.File, engine string, startBou
 			if err != nil {
 				return err
 			}
+			if ev == nil && engine == "claude" {
+				// Rows with no compact event still expose parent-key bytes to
+				// older records' chunk suffix in the direct reverse scan.
+				markerLine := line
+				if markerLine == nil && n <= maxRecord {
+					markerLine = make([]byte, n)
+					if _, err := f.ReadAt(markerLine, start); err != nil {
+						return err
+					}
+				}
+				var parentAt int64 = -1
+				var parentInf int64 = -1
+				if markerLine != nil {
+					parentAt = int64(chatParentKeyIndex(markerLine))
+					parentInf = int64(chatParentKeyThreshold(markerLine))
+				} else {
+					parentAt = int64(chatParentKeyIndex(fullChunk[starts[i]:]))
+				}
+				if parentAt >= 0 || parentInf >= 0 {
+					ev = &userTurnsEvent{
+						offset:    start,
+						size:      n,
+						kind:      evClaudeParentMarker,
+						mayParent: parentAt >= 0,
+						parentAt:  parentAt,
+						parentInf: parentInf,
+					}
+				}
+			}
 			if ev != nil {
 				tape.append(ev)
-				state.applyEvent(ev)
+				if err := state.applyEvent(ev); err != nil {
+					return err
+				}
 				if state.stopped {
 					stopped = true
 				}
@@ -927,11 +1088,14 @@ func extractClaudeUserTurnsEvent(f *os.File, start, recordEnd, n int64, head, ch
 		if line[len(line)-1] != '\n' {
 			return nil, io.ErrUnexpectedEOF
 		}
-		mayParent := mayHaveChatParent(line)
+		parentAt := int64(chatParentKeyIndex(line))
+		mayParent := parentAt >= 0
+		parentInf := int64(chatParentKeyThreshold(line))
 		if !mayParent && !bytes.Contains(line, []byte(`"uuid"`)) {
 			return nil, nil
 		}
 		var link struct {
+			Type              string `json:"type"`
 			UUID              string `json:"uuid"`
 			ParentUUID        string `json:"parentUuid"`
 			LogicalParentUUID string `json:"logicalParentUuid"`
@@ -949,7 +1113,10 @@ func extractClaudeUserTurnsEvent(f *os.File, start, recordEnd, n int64, head, ch
 			kind:      evClaudeObserve,
 			uuid:      link.UUID,
 			parent:    parent,
+			typ:       link.Type,
 			mayParent: mayParent,
+			parentAt:  parentAt,
+			parentInf: parentInf,
 		}, nil
 	}
 	if _, err := loadLine(&line); err != nil {
@@ -971,16 +1138,24 @@ func buildClaudeUserTurnsEvent(start int64, line []byte, wantUser, wantAssistant
 	if !row.decode(wire, wantUser || wantAssistant) {
 		return nil, nil
 	}
+	parentAt := int64(chatParentKeyIndex(line))
+	mayParent := parentAt >= 0
+	parentInf := int64(chatParentKeyThreshold(line))
+	size := int64(len(line))
 	if wantUser {
 		nativeID := cmp.Or(row.Attachment.SourceUUID, row.UUID, row.Attachment.DeliveryID, row.Message.ID)
 		items := decodeUserTurnClaude(&row.navClaudeLine, line, image)
 		if len(items) == 1 && (items[0].PersonaStop || items[0].IsPersonaRelay()) {
 			return &userTurnsEvent{
 				offset:        start,
+				size:          size,
 				kind:          evClaudeStopRelay,
 				wantUser:      true,
-				commandIDs:    row.commandIDs(),
 				wantAssistant: wantAssistant,
+				commandIDs:    row.commandIDs(),
+				mayParent:     mayParent,
+				parentAt:      parentAt,
+				parentInf:     parentInf,
 			}, nil
 		}
 		if turn, ok := decodeUserTurnRecord("claude", nativeID, start, line, items); ok {
@@ -991,6 +1166,7 @@ func buildClaudeUserTurnsEvent(start int64, line []byte, wantUser, wantAssistant
 			queued := row.Type == "attachment" || row.QueueTranscriptOnly || row.IsVisibleInTranscriptOnly
 			return &userTurnsEvent{
 				offset:        start,
+				size:          size,
 				kind:          evClaudeTurn,
 				wantUser:      true,
 				wantAssistant: wantAssistant,
@@ -999,18 +1175,24 @@ func buildClaudeUserTurnsEvent(start int64, line []byte, wantUser, wantAssistant
 				peerDelivery:  peer,
 				commandIDs:    row.commandIDs(),
 				queued:        queued,
+				mayParent:     mayParent,
+				parentAt:      parentAt,
+				parentInf:     parentInf,
 			}, nil
 		}
 	}
 	ev := &userTurnsEvent{
 		offset:        start,
+		size:          size,
 		kind:          evClaudeObserve,
 		wantUser:      wantUser,
 		wantAssistant: wantAssistant,
 		uuid:          row.UUID,
 		parent:        row.parentUUID(),
 		typ:           row.Type,
-		mayParent:     mayHaveChatParent(line),
+		mayParent:     mayParent,
+		parentAt:      parentAt,
+		parentInf:     parentInf,
 	}
 	if wantAssistant {
 		text := decodeAssistantAnswerClaude(&row.navClaudeLine)
@@ -1157,7 +1339,7 @@ func extractCodexUserTurnsEvent(f *os.File, start, recordEnd, n int64, head, chu
 
 func extractCodexUserTurn(start int64, line []byte) (ChatUserTurn, string, string, bool) {
 	var wire navCodexBlocks
-	items := decodeNavCodex(&wire, "user", line)
+	items := decodeNavCodex(&wire, "user", line, false)
 	turn, ok := decodeUserTurnRecord("codex", "", start, line, items)
 	if !ok {
 		return ChatUserTurn{}, "", "", false

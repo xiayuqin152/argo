@@ -375,7 +375,11 @@ export function watchSetup(worktree, onChange, hostID = activeHostID()) {
 // The pool outlives workspace switches (parked panes keep their sockets), so its
 // keys name the host too.
 const poolKey = (id, hostID = activeHostID()) => resourceKey(hostID, 'terminal', id);
-const pool = new TermPool({ max: termPoolMax(app.settings.performanceMode), release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); } });
+const pool = new TermPool({
+  max: termPoolMax(app.settings.performanceMode),
+  isPinned: (_id, pane) => pane?.isOnScreen?.() === true,
+  release: (p) => { if (panes.bound(p.hostID).get(p.key) === p) p.release(); else p.dispose(); },
+});
 let floating = null, floatingLoaded = false;
 const isFloating = (p) => floating?.owns(p) || false;
 const viewPanes = () => [...new Set([...panes.values(), ...(floating?.pane ? [floating.pane] : [])])];
@@ -1301,9 +1305,22 @@ class TerminalPane {
   sendViewerReady() {
     const v = this.viewerLaunch, socket = this.sock, term = this.term;
     if (!v || v.sent || document.hidden || this.released || this.syncing || !socket?.open || v.socket !== socket || v.generation !== socket.generation || !term) return;
-    this.openTerm();
+    const needsDisplay = this.displaySupported && !this.chat?.active;
+    // A pane launched while hidden/collapsed or before window focus cannot
+    // send its display claim; keep viewer readiness pending until it can.
+    if (needsDisplay && (!this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight)) return;
+    const opening = this._viewerOpen;
+    this._viewerOpen = true;
+    try { this.openTerm(); } finally { this._viewerOpen = opening; }
     if (this.term !== term || !term.element || !this.inputOriginSupported) { this.showBanner('终端颜色应答尚未就绪，Codex未启动。'); return; }
-    this.sendDisplay();
+    if (needsDisplay) {
+      // openTerm mounts xterm synchronously, before the reveal frame sets
+      // `opened`; startup still needs the color/geometry reply ahead of ready.
+      this.sendDisplay(false, true);
+      // With Web Locks viewFocus, sendView obtains focusSeq asynchronously and
+      // returns false until then; sentDisplay proves the display frame went out.
+      if (!this.sentDisplay) return;
+    }
     this.inputQueue(true);
     v.sent = socket.sendJSON({ type: 'viewer-ready', viewer: v.proof });
   }
@@ -2702,6 +2719,7 @@ class TerminalPane {
       if (!this.sock) this.connect();
       pool.touch(poolKey(this.id, this.hostID));
       if (this._updateDirty) { this._updateDirty = false; this.update(); }
+      this.sendViewerReady?.();
       return;
     }
     if (!this.host.isConnected || !this.host.offsetWidth) return;
@@ -2723,6 +2741,7 @@ class TerminalPane {
       if (this._updateDirty) { this._updateDirty = false; this.update(); }
       this.reattachWebgl();
       this.term?._core?._viewport?.queueSync?.();
+      this.sendViewerReady?.();
       return;
     }
     this._gridCache = null;
@@ -2732,6 +2751,7 @@ class TerminalPane {
     this.attachWebgl();
     this.term?._core?._viewport?.queueSync?.();
     if (refit) this.refit();
+    this.sendViewerReady?.();
   }
   // Parked panes miss settings events. A hidden xterm also retains its last
   // valid DOM measurement when an option change measures zero. Refresh that
@@ -2806,9 +2826,11 @@ class TerminalPane {
         }
         this._gridCache = null;
         this.refit();
+        this.sendViewerReady?.();
       });
       this.ro.observe(this.host);
     }
+    if (!this._viewerOpen) this.sendViewerReady?.();
   }
   scheduleWebglRetry() {
     const retries = this._webglRetries || 0;
@@ -2993,7 +3015,8 @@ class TerminalPane {
         return;
       }
       claim.seq = seq;
-      this.sendDisplay(true);
+      this.sendDisplay(true, Boolean(this.viewerLaunch && !this.viewerLaunch.sent));
+      this.sendViewerReady();
       this.refit(true);
     }, () => {
       if (current()) this.showBanner('无法同步多个窗口的终端尺寸，请重新载入窗口。');
@@ -3001,8 +3024,8 @@ class TerminalPane {
     });
     return false;
   }
-  sendDisplay(reclaim = false) {
-    if (!this.displaySupported || !this.sock?.open || this.syncing || this.released || !this.opened || this.info.alive === false
+  sendDisplay(reclaim = false, allowUnopened = false) {
+    if (!this.displaySupported || !this.sock?.open || this.syncing || this.released || (!this.opened && !allowUnopened) || this.info.alive === false
       || this.chat?.active || !this.canClaimGeometry() || !this.host.offsetWidth || !this.host.offsetHeight) return;
     const display = terminalDisplay(this.term), prev = this.sentDisplay;
     if (!reclaim && prev && display.fg === prev.fg && display.bg === prev.bg && display.cursor === prev.cursor
@@ -6255,7 +6278,7 @@ function terminalStart(ctx, cwd, profile) {
 function renderEmpty(ctx) {
   const s = space(ctx);
   const prev = s.el.querySelector(':scope > .ctx-empty');
-  if (ctxUi(ctx).tabs.length || ctx !== cur() || pendingNewTab?.draft && pendingNewTab.ctx === ctx) { prev?.remove(); return; }
+  if (ctxUi(ctx).tabs.length || ctx !== cur() || pendingNewTab?.draft && pendingNewTab.ctx === ctx) { prev?.querySelector?.('.start-box')?._dispose?.(); prev?.remove(); return; }
   const [closed] = groupClosed(readClosed());
   const terminalMode = app.settings.workspaceMode === 'terminal';
   const cwd = defaultRoot(ctx);
@@ -6748,12 +6771,13 @@ export const liveTerminals = () => ({ live: pool.live().length, max: pool.max })
 function clearWorkspaceView() {
   if (typeof renaming !== 'undefined') renaming = null;
   if (typeof clearRenameLatest === 'function') clearRenameLatest();
-  for (const pending of pendingNewTabs.values()) pending.el.remove();
-  pendingNewTabs.clear();
-  pendingNewTab = null;
   if (typeof pendingSplits !== 'undefined') pendingSplits.clear();
   for (const p of panes.values()) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
-  for (const s of spaces.values()) s.el.remove();
+  for (const pending of pendingNewTabs.values()) { pending.el?.querySelector?.('.start-box')?._dispose?.(); pending.el.remove(); }
+  pendingNewTab?.el?.querySelector?.('.start-box')?._dispose?.();
+  pendingNewTabs.clear();
+  pendingNewTab = null;
+  for (const s of spaces.values()) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.remove(); }
   panes.clear(); spaces.clear(); termCtx.clear();
   if (typeof syncRemotePoller === 'function') syncRemotePoller();
 }
@@ -6764,19 +6788,22 @@ function clearWorkspaceView() {
 // sockets keep the output); other panes — the browser's native views — dispose.
 export function retireHost(hostID) {
   if (typeof usagePane !== 'undefined' && usagePane && sameHostID(usagePane.hostID, hostID) && !isFloating(usagePane)) closeUsagePopover();
+  const own = panes.bound(hostID);
+  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
   if (typeof pendingNewTabs !== 'undefined') {
     const ownNewTabs = typeof pendingNewTabs.bound === 'function' ? pendingNewTabs.bound(hostID) : pendingNewTabs;
-    for (const pending of ownNewTabs.values()) pending.el.remove();
+    for (const pending of ownNewTabs.values()) { pending.el?.querySelector?.('.start-box')?._dispose?.(); pending.el.remove(); }
     ownNewTabs.clear();
   }
-  if (typeof pendingNewTab !== 'undefined' && pendingNewTab && (pendingNewTab.hostID === hostID || hostID === activeHostID())) pendingNewTab = null;
+  if (typeof pendingNewTab !== 'undefined' && pendingNewTab && (pendingNewTab.hostID === hostID || hostID === activeHostID())) {
+    pendingNewTab.el?.querySelector?.('.start-box')?._dispose?.();
+    pendingNewTab = null;
+  }
   if (typeof pendingSplits !== 'undefined') {
     const ownSplits = typeof pendingSplits.bound === 'function' ? pendingSplits.bound(hostID) : pendingSplits;
     ownSplits.clear();
   }
-  const own = panes.bound(hostID);
-  for (const p of [...own.values()]) { if (isFloating(p)) continue; if (p.key.startsWith('terminal:')) { p._observedOnce = false; p.chat?.parkScrollState?.(); p.el.remove(); p.dropWebgl?.(); } else p.dispose(); }
-  for (const s of [...spaces.bound(hostID).values()]) s.el.remove();
+  for (const s of [...spaces.bound(hostID).values()]) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.remove(); }
   own.clear();
   spaces.bound(hostID).clear();
   termCtx.bound(hostID).clear();
@@ -7317,7 +7344,7 @@ export function showContext(ctx) {
   if (workspaceState !== 'ready') {
     if (typeof renaming !== 'undefined') renaming = null;
     if (typeof clearRenameLatest === 'function') clearRenameLatest();
-    for (const s of spaces.values()) s.el.hidden = true;
+    for (const s of spaces.values()) { s.el.querySelector?.('.start-box')?._dispose?.(); s.el.hidden = true; }
     if (tabsEl) tabsEl.textContent = '';
     renderWorkspaceNotice();
     return;
@@ -7338,6 +7365,7 @@ export function showContext(ctx) {
         }
       }
     }
+    if (k !== ctx && !s.el.hidden) s.el.querySelector?.('.start-box')?._dispose?.();
     s.el.hidden = k !== ctx;
   }
   if (!ctx) { if (tabsEl) tabsEl.textContent = ''; renderNoDirectory(); return; }
@@ -9199,7 +9227,7 @@ for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) document.
 function reclaimDisplay() {
   windowFocus++;
   // A different window may have reported its palette while this one was away.
-  for (const p of shownPanes()) p.sendDisplay(true);
+  for (const p of shownPanes()) { p.sendDisplay(true); p.sendViewerReady?.(); }
   refitAll();
 }
 window.addEventListener('focus', () => { reclaimDisplay(); if (typeof refreshAgentState === 'function') refreshAgentState(); });

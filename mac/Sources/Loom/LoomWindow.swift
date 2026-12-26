@@ -1196,6 +1196,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         pushWindowKey(true)
         requestDisplayRecovery()
         revealOcclusionSurface()
+        evaluate("window.__loomPublishVisible && window.__loomPublishVisible()")
         guard pageLoaded, Date().timeIntervalSince(lastForegroundProbe) > 2 else { return }
         lastForegroundProbe = Date()
         for bound in bound.values { bound.probe() }
@@ -2678,10 +2679,36 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         if !closed { UserDefaults.standard.set(false, forKey: WindowPlacement.fullScreenKey(host: hostID)) }
         rescueFrame()
         clearOcclusionSnapshot()
+        pushWindowKey(window?.isKeyWindow == true)
         if !closed && window?.occlusionState.contains(.visible) == true {
             requestDisplayRecovery()
             revealOcclusionSurface()
         }
+    }
+
+    func windowDidFailToEnterFullScreen(_ notification: Notification) {
+        // Entering full screen failed after windowWillEnterFullScreen hid the
+        // title-bar drag strips: restore them for the non-full-screen window.
+        syncTitlebarInset()
+        dragLeft.isHidden = false
+        dragMiddle.isHidden = false
+        clearOcclusionSnapshot()
+        pushWindowKey(window?.isKeyWindow == true)
+    }
+
+    func windowDidFailToExitFullScreen(_ notification: Notification) {
+        // Exiting full screen failed: keep the strips matching the window's
+        // actual full-screen state.
+        syncTitlebarInset()
+        if window?.styleMask.contains(.fullScreen) == true {
+            dragLeft.isHidden = true
+            dragMiddle.isHidden = true
+        } else {
+            dragLeft.isHidden = false
+            dragMiddle.isHidden = false
+        }
+        clearOcclusionSnapshot()
+        pushWindowKey(window?.isKeyWindow == true)
     }
 
     /// Visible again after being fully obscured (another Space, a Mission
@@ -2708,6 +2735,7 @@ final class LoomWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         requestDisplayRecovery()
         revealOcclusionSurface()
         flushBoundRTTs()
+        pushWindowKey(window?.isKeyWindow == true)
         // The page may have stayed focusable while the window was minimized;
         // ask it to recompute and report which runs are on screen again.
         evaluate("window.__loomPublishVisible && window.__loomPublishVisible()")

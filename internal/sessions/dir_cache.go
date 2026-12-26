@@ -18,13 +18,16 @@ const (
 	codexDirStableAge = 10 * time.Second
 )
 
-// codexReadDir is readSessionDir; tests substitute it to observe directory
-// enumerations directly.
-var codexReadDir = readSessionDir
+// codexReadDir and claudeReadDir are readSessionDir; tests substitute them to
+// observe directory enumerations directly.
+var (
+	codexReadDir  = readSessionDir
+	claudeReadDir = readSessionDir
+)
 
 // codexDirManifest is one directory's sorted direct contents, keyed by the
-// directory's own Lstat stamp. For a leaf date directory it lets a warm scan
-// reuse the transcript list without opening the directory; for an intermediate
+// directory's own Lstat stamp. For a leaf directory it lets a warm scan reuse
+// the transcript list without opening the directory; for an intermediate
 // directory it lets the scan reuse the direct subdirectory names while still
 // re-checking each child directory's own stamp.
 type codexDirManifest struct {

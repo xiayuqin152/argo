@@ -1710,7 +1710,7 @@ func buildMember(m model.Manifest, snap model.Snapshot, id string) (memberDetail
 	return buildMemberWithMetadata(m, snap, id, nil)
 }
 
-func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta) (memberDetail, bool) {
+func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, metadata map[string]providers.TaskMeta, resetAt ...time.Time) (memberDetail, bool) {
 	for i, a := range snap.Agents {
 		if a.ID != id {
 			continue
@@ -1743,6 +1743,9 @@ func buildMemberWithMetadata(m model.Manifest, snap model.Snapshot, id string, m
 		roots := projectRoots(cwd)
 		v.checkout = cwd
 		v.Busy, v.Stuck = agentBusyStuck(a, time.Now())
+		if len(resetAt) > 0 && stuckBeforeReset(v.Stuck, resetAt[0]) {
+			v.Stuck = nil
+		}
 		for _, c := range a.Changes {
 			v.Changes = append(v.Changes, changeView{Path: absolute(c.Path, cwd), Rel: projectPath(c.Path, roots), Kind: c.Kind, Added: c.Added, Removed: c.Removed, Edits: c.Edits, At: c.At})
 		}

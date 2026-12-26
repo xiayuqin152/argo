@@ -192,20 +192,21 @@ type Snapshot struct {
 type Module struct {
 	o Options
 
-	mu         sync.Mutex
-	history    *ring
-	minuteBase *counters    // the previous minute point's counters
-	recent     [2]*counters // the last two readings of any kind, newest last
-	current    *Point       // the last current reading, reused for currentReuse
-	stop, done chan struct{}
-	flushed    time.Time // newest point already in the store
-	ticks      int       // minute points since the last flush
-	topMu      sync.Mutex
-	topPrev    map[procKey]uint64 // FT25-03: the previous minute's process ticks
-	topPrevAt  time.Time
-	procMu     sync.Mutex
-	procPrev   map[procKey]uint64 // the previous /api/host/processes scan's CPU ticks
-	procPrevAt time.Time
+	mu            sync.Mutex
+	history       *ring
+	minuteBase    *counters    // the previous minute point's counters
+	recent        [2]*counters // the last two readings of any kind, newest last
+	current       *Point       // the last current reading, reused for currentReuse
+	stop, done    chan struct{}
+	flushed       time.Time // newest point already in the store
+	ticks         int       // minute points since the last flush
+	topMu         sync.Mutex
+	topPrev       map[procKey]uint64 // FT25-03: the previous minute's process ticks
+	topPrevAt     time.Time
+	procMu        sync.Mutex
+	procPrev      map[procKey]uint64 // the previous /api/host/processes scan's CPU ticks
+	procPrevAt    time.Time
+	procPrevTimes map[procKey]time.Time // when each procPrev baseline entry was sampled
 }
 
 // New returns a module. It reads nothing until a request arrives or Start

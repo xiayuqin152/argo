@@ -562,29 +562,37 @@ func (a *agentApprovals) markExpiredLocked(targets []*agentApproval, now time.Ti
 	if reason == "" {
 		reason = "审批已过期"
 	}
-	var transitioned []agentApproval
+	var changed []*agentApproval
+	var before []agentApproval
 	for _, item := range targets {
 		if item == nil || item.Status != approvalPending {
 			continue
 		}
+		before = append(before, *item)
+		changed = append(changed, item)
 		item.Status = approvalExpired
 		item.FinishedAt = now
 		if item.Error == "" {
 			item.Error = reason
 		}
-		a.removePendingLocked(item)
-		transitioned = append(transitioned, *item)
 	}
-	if len(transitioned) == 0 {
+	if len(changed) == 0 {
 		return nil
 	}
 	if a.loadErr == nil && a.path != "" {
 		if err := a.saveLocked(); err != nil {
+			for i, item := range changed {
+				*item = before[i]
+			}
 			log.Printf("approvals: save expired: %v", err)
+			return nil
 		}
 	}
-	for _, item := range transitioned {
-		a.publishLocked(item)
+	transitioned := make([]agentApproval, len(changed))
+	for i, item := range changed {
+		a.removePendingLocked(item)
+		transitioned[i] = *item
+		a.publishLocked(transitioned[i])
 	}
 	return transitioned
 }
@@ -828,9 +836,12 @@ func (a *agentApprovals) stopFeedback(id string, reason error) {
 	if it == nil || it.FeedbackError != "" {
 		return
 	}
+	before := *it
 	it.FeedbackError = "结果不自动回传：" + reason.Error()
 	if err := a.saveLocked(); err != nil {
+		*it = before
 		log.Printf("approval %s: save feedback disposition: %v", id, err)
+		return
 	}
 	a.publishLocked(*it)
 }
@@ -925,15 +936,28 @@ func (s *Server) approvalOriginCurrent(ctx context.Context, item agentApproval) 
 		return false
 	}
 	info, err := s.PTY.GetContext(ctx, item.Terminal)
-	if err != nil {
+	if ptyd.NotFound(err) {
 		return false
+	}
+	if err != nil {
+		// A transient ptyd probe error is not evidence that the originating
+		// terminal is gone; keep the approval pending for a later probe.
+		return true
+	}
+	if !info.Alive {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
 	}
 	info = s.resolveExternalTerminalReadOnly(info, item.Workspace)
 	if info.WS != item.Workspace {
 		return false
 	}
-	_, err = s.manualInputSession(ctx, info, item.Origin)
-	return err == nil
+	if _, err = s.manualInputSession(ctx, info, item.Origin); err != nil {
+		return ctx.Err() != nil
+	}
+	return true
 }
 
 func (s *Server) readAgentApproval(w http.ResponseWriter, r *http.Request) {

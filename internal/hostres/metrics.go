@@ -523,9 +523,11 @@ func mergeBucket(ps []Point, end time.Time) Point {
 		maxMemUsed                              uint64
 		busiest                                 = -1.0
 		top                                     []TopUse
+		spanSum                                 float64
 	)
 	for i := range ps {
 		p := &ps[i]
+		spanSum += p.SpanSec
 		if p.CPU != nil {
 			v := *p.CPU
 			cpuSum += v
@@ -585,7 +587,7 @@ func mergeBucket(ps []Point, end time.Time) Point {
 	last := &ps[len(ps)-1]
 	out := Point{
 		At:      end,
-		SpanSec: round(n*last.SpanSec, 1),
+		SpanSec: round(spanSum, 1),
 		Load: Load{
 			One:     round(loadOneSum/n, 2),
 			Five:    round(loadFiveSum/n, 2),

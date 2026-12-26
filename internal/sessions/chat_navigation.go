@@ -16,6 +16,7 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/redact"
 )
 
 const (
@@ -73,6 +74,7 @@ func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 	// A nested field before type can hide a system or progress row from
 	// the prefix filter. Its message schema is independent of its links.
 	var link struct {
+		Type              string `json:"type"`
 		UUID              string `json:"uuid"`
 		ParentUUID        string `json:"parentUuid"`
 		LogicalParentUUID string `json:"logicalParentUuid"`
@@ -81,6 +83,7 @@ func (r *claudeTurnLine) decode(line []byte, message bool) bool {
 		return false
 	}
 	*r = claudeTurnLine{ParentUUID: link.ParentUUID, LogicalParentUUID: link.LogicalParentUUID}
+	r.Type = link.Type
 	r.UUID = link.UUID
 	return true
 }
@@ -142,21 +145,64 @@ var (
 // logicalParentUuid). Inspect the fragments already read by the reverse scan.
 // A split or escaped key remains a candidate for the normal JSON decoder.
 func mayHaveChatParent(fragment []byte) bool {
+	return chatParentKeyIndex(fragment) >= 0
+}
+
+// chatParentKeyIndex returns the byte offset of the first quote that
+// mayHaveChatParent would match, or -1 when none matches.
+func chatParentKeyIndex(fragment []byte) int {
+	base := 0
 	for {
-		i := bytes.IndexByte(fragment, '"')
+		i := bytes.IndexByte(fragment[base:], '"')
 		if i < 0 {
-			return false
+			return -1
 		}
-		fragment = fragment[i:]
-		n1 := min(len(fragment), len(chatParentKey))
-		if bytes.EqualFold(fragment[:n1], chatParentKey[:n1]) {
-			return true
+		i += base
+		f := fragment[i:]
+		n1 := min(len(f), len(chatParentKey))
+		if bytes.EqualFold(f[:n1], chatParentKey[:n1]) {
+			return i
 		}
-		n2 := min(len(fragment), len(chatLogicalParentKey))
-		if bytes.EqualFold(fragment[:n2], chatLogicalParentKey[:n2]) || bytes.IndexByte(fragment[:n2], '\\') >= 0 {
-			return true
+		n2 := min(len(f), len(chatLogicalParentKey))
+		if bytes.EqualFold(f[:n2], chatLogicalParentKey[:n2]) || bytes.IndexByte(f[:n2], '\\') >= 0 {
+			return i
 		}
-		fragment = fragment[1:]
+		base = i + 1
+	}
+}
+
+// chatParentKeyThreshold returns the smallest prefix length L for which
+// mayHaveChatParent(fragment[:L]) stays true for every longer prefix, due to
+// a complete parent key or a backslash trigger. It returns -1 when only
+// short partial-key matches are possible.
+func chatParentKeyThreshold(fragment []byte) int {
+	best := -1
+	consider := func(at int) {
+		if best < 0 || at < best {
+			best = at
+		}
+	}
+	base := 0
+	for {
+		i := bytes.IndexByte(fragment[base:], '"')
+		if i < 0 {
+			return best
+		}
+		i += base
+		f := fragment[i:]
+		if len(f) >= len(chatParentKey) && bytes.EqualFold(f[:len(chatParentKey)], chatParentKey) {
+			consider(i + 1)
+		}
+		if len(f) >= len(chatLogicalParentKey) && bytes.EqualFold(f[:len(chatLogicalParentKey)], chatLogicalParentKey) {
+			consider(i + 1)
+		}
+		n2 := min(len(f), len(chatLogicalParentKey))
+		if n2 > 1 {
+			if j := bytes.IndexByte(f[1:n2], '\\'); j >= 0 {
+				consider(i + j + 2)
+			}
+		}
+		base = i + 1
 	}
 }
 
@@ -443,7 +489,7 @@ func readChatUserTurnsDirect(ctx context.Context, engine, path string) ([]ChatUs
 					return nil
 				}
 			case "codex":
-				items = decodeNavCodex(&codex.wire, "user", line)
+				items = decodeNavCodex(&codex.wire, "user", line, false)
 			}
 			if turn, ok := decodeUserTurnRecord(engine, nativeID, start, line, items); ok {
 				key := promptKey(turn.NativeID, items[0].PeerDelivery)
@@ -1222,6 +1268,7 @@ func readChatNavigation(ctx context.Context, engine, path string, at int64, forw
 			chat:      true,
 			nav:       true,
 			navRole:   role,
+			navSearch: queryLower != "",
 			scanLimit: remaining,
 		}
 		if forward {
@@ -1305,37 +1352,112 @@ func (p Page) chatNavigationLower(query, role string, keys pageKeys) []providers
 			}
 			at := 0
 			if query != "" {
-				lower := strings.ToLower(item.Text)
-				byteAt := strings.Index(lower, query)
-				if byteAt < 0 {
+				var ok bool
+				at, ok = navFoldIndex(item.Text, query)
+				if !ok {
 					continue
 				}
-				at = utf8.RuneCountInString(lower[:byteAt])
 			}
 			if keys != nil && record.key.kind != "" {
 				keys[record.Offset] = record.key
 			}
-			if at <= 40 && (len(item.Text) <= 160 || utf8.RuneCountInString(item.Text) <= 160) {
+			total := utf8.RuneCountInString(item.Text)
+			if at <= 40 && (len(item.Text) <= 160 || total <= 160) {
 				items = append(items, item)
 				continue
 			}
-			text := []rune(item.Text)
-			if at > len(text) {
-				at = len(text)
+			if at > total {
+				at = total
 			}
 			start := max(0, at-40)
-			end := min(len(text), start+160)
-			item.Text = string(text[start:end])
+			end := min(total, start+160)
+			item.Text = navRuneSlice(item.Text, start, end)
 			if start > 0 {
 				item.Text = "…" + item.Text
 			}
-			if end < len(text) {
+			if end < total {
 				item.Text += "…"
 			}
 			items = append(items, item)
 		}
 	}
 	return items
+}
+
+// navFoldIndex finds pre-lowercased query in text with exact strings.ToLower
+// semantics (including multi-rune mappings like U+0130 -> "i̇") and SIMD
+// substring search, bounding temporary allocations on multi-MiB messages via
+// rune-aligned windows. It returns the approximate rune index in text.
+func navFoldIndex(text, query string) (int, bool) {
+	if query == "" {
+		return 0, true
+	}
+	const windowBytes = 256 << 10
+	if len(text) <= windowBytes || len(query)*4+64 >= windowBytes/2 {
+		lower := strings.ToLower(text)
+		byteAt := strings.Index(lower, query)
+		if byteAt < 0 {
+			return 0, false
+		}
+		return utf8.RuneCountInString(lower[:byteAt]), true
+	}
+	overlap := max(len(query)*4+64, 256)
+	pos := 0
+	runesBefore := 0
+	for pos < len(text) {
+		end := min(len(text), pos+windowBytes)
+		for end < len(text) && !utf8.RuneStart(text[end]) {
+			end++
+		}
+		lower := strings.ToLower(text[pos:end])
+		if byteAt := strings.Index(lower, query); byteAt >= 0 {
+			return runesBefore + utf8.RuneCountInString(lower[:byteAt]), true
+		}
+		if end == len(text) {
+			break
+		}
+		next := max(pos+1, end-overlap)
+		for next < end && !utf8.RuneStart(text[next]) {
+			next++
+		}
+		runesBefore += utf8.RuneCountInString(text[pos:next])
+		pos = next
+	}
+	return 0, false
+}
+
+// navRuneSlice returns runes [start, end) without converting a multi-MiB
+// message to a full []rune.
+func navRuneSlice(s string, start, end int) string {
+	if start >= end {
+		return ""
+	}
+	startByte, endByte := 0, len(s)
+	count := 0
+	haveStart := start == 0
+	haveEnd := false
+	for i := range s {
+		if !haveStart && count == start {
+			startByte = i
+			haveStart = true
+		}
+		if count == end {
+			endByte = i
+			haveEnd = true
+			break
+		}
+		count++
+	}
+	if !haveStart {
+		startByte = len(s)
+	}
+	if !haveEnd {
+		endByte = len(s)
+	}
+	if startByte > endByte {
+		startByte = endByte
+	}
+	return s[startByte:endByte]
 }
 
 var (
@@ -1476,13 +1598,13 @@ type navCodexLine[T any] struct {
 	} `json:"payload"`
 }
 
-func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (PageRecord, bool, error) {
+func decodeNavPageRecord(engine, wantRole string, start int64, line []byte, fullText bool) (PageRecord, bool, error) {
 	var items []providers.ChatItem
 	var key messageKey
 	switch engine {
 	case "claude":
 		var r navClaudeLine
-		items = decodeNavClaude(&r, wantRole, line)
+		items = decodeNavClaude(&r, wantRole, line, fullText)
 		if len(items) > 0 {
 			id := cmp.Or(r.UUID, r.Message.ID)
 			if items[0].Role == "user" {
@@ -1493,7 +1615,7 @@ func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (Pag
 		}
 	case "codex":
 		var r navCodexBlocks
-		items = decodeNavCodex(&r, wantRole, line)
+		items = decodeNavCodex(&r, wantRole, line, fullText)
 		if r.Payload.Type == "message" {
 			key = nativeKey(r.Payload.Role, r.Payload.ID, r.Payload.Phase == "commentary")
 		} else {
@@ -1512,7 +1634,22 @@ func decodeNavPageRecord(engine, wantRole string, start int64, line []byte) (Pag
 	return PageRecord{Offset: start, Chat: items, key: key}, true, nil
 }
 
-func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers.ChatItem {
+// navText prepares a decoded navigation candidate. Search decoding keeps the
+// complete cleaned text (masking only when the display path would have clipped
+// it) so a query can match anywhere in a long message; display-mode decoding
+// keeps the historical 65536-rune bound.
+func navText(text string, limit int, fullText bool) string {
+	text = model.Clean(text)
+	if fullText {
+		if utf8.RuneCountInString(text) > limit {
+			return redact.Text(text)
+		}
+		return text
+	}
+	return model.ClipMasked(text, limit)
+}
+
+func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte, fullText bool) []providers.ChatItem {
 	if json.Unmarshal(line, r) != nil {
 		return nil
 	}
@@ -1525,6 +1662,9 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 		}
 		record := navRecordObject(line)
 		r.UUID = providers.ClaudePromptID(record)
+		if fullText {
+			return navClaudeAttachmentFullText(record)
+		}
 		return filterNavMessages(providers.ChatRecord("claude", record))
 	}
 	if r.Type != "user" && r.Type != "assistant" {
@@ -1537,7 +1677,12 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 		return nil
 	}
 	if r.Type == "user" && r.Origin.Kind == "peer" {
-		return filterNavMessages(nativeChatItems("claude", line))
+		record := navRecordObject(line)
+		items := filterNavMessages(providers.ChatRecord("claude", record))
+		if fullText {
+			return navClaudePeerFullText(record, items)
+		}
+		return items
 	}
 	if r.IsMeta {
 		return nil
@@ -1558,15 +1703,23 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 				ID:   id,
 				Type: "message",
 				Role: "assistant",
-				Text: model.ClipMasked(model.Clean(s), 65536),
+				Text: navText(s, 65536, fullText),
 				At:   r.Timestamp,
 				Cwd:  navCleanCWD(r.CWD),
 			}}
 		}
+		if fullText {
+			return navClaudeUserStringItems(r, id, s)
+		}
 		return navClaudeUserItems(r, s)
 	case '[':
 		if r.Type == "user" && (bytes.Contains(raw, navImageNeedle) || bytes.Contains(raw, navUnicodeImageNeedle)) {
-			return filterNavMessages(nativeChatItems("claude", line))
+			record := navRecordObject(line)
+			items := filterNavMessages(providers.ChatRecord("claude", record))
+			if fullText {
+				return navClaudeUserRecordFullText(record, items)
+			}
+			return items
 		}
 		if !bytes.Contains(raw, navTextNeedle) && !bytes.Contains(raw, navUnicodeTextNeedle) {
 			return nil
@@ -1586,7 +1739,7 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 					ID:   fmt.Sprintf("%s:%d", id, i),
 					Type: "message",
 					Role: "assistant",
-					Text: model.ClipMasked(model.Clean(b.Text), 65536),
+					Text: navText(b.Text, 65536, fullText),
 					At:   r.Timestamp,
 					Cwd:  cwd,
 				})
@@ -1603,6 +1756,9 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 		if !hasText {
 			return nil
 		}
+		if fullText {
+			return navClaudeUserBlockItems(r, id, blocks)
+		}
 		contentSlice := make([]any, len(blocks))
 		for i, b := range blocks {
 			if b.Type == "text" && b.Text != "" {
@@ -1612,6 +1768,147 @@ func decodeNavClaude(r *navClaudeLine, wantRole string, line []byte) []providers
 		return navClaudeUserItems(r, contentSlice)
 	}
 	return nil
+}
+
+func navClaudeUserPlainText(text string) (string, bool) {
+	if providers.IsHarnessInjectedUserText(text) {
+		return "", false
+	}
+	if text != "" {
+		text = providers.UnwrapPastedContent(text)
+	}
+	if text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+func navClaudeUserStringItems(r *navClaudeLine, id, text string) []providers.ChatItem {
+	plain, ok := navClaudeUserPlainText(text)
+	if !ok {
+		return nil
+	}
+	return []providers.ChatItem{{
+		ID:   id,
+		Type: "message",
+		Role: "user",
+		Text: navText(plain, 256<<10, true),
+		At:   r.Timestamp,
+		Cwd:  navCleanCWD(r.CWD),
+	}}
+}
+
+func navClaudeUserBlockItems(r *navClaudeLine, id string, blocks []providers.TextBlock) []providers.ChatItem {
+	cwd := navCleanCWD(r.CWD)
+	var out []providers.ChatItem
+	for i, b := range blocks {
+		if b.Type != "text" || b.Text == "" {
+			continue
+		}
+		plain, ok := navClaudeUserPlainText(b.Text)
+		if !ok {
+			continue
+		}
+		out = append(out, providers.ChatItem{
+			ID:   fmt.Sprintf("%s:%d", id, i),
+			Type: "message",
+			Role: "user",
+			Text: navText(plain, 256<<10, true),
+			At:   r.Timestamp,
+			Cwd:  cwd,
+		})
+	}
+	return out
+}
+
+func navClaudePeerFullText(record map[string]any, items []providers.ChatItem) []providers.ChatItem {
+	if len(items) == 0 || record == nil {
+		return items
+	}
+	text, _, ok := providers.ClaudeSessionPrompt(record)
+	if !ok || strings.TrimSpace(text) == "" {
+		return items
+	}
+	full := navText(text, 256<<10, true)
+	for i := range items {
+		if isNavMessage(&items[i]) && items[i].Role == "user" {
+			items[i].Text = full
+		}
+	}
+	return items
+}
+
+func navClaudeAttachmentFullText(record map[string]any) []providers.ChatItem {
+	items := filterNavMessages(providers.ChatRecord("claude", record))
+	if len(items) == 0 || record == nil {
+		return items
+	}
+	if str(nested(record, "attachment", "origin", "kind")) == "peer" {
+		if text, _, ok := providers.ClaudeSessionPrompt(record); ok && strings.TrimSpace(text) != "" {
+			full := navText(text, 256<<10, true)
+			for i := range items {
+				if isNavMessage(&items[i]) && items[i].Role == "user" {
+					items[i].Text = full
+				}
+			}
+			return items
+		}
+	}
+	id := providers.ClaudePromptID(record)
+	fullByID := map[string]string{}
+	switch prompt := nested(record, "attachment", "prompt").(type) {
+	case string:
+		if text, ok := navClaudeUserPlainText(prompt); ok {
+			fullByID[id] = navText(text, 256<<10, true)
+		}
+	case []any:
+		for i, raw := range prompt {
+			b := obj(raw)
+			if str(b["type"]) != "text" {
+				continue
+			}
+			if text, ok := navClaudeUserPlainText(str(b["text"])); ok {
+				fullByID[fmt.Sprintf("%s:%d", id, i)] = navText(text, 256<<10, true)
+			}
+		}
+	}
+	for i := range items {
+		if full, ok := fullByID[items[i].ID]; ok && isNavMessage(&items[i]) {
+			items[i].Text = full
+		}
+	}
+	return items
+}
+
+func navClaudeUserRecordFullText(record map[string]any, items []providers.ChatItem) []providers.ChatItem {
+	if len(items) == 0 || record == nil {
+		return items
+	}
+	m := obj(record["message"])
+	id := cmp.Or(str(record["uuid"]), str(m["id"]))
+	fullByID := map[string]string{}
+	switch content := m["content"].(type) {
+	case string:
+		if text, ok := navClaudeUserPlainText(content); ok {
+			fullByID[id] = navText(text, 256<<10, true)
+		}
+	case []any:
+		for i, raw := range content {
+			b := obj(raw)
+			if str(b["type"]) != "text" {
+				continue
+			}
+			if text, ok := navClaudeUserPlainText(str(b["text"])); ok {
+				fullByID[fmt.Sprintf("%s:%d", id, i)] = navText(text, 256<<10, true)
+			}
+		}
+	}
+	for i := range items {
+		if full, ok := fullByID[items[i].ID]; ok && isNavMessage(&items[i]) {
+			items[i].Text = full
+		}
+	}
+	return items
 }
 
 func navClaudeUserItems(r *navClaudeLine, content any) []providers.ChatItem {
@@ -1628,7 +1925,7 @@ func navClaudeUserItems(r *navClaudeLine, content any) []providers.ChatItem {
 	return filterNavMessages(providers.ChatRecord("claude", tiny))
 }
 
-func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers.ChatItem {
+func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte, fullText bool) []providers.ChatItem {
 	*r = navCodexBlocks{}
 	image, wire := decodeImageEnvelope(line)
 	if err := json.Unmarshal(wire, r); err != nil {
@@ -1641,6 +1938,20 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 			r.Payload.ID, r.Payload.Role = str(payload["id"]), str(payload["role"])
 			r.Payload.Phase, r.Payload.CallID = str(payload["phase"]), str(payload["call_id"])
 			items := filterNavMessages(providers.ChatRecord("codex", record))
+			if fullText && len(items) == 1 && items[0].Type == "message" {
+				role := str(payload["role"])
+				var text string
+				limit := 65536
+				if role == "user" {
+					text = providers.CodexUserContent(payload["content"]).Text
+					limit = 256 << 10
+				} else if role == "assistant" {
+					text = providers.MessageText(payload["content"])
+				}
+				if text != "" {
+					items[0].Text = navText(text, limit, true)
+				}
+			}
 			if len(items) > 0 && (wantRole == "" || items[0].Role == wantRole) {
 				return items
 			}
@@ -1658,7 +1969,7 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 		if !ok {
 			return nil
 		}
-		text := model.ClipMasked(model.Clean(msg), 65536)
+		text := navText(msg, 65536, fullText)
 		if strings.TrimSpace(text) == "" {
 			return nil
 		}
@@ -1687,10 +1998,15 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 	if slices.ContainsFunc(blocks, func(b providers.TextBlock) bool {
 		return providers.IsCodexImageBlockType(b.Type)
 	}) {
+		record := navRecordObject(line)
 		if image != nil {
-			return filterNavMessages(providers.ChatRecord("codex", image.record))
+			record = image.record
 		}
-		return filterNavMessages(nativeChatItems("codex", line))
+		items := filterNavMessages(providers.ChatRecord("codex", record))
+		if fullText {
+			return navCodexMessageFullText(record, role, items)
+		}
+		return items
 	}
 	limit := 65536
 	if role == "user" {
@@ -1706,10 +2022,38 @@ func decodeNavCodex(r *navCodexBlocks, wantRole string, line []byte) []providers
 		ID:   r.Payload.ID,
 		Type: "message",
 		Role: role,
-		Text: model.ClipMasked(model.Clean(text), limit),
+		Text: navText(text, limit, fullText),
 		At:   r.Timestamp,
 		Cwd:  navCleanCWD(r.Payload.CWD),
 	}}
+}
+
+func navCodexMessageFullText(record map[string]any, role string, items []providers.ChatItem) []providers.ChatItem {
+	if len(items) == 0 || record == nil {
+		return items
+	}
+	p := obj(record["payload"])
+	var text string
+	limit := 65536
+	switch role {
+	case "user":
+		text = providers.CodexUserContent(p["content"]).Text
+		limit = 256 << 10
+	case "assistant":
+		text = providers.MessageText(p["content"])
+	default:
+		return items
+	}
+	if text == "" {
+		return items
+	}
+	full := navText(text, limit, true)
+	for i := range items {
+		if isNavMessage(&items[i]) && items[i].Role == role {
+			items[i].Text = full
+		}
+	}
+	return items
 }
 
 func nativeChatItems(engine string, line []byte) []providers.ChatItem {

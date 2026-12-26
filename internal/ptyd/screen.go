@@ -1257,6 +1257,30 @@ func (t *terminal) screen() (result Screen) {
 		st.fedBytes += int64(len(delta))
 	} else if t.vt != nil && t.vt.pos == end {
 		cp := t.vt.ReplayPoint(start)
+		if cp.off >= end && !t.vt.Safe() {
+			// The retained window lies entirely inside an open escape
+			// sequence or character: feeding it from start would render the
+			// payload as text. Keep the previous snapshot (or a blank screen)
+			// and drop the emulator so the next safe rebuild starts clean.
+			releaseSlot = st.detachEmuLocked()
+			screenCacheRemove(st)
+			t.mu.Unlock()
+			if st.valid && st.cols == cols && st.rows == rows {
+				out := cloneScreen(st.screen)
+				st.mu.Unlock()
+				stLocked = false
+				return out
+			}
+			return fallbackScreen(cols, rows)
+		}
+		if cp.off >= end && end > start && t.vt.Safe() {
+			// No checkpoint at or before end survived, but the stream is
+			// between sequences: [lastSeqEnd, pos] is ground-only, so the
+			// retained bytes from there are a safe replay boundary.
+			if off := max(start, t.vt.lastSeqEnd); off < end {
+				cp = checkpoint{off, t.vt.modesAt(off)}
+			}
+		}
 		prefix := cp.modes.Restore()
 		g0, sizes := t.vt.GeometryFrom(cp.off)
 		t.replay.RLock()

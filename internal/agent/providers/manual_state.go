@@ -110,7 +110,7 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 			tail.used = now
 			tail.unobserved = false
 			t.mu.Unlock()
-			return settleManualSnapshot(cached, s.Started), true
+			return settleManualSnapshot(cached, s.Started, s.Engine), true
 		}
 		t.mu.Unlock()
 		return model.Snapshot{}, false
@@ -251,7 +251,7 @@ func (t *ManualTails) SnapshotContext(ctx context.Context, s ManualSession) (mod
 		if cold || len(raw.Agents) == 0 {
 			return model.Snapshot{}, false
 		}
-		snap := settleManualSnapshot(raw, s.Started)
+		snap := settleManualSnapshot(raw, s.Started, s.Engine)
 		return snap, len(snap.Agents) > 0
 	}
 	if cold {
@@ -565,9 +565,12 @@ func cloneManualSnapshot(src model.Snapshot) model.Snapshot {
 	return snap
 }
 
-func settleManualSnapshot(src model.Snapshot, started time.Time) model.Snapshot {
+func settleManualSnapshot(src model.Snapshot, started time.Time, engine string) model.Snapshot {
 	snap := cloneManualSnapshot(src)
 	settleBeforeLaunch(&snap, started)
+	if len(snap.Agents) > 0 {
+		markQuota(&snap.Agents[0], engine)
+	}
 	for i := range snap.Agents {
 		if snap.Agents[i].Status.Ended() {
 			snap.Agents[i].Ask = nil

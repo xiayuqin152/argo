@@ -116,7 +116,11 @@ export function loadKatexLibrary() {
       })
       .catch(() => {
         if (katexLoadPromise === p) katexLoadPromise = null;
-        pendingHydrations.clear();
+        // Keep still-mounted pending formulas so a later retry can hydrate them;
+        // only drop entries whose wrappers have already left the document.
+        for (const entry of [...pendingHydrations]) {
+          if (!entry?.wrapper?.isConnected) pendingHydrations.delete(entry);
+        }
         return null;
       });
     katexLoadPromise = p;
