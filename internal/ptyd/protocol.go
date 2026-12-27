@@ -248,8 +248,9 @@ type Info struct {
 	// BG128-03): TrustPending while a TrustSpec is watched, TrustConfirmed
 	// once the daemon itself wrote the Enter on the native screen (at
 	// StartupTrustAt). Added within version 1: an older ptyd leaves it empty.
-	StartupTrust   string    `json:"startupTrust,omitempty"`
-	StartupTrustAt time.Time `json:"startupTrustAt,omitzero"`
+	StartupTrust       string    `json:"startupTrust,omitempty"`
+	StartupTrustAt     time.Time `json:"startupTrustAt,omitzero"`
+	StartupTrustActive bool      `json:"startupTrustActive,omitempty"`
 	// These fields describe only an explicitly protected new Codex launch.
 	AwaitingViewer bool      `json:"awaitingViewer,omitempty"`
 	ViewerDeadline time.Time `json:"viewerDeadline,omitzero"`
@@ -339,9 +340,10 @@ type Request struct {
 	At        time.Time       `json:"at,omitzero"` // viewer-started: wrapper timestamp after cmd.Start
 	Cols   int       `json:"cols,omitempty"`
 	Rows   int       `json:"rows,omitempty"`
-	Title  string    `json:"title,omitempty"`
-	Flow   bool      `json:"flow,omitempty"`  // attach: acknowledgement flow control
-	Since  *int64    `json:"since,omitempty"` // attach: resume after this stream offset
+	Title      string `json:"title,omitempty"`
+	Flow       bool   `json:"flow,omitempty"`       // attach: acknowledgement flow control
+	Since      *int64 `json:"since,omitempty"`      // attach: resume after this stream offset
+	SinceEpoch string `json:"sinceEpoch,omitempty"` // attach: stream incarnation of Since
 
 	FocusGroup string `json:"focusGroup,omitempty"` // attach: windows sharing a focus counter
 
@@ -366,13 +368,15 @@ type Response struct {
 	DisplaySupported bool `json:"displaySupported,omitempty"` // attach capability
 	KeyboardGuard    bool `json:"keyboardGuard,omitempty"`    // hello capability
 
-	AwaitViewer bool             `json:"awaitViewer,omitempty"` // hello capability
-	DocEvents   bool             `json:"docEvents,omitempty"`   // hello capability: supports daemon-wide event stream
+	AwaitViewer    bool `json:"awaitViewer,omitempty"`    // hello capability
+	DocEvents      bool `json:"docEvents,omitempty"`      // hello capability: supports daemon-wide event stream
+	DetachShutdown bool `json:"detachShutdown,omitempty"` // hello capability: supports lossless detach-shutdown + readopt
 	Allowed     bool             `json:"allowed,omitempty"`
 	OK          bool             `json:"ok"`
 	Error       string           `json:"error,omitempty"`
 	Version     int              `json:"version,omitempty"`
 	PID         int              `json:"pid,omitempty"`
+	Unclaimed   int              `json:"unclaimed,omitempty"` // list: unresolved entries preserved from prior manifest
 	Terminal    *Info            `json:"terminal,omitempty"`
 	Terminals   []Info           `json:"terminals,omitempty"`
 	Search      []SearchTerminal `json:"search,omitempty"`
@@ -415,7 +419,8 @@ type Event struct {
 	FocusSeq uint64   `json:"focusSeq,omitempty"` // inbound display and resize
 
 	// snapshot and gap
-	Modes   map[string]bool `json:"modes,omitempty"`
+	StreamEpoch string          `json:"streamEpoch,omitempty"`
+	Modes       map[string]bool `json:"modes,omitempty"`
 	Offset  int64           `json:"offset,omitempty"`
 	End     *int64          `json:"end,omitempty"`   // snapshot replay end, or output-end's final exclusive byte offset
 	Sizes   []Geometry      `json:"sizes,omitempty"` // snapshot: resize boundaries after Offset

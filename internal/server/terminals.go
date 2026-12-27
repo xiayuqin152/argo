@@ -1158,7 +1158,10 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ws, ctxName := q.Get("ws"), q.Get("context")
-	list, pid, err := s.PTY.ListWithPIDContext(r.Context())
+	list, pid, unclaimed, err := s.PTY.ListWithPIDAndUnclaimedContext(r.Context())
+	if err == nil && unclaimed > 0 {
+		err = ptyd.ErrUnavailable
+	}
 	if err != nil {
 		if r.Context().Err() == nil {
 			fail(w, err)
@@ -1191,9 +1194,11 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	s.remotes.keep(alive)
-	s.terminalObservations.keep(alive)
-	s.keepSubmitLocks(alive)
+	if unclaimed == 0 {
+		s.remotes.keep(alive)
+		s.terminalObservations.keep(alive)
+		s.keepSubmitLocks(alive)
+	}
 	writeConditionalJSON(w, r, out)
 }
 
@@ -2769,9 +2774,27 @@ func (s *Server) terminalIO(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		opts.Since = &n
+		opts.SinceEpoch = q.Get("epoch")
 	}
 	id := r.PathValue("id")
+	if s.PTY != nil {
+		s.PTY.WaitHandoff(ctx, 2*time.Second)
+	}
+	isTransientAttachErr := func(err error) bool {
+		return errors.Is(err, ptyd.ErrUnavailable) || errors.Is(err, ptyd.ErrNoAnswer)
+	}
 	stream, _, err := s.PTY.AttachWithContext(ctx, id, opts)
+	if err != nil && s.PTY != nil && isTransientAttachErr(err) {
+		if s.PTY.WaitHandoff(ctx, 1500*time.Millisecond) && ctx.Err() == nil {
+			stream, _, err = s.PTY.AttachWithContext(ctx, id, opts)
+		}
+		for _, delay := range []time.Duration{250 * time.Millisecond, 350 * time.Millisecond} {
+			if err == nil || !isTransientAttachErr(err) || s.sleepContext(ctx, delay) != nil {
+				break
+			}
+			stream, _, err = s.PTY.AttachWithContext(ctx, id, opts)
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -2884,18 +2907,29 @@ func (s *Server) pipeTerminal(parent context.Context, conn *websocket.Conn, stre
 		if err != nil {
 			stopConn()
 			if ctx.Err() == nil {
-				// A terminal that was closed is gone for good (4004); anything
-				// else (ptyd restarting) is a link the page may retry.
-				var gerr error
-				if s != nil && s.PTY != nil {
-					_, gerr = s.PTY.GetContext(ctx, id)
+				// A terminal that was closed on the SAME ptyd incarnation is gone
+				// for good (4004); anything else (ptyd detaching/restarting or
+				// unclaimed readoption) is a link the page may retry without
+				// auto-spawning a competing ptyd from EOF teardown.
+				sameDaemonGone := false
+				if s != nil {
+					if noSpawn := s.ptydNoSpawnClient(); noSpawn != nil {
+						_, gotPID, gerr := noSpawn.GetWithPIDContext(ctx, id)
+						sameDaemonGone = ptyd.NotFound(gerr) && (stream.PID() <= 0 || gotPID <= 0 || gotPID == stream.PID())
+						// Note: GetWithPIDContext returns gotPID==0 on RemoteError("terminal not found");
+						// verify via PingWithin that the answering daemon is still stream.PID().
+						if ptyd.NotFound(gerr) && stream.PID() > 0 {
+							pingPID, perr := noSpawn.PingWithinContext(ctx, 500*time.Millisecond, time.Second)
+							sameDaemonGone = perr == nil && pingPID == stream.PID()
+						}
+					}
 				}
 				if ctx.Err() == nil {
 					var stopServer func() bool
 					if s != nil && s.ctx != nil {
 						stopServer = context.AfterFunc(s.ctx, func() { conn.CloseNow() })
 					}
-					if ptyd.NotFound(gerr) {
+					if sameDaemonGone {
 						conn.Close(closeTerminalGone, "terminal not found")
 					} else {
 						conn.Close(websocket.StatusGoingAway, "terminal closed")
@@ -2957,6 +2991,7 @@ type pageTitleEvent struct {
 
 type pageSnapshotEvent struct {
 	Type               string            `json:"type"`
+	StreamEpoch        string            `json:"streamEpoch,omitempty"`
 	Modes              map[string]bool   `json:"modes"`
 	Cols               int               `json:"cols"`
 	Rows               int               `json:"rows"`
@@ -3042,6 +3077,7 @@ func pageEvent(ev *ptyd.Event) any {
 		}
 		return pageSnapshotEvent{
 			Type:               "snapshot",
+			StreamEpoch:        ev.StreamEpoch,
 			Modes:              ev.Modes,
 			Cols:               ev.Cols,
 			Rows:               ev.Rows,

@@ -236,6 +236,69 @@ func TestHTTPRequestAndCancel(t *testing.T) {
 	}
 }
 
+func TestHotModeTransientAbsentKeepPendingAndWake(t *testing.T) {
+	id := fakeID{t: t, paths: map[int]string{100: "/x/1.0.74-adbd641d/argo"}}
+	absent := false
+	lockHeld := false
+	current := false
+	runs := 0
+	src := Source{
+		Name:  "ptyd",
+		Label: "终端守护进程",
+		PIDs: func() []int {
+			if absent {
+				return nil
+			}
+			if current {
+				return []int{1}
+			}
+			return []int{100}
+		},
+		TransientAbsent: func() bool { return lockHeld },
+		Restart: &Restarter{
+			Idle:                 func() (bool, string) { return true, "" },
+			ModeFunc:             func() (string, string) { return "hot", "无损热重启" },
+			KeepPendingOnSuccess: true,
+			Run: func(context.Context) error {
+				runs++
+				return nil
+			},
+		},
+	}
+	b := New(id, "1.0.170-abcdef12", src)
+	if err := b.Request("ptyd"); err != nil {
+		t.Fatal(err)
+	}
+	absent, lockHeld = true, true
+	rows := b.List()
+	if len(rows) != 1 || rows[0].Restart != "hot" || !rows[0].Pending || rows[0].Build != "正在切换" {
+		t.Fatalf("synthetic handoff row = %+v", rows)
+	}
+	b.Tick(context.Background())
+	absent, lockHeld = false, false
+	if !b.List()[0].Pending {
+		t.Fatal("transient absence cancelled pending restart")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Run(ctx, time.Hour)
+	b.Wake()
+	for deadline := time.Now().Add(2 * time.Second); runs == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runs == 0 {
+		t.Fatal("Wake did not trigger Run")
+	}
+	if !b.List()[0].Pending {
+		t.Fatal("expected KeepPendingOnSuccess to retain Pending=true before component flips current")
+	}
+	current = true
+	if b.List()[0].Pending || !b.List()[0].Current {
+		t.Fatalf("expected Current=true to clear Pending: %+v", b.List()[0])
+	}
+}
+
 // TestHelperSleep is a child process for the identity test.
 func TestHelperSleep(t *testing.T) {
 	if os.Getenv("DRIFT_HELPER") != "1" {

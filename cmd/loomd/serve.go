@@ -30,6 +30,7 @@ import (
 	"loom/internal/install"
 	"loom/internal/logrotate"
 	"loom/internal/paths"
+	"loom/internal/peercred"
 	"loom/internal/procid"
 	"loom/internal/ptyd"
 	"loom/internal/server"
@@ -159,7 +160,7 @@ func ignoreInheritedTermScopeIfVerifiedSupervisor() bool {
 // scope to launch on-demand `argo ptyd` or `argo _restart-stack` after kernel
 // verification of loomd.pid's exclusive flock, `argo serve` identity, and clean
 // ancestry.
-func ignoreInheritedTermScopeIfVerifiedServeParent() bool {
+func isVerifiedServeParent() bool {
 	ppid := daemonParentPID()
 	if ppid <= 1 {
 		return false
@@ -168,11 +169,38 @@ func ignoreInheritedTermScopeIfVerifiedServeParent() bool {
 	if err != nil || live.pid != ppid {
 		return false
 	}
-	if hasAgentOrTaskInAncestry(os.Getpid()) {
+	return !hasAgentOrTaskInAncestry(os.Getpid())
+}
+
+func ignoreInheritedTermScopeIfVerifiedServeParent() bool {
+	if !isVerifiedServeParent() {
 		return false
 	}
 	providers.IgnoreInheritedTermScope()
 	return true
+}
+
+// isVerifiedLocalDaemonPeer verifies that peer is this state directory's exact
+// flock-verified `argo serve` (or, when allowSupervisor is true, `argo _supervise`)
+// incarnation with clean non-Agent/non-task ancestry, without whitelisting its
+// outer terminal scope unit for any other process in that scope.
+func isVerifiedLocalDaemonPeer(peer peercred.Process, allowSupervisor bool) bool {
+	if peer.PID <= 1 || peer.Start == "" || !peer.Alive() || hasAgentOrTaskInAncestry(peer.PID) {
+		return false
+	}
+	if live, err := lockedServe(); err == nil && live.pid == peer.PID && live.start == peer.Start {
+		return peer.Alive()
+	}
+	if allowSupervisor {
+		if sdir, err := superviseDir(); err == nil {
+			if supPID, rerr := supervise.RunningPID(sdir); rerr == nil && supPID == peer.PID {
+				if supStart, verr := verifySupervisorPID(supPID, sdir); verr == nil && supStart == peer.Start {
+					return peer.Alive()
+				}
+			}
+		}
+	}
+	return false
 }
 
 func serveCommand(args []string) error {

@@ -399,6 +399,7 @@ func ptydCommand() error {
 		return err
 	}
 	s := ptyd.NewServer()
+	s.SetVerifiedDaemonPeer(isVerifiedLocalDaemonPeer)
 	if err := s.Listen(socket); err != nil {
 		if errors.Is(err, ptyd.ErrRunning) {
 			return nil
@@ -408,6 +409,7 @@ func ptydCommand() error {
 	// Spawned by serve with ptyd.log as stdout/stderr: rotate it by size.
 	if logPath, err := paths.State("ptyd.log"); err == nil {
 		if w, err := logrotate.TakeOverIfStderr(logPath, logrotate.Options{}); err != nil {
+			s.CloseDetach()
 			return err
 		} else if w != nil {
 			defer w.Close()
@@ -415,6 +417,7 @@ func ptydCommand() error {
 	}
 	stopDiag, err := diag.Start(diag.PtydSocket)
 	if err != nil {
+		s.CloseDetach()
 		return err
 	}
 	defer stopDiag()

@@ -20,6 +20,7 @@ import (
 	"loom/internal/drift"
 	"loom/internal/paths"
 	"loom/internal/procid"
+	"loom/internal/ptyd"
 	"loom/internal/server"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
@@ -47,10 +48,11 @@ func (f *features) newDrift(args stackArgs) (*drift.Board, error) {
 		{Name: "supervise", Label: "看护进程", PIDs: args.supervisorPIDs,
 			Why: "这个 Argo 不是由看护进程启动的",
 			Restart: &drift.Restarter{Idle: f.stackIdle, Run: func(context.Context) error { return spawnStackRestart(args) },
-				Why: "和 Argo 服务一起重启，页面和 Mac 会断开几秒后自动重连；终端和 Agent 不受影响"}},
-		{Name: "ptyd", Label: "终端守护进程", PIDs: f.ptydPIDs,
-			Restart: &drift.Restarter{Idle: f.ptydIdle, Run: f.restartPTYD,
-				Why: "没有终端时才重启，不会结束任何终端"}},
+				KeepPendingOnSuccess: true,
+				Why:                  "和 Argo 服务一起重启，页面和 Mac 会断开几秒后自动重连；终端和 Agent 不受影响"}},
+		{Name: "ptyd", Label: "终端守护进程", PIDs: f.ptydPIDs, TransientAbsent: f.ptydTransientAbsent,
+			Restart: &drift.Restarter{Idle: f.ptydIdle, Run: f.restartPTYD, ModeFunc: f.ptydRestartMode,
+				Why: "热交接升级终端守护进程，现有终端与 Agent 会话保持不断连"}},
 		{Name: "agents", Label: "Agent 包装进程", PIDs: liveWrapperPIDs,
 			Why: "包装进程随 Agent 一起运行，不能单独重启；结束这个 Agent 并续接后，它会用新版本启动"},
 	}
@@ -70,6 +72,14 @@ func (a stackArgs) supervisorPIDs() []int {
 	return []int{a.supervisor}
 }
 
+func (f *features) ptydNoSpawnClient() *ptyd.Client {
+	s := f.srv.Load()
+	if s == nil || s.PTY == nil || s.PTY.Socket == "" {
+		return nil
+	}
+	return &ptyd.Client{Socket: s.PTY.Socket}
+}
+
 func (f *features) ptydPIDs() []int {
 	s := f.srv.Load()
 	if s == nil || s.PTY == nil {
@@ -82,14 +92,48 @@ func (f *features) ptydPIDs() []int {
 	return []int{pid}
 }
 
+func (f *features) ptydTransientAbsent() bool {
+	c := f.ptydNoSpawnClient()
+	if c == nil {
+		return false
+	}
+	return !ptyd.DaemonLockFree(c.Socket)
+}
+
+func (f *features) ptydRestartMode() (string, string) {
+	s := f.srv.Load()
+	if s != nil && s.PTY != nil && s.PTY.SupportsDetachShutdown() {
+		return "hot", "热交接升级终端守护进程，现有终端与 Agent 会话保持不断连"
+	}
+	return "idle", "没有终端时才重启，不会结束任何终端"
+}
+
 func (f *features) ptydIdle() (bool, string) {
 	s := f.srv.Load()
-	if s == nil || s.PTY == nil {
+	c := f.ptydNoSpawnClient()
+	if s == nil || s.PTY == nil || c == nil {
 		return false, "Argo 尚未就绪"
 	}
-	list, err := s.PTY.List()
+	if f.updating.Load() {
+		return false, "正在升级 Argo"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	list, hello, unclaimed, err := c.ListNoSpawnWithHelloContext(ctx)
 	if err != nil {
 		return false, "读不到终端列表：" + err.Error()
+	}
+	if ptyd.HelloSupportsLosslessDetach(hello) {
+		if ok, reason := ptyd.CheckTransientLaunchGuards(hello, list, unclaimed); !ok {
+			return false, reason
+		}
+		if s.HasPendingPromotes() {
+			return false, "有终端正在切换 Agent 原位托管"
+		}
+		return true, ""
+	}
+	if unclaimed > 0 {
+		return false, fmt.Sprintf("还有 %d 个待接管终端", unclaimed)
 	}
 	ownedCount := 0
 	for _, t := range list {
@@ -103,10 +147,29 @@ func (f *features) ptydIdle() (bool, string) {
 	return true, ""
 }
 
-func (f *features) restartPTYD(context.Context) error {
+func (f *features) restartPTYD(ctx context.Context) error {
 	s := f.srv.Load()
-	if s == nil || s.PTY == nil {
+	c := f.ptydNoSpawnClient()
+	if s == nil || s.PTY == nil || c == nil {
 		return errors.New("Argo 尚未就绪")
+	}
+	if f.updating.Load() {
+		return errors.New("正在升级 Argo，请稍后重试")
+	}
+	hello, err := c.ProbeHelloWithin(ctx, 2*time.Second, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	if ptyd.HelloSupportsLosslessDetach(hello) {
+		return s.PTY.RestartDetach(ctx, func(_ int, _ []ptyd.Info) error {
+			if f.updating.Load() {
+				return errors.New("正在升级 Argo，已取消终端守护进程热重启")
+			}
+			if s.HasPendingPromotes() {
+				return errors.New("有终端正在切换 Agent 原位托管，请稍后重试")
+			}
+			return nil
+		})
 	}
 	return s.PTY.RestartIfIdle(func(pid int) error {
 		if !isLoomdSubcommand(pid, "ptyd") {

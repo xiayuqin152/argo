@@ -654,13 +654,24 @@ func (h *agentHub) retryResyncsFrom(done <-chan struct{}) {
 
 // listFor shares retry scheduling between card and native snapshot streams.
 // An initial, synchronous read (sub == nil) reports the error to its caller.
-func (h *agentHub) listFor(ctx context.Context, sub *agentSub) ([]ptyd.Info, int, error) {
-	list, pid, err := h.list(ctx)
+func (h *agentHub) listFor(ctx context.Context, sub *agentSub) ([]ptyd.Info, int, int, error) {
+	list, pid, unclaimed, err := h.listWithUnclaimed(ctx)
 	if ctx.Err() != nil {
-		return nil, 0, ctx.Err()
+		return nil, 0, 0, ctx.Err()
 	}
-	if err == nil || sub == nil {
-		return list, pid, err
+	if err == nil && unclaimed > 0 && len(list) == 0 {
+		err = ptyd.ErrUnavailable
+	}
+	if err == nil {
+		if unclaimed > 0 && sub != nil {
+			h.subMu.Lock()
+			sub.retry = true
+			h.subMu.Unlock()
+		}
+		return list, pid, unclaimed, nil
+	}
+	if sub == nil {
+		return list, pid, unclaimed, err
 	}
 	// Fold any overflow during the failed List into the delayed retry.
 	h.subMu.Lock()
@@ -673,7 +684,7 @@ func (h *agentHub) listFor(ctx context.Context, sub *agentSub) ([]ptyd.Info, int
 		sub.requestResyncLocked()
 	}
 	h.subMu.Unlock()
-	return nil, 0, err
+	return nil, 0, 0, err
 }
 
 func (h *agentHub) takeSignals(sub *agentSub, ws string, refresh bool) []agentEvent {
@@ -711,7 +722,7 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 		return true
 	}
 	cut := h.eventOrder.Add(1)
-	list, pid, err := h.listFor(ctx, sub)
+	list, pid, unclaimed, err := h.listFor(ctx, sub)
 	for _, ev := range pending {
 		// Confirm a dropped removal of a known card on a successful
 		// retry. A restart and its removal are already definitive.
@@ -783,6 +794,9 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 	// reason. Never synthesize a removal ahead of that pair.
 	for run := range terms {
 		delete(known, run)
+	}
+	if unclaimed > 0 {
+		clear(known)
 	}
 	if len(known) == 0 && len(sub.C) == 0 {
 		return true
@@ -1182,26 +1196,38 @@ func (tr *unmanagedTracker) flushPending(h *agentHub, now time.Time, throttle ti
 // poll watches every agent terminal's team while someone listens, and
 // publishes a run when its revision changes or it goes away.
 func (h *agentHub) poll(ctx context.Context) {
+	type shellRecord struct{ termID, launch string }
 	last := map[string]agentEvent{}
-	shells := map[string]string{}
+	lastTermID := map[string]string{}
+	shells := map[string]shellRecord{}
+	var pendingPID int
+	var pendingSurvived map[string]bool
+	var pendingSurvivedAlive map[string]string
 	unmanaged := unmanagedTracker{pollDone: ctx.Done()}
 	publish := func(ev agentEvent) { h.publishFrom(ctx.Done(), ev) }
 	ptyPID := 0
 	var nextPoll <-chan time.Time
 	for ctx.Err() == nil {
 		cut := h.eventOrder.Add(1)
-		list, pid, err := h.list(ctx)
+		list, pid, unclaimed, err := h.listWithUnclaimed(ctx)
 		if ctx.Err() != nil {
 			return
+		}
+		if err == nil && unclaimed > 0 && len(list) == 0 {
+			// A replacement ptyd is still retrying unclaimed entries from its
+			// prior manifest; treat the listing as transiently unavailable.
+			err = ptyd.ErrUnavailable
 		}
 		if err == nil {
 			listed := make(map[string]bool, len(list))
 			for _, info := range list {
 				listed[info.ID] = info.Alive
 			}
-			h.s.remotes.keep(listed)
-			h.s.terminalObservations.keep(listed)
-			h.s.keepSubmitLocks(listed)
+			if unclaimed == 0 {
+				h.s.remotes.keep(listed)
+				h.s.terminalObservations.keep(listed)
+				h.s.keepSubmitLocks(listed)
+			}
 			var procScan manualRunTitles
 			fg := procScan.foregroundReader()
 			var polled map[string]*terminalUnmanaged
@@ -1211,36 +1237,99 @@ func (h *agentHub) poll(ctx context.Context) {
 					return
 				}
 			}
+			allTerms := latestAgentTerminals(list)
+			var survived map[string]bool
+			settledPIDChange := false
 			if ptyPID != 0 && pid != ptyPID {
+				if pid != pendingPID {
+					pendingPID = pid
+					pendingSurvived = map[string]bool{}
+					pendingSurvivedAlive = map[string]string{}
+				}
 				// Take the final state from the old PTY's last successful
-				// observation, before its runs are forgotten or restored. Runtime
-				// exit writes may arrive before or after this listing.
+				// observation before lost runs are forgotten or restored.
 				observed := h.observedAtPTYContext(ctx, ptyPID)
 				if ctx.Err() != nil {
 					return
 				}
-				for run, ev := range last {
-					if _, ok := observed[run]; !ok {
-						observed[run] = ptyRunObservation{ws: ev.WS}
+				survived = map[string]bool{}
+				for run, info := range allTerms {
+					if !info.Alive {
+						continue
+					}
+					la := listedAgent(info)
+					if la == nil {
+						continue
+					}
+					if prevTermID := lastTermID[run]; prevTermID != "" && info.ID == prevTermID {
+						prevLaunch := last[run].launch.id
+						if sh, ok := shells[run]; ok && sh.termID == info.ID && sh.launch != "" {
+							prevLaunch = sh.launch
+						}
+						if sameChatLaunch(la.Launch, prevLaunch) {
+							survived[run] = true
+						}
+					}
+					if !survived[run] {
+						if sh, ok := shells[run]; ok && sh.termID == info.ID && endedAgentOf(info) != nil && sameChatLaunch(la.Launch, sh.launch) {
+							survived[run] = true
+						}
+					}
+					if !survived[run] {
+						if obs, ok := observed[run]; ok && obs.terminals[info.ID] && sameChatLaunch(la.Launch, obs.launch) {
+							survived[run] = true
+						}
+					}
+					if survived[run] {
+						pendingSurvived[run] = true
+						if endedAgentOf(info) == nil && la.Launch != "" {
+							pendingSurvivedAlive[run] = la.Launch
+						}
 					}
 				}
-				for run, ev := range observed {
-					if ev.working {
-						publish(agentEvent{Run: run, WS: ev.ws, ptyRestarted: true, at: time.Now()})
+				h.migrateWorkingAtPTYContext(ctx, ptyPID, pid, survived)
+				if unclaimed == 0 {
+					for run := range pendingSurvived {
+						survived[run] = true
 					}
-					publish(agentEvent{Run: run, WS: ev.ws, Removed: true, launch: last[run].launch})
+					for run, ev := range last {
+						if _, ok := observed[run]; !ok {
+							observed[run] = ptyRunObservation{ws: ev.WS}
+						}
+					}
+					for run, ev := range observed {
+						if survived[run] {
+							continue
+						}
+						if ev.working {
+							publish(agentEvent{Run: run, WS: ev.ws, ptyRestarted: true, at: time.Now()})
+						}
+						publish(agentEvent{Run: run, WS: ev.ws, Removed: true, launch: last[run].launch})
+						delete(last, run)
+						delete(lastTermID, run)
+						delete(shells, run)
+					}
+					for run := range last {
+						if !survived[run] {
+							delete(last, run)
+							delete(lastTermID, run)
+						}
+					}
+					for run := range shells {
+						if !survived[run] {
+							delete(shells, run)
+						}
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					h.forget(survived)
+					ptyPID = pid
+					settledPIDChange = true
 				}
-				clear(last)
-				clear(shells)
-				// A page can restore a run before this poll sees an empty list.
-				// Its new CLI must reload the manifest/launch id and native parser.
-				if ctx.Err() != nil {
-					return
-				}
-				h.forget(map[string]bool{})
+			} else if ptyPID == 0 && unclaimed == 0 {
+				ptyPID = pid
 			}
-			ptyPID = pid
-			allTerms := latestAgentTerminals(list)
 			// A stale terminal retires only its own card. Preserve a
 			// replacement the reader or a previous poll already observed.
 			retired := map[string]model.Manifest{}
@@ -1249,9 +1338,11 @@ func (h *agentHub) poll(ctx context.Context) {
 					retired[run] = m
 				}
 			}
-			for run := range shells {
-				if _, ok := allTerms[run]; !ok {
-					delete(shells, run)
+			if unclaimed == 0 {
+				for run := range shells {
+					if _, ok := allTerms[run]; !ok {
+						delete(shells, run)
+					}
 				}
 			}
 			terms := make(map[string]ptyd.Info, len(allTerms))
@@ -1260,12 +1351,13 @@ func (h *agentHub) poll(ctx context.Context) {
 					return
 				}
 				if ended := endedAgentOf(info); ended != nil {
-					if launch, seen := shells[run]; !seen || launch != ended.Launch {
+					if sh, seen := shells[run]; !seen || sh.termID != info.ID || sh.launch != ended.Launch {
 						if h.ptyExitedContext(ctx, run, info) == errNoAgent {
 							reject(run)
 							continue
 						}
-						shells[run] = ended.Launch
+						shells[run] = shellRecord{termID: info.ID, launch: ended.Launch}
+						lastTermID[run] = info.ID
 						if _, ok := last[run]; !ok {
 							last[run] = agentEvent{WS: info.WS, launch: agentLaunch{id: ended.Launch}}
 						}
@@ -1289,16 +1381,33 @@ func (h *agentHub) poll(ctx context.Context) {
 					}
 				}
 				terms[run] = info
+				lastTermID[run] = info.ID
 			}
 			keep := make(map[string]bool, len(terms))
 			for run := range terms {
 				keep[run] = true
+			}
+			if unclaimed > 0 {
+				for run := range last {
+					keep[run] = true
+				}
+				for run := range shells {
+					keep[run] = true
+				}
 			}
 			if ctx.Err() != nil {
 				return
 			}
 			h.markActive(keep)
 			alive := map[string]string{} // run → launch alive in this ptyd (UD-02)
+			if settledPIDChange {
+				for run, launch := range pendingSurvivedAlive {
+					alive[run] = launch
+				}
+				pendingPID = 0
+				pendingSurvived = nil
+				pendingSurvivedAlive = nil
+			}
 			stale := false               // the listing's ptyd is gone already
 			wait := time.Now().Add(firstLoadWait)
 			commitRun := func(run, launch string, info ptyd.Info, v teamView, ev agentEvent) {
@@ -1337,8 +1446,16 @@ func (h *agentHub) poll(ctx context.Context) {
 				// A first read of a huge rollout runs in the background; the
 				// poll keeps serving every other run meanwhile.
 				if !h.ensureLoadedByContext(ctx, run, wait) {
+					la := listedAgent(info)
+					launchID := ""
+					if la != nil {
+						launchID = la.Launch
+					}
+					if info.Alive && endedAgentOf(info) == nil && launchID != "" {
+						alive[run] = launchID
+					}
 					if _, ok := last[run]; !ok {
-						last[run] = agentEvent{WS: info.WS, launch: agentLaunch{id: listedAgent(info).Launch}}
+						last[run] = agentEvent{WS: info.WS, launch: agentLaunch{id: launchID}}
 					}
 					continue
 				}
@@ -1386,21 +1503,27 @@ func (h *agentHub) poll(ctx context.Context) {
 					keep[run] = true
 				}
 				if !keep[run] {
+					if unclaimed > 0 {
+						continue
+					}
 					delete(last, run)
+					delete(lastTermID, run)
 					publish(agentEvent{Run: run, WS: ev.WS, Removed: true, launch: ev.launch})
 				}
 			}
-			h.reconcileListings(ctx, cut, last, retired)
+			if unclaimed == 0 {
+				h.reconcileListings(ctx, cut, last, retired)
+				if ctx.Err() != nil {
+					return
+				}
+				h.prune(keep)
+				h.watchCheckouts(keep)
+			}
 			if ctx.Err() != nil {
 				return
 			}
-			h.prune(keep)
-			h.watchCheckouts(keep)
-			if ctx.Err() != nil {
-				return
-			}
-			if !stale {
-				// A stale pass would forget the Agents the gone ptyd ended.
+			if !stale && unclaimed == 0 {
+				// A stale or unclaimed-pending pass would misattribute live Agents.
 				h.s.ends.observePTYD(pid, alive, time.Now())
 			}
 			unmanaged.observeWith(ctx, h, list, time.Now(), polled, &procScan)

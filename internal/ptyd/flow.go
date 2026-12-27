@@ -236,7 +236,7 @@ func (t *terminal) snapshotLocked(c *client) (Event, []byte) {
 	prefix = t.viewerReplayPrefixLocked(cp.off, prefix)
 	g, sizes := t.vt.GeometryFrom(cp.off)
 	end := t.replay.End()
-	ev := Event{Type: "snapshot", OutputEndSupported: true, Modes: t.vt.modes.Map(), Cols: g.Cols, Rows: g.Rows, Sizes: sizes, Offset: cp.off, End: &end, Prefix: len(prefix), Blocks: t.blocks.since(cp.off)}
+	ev := Event{Type: "snapshot", StreamEpoch: t.streamEpoch, OutputEndSupported: true, Modes: t.vt.modes.Map(), Cols: g.Cols, Rows: g.Rows, Sizes: sizes, Offset: cp.off, End: &end, Prefix: len(prefix), Blocks: t.blocks.since(cp.off)}
 	t.viewerSnapshotLocked(c, &ev)
 	return ev, prefix
 }
@@ -260,11 +260,12 @@ func (s *Server) attach(conn net.Conn, req Request) {
 	}
 	var snap Event
 	var prefix []byte
-	if req.Since != nil && *req.Since >= t.replay.Start() && *req.Since <= t.replay.End() {
+	epochOK := (req.SinceEpoch == "" && (!t.readopted || !req.Flow)) || req.SinceEpoch == t.streamEpoch
+	if req.Since != nil && epochOK && *req.Since >= t.replay.Start() && *req.Since <= t.replay.End() {
 		c.pos = *req.Since
 		g, sizes := t.vt.GeometryFrom(c.pos)
 		end := t.replay.End()
-		snap = Event{Type: "snapshot", OutputEndSupported: true, Modes: t.vt.modes.Map(), Cols: g.Cols, Rows: g.Rows, Sizes: sizes, Offset: c.pos, End: &end, Resume: true, Blocks: t.blocks.since(t.replay.Start())}
+		snap = Event{Type: "snapshot", StreamEpoch: t.streamEpoch, OutputEndSupported: true, Modes: t.vt.modes.Map(), Cols: g.Cols, Rows: g.Rows, Sizes: sizes, Offset: c.pos, End: &end, Resume: true, Blocks: t.blocks.since(t.replay.Start())}
 	} else {
 		snap, prefix = t.snapshotLocked(c)
 	}

@@ -302,10 +302,10 @@ func (ss *snapshotSubscribers) live(sub *agentSub, e *agentRun, after, order uin
 
 // Snapshot reads leave PTY exit bookkeeping to the poller. Marking an exit
 // here would take both the run and hook locks without the reader's context.
-func (h *agentHub) snapshotRuns(ctx context.Context, sub *agentSub) (map[string]ptyd.Info, error) {
-	list, _, err := h.listFor(ctx, sub)
+func (h *agentHub) snapshotRuns(ctx context.Context, sub *agentSub) (map[string]ptyd.Info, int, error) {
+	list, _, unclaimed, err := h.listFor(ctx, sub)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	terms := latestAgentTerminals(list)
 	for run, info := range terms {
@@ -313,7 +313,7 @@ func (h *agentHub) snapshotRuns(ctx context.Context, sub *agentSub) (map[string]
 			delete(terms, run)
 		}
 	}
-	return terms, nil
+	return terms, unclaimed, nil
 }
 
 // AgentSnapshots lists live, managed terminals only. Background workers remain
@@ -323,7 +323,7 @@ func (s *Server) AgentSnapshots(ctx context.Context) ([]AgentSnapshot, error) {
 }
 
 func (s *Server) agentSnapshots(ctx context.Context, sub *agentSub) ([]AgentSnapshot, error) {
-	terms, err := s.agents.snapshotRuns(ctx, nil)
+	terms, _, err := s.agents.snapshotRuns(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +457,7 @@ func (s *Server) SubscribeAgentSnapshots(ctx context.Context) (<-chan AgentSnaps
 					}
 				}
 				cut := s.agents.eventOrder.Add(1)
-				terms, err := s.agents.snapshotRuns(ctx, sub)
+				terms, unclaimed, err := s.agents.snapshotRuns(ctx, sub)
 				if err != nil {
 					continue // the hub retries on the next poll tick
 				}
@@ -468,12 +468,14 @@ func (s *Server) SubscribeAgentSnapshots(ctx context.Context) (<-chan AgentSnaps
 						return
 					}
 				}
-				for run, prev := range known {
-					if _, ok := terms[run]; ok {
-						continue
-					}
-					if !s.agents.pendingRemoval(sub, run, prev.launch.id) && !handle(agentEvent{Run: run, Removed: true, order: cut}) {
-						return
+				if unclaimed == 0 {
+					for run, prev := range known {
+						if _, ok := terms[run]; ok {
+							continue
+						}
+						if !s.agents.pendingRemoval(sub, run, prev.launch.id) && !handle(agentEvent{Run: run, Removed: true, order: cut}) {
+							return
+						}
 					}
 				}
 			case ev := <-sub.C:

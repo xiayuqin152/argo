@@ -175,6 +175,38 @@ func IgnoreInheritedTermScope() {
 	IgnoreInheritedTermScopeOfPID(os.Getpid())
 }
 
+// IgnoreInheritedTermScopeTemporary ignores os.Getpid()'s inherited
+// argo-term-*/loom-term-* scope until the returned restore closure is called,
+// so a verified parent check during CLI startup does not leave a scope-wide
+// exemption active across the long-lived daemon's lifetime.
+func IgnoreInheritedTermScopeTemporary() func() {
+	unit := rawCgroupTermUnit(os.Getpid())
+	if unit == "" {
+		return func() {}
+	}
+	termScopeMembersMu.Lock()
+	prevPrimary := ignoredOuterTermScope
+	wasInMap := ignoredOuterTermScopes[unit]
+	if ignoredOuterTermScope == "" {
+		ignoredOuterTermScope = unit
+	}
+	if ignoredOuterTermScopes == nil {
+		ignoredOuterTermScopes = map[string]bool{}
+	}
+	ignoredOuterTermScopes[unit] = true
+	termScopeMembersMu.Unlock()
+	return func() {
+		termScopeMembersMu.Lock()
+		if prevPrimary == "" && ignoredOuterTermScope == unit {
+			ignoredOuterTermScope = ""
+		}
+		if !wasInMap && ignoredOuterTermScopes != nil {
+			delete(ignoredOuterTermScopes, unit)
+		}
+		termScopeMembersMu.Unlock()
+	}
+}
+
 // IgnoreInheritedTermScopeOfPID ignores pid's inherited argo-term-*/loom-term-*
 // systemd user scope. Used when a newly spawned daemon (such as ptyd) moves
 // into its own non-terminal daemon scope while its verified parent (`argo serve`)

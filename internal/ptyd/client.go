@@ -13,11 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"loom/internal/apierr"
+	"loom/internal/herdrcore"
 	"loom/internal/hostenv"
+	"loom/internal/procid"
 )
 
 // Client talks to the daemon. Calls dial independently unless an API Server
@@ -31,13 +34,23 @@ type Client struct {
 	OnRemoved func(id string)
 
 	spawnMu writeLock
-	// gate: Create holds it shared, RestartIfIdle exclusively, so no
-	// terminal is created while an idle daemon is being replaced.
+	// gate: Create holds it shared, RestartIfIdle/RestartDetach exclusively, so no
+	// terminal is created while a daemon is being replaced.
 	gate          sync.RWMutex
 	observationMu sync.Mutex
 	observation   *observation
 	warmMu        sync.Mutex
 	warm          *warmConn
+
+	capsMu                sync.Mutex
+	capsPID               int
+	capsDocEvents         bool
+	capsDetachShutdown    bool
+	onCapabilitiesChanged func(Response)
+
+	handoffMu     sync.Mutex
+	handoffActive atomic.Bool
+	handoffDone   chan struct{}
 }
 
 type warmConn struct {
@@ -233,15 +246,108 @@ func (c *Client) PingWithin(dial, hello time.Duration) (int, error) {
 
 // PingWithinContext also stops the handshake when the request ends.
 func (c *Client) PingWithinContext(ctx context.Context, dial, hello time.Duration) (int, error) {
+	reply, err := c.ProbeHelloWithin(ctx, dial, hello)
+	if err != nil {
+		return 0, err
+	}
+	return reply.PID, nil
+}
+
+// ProbeHelloWithin performs a non-spawning hello handshake and returns the
+// daemon's full greeting (including PID and capability flags).
+func (c *Client) ProbeHelloWithin(ctx context.Context, dial, hello time.Duration) (Response, error) {
 	conn, reply, err := c.dialWithinContext(ctx, dial, hello)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, ctx.Err()
+			return Response{}, ctx.Err()
 		}
-		return 0, err
+		return Response{}, err
 	}
 	conn.Close()
-	return reply.PID, nil
+	c.recordHello(reply)
+	return reply, nil
+}
+
+// HelloSupportsLosslessDetach reports whether a ptyd hello greeting supports
+// zero-drop detach-shutdown + herdr-core readoption. Explicit DetachShutdown is
+// advertised by v1.0.170+; earlier herdr-core daemons (v1.0.74–v1.0.169)
+// advertise DocEvents: true and already implement detach-shutdown.
+func HelloSupportsLosslessDetach(hello Response) bool {
+	return hello.DetachShutdown || hello.DocEvents
+}
+
+// SetCapabilitiesObserver registers (or clears when nil) a callback invoked
+// when a daemon handshake reports protocol capabilities. Safe for concurrent
+// use with Observe, Ping, and Subscribe.
+func (c *Client) SetCapabilitiesObserver(fn func(Response)) {
+	if c == nil {
+		return
+	}
+	c.capsMu.Lock()
+	c.onCapabilitiesChanged = fn
+	c.capsMu.Unlock()
+}
+
+func (c *Client) recordHello(hello Response) {
+	if c == nil || hello.PID <= 0 {
+		return
+	}
+	detach := HelloSupportsLosslessDetach(hello)
+	c.capsMu.Lock()
+	changed := c.capsPID != 0 && (c.capsDocEvents != hello.DocEvents || c.capsDetachShutdown != detach)
+	firstDocEvents := c.capsPID == 0 && hello.DocEvents
+	c.capsPID = hello.PID
+	c.capsDocEvents = hello.DocEvents
+	c.capsDetachShutdown = detach
+	cb := c.onCapabilitiesChanged
+	c.capsMu.Unlock()
+	if cb != nil && (changed || firstDocEvents) {
+		cb(hello)
+	}
+}
+
+func (c *Client) beginHandoff() {
+	c.handoffMu.Lock()
+	if c.handoffDone == nil {
+		c.handoffDone = make(chan struct{})
+	}
+	c.handoffActive.Store(true)
+	c.handoffMu.Unlock()
+}
+
+func (c *Client) endHandoff() {
+	c.handoffMu.Lock()
+	c.handoffActive.Store(false)
+	if c.handoffDone != nil {
+		close(c.handoffDone)
+		c.handoffDone = nil
+	}
+	c.handoffMu.Unlock()
+}
+
+// WaitHandoff blocks up to maxWait if a lossless ptyd restart is actively in
+// progress so reconnecting terminal streams wait cleanly instead of failing 503.
+// Returns true when an active handoff completed while waiting.
+func (c *Client) WaitHandoff(ctx context.Context, maxWait time.Duration) bool {
+	if c == nil || !c.handoffActive.Load() {
+		return false
+	}
+	c.handoffMu.Lock()
+	ch := c.handoffDone
+	c.handoffMu.Unlock()
+	if ch == nil {
+		return false
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 // Ensure makes sure a daemon runs, starting one when needed.
@@ -315,16 +421,17 @@ func exchange(ctx context.Context, conn net.Conn, pid int, req Request) (Respons
 // future connections. ioGate serializes whole frames; mu lets Close interrupt
 // an in-flight read/dial without waiting for that IO lock.
 type observation struct {
-	ioGate    chan struct{}
-	mu        sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closed    bool
-	epoch     uint64
-	conn      net.Conn
-	pid       int
-	socket    string
-	docEvents bool
+	ioGate         chan struct{}
+	mu             sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closed         bool
+	epoch          uint64
+	conn           net.Conn
+	pid            int
+	socket         string
+	docEvents      bool
+	detachShutdown bool
 }
 
 // PrepareObserve begins spawning/dialing ptyd in the background so Observe can
@@ -427,7 +534,7 @@ func (o *observation) dropLocked() {
 	if o.conn != nil {
 		o.conn.Close()
 	}
-	o.conn, o.pid = nil, 0
+	o.conn, o.pid, o.docEvents, o.detachShutdown = nil, 0, false, false
 }
 
 // connect is called with ioGate held; every replacement performs a real hello.
@@ -463,12 +570,16 @@ func (o *observation) connect(ctx context.Context, c *Client) (net.Conn, int, er
 		return nil, 0, noAnswer(errors.New("ptyd returned an invalid hello"))
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed || o.epoch != epoch || c.Socket != socket {
+		o.mu.Unlock()
 		conn.Close()
 		return nil, 0, noAnswer(errors.New("ptyd observation was closed or invalidated"))
 	}
-	o.conn, o.pid, o.socket, o.docEvents = conn, hello.PID, socket, hello.DocEvents
+	o.conn, o.pid, o.socket = conn, hello.PID, socket
+	o.docEvents = hello.DocEvents
+	o.detachShutdown = HelloSupportsLosslessDetach(hello)
+	o.mu.Unlock()
+	c.recordHello(hello)
 	return conn, hello.PID, nil
 }
 
@@ -478,14 +589,56 @@ func (c *Client) SupportsDocEvents() bool {
 	if c == nil {
 		return false
 	}
-	o := c.observationSession()
-	if o == nil {
+	if o := c.observationSession(); o != nil {
+		o.mu.Lock()
+		connected, ok := o.conn != nil && o.pid > 0, o.docEvents
+		o.mu.Unlock()
+		if connected {
+			return ok
+		}
+	}
+	c.capsMu.Lock()
+	ok := c.capsPID > 0 && c.capsDocEvents
+	c.capsMu.Unlock()
+	return ok
+}
+
+// SupportsDetachShutdown reports whether the currently running ptyd supports
+// lossless detach-shutdown + herdr-core readoption. It never auto-spawns ptyd.
+func (c *Client) SupportsDetachShutdown() bool {
+	if c == nil {
 		return false
 	}
-	o.mu.Lock()
-	ok := o.docEvents
-	o.mu.Unlock()
-	return ok
+	if c.handoffActive.Load() {
+		c.capsMu.Lock()
+		cached := c.capsPID > 0 && c.capsDetachShutdown
+		c.capsMu.Unlock()
+		return cached
+	}
+	if o := c.observationSession(); o != nil {
+		o.mu.Lock()
+		connected, oPID, ok := o.conn != nil && o.pid > 0, o.pid, o.detachShutdown
+		o.mu.Unlock()
+		if connected {
+			c.capsMu.Lock()
+			samePID := c.capsPID == 0 || c.capsPID == oPID
+			c.capsMu.Unlock()
+			if samePID {
+				return ok
+			}
+		}
+	}
+	reply, err := c.ProbeHelloWithin(context.Background(), time.Second, time.Second)
+	if err != nil {
+		if !daemonLockFree(c.Socket) {
+			c.capsMu.Lock()
+			cached := c.capsPID > 0 && c.capsDetachShutdown
+			c.capsMu.Unlock()
+			return cached
+		}
+		return false
+	}
+	return HelloSupportsLosslessDetach(reply)
 }
 
 func (c *Client) observationSession() *observation {
@@ -648,14 +801,44 @@ func (c *Client) ListWithPID() ([]Info, int, error) {
 
 // ListWithPIDContext bounds both queued and in-flight observation IO by ctx.
 func (c *Client) ListWithPIDContext(ctx context.Context) ([]Info, int, error) {
+	terms, pid, _, err := c.ListWithPIDAndUnclaimedContext(ctx)
+	return terms, pid, err
+}
+
+// ListWithPIDAndUnclaimedContext also returns how many entries from a prior
+// manifest are still awaiting readoption in the answering ptyd.
+func (c *Client) ListWithPIDAndUnclaimedContext(ctx context.Context) ([]Info, int, int, error) {
 	resp, err := c.observeContext(ctx, Request{Op: "list"})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if resp.Terminals == nil {
 		resp.Terminals = []Info{}
 	}
-	return resp.Terminals, resp.PID, nil
+	return resp.Terminals, resp.PID, resp.Unclaimed, nil
+}
+
+// ListNoSpawnWithHelloContext lists terminals on a currently running ptyd
+// without ever auto-spawning a new daemon, returning the hello greeting and
+// unclaimed count from the same connection.
+func (c *Client) ListNoSpawnWithHelloContext(ctx context.Context) ([]Info, Response, int, error) {
+	conn, hello, err := c.dialWithinContext(ctx, 2*time.Second, 3*time.Second)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, Response{}, 0, ctx.Err()
+		}
+		return nil, Response{}, 0, classifyDialError(err)
+	}
+	defer conn.Close()
+	c.recordHello(hello)
+	resp, err := exchange(ctx, conn, hello.PID, Request{Op: "list"})
+	if err != nil {
+		return nil, hello, 0, err
+	}
+	if resp.Terminals == nil {
+		resp.Terminals = []Info{}
+	}
+	return resp.Terminals, hello, resp.Unclaimed, nil
 }
 
 // Get returns one terminal.
@@ -708,8 +891,12 @@ func (c *Client) ScreenContext(ctx context.Context, id string) (Screen, error) {
 // ErrHasTerminals: RestartIfIdle found live terminals.
 var ErrHasTerminals = errors.New("ptyd 里还有运行中的终端")
 
-// daemonLockFree reports whether the ptyd daemon lock file is not currently
+// DaemonLockFree reports whether the ptyd daemon lock file is not currently
 // held by a running or shutting-down daemon. It never creates the lock file.
+func DaemonLockFree(socket string) bool {
+	return daemonLockFree(socket)
+}
+
 func daemonLockFree(socket string) bool {
 	if socket == "" {
 		return true
@@ -731,9 +918,12 @@ func daemonLockFree(socket string) bool {
 func (c *Client) RestartIfIdle(stop func(pid int) error) error {
 	c.gate.Lock()
 	defer c.gate.Unlock()
-	list, pid, err := c.ListWithPID()
+	list, pid, unclaimed, err := c.ListWithPIDAndUnclaimedContext(context.Background())
 	if err != nil {
 		return err
+	}
+	if unclaimed > 0 {
+		return fmt.Errorf("%w（还有 %d 个待接管终端）", ErrHasTerminals, unclaimed)
 	}
 	ownedCount := 0
 	for _, t := range list {
@@ -976,14 +1166,236 @@ func (c *Client) SyncWorkspaceName(ws, wsName string, folders []string) error {
 // without hanging up or killing any live herdr-core terminals so a replacement
 // ptyd can immediately readopt them with zero terminal loss. Never auto-spawns.
 func (c *Client) DetachShutdown() error {
-	conn, hello, err := c.dialWithin(2*time.Second, 5*time.Second)
+	return c.DetachShutdownPID(context.Background(), 0)
+}
+
+// DetachShutdownPID sends detach-shutdown to the running ptyd after verifying
+// (when expectedPID > 0) that the answering daemon still has expectedPID.
+func (c *Client) DetachShutdownPID(ctx context.Context, expectedPID int) error {
+	conn, hello, err := c.dialWithinContext(ctx, 2*time.Second, 5*time.Second)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	if expectedPID > 0 && hello.PID != expectedPID {
+		return fmt.Errorf("ptyd 实例已改变（期望 pid %d，实际 pid %d），已中止无损重启", expectedPID, hello.PID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	token := recordLosslessHandoff(c.Socket, hello.PID)
+	if err := ctx.Err(); err != nil {
+		clearLosslessHandoff(c.Socket, hello.PID, token)
+		return err
+	}
 	c.invalidateObservation()
-	_, err = exchange(context.Background(), conn, hello.PID, Request{Op: "detach-shutdown"})
+	_, err = exchange(ctx, conn, hello.PID, Request{Op: "detach-shutdown"})
+	var remote *RemoteError
+	if errors.As(err, &remote) {
+		clearLosslessHandoff(c.Socket, hello.PID, token)
+	}
 	return err
+}
+
+// VerifyHerdrCoreParity checks BEFORE detaching oldPID that the current
+// process resolves a reachable herdr-core socket and sees 100% of live
+// non-external terminals reported by oldPID under the exact same instanceID.
+func (c *Client) VerifyHerdrCoreParity(ctx context.Context, oldPID int, oldStart string, list []Info) error {
+	wantAlive := map[string]bool{}
+	for _, t := range list {
+		if !t.External && t.Alive {
+			wantAlive[t.ID] = true
+		}
+	}
+	if len(wantAlive) == 0 {
+		return nil
+	}
+	sock, owned, err := herdrcore.ResolveSocketReadOnly()
+	if err != nil {
+		return fmt.Errorf("无法解析 herdr-core 套接字，已拒绝重启以保护现有终端：%w", err)
+	}
+	if oldPID > 0 && oldPID != os.Getpid() && oldStart != "" {
+		if oldEnv, ok := procid.Env(oldPID, oldStart, "ARGO_HC_SOCKET", "HC_SOCKET", "HC_SESSION", "ARGO_HC_DISABLED"); ok {
+			if v := strings.TrimSpace(oldEnv["ARGO_HC_DISABLED"]); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+				return errors.New("运行中的 ptyd 禁用了 herdr-core，不支持无损热重启")
+			}
+			for _, k := range []string{"ARGO_HC_SOCKET", "HC_SOCKET", "HC_SESSION"} {
+				if strings.TrimSpace(oldEnv[k]) != strings.TrimSpace(os.Getenv(k)) {
+					return fmt.Errorf("ptyd 与当前服务的 %s 环境变量不一致，已拒绝重启以保护现有终端", k)
+				}
+			}
+		}
+	}
+	probe, err := herdrcore.NewClient(herdrcore.ClientOptions{
+		Socket:       sock,
+		Owned:        &owned,
+		AutoStart:    false,
+		DialTimeout:  1500 * time.Millisecond,
+		HelloTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化 herdr-core 探针失败：%w", err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	instanceID := instanceIDForSocket(c.Socket)
+	res, err := probe.TerminalList(pctx, herdrcore.ListParams{
+		All: true,
+		Labels: map[string]string{
+			"argo.owned":    "1",
+			"argo.instance": instanceID,
+		},
+	})
+	if err != nil || res == nil {
+		return fmt.Errorf("无法在 herdr-core（%s）核验存活终端，已拒绝重启以保护现有终端：%v", sock, err)
+	}
+	liveHC := make(map[string]bool, len(res.Terminals))
+	for _, ht := range res.Terminals {
+		if ht.State != "finished" {
+			if id := ownedHCID(&ht, instanceID); id != "" {
+				liveHC[id] = true
+			}
+		}
+	}
+	for id := range wantAlive {
+		if !liveHC[id] {
+			return fmt.Errorf("终端 %s 未在当前 herdr-core 实例（%s）中找到，已拒绝重启以保护现有终端", id, instanceID)
+		}
+	}
+	return nil
+}
+
+// CheckTransientLaunchGuards reports a human-readable busy reason if any
+// terminal is mid-startup (waiting for viewer readiness or an active startup
+// trust observer) or prior manifest entries are still awaiting readoption.
+// Note: t.StartupTrust stays "pending" permanently whenever ptyd never sent
+// Enter itself (confirmedByArgo); v1.0.170+ exposes exact StartupTrustActive,
+// while on v1.0.74–v1.0.169 the trust observer is only active before user input
+// within the 38s startup+focus+accept window.
+func CheckTransientLaunchGuards(hello Response, list []Info, unclaimed int) (bool, string) {
+	if unclaimed > 0 {
+		return false, fmt.Sprintf("还有 %d 个终端正在恢复接管", unclaimed)
+	}
+	awaitingViewer := 0
+	pendingTrust := 0
+	now := time.Now()
+	for _, t := range list {
+		if !t.Alive {
+			continue
+		}
+		if t.AwaitingViewer {
+			awaitingViewer++
+		}
+		if hello.DetachShutdown {
+			if t.StartupTrustActive {
+				pendingTrust++
+			}
+		} else if t.StartupTrust == TrustPending && t.InputAt.IsZero() && !t.Created.IsZero() && now.Sub(t.Created) < 38*time.Second {
+			pendingTrust++
+		}
+	}
+	if awaitingViewer > 0 {
+		return false, fmt.Sprintf("有 %d 个终端正在等待界面就绪", awaitingViewer)
+	}
+	if pendingTrust > 0 {
+		return false, fmt.Sprintf("有 %d 个终端正在等待目录信任确认", pendingTrust)
+	}
+	return true, ""
+}
+
+// RestartDetach performs a strictly lossless hot-restart of ptyd:
+//  1. Holds gate.Lock() to pause new Create calls through this client;
+//  2. Verifies lossless capability, transient startup guards, and 100% herdr-core
+//     terminal parity BEFORE touching the running ptyd;
+//  3. Holds spawnMu.Lock() so no concurrent call spawns a competing ptyd;
+//  4. Sends detach-shutdown (NEVER falling back to SIGTERM/SIGKILL on any error);
+//  5. Waits for the old ptyd process to exit, release flock, and unlink socket;
+//  6. Spawns the replacement ptyd and waits until the new PID answers hello.
+func (c *Client) RestartDetach(ctx context.Context, preflight func(oldPID int, list []Info) error) error {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+
+	list, hello, unclaimed, err := c.ListNoSpawnWithHelloContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !HelloSupportsLosslessDetach(hello) {
+		return errors.New("当前运行中的 ptyd 版本不支持无损热重启")
+	}
+	if ok, reason := CheckTransientLaunchGuards(hello, list, unclaimed); !ok {
+		return errors.New(reason)
+	}
+	oldPID := hello.PID
+	oldStart := ""
+	if oldPID > 0 && oldPID != os.Getpid() {
+		oldStart = procid.Start(oldPID)
+	}
+	if err := c.VerifyHerdrCoreParity(ctx, oldPID, oldStart, list); err != nil {
+		return err
+	}
+	if preflight != nil {
+		if err := preflight(oldPID, list); err != nil {
+			return err
+		}
+	}
+
+	c.beginHandoff()
+	defer c.endHandoff()
+	c.invalidateObservation()
+	defer c.invalidateObservation()
+
+	c.spawnMu.Lock()
+	defer c.spawnMu.Unlock()
+
+	if err := c.DetachShutdownPID(ctx, oldPID); err != nil {
+		return fmt.Errorf("发送无损交接指令失败（现有终端未受影响）：%w", err)
+	}
+
+	// Wait for old ptyd to finish CloseDetach, unlink its socket, release flock,
+	// and (for out-of-process daemons) fully exit. Never send SIGTERM.
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		procExited := oldPID == os.Getpid() || oldStart == "" || procid.Start(oldPID) != oldStart || procid.Zombie(oldPID)
+		lockFree := daemonLockFree(c.Socket)
+		_, statErr := os.Lstat(c.Socket)
+		sockGone := errors.Is(statErr, os.ErrNotExist)
+		if procExited && lockFree && sockGone {
+			break
+		}
+		if procExited && !sockGone {
+			if reply, perr := c.ProbeHelloWithin(ctx, 200*time.Millisecond, 500*time.Millisecond); perr == nil && reply.PID > 0 && reply.PID != oldPID {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("旧 ptyd（pid %d）30 秒内未完成无损交接退出", oldPID)
+		}
+	}
+
+	if c.Spawn == nil {
+		return nil
+	}
+	if err := c.Spawn(); err != nil {
+		return fmt.Errorf("启动新版本 ptyd 失败：%w", err)
+	}
+	var lastErr error
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		reply, perr := c.ProbeHelloWithin(ctx, 2*time.Second, 5*time.Second)
+		if perr == nil && reply.PID > 0 && (reply.PID != oldPID || oldPID == os.Getpid()) {
+			return nil
+		}
+		if perr != nil {
+			lastErr = perr
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("新 ptyd 启动后 20 秒内未就绪：%v", lastErr)
+		}
+	}
 }
 
 // AttachAgentSpec describes an in-place Agent promotion on a live plain terminal.
@@ -1112,6 +1524,7 @@ func (s *Stream) PID() int { return s.pid }
 type AttachOptions struct {
 	Flow       bool   // acknowledge output with Stream.Ack
 	Since      *int64 // resume after this stream offset when still buffered
+	SinceEpoch string // streamEpoch of Since; mismatch forces fresh snapshot
 	FocusGroup string // windows sharing a focus counter
 }
 
@@ -1141,7 +1554,7 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 		return nil, Info{}, err
 	}
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since, FocusGroup: opts.FocusGroup}); err != nil {
+	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since, SinceEpoch: opts.SinceEpoch, FocusGroup: opts.FocusGroup}); err != nil {
 		return fail(noAnswer(err))
 	}
 	var resp Response
@@ -1150,6 +1563,9 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	}
 	conn.SetDeadline(time.Time{})
 	if !resp.OK {
+		if resp.Error == ErrUnavailable.Error() {
+			return fail(ErrUnavailable)
+		}
 		return fail(&RemoteError{Msg: resp.Error})
 	}
 	if resp.Terminal == nil {
@@ -1250,6 +1666,24 @@ func (c *Client) Subscribe(ctx context.Context) (<-chan Event, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.subscribeConn(ctx, conn, hello)
+}
+
+// SubscribeNoSpawn connects to an already-running ptyd and streams daemon-wide
+// events without ever invoking c.Spawn.
+func (c *Client) SubscribeNoSpawn(ctx context.Context) (<-chan Event, error) {
+	conn, hello, err := c.dialWithinContext(ctx, 2*time.Second, 5*time.Second)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, classifyDialError(err)
+	}
+	return c.subscribeConn(ctx, conn, hello)
+}
+
+func (c *Client) subscribeConn(ctx context.Context, conn net.Conn, hello Response) (<-chan Event, error) {
+	c.recordHello(hello)
 	// exchange 为建流握手设置时限，并在 ctx 结束时关闭 conn；
 	// 收到 OK 后，其延迟清理会移除 deadline，交还给流式读取。
 	if _, err := exchange(ctx, conn, hello.PID, Request{Op: "subscribe"}); err != nil {

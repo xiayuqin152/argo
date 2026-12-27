@@ -155,6 +155,7 @@ type pendingPromoteEntry struct {
 var (
 	pendingPromotesMu sync.Mutex
 	pendingPromotes   = map[pendingPromoteKey]*pendingPromoteEntry{}
+	inFlightPromotes  = map[*Server]int{}
 )
 
 func registerPendingPromote(s *Server, entry *pendingPromoteEntry) {
@@ -204,19 +205,39 @@ func expirePendingPromote(key pendingPromoteKey, entry *pendingPromoteEntry) {
 	}
 }
 
-func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pendingPromoteEntry, string) {
+func (s *Server) HasPendingPromotes() bool {
+	if s == nil {
+		return false
+	}
+	pendingPromotesMu.Lock()
+	defer pendingPromotesMu.Unlock()
+	if inFlightPromotes[s] > 0 {
+		return true
+	}
+	for key := range pendingPromotes {
+		if key.srv == s {
+			return true
+		}
+	}
+	return false
+}
+
+func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pendingPromoteEntry, func(), string) {
 	key := pendingPromoteKey{srv: s, run: run, launch: launch}
 	pendingPromotesMu.Lock()
 	entry, ok := pendingPromotes[key]
 	if !ok {
 		pendingPromotesMu.Unlock()
-		return nil, "no_pending_promotion"
+		return nil, nil, "no_pending_promotion"
 	}
 	if termID != entry.termID || peer != entry.peerPID || entry.peerStart == "" || procid.Start(peer) != entry.peerStart {
 		pendingPromotesMu.Unlock()
-		return nil, "promote_attach_mismatch"
+		return nil, nil, "promote_attach_mismatch"
 	}
 	delete(pendingPromotes, key)
+	if s != nil {
+		inFlightPromotes[s]++
+	}
 	t := entry.timer
 	entry.timer = nil
 	stop := entry.stopCtx
@@ -228,7 +249,22 @@ func consumePendingPromote(s *Server, run, launch, termID string, peer int) (*pe
 	if stop != nil {
 		stop()
 	}
-	return entry, ""
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if s == nil {
+				return
+			}
+			pendingPromotesMu.Lock()
+			if inFlightPromotes[s] <= 1 {
+				delete(inFlightPromotes, s)
+			} else {
+				inFlightPromotes[s]--
+			}
+			pendingPromotesMu.Unlock()
+		})
+	}
+	return entry, release, ""
 }
 
 type promoteAttachRequest struct {
@@ -451,20 +487,42 @@ func (s *Server) handlePromoteAttach(ctx context.Context, req control.Request) (
 	if s.PTY == nil {
 		return nil, &control.Error{Msg: "终端服务不可用", Code: control.CodeFailed}
 	}
-	entry, reason := consumePendingPromote(s, p.Run, p.Launch, req.Terminal, req.Peer)
+	entry, releasePromote, reason := consumePendingPromote(s, p.Run, p.Launch, req.Terminal, req.Peer)
 	if reason != "" {
 		return nil, &control.Error{Msg: "原位托管绑定已失效或身份不匹配（" + reason + "）", Code: control.CodeFailed}
 	}
+	defer releasePromote()
 
 	defer s.ends.lockRun(entry.manifest.ID)()
-	if _, err := s.PTY.AttachAgentContext(ctx, entry.termID, ptyd.AttachAgentSpec{
+	spec := ptyd.AttachAgentSpec{
 		Agent:     entry.meta,
 		Run:       entry.manifest.ID,
 		Launch:    entry.manifest.LaunchID,
 		PID:       entry.peerPID,
 		Start:     entry.peerStart,
 		AutoTitle: entry.autoTitle,
-	}); err != nil {
+	}
+	_, err := s.PTY.AttachAgentContext(ctx, entry.termID, spec)
+	if err != nil && (errors.Is(err, ptyd.ErrUnavailable) || errors.Is(err, ptyd.ErrNoAnswer)) {
+		waited := s.PTY.WaitHandoff(ctx, 1500*time.Millisecond)
+		delays := []time.Duration{150 * time.Millisecond, 200 * time.Millisecond, 250 * time.Millisecond}
+		if waited {
+			delays = append([]time.Duration{0}, delays...)
+		}
+		for _, delay := range delays {
+			if delay > 0 {
+				if s.sleepContext(ctx, delay) != nil {
+					break
+				}
+			} else if ctx.Err() != nil || (s.ctx != nil && s.ctx.Err() != nil) {
+				break
+			}
+			if _, err = s.PTY.AttachAgentContext(ctx, entry.termID, spec); err == nil || (!errors.Is(err, ptyd.ErrUnavailable) && !errors.Is(err, ptyd.ErrNoAnswer)) {
+				break
+			}
+		}
+	}
+	if err != nil {
 		if s.StopAgentIDE != nil {
 			s.StopAgentIDE(entry.manifest.ID)
 		}

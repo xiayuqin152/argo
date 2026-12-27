@@ -34,9 +34,11 @@ type wakeCondition struct {
 	Since      int64                 `json:"since,omitempty"` // registration boundary, never caller supplied
 	Offset     int64                 `json:"offset,omitempty"`
 	Context    string                `json:"context,omitempty"` // masked whole lines, at most waitContext
-	PendingEnd int64                 `json:"pendingEnd,omitempty"`
-	PendingAt  time.Time             `json:"pendingAt,omitzero"`
-	Content    [32]byte              `json:"content"`
+	PendingEnd int64     `json:"pendingEnd,omitempty"`
+	PendingAt  time.Time `json:"pendingAt,omitzero"`
+	// statefile:discard-safe terminal-wakes: 旧版丢弃流纪元后在下次 ptyd 热交接时回退按偏移量扫描，不丢失定时任务或授权。
+	StreamEpoch string   `json:"streamEpoch,omitempty"`
+	Content     [32]byte `json:"content"`
 }
 
 type conditionRequest struct {

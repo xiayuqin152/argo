@@ -18,7 +18,8 @@ func (b *Board) Register(mux *http.ServeMux) {
 		reply(w, http.StatusOK, map[string]any{"components": b.List()})
 	})
 	mux.HandleFunc("POST /api/components/{name}/restart", func(w http.ResponseWriter, r *http.Request) {
-		switch err := b.Request(r.PathValue("name")); {
+		name := r.PathValue("name")
+		switch err := b.Request(name); {
 		case errors.Is(err, ErrUnknown):
 			apierr.Write(w, http.StatusNotFound, err)
 		case errors.Is(err, ErrCurrent):
@@ -27,6 +28,12 @@ func (b *Board) Register(mux *http.ServeMux) {
 			apierr.Write(w, http.StatusInternalServerError, err)
 		default:
 			reply(w, http.StatusAccepted, map[string]any{"components": b.List()})
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if name != "supervise" {
+				b.Wake()
+			}
 		}
 	})
 	mux.HandleFunc("DELETE /api/components/{name}/restart", func(w http.ResponseWriter, r *http.Request) {

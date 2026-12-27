@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"flag"
@@ -40,15 +41,15 @@ var runPTYDCommand = ptydCommand
 
 func ptydCLICommand(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		if ignoreInheritedTermScopeIfVerifiedServeParent() {
-			ppid := daemonParentPID()
-			providers.IgnoreInheritedTermScopeOfPID(ppid)
-			ptyd.IgnoreInheritedTermScopeOfPID(ppid)
+		restoreScope := func() {}
+		if isVerifiedServeParent() {
+			restoreScope = providers.IgnoreInheritedTermScopeTemporary()
 		}
-		if err := requireOperatorCLI("argo ptyd", false, "启动本地 ptyd 终端守护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
+		err := requireOperatorCLI("argo ptyd", false, "启动本地 ptyd 终端守护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行")
+		restoreScope()
+		if err != nil {
 			return err
 		}
-		providers.IgnoreInheritedTermScope()
 		return runPTYDCommand()
 	}
 	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
@@ -100,6 +101,8 @@ func (d ptydRestartIdentity) key() string {
 type ptydRestartSnapshot struct {
 	Daemon    ptydRestartIdentity
 	Terminals []ptyd.Info
+	Lossless  bool
+	Unclaimed int
 }
 
 type ptydRestartBinary struct {
@@ -140,12 +143,19 @@ func newPTYDRestartOps() (ptydRestartOps, error) {
 	c := &ptyd.Client{Socket: socket} // never auto-spawn during observation
 	return ptydRestartOps{
 		inspect: func() (ptydRestartSnapshot, error) {
-			list, pid, err := c.ListWithPID()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			list, hello, unclaimed, err := c.ListNoSpawnWithHelloContext(ctx)
 			if err != nil {
 				return ptydRestartSnapshot{}, err
 			}
-			d, err := readPTYDRestartIdentity(pid)
-			return ptydRestartSnapshot{Daemon: d, Terminals: list}, err
+			d, err := readPTYDRestartIdentity(hello.PID)
+			return ptydRestartSnapshot{
+				Daemon:    d,
+				Terminals: list,
+				Lossless:  ptyd.HelloSupportsLosslessDetach(hello),
+				Unclaimed: unclaimed,
+			}, err
 		},
 		binary:        probePTYDRestartBinary,
 		runningBinary: probeRunningPTYDRestartBinary,
@@ -171,17 +181,46 @@ func newPTYDRestartOps() (ptydRestartOps, error) {
 			if current != d {
 				return errors.New("ptyd 实例已改变，没有发送停止信号；请重新预览")
 			}
-			// Prefer zero-drop detach-shutdown so herdr-core terminals stay live and
-			// the replacement ptyd readopts them immediately; fall back to SIGTERM
-			// for older ptyd daemons that do not implement detach-shutdown.
-			if err := c.DetachShutdown(); err == nil {
-				deadline := time.Now().Add(5 * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			list, hello, unclaimed, err := c.ListNoSpawnWithHelloContext(ctx)
+			if err != nil {
+				return fmt.Errorf("重启前核验运行中 ptyd 失败（现有终端未受影响）：%w", err)
+			}
+			if hello.PID != d.PID {
+				return errors.New("ptyd 实例已改变，没有发送停止信号；请重新预览")
+			}
+			if ptyd.HelloSupportsLosslessDetach(hello) {
+				if ok, reason := ptyd.CheckTransientLaunchGuards(hello, list, unclaimed); !ok {
+					return fmt.Errorf("暂不能无损热重启（%s），现有终端未受影响", reason)
+				}
+				if err := c.VerifyHerdrCoreParity(ctx, d.PID, d.Start, list); err != nil {
+					return err
+				}
+				// STRICT SAFETY INVARIANT: when lossless detach is supported, NEVER
+				// fall back to stopPTYDStarted (SIGTERM) on any error or slow exit.
+				if err := c.DetachShutdownPID(ctx, d.PID); err != nil {
+					return fmt.Errorf("发送无损交接指令失败（现有终端未受影响）：%w", err)
+				}
+				deadline := time.Now().Add(30 * time.Second)
+				waitCtx, waitCancel := context.WithDeadline(context.Background(), deadline)
+				defer waitCancel()
 				for time.Now().Before(deadline) {
-					if procid.Start(d.PID) != d.Start {
+					exited := procid.Start(d.PID) != d.Start || procid.Zombie(d.PID)
+					lockFree := ptyd.DaemonLockFree(socket)
+					_, statErr := os.Lstat(socket)
+					sockGone := errors.Is(statErr, os.ErrNotExist)
+					if exited && lockFree && sockGone {
 						return nil
+					}
+					if exited && !sockGone {
+						if reply, perr := c.ProbeHelloWithin(waitCtx, 200*time.Millisecond, 500*time.Millisecond); perr == nil && reply.PID > 0 && reply.PID != d.PID {
+							return nil
+						}
 					}
 					time.Sleep(20 * time.Millisecond)
 				}
+				return fmt.Errorf("旧 ptyd（pid %d）30 秒内未完成无损交接退出（未发送强制停止信号）", d.PID)
 			}
 			return stopPTYDStarted(d.PID, d.Start)
 		},
@@ -332,7 +371,11 @@ func restartPTYD(selected, confirm string, stdout io.Writer, ops ptydRestartOps)
 	fmt.Fprintf(stdout, "ptyd pid=%d start=%q binary=%q（旧 daemon 未报告版本）\n", s.Daemon.PID, s.Daemon.Start, s.Daemon.Image)
 	fmt.Fprintf(stdout, "目标 binary=%q version=%q build=%d commit=%q sha256=%s\n", b.Path, b.Target.Version, b.Target.Build, b.Target.Commit, b.Digest)
 	printPTYDRestartTerminals(stdout, s.Terminals)
-	fmt.Fprintln(stdout, "将结束这个终端服务的全部终端，包括确认期间新建的终端。旧 PTY 会中断，不会自动恢复 native 会话。")
+	if s.Lossless {
+		fmt.Fprintln(stdout, "支持无损热交接（detach-shutdown）：升级期间现有终端与 Agent 会话保持运行、不会挂断。")
+	} else {
+		fmt.Fprintln(stdout, "将结束这个终端服务的全部终端，包括确认期间新建的终端。旧 PTY 会中断，不会自动恢复 native 会话。")
+	}
 	if confirm == "" {
 		code := ptydRestartCode(s.Daemon, b, ops.now().Add(ptydRestartTTL).Unix())
 		fmt.Fprintf(stdout, "只读预览；确认整个实例重启时，10分钟内重新执行同一命令并加 --confirm-restart %s\n", code)
@@ -341,11 +384,11 @@ func restartPTYD(selected, confirm string, stdout io.Writer, ops ptydRestartOps)
 	if err := checkPTYDRestartCode(confirm, s.Daemon, b, ops.now()); err != nil {
 		return err
 	}
-	if ops.inside(s) {
+	if !s.Lossless && ops.inside(s) {
 		return errors.New("调用者属于将被结束的终端服务；请从该服务之外的 SSH/系统终端执行，没有停止任何进程")
 	}
-	// Re-read the chosen file and daemon immediately before the destructive
-	// boundary. The list may change: confirmation covers this whole instance.
+	// Re-read the chosen file and daemon immediately before the boundary.
+	// The list may change: confirmation covers this whole instance.
 	b, err = ops.binary(selected)
 	if err != nil {
 		return err
@@ -357,7 +400,7 @@ func restartPTYD(selected, confirm string, stdout io.Writer, ops ptydRestartOps)
 	if latest.Daemon != s.Daemon {
 		return errors.New("ptyd 实例在确认后改变，没有停止它；请重新预览")
 	}
-	if ops.inside(latest) {
+	if !latest.Lossless && ops.inside(latest) {
 		return errors.New("调用者属于将被结束的终端服务；请从该服务之外的 SSH/系统终端执行，没有停止任何进程")
 	}
 	if err := ops.readable(b.Target); err != nil {
@@ -383,7 +426,11 @@ func restartPTYD(selected, confirm string, stdout io.Writer, ops ptydRestartOps)
 	if err := ops.spawn(launch.Path); err != nil {
 		return fmt.Errorf("旧 ptyd 已停止，启动目标 binary 失败：%w", err)
 	}
-	deadline := ops.now().Add(10 * time.Second)
+	verifyWait := 10 * time.Second
+	if latest.Lossless {
+		verifyWait = 20 * time.Second
+	}
+	deadline := ops.now().Add(verifyWait)
 	for {
 		winner, err := ops.inspect()
 		if err == nil {
@@ -401,7 +448,7 @@ func restartPTYD(selected, confirm string, stdout io.Writer, ops ptydRestartOps)
 			return nil
 		}
 		if !ops.now().Before(deadline) {
-			return fmt.Errorf("旧 ptyd 已停止，启动后10秒内未能读回已核验实例，目标未验证：%w", err)
+			return fmt.Errorf("旧 ptyd 已停止，启动后%d秒内未能读回已核验实例，目标未验证：%w", int(verifyWait/time.Second), err)
 		}
 		ops.pause()
 	}

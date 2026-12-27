@@ -1020,7 +1020,7 @@ export const api = Object.fromEntries(Object.keys(createApi(null)).map((name) =>
 // The one definition of a page WebSocket URL and of a terminal's io path;
 // every other module imports these (BG391-01: a second top-level copy
 // merges silently and stops the module from loading).
-export const terminalIoPath = (id, since = null) => `/api/terminals/${enc(id)}/io?${qs({ flow: 1, since, focusGroup: terminalFocus?.group })}`;
+export const terminalIoPath = (id, since = null, epoch = null) => `/api/terminals/${enc(id)}/io?${qs({ flow: 1, since, epoch: since !== null ? epoch : null, focusGroup: terminalFocus?.group })}`;
 
 // A WebSocket opened before the LiveSocket that will use it exists: the
 // boot's visible terminals (N2), a hover prefetch (N5), the create-and-attach
@@ -1225,6 +1225,7 @@ export class LiveSocket {
     if (this._hostPaused()) { adopt?.close(); this._waitHost(); return; }
     const g = ++this.generation;
     this.connecting = true;
+    let thisOpened = false;
     const path = this._path();
     let taken = adopt?.take() || early.get(`${this.client.hostID}|${path}`)?.take() || null;
     let ws = taken?.ws;
@@ -1256,6 +1257,7 @@ export class LiveSocket {
       const wasReconnect = this.lostAfterOpen;
       this.everOpened = true;
       this.lostAfterOpen = false;
+      thisOpened = true;
       opened = true;
       // The current generation passed current() above; only a focused core
       // socket can clear that host's earlier HTTP transport failure.
@@ -1267,6 +1269,7 @@ export class LiveSocket {
       clearTimeout(this.stableTimer);
       this.stableTimer = setTimeout(() => {
         if (!current() || ws.readyState !== WebSocket.OPEN) return;
+        this._fastHandoffUsed = false;
         this.cycle.reset();
         this._notify('open', { stable: true });
       }, STABLE_CONNECTION_MS);
@@ -1301,6 +1304,16 @@ export class LiveSocket {
         sockets.delete(this);
         this._notify('gone');
         this.h = {};
+        return;
+      }
+      if (thisOpened && !this._fastHandoffUsed && e.code === 1001 && e.reason === 'terminal closed') {
+        this._fastHandoffUsed = true;
+        this.lostAfterOpen = true;
+        this.recovering = true;
+        this._clearTimers();
+        if (this._hostPaused()) { this._waitHost('状态未知：等待远程连接恢复…'); return; }
+        this._notify('retry', { attempt: this.cycle.failures, max: this.cycle.maxFailures, delay: 150, message: '终端守护进程正在热切换，即将自动重连…' });
+        this.timer = setTimeout(() => { this.timer = null; this._connect(); }, 150);
         return;
       }
       this._failed(e);

@@ -1739,7 +1739,7 @@ class TerminalPane {
     // N8: a terminal this page just created comes with its first socket open.
     const adopt = this.handoff;
     this.handoff = null;
-    this.sock = new LiveSocket(() => terminalIoPath(this.id, this.flow?.since()), {
+    this.sock = new LiveSocket(() => terminalIoPath(this.id, this.flow?.since(), this.flow?.sinceEpoch()), {
       client: clientFor(this.hostID),
       core: true,
       adopt,

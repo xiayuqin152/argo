@@ -1080,7 +1080,7 @@ func doctorHerdrCore() doctorCheck {
 func doctorPTYD(socket, proc, self string) doctorCheck {
 	c := doctorCheck{ID: "ptyd", Label: "终端服务 ptyd", Status: "ok"}
 	client := &ptyd.Client{Socket: socket} // no Spawn: never starts one
-	pid, err := client.PingWithin(time.Second, 2*time.Second)
+	hello, err := client.ProbeHelloWithin(context.Background(), time.Second, 2*time.Second)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 		c.Status, c.Detail = "unknown", "未运行；serve 打开第一个终端时启动"
 		return c
@@ -1089,6 +1089,7 @@ func doctorPTYD(socket, proc, self string) doctorCheck {
 		c.Status, c.Detail, c.Remedy = "warn", "没有正常应答："+err.Error(), "查看 argo logs ptyd；ptyd 忙或协议不同都会这样"
 		return c
 	}
+	pid := hello.PID
 	c.Detail = fmt.Sprintf("pid %d，协议 v%d 与 Argo 一致", pid, ptyd.Version)
 	if runtime.GOOS != "linux" {
 		c.Detail += "；本平台无 /proc，未核对二进制"
@@ -1113,6 +1114,7 @@ func doctorPTYD(socket, proc, self string) doctorCheck {
 	mine, _ := os.Readlink(self)
 	c.Status = "warn"
 	c.Detail += "；ptyd 运行的是 " + name + "，本 Argo 是 " + mine
+	lossless := ptyd.HelloSupportsLosslessDetach(hello)
 	if list, err := client.List(); err != nil {
 		c.Detail += "；活终端数未知：" + err.Error()
 	} else {
@@ -1122,9 +1124,17 @@ func doctorPTYD(socket, proc, self string) doctorCheck {
 				alive++
 			}
 		}
-		c.Detail += fmt.Sprintf("；还有 %d 个活终端，重启 ptyd 前会先列出", alive)
+		if lossless {
+			c.Detail += fmt.Sprintf("；还有 %d 个活终端（支持无损热重启）", alive)
+		} else {
+			c.Detail += fmt.Sprintf("；还有 %d 个活终端，重启 ptyd 前会先列出", alive)
+		}
 	}
-	c.Remedy = "终端空闲时重启 ptyd 换到当前版本；重启会结束上面这些终端"
+	if lossless {
+		c.Remedy = "在「设置 › 关于」点击「无损重启」或运行 argo ptyd restart 无损热重启换到当前版本；现有终端与 Agent 会话保持运行"
+	} else {
+		c.Remedy = "终端空闲时重启 ptyd 换到当前版本；重启会结束上面这些终端"
+	}
 	return c
 }
 

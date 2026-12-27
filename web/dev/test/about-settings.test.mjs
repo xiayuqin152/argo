@@ -151,3 +151,81 @@ test('aboutSettings handles supervise pre-Tick 202 + ApiError(0) disconnect reco
   assert.equal(timers.size, 0);
   bus.emit('settings-visibility', false);
 });
+
+test('aboutSettings renders 无损重启 button for hot ptyd and fast-polls at 600ms until current', async () => {
+  const timers = new Map();
+  let nextTimerID = 1;
+  let lastDelay = 0;
+  let phase = 'stale';
+
+  const fakeApi = {
+    argoRuntime: async () => ({ supported: false }),
+    components: async () => ({
+      components: phase === 'current'
+        ? [
+          { name: 'ptyd', label: '终端守护进程', pids: [20], build: '1.0.170', current: true },
+          { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.170', current: true },
+        ]
+        : [
+          { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', why: '热交接升级终端守护进程，现有终端与 Agent 会话保持不断连' },
+          { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.170', current: true },
+        ],
+    }),
+    restartComponent: async (name) => {
+      assert.equal(name, 'ptyd');
+      return {
+        components: [
+          { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', pending: true, waiting: '' },
+          { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.170', current: true },
+        ],
+      };
+    },
+    cancelComponentRestart: async () => ({}),
+  };
+
+  const box = new El('div');
+  const dispose = aboutSettings(box, {
+    api: fakeApi,
+    argoUpdate: false,
+    setTimer: (fn, ms) => { lastDelay = ms; const id = nextTimerID++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
+  });
+  await settle();
+
+  const hotBtn = all(box).find((n) => n.tagName === 'BUTTON' && n.textContent === '无损重启');
+  assert.ok(hotBtn, 'expected 无损重启 button for restart:hot ptyd');
+  hotBtn.click();
+  await settle();
+
+  assert.match(box.textContent, /正在无损重启/);
+  assert.equal(lastDelay, 600, 'active hot restart should fast-poll at 600ms instead of 5000ms');
+
+  // If attempt 1 errored (pending:true, error:'...', waiting:''), backoff uses 5000ms instead of 600ms!
+  phase = 'errored';
+  fakeApi.components = async () => ({
+    components: phase === 'errored'
+      ? [
+        { name: 'ptyd', label: '终端守护进程', pids: [8], build: '1.0.74-adbd641d', current: false, restart: 'hot', pending: true, waiting: '', error: '暂时忙碌' },
+        { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.170', current: true },
+      ]
+      : [
+        { name: 'ptyd', label: '终端守护进程', pids: [20], build: '1.0.170', current: true },
+        { name: 'serve', label: 'Argo 服务', pids: [9], build: '1.0.170', current: true },
+      ],
+  });
+  let [, fn] = timers.entries().next().value;
+  timers.clear();
+  fn();
+  await settle();
+  assert.equal(lastDelay, 5000, 'errored pending row should back off to 5000ms instead of 600ms');
+
+  phase = 'current';
+  [, fn] = timers.entries().next().value;
+  timers.clear();
+  fn();
+  await settle();
+  assert.match(box.textContent, /所有组件都在运行当前版本/);
+
+  dispose();
+});
+

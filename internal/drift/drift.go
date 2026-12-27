@@ -45,6 +45,10 @@ type Source struct {
 	Name, Label string
 	// PIDs are the live processes of the component (none: not running).
 	PIDs func() []int
+	// TransientAbsent reports whether an empty PIDs() result was caused by a
+	// transient busy/handoff window while the daemon lock is still held, so
+	// pending restarts are not cancelled prematurely.
+	TransientAbsent func() bool
 	// Why is shown when the component is stale and Restart is nil.
 	Why string
 	// Restart restarts the component without loss; nil when it cannot.
@@ -58,6 +62,11 @@ type Restarter struct {
 	Run  func(context.Context) error
 	// Why is shown next to the button: what the restart does.
 	Why string
+	// ModeFunc optionally overrides Restart ("idle" or "hot") and Why dynamically.
+	ModeFunc func() (mode, why string)
+	// KeepPendingOnSuccess keeps Pending=true after Run returns nil when the
+	// helper replaces serve asynchronously (e.g. supervise _restart-stack).
+	KeepPendingOnSuccess bool
 }
 
 // Identity tells processes apart by their executable.
@@ -72,9 +81,14 @@ type Identity interface {
 // MaxAttempts bounds the failed attempts of one requested restart.
 const MaxAttempts = 3
 
+const dispatchGrace = 15 * time.Second
+
 type pending struct {
-	attempts int
-	err      string
+	attempts     int
+	err          string
+	dispatchedAt time.Time
+	mode         string
+	why          string
 }
 
 // Board is the component list and the queue of restarts that wait for idle.
@@ -83,15 +97,48 @@ type Board struct {
 	id      Identity
 	self    string // this build, as Build shows it
 
-	mu      sync.Mutex
-	pending map[string]*pending
-	running bool        // a Run is in progress
-	cached  []Component // List at the end of the last Tick
+	mu         sync.Mutex
+	pending    map[string]*pending
+	running    bool // a Tick is in progress
+	activeName string
+	activeMode string
+	activeWhy  string
+	cached     []Component // List at the end of the last Tick
+	wake       chan struct{}
 }
 
 // New returns a board over sources; self is the serving build's label.
 func New(id Identity, self string, sources ...Source) *Board {
-	return &Board{sources: sources, id: id, self: self, pending: map[string]*pending{}}
+	return &Board{sources: sources, id: id, self: self, pending: map[string]*pending{}, wake: make(chan struct{}, 1)}
+}
+
+// Wake requests an asynchronous Board.Run tick after an HTTP response has been
+// flushed so immediate lossless restarts (e.g. ptyd) do not wait 10s.
+func (b *Board) Wake() {
+	if b == nil || b.wake == nil {
+		return
+	}
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s Source) restartModeAndWhy() (string, string) {
+	if s.Restart == nil {
+		return "", s.Why
+	}
+	if s.Restart.ModeFunc != nil {
+		mode, why := s.Restart.ModeFunc()
+		if mode == "" {
+			mode = "idle"
+		}
+		if why == "" {
+			why = s.Restart.Why
+		}
+		return mode, why
+	}
+	return "idle", s.Restart.Why
 }
 
 // ErrUnknown: no such component, or it cannot be restarted.
@@ -106,6 +153,41 @@ func (b *Board) List() []Component {
 	for _, s := range b.sources {
 		pids := s.PIDs()
 		if len(pids) == 0 {
+			b.mu.Lock()
+			p := b.pending[s.Name]
+			if p != nil && !p.dispatchedAt.IsZero() && time.Since(p.dispatchedAt) >= dispatchGrace {
+				delete(b.pending, s.Name)
+				p = nil
+			}
+			isRunningThis := b.activeName == s.Name
+			active := isRunningThis || (p != nil && p.attempts < MaxAttempts)
+			var errText, cachedMode, cachedWhy string
+			if isRunningThis {
+				cachedMode, cachedWhy = b.activeMode, b.activeWhy
+			}
+			if p != nil {
+				errText = p.err
+				if cachedMode == "" {
+					cachedMode, cachedWhy = p.mode, p.why
+				}
+			}
+			b.mu.Unlock()
+			if active && (isRunningThis || (s.TransientAbsent != nil && s.TransientAbsent())) {
+				mode, why := cachedMode, cachedWhy
+				if mode == "" {
+					mode, why = s.restartModeAndWhy()
+				}
+				out = append(out, Component{
+					Name:    s.Name,
+					Label:   s.Label,
+					Build:   "正在切换",
+					Current: false,
+					Restart: mode,
+					Why:     why,
+					Pending: true,
+					Error:   errText,
+				})
+			}
 			continue
 		}
 		c := Component{Name: s.Name, Label: s.Label, PIDs: pids, Current: true}
@@ -121,18 +203,29 @@ func (b *Board) List() []Component {
 		}
 		if c.Current {
 			c.Build = b.self
+			b.mu.Lock()
+			if p := b.pending[s.Name]; p != nil && !p.dispatchedAt.IsZero() {
+				delete(b.pending, s.Name)
+			}
+			b.mu.Unlock()
 		} else {
 			c.Build = strings.Join(uniq(stale), "、")
-			if s.Restart != nil {
-				c.Restart, c.Why = "idle", s.Restart.Why
-			} else {
-				c.Why = s.Why
-			}
+			c.Restart, c.Why = s.restartModeAndWhy()
 		}
 		if !c.Current {
+			dispatched := false
 			b.mu.Lock()
 			if p := b.pending[s.Name]; p != nil {
-				if p.attempts >= MaxAttempts {
+				p.mode, p.why = c.Restart, c.Why
+				if !p.dispatchedAt.IsZero() {
+					if time.Since(p.dispatchedAt) >= dispatchGrace {
+						delete(b.pending, s.Name)
+					} else {
+						c.Pending = true
+						c.Error = p.err
+						dispatched = true
+					}
+				} else if p.attempts >= MaxAttempts {
 					c.GaveUp = true
 					c.Pending = false
 					c.Error = p.err
@@ -142,7 +235,7 @@ func (b *Board) List() []Component {
 				}
 			}
 			b.mu.Unlock()
-			if c.Pending && !c.GaveUp && s.Restart != nil {
+			if c.Pending && !c.GaveUp && !dispatched && s.Restart != nil {
 				if ok, waiting := s.Restart.Idle(); !ok {
 					c.Waiting = waiting
 				}
@@ -172,10 +265,11 @@ func (b *Board) Request(name string) error {
 	if b.current(*s) {
 		return ErrCurrent
 	}
+	mode, why := s.restartModeAndWhy()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if p := b.pending[name]; p == nil || p.attempts >= MaxAttempts {
-		b.pending[name] = &pending{} // a new click after giving up tries again
+	if p := b.pending[name]; p == nil || p.attempts >= MaxAttempts || (!p.dispatchedAt.IsZero() && time.Since(p.dispatchedAt) >= dispatchGrace) {
+		b.pending[name] = &pending{mode: mode, why: why} // a new click after giving up or expired dispatch tries again
 	}
 	return nil
 }
@@ -197,7 +291,17 @@ func (b *Board) Tick(ctx context.Context) {
 		return
 	}
 	names := make([]string, 0, len(b.pending))
+	var dispatched []string
+	now := time.Now()
 	for n, p := range b.pending {
+		if !p.dispatchedAt.IsZero() {
+			if now.Sub(p.dispatchedAt) >= dispatchGrace {
+				delete(b.pending, n)
+			} else {
+				dispatched = append(dispatched, n)
+			}
+			continue
+		}
 		if p.attempts < MaxAttempts {
 			names = append(names, n)
 		}
@@ -210,6 +314,15 @@ func (b *Board) Tick(ctx context.Context) {
 		b.running, b.cached = false, list
 		b.mu.Unlock()
 	}()
+	for _, n := range dispatched {
+		if s := b.source(n); s != nil && b.current(*s) {
+			b.mu.Lock()
+			if p := b.pending[n]; p != nil && !p.dispatchedAt.IsZero() {
+				delete(b.pending, n)
+			}
+			b.mu.Unlock()
+		}
+	}
 	sort.Strings(names)
 	for _, n := range names {
 		s := b.source(n)
@@ -223,8 +336,13 @@ func (b *Board) Tick(ctx context.Context) {
 		if ok, _ := s.Restart.Idle(); !ok {
 			continue
 		}
+		mode, why := s.restartModeAndWhy()
+		b.mu.Lock()
+		b.activeName, b.activeMode, b.activeWhy = n, mode, why
+		b.mu.Unlock()
 		err := s.Restart.Run(ctx)
 		b.mu.Lock()
+		b.activeName, b.activeMode, b.activeWhy = "", "", ""
 		if p := b.pending[n]; p != nil {
 			if err != nil {
 				p.attempts++
@@ -232,6 +350,9 @@ func (b *Board) Tick(ctx context.Context) {
 				if p.attempts >= MaxAttempts {
 					p.err = fmt.Sprintf("重启失败 %d 次，已放弃：%v", p.attempts, err)
 				}
+			} else if s.Restart.KeepPendingOnSuccess {
+				p.dispatchedAt = time.Now()
+				p.err = ""
 			} else {
 				delete(b.pending, n)
 			}
@@ -240,7 +361,7 @@ func (b *Board) Tick(ctx context.Context) {
 	}
 }
 
-// Run ticks every interval until ctx ends.
+// Run ticks every interval (or on Wake) until ctx ends.
 func (b *Board) Run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -249,6 +370,8 @@ func (b *Board) Run(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-b.wake:
+			b.Tick(ctx)
 		case <-t.C:
 			b.Tick(ctx)
 		}
@@ -265,7 +388,11 @@ func (b *Board) source(name string) *Source {
 }
 
 func (b *Board) current(s Source) bool {
-	for _, pid := range s.PIDs() {
+	pids := s.PIDs()
+	if len(pids) == 0 && s.TransientAbsent != nil && s.TransientAbsent() {
+		return false
+	}
+	for _, pid := range pids {
 		if !b.id.Same(pid) {
 			return false
 		}

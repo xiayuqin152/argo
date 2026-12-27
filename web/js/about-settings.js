@@ -313,6 +313,7 @@ export function aboutSettings(box, opts = {}) {
     const rows = aboutRows(list);
     supervisePending = rows.some((r) => r.name === 'supervise' && r.action === 'cancel');
     waitingPollNeeded = rows.some((r) => r.action === 'cancel');
+    const fastPollNeeded = rows.some((r) => r.action === 'cancel' && !r.waiting && !r.hasError);
     put(
       body,
       h('p.settings-desc', aboutSummary(rows)),
@@ -322,12 +323,12 @@ export function aboutSettings(box, opts = {}) {
         r.action ? h('button.btn.about-action', {
           type: 'button',
           onclick: (ev) => act(r, ev.currentTarget),
-        }, r.action === 'restart' ? (r.gaveUp ? '重试重启' : '空闲时重启') : '取消') : null))),
+        }, r.action === 'restart' ? (r.gaveUp ? '重试重启' : (r.restartMode === 'hot' ? '无损重启' : '空闲时重启')) : '取消') : null))),
       !actNotice.hidden ? actNotice : null,
     );
     if (waitingPollNeeded && stillMounted() && !reconnectingSupervise && !globalThis.document?.hidden) {
       stopTimer();
-      timer = scheduleTimer(load, POLL_MS);
+      timer = scheduleTimer(load, fastPollNeeded ? 600 : POLL_MS);
     }
   };
 

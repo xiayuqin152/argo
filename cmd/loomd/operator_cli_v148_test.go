@@ -262,7 +262,7 @@ func TestOrphanedDaemonTermScopeHelperV148(t *testing.T) {
 	resetOrphanScope := func(t *testing.T) {
 		t.Helper()
 		restore := providers.StandInProcCgroupForTest(func(pid int) ([]byte, error) {
-			if pid == os.Getpid() {
+			if pid == os.Getpid() || pid == servePID || pid == supPID {
 				return cgBytes, nil
 			}
 			return nil, os.ErrNotExist

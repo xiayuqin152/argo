@@ -252,3 +252,30 @@ test('empty replay and stale completion callbacks do not strand or resize a reco
   assert.equal(f.stats.resets, 0);
 });
 
+test('TermFlow streamEpoch tracks ptyd stream incarnation and resets on epoch mismatch', () => {
+  const io = fakeIo();
+  const f = new TermFlow(io);
+  f.open();
+  f.snapshot({ offset: 0, end: 5, cols: 80, rows: 24, streamEpoch: 'ep-1' });
+  f.data(bytes('hello'));
+  io.drain();
+  assert.equal(f.since(), 5);
+  assert.equal(f.sinceEpoch(), 'ep-1');
+
+  // Same streamEpoch resumes without reset.
+  f.open();
+  f.snapshot({ offset: 5, end: 5, cols: 80, rows: 24, resume: true, streamEpoch: 'ep-1' });
+  io.drain();
+  assert.equal(f.stats.resumes, 1);
+  assert.equal(f.stats.resets, 0);
+
+  // New ptyd incarnation (ep-2) resets screen cleanly even if resume:true were sent.
+  f.open();
+  f.snapshot({ offset: 5, end: 8, cols: 80, rows: 24, resume: true, streamEpoch: 'ep-2' });
+  f.data(bytes('abc'));
+  io.drain();
+  assert.equal(f.stats.resets, 1);
+  assert.equal(f.sinceEpoch(), 'ep-2');
+});
+
+

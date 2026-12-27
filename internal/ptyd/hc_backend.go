@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,10 +24,12 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/sys/unix"
 
+	"loom/internal/agent/store"
 	"loom/internal/herdrcore"
 	"loom/internal/hostenv"
 	"loom/internal/paths"
 	"loom/internal/procid"
+	"loom/internal/worktreesetup"
 )
 
 const (
@@ -220,6 +223,17 @@ func (b *hcBackend) setInstanceID(id string) {
 	b.mu.Lock()
 	b.instanceID = id
 	b.mu.Unlock()
+}
+
+func (b *hcBackend) resolvedSocketCanonical() string {
+	b.mu.Lock()
+	sock := b.sockPath
+	resolved := b.resolved
+	b.mu.Unlock()
+	if !resolved || sock == "" {
+		return ""
+	}
+	return paths.Canonical(sock)
 }
 
 type hcDocTitle struct {
@@ -892,7 +906,7 @@ func buildHCRunParams(instanceID string, spec sessionStartSpec, gate string) her
 	unset := []string{"NO_COLOR"}
 	// A shared core may have started inside another pane or login.
 	keys := append(hostenv.TerminalKeys(), hostenv.WorktreeKeys()...)
-	keys = append(keys, "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+	keys = append(keys, "SHELL", "HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ARGO_CLI_COMMAND",
 		"ENV", "BASH_ENV", "ZDOTDIR", "LOOM_USER_ZDOTDIR", "LOOM_DEVICE_ENV",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR")
 	for _, key := range keys {
@@ -1188,7 +1202,29 @@ func (b *hcBackend) probeForSocket(sock string, owned bool) (*herdrcore.Client, 
 	return probe, nil
 }
 
-func listForReadoption(probe *herdrcore.Client, instanceID string) ([]herdrcore.Terminal, error) {
+func hcStartLockHeld(sock string) bool {
+	return herdrcore.StartLockHeld(sock)
+}
+
+func (b *hcBackend) candidateSocketCanonicalReadOnly() (string, error) {
+	b.mu.Lock()
+	resolved := b.resolved
+	curSock := b.sockPath
+	b.mu.Unlock()
+	if resolved && curSock != "" {
+		return paths.Canonical(curSock), nil
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARGO_HC_SOCKET")); raw != "" {
+		return paths.Canonical(raw), nil
+	}
+	sock, _, err := herdrcore.ResolveSocketReadOnly()
+	if err != nil {
+		return "", err
+	}
+	return paths.Canonical(sock), nil
+}
+
+func listForReadoption(probe *herdrcore.Client, sock, instanceID string, hasEntries bool) ([]herdrcore.Terminal, error) {
 	params := herdrcore.ListParams{
 		All: true,
 		Labels: map[string]string{
@@ -1197,8 +1233,15 @@ func listForReadoption(probe *herdrcore.Client, instanceID string) ([]herdrcore.
 		},
 	}
 	// Reserve time for a second probe within the startup budget. During a hot
-	// restart even the socket can disappear while the holders stay alive.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// restart even the socket can disappear while the holders stay alive; if
+	// .argo-hc-start.lock is actively held by HotRestart, wait up to 6s so live
+	// terminals are never falsely evicted to restore.
+	sawLock := hasEntries && hcStartLockHeld(sock)
+	budget := 3 * time.Second
+	if sawLock {
+		budget = 6 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	first, cancelFirst := context.WithTimeout(ctx, 1500*time.Millisecond)
 	list, err := probe.TerminalList(first, params)
@@ -1207,7 +1250,18 @@ func listForReadoption(probe *herdrcore.Client, instanceID string) ([]herdrcore.
 		firstErr := err
 		time.Sleep(400 * time.Millisecond) // Same handoff window as FramedClient.
 		list, err = probe.TerminalList(ctx, params)
+		for err != nil && errors.Is(err, herdrcore.ErrNoSocket) && hasEntries && hcStartLockHeld(sock) && ctx.Err() == nil {
+			sawLock = true
+			time.Sleep(200 * time.Millisecond)
+			list, err = probe.TerminalList(ctx, params)
+		}
+		if err != nil && errors.Is(err, herdrcore.ErrNoSocket) && sawLock && ctx.Err() == nil {
+			list, err = probe.TerminalList(ctx, params)
+		}
 		if errors.Is(firstErr, herdrcore.ErrNoSocket) && errors.Is(err, herdrcore.ErrNoSocket) {
+			if hasEntries && hcStartLockHeld(sock) {
+				return nil, fmt.Errorf("herdr-core is restarting on %s: %w", sock, err)
+			}
 			return nil, nil
 		}
 		if err != nil {
@@ -1234,17 +1288,34 @@ func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths Restor
 	}
 
 	b.mu.Lock()
+	customProbe := b.probeClient.HasCustomDial()
+	b.mu.Unlock()
+	if len(prev.Terminals) > 0 && prev.HCSocket != "" && !customProbe {
+		candCanon, cerr := b.candidateSocketCanonicalReadOnly()
+		if cerr != nil {
+			return 0, cerr
+		}
+		if paths.Canonical(prev.HCSocket) != candCanon {
+			return 0, fmt.Errorf("herdr-core socket mismatch across ptyd restart: manifest=%s resolved=%s", prev.HCSocket, candCanon)
+		}
+	}
+
+	b.mu.Lock()
 	sock, owned, err := b.resolveSocketLocked()
 	instanceID := b.instanceID
+	customProbe = b.probeClient.HasCustomDial()
 	b.mu.Unlock()
 	if err != nil {
 		return 0, err
+	}
+	if len(prev.Terminals) > 0 && prev.HCSocket != "" && !customProbe && paths.Canonical(prev.HCSocket) != paths.Canonical(sock) {
+		return 0, fmt.Errorf("herdr-core socket mismatch across ptyd restart: manifest=%s resolved=%s", prev.HCSocket, paths.Canonical(sock))
 	}
 	probeClient, err := b.probeForSocket(sock, owned)
 	if err != nil {
 		return 0, err
 	}
-	terminals, err := listForReadoption(probeClient, instanceID)
+	terminals, err := listForReadoption(probeClient, sock, instanceID, len(prev.Terminals) > 0)
 	if err != nil {
 		// An inconclusive probe must leave both lists intact for a later claim.
 		return 0, err
@@ -1268,23 +1339,79 @@ func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths Restor
 	var dead []ManifestEntry
 	var claimErr error
 	readoptedCount := 0
+	prevSet := make(map[string]bool, len(prev.Terminals))
+	type readoptItem struct {
+		entry ManifestEntry
+		ht    herdrcore.Terminal
+	}
+	var batch []readoptItem
 	for _, entry := range prev.Terminals {
+		if prevSet[entry.ID] {
+			continue
+		}
+		prevSet[entry.ID] = true
 		matches := byID[entry.ID]
 		switch len(matches) {
 		case 0:
 			dead = append(dead, entry)
-			continue
 		case 1:
-			err = s.readoptHCTerminal(b, entry, matches[0])
+			batch = append(batch, readoptItem{entry: entry, ht: matches[0]})
 		default:
-			err = errors.New("multiple matching HC terminals")
+			claimErr = errors.Join(claimErr, fmt.Errorf("readopt terminal %s: multiple matching HC terminals", entry.ID))
 		}
-		if err != nil {
-			claimErr = errors.Join(claimErr, fmt.Errorf("readopt terminal %s: %w", entry.ID, err))
+	}
+	// Fallback pass: adopt any live owned herdr-core terminal for this instance
+	// that was created during a legacy v1.0.74 CloseDetach window before manifest
+	// freeze, so no live owned terminal can ever be left orphaned.
+	for id, matches := range byID {
+		if prevSet[id] || len(matches) != 1 {
 			continue
 		}
-		readoptedCount++
+		if synth, ok := synthesizeUnmanifestedEntry(id, matches[0]); ok {
+			batch = append(batch, readoptItem{entry: synth, ht: matches[0]})
+		}
 	}
+
+	if len(batch) == 1 || customProbe {
+		for _, item := range batch {
+			if rerr := s.readoptHCTerminal(b, item.entry, item.ht); rerr != nil {
+				claimErr = errors.Join(claimErr, fmt.Errorf("readopt terminal %s: %w", item.entry.ID, rerr))
+				continue
+			}
+			readoptedCount++
+		}
+	} else if len(batch) > 1 {
+		errs := make([]error, len(batch))
+		var next atomic.Int64
+		workers := min(len(batch), 6)
+		var wg sync.WaitGroup
+		work := func() {
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(batch) {
+					return
+				}
+				errs[idx] = s.readoptHCTerminal(b, batch[idx].entry, batch[idx].ht)
+			}
+		}
+		wg.Add(workers - 1)
+		for i := 1; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				work()
+			}()
+		}
+		work()
+		wg.Wait()
+		for i, rerr := range errs {
+			if rerr != nil {
+				claimErr = errors.Join(claimErr, fmt.Errorf("readopt terminal %s: %w", batch[i].entry.ID, rerr))
+				continue
+			}
+			readoptedCount++
+		}
+	}
+
 	if claimErr != nil {
 		return 0, claimErr
 	}
@@ -1312,8 +1439,205 @@ func (b *hcBackend) ClaimOrReadopt(s *Server, socket string, restorePaths Restor
 			return len(dead), err
 		}
 	}
-	b.pruneDeadLayout()
+	if readoptedCount >= 4 && !customProbe {
+		go b.pruneDeadLayout()
+	} else {
+		b.pruneDeadLayout()
+	}
 	return len(dead), nil
+}
+
+func synthesizeUnmanifestedEntry(id string, ht herdrcore.Terminal) (ManifestEntry, bool) {
+	if id == "" || ht.Cwd == "" {
+		return ManifestEntry{}, false
+	}
+	entry := ManifestEntry{
+		ID:      id,
+		WS:      ht.Labels["argo.ws"],
+		Context: ht.Labels["argo.context"],
+		CWD:     ht.Cwd,
+		CwdNow:  ht.Cwd,
+		Title:   ht.Title,
+	}
+	if ht.CreatedMs > 0 {
+		entry.Created = time.UnixMilli(ht.CreatedMs).UTC()
+	} else {
+		entry.Created = time.Now().UTC()
+	}
+	if run := strings.TrimSpace(ht.Labels["argo.run"]); run != "" {
+		launch := strings.TrimSpace(ht.Labels["argo.launch"])
+		meta := map[string]any{"run": run}
+		if launch != "" {
+			meta["launch"] = launch
+		}
+		if m, err := store.ManifestReadOnly(run); err == nil {
+			if m.Profile.Name != "" {
+				meta["profile"] = m.Profile.Name
+			}
+			if m.Profile.Engine != "" {
+				meta["engine"] = string(m.Profile.Engine)
+			}
+			if launch == "" && m.LaunchID != "" {
+				meta["launch"] = m.LaunchID
+			}
+		}
+		if raw, err := json.Marshal(meta); err == nil {
+			entry.Agent = raw
+		}
+	}
+	return entry, true
+}
+
+func (b *hcBackend) tryRetryUnclaimed(s *Server, p *persister) bool {
+	if b == nil || s == nil || p == nil {
+		return false
+	}
+	b.mu.Lock()
+	customProbe := b.probeClient.HasCustomDial()
+	closed := b.closed
+	instanceID := b.instanceID
+	b.mu.Unlock()
+	if closed || customProbe {
+		return false
+	}
+	now := time.Now()
+	p.unclaimedMu.Lock()
+	if p.retryingUnclmd || len(p.unclaimed) == 0 || (!p.lastRetryAt.IsZero() && now.Sub(p.lastRetryAt) < 500*time.Millisecond) {
+		p.unclaimedMu.Unlock()
+		return false
+	}
+	savedHC := p.unclaimedHCSocket
+	if savedHC == "" {
+		savedHC = p.hcSocket
+	}
+	p.retryingUnclmd = true
+	p.lastRetryAt = now
+	entries := slices.Clone(p.unclaimed)
+	p.unclaimedMu.Unlock()
+	defer func() {
+		p.unclaimedMu.Lock()
+		p.retryingUnclmd = false
+		p.unclaimedMu.Unlock()
+	}()
+
+	if savedHC != "" {
+		candCanon, cerr := b.candidateSocketCanonicalReadOnly()
+		if cerr != nil || paths.Canonical(savedHC) != candCanon {
+			return false
+		}
+	}
+	b.mu.Lock()
+	sock, owned, err := b.resolveSocketLocked()
+	b.mu.Unlock()
+	if err != nil || sock == "" || (savedHC != "" && paths.Canonical(savedHC) != paths.Canonical(sock)) {
+		return false
+	}
+
+	probe, err := b.probeForSocket(sock, owned)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	listRes, err := probe.TerminalList(ctx, herdrcore.ListParams{
+		All: true,
+		Labels: map[string]string{
+			"argo.owned":    "1",
+			"argo.instance": instanceID,
+		},
+	})
+	cancel()
+	var terminals []herdrcore.Terminal
+	if err == nil && listRes != nil {
+		p.unclaimedMu.Lock()
+		p.noSocketSince = time.Time{}
+		p.unclaimedMu.Unlock()
+		terminals = listRes.Terminals
+	} else if errors.Is(err, herdrcore.ErrNoSocket) && !hcStartLockHeld(sock) {
+		p.unclaimedMu.Lock()
+		if p.noSocketSince.IsZero() {
+			p.noSocketSince = now
+			p.unclaimedMu.Unlock()
+			return false
+		}
+		elapsed := now.Sub(p.noSocketSince)
+		p.unclaimedMu.Unlock()
+		if elapsed < 500*time.Millisecond {
+			return false
+		}
+		terminals = nil
+	} else {
+		p.unclaimedMu.Lock()
+		p.noSocketSince = time.Time{}
+		p.unclaimedMu.Unlock()
+		return false
+	}
+
+	byID := map[string][]herdrcore.Terminal{}
+	finishedByID := map[string][]herdrcore.Terminal{}
+	for _, ht := range terminals {
+		id := ownedHCID(&ht, instanceID)
+		if id == "" {
+			continue
+		}
+		if ht.State == "finished" {
+			finishedByID[id] = append(finishedByID[id], ht)
+		} else {
+			byID[id] = append(byID[id], ht)
+		}
+	}
+	settled := map[string]bool{}
+	var dead []ManifestEntry
+	for _, entry := range entries {
+		matches := byID[entry.ID]
+		switch len(matches) {
+		case 1:
+			if s.readoptHCTerminal(b, entry, matches[0]) == nil {
+				settled[entry.ID] = true
+				p.removeUnclaimedIDs(map[string]bool{entry.ID: true})
+			}
+		case 0:
+			if !hcStartLockHeld(sock) {
+				dead = append(dead, entry)
+			}
+		}
+	}
+	if len(dead) > 0 {
+		s.mu.Lock()
+		closing := s.closed
+		s.mu.Unlock()
+		if !closing {
+			uerr := UpdateRestorable(p.paths, func(pending []ManifestEntry) []ManifestEntry {
+				seen := map[string]bool{}
+				for _, e := range pending {
+					seen[e.ID] = true
+				}
+				for _, e := range dead {
+					if !seen[e.ID] {
+						pending = append(pending, e)
+					}
+				}
+				return pending
+			})
+			if uerr == nil {
+				deadSet := map[string]bool{}
+				for _, e := range dead {
+					deadSet[e.ID] = true
+					settled[e.ID] = true
+					for _, fht := range finishedByID[e.ID] {
+						rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+						removeListedHC(rctx, probe, &fht, instanceID)
+						rcancel()
+					}
+				}
+				p.removeUnclaimedIDs(deadSet)
+			}
+		}
+	}
+	if len(settled) == 0 {
+		return false
+	}
+	s.changed()
+	return true
 }
 
 func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrcore.Terminal) error {
@@ -1349,16 +1673,41 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	// If _agent finished and cleared argo.run on herdr-core while ptyd was down,
 	// or an in-place owner process died while ptyd was down, demote Agent ->
 	// EndedAgent so the readopted terminal returns cleanly to a plain shell.
+	runLabel := ht.Labels["argo.run"]
+	if curAtt := sess.currentAttachment(); curAtt != nil {
+		runLabel = curAtt.Result.Terminal.Labels["argo.run"]
+	}
+	// Self-heal downgrade-reupgrade cycles for in-place Agents and detect a
+	// regular _agent wrapper that already exec'd a login shell mid-restart.
+	wrapperReplacedByShell := false
+	if len(agentMeta) > 0 && runLabel != "" && ownerPID == 0 {
+		var am struct {
+			Run string `json:"run"`
+		}
+		if json.Unmarshal(agentMeta, &am) == nil && am.Run != "" {
+			if m, merr := store.ManifestReadOnly(am.Run); merr == nil && m.InPlace {
+				if rt, rerr := store.ReadLaunchRuntime(m); rerr == nil && rt.PID > 0 && rt.ProcessStart != "" {
+					ownerPID = rt.PID
+					ownerStart = rt.ProcessStart
+				}
+			}
+		}
+		if ownerPID == 0 && sess.pid > 0 && sess.pid != os.Getpid() {
+			if args := procid.Args(sess.pid); len(args) > 0 && !slices.Contains(args, "_agent") {
+				wrapperReplacedByShell = true
+			}
+		}
+	}
 	demoted := false
 	ownerDead := ownerPID > 0 && (ownerStart == "" || procid.Start(ownerPID) != ownerStart)
-	if len(agentMeta) > 0 && (ht.Labels["argo.run"] == "" || ownerDead) {
+	if len(agentMeta) > 0 && (runLabel == "" || ownerDead || wrapperReplacedByShell) {
 		endedAgent = agentMeta
 		agentMeta = nil
 		ownerPID = 0
 		ownerStart = ""
 		cmdArgv = append([]string(nil), s.loginArgv...)
 		demoted = true
-		if ownerDead && ht.Labels["argo.run"] != "" {
+		if (ownerDead || wrapperReplacedByShell) && runLabel != "" {
 			sess.OnReleaseAgent()
 		}
 	}
@@ -1402,7 +1751,10 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 			Creator:    entry.Creator,
 		},
 		wsName:          wsName,
+		shellEnv:        restoreReadoptShellEnv(entry.ShellEnv, entry.CWD, len(agentMeta) > 0),
 		shellStart:      sess.startToken,
+		streamEpoch:     newStreamEpoch(),
+		readopted:       true,
 		autoTitle:       autoTitle,
 		prevAutoTitle:   prevAutoTitle,
 		agentOwnerPID:   ownerPID,
@@ -1431,6 +1783,11 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 		_ = sess.Close()
 		return errors.New("ptyd is shutting down")
 	}
+	if s.terms[t.meta.ID] != nil {
+		s.mu.Unlock()
+		_ = sess.Close()
+		return errors.New("duplicate terminal ID")
+	}
 	s.terms[t.meta.ID] = t
 	s.mu.Unlock()
 
@@ -1440,7 +1797,32 @@ func (s *Server) readoptHCTerminal(b *hcBackend, entry ManifestEntry, ht herdrco
 	if ownerPID > 0 {
 		t.startAgentOwnerWatcher(ownerPID, ownerStart)
 	}
+	b.mu.Lock()
+	customProbe := b.probeClient.HasCustomDial()
+	b.mu.Unlock()
+	if !customProbe {
+		// Wait briefly for herdr-core's initial hcResume redraw frame to land in
+		// t.replay so immediate browser reconnect snapshots are never blank.
+		for deadline := time.Now().Add(80 * time.Millisecond); time.Now().Before(deadline); time.Sleep(4 * time.Millisecond) {
+			t.mu.Lock()
+			ready := t.replay.End() > 0 || t.outputDone || t.outputError != ""
+			t.mu.Unlock()
+			if ready {
+				break
+			}
+		}
+	}
 	return nil
+}
+
+func restoreReadoptShellEnv(saved []string, cwd string, isAgent bool) []string {
+	if len(saved) > 0 {
+		return slices.Clone(saved)
+	}
+	if !isAgent || cwd == "" {
+		return nil
+	}
+	return sanitizeManifestShellEnv(worktreesetup.EnvForDir(cwd))
 }
 
 const externalTermIDPrefix = "hc-"
@@ -1609,8 +1991,9 @@ func (s *Server) adoptExternalHCTerminal(b *hcBackend, ht herdrcore.Terminal, st
 			PID:      sess.PID(),
 			Title:    title,
 		},
-		autoTitle:  autoTitle,
-		sess:       sess,
+		autoTitle:   autoTitle,
+		streamEpoch: newStreamEpoch(),
+		sess:        sess,
 		loginShell: true,
 		replay:     newRing(ReplaySize),
 		vt:         newVT(),
@@ -1814,6 +2197,7 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 		retained := b.retained
 		b.retained = false
 		instanceID := b.instanceID
+		srv := b.server
 		b.mu.Unlock()
 
 		b.stopDocWatch()
@@ -1851,6 +2235,10 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 		// and prune their tabs from herdr-app in one batched CAS update.
 		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer ccancel()
+		var unclaimed map[string]bool
+		if srv != nil {
+			unclaimed = srv.unclaimedIDs()
+		}
 		if listRes, lerr := cleanClient.TerminalList(cctx, herdrcore.ListParams{
 			All: true,
 			Labels: map[string]string{
@@ -1860,6 +2248,9 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 		}); lerr == nil {
 			addrs := make([]string, 0, len(listRes.Terminals))
 			for _, ht := range listRes.Terminals {
+				if id := ownedHCID(&ht, instanceID); id != "" && unclaimed[id] {
+					continue
+				}
 				if removeListedHC(cctx, cleanClient, &ht, instanceID) {
 					addrs = append(addrs, ht.Address)
 				}

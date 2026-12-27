@@ -686,6 +686,18 @@ func newServer(timing Timing, token string, ws *workspace.Store, pty *ptyd.Clien
 		}
 	})
 	s.conditions = newConditionHub(s)
+	if pty != nil {
+		pty.SetCapabilitiesObserver(func(ptyd.Response) {
+			s.conditions.kick()
+		})
+		prevClose := s.closePTYObservation
+		s.closePTYObservation = func() {
+			pty.SetCapabilitiesObserver(nil)
+			if prevClose != nil {
+				prevClose()
+			}
+		}
+	}
 	s.goBG(s.conditions.loop)
 	return s, nil
 }

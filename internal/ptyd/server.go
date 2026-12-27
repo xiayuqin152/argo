@@ -46,24 +46,27 @@ var killGrace = 3 * time.Second
 type Server struct {
 	mu        sync.Mutex
 	attachMu  sync.Mutex
-	terms     map[string]*terminal
-	creating  map[string]chan struct{} // in-flight creates; lookup(id) waits per-ID until registration & manifest flush finish
-	subs      map[chan Event]net.Conn
-	conns     map[net.Conn]struct{}
-	listener  net.Listener
-	closed    bool
-	closeOnce sync.Once
-	closeDone chan struct{}
-	wg        sync.WaitGroup
+	terms      map[string]*terminal
+	creating   map[string]chan struct{} // in-flight creates; lookup(id) waits per-ID until registration & manifest flush finish
+	subs       map[chan Event]net.Conn
+	conns      map[net.Conn]struct{}
+	unaryConns map[net.Conn]struct{}
+	listener   net.Listener
+	closed     bool
+	detaching  bool
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	wg         sync.WaitGroup
 	uid                 int
 	lockFile            *os.File
 	socket              string
 	socketInfo          os.FileInfo
 	socketWatchInterval time.Duration
-	baseEnv   []string
-	loginArgv []string
-	backend   ptyBackend
-	persist   *persister // the on-disk terminal list (manifest.go); nil until Listen
+	baseEnv             []string
+	loginArgv           []string
+	backend             ptyBackend
+	persist             *persister // the on-disk terminal list (manifest.go); nil until Listen
+	verifiedDaemonPeer  func(peer peercred.Process, allowSupervisor bool) bool
 	// searchGate, when set by a test, runs before each terminal of a search
 	// is scanned (with the terminal's workspace), standing in for a slow buffer.
 	searchGate func(ctx context.Context, ws string)
@@ -96,11 +99,12 @@ func NewServer() *Server {
 	}
 	hcb := newHCBackend("")
 	s := &Server{
-		terms:     map[string]*terminal{},
-		creating:  map[string]chan struct{}{},
-		subs:      map[chan Event]net.Conn{},
-		conns:     map[net.Conn]struct{}{},
-		uid:       os.Getuid(),
+		terms:      map[string]*terminal{},
+		creating:   map[string]chan struct{}{},
+		subs:       map[chan Event]net.Conn{},
+		conns:      map[net.Conn]struct{}{},
+		unaryConns: map[net.Conn]struct{}{},
+		uid:        os.Getuid(),
 		baseEnv:   append(kept, "TERM_PROGRAM="+hostenv.Program),
 		loginArgv: []string{LoginShell(), "-l"},
 		backend:   hcb,
@@ -144,24 +148,21 @@ func isInheritedPtydScope(unit string) bool {
 	return matched
 }
 
-// IgnoreInheritedTermScopeOfPID records pid's argo-term-*/loom-term-* systemd
-// user scope as an inherited outer scope of this ptyd daemon. Used when ptyd
-// moves into a dedicated non-terminal daemon scope while its verified `argo serve`
-// parent still sits inside a pre-upgrade inherited terminal scope.
-func IgnoreInheritedTermScopeOfPID(pid int) {
-	if pid <= 0 {
-		return
-	}
-	unit, _, err := userscope.Members(pid)
-	if err != nil || !userscope.IsTerminalScopeUnit(unit) {
-		return
-	}
-	peerScopeMembersMu.Lock()
-	if extraInheritedPtydScopes == nil {
-		extraInheritedPtydScopes = map[string]bool{}
-	}
-	extraInheritedPtydScopes[unit] = true
-	peerScopeMembersMu.Unlock()
+// SetVerifiedDaemonPeer registers a per-peer kernel-verified daemon predicate
+// (matching flock-verified loomd.pid / supervisor.pid + kernel start token) so
+// pre-upgrade serve/_supervise daemons sitting inside an inherited argo-term-*
+// scope remain admitted without whitelisting the entire scope unit for other PIDs.
+func (s *Server) SetVerifiedDaemonPeer(fn func(peer peercred.Process, allowSupervisor bool) bool) {
+	s.mu.Lock()
+	s.verifiedDaemonPeer = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) isVerifiedDaemonPeer(peer peercred.Process, allowSupervisor bool) bool {
+	s.mu.Lock()
+	fn := s.verifiedDaemonPeer
+	s.mu.Unlock()
+	return fn != nil && fn(peer, allowSupervisor)
 }
 
 // IgnoreOuterScopeUnitForTest ignores an explicit inherited test-runner
@@ -266,13 +267,26 @@ func (s *Server) Listen(socket string) error {
 		}
 		// A child forked while this descriptor was open shares the lock
 		// until it execs (O_CLOEXEC closes it then), so flock can fail for
-		// a moment after the previous daemon closed its own descriptor. A
-		// live daemon always has its socket in place; while the socket is
-		// absent, wait for that inherited description instead of leaving
-		// the restart convinced that another daemon is serving.
-		if _, statErr := os.Lstat(socket); statErr == nil || !time.Now().Before(deadline) {
+		// a moment after the previous daemon closed its own descriptor.
+		// Likewise, a closing daemon with SetUnlinkOnClose(false) closes its
+		// listener (yielding ECONNREFUSED) milliseconds before unlinking the
+		// socket and releasing flock. Only treat an existing socket as a live
+		// peer if a quick connect does not fail with ECONNREFUSED/ENOENT.
+		if !time.Now().Before(deadline) {
 			lock.Close()
 			return ErrRunning
+		}
+		if _, statErr := os.Lstat(socket); statErr == nil {
+			probeConn, dialErr := net.DialTimeout("unix", socket, 40*time.Millisecond)
+			if dialErr == nil {
+				probeConn.Close()
+				lock.Close()
+				return ErrRunning
+			}
+			if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, os.ErrNotExist) && !errors.Is(dialErr, syscall.ENOENT) {
+				lock.Close()
+				return ErrRunning
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -281,30 +295,8 @@ func (s *Server) Listen(socket string) error {
 		lock.Close()
 		return err
 	}
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		lock.Close()
-		return err
-	}
-	if ul, ok := ln.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	sockInfo, err := os.Lstat(socket)
-	if err != nil {
-		ln.Close()
-		lock.Close()
-		return err
-	}
-	if err := os.Chmod(socket, 0600); err != nil {
-		ln.Close()
-		if cur, statErr := os.Lstat(socket); statErr == nil && os.SameFile(cur, sockInfo) {
-			_ = os.Remove(socket)
-		}
-		lock.Close()
-		return err
-	}
 	s.mu.Lock()
-	s.listener, s.lockFile, s.socket, s.socketInfo = ln, lock, socket, sockInfo
+	s.lockFile, s.socket = lock, socket
 	if s.backend != nil {
 		s.backend.BindServer(s)
 	}
@@ -312,7 +304,56 @@ func (s *Server) Listen(socket string) error {
 		hcb.setInstanceID(instanceIDForSocket(socket))
 	}
 	s.mu.Unlock()
+	// Populate readopted terminals BEFORE publishing the listening socket so no
+	// client can observe a transient empty list or stall in the accept backlog.
 	s.startPersist(socket)
+
+	abortListen := func() {
+		s.stopPersist()
+		s.mu.Lock()
+		terms := make([]*terminal, 0, len(s.terms))
+		for _, t := range s.terms {
+			terms = append(terms, t)
+		}
+		s.terms = map[string]*terminal{}
+		backend := s.backend
+		s.lockFile, s.socket, s.socketInfo = nil, "", nil
+		s.mu.Unlock()
+		for _, t := range terms {
+			t.detaching.Store(true)
+			t.close()
+		}
+		if backend != nil {
+			backend.CloseDetach()
+		}
+		lock.Close()
+	}
+
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		abortListen()
+		return err
+	}
+	sockInfo, err := os.Lstat(socket)
+	if err != nil {
+		ln.Close()
+		abortListen()
+		return err
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	if err := os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		if cur, statErr := os.Lstat(socket); statErr == nil && os.SameFile(cur, sockInfo) {
+			_ = os.Remove(socket)
+		}
+		abortListen()
+		return err
+	}
+	s.mu.Lock()
+	s.listener, s.socketInfo = ln, sockInfo
+	s.mu.Unlock()
 	return nil
 }
 
@@ -355,7 +396,7 @@ func (s *Server) watchIdleUnlinkedSocket(stop <-chan struct{}) {
 				s.mu.Unlock()
 				return
 			}
-			if len(s.terms) > 0 || len(s.creating) > 0 || len(s.conns) > 0 {
+			if len(s.terms) > 0 || len(s.creating) > 0 || len(s.conns) > 0 || s.persist.unclaimedCount() > 0 {
 				s.mu.Unlock()
 				continue
 			}
@@ -364,7 +405,7 @@ func (s *Server) watchIdleUnlinkedSocket(stop <-chan struct{}) {
 			s.closeDone = done
 			s.mu.Unlock()
 			log.Printf("ptyd: socket %s unlinked or replaced while idle; exiting", socket)
-			s.Close()
+			s.CloseDetach()
 			close(done)
 			return
 		}
@@ -420,6 +461,7 @@ func (s *Server) Serve() error {
 			defer func() {
 				s.mu.Lock()
 				delete(s.conns, conn)
+				delete(s.unaryConns, conn)
 				s.mu.Unlock()
 				s.wg.Done()
 			}()
@@ -484,16 +526,25 @@ func (s *Server) CloseDetach() {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.detaching = true
 		ln := s.listener
 		backend := s.backend
 		s.mu.Unlock()
 		if ln != nil {
 			ln.Close()
 		}
+		// Close streaming and idle connections immediately while giving active
+		// unary mutations (e.g. create / release-agent-safe) a short drain window
+		// to flush their JSON reply before force-disconnecting stragglers.
+		s.disconnectNonUnaryClients()
+		for deadline := time.Now().Add(500 * time.Millisecond); s.hasUnaryConns() && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+		}
 		s.disconnectClients()
 		s.wg.Wait()
 		s.stopPersist()
 		s.mu.Lock()
+		s.detaching = false
 		allTerms := make([]*terminal, 0, len(s.terms))
 		liveTerms := make([]*terminal, 0, len(s.terms))
 		for _, t := range s.terms {
@@ -518,6 +569,44 @@ func (s *Server) CloseDetach() {
 			s.lockFile.Close()
 		}
 	})
+}
+
+func (s *Server) markUnaryConn(conn net.Conn, active bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unaryConns == nil {
+		s.unaryConns = map[net.Conn]struct{}{}
+	}
+	if active {
+		if s.closed {
+			return false
+		}
+		s.unaryConns[conn] = struct{}{}
+		return true
+	}
+	delete(s.unaryConns, conn)
+	return true
+}
+
+func (s *Server) hasUnaryConns() bool {
+	s.mu.Lock()
+	n := len(s.unaryConns)
+	s.mu.Unlock()
+	return n > 0
+}
+
+func (s *Server) disconnectNonUnaryClients() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		if _, unary := s.unaryConns[conn]; !unary {
+			conns = append(conns, conn)
+		}
+	}
+	s.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 // disconnectClients interrupts handshakes, control requests and subscriptions.
@@ -702,12 +791,13 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 			}
 		}
 	}
+	verifiedDaemon := !isOwnWrapper && len(matchedRuns) == 0 && s.isVerifiedDaemonPeer(peer, true)
 	unmatchedTermScope := ""
 	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
 		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 			return peerRestriction{}, fmt.Errorf("任务 scope %s 内的进程不能直接连接 ptyd 操作终端", unit)
 		}
-		if strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-") {
+		if !verifiedDaemon && (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) {
 			matchedLive := false
 			for _, lt := range terms {
 				if !userscope.IsTerminalUnit(unit, lt.id) {
@@ -740,7 +830,7 @@ func (s *Server) peerGate(peer peercred.Process) (peerRestriction, error) {
 	// PID (ptydtest runs ptyd inside the server test process, where tests bind
 	// os.Getpid() to mock runs while still using ptyd for test setup/cleanup).
 	// In production ptyd is always a standalone daemon, so peer.PID != os.Getpid().
-	if peer.PID != os.Getpid() {
+	if peer.PID != os.Getpid() && !verifiedDaemon {
 		// For a live terminal's own `argo _agent` wrapper, ptyd already verified
 		// its exact (PID, Start, run) binding above. Its runtime.json is
 		// legitimately absent during startup (await-viewer/viewer-started) and
@@ -932,18 +1022,21 @@ func (s *Server) checkDetachShutdownPeer(peer peercred.Process) error {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errors.New("后台任务不能执行 detach-shutdown")
 	}
+	verifiedServe := s.isVerifiedDaemonPeer(peer, false)
 	if unit, memberPIDs, err := callPeerScopeMembers(peer.PID); err == nil && unit != "" && !isInheritedPtydScope(unit) {
 		if strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
 			return errors.New("任务 scope 内的进程不能执行 detach-shutdown")
 		}
-		if (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && !s.isScopePlainLiveUserTerminal(unit, memberPIDs) {
+		if !verifiedServe && (strings.HasPrefix(unit, "argo-term-") || strings.HasPrefix(unit, "loom-term-")) && !s.isScopePlainLiveUserTerminal(unit, memberPIDs) {
 			return errors.New("Agent 或非存活终端 scope 内的进程不能执行 detach-shutdown")
 		}
 	}
-	if peerRun, err := providers.AgentRunFromPeerReadOnly(peer.PID); err != nil {
-		return err
-	} else if peerRun != "" {
-		return errors.New("受管 Agent 不能执行 detach-shutdown")
+	if !verifiedServe {
+		if peerRun, err := providers.AgentRunFromPeerReadOnly(peer.PID); err != nil {
+			return err
+		} else if peerRun != "" {
+			return errors.New("受管 Agent 不能执行 detach-shutdown")
+		}
 	}
 	if s.isPeerInLiveAgentTerminal(peer.PID) {
 		return errors.New("Agent 或非存活终端进程树内的进程不能执行 detach-shutdown")
@@ -977,7 +1070,15 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		WriteJSON(conn, errResponse(err))
 		return
 	}
-	if err := WriteJSON(conn, Response{OK: true, Version: Version, PID: os.Getpid(), AwaitViewer: true, DocEvents: true, KeyboardGuard: true}); err != nil {
+	if err := WriteJSON(conn, Response{
+		OK:             true,
+		Version:        Version,
+		PID:            os.Getpid(),
+		AwaitViewer:    true,
+		DocEvents:      true,
+		KeyboardGuard:  true,
+		DetachShutdown: s.supportsDetachShutdown(),
+	}); err != nil {
 		return
 	}
 	var next []byte // a byte the search watcher read ahead
@@ -1033,6 +1134,13 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 			return
 		}
 		var resp Response
+		unary := req.Op == "release-agent" || req.Op == "release-agent-safe" ||
+			req.Op == "attach-agent" || req.Op == "detach-agent" ||
+			req.Op == "viewer-started" || req.Op == "create" || req.Op == "create-await-viewer"
+		if unary && !s.markUnaryConn(conn, true) {
+			_ = WriteJSON(conn, errResponse(ErrUnavailable))
+			return
+		}
 		switch {
 		case req.Op == "release-agent", req.Op == "release-agent-safe":
 			resp = s.releaseAgent(req, peer)
@@ -1057,13 +1165,43 @@ func (s *Server) handle(conn net.Conn, peer peercred.Process) {
 		default:
 			resp = s.request(req)
 		}
-		if err := WriteJSON(conn, resp); err != nil {
+		err := WriteJSON(conn, resp)
+		if unary {
+			s.markUnaryConn(conn, false)
+		}
+		if err != nil {
 			return
 		}
 	}
 }
 
+func (s *Server) supportsDetachShutdown() bool {
+	s.mu.Lock()
+	_, ok := s.backend.(*hcBackend)
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *Server) unclaimedIDs() map[string]bool {
+	s.mu.Lock()
+	p := s.persist
+	s.mu.Unlock()
+	return p.unclaimedIDSet()
+}
+
+var fallbackStreamEpochSeq atomic.Uint64
+
+func newStreamEpoch() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	seq := fallbackStreamEpochSeq.Add(1)
+	return fmt.Sprintf("%x-%x-%x", os.Getpid(), time.Now().UnixNano(), seq)
+}
+
 func (s *Server) lookup(id string) (*terminal, error) {
+	retriedUnclaimed := false
 	for {
 		s.mu.Lock()
 		t := s.terms[id]
@@ -1082,7 +1220,17 @@ func (s *Server) lookup(id string) (*terminal, error) {
 		}
 		backend := s.backend
 		closed := s.closed
+		p := s.persist
 		s.mu.Unlock()
+		if !closed && p.isUnclaimed(id) {
+			if !retriedUnclaimed {
+				retriedUnclaimed = true
+				if hcb, ok := backend.(*hcBackend); ok && hcb.tryRetryUnclaimed(s, p) {
+					continue
+				}
+			}
+			return nil, ErrUnavailable
+		}
 		if closed || backend == nil || !strings.HasPrefix(id, externalTermIDPrefix) {
 			return nil, errors.New("terminal not found")
 		}
@@ -1152,8 +1300,12 @@ func (s *Server) request(req Request) Response {
 		s.mu.Lock()
 		backend := s.backend
 		closed := s.closed
+		p := s.persist
 		s.mu.Unlock()
 		if !closed && backend != nil {
+			if hcb, ok := backend.(*hcBackend); ok && p.unclaimedCount() > 0 {
+				hcb.tryRetryUnclaimed(s, p)
+			}
 			backend.SyncExternal(s, "")
 		}
 		// info() takes the terminal's lock and looks at the process; the
@@ -1165,7 +1317,9 @@ func (s *Server) request(req Request) Response {
 				terms = append(terms, t)
 			}
 		}
+		p = s.persist
 		s.mu.Unlock()
+		unclaimed := p.unclaimedCount()
 		sortTerminals(terms)
 		list := make([]Info, len(terms))
 		if len(terms) == 1 {
@@ -1195,7 +1349,7 @@ func (s *Server) request(req Request) Response {
 		}
 		// Close freezes the live manifest before hanging up children. A list
 		// racing that shutdown must not expose those hangups as CLI failures.
-		return s.observationResponse(Response{OK: true, Terminals: list})
+		return s.observationResponse(Response{OK: true, Terminals: list, Unclaimed: unclaimed})
 	case "get":
 		t, err := s.lookup(req.ID)
 		if err != nil {
@@ -1471,10 +1625,11 @@ func (s *Server) create(spec CreateSpec) (*terminal, error) {
 			Cols: cols, Rows: rows, Alive: true, Created: time.Now().UTC(), PID: pid, Agent: spec.Agent, EndedAgent: spec.EndedAgent,
 			Title: title, Context: spec.Context, Creator: spec.Creator,
 		},
-		wsName:     strings.TrimSpace(spec.WSName),
-		shellEnv:   append([]string(nil), spec.ShellEnv...),
-		shellStart: procid.Start(pid),
-		autoTitle:  auto,
+		wsName:      strings.TrimSpace(spec.WSName),
+		shellEnv:    append([]string(nil), spec.ShellEnv...),
+		shellStart:  procid.Start(pid),
+		streamEpoch: newStreamEpoch(),
+		autoTitle:   auto,
 		pinned:     title != "",
 		sess:       sess,
 		loginShell: isLoginShell,
@@ -1915,13 +2070,18 @@ func (s *Server) attachAgent(req Request, peer peercred.Process) Response {
 	if peerTask.HasCaller || peerTask.CapLevel != "" {
 		return errResponse(errors.New("后台任务不能执行原位托管"))
 	}
+	verifiedServe := s.isVerifiedDaemonPeer(peer, false)
 	if unit, _, err := callPeerScopeMembers(peer.PID); err == nil && isManagedScopeUnit(unit) && !isInheritedPtydScope(unit) {
-		return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
+		if !verifiedServe || strings.HasPrefix(unit, "argo-runner-") || strings.HasPrefix(unit, "loom-runner-") {
+			return errResponse(errors.New("终端或任务 scope 内的进程不能执行原位托管"))
+		}
 	}
-	if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {
-		return errResponse(err)
-	} else if peerRun != "" {
-		return errResponse(errors.New("受管 Agent 不能执行原位托管"))
+	if !verifiedServe {
+		if peerRun, err := providers.AgentRunFromPeer(peer.PID); err != nil {
+			return errResponse(err)
+		} else if peerRun != "" {
+			return errResponse(errors.New("受管 Agent 不能执行原位托管"))
+		}
 	}
 	if s.isPeerInLiveTerminal(peer.PID) {
 		return errResponse(errors.New("终端进程树内的进程不能执行原位托管"))
@@ -2472,6 +2632,8 @@ type terminal struct {
 	readerWaiting       bool       // readLoop waits for flow-controlled clients
 	readerNotify        chan struct{}
 	mayStop             atomic.Bool
+	streamEpoch         string
+	readopted           bool
 	replay              *ring
 	outputTimes         outputTimes
 	vt                  *vt
@@ -2841,6 +3003,7 @@ func (t *terminal) infoLocked() Info {
 	info.Command = append([]string(nil), t.meta.Command...)
 	info.OutputAt, info.InputAt, info.TitleAt = t.outputAt, t.inputAt, t.titleAt
 	info.NotifyAt, info.BellAt, info.LastCommand = t.notifyAt, t.bellAt, t.lastCommand
+	info.StartupTrustActive = t.trust != nil && !t.trust.done.Load()
 	if t.meta.ExitCode != nil {
 		code := *t.meta.ExitCode
 		info.ExitCode = &code

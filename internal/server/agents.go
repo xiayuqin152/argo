@@ -83,7 +83,8 @@ type agentRun struct {
 	// workingAt keeps, per ptyd pid, whether a working turn was seen. A
 	// restart notification reads the old pid's entry; a reader that observed
 	// the run through the new pid must not erase what the old daemon showed.
-	workingAt map[int]bool
+	workingAt      map[int]bool
+	termsAt        map[int]map[string]bool
 	// A restore can beat the poll to a daemon restart. Only the restart
 	// check may consult the previous launch, never a live terminal probe.
 	priorWorkingAt map[int]bool
@@ -183,8 +184,10 @@ type ptyObservation struct {
 }
 
 type ptyRunObservation struct {
-	ws      string
-	working bool
+	ws        string
+	working   bool
+	launch    string
+	terminals map[string]bool
 }
 
 type agentHub struct {
@@ -222,7 +225,9 @@ type agentHub struct {
 	// Order of card observations, independent of revision hashes.
 	eventOrder atomic.Uint64
 	// Terminal listings for the poll, initial snapshots and resyncs.
-	list func(context.Context) ([]ptyd.Info, int, error)
+	list           func(context.Context) ([]ptyd.Info, int, error)
+	defaultListPtr uintptr
+	listUnclaimed  func(context.Context) ([]ptyd.Info, int, int, error)
 	// closed: Server.Close began; no poll starts after it.
 	closed bool
 	// wake asks the poll for an immediate pass: a whole-transcript read just
@@ -239,9 +244,11 @@ type agentHub struct {
 func newAgentHub(s *Server) *agentHub {
 	teams := providers.NewSharedTeams(func() time.Duration { return time.Duration(s.loadEvery.Load()) })
 	h := &agentHub{s: s, runs: map[string]*agentRun{}, follow: map[string]bool{}, subs: map[*agentSub]struct{}{}, wake: make(chan struct{}, 1), searches: newSearchLedger(), teams: teams}
-	h.list = func(ctx context.Context) ([]ptyd.Info, int, error) {
+	defaultList := func(ctx context.Context) ([]ptyd.Info, int, error) {
 		return s.PTY.ListWithPIDContext(ctx)
 	}
+	h.list = defaultList
+	h.defaultListPtr = reflect.ValueOf(defaultList).Pointer()
 	h.filesGen.Store(1)
 	return h
 }
@@ -408,8 +415,35 @@ type runLock struct {
 	users int // holders and waiters; the lock is dropped at 0
 }
 
+func (h *agentHub) listWithUnclaimed(ctx context.Context) ([]ptyd.Info, int, int, error) {
+	if h.listUnclaimed != nil {
+		return h.listUnclaimed(ctx)
+	}
+	if h.list != nil && h.defaultListPtr != 0 && reflect.ValueOf(h.list).Pointer() == h.defaultListPtr && h.s != nil && h.s.PTY != nil {
+		return h.s.PTY.ListWithPIDAndUnclaimedContext(ctx)
+	}
+	list, pid, err := h.list(ctx)
+	return list, pid, 0, err
+}
+
+func (e *agentRun) recordTermAtLocked(pid int, termID string) {
+	if pid <= 0 || termID == "" {
+		return
+	}
+	if e.termsAt == nil {
+		e.termsAt = map[int]map[string]bool{}
+	}
+	set := e.termsAt[pid]
+	if set == nil {
+		set = map[string]bool{}
+		e.termsAt[pid] = set
+	}
+	set[termID] = true
+}
+
 func (e *agentRun) clearLaunchProbesLocked() {
 	e.observations = nil
+	e.termsAt = nil
 	e.ptyOrder = 0
 	e.dialog = dialogCheck{}
 	e.position = dialogCache{}
@@ -1753,6 +1787,9 @@ retry:
 			} else if !known || ob.pid != pid || ob.working != working || e.workingAt[pid] != working {
 				e.observations[terminal] = ptyObservation{pid: pid, working: working}
 				e.workingAt[pid] = working
+				e.recordTermAtLocked(pid, terminal)
+			} else {
+				e.recordTermAtLocked(pid, terminal)
 			}
 		} else if !known || ((ob.working || e.workingAt[ob.pid]) && !wantWorking) {
 			if h.s != nil && h.s.PTY != nil {
@@ -1762,6 +1799,7 @@ retry:
 			ob.working = wantWorking
 			e.observations[terminal] = ob
 			e.workingAt[ob.pid] = ob.working
+			e.recordTermAtLocked(ob.pid, terminal)
 		}
 	}
 	if h.s.PhoneWaits != nil {
@@ -1807,6 +1845,7 @@ retry:
 			if !e.closed.Load() && e.ptyOrder == order && matchesAgentTerminal(gotInfo, e.manifest) {
 				e.observations[terminal] = ptyObservation{pid: gotPID, working: working}
 				e.workingAt[gotPID] = working
+				e.recordTermAtLocked(gotPID, terminal)
 			}
 			e.mu.Unlock()
 		}
@@ -2391,7 +2430,10 @@ func (s *Server) agentTerminals() (map[string]ptyd.Info, error) {
 }
 
 func (s *Server) agentTerminalsContext(ctx context.Context) (map[string]ptyd.Info, error) {
-	list, err := s.PTY.ListContext(ctx)
+	list, _, unclaimed, err := s.PTY.ListWithPIDAndUnclaimedContext(ctx)
+	if err == nil && unclaimed > 0 {
+		err = ptyd.ErrUnavailable
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2442,7 +2484,10 @@ func (s *Server) agentCardTerminals() (map[string]ptyd.Info, error) {
 }
 
 func (s *Server) agentCardTerminalsWithPID(ctx context.Context) (map[string]ptyd.Info, int, error) {
-	list, pid, err := s.agents.list(ctx)
+	list, pid, unclaimed, err := s.agents.listWithUnclaimed(ctx)
+	if err == nil && unclaimed > 0 {
+		err = ptyd.ErrUnavailable
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2715,15 +2760,70 @@ func (h *agentHub) observedAtPTYContext(ctx context.Context, pid int) map[string
 			return nil
 		}
 		working, ok := e.workingAt[pid]
+		fromCurrent := ok
 		if !ok {
 			working, ok = e.priorWorkingAt[pid]
 		}
 		if ok {
-			out[e.manifest.ID] = ptyRunObservation{ws: e.manifest.WorkspaceID, working: working}
+			obs := ptyRunObservation{ws: e.manifest.WorkspaceID, working: working}
+			if fromCurrent {
+				obs.launch = e.manifest.LaunchID
+				for tID := range e.termsAt[pid] {
+					if obs.terminals == nil {
+						obs.terminals = map[string]bool{}
+					}
+					obs.terminals[tID] = true
+				}
+				for tID, ob := range e.observations {
+					if ob.pid == pid {
+						if obs.terminals == nil {
+							obs.terminals = map[string]bool{}
+						}
+						obs.terminals[tID] = true
+					}
+				}
+			}
+			out[e.manifest.ID] = obs
 		}
 		e.mu.Unlock()
 	}
 	return out
+}
+
+func (h *agentHub) migrateWorkingAtPTYContext(ctx context.Context, oldPID, newPID int, survived map[string]bool) {
+	if oldPID <= 0 || newPID <= 0 || oldPID == newPID || len(survived) == 0 {
+		return
+	}
+	h.mu.Lock()
+	entries := make([]*agentRun, 0, len(survived))
+	for run := range survived {
+		if e := h.runs[run]; e != nil && !e.closed.Load() {
+			entries = append(entries, e)
+		}
+	}
+	h.mu.Unlock()
+	for _, e := range entries {
+		if e.mu.LockContext(ctx) != nil {
+			return
+		}
+		if working, ok := e.workingAt[oldPID]; ok {
+			if _, exists := e.workingAt[newPID]; !exists {
+				e.workingAt[newPID] = working
+			}
+			delete(e.workingAt, oldPID)
+		}
+		for tID := range e.termsAt[oldPID] {
+			e.recordTermAtLocked(newPID, tID)
+		}
+		delete(e.termsAt, oldPID)
+		for termID, ob := range e.observations {
+			if ob.pid == oldPID {
+				ob.pid = newPID
+				e.observations[termID] = ob
+			}
+		}
+		e.mu.Unlock()
+	}
 }
 
 // WithManifest runs fn, a rewrite of the run's manifest outside the hub (the

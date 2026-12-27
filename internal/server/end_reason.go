@@ -123,6 +123,9 @@ func (r *endRecorder) observePTYD(pid int, alive map[string]string, now time.Tim
 	r.scannedAt = pid
 	if prevPID != 0 && pid != prevPID {
 		for run, launch := range prevAlive {
+			if alive[run] == launch {
+				continue // readopted live across lossless ptyd restart
+			}
 			r.addLocked(run, launch, model.EndPTYDRestart, now)
 		}
 	}
@@ -131,7 +134,7 @@ func (r *endRecorder) observePTYD(pid int, alive map[string]string, now time.Tim
 		// At serve's start and after a new ptyd claimed what the previous one
 		// left open: those runs ended with it, whatever serve saw. Wrappers
 		// running under another ptyd are lost.
-		r.scanRestorable(now)
+		r.scanRestorable(alive, now)
 		lost := r.markLost(pid, alive, now)
 		r.mu.Lock()
 		r.lost, r.scanDone = lost, pid
@@ -208,7 +211,7 @@ func (r *endRecorder) settle(run string) bool {
 	return true
 }
 
-func (r *endRecorder) scanRestorable(now time.Time) {
+func (r *endRecorder) scanRestorable(alive map[string]string, now time.Time) {
 	if r.s.PTY == nil || r.s.PTY.Socket == "" {
 		return
 	}
@@ -225,6 +228,9 @@ func (r *endRecorder) scanRestorable(now time.Time) {
 		}
 		m, err := store.Manifest(meta.Run)
 		if err != nil || m.LaunchID == "" {
+			continue
+		}
+		if (meta.Launch != "" && meta.Launch != m.LaunchID) || alive[meta.Run] == m.LaunchID {
 			continue
 		}
 		r.addLocked(meta.Run, m.LaunchID, model.EndPTYDRestart, now)

@@ -540,9 +540,12 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 // errors rather than reporting a false zero.
 func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	list, pid, err := s.PTY.ListWithPIDContext(ctx)
+	list, pid, unclaimed, err := s.PTY.ListWithPIDAndUnclaimedContext(ctx)
 	if ctx.Err() != nil {
 		return
+	}
+	if err == nil && unclaimed > 0 {
+		err = ptyd.ErrUnavailable
 	}
 	if err != nil {
 		fail(w, err)
@@ -553,9 +556,11 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	for _, info := range list {
 		alive[info.ID] = info.Alive
 	}
-	s.remotes.keep(alive)
-	s.terminalObservations.keep(alive)
-	s.keepSubmitLocks(alive)
+	if unclaimed == 0 {
+		s.remotes.keep(alive)
+		s.terminalObservations.keep(alive)
+		s.keepSubmitLocks(alive)
+	}
 	var upstream *usagestats.UpstreamBurst
 	if s.UpstreamAttention != nil {
 		upstream = s.UpstreamAttention()

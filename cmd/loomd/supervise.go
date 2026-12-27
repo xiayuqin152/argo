@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"loom/internal/auth"
 	"loom/internal/binname"
@@ -151,8 +152,9 @@ func superviseCommand(args []string) error {
 		Log:             log,
 		LogOptions:      loomdLog,
 		Health:          supervisorHealth(v.serveOptions, token),
-		PTYDPingContext: pty.PingContext,
-		Preflight:       handoverPreflight,
+		PTYDPingContext:    pty.PingContext,
+		PTYDConsumeHandoff: func(oldPID int) bool { return ptyd.ConsumeLosslessHandoff(socket, oldPID, time.Minute) },
+		Preflight:          handoverPreflight,
 		BeforeRollback:  rollbackPutBack,
 		Report:          supervise.Report,
 		Notify:          supervise.Notify,

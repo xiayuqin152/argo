@@ -18,16 +18,21 @@ export function aboutRows(components) {
     let state = '仍在旧版本' + (c.deleted ? '（二进制已被删除）' : '');
     let action = null;
     const gaveUp = Boolean(c.gaveUp);
-    if (c.restart === 'idle') {
+    const restartMode = c.restart === 'hot' || c.restart === 'idle' ? c.restart : '';
+    if (restartMode) {
       if (gaveUp) {
         action = 'restart';
         state = formatFailure(c.error);
       } else {
         action = c.pending ? 'cancel' : 'restart';
-        if (c.pending) state = c.error ? formatFailure(c.error) : c.waiting ? `等空闲后重启：${c.waiting}` : '即将重启';
+        if (c.pending) {
+          if (c.error) state = formatFailure(c.error);
+          else if (c.waiting) state = `${restartMode === 'hot' ? '等待就绪后重启' : '等空闲后重启'}：${c.waiting}`;
+          else state = restartMode === 'hot' ? '正在无损重启' : '即将重启';
+        }
       }
     }
-    return { name: c.name, title: name, build: c.build || '未知', state, why: c.why || '', stale: true, action, gaveUp };
+    return { name: c.name, title: name, build: c.build || '未知', state, why: c.why || '', stale: true, action, gaveUp, restartMode, waiting: Boolean(c.waiting), hasError: Boolean(c.error) };
   });
 }
 

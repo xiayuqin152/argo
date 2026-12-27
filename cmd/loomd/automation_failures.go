@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"loom/internal/agent/model"
 	"loom/internal/automation"
@@ -69,20 +70,66 @@ type commandFailures struct{ f *features }
 
 func (commandFailures) Kind() automation.FailureKind { return automation.Command }
 func (c commandFailures) SubscribeFailures(ctx context.Context) (<-chan automation.Failure, error) {
-	events, err := c.f.srv.Load().PTY.Subscribe(ctx)
+	srv := c.f.srv.Load()
+	if srv == nil || srv.PTY == nil {
+		return nil, errors.New("ptyd client unavailable")
+	}
+	events, err := srv.PTY.Subscribe(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make(chan automation.Failure)
 	go func() {
 		defer close(out)
+		cur := events
 		for {
+			if cur == nil {
+				if s := c.f.srv.Load(); s != nil && s.PTY != nil {
+					s.PTY.WaitHandoff(ctx, 5*time.Second)
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				wait := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					wait.Stop()
+					return
+				case <-wait.C:
+				}
+				for {
+					s := c.f.srv.Load()
+					if s == nil || s.PTY == nil {
+						return
+					}
+					s.PTY.WaitHandoff(ctx, 5*time.Second)
+					if ctx.Err() != nil {
+						return
+					}
+					nextCh, serr := s.PTY.SubscribeNoSpawn(ctx)
+					if serr == nil {
+						cur = nextCh
+						break
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					retry := time.NewTimer(time.Second)
+					select {
+					case <-ctx.Done():
+						retry.Stop()
+						return
+					case <-retry.C:
+					}
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case ev, ok := <-events:
+			case ev, ok := <-cur:
 				if !ok {
-					return
+					cur = nil
+					continue
 				}
 				if ev.Type != "command_failed" {
 					continue

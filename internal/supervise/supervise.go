@@ -186,6 +186,10 @@ type Options struct {
 	// PTYDPingContext is the cancellable form of PTYDPing; when set, watchPTYD
 	// uses it instead of PTYDPing so shutdown cancels any in-flight ping.
 	PTYDPingContext func(ctx context.Context) (int, error)
+	// PTYDConsumeHandoff reports whether oldPID exited via an intentional
+	// lossless detach-shutdown so watchPTYD logs the handoff without firing a
+	// false crash alert claiming terminals ended.
+	PTYDConsumeHandoff func(oldPID int) bool
 	// Preflight admits the binary of an upgrade handover (D68) with the
 	// confirmation code serve recorded; an error keeps the current binary.
 	Preflight func(exe, confirm string) error
@@ -1323,7 +1327,11 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 				}
 			} else {
 				if last > 0 {
-					s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
+					if s.o.PTYDConsumeHandoff != nil && s.o.PTYDConsumeHandoff(last) {
+						s.logf("ptyd（pid %d）已完成无损热交接退出，现有终端保持运行", last)
+					} else {
+						s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，远程上的终端随之结束", last), PID: last})
+					}
 				}
 				last = 0
 				lastStart = ""
@@ -1336,7 +1344,11 @@ func (s *supervisor) watchPTYD(ctx context.Context) {
 			start := startOf(pid)
 			replaced := last > 0 && (pid != last || (lastStart != "" && start != "" && start != lastStart))
 			if replaced {
-				s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
+				if s.o.PTYDConsumeHandoff != nil && s.o.PTYDConsumeHandoff(last) {
+					s.logf("ptyd（pid %d -> %d）已完成无损热重启，现有终端保持运行", last, pid)
+				} else {
+					s.record(Event{Kind: KindPTYDExit, Message: fmt.Sprintf("ptyd（pid %d）已退出，现在运行的是新的 ptyd %d；之前的终端已结束", last, pid), PID: last})
+				}
 			} else if unresponsive {
 				s.logf("ptyd（pid %d）已恢复响应健康检查", pid)
 			}

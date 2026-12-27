@@ -97,6 +97,17 @@ func resolveSocket(resolveOwned func(string) (string, error)) (string, bool, err
 		return short, true, nil
 	}
 	if sock := strings.TrimSpace(os.Getenv(hcSocketEnv)); sock != "" {
+		clean := filepath.Clean(sock)
+		if filepath.IsAbs(sock) && len(clean) > paths.SocketPathLimit() {
+			if alias, err := paths.ResolveSocketPathWithHeadroom(clean, HolderSocketHeadroom(clean)); err == nil {
+				if aliasErr := paths.ValidateSocketAlias(filepath.Dir(alias), filepath.Dir(clean)); aliasErr == nil {
+					return alias, false, nil
+				} else if !errors.Is(aliasErr, os.ErrNotExist) {
+					return "", false, fmt.Errorf("resolve %s: %w", hcSocketEnv, aliasErr)
+				}
+			}
+			return "", false, fmt.Errorf("%s exceeds Unix socket path limit (%d bytes): %s", hcSocketEnv, paths.SocketPathLimit(), sock)
+		}
 		return sock, false, nil
 	}
 	home, err := os.UserHomeDir()

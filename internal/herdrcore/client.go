@@ -403,6 +403,11 @@ type Client struct {
 	startMu sync.Mutex
 }
 
+// HasCustomDial reports whether c uses an injected test dial function.
+func (c *Client) HasCustomDial() bool {
+	return c != nil && c.dialFn != nil
+}
+
 // NewClient constructs a Client from opts, resolving the socket via ResolveSocket()
 // when opts.Socket is empty.
 func NewClient(opts ClientOptions) (*Client, error) {
@@ -690,6 +695,34 @@ func (c *Client) EnsureServer(ctx context.Context) error {
 	return c.spawnServer(ctx, c.Bin)
 }
 
+// StartLockPath returns the per-directory start/hot-restart lock file path for sock.
+func StartLockPath(sock string) string {
+	if sock == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(sock), ".argo-hc-start.lock")
+}
+
+// StartLockHeld reports whether EnsureServer or HotRestart currently holds an
+// exclusive flock on StartLockPath(sock). Never creates directories or files.
+func StartLockHeld(sock string) bool {
+	lockPath := StartLockPath(sock)
+	if lockPath == "" {
+		return false
+	}
+	f, err := os.Open(lockPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	err = flockRetry(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return false
+	}
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+}
+
 func (c *Client) lockSocketStart() (func(), error) {
 	if c.Socket == "" {
 		return nil, ErrNoSocket
@@ -700,7 +733,7 @@ func (c *Client) lockSocketStart() (func(), error) {
 		// if parent isn't writable yet, let herdr-core handle its own lock.
 		return func() {}, nil
 	}
-	lockPath := filepath.Join(dir, ".argo-hc-start.lock")
+	lockPath := StartLockPath(c.Socket)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return func() {}, nil

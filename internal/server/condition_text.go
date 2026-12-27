@@ -30,9 +30,10 @@ func conditionContent(it terminalWake) [32]byte {
 // Every target shares one bounded replay per pass, even with several waits.
 type conditionReplay struct {
 	replay
-	end  int64
-	more bool
-	open bool
+	epoch string
+	end   int64
+	more  bool
+	open  bool
 }
 
 func (s *Server) readConditionReplay(id string, since int64, limit int) (conditionReplay, error) {
@@ -60,6 +61,10 @@ func (s *Server) readConditionReplay(id string, since int64, limit int) (conditi
 					return r, errors.New("终端服务未提供输出界限")
 				}
 				started = true
+				r.epoch = ev.StreamEpoch
+				if r.epoch == "" {
+					r.epoch = "legacy"
+				}
 				r.from, r.end, prefix, r.open = ev.Offset, *ev.End, ev.Prefix, info.Alive
 				end = min(r.end, r.from+int64(limit))
 				r.more = end < r.end
@@ -87,16 +92,23 @@ func (s *Server) readConditionReplay(id string, since int64, limit int) (conditi
 }
 
 func (s *Server) startConditionText(c *wakeCondition, now time.Time) error {
-	mark, err := s.readConditionReplay(c.Terminal, -1, 0)
-	if err != nil {
-		return err
+	var mark, r conditionReplay
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		mark, err = s.readConditionReplay(c.Terminal, -1, 0)
+		if err != nil {
+			return err
+		}
+		from := max(mark.from, mark.end-readMaxBytes)
+		r, err = s.readConditionReplay(c.Terminal, from, readMaxBytes)
+		if err != nil {
+			return err
+		}
+		if r.epoch == mark.epoch {
+			break
+		}
 	}
-	from := max(mark.from, mark.end-readMaxBytes)
-	r, err := s.readConditionReplay(c.Terminal, from, readMaxBytes)
-	if err != nil {
-		return err
-	}
-	if r.from > mark.end || r.from+int64(len(r.raw)) < mark.end {
+	if r.epoch != mark.epoch || r.from > mark.end || r.from+int64(len(r.raw)) < mark.end {
 		return errConditionGap
 	}
 	reg := newReplay(r.from, r.raw[:mark.end-r.from], true)
@@ -105,7 +117,7 @@ func (s *Server) startConditionText(c *wakeCondition, now time.Time) error {
 	if conditionTextOverflow(reg.raw) {
 		return invalid("当前终端行或密钥块超过安全缓冲，请在输出换行后登记")
 	}
-	c.Since, c.Offset, c.PendingEnd, c.PendingAt = mark.end, reg.mark, mark.end, now.UTC()
+	c.Since, c.Offset, c.PendingEnd, c.PendingAt, c.StreamEpoch = mark.end, reg.mark, mark.end, now.UTC(), mark.epoch
 	return nil
 }
 
@@ -147,6 +159,9 @@ func compileConditionPattern(pattern string) (*regexp.Regexp, error) {
 }
 
 func scanConditionText(c *wakeCondition, r conditionReplay, now time.Time) string {
+	if c.StreamEpoch != "" && r.epoch != "" && r.epoch != c.StreamEpoch {
+		return "gap"
+	}
 	if r.from > c.Offset || r.end < c.Offset {
 		return "gap"
 	}
