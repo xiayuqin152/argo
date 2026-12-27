@@ -371,7 +371,12 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	runs, err := newestRunsBySession()
+	var runs map[string]model.Manifest
+	if q.Get("refresh") == "1" {
+		runs, err = newestRunsBySession()
+	} else {
+		runs, err = newestRunsBySessionCached()
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -472,10 +477,15 @@ func (s *Server) listSessionVault(w http.ResponseWriter, r *http.Request) {
 	decorate := s.vaultPageDecorator(profiles, runs, &homes)
 	writePage := func(page []vaultRow, total int, truncated bool) {
 		decorate(page)
-		writeJSON(w, http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"sessions": page, "total": total, "offset": offset, "nextOffset": nextOffset(total, offset, limit),
 			"scan": status, "truncated": truncated, "projects": projects, "workspaces": workspaces,
-		})
+		}
+		if truncated || r.Context().Err() != nil {
+			writeJSON(w, http.StatusOK, payload)
+			return
+		}
+		writeConditionalJSON(w, r, payload)
 	}
 	if body {
 		key := vaultBodyKey{
@@ -721,12 +731,8 @@ recentPrompt:
 	if holderErr != nil {
 		reason = providers.SessionBusyMessage(holderErr)
 	}
-	indexed, _ := s.sessions.Snapshot()
-	for _, other := range indexed {
-		if other.Engine == sess.Engine && other.ID == sess.ID && sessions.SessionSource(other) != sessions.SessionSource(sess) {
-			deletable, reason = false, "会话 ID 有多个物理来源，只允许删除唯一来源的会话"
-			break
-		}
+	if s.sessions.HasDuplicateSessionSource(sess.Engine, sess.ID, sessions.SessionSource(sess)) {
+		deletable, reason = false, "会话 ID 有多个物理来源，只允许删除唯一来源的会话"
 	}
 	command, pErr := s.nativeResumeCommand(sess, r.URL.Query().Get("profile"))
 	writeJSON(w, http.StatusOK, vaultDetails{vaultRow: row, FirstPromptTruncated: firstTruncated, RecentPromptTruncated: recentTruncated, LatestTurns: turns, LogPath: sess.Transcript, LogBytes: page.Size, Terminal: terminal.ID, TerminalWS: terminal.WS, Deletable: deletable, DeleteBlockedReason: reason, ResumeCommand: command, ResumeError: errorString(pErr), PreviewTruncated: previewTruncated})
@@ -802,7 +808,7 @@ func (s *Server) vaultRowForSession(sess sessions.Session) (vaultRow, error) {
 	if err != nil {
 		return vaultRow{}, err
 	}
-	runs, err := newestRunsBySession()
+	runs, err := newestRunsBySessionCached()
 	if err != nil {
 		return vaultRow{}, err
 	}

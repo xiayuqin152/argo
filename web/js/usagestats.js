@@ -92,7 +92,7 @@ const usagePoller = createVisiblePoller({
     if (read !== activeRead || read.my !== seq || !hostFocused(read.hostID)) return null;
     // A range switched while this read was in flight (or a closed-panel 1-day
     // read landed after the panel opened): read the chosen range now.
-    if (panel && data?.days !== days) { forceNext = true; return 0; }
+    if (panel && data?.days !== days) return 0;
     summary = data;
     if (read.includeUpstream) {
       upstream = health;
@@ -101,7 +101,7 @@ const usagePoller = createVisiblePoller({
     error = '';
     emitUsage();
     panel?.render();
-    if (data?.scanning) { forceNext = true; return 1200; }
+    if (data?.scanning) return 1200;
     return null;
   },
   onError: (e) => {
@@ -846,7 +846,7 @@ bus.on('conn', (state) => { if (state === 'ok' && error) load(true); });
 bus.on('host', () => {
   seq++; summary = null; upstream = null; upstreamError = null; error = ''; activeRead = null; claiming = null; removing = null; pricingEdit = null;
   emitUsage(); panel?.render();
-  load(true);
+  load();
 });
 
 // The status bar refreshes on its own timeline; the panel also refreshes when

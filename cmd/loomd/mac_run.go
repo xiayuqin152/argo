@@ -44,7 +44,7 @@ func macRunMain(ctx context.Context, args []string) error {
 		return stdout.write(ctx, c.Data)
 	})
 	if err != nil {
-		return err
+		return enrichMacRunError(f.Arg(0), err)
 	}
 	var result struct {
 		ExitCode *int   `json:"exitCode"`
@@ -60,6 +60,22 @@ func macRunMain(ctx context.Context, args []string) error {
 		return &control.Error{Msg: fmt.Sprintf("Mac 工具退出码 %d", *result.ExitCode), Code: *result.ExitCode}
 	}
 	return nil
+}
+
+const macRunSplitArgsHint = "（提示：mac run 按参数数组直接执行，不经过 shell；请把命令与参数拆开传，例如：argo mac run -- sh -c '...'）"
+
+func enrichMacRunError(tool string, err error) error {
+	if err == nil || strings.HasPrefix(tool, "/") || !strings.ContainsAny(tool, " \t\r\n") {
+		return err
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "不经过 shell") {
+		return err
+	}
+	if !strings.Contains(msg, "请使用 Mac 工具名称") && !strings.Contains(msg, "找不到可执行的 Mac 工具") && !strings.Contains(msg, "不在 Mac 允许列表中") {
+		return err
+	}
+	return appendControlErrorHint(err, macRunSplitArgsHint)
 }
 
 // The stream context is canceled even on success. Give a slow reader time to

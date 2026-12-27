@@ -12,12 +12,35 @@ import (
 	"loom/internal/agent/store"
 )
 
+const maxTelemetrySeenKeys = 4096
+
 type telemetryLog struct {
-	file    jsonlFile
-	usage   model.TelemetryUsage
-	byModel model.UsageByModel
-	seen    map[string]bool // requests already counted
-	skipped map[string]bool // sessions whose requests arrived before evidence of ownership
+	file      jsonlFile
+	usage     model.TelemetryUsage
+	byModel   model.UsageByModel
+	seen      map[string]bool // recent requests already counted (bounded ring)
+	seenOrder []string
+	seenPos   int
+	skipped   map[string]bool // sessions whose requests arrived before evidence of ownership
+}
+
+func (t *telemetryLog) markSeen(key string) bool {
+	if t.seen == nil {
+		t.seen = make(map[string]bool, 64)
+	}
+	if t.seen[key] {
+		return false
+	}
+	if len(t.seenOrder) < maxTelemetrySeenKeys {
+		t.seenOrder = append(t.seenOrder, key)
+	} else {
+		evicted := t.seenOrder[t.seenPos]
+		delete(t.seen, evicted)
+		t.seenOrder[t.seenPos] = key
+		t.seenPos = (t.seenPos + 1) % maxTelemetrySeenKeys
+	}
+	t.seen[key] = true
+	return true
 }
 
 // telemetryKey identifies one request attempt: an exporter that retries a
@@ -96,9 +119,6 @@ func (st *runState) loadTelemetry(m model.Manifest, s *model.Snapshot) bool {
 		}
 		return true
 	}
-	if t.seen == nil {
-		t.seen = map[string]bool{}
-	}
 	t.file.path = path
 	err = t.file.readRecords(nil, func(b []byte) error {
 		var request model.RequestUsage
@@ -112,8 +132,7 @@ func (st *runState) loadTelemetry(m model.Manifest, s *model.Snapshot) bool {
 			t.skipped[request.Session] = true
 			return nil
 		}
-		if key := telemetryKey(request); !t.seen[key] {
-			t.seen[key] = true
+		if t.markSeen(telemetryKey(request)) {
 			t.usage.Observe(request)
 			t.byModel.Add(model.ModelTokens{Model: request.Model, Input: request.InputTokens, Output: request.OutputTokens,
 				CacheRead: request.CacheReadTokens, CacheWrite: request.CacheCreationTokens})

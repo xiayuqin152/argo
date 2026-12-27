@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -599,12 +601,73 @@ func (d claudeSettingsData) allModelIDs() []string {
 	return out
 }
 
+type claudeSettingsCacheEntry struct {
+	stamp string
+	data  claudeSettingsData
+	ok    bool
+}
+
+var claudeSettingsDataCache = struct {
+	mu      sync.Mutex
+	entries map[string]claudeSettingsCacheEntry
+}{}
+
+func cloneClaudeSettingsData(d claudeSettingsData) claudeSettingsData {
+	out := d
+	if d.AvailableModels != nil {
+		out.AvailableModels = slices.Clone(d.AvailableModels)
+	}
+	if d.PickerOptions != nil {
+		out.PickerOptions = slices.Clone(d.PickerOptions)
+	}
+	if d.EnvModels != nil {
+		out.EnvModels = slices.Clone(d.EnvModels)
+	}
+	if d.Labels != nil {
+		out.Labels = maps.Clone(d.Labels)
+	}
+	if d.EnforceAvailableModels != nil {
+		v := *d.EnforceAvailableModels
+		out.EnforceAvailableModels = &v
+	}
+	if d.ReplaceBuiltInOptions != nil {
+		v := *d.ReplaceBuiltInOptions
+		out.ReplaceBuiltInOptions = &v
+	}
+	return out
+}
+
 func readClaudeModelSettings(path string) (claudeSettingsData, bool) {
-	b, ok := readBoundedLocalFile(path, maxModelDiscoveryBytes)
-	if !ok {
+	info, statErr := os.Stat(path)
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() > maxModelDiscoveryBytes {
 		return claudeSettingsData{}, false
 	}
-	return parseClaudeModelSettings(b)
+	stamp := taskFileStamp(info)
+	claudeSettingsDataCache.mu.Lock()
+	if cached, hit := claudeSettingsDataCache.entries[path]; hit && cached.stamp == stamp {
+		claudeSettingsDataCache.mu.Unlock()
+		return cloneClaudeSettingsData(cached.data), cached.ok
+	}
+	claudeSettingsDataCache.mu.Unlock()
+
+	b, ok := readBoundedLocalFile(path, maxModelDiscoveryBytes)
+	var parsed claudeSettingsData
+	if ok {
+		parsed, ok = parseClaudeModelSettings(b)
+	}
+	if after, aerr := os.Stat(path); aerr == nil && after.Mode().IsRegular() && taskFileStamp(after) == stamp && StampTranscript(after).Stable() {
+		claudeSettingsDataCache.mu.Lock()
+		if claudeSettingsDataCache.entries == nil || len(claudeSettingsDataCache.entries) >= maxDefaultModelCacheEntries {
+			claudeSettingsDataCache.entries = make(map[string]claudeSettingsCacheEntry)
+		}
+		claudeSettingsDataCache.entries[path] = claudeSettingsCacheEntry{
+			stamp: stamp,
+			data:  cloneClaudeSettingsData(parsed),
+			ok:    ok,
+		}
+		claudeSettingsDataCache.mu.Unlock()
+	}
+	return parsed, ok
 }
 
 func parseClaudeModelSettings(b []byte) (claudeSettingsData, bool) {
@@ -689,6 +752,17 @@ func parseClaudeModelSettings(b []byte) (claudeSettingsData, bool) {
 	return res, true
 }
 
+type wrapperClaudeSettingsCacheEntry struct {
+	stamp     string
+	direct    []string
+	templates []string
+}
+
+var wrapperClaudeSettingsCache = struct {
+	mu      sync.Mutex
+	entries map[string]wrapperClaudeSettingsCacheEntry
+}{}
+
 // wrapperStaticClaudeSettings statically extracts local .json settings file
 // paths passed to Claude's --settings flag (directly or via a template JSON
 // variable used to generate the runtime --settings file) from a shell wrapper
@@ -696,12 +770,37 @@ func parseClaudeModelSettings(b []byte) (claudeSettingsData, bool) {
 // template fallback paths separately, never executes commands, and never reads
 // non-script binaries.
 func wrapperStaticClaudeSettings(path, cwd, home string) (direct, templates []string) {
-	var hdr [shebangHeaderMax]byte
-	shebang, body, isScript, keep := readScriptCandidate(path, -1, &hdr, shellOrNodeShebang)
-	if !isScript || !keep || nodeShebang(shebang) {
+	info, statErr := os.Stat(path)
+	if statErr != nil || !info.Mode().IsRegular() {
 		return nil, nil
 	}
-	return wrapperStaticClaudeSettingsBytes(path, body, cwd, home)
+	stamp := taskFileStamp(info)
+	key := path + "\x00" + cwd + "\x00" + home
+	wrapperClaudeSettingsCache.mu.Lock()
+	if cached, hit := wrapperClaudeSettingsCache.entries[key]; hit && cached.stamp == stamp {
+		wrapperClaudeSettingsCache.mu.Unlock()
+		return slices.Clone(cached.direct), slices.Clone(cached.templates)
+	}
+	wrapperClaudeSettingsCache.mu.Unlock()
+
+	var hdr [shebangHeaderMax]byte
+	shebang, body, isScript, keep := readScriptCandidate(path, info.Size(), &hdr, shellOrNodeShebang)
+	if isScript && keep && !nodeShebang(shebang) {
+		direct, templates = wrapperStaticClaudeSettingsBytes(path, body, cwd, home)
+	}
+	if after, aerr := os.Stat(path); aerr == nil && after.Mode().IsRegular() && taskFileStamp(after) == stamp && StampTranscript(after).Stable() {
+		wrapperClaudeSettingsCache.mu.Lock()
+		if wrapperClaudeSettingsCache.entries == nil || len(wrapperClaudeSettingsCache.entries) >= maxDefaultModelCacheEntries {
+			wrapperClaudeSettingsCache.entries = make(map[string]wrapperClaudeSettingsCacheEntry)
+		}
+		wrapperClaudeSettingsCache.entries[key] = wrapperClaudeSettingsCacheEntry{
+			stamp:     stamp,
+			direct:    slices.Clone(direct),
+			templates: slices.Clone(templates),
+		}
+		wrapperClaudeSettingsCache.mu.Unlock()
+	}
+	return direct, templates
 }
 
 // wrapperStaticClaudeSettingsBytes is wrapperStaticClaudeSettings on script

@@ -354,8 +354,12 @@ func taskCommand(args []string) error {
 	switch args[0] {
 	case "cancel":
 		return suggestSubcommandAliasError("task", args[0], "stop", "task stop <id>")
-	case "continue":
+	case "continue", "resume", "retry":
 		return suggestSubcommandAliasError("task", args[0], "send", "task send <id> -t <追加指令>")
+	case "show", "get", "info":
+		return suggestSubcommandAliasError("task", args[0], "status", "task status <id>")
+	case "logs", "log", "tail":
+		return suggestSubcommandAliasError("task", args[0], "read", "task read <id>")
 	}
 	return suggestSubcommandError("task", args[0], nativeSubcommandNames("task"))
 }
@@ -1106,8 +1110,9 @@ func taskRead(args []string) error {
 	lines := 60
 	f.IntVar(&lines, "n", 60, "print the last n lines (0 for all)")
 	f.IntVar(&lines, "tail", 60, "alias of -n: print the last n lines")
+	f.IntVar(&lines, "lines", 60, "alias of -n: print the last n lines")
 	follow := f.Bool("f", false, "keep printing until the task ends")
-	report := f.Bool("report", false, "read the declared report in full (worker claim, not review acceptance)")
+	report := f.Bool("report", false, "read the optional declared report_file in full (for structured report use status --json)")
 	ids, err := addTaskRefs(f).ids(f, args, false)
 	if err != nil {
 		return err
@@ -1116,12 +1121,12 @@ func taskRead(args []string) error {
 	if *report {
 		var incompatible bool
 		f.Visit(func(option *flag.Flag) {
-			if option.Name == "n" || option.Name == "tail" || option.Name == "f" {
+			if option.Name == "n" || option.Name == "tail" || option.Name == "lines" || option.Name == "f" {
 				incompatible = true
 			}
 		})
 		if incompatible {
-			return usageError(errors.New("--report cannot be combined with -n/--tail or -f"))
+			return usageError(errors.New("--report cannot be combined with -n/--tail/--lines or -f"))
 		}
 		text, err := readTaskReport(id)
 		if err != nil {

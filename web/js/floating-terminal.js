@@ -184,6 +184,7 @@ export class FloatingTerminal {
     this.state.collapsed = false;
     this.activity = false;
     this.paint();
+    if (this.pane?._updateDirty) { this.pane._updateDirty = false; this.pane.update?.(); }
     if (wasHidden) this.pane?.chat?.onReveal?.();
     this.pane?.ensureOpen();
     this.pane?.focus();

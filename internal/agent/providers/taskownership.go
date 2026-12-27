@@ -637,18 +637,25 @@ func checkTaskSessionBusy(ctx context.Context, engine, home, session string, rea
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	list := ListTasks
-	if readOnly {
-		list = ListTasksReadOnly
-	}
-	tasks, err := list()
+	var candidates []TaskMeta
+	err := forEachTaskRecordStrict(readOnly, func(t TaskMeta) error {
+		if t.Ended() || t.Engine != engine || (t.SessionID != "" && t.SessionID != session) || !mayShareHome(home, t.NativeHome) {
+			return nil
+		}
+		candidates = append(candidates, TaskMeta{
+			ID:         t.ID,
+			Engine:     t.Engine,
+			SessionID:  t.SessionID,
+			NativeHome: t.NativeHome,
+			Status:     t.Status,
+			Finished:   taskCloneTimePtr(t.Finished),
+		})
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	for _, t := range tasks {
-		if t.Ended() || t.Engine != engine || (t.SessionID != "" && t.SessionID != session) || !mayShareHome(home, t.NativeHome) {
-			continue
-		}
+	for _, t := range candidates {
 		if !readOnly && t.Status != TaskQueued {
 			fresh, err := RefreshTask(t.ID)
 			if err != nil {
@@ -778,17 +785,17 @@ func ArgoSessions() ([]ArgoSession, error) {
 			out = append(out, ArgoSession{Engine: m.Profile.Engine, ID: b.SessionID, Active: active, Home: home, CWD: m.CWD, Transcript: b.Transcript, UnknownHome: unknownHome})
 		}
 	}
-	tasks, err := ListTasks()
-	if err != nil {
-		return nil, err
-	}
-	for _, t := range tasks {
+	err = forEachTaskRecordStrict(false, func(t TaskMeta) error {
 		if t.SessionID != "" {
 			home := taskInjectedHome(t)
 			p := model.Profile{Command: t.CLI, Engine: t.Engine, Alias: t.ProfileAlias != nil && *t.ProfileAlias}
 			unknownHome := home == "" && (t.NativeHome != "" || (t.CLI != "" && !IsNativeCommand(p)))
 			out = append(out, ArgoSession{Engine: t.Engine, ID: t.SessionID, Active: TaskWorking(t), Home: home, CWD: t.Workdir, UnknownHome: unknownHome})
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

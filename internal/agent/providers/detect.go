@@ -290,12 +290,27 @@ type cliCacheEntry struct {
 // Version 3 reused probe results across different login paths and homes.
 const cliCacheVersion = 4
 
-type cliCache struct {
-	Version    int                      `json:"version"`
+const maxRecentCLIStamps = 7
+
+type cliCacheSlot struct {
 	ProbeStamp string                   `json:"probe_stamp"`
 	Entries    map[string]cliCacheEntry `json:"entries"`
 	AliasStamp string                   `json:"alias_stamp,omitempty"`
 	Aliases    []CLI                    `json:"aliases,omitempty"`
+}
+
+type cliCache struct {
+	Version      int                      `json:"version"`
+	ProbeStamp   string                   `json:"probe_stamp"`
+	Entries      map[string]cliCacheEntry `json:"entries"`
+	AliasStamp   string                   `json:"alias_stamp,omitempty"`
+	Aliases      []CLI                    `json:"aliases,omitempty"`
+	RecentStamps []cliCacheSlot           `json:"recent_stamps,omitempty"`
+}
+
+func cliStampHomeOwner(stamp string) string {
+	owner, _, _ := strings.Cut(stamp, "|PATH=")
+	return owner
 }
 
 func cliCachePath() (string, error) {
@@ -320,11 +335,29 @@ func cliProbeStamp(dirs []string) string {
 func readCLICacheFile(path string, dirs []string) cliCache {
 	var c cliCache
 	stamp := cliProbeStamp(dirs)
-	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion && c.ProbeStamp == stamp {
-		if c.Entries == nil {
-			c.Entries = map[string]cliCacheEntry{}
+	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && c.Version == cliCacheVersion {
+		if c.ProbeStamp == stamp {
+			if c.Entries == nil {
+				c.Entries = map[string]cliCacheEntry{}
+			}
+			return c
 		}
-		return c
+		for _, slot := range c.RecentStamps {
+			if slot.ProbeStamp == stamp {
+				entries := slot.Entries
+				if entries == nil {
+					entries = map[string]cliCacheEntry{}
+				}
+				return cliCache{
+					Version:      cliCacheVersion,
+					ProbeStamp:   stamp,
+					Entries:      entries,
+					AliasStamp:   slot.AliasStamp,
+					Aliases:      slot.Aliases,
+					RecentStamps: c.RecentStamps,
+				}
+			}
+		}
 	}
 	return cliCache{Version: cliCacheVersion, ProbeStamp: stamp, Entries: map[string]cliCacheEntry{}}
 }
@@ -337,6 +370,37 @@ func writeCLICacheFile(path string, c cliCache) error {
 	if c.Entries == nil {
 		c.Entries = map[string]cliCacheEntry{}
 	}
+	owner := cliStampHomeOwner(c.ProbeStamp)
+	var kept []cliCacheSlot
+	addSlot := func(s cliCacheSlot) {
+		if s.ProbeStamp == "" || s.ProbeStamp == c.ProbeStamp || cliStampHomeOwner(s.ProbeStamp) != owner {
+			return
+		}
+		for _, existing := range kept {
+			if existing.ProbeStamp == s.ProbeStamp {
+				return
+			}
+		}
+		if len(kept) < maxRecentCLIStamps {
+			kept = append(kept, s)
+		}
+	}
+	var prev cliCache
+	if b, rerr := os.ReadFile(path); rerr == nil && json.Unmarshal(b, &prev) == nil && prev.Version == cliCacheVersion {
+		addSlot(cliCacheSlot{
+			ProbeStamp: prev.ProbeStamp,
+			Entries:    prev.Entries,
+			AliasStamp: prev.AliasStamp,
+			Aliases:    prev.Aliases,
+		})
+		for _, slot := range prev.RecentStamps {
+			addSlot(slot)
+		}
+	}
+	for _, slot := range c.RecentStamps {
+		addSlot(slot)
+	}
+	c.RecentStamps = kept
 	b, err := json.MarshalIndent(c, "", " ")
 	if err != nil {
 		return err

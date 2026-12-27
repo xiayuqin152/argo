@@ -49,14 +49,14 @@ public struct MacCapToolRule: Codable, Equatable, Sendable {
             if tool.hasPrefix("/") {
                 candidates = [tool]
             } else {
-                guard !tool.contains("/") else { throw MacCapError.usage("请使用 Mac 工具名称或绝对路径") }
+                guard !tool.contains("/") else { throw MacCapError.usage(withSplitHint(tool, "请使用 Mac 工具名称或绝对路径")) }
                 let directories = searchPath.split(separator: ":").map(String.init)
                     + ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
                 candidates = directories.filter { $0.hasPrefix("/") && !$0.contains("\0") }
                     .map { ($0 as NSString).appendingPathComponent(tool) }
             }
             guard let path = candidates.lazy.map({ URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }).first(where: isExecutable) else {
-                throw MacCapError(.notFound, "找不到可执行的 Mac 工具：\(tool)")
+                throw MacCapError(.notFound, withSplitHint(tool, "找不到可执行的 Mac 工具：\(tool)"))
             }
             return path
         }
@@ -70,10 +70,19 @@ public struct MacCapToolRule: Codable, Equatable, Sendable {
         }
         let paths = Set(matches.map { URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path })
         guard paths.count == 1, let path = paths.first else {
-            throw MacCapError(.denied, paths.isEmpty ? "工具或参数不在 Mac 允许列表中，请在 Mac 能力设置中添加" : "工具名对应多个路径，请使用绝对路径")
+            throw MacCapError(.denied, paths.isEmpty ? withSplitHint(tool, "工具或参数不在 Mac 允许列表中，请在 Mac 能力设置中添加") : "工具名对应多个路径，请使用绝对路径")
         }
         guard isExecutable(path) else { throw MacCapError(.notFound, "Mac 工具不可执行：\(path)") }
         return path
+    }
+
+    private static let splitArgsHint = "（提示：mac run 按参数数组直接执行，不经过 shell；请把命令与参数拆开传，例如：argo mac run -- sh -c '...'）"
+
+    private static func withSplitHint(_ tool: String, _ message: String) -> String {
+        guard !tool.hasPrefix("/"), tool.rangeOfCharacter(from: .whitespacesAndNewlines) != nil else {
+            return message
+        }
+        return message + splitArgsHint
     }
 
     private static func isExecutable(_ path: String) -> Bool {

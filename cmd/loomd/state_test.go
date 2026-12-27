@@ -470,7 +470,16 @@ func TestRollbackBackupSkipsUserFilesAndSnapshots(t *testing.T) {
 	}
 	d := privateDirs(t)
 	got := strings.Join(rollbackSkipDirs(), ",")
-	if got != filepath.Join(d.State, "uploads")+","+filepath.Join(d.State, "browser", "downloads")+","+d.BackupRoot() {
-		t.Fatalf("skipped %s", got)
+	want := strings.Join([]string{
+		filepath.Join(d.State, "uploads"),
+		filepath.Join(d.State, "browser", "downloads"),
+		d.BackupRoot(),
+		filepath.Join(d.State, "app-updates"),
+		filepath.Join(d.State, "hostmetrics"),
+		filepath.Join(d.State, "deleted-workspaces"),
+		filepath.Join(d.Config, "gateway", "tailcat"),
+	}, ",")
+	if got != want {
+		t.Fatalf("skipped %s\nwant %s", got, want)
 	}
 }

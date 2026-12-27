@@ -17,6 +17,40 @@ const crashedNotice = "注意：这个标签的网页进程崩溃过，Argo 已�
 
 var effectBoolFields = [...]string{"checked", "expanded", "pressed", "invalid", "disabled"}
 
+// FormatCLI separates machine-captured stdout data from advisory notices for
+// CLI commands (`open` and `use`), so `TAB=$(argo browser open ... | awk '{print $1}')`
+// receives strictly `<id>\t<url>\n` on stdout while reuse/tab-limit/crash
+// notices remain visible on stderr. Format() itself stays unchanged for MCP.
+func FormatCLI(op string, out map[string]any) (stdout, stderr string) {
+	if op != "open" && op != "use" {
+		return Format(op, out), ""
+	}
+	t, _ := out["tab"].(map[string]any)
+	id, _ := t["id"].(string)
+	u, _ := t["url"].(string)
+	stdout = fmt.Sprintf("%s\t%s\n", id, u)
+	var errBuf strings.Builder
+	if out["crashed"] == true {
+		errBuf.WriteString(crashedNotice)
+	}
+	errBuf.WriteString(openUseNotice(out))
+	return stdout, errBuf.String()
+}
+
+func openUseNotice(out map[string]any) string {
+	var b strings.Builder
+	switch {
+	case out["reason"] == reasonTabLimit:
+		fmt.Fprintf(&b, "没有新开页面：你的标签已达上限（%v 个），改在最久没用的标签里打开；要并排比较请先 close 不用的标签（上限在设置 › 浏览器里调）\n", out["limit"])
+	case out["reused"] == true:
+		b.WriteString("已有同一页面：复用并切到前台，没有重新加载（要刷新用 reload，要另开一份用 open --new）\n")
+	}
+	if nav, _ := out["navigation"].(map[string]any); nav != nil && nav["state"] != "loaded" {
+		fmt.Fprintf(&b, "%s\n", navigationLine(nav))
+	}
+	return b.String()
+}
+
 // Format renders one command result the way `loomd browser` prints it; the
 // MCP tools return the same text, so an Agent sees one compact form.
 func Format(op string, out map[string]any) string {
@@ -109,14 +143,8 @@ func Format(op string, out map[string]any) string {
 		id, _ := t["id"].(string)
 		u, _ := t["url"].(string)
 		line("%s\t%s", id, u)
-		switch {
-		case out["reason"] == reasonTabLimit:
-			line("没有新开页面：你的标签已达上限（%v 个），改在最久没用的标签里打开；要并排比较请先 close 不用的标签（上限在设置 › 浏览器里调）", out["limit"])
-		case out["reused"] == true:
-			line("已有同一页面：复用并切到前台，没有重新加载（要刷新用 reload，要另开一份用 open --new）")
-		}
-		if nav, _ := out["navigation"].(map[string]any); nav != nil && nav["state"] != "loaded" {
-			line("%s", navigationLine(nav))
+		if note := openUseNotice(out); note != "" {
+			b.WriteString(note)
 		}
 	case "snapshot":
 		text := strings.TrimRight(str("snapshot"), "\n")

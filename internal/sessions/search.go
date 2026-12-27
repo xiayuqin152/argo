@@ -70,6 +70,11 @@ type SearchOptions struct {
 	// IdentitiesOnly returns every matching identity without snippets or a
 	// result-count cap, for a server-side cleanup snapshot.
 	IdentitiesOnly bool
+	// EarlyStop enables progressive newest-first ripgrep batching and stops
+	// launching further batches once Limit newest sessions are fully decided
+	// (used by GET /api/sessions/search; disabled for Vault exact-total pages).
+	// SearchResult.Truncated remains strictly reserved for context.DeadlineExceeded.
+	EarlyStop bool
 }
 
 // SearchMatch is one matching user or assistant message.
@@ -452,7 +457,15 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 		}
 		return true
 	}
-	for _, batch := range rgBatches(paths) {
+	canEarlyStop := opt.EarlyStop && opt.Candidates == nil && opt.Less == nil && !opt.IdentitiesOnly
+	var batches [][]string
+	if canEarlyStop {
+		batches = rgProgressiveBatches(paths, ix.publishedFileSize)
+	} else {
+		batches = rgBatches(paths)
+	}
+	processedFiles := 0
+	for bi, batch := range batches {
 		if ctx.Err() != nil {
 			break
 		}
@@ -468,6 +481,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 			return true
 		}
 		if batchAllDone() {
+			processedFiles += len(batch)
 			continue
 		}
 		args := append(append([]string{}, base...), batch...)
@@ -501,6 +515,7 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 				}
 				if len(existing) < len(batch) {
 					if len(existing) == 0 {
+						processedFiles += len(batch)
 						continue
 					}
 					result.Skipped -= tooLong
@@ -521,12 +536,36 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 						break
 					}
 					if !rgFailed(retryWaitErr, totalMatches) {
-						continue
+						processedFiles += len(batch)
+						goto checkBatchStop
 					}
 					waitErr, stderr = retryWaitErr, retryStderr
 				}
 			}
 			return result, &rgError{err: waitErr, stderr: strings.TrimSpace(stderr)}
+		}
+		processedFiles += len(batch)
+	checkBatchStop:
+		if canEarlyStop && bi+1 < len(batches) {
+			want := max(0, opt.Offset) + limit
+			foundCount := 0
+			var boundaryUpdated time.Time
+			for _, p := range paths[:processedFiles] {
+				t := targets[p]
+				if t != nil && len(t.matches()) > 0 {
+					foundCount++
+					if foundCount == want {
+						boundaryUpdated = t.session.Updated
+						break
+					}
+				}
+			}
+			if foundCount >= want {
+				nextPath := batches[bi+1][0]
+				if nt := targets[nextPath]; nt != nil && nt.session.Updated.Before(boundaryUpdated) {
+					break
+				}
+			}
 		}
 	}
 	if replayErr != nil && !errors.Is(replayErr, ctx.Err()) {
@@ -545,9 +584,47 @@ func (ix *Index) Search(ctx context.Context, opt SearchOptions) (SearchResult, e
 // of paths leaves ample room for the environment and the fixed arguments while
 // keeping the number of processes small. A single path is at most 4096 bytes.
 const (
-	rgBatchMaxBytes = 256 << 10
-	rgBatchMaxFiles = 512
+	rgBatchMaxBytes       = 256 << 10
+	rgBatchMaxFiles       = 512
+	rgLargeTranscriptSize = 4 << 20
 )
+
+// rgProgressiveBatches ramps batch sizes (32 -> 64 -> 128 -> 256 -> 512) and
+// isolates large (>= 4 MiB) transcripts into 1-file batches so batchAllDone()
+// terminates rg as soon as that transcript's 3 snippets are collected.
+func rgProgressiveBatches(paths []string, sizeOf func(string) int64) [][]string {
+	steps := []int{32, 64, 128, 256, rgBatchMaxFiles}
+	stepIdx := 0
+	curCap := steps[0]
+	var out [][]string
+	var cur []string
+	bytes := 0
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, cur)
+			cur, bytes = nil, 0
+			if stepIdx+1 < len(steps) {
+				stepIdx++
+				curCap = steps[stepIdx]
+			}
+		}
+	}
+	for _, p := range paths {
+		if sizeOf != nil && sizeOf(p) >= rgLargeTranscriptSize {
+			flush()
+			out = append(out, []string{p})
+			continue
+		}
+		n := len(p) + 1
+		if len(cur) > 0 && (bytes+n > rgBatchMaxBytes || len(cur) >= curCap) {
+			flush()
+		}
+		cur = append(cur, p)
+		bytes += n
+	}
+	flush()
+	return out
+}
 
 // rgBatches partitions paths so each rg invocation stays below the argv limits.
 func rgBatches(paths []string) [][]string {

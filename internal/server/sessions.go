@@ -104,36 +104,38 @@ type sessionWorker struct{ name, worktree string }
 // sessionWorkers maps native session identity to its sessionWorker. A
 // damaged task record only loses its own label (lenient read).
 func sessionWorkers() map[string]sessionWorker {
-	tasks, _ := providers.ListTasksReadOnly()
-	return sessionWorkersFrom(tasks, &canonicalHomes{})
+	refs, _ := providers.ListSessionTaskRefsReadOnly()
+	return sessionWorkersFromRefs(refs, &canonicalHomes{})
 }
 
-func sessionWorkersFrom(tasks []providers.TaskMeta, homes *canonicalHomes) map[string]sessionWorker {
+func sessionWorkersFromRefs(refs []providers.SessionTaskRef, homes *canonicalHomes) map[string]sessionWorker {
 	out := map[string]sessionWorker{}
+	type roundKey struct {
+		created time.Time
+		id      string
+	}
+	best := map[string]roundKey{}
 	defaultHomes := map[string]string{}
-	for _, t := range tasks { // newest first
-		if t.SessionID == "" {
+	for _, r := range refs {
+		if r.SessionID == "" {
 			continue
 		}
-		home := t.NativeHome
+		home := r.NativeHome
 		if home == "" {
 			var ok bool
-			if home, ok = defaultHomes[t.Engine]; !ok {
-				home = providers.NativeHome(model.Manifest{Profile: model.Profile{Engine: t.Engine}})
-				defaultHomes[t.Engine] = home
+			if home, ok = defaultHomes[r.Engine]; !ok {
+				home = providers.NativeHome(model.Manifest{Profile: model.Profile{Engine: r.Engine}})
+				defaultHomes[r.Engine] = home
 			}
 		}
 		// An unnamed task still participates in live-session matching.
-		key := homes.key(t.Engine, t.SessionID, home)
-		if t.Name == "" {
+		key := homes.key(r.Engine, r.SessionID, home)
+		if r.Name == "" {
 			continue
 		}
-		if _, seen := out[key]; !seen {
-			w := sessionWorker{name: t.Name}
-			if t.Worktree != nil {
-				w.worktree = t.Worktree.Path
-			}
-			out[key] = w
+		if prev, seen := best[key]; !seen || providers.CompareTaskRounds(r.Created, r.ID, prev.created, prev.id) > 0 {
+			best[key] = roundKey{created: r.Created, id: r.ID}
+			out[key] = sessionWorker{name: r.Name, worktree: r.WorktreePath}
 		}
 	}
 	return out
@@ -309,11 +311,11 @@ func (l *liveSessionSet) has(sess sessions.Session) bool {
 // and cached unmanaged terminal observations). It never spawns ptyd or mutates
 // persisted state.
 func (s *Server) liveSessionSet() *liveSessionSet {
-	tasks, _ := providers.ListTasksReadOnly()
-	return s.liveSessionSetWithTasks(tasks, canonicalHomes{})
+	refs, _ := providers.ListSessionTaskRefsReadOnly()
+	return s.liveSessionSetWithRefs(refs, canonicalHomes{})
 }
 
-func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta, homes canonicalHomes) *liveSessionSet {
+func (s *Server) liveSessionSetWithRefs(refs []providers.SessionTaskRef, homes canonicalHomes) *liveSessionSet {
 	set := &liveSessionSet{canon: homes}
 
 	// 1. Live CLI processes (Claude registries + /proc agent trees).
@@ -333,15 +335,15 @@ func (s *Server) liveSessionSetWithTasks(tasks []providers.TaskMeta, homes canon
 		defaultHomes[engine] = h
 		return h
 	}
-	for _, t := range tasks {
-		if t.Ended() || t.SessionID == "" || t.Engine == "" {
+	for _, r := range refs {
+		if r.Ended || r.SessionID == "" || r.Engine == "" {
 			continue
 		}
-		home := t.NativeHome
+		home := r.NativeHome
 		if home == "" {
-			home = defaultHome(t.Engine)
+			home = defaultHome(r.Engine)
 		}
-		set.add(t.Engine, t.SessionID, home)
+		set.add(r.Engine, r.SessionID, home)
 	}
 
 	// 3. Alive ptyd terminals (read-only, never spawning ptyd): managed
@@ -474,16 +476,16 @@ func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, sc
 	// no time to the listing.
 	type workersResult struct {
 		workers map[string]sessionWorker
-		tasks   []providers.TaskMeta
+		refs    []providers.SessionTaskRef
 		homes   canonicalHomes
 	}
 	runsDone := make(chan sessionRuns, 1)
 	go func() { runsDone <- readSessionRuns(includeEnd) }()
 	workersDone := make(chan workersResult, 1)
 	go func() {
-		tasks, _ := providers.ListTasksReadOnly()
-		result := workersResult{tasks: tasks}
-		result.workers = sessionWorkersFrom(tasks, &result.homes)
+		refs, _ := providers.ListSessionTaskRefsReadOnly()
+		result := workersResult{refs: refs}
+		result.workers = sessionWorkersFromRefs(refs, &result.homes)
 		workersDone <- result
 	}()
 	var list []sessions.Session
@@ -587,7 +589,7 @@ func (s *Server) sessionViewRows(ctx context.Context, ws workspace.Workspace, sc
 					suppress := false
 					if end.reason != model.EndPTYDLost {
 						if live == nil {
-							live = s.liveSessionSetWithTasks(wt.tasks, homes)
+							live = s.liveSessionSetWithRefs(wt.refs, homes)
 						}
 						suppress = live.has(sess)
 					}
@@ -754,11 +756,12 @@ func sessionHomeKey(engine, sessionID, home string) string {
 // cannot be read is left out (D68); observation does not migrate manifests or
 // publish health state. Only the store itself failing fails history and resume.
 var newestRunsCache = struct {
-	mu      sync.Mutex
-	root    string
-	modNano int64
-	at      time.Time
-	runs    map[string]model.Manifest
+	mu       sync.Mutex
+	root     string
+	modNano  int64
+	writeGen uint64
+	at       time.Time
+	runs     map[string]model.Manifest
 }{}
 
 func invalidateNewestRunsCache() {
@@ -772,9 +775,10 @@ func newestRunsBySessionCached() (map[string]model.Manifest, error) {
 	if rerr == nil {
 		if info, serr := os.Stat(root); serr == nil {
 			modNano := info.ModTime().UnixNano()
+			writeGen := store.WriteGeneration()
 			now := time.Now()
 			newestRunsCache.mu.Lock()
-			if newestRunsCache.runs != nil && newestRunsCache.root == root && newestRunsCache.modNano == modNano && now.Sub(newestRunsCache.at) < time.Second {
+			if newestRunsCache.runs != nil && newestRunsCache.root == root && newestRunsCache.modNano == modNano && newestRunsCache.writeGen == writeGen && now.Sub(newestRunsCache.at) < time.Second {
 				cached := newestRunsCache.runs
 				newestRunsCache.mu.Unlock()
 				return cached, nil
@@ -787,6 +791,7 @@ func newestRunsBySessionCached() (map[string]model.Manifest, error) {
 			newestRunsCache.mu.Lock()
 			newestRunsCache.root = root
 			newestRunsCache.modNano = modNano
+			newestRunsCache.writeGen = writeGen
 			newestRunsCache.at = time.Now()
 			newestRunsCache.runs = built
 			newestRunsCache.mu.Unlock()

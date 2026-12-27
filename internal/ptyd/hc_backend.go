@@ -72,16 +72,65 @@ func retainOwnedSocket(sock string) {
 }
 
 // Only the last backend may stop an idle core. Neither RPC holds the lock
+type hcOwnedStopper interface {
+	TerminalList(context.Context, herdrcore.ListParams) (*herdrcore.ListResult, error)
+	ServerStop(context.Context) (*herdrcore.StopResult, error)
+}
+
+type hcActiveStopper struct {
+	fc *herdrcore.FramedClient
+}
+
+func (s hcActiveStopper) TerminalList(ctx context.Context, params herdrcore.ListParams) (*herdrcore.ListResult, error) {
+	return s.fc.ActiveTerminalList(ctx, params)
+}
+
+func (s hcActiveStopper) ServerStop(ctx context.Context) (*herdrcore.StopResult, error) {
+	return s.fc.ActiveServerStop(ctx)
+}
+
+type hcFallbackStopper struct {
+	primary     hcOwnedStopper
+	fallback    hcOwnedStopper
+	useFallback bool
+}
+
+func isUnreachableHCSocketErr(err error) bool {
+	return errors.Is(err, herdrcore.ErrNoSocket) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENOTSOCK)
+}
+
+func (s *hcFallbackStopper) TerminalList(ctx context.Context, params herdrcore.ListParams) (*herdrcore.ListResult, error) {
+	if !s.useFallback {
+		res, err := s.primary.TerminalList(ctx, params)
+		if err == nil || !isUnreachableHCSocketErr(err) {
+			return res, err
+		}
+		s.useFallback = true
+	}
+	return s.fallback.TerminalList(ctx, params)
+}
+
+func (s *hcFallbackStopper) ServerStop(ctx context.Context) (*herdrcore.StopResult, error) {
+	if !s.useFallback {
+		res, err := s.primary.ServerStop(ctx)
+		if err == nil || !isUnreachableHCSocketErr(err) {
+			return res, err
+		}
+		s.useFallback = true
+	}
+	return s.fallback.ServerStop(ctx)
+}
+
 // across sockets. A detach releases its reference without a cleanup client.
-func releaseOwnedSocket(sock string, client *herdrcore.Client) {
+func releaseOwnedSocket(sock string, stopper hcOwnedStopper) {
 	ownedSocketRefsMu.Lock()
 	s := ownedSocketRefs[sock]
 	s.refs--
-	if s.refs == 0 && client != nil {
+	if s.refs == 0 && stopper != nil {
 		ownedSocketRefsMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		live, err := client.TerminalList(ctx, herdrcore.ListParams{})
+		live, err := stopper.TerminalList(ctx, herdrcore.ListParams{})
 		ownedSocketRefsMu.Lock()
 		if ownedSocketRefs[sock] != s {
 			ownedSocketRefsMu.Unlock()
@@ -90,7 +139,7 @@ func releaseOwnedSocket(sock string, client *herdrcore.Client) {
 		if err == nil && len(live.Terminals) == 0 {
 			s.stopping = make(chan struct{})
 			ownedSocketRefsMu.Unlock()
-			_, _ = client.ServerStop(ctx)
+			_, _ = stopper.ServerStop(ctx)
 			ownedSocketRefsMu.Lock()
 			close(s.stopping)
 			s.stopping = nil
@@ -1769,12 +1818,13 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 
 		b.stopDocWatch()
 		if fc != nil {
-			_ = fc.Close()
+			fc.DisableReconnect()
+			defer func() { _ = fc.Close() }()
 		}
 
-		var cleanClient *herdrcore.Client
+		var stopper hcOwnedStopper
 		if retained {
-			defer func() { releaseOwnedSocket(sock, cleanClient) }()
+			defer func() { releaseOwnedSocket(sock, stopper) }()
 		}
 		if newClient == nil || sock == "" {
 			return
@@ -1786,7 +1836,15 @@ func (b *hcBackend) close(newClient func(herdrcore.ClientOptions) (*herdrcore.Cl
 			AutoStart: false,
 		})
 		if err != nil {
+			if owned && fc != nil {
+				stopper = hcActiveStopper{fc: fc}
+			}
 			return
+		}
+		if owned && fc != nil {
+			stopper = &hcFallbackStopper{primary: cleanClient, fallback: hcActiveStopper{fc: fc}}
+		} else {
+			stopper = cleanClient
 		}
 
 		// Sweep any remaining argo.owned == "1" && argo.instance == instanceID terminals

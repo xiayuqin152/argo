@@ -57,17 +57,22 @@ func (s *Service) externalEntries(ctx context.Context, p workspace.Project, repo
 	if len(p.ScanRoots) == 0 && len(p.ExternalWorktrees) == 0 {
 		return nil, nil
 	}
+	return s.externalEntriesWithTaskPaths(ctx, p, repos, saved, tasksForPath(tasks))
+}
+
+func (s *Service) externalEntriesWithTaskPaths(ctx context.Context, p workspace.Project, repos []repoRef, saved map[string]bool, tasksByPath map[string][]providers.TaskMeta) ([]ExternalEntry, []string) {
+	if len(p.ScanRoots) == 0 && len(p.ExternalWorktrees) == 0 {
+		return nil, nil
+	}
 	projectCommons := map[string]bool{}
 	for _, repo := range repos {
 		if c, err := discover.Inspect(paths.Canonical(repo.Path)); err == nil && c.Common != "" {
 			projectCommons[c.Common] = true
 		}
 	}
-	taskPaths := map[string]bool{}
-	for _, t := range tasks {
-		if t.Worktree != nil && t.Worktree.Path != "" {
-			taskPaths[paths.Canonical(t.Worktree.Path)] = true
-		}
+	taskPaths := make(map[string]bool, len(tasksByPath))
+	for k := range tasksByPath {
+		taskPaths[k] = true
 	}
 	state := map[string]string{}
 	for _, ext := range p.ExternalWorktrees {

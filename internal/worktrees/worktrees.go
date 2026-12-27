@@ -447,6 +447,13 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 	}
 	projects, repos, saved := s.projectRepos(list)
 	res := ListResult{Projects: projects, Repos: []RepoInfo{}, Worktrees: []Entry{}, Rescued: []Rescued{}}
+	wantExternal := !opts.skipExtras && projectID != "" && projectID != "all" && len(list) > 0
+	if len(repos) == 0 && (!wantExternal || (len(list[0].ScanRoots) == 0 && len(list[0].ExternalWorktrees) == 0)) {
+		if wantExternal {
+			res.ScanRoots = append([]string{}, list[0].ScanRoots...)
+		}
+		return res, nil
+	}
 	var warnings []string
 
 	tasks, err := providers.ListTasks()
@@ -457,17 +464,22 @@ func (s *Service) list(ctx context.Context, projectID string, opts listOptions) 
 	}
 	tasksByPath := tasksForPath(tasks)
 	taskMatcher := providers.NewTaskWorktreeMatcher(tasks)
-	terminals, terr := s.terminals()
-	if terr != nil {
-		warnings = append(warnings, "读取运行中的终端失败："+terr.Error()+"; 不会把工作树当作空闲")
+	var terminals []Terminal
+	var terr error
+	var aliveTerms []aliveTerminal
+	if len(repos) > 0 {
+		terminals, terr = s.terminals()
+		if terr != nil {
+			warnings = append(warnings, "读取运行中的终端失败："+terr.Error()+"; 不会把工作树当作空闲")
+		}
+		aliveTerms = canonicalTerminals(terminals)
 	}
-	aliveTerms := canonicalTerminals(terminals)
 	// External worktrees exist only in one Project's scan roots: the "all"
 	// view reads no directories and offers no actions there. Judge by the
 	// requested id, not the project count — with a single Project, "all" would
 	// otherwise resolve to one list and leak its external worktrees.
-	if !opts.skipExtras && projectID != "" && projectID != "all" {
-		ext, extWarnings := s.externalEntries(ctx, list[0], repos, saved, tasks)
+	if wantExternal {
+		ext, extWarnings := s.externalEntriesWithTaskPaths(ctx, list[0], repos, saved, tasksByPath)
 		res.ScanRoots = append([]string{}, list[0].ScanRoots...)
 		res.External = ext
 		warnings = append(warnings, extWarnings...)
@@ -1418,11 +1430,20 @@ func occupantList(list []Occupant) string {
 // of reconciling (and possibly signalling) a stale task.
 func tasksForPath(tasks []providers.TaskMeta) map[string][]providers.TaskMeta {
 	out := map[string][]providers.TaskMeta{}
+	var canon map[string]string
 	for _, t := range tasks {
 		if t.Worktree == nil || t.Worktree.Path == "" {
 			continue
 		}
-		key := paths.Canonical(t.Worktree.Path)
+		raw := t.Worktree.Path
+		key, ok := canon[raw]
+		if !ok {
+			key = paths.Canonical(raw)
+			if canon == nil {
+				canon = make(map[string]string, 32)
+			}
+			canon[raw] = key
+		}
 		out[key] = append(out[key], t)
 	}
 	return out

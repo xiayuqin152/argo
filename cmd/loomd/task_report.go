@@ -46,7 +46,7 @@ func readTaskReport(id string) (string, error) {
 		return "", err
 	}
 	if task.ReportFile == "" {
-		return "", fmt.Errorf("task %s has no declared report_file", id)
+		return "", fmt.Errorf("task %s has no declared report_file; use `argo task status %s --json` for the structured report or `argo task result %s` for the final answer", id, id, id)
 	}
 	path := task.ReportFile
 	if strings.TrimSpace(path) == "" || strings.ContainsFunc(path, unicode.IsControl) ||

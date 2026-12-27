@@ -123,6 +123,7 @@ func (m *Manager) start(ctx context.Context) error {
 	m.child = child
 	m.address = r.Address
 	m.lastError = ""
+	pruneHelpers(m.dir, exe)
 	return nil
 }
 func (m *Manager) status() Status {

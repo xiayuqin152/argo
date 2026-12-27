@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"loom/internal/auth"
@@ -138,9 +139,11 @@ func superviseCommand(args []string) error {
 		return err
 	}
 	return supervise.Run(ctx, supervise.Options{
-		Backup:          map[string]string{"state": stateRoot, "config": configRoot},
-		Skip:            rollbackSkipDirs(),
-		Exe:             exe,
+		Backup:      map[string]string{"state": stateRoot, "config": configRoot},
+		Skip:        rollbackSkipDirs(),
+		ShallowDirs: rollbackShallowDirs(stateRoot),
+		SkipFile:    rollbackSkipFile,
+		Exe:         exe,
 		Args:            append([]string{"serve"}, v.serveFlags()...),
 		Dir:             home,
 		StateDir:        dir,
@@ -251,7 +254,34 @@ func rollbackSkipDirs() []string {
 		}
 	}
 	if d, err := statefile.DefaultDirs(); err == nil {
-		out = append(out, d.BackupRoot())
+		out = append(out,
+			d.BackupRoot(),
+			filepath.Join(d.State, "app-updates"),
+			filepath.Join(d.State, "hostmetrics"),
+			filepath.Join(d.State, "deleted-workspaces"),
+			filepath.Join(d.Config, "gateway", "tailcat"),
+		)
 	}
 	return out
+}
+
+func rollbackShallowDirs(stateRoot string) map[string][]string {
+	if stateRoot == "" {
+		return nil
+	}
+	return map[string][]string{
+		filepath.Join(stateRoot, "tasks"): {"meta.json", "review.json"},
+	}
+}
+
+func rollbackSkipFile(rel, base string) bool {
+	if base == "lock" || strings.HasSuffix(base, ".lock") {
+		return true
+	}
+	if strings.HasPrefix(rel, "state/sessions/") {
+		if strings.HasSuffix(base, ".jsonl") || strings.HasSuffix(base, ".log") || strings.Contains(base, ".jsonl.") {
+			return true
+		}
+	}
+	return false
 }

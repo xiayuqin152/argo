@@ -646,6 +646,7 @@ type FramedClient struct {
 	active        *framedConn
 	connecting    *connectAttempt
 	everConnected atomic.Bool
+	noReconnect   atomic.Bool
 	closed        atomic.Bool
 	reconnectGen  atomic.Uint64
 }
@@ -675,6 +676,47 @@ func (fc *FramedClient) ReconnectGeneration() uint64 {
 	return fc.reconnectGen.Load()
 }
 
+// DisableReconnect prevents future reconnect/auto-start attempts while keeping
+// any already-established active connection open for shutdown RPCs.
+func (fc *FramedClient) DisableReconnect() {
+	fc.noReconnect.Store(true)
+	if fc.clientCancel != nil {
+		fc.clientCancel()
+	}
+}
+
+func (fc *FramedClient) callActive(ctx context.Context, timeout time.Duration, method string, params, out any) error {
+	if fc.closed.Load() {
+		return net.ErrClosed
+	}
+	fc.mu.Lock()
+	conn := fc.active
+	fc.mu.Unlock()
+	if conn == nil || conn.closed.Load() {
+		return ErrDisconnected
+	}
+	return conn.call(ctx, timeout, method, params, out)
+}
+
+func (fc *FramedClient) ActiveTerminalList(ctx context.Context, params ListParams) (*ListResult, error) {
+	var out *ListResult
+	if err := fc.callActive(ctx, defaultListTimeout, "terminal.list", params, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, errors.New("herdr-core terminal.list: missing result")
+	}
+	return out, nil
+}
+
+func (fc *FramedClient) ActiveServerStop(ctx context.Context) (*StopResult, error) {
+	var out StopResult
+	if err := fc.callActive(ctx, defaultCallTimeout, "server.stop", struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Close shuts down the framed client and closes any active connection.
 func (fc *FramedClient) Close() error {
 	fc.closed.Store(true)
@@ -696,7 +738,7 @@ func (fc *FramedClient) onConnDisconnect(dead *framedConn, err error) {
 	if fc.active == dead {
 		fc.active = nil
 	}
-	shouldBgReconnect := !fc.closed.Load() && fc.everConnected.Load() && errors.Is(err, ErrDisconnected)
+	shouldBgReconnect := !fc.closed.Load() && !fc.noReconnect.Load() && fc.everConnected.Load() && errors.Is(err, ErrDisconnected)
 	fc.mu.Unlock()
 
 	if shouldBgReconnect {

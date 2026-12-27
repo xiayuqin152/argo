@@ -169,6 +169,14 @@ type Options struct {
 	// user's own files (uploads, browser downloads, BG213-01) and the D68
 	// snapshots, rotated by their owner (BG226-02).
 	Skip []string
+	// ShallowDirs maps a directory path to the exact child filenames inside
+	// each immediate subdirectory that belong to rollback state (e.g.
+	// state/tasks -> ["meta.json", "review.json"]), avoiding recursive Lstat
+	// walks across tens of thousands of append-only transcript/log files.
+	ShallowDirs map[string][]string
+	// SkipFile, when non-nil, excludes non-state append-only log/lock files
+	// inside Backup roots (such as sessions/*/events.jsonl, *.log, *.lock).
+	SkipFile func(rel, base string) bool
 	Log  *logrotate.Writer // loomd.log: serve's output and the supervisor's own lines
 	// LogOptions are the rotation bounds of Log (for reading its tail).
 	LogOptions logrotate.Options
@@ -1069,6 +1077,12 @@ func (s *supervisor) walkBackupFiles(visit func(path, rel string, stamp backupSt
 			skip[real] = true
 		}
 	}
+	shallow := map[string][]string{}
+	for dir, names := range s.o.ShallowDirs {
+		if real, err := filepath.EvalSymlinks(dir); err == nil && len(names) > 0 {
+			shallow[real] = names
+		}
+	}
 	logs := map[string]bool{} // the log is not state; the events keep its tail
 	for _, p := range logrotate.Files(s.o.Log.Path(), s.o.LogOptions) {
 		if real, err := filepath.EvalSymlinks(p); err == nil {
@@ -1076,6 +1090,32 @@ func (s *supervisor) walkBackupFiles(visit func(path, rel string, stamp backupSt
 		}
 	}
 	var errs []string
+	statVisit := func(name, root, p string) {
+		if logs[p] {
+			return
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return
+		}
+		if s.o.SkipFile != nil && s.o.SkipFile(filepath.ToSlash(filepath.Join(name, rel)), filepath.Base(p)) {
+			return
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Sprintf("%s: %v", p, err))
+			}
+			return
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0111 != 0 {
+			return
+		}
+		stamp := backupStamp{uint64(st.Dev), uint64(st.Ino), st.Size, st.Mtim.Nano(), st.Ctim.Nano()}
+		if err := visit(p, filepath.Join(name, rel), stamp); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(s.o.Backup)) {
 		root, err := filepath.EvalSymlinks(s.o.Backup[name])
 		if err != nil {
@@ -1091,22 +1131,30 @@ func (s *supervisor) walkBackupFiles(visit func(path, rel string, stamp backupSt
 				return nil
 			case d.IsDir() && (p == own || skip[p]):
 				return filepath.SkipDir
+			case d.IsDir() && shallow[p] != nil:
+				allowed := shallow[p]
+				children, rerr := os.ReadDir(p)
+				if rerr != nil {
+					if !errors.Is(rerr, os.ErrNotExist) {
+						errs = append(errs, fmt.Sprintf("%s: %v", p, rerr))
+					}
+					return filepath.SkipDir
+				}
+				for _, child := range children {
+					if !child.IsDir() {
+						statVisit(name, root, filepath.Join(p, child.Name()))
+						continue
+					}
+					sub := filepath.Join(p, child.Name())
+					for _, fname := range allowed {
+						statVisit(name, root, filepath.Join(sub, fname))
+					}
+				}
+				return filepath.SkipDir
 			case !d.Type().IsRegular() || logs[p]:
 				return nil
 			}
-			var st unix.Stat_t
-			if err := unix.Lstat(p, &st); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", p, err))
-				return nil
-			}
-			if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0111 != 0 {
-				return nil
-			}
-			stamp := backupStamp{uint64(st.Dev), uint64(st.Ino), st.Size, st.Mtim.Nano(), st.Ctim.Nano()}
-			rel, _ := filepath.Rel(root, p)
-			if err := visit(p, filepath.Join(name, rel), stamp); err != nil {
-				errs = append(errs, err.Error())
-			}
+			statVisit(name, root, p)
 			return nil
 		})
 	}

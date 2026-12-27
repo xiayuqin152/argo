@@ -12,12 +12,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"loom/internal/agent/store"
+	"loom/internal/argocli"
 	"loom/internal/browser"
 	"loom/internal/control"
 	"loom/internal/install"
@@ -515,6 +517,20 @@ func parseBrowserStep(words []string) (browserStep, error) {
 		return browserStep{}, usageErr("batch 不能嵌套")
 	}
 	if !knownBrowserOps[op] {
+		switch op {
+		case "key", "keys":
+			return browserStep{}, usageErr("未知的浏览器命令 %q；按键请用 argo browser press <按键>（argo browser --help）", op)
+		case "navigate", "visit":
+			return browserStep{}, usageErr("未知的浏览器命令 %q；跳转请用 argo browser goto <url> 或 open <url>（argo browser --help）", op)
+		}
+		knownList := make([]string, 0, len(knownBrowserOps))
+		for k := range knownBrowserOps {
+			knownList = append(knownList, k)
+		}
+		sort.Strings(knownList)
+		if sug := argocli.Suggest(op, knownList); sug != "" {
+			return browserStep{}, usageErr("未知的浏览器命令 %q；是否指 argo browser %s？（argo browser --help）", op, sug)
+		}
 		return browserStep{}, usageErr("未知的浏览器命令 %q（argo browser --help）", op)
 	}
 	if op == "replay" {
@@ -529,6 +545,8 @@ func parseBrowserStep(words []string) (browserStep, error) {
 	st := browserStep{params: browser.Params{Op: op}}
 	args := map[string]any{}
 	var pos []string
+	var outFile string
+	var outSet bool
 	for i := 0; i < len(words); i++ {
 		w := words[i]
 		next := func() (string, error) {
@@ -558,16 +576,22 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			args["diff"] = true
 		case op == "snapshot" && w == "--viewport":
 			args["viewport"] = true
-		case op == "snapshot" && w == "--max":
+		case op == "snapshot" && (w == "--max" || w == "--limit"):
 			v, err := next()
 			if err != nil {
 				return st, err
 			}
 			n, perr := strconv.Atoi(v)
 			if perr != nil || n < 1 {
-				return st, usageErr("--max 应为正整数行数：%q", v)
+				return st, usageErr("%s 应为正整数行数：%q", w, v)
 			}
 			args["max"] = n
+		case (op == "screenshot" || op == "pdf") && (w == "-o" || w == "--out"):
+			v, err := next()
+			if err != nil {
+				return st, err
+			}
+			outFile, outSet = v, true
 		case (op == "snapshot" || op == "find") && w == "--root":
 			v, err := next()
 			if err != nil {
@@ -830,18 +854,26 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			}
 			args["timeout"] = ms
 		default:
+			if strings.HasPrefix(w, "--") || (len(w) >= 2 && w[0] == '-' && isASCIILetterByte(w[1])) {
+				return st, usageErr("argo browser %s 不支持参数 %q（argo browser --help）", op, w)
+			}
 			pos = append(pos, w)
 		}
 	}
 	need := func(n int, form string) error {
 		if len(pos) != n {
+			if form == "" {
+				return usageErr("用法：argo browser %s", op)
+			}
 			return usageErr("用法：argo browser %s %s", op, form)
 		}
 		return nil
 	}
 	var err error
 	switch op {
-	case "tabs", "back", "forward", "reload", "snapshot", "text", "console", "network", "downloads", "history":
+	case "snapshot":
+		err = need(0, "[-i] [--diff] [--viewport] [--max|--limit N] [--root @eN] [--timeout <ms>]")
+	case "tabs", "back", "forward", "reload", "text", "console", "network", "downloads", "history":
 		err = need(0, "")
 	case "find":
 		// find <角色> [名称] is the short form of --role/--name.
@@ -956,12 +988,36 @@ func parseBrowserStep(words []string) (browserStep, error) {
 			err = usageErr("用法：argo browser wait <ms> | --text <文本> | --load")
 		}
 	case "screenshot":
-		if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>] [--annotate] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] [--timeout <ms>] <png 路径>"); err == nil {
-			st.shot, err = filepath.Abs(pos[0])
+		target := outFile
+		if outSet && len(pos) > 0 {
+			err = usageErr("screenshot 不能同时使用 -o/--out 与位置路径参数")
+		} else if !outSet {
+			if err = need(1, "[--full|--ref @eN|--selector <css>|--clip x,y,w,h] [--width <px>] [--height <px>] [--hide <css>]… [--scroll-selector <css>] [--annotate] [--dpr 1|2] [--padding <px>] [--wait-idle] [--copy] [--timeout <ms>] [-o] <png 路径>"); err == nil {
+				target = pos[0]
+			}
+		}
+		if err == nil {
+			if strings.TrimSpace(target) == "" {
+				err = usageErr("screenshot 输出路径不能为空")
+			} else {
+				st.shot, err = filepath.Abs(target)
+			}
 		}
 	case "pdf":
-		if err = need(1, "[--paper A4|Letter] [--landscape] [--timeout <ms>] <pdf 路径>"); err == nil {
-			st.pdf, err = filepath.Abs(pos[0])
+		target := outFile
+		if outSet && len(pos) > 0 {
+			err = usageErr("pdf 不能同时使用 -o/--out 与位置路径参数")
+		} else if !outSet {
+			if err = need(1, "[--paper A4|Letter] [--landscape] [--timeout <ms>] [-o] <pdf 路径>"); err == nil {
+				target = pos[0]
+			}
+		}
+		if err == nil {
+			if strings.TrimSpace(target) == "" {
+				err = usageErr("pdf 输出路径不能为空")
+			} else {
+				st.pdf, err = filepath.Abs(target)
+			}
 		}
 	case "eval":
 		if err = need(1, "<js>"); err == nil {
@@ -1099,8 +1155,16 @@ func printJSON(v any) {
 	fmt.Println(string(b))
 }
 
+func isASCIILetterByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 func printHuman(op string, out map[string]any) {
-	fmt.Print(browser.Format(op, out))
+	stdout, stderr := browser.FormatCLI(op, out)
+	if stderr != "" {
+		fmt.Fprint(os.Stderr, stderr)
+	}
+	fmt.Print(stdout)
 }
 
 func readLines(r io.Reader) ([]string, error) {

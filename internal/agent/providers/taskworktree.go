@@ -1083,6 +1083,21 @@ type TaskWorktreeMatcher struct {
 // check-in-progress tasks for read-only worktree usage queries.
 func NewTaskWorktreeMatcher(tasks []TaskMeta) *TaskWorktreeMatcher {
 	var entries []taskWorktreeMatcherEntry
+	var canonCache map[string]string
+	canonOf := func(raw string) string {
+		if raw == "" {
+			return ""
+		}
+		if v, ok := canonCache[raw]; ok {
+			return v
+		}
+		v := paths.Canonical(raw)
+		if canonCache == nil {
+			canonCache = make(map[string]string, 16)
+		}
+		canonCache[raw] = v
+		return v
+	}
 	for _, t := range tasks {
 		liveOrQueued := TaskWorking(t) || t.Status == TaskQueued
 		checking := CheckInProgress(t)
@@ -1097,19 +1112,19 @@ func NewTaskWorktreeMatcher(tasks []TaskMeta) *TaskWorktreeMatcher {
 		}
 		if t.Worktree == nil || t.Worktree.RemovedAt == nil {
 			if t.Worktree != nil && t.Worktree.Path != "" {
-				e.worktreeCanon = paths.Canonical(t.Worktree.Path)
+				e.worktreeCanon = canonOf(t.Worktree.Path)
 			}
 			if t.Workdir != "" {
-				e.workdirCanon = paths.Canonical(t.Workdir)
+				e.workdirCanon = canonOf(t.Workdir)
 			}
 			if t.WriteRoot != "" {
-				e.writeRoot = paths.Canonical(t.WriteRoot)
+				e.writeRoot = canonOf(t.WriteRoot)
 			}
 		}
 		if liveOrQueued && len(t.AddDirs) > 0 {
 			e.addDirs = make([]string, 0, len(t.AddDirs))
 			for _, d := range t.AddDirs {
-				if canon := paths.Canonical(d); canon != "" {
+				if canon := canonOf(d); canon != "" {
 					e.addDirs = append(e.addDirs, canon)
 				}
 			}

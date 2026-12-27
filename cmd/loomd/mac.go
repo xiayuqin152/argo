@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -127,6 +129,10 @@ func MacMain(args []string) error {
 	if cmd == "fs" || cmd == "clip" {
 		if len(args) < 2 {
 			return macUsageErr("用法：argo mac " + cmd + " <子命令>（argo mac --help）")
+		}
+		if args[1] == "-h" || args[1] == "--help" || args[1] == "help" {
+			fmt.Print(macHelp)
+			return nil
 		}
 		cmd, args = cmd+"."+args[1], args[1:]
 	}
@@ -263,11 +269,12 @@ func MacMain(args []string) error {
 	}
 
 	var rep *mac.Reply
+	fsPath, _ := call["path"].(string)
 	switch op {
 	case "fs.read":
-		data, err := mac.ReadFile(ctx, macCall, call["path"].(string))
+		data, err := mac.ReadFile(ctx, macCall, fsPath)
 		if err != nil {
-			return err
+			return enrichMacFSError(op, fsPath, err)
 		}
 		if out == "" {
 			_, err = os.Stdout.Write(data)
@@ -295,15 +302,82 @@ func MacMain(args []string) error {
 		if len(data) > mac.MaxFile {
 			return macUsageErr(fmt.Sprintf("最多写 %d MiB", mac.MaxFile>>20))
 		}
-		if rep, err = mac.WriteFile(ctx, macCall, call["path"].(string), data, overwrite); err != nil {
-			return err
+		if rep, err = mac.WriteFile(ctx, macCall, fsPath, data, overwrite); err != nil {
+			return enrichMacFSError(op, fsPath, err)
 		}
 	default:
 		if rep, err = macCall(ctx, op, call); err != nil {
-			return err
+			return enrichMacFSError(op, fsPath, err)
 		}
 	}
 	return printReply(op, rep, *asJSON, out)
+}
+
+func appendControlErrorHint(err error, hint string) error {
+	if err == nil || hint == "" || strings.Contains(err.Error(), hint) {
+		return err
+	}
+	var ce *control.Error
+	if errors.As(err, &ce) && ce != nil {
+		cp := *ce
+		cp.Msg = cp.Msg + hint
+		return &cp
+	}
+	return fmt.Errorf("%w%s", err, hint)
+}
+
+func enrichMacFSError(op, rawPath string, err error) error {
+	return enrichMacFSErrorForOS(runtime.GOOS, localHomeDirs(), op, rawPath, err)
+}
+
+func localHomeDirs() []string {
+	var out []string
+	add := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p == "" || p == "/" || strings.HasPrefix(p, "/Users/") || p == "/Users" {
+			return
+		}
+		for _, existing := range out {
+			if existing == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		add(h)
+		if real, rerr := filepath.EvalSymlinks(h); rerr == nil {
+			add(real)
+		}
+	}
+	return out
+}
+
+func enrichMacFSErrorForOS(goos string, localHomes []string, op, rawPath string, err error) error {
+	if err == nil || goos == "darwin" || !strings.HasPrefix(op, "fs.") || rawPath == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "不存在") || strings.Contains(msg, "展开为") {
+		return err
+	}
+	clean := filepath.Clean(rawPath)
+	if strings.HasPrefix(clean, "/Users/") || clean == "/Users" {
+		return err
+	}
+	matchedLocalHome := strings.HasPrefix(clean, "/home/") || strings.HasPrefix(clean, "/root/") || clean == "/root"
+	if !matchedLocalHome {
+		for _, h := range localHomes {
+			if clean == h || strings.HasPrefix(clean, h+"/") {
+				matchedLocalHome = true
+				break
+			}
+		}
+	}
+	if !matchedLocalHome {
+		return err
+	}
+	return appendControlErrorHint(err, "（提示：未加引号的 ~ 已被当前主机 shell 展开为本地路径；访问 Mac 主目录请传 '~/...' 或 /Users/...）")
 }
 
 func printReply(op string, rep *mac.Reply, asJSON bool, out string) error {

@@ -69,7 +69,15 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		scope := newSessionScope(ws)
-		inScope = func(sess sessions.Session) bool { return scope.context(sess.CWD) != "" }
+		cwdMatch := map[string]bool{}
+		inScope = func(sess sessions.Session) bool {
+			ok, seen := cwdMatch[sess.CWD]
+			if !seen {
+				ok = scope.context(sess.CWD) != ""
+				cwdMatch[sess.CWD] = ok
+			}
+			return ok
+		}
 	}
 	// BG298-01: without ptyd (down, restarting) no session counts as live;
 	// the history search goes on, only the live-only search has no answer.
@@ -130,6 +138,7 @@ func (s *Server) searchSessions(w http.ResponseWriter, r *http.Request) {
 	opts := sessions.SearchOptions{
 		Query: query, Limit: limit, Engine: engine, Regex: r.URL.Query().Get("regex") == "1",
 		CaseSensitive: r.URL.Query().Get("case") == "1", RG: rg,
+		EarlyStop: !running,
 	}
 	if running {
 		opts.Candidates = s.liveSearchCandidates(liveIdx, wsID, engine, snap, owners)

@@ -242,6 +242,26 @@ const autoLimitNotified = new HostScopedMap(); // run -> error whose automatic-r
 
 // One Agent event stream for every workspace keeps the sidebar's "needs you"
 // live (agents-feed.js). Called whenever the workspace list changed.
+function snapshotMatchesCard(hostID, m) {
+  if (!m?.run || m.removed) return false;
+  const list = app.agentsByWs.bound(hostID).get(m.ws);
+  if (!Array.isArray(list)) return false;
+  const card = list.find((c) => c?.run === m.run);
+  if (!card) return false;
+  const askID = (kind) => (card.ask?.kind === kind ? (card.ask.questionID || '') : '');
+  return (m.state || '') === (card.state || '')
+    && (m.title || '') === (card.title || '')
+    && Boolean(m.unread) === Boolean(card.unread)
+    && (m.attention || 0) === (card.attention || 0)
+    && Boolean(m.stuck) === Boolean(card.stuck?.suspected)
+    && Boolean(m.compacting) === Boolean(card.compacting)
+    && (m.compactingAt || '') === (card.compactingAt || '')
+    && (m.planTotal || 0) === (card.plan?.total || 0)
+    && (m.planDone || 0) === (card.plan?.done || 0)
+    && (m.browserAsk || '') === askID('browser')
+    && (m.phoneWait || '') === askID('phone');
+}
+
 export function syncWorkspaces() {
   const hostID = activeHostID();
   const hostChanged = !!feed && feedHost !== hostID;
@@ -253,37 +273,60 @@ export function syncWorkspaces() {
   }
   const ids = new Set(app.workspaces.map((w) => w.id));
   let removed = false;
-  for (const [id, list] of app.agentsByWs) if (!ids.has(id)) {
+  for (const [id] of app.agentsByWs) if (!ids.has(id)) {
     app.agentsByWs.delete(id);
     const key = workspaceKey(activeHostID(), id);
     pendingRuns.delete(key);
-    agentsEtags.delete(key);
+    invalidateAgentListing(activeHostID(), id);
     removed = true;
   }
   if (removed) { updateBadge(); scheduleExpiry(); bus.emit('agents'); }
   else if (hostChanged || !ids.size) updateBadge();
   if (!feed) {
     const generation = ++feedGeneration;
+    const openReads = new Map();
+    let openSeq = 0;
     feed = agentEventsFeed({ client: clientFor(hostID),
       workspaces: () => app.workspaces.map((w) => w.id),
       // Each read also re-reads the workspace's pending launches (FT72-02).
       read: (id) => {
         if (generation !== feedGeneration || hostID !== activeHostID()) return;
-        refreshWs(id, undefined, hostID); bus.emit('launches-changed', { ws: id });
+        openReads.set(id, Promise.resolve(refreshWs(id, undefined, hostID)).catch(() => false));
+        bus.emit('launches-changed', { ws: id });
       },
       // Initial/reconnect multi-workspace reads use one unscoped GET /api/agents?members=summary.
       readAll: typeof refreshAllWorkspaces === 'function' ? (wsIds) => {
         if (generation !== feedGeneration || hostID !== activeHostID()) return;
-        refreshAllWorkspaces(wsIds, hostID);
-        for (const id of wsIds) bus.emit('launches-changed', { ws: id });
+        const p = Promise.resolve(refreshAllWorkspaces(wsIds, hostID)).catch(() => false);
+        for (const id of wsIds) { openReads.set(id, p); bus.emit('launches-changed', { ws: id }); }
       } : undefined,
       // A (re)subscription may follow a loomd restart, which forgot 「跟随」:
       // send it again for every followed agent.
-      onOpen: () => { if (generation === feedGeneration && hostID === activeHostID()) followSynced.bound(hostID).clear(); },
+      onOpen: () => {
+        if (generation !== feedGeneration || hostID !== activeHostID()) return;
+        openSeq++;
+        openReads.clear();
+        followSynced.bound(hostID).clear();
+      },
       // The Agent terminal rail needs the same revision signal without a second
       // subscription; re-emit it for the pane that owns that run. A rename of a
       // hand-started CLI has no run and is applied to its tab/sidebar.
-      onEvent: (m) => { if (generation !== feedGeneration || !hostFocused(hostID)) return; onEvent(m.ws, m); bus.emit('agent-event', m); },
+      onEvent: (m) => {
+        if (generation !== feedGeneration || !hostFocused(hostID)) return;
+        if (m?.snapshot) {
+          const seq = openSeq;
+          const pendingRead = openReads.get(m.ws);
+          const reconcile = (ok) => {
+            if (generation !== feedGeneration || seq !== openSeq || !hostFocused(hostID)) return;
+            if (!ok || !snapshotMatchesCard(hostID, m)) onEvent(m.ws, m, hostID);
+          };
+          if (pendingRead) pendingRead.then(reconcile);
+          else reconcile(true);
+        } else {
+          onEvent(m.ws, m, hostID);
+        }
+        bus.emit('agent-event', m);
+      },
       onRename: (m) => { if (generation === feedGeneration && hostFocused(hostID)) bus.emit('terminal-renamed', { ...m, hostID }); },
       onTerminalState: (m) => { if (generation === feedGeneration && hostFocused(hostID)) { bus.emit('terminal-state', { ...(m || {}), hostID }); bus.emit('terminals-changed'); } },
       onWakes: () => { if (generation === feedGeneration && hostFocused(hostID)) bus.emit('terminals-changed'); },
@@ -303,14 +346,17 @@ const workspaceReads = new Map(); // host + ws -> one read loop and its pending 
 // a background keep-awake prune) must drop the validator too, or the next
 // read could send If-None-Match for a body the page no longer holds.
 const agentsEtags = new Map(); // host + ws -> etag
+const hostAgentsEtags = new Map(); // host -> unscoped summary etag
 export function invalidateAgentListing(hostID, wsId) {
   agentsEtags.delete(workspaceKey(hostID, wsId));
+  hostAgentsEtags.delete(hostID);
 }
 export function clearHostAgentListings(hostID) {
   // workspaceKey joins host and ws with the NUL separator, so the host's own
   // key prefix is workspaceKey(hostID, '') rather than a guessed string.
   const prefix = workspaceKey(hostID, '');
   for (const key of [...agentsEtags.keys()]) if (key.startsWith(prefix)) agentsEtags.delete(key);
+  hostAgentsEtags.delete(hostID);
 }
 // The page left a host: close its Agent event sockets. Coming back re-reads the
 // lists and opens them again (`syncWorkspaces`), so a visited host does not keep a
@@ -446,6 +492,7 @@ function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false
   const cache = app.agentsByWs.bound(hostID);
   const list = stampHost(keepUnread(Array.isArray(rawList) ? rawList : [], hostID), hostID);
   if (etag) agentsEtags.set(key, etag); else agentsEtags.delete(key);
+  if (!batch && typeof hostAgentsEtags !== 'undefined') hostAgentsEtags.delete(hostID);
   const before = cache.get(wsId) || [];
   prepareAgentMembers(list, before);
   if (!hostFocused(hostID)) {
@@ -479,14 +526,16 @@ function applyWorkspaceAgents(wsId, rawList, etag, runs, hostID, { batch = false
     bus.emit('agents', { wsID: wsId, hostID });
   }
 }
-async function refreshAllWorkspaces(wsIds, hostID) {
+async function refreshAllWorkspaces(wsIds, hostID, runsByWs = null) {
   const list = [...new Set((wsIds || []).filter(Boolean))];
   if (!list.length) return false;
   const hostApi = apiFor(hostID);
   if (typeof hostApi?.agents !== 'function') {
-    for (const id of list) if (typeof refreshWs === 'function') refreshWs(id, undefined, hostID);
+    for (const id of list) if (typeof refreshWs === 'function') refreshWs(id, runsByWs?.get(id), hostID);
     return false;
   }
+  const cache = app.agentsByWs.bound(hostID);
+  const hostEtags = typeof hostAgentsEtags !== 'undefined' ? hostAgentsEtags : null;
   const seqs = typeof workspaceReads !== 'undefined' ? (workspaceReads._seqs ||= new Map()) : null;
   const appliedMap = typeof workspaceReads !== 'undefined' ? (workspaceReads._applied ||= new Map()) : null;
   const started = new Map();
@@ -498,9 +547,41 @@ async function refreshAllWorkspaces(wsIds, hostID) {
       started.set(wsId, n);
     }
   }
+  const prevEtag = hostEtags && list.every((wsId) => cache.has(wsId)) ? (hostEtags.get(hostID) || '') : '';
   let res;
-  try { res = await hostApi.agents(); } catch { return false; }
-  const raw = res && typeof res === 'object' && 'notModified' in res ? res.data : res;
+  try { res = await (prevEtag ? hostApi.agents(undefined, { conditional: { etag: prevEtag } }) : hostApi.agents(undefined, { conditional: { etag: '' } })); } catch { return false; }
+  if (res && typeof res === 'object' && res.notModified) {
+    const remaining = list.filter((wsId) => hasAgentWorkspace(hostID, wsId));
+    if (!remaining.length) return false;
+    if (!prevEtag || !remaining.every((wsId) => cache.has(wsId)) || hostEtags?.get(hostID) !== prevEtag || res.etag === '') {
+      hostEtags?.delete(hostID);
+      return prevEtag ? refreshAllWorkspaces(remaining, hostID, runsByWs) : false;
+    }
+    let confirmedActive = false;
+    for (const wsId of remaining) {
+      const key = workspaceKey(hostID, wsId);
+      const startedSeq = started.get(wsId) || 0;
+      if (seqs && seqs.get(key) !== startedSeq) continue;
+      if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
+      if (wsId === app.wsId) confirmedActive = true;
+    }
+    if (hostFocused(hostID)) {
+      if (confirmedActive) {
+        confirmAgents(app.wsId);
+        if (!runsByWs || runsByWs.has(app.wsId)) {
+          const activeRuns = runsByWs ? runsByWs.get(app.wsId) : undefined;
+          inspector?.onAgents(activeRuns, { summaryChanged: false });
+          const currentCards = cache.get(app.wsId) || [];
+          for (const a of currentCards) if (app.ui.follow?.[a.run] && (!activeRuns || activeRuns.has(a.run))) loadFollowDetail(a.run);
+        }
+      }
+      updateBadge();
+      scheduleExpiry();
+    }
+    return true;
+  }
+  const nextEtag = res && typeof res === 'object' && typeof res.etag === 'string' ? res.etag : '';
+  const raw = res && typeof res === 'object' && ('notModified' in res || 'data' in res) ? res.data : res;
   if (!Array.isArray(raw)) return false;
   const byWs = new Map();
   for (const card of raw) {
@@ -510,16 +591,23 @@ async function refreshAllWorkspaces(wsIds, hostID) {
     if (!bucket) { bucket = []; byWs.set(ws, bucket); }
     bucket.push(card);
   }
+  const listSet = new Set(list);
   let applied = false;
+  let allCurrent = true;
   for (const wsId of list) {
-    if (!hasAgentWorkspace(hostID, wsId)) continue;
+    if (!hasAgentWorkspace(hostID, wsId)) { allCurrent = false; continue; }
     const key = workspaceKey(hostID, wsId);
     const startedSeq = started.get(wsId) || 0;
-    if (seqs && seqs.get(key) !== startedSeq) continue;
+    if (seqs && seqs.get(key) !== startedSeq) { allCurrent = false; continue; }
     if (appliedMap && startedSeq) appliedMap.set(key, Math.max(appliedMap.get(key) || 0, startedSeq));
-    applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', undefined, hostID, { batch: true });
+    applyWorkspaceAgents(wsId, byWs.get(wsId) || [], '', runsByWs?.get(wsId), hostID, { batch: true });
     applied = true;
   }
+  const coversAll = allCurrent
+    && [...byWs.keys()].every((ws) => listSet.has(ws))
+    && [...cache.keys()].every((ws) => listSet.has(ws));
+  if (coversAll && nextEtag) hostEtags?.set(hostID, nextEtag);
+  else hostEtags?.delete(hostID);
   if (applied) {
     if (hostFocused(hostID)) {
       updateBadge();

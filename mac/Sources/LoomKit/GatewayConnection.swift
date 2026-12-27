@@ -128,6 +128,21 @@ func describe(_ error: NWError) -> String {
     }
 }
 
+/// Text for an error on an already-established gateway stream (post-handshake):
+/// avoids falsely attributing post-sleep / NAT-timeout ECONNRESET to handshake IP bans.
+func describeEstablished(_ error: NWError) -> String {
+    switch error {
+    case .posix(let code):
+        switch code {
+        case .ECONNRESET: return "连接被远程重置（休眠唤醒或网络切换后常见）"
+        default: return describe(error)
+        }
+    case .tls(let status):
+        return "TLS 连接中断（\(status)）"
+    default: return describe(error)
+    }
+}
+
 extension NWError {
     /// The gateway (or something in between) hung up during the handshake.
     var closedInHandshake: Bool {

@@ -27,7 +27,8 @@ import (
 const uiHelp = `argo ui — show files and review changes in the Argo window
 
 Usage:
-  argo ui open <path[:line[:col]]>     open a file in Argo at an optional 1-based line and column
+  argo ui open <path[:line[:col]]> [--line N] [--col N]
+                                        open a file in Argo at an optional 1-based line and column
   argo ui preview <file>               preview a file in Argo (HTML, image, PDF, CSV, ...)
   argo ui diff <path>                  show one file in Argo's built-in review (HEAD ↔ working tree)
   argo ui changed [--repo <dir>]       show uncommitted changes in Argo's built-in review (default: current repo)
@@ -175,6 +176,9 @@ func uiRun(args []string, stdout io.Writer) error {
 		return uiMCP(rest, stdout)
 	}
 	if cmd == "terminal" {
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+			return flag.ErrHelp
+		}
 		if len(rest) == 0 || rest[0] != "new" {
 			return uiUsage("用法：argo ui terminal new [--cwd] [--title] [--focus]")
 		}
@@ -185,6 +189,7 @@ func uiRun(args []string, stdout io.Writer) error {
 	var (
 		repo, id, cwd, title *string
 		focus, fresh         *bool
+		openLine, openCol    int
 	)
 	switch cmd {
 	case "changed":
@@ -197,7 +202,11 @@ func uiRun(args []string, stdout io.Writer) error {
 		focus = f.Bool("focus", false, "take focus")
 	case "url":
 		fresh = f.Bool("new", false, "open in a new tab instead of the current page")
-	case "open", "diff", "preview", "status":
+	case "open":
+		f.IntVar(&openLine, "line", 0, "1-based line number")
+		f.IntVar(&openCol, "col", 0, "1-based column number (requires --line)")
+		f.IntVar(&openCol, "column", 0, "alias of --col")
+	case "diff", "preview", "status":
 	default:
 		return uiUsage("未知子命令 %q", cmd)
 	}
@@ -210,9 +219,36 @@ func uiRun(args []string, stdout io.Writer) error {
 	switch cmd {
 	case "open":
 		if len(pos) != 1 || pos[0] == "" {
-			return uiUsage("用法：argo ui open <path[:line[:col]]>")
+			return uiUsage("用法：argo ui open <path[:line[:col]]> [--line N] [--col N]")
+		}
+		var lineSet, colSet bool
+		f.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "line":
+				lineSet = true
+			case "col", "column":
+				colSet = true
+			}
+		})
+		if (lineSet && openLine < 1) || (colSet && openCol < 1) {
+			return uiUsage("--line 与 --col 须为正整数")
 		}
 		p, line, col := splitLocation(pos[0])
+		if lineSet {
+			if line > 0 {
+				return uiUsage("不能同时使用 path:line 与 --line")
+			}
+			line = openLine
+		}
+		if colSet {
+			if col > 0 {
+				return uiUsage("不能同时使用 path:line:col 与 --col")
+			}
+			if line <= 0 {
+				return uiUsage("--col 需要同时提供 --line 或 path:line")
+			}
+			col = openCol
+		}
 		abs, err := absPath(p)
 		if err != nil {
 			return err

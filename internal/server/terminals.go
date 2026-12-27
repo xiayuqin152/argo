@@ -592,8 +592,8 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 		if u.BackgroundCommands > 0 {
 			u.BackgroundNames = bgCommandNames(native.Agents)
 		}
-		u.Workflows = currentWorkflows(workflowViews(native.Workflows), *native, time.Time{})
 		u.Members = unmanagedMembersAt(*native, now)
+		u.Workflows = boundUnmanagedWorkflows(currentWorkflows(workflowViews(native.Workflows), *native, time.Time{}), u.Members, maxUnmanagedCompleted)
 	}
 	recorded := native != nil && len(native.Agents) > 0 && !native.Agents[0].StatusAt.IsZero()
 	u.hasNative = recorded
@@ -629,6 +629,38 @@ func (s *Server) unmanagedReadWithCache(ctx context.Context, info ptyd.Info, pro
 	}
 	s.observeCompact(info.ID, u, now)
 	return u, proven
+}
+
+func boundUnmanagedWorkflows(all []workflowView, members []memberSummary, maxCompleted int) []workflowView {
+	if len(all) <= maxCompleted {
+		return all
+	}
+	referenced := map[string]bool{}
+	for _, m := range members {
+		if m.Workflow != "" {
+			referenced[m.Workflow] = true
+		}
+	}
+	keepIdx := make([]bool, len(all))
+	completedKept := 0
+	for i := len(all) - 1; i >= 0; i-- {
+		w := all[i]
+		if w.Status == string(model.WorkflowRunning) || referenced[w.ID] {
+			keepIdx[i] = true
+			continue
+		}
+		if completedKept < maxCompleted {
+			keepIdx[i] = true
+			completedKept++
+		}
+	}
+	out := make([]workflowView, 0, maxCompleted+len(referenced)+4)
+	for i, w := range all {
+		if keepIdx[i] {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // A second managed CLI in this directory owns its own native session; its
@@ -1066,8 +1098,6 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 			a.Session = binding.SessionID
 			a.Source = sessionSourceOf(man.Profile.Engine, binding)
 			a.Leader, a.Fork, a.Created = man.Leader, man.ForkRunID, man.Created
-			mi := managedChatModelInfo(man, v.CwdNow)
-			a.ModelSelection, a.DefaultModel = mi.ModelSelection, mi.DefaultModel
 			// Managed manual titles belong to the manifest, not the PTY pin,
 			// and must survive reads before the transcript has loaded.
 			v.Pinned = man.Title != ""
@@ -1075,6 +1105,7 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 				v.Title = man.Title
 			}
 		}
+		modelCWD := v.CwdNow
 		if !s.agents.ensureLoadedByContext(ctx, m.Run, wait) {
 			a.View = state.View{Text: agentLoadingText}
 		} else if team, _, err := s.agents.teamWithEvent(ctx, m.Run, info.ID, &info, pid, false, nil); err == nil {
@@ -1087,10 +1118,11 @@ func (s *Server) terminalViewBase(ctx context.Context, info ptyd.Info, pid int, 
 				ask := team.Asks[0]
 				a.Ask = &ask
 			}
-			if hasMan {
-				mi := managedChatModelInfo(man, team.CWD)
-				a.ModelSelection, a.DefaultModel = mi.ModelSelection, mi.DefaultModel
-			}
+			modelCWD = team.CWD
+		}
+		if hasMan {
+			mi := managedChatModelInfo(man, modelCWD)
+			a.ModelSelection, a.DefaultModel = mi.ModelSelection, mi.DefaultModel
 		}
 		v.Agent = a
 	} else if info.Alive && info.PID > 0 {

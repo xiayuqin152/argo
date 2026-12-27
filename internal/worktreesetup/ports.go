@@ -83,15 +83,26 @@ func SegmentOf(port int) (Status, bool) {
 // allocateLocked picks the first free segment not already assigned. f is
 // locked by the caller.
 func allocateLocked(f *file) (int, error) {
-	used := make([]int, 0, len(f.Allocations))
-	for _, a := range f.Allocations {
-		used = append(used, a.Port)
-	}
 	base := portBaseOf(*f)
+	alignedStarts := make(map[int]bool, len(f.Allocations))
+	var unaligned []int
+	for _, a := range f.Allocations {
+		if a.Port <= 0 {
+			continue
+		}
+		if a.Port >= base && (a.Port-base)%SegmentSize == 0 {
+			alignedStarts[a.Port] = true
+		} else {
+			unaligned = append(unaligned, a.Port)
+		}
+	}
 	for start := base; start+SegmentSize-1 <= 65535; start += SegmentSize {
+		if alignedStarts[start] {
+			continue
+		}
 		taken := false
-		for _, u := range used {
-			if u > 0 && u < start+SegmentSize && start < u+SegmentSize {
+		for _, u := range unaligned {
+			if u < start+SegmentSize && start < u+SegmentSize {
 				taken = true
 				break
 			}

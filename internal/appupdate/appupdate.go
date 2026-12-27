@@ -1,13 +1,16 @@
 // Package appupdate publishes built Argo.app archives in loomd's private
 // state directory and answers the Mac app's update checks from them.
 //
-// Published versions are retained. The latest manifest is renamed into place
-// only after its complete package and version manifest have been archived.
+// Recent published versions (up to KeepArchives per architecture) are retained
+// for rollback and verification; older archives are pruned under the publish
+// lock. The latest manifest is renamed into place only after its complete
+// package and version manifest have been archived.
 package appupdate
 
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"debug/macho"
 	"encoding/binary"
@@ -21,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,6 +38,9 @@ import (
 
 const (
 	dirName = "app-updates"
+	// KeepArchives bounds how many published archive pairs (.zip + .json) stay
+	// on disk per architecture, including the currently served release.
+	KeepArchives = 5
 	// maxZipBytes bounds what a single publish may copy into the state
 	// directory. The real Argo zip is far below this.
 	maxZipBytes = 1 << 30
@@ -355,7 +362,118 @@ func Publish(zipPath, archOverride, commitOverride, notes string, force bool) (M
 	if err := writeAtomically(manifestPath(dir, arch), body); err != nil {
 		return Manifest{}, fmt.Errorf("写入 manifest 失败：%w", err)
 	}
+	pruneArchives(dir, arch, m.File)
 	return m, nil
+}
+
+// pruneArchives retains the active release (keepZip) and the newest remaining
+// archived builds up to KeepArchives for arch, removing older managed .zip and
+// .json pairs while holding the per-arch publish lock. Symlinks, directories,
+// temporary files, and other architectures' files are never touched.
+func pruneArchives(dir, arch, keepZip string) {
+	if KeepArchives <= 0 || !ValidArch(arch) {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := "Argo-macos-" + arch + "-build"
+	keepStem := strings.TrimSuffix(keepZip, ".zip")
+	type archiveCandidate struct {
+		stem   string
+		build  string
+		hasZip bool
+	}
+	byStem := map[string]*archiveCandidate{}
+	for _, e := range entries {
+		name := e.Name()
+		var (
+			stem  string
+			isZip bool
+		)
+		switch {
+		case strings.HasSuffix(name, ".zip"):
+			stem = strings.TrimSuffix(name, ".zip")
+			isZip = true
+		case strings.HasSuffix(name, ".json"):
+			stem = strings.TrimSuffix(name, ".json")
+		default:
+			continue
+		}
+		if !strings.HasPrefix(stem, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(stem, prefix)
+		dash := strings.LastIndexByte(rest, '-')
+		if dash <= 0 || len(rest[dash+1:]) != 16 {
+			continue
+		}
+		build, shaPrefix := rest[:dash], rest[dash+1:]
+		if !buildPattern.MatchString(build) || !isLowerHex(shaPrefix) {
+			continue
+		}
+		info, lerr := os.Lstat(filepath.Join(dir, name))
+		if lerr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		cand := byStem[stem]
+		if cand == nil {
+			cand = &archiveCandidate{stem: stem, build: build}
+			byStem[stem] = cand
+		}
+		if isZip {
+			cand.hasZip = true
+		}
+	}
+	if len(byStem) <= KeepArchives {
+		return
+	}
+	list := make([]archiveCandidate, 0, len(byStem))
+	for _, cand := range byStem {
+		list = append(list, *cand)
+	}
+	slices.SortFunc(list, func(a, b archiveCandidate) int {
+		if a.hasZip != b.hasZip {
+			if a.hasZip {
+				return -1
+			}
+			return 1
+		}
+		if c := compareBuilds(b.build, a.build); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.stem, a.stem)
+	})
+	kept := 0
+	if kc := byStem[keepStem]; kc != nil && kc.hasZip {
+		kept = 1
+	}
+	for _, c := range list {
+		if c.stem == keepStem {
+			continue
+		}
+		if c.hasZip && kept < KeepArchives {
+			kept++
+			continue
+		}
+		for _, ext := range []string{".zip", ".json"} {
+			p := filepath.Join(dir, c.stem+ext)
+			if st, lerr := os.Lstat(p); lerr == nil && st.Mode().IsRegular() {
+				_ = os.Remove(p)
+			}
+		}
+	}
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // NextBuild keeps repeated builds of the same revision ahead of the version

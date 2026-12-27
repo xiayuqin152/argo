@@ -161,6 +161,32 @@ func (ix *Index) Snapshot() ([]Session, ScanStatus) {
 	return append([]Session{}, ix.vaultSnapshot...), status
 }
 
+// HasDuplicateSessionSource reports whether the published snapshot holds
+// another record for (engine, id) with a SessionSource different from source,
+// without cloning the entire snapshot slice.
+func (ix *Index) HasDuplicateSessionSource(engine, id, source string) bool {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	if ix.purgePending() {
+		return false
+	}
+	for _, s := range ix.vaultSnapshot {
+		if s.Engine == engine && s.ID == id && SessionSource(s) != source {
+			return true
+		}
+	}
+	return false
+}
+
+func (ix *Index) publishedFileSize(path string) int64 {
+	ix.vaultMu.Lock()
+	defer ix.vaultMu.Unlock()
+	if st, ok := ix.lastPublishedStates[path]; ok {
+		return st.size
+	}
+	return 0
+}
+
 func (ix *Index) clearVaultLocked(dirty bool) {
 	ix.vaultMu.Lock()
 	ix.vaultSnapshot = nil

@@ -55,9 +55,11 @@ type Server struct {
 	closeOnce sync.Once
 	closeDone chan struct{}
 	wg        sync.WaitGroup
-	uid       int
-	lockFile  *os.File
-	socket    string
+	uid                 int
+	lockFile            *os.File
+	socket              string
+	socketInfo          os.FileInfo
+	socketWatchInterval time.Duration
 	baseEnv   []string
 	loginArgv []string
 	backend   ptyBackend
@@ -284,13 +286,25 @@ func (s *Server) Listen(socket string) error {
 		lock.Close()
 		return err
 	}
-	if err := os.Chmod(socket, 0600); err != nil {
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	sockInfo, err := os.Lstat(socket)
+	if err != nil {
 		ln.Close()
 		lock.Close()
 		return err
 	}
+	if err := os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		if cur, statErr := os.Lstat(socket); statErr == nil && os.SameFile(cur, sockInfo) {
+			_ = os.Remove(socket)
+		}
+		lock.Close()
+		return err
+	}
 	s.mu.Lock()
-	s.listener, s.lockFile, s.socket = ln, lock, socket
+	s.listener, s.lockFile, s.socket, s.socketInfo = ln, lock, socket, sockInfo
 	if s.backend != nil {
 		s.backend.BindServer(s)
 	}
@@ -302,8 +316,73 @@ func (s *Server) Listen(socket string) error {
 	return nil
 }
 
+const defaultSocketWatchInterval = 30 * time.Second
+
+func (s *Server) removeOwnedSocket() {
+	if s.socket == "" || s.socketInfo == nil {
+		return
+	}
+	if cur, err := os.Lstat(s.socket); err == nil && os.SameFile(cur, s.socketInfo) {
+		_ = os.Remove(s.socket)
+	}
+}
+
+func (s *Server) watchIdleUnlinkedSocket(stop <-chan struct{}) {
+	s.mu.Lock()
+	socket := s.socket
+	wantInfo := s.socketInfo
+	interval := s.socketWatchInterval
+	s.mu.Unlock()
+	if interval == 0 {
+		interval = defaultSocketWatchInterval
+	}
+	if socket == "" || wantInfo == nil || interval < 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			cur, err := os.Lstat(socket)
+			if err == nil && os.SameFile(cur, wantInfo) {
+				continue
+			}
+			s.mu.Lock()
+			if s.closed || s.closeDone != nil {
+				s.mu.Unlock()
+				return
+			}
+			if len(s.terms) > 0 || len(s.creating) > 0 || len(s.conns) > 0 {
+				s.mu.Unlock()
+				continue
+			}
+			done := make(chan struct{})
+			s.closed = true
+			s.closeDone = done
+			s.mu.Unlock()
+			log.Printf("ptyd: socket %s unlinked or replaced while idle; exiting", socket)
+			s.Close()
+			close(done)
+			return
+		}
+	}
+}
+
 // Serve accepts clients until Close or CloseDetach.
 func (s *Server) Serve() error {
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchIdleUnlinkedSocket(stopWatch)
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
 	for {
 		conn, err := acceptloop.Next(s.listener, "ptyd")
 		if err != nil {
@@ -390,9 +469,7 @@ func (s *Server) Close() {
 		if backend != nil {
 			backend.Close()
 		}
-		if s.socket != "" {
-			os.Remove(s.socket)
-		}
+		s.removeOwnedSocket()
 		if s.lockFile != nil {
 			s.lockFile.Close()
 		}
@@ -436,9 +513,7 @@ func (s *Server) CloseDetach() {
 		if backend != nil {
 			backend.CloseDetach()
 		}
-		if s.socket != "" {
-			os.Remove(s.socket)
-		}
+		s.removeOwnedSocket()
 		if s.lockFile != nil {
 			s.lockFile.Close()
 		}

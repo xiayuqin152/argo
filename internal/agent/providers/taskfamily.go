@@ -249,8 +249,8 @@ func within(root, path string) bool {
 // Damaged task records are left out and returned as the error next to the
 // rows of every readable family.
 func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
-	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" {
-		return nil, refUsage("需要选择任务：<id…>、--run、--team 或 -w <目录>")
+	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && f.Since.IsZero() {
+		return nil, refUsage("需要选择任务：<id…>、--run、--team、-w <目录> 或 --since")
 	}
 	tasks, damaged := listTasksLenient(!refresh)
 	if tasks == nil && damaged != nil {
@@ -301,6 +301,9 @@ func TaskBoard(f BoardFilter, refresh bool) ([]BoardRow, error) {
 
 func boardSelects(f BoardFilter, runs map[string]bool, named bool, rounds []TaskMeta) bool {
 	if named {
+		return true
+	}
+	if len(f.IDs) == 0 && f.Run == "" && f.Team == "" && f.Dir == "" && !f.Since.IsZero() {
 		return true
 	}
 	for _, t := range rounds {

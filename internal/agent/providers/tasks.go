@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -568,7 +569,11 @@ var _ = statefile.OnTextRewritten(func() {
 })
 
 func taskFileStamp(info os.FileInfo) string {
-	return fmt.Sprintf("%s/%o", taskMetaStamp(info), info.Mode())
+	var buf [144]byte
+	b := appendTaskMetaStamp(buf[:0], info)
+	b = append(b, '/')
+	b = strconv.AppendUint(b, uint64(info.Mode()), 8)
+	return string(b)
 }
 
 func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta, error) {
@@ -590,6 +595,72 @@ func taskCachedMeta(path string, readOnly bool, seen map[string]bool) (TaskMeta,
 		taskListedCache.delete(path)
 	}
 	return t, err
+}
+
+// taskCachedMetaRaw returns a stat-validated cached TaskMeta without deep
+// cloning for internal read-only callers that never mutate or retain slices/pointers.
+func taskCachedMetaRaw(path string, readOnly bool, seen map[string]bool) (TaskMeta, error) {
+	if seen != nil {
+		seen[path] = true
+	}
+	info, statErr := os.Lstat(path)
+	stamp := ""
+	if statErr == nil && info.Mode().IsRegular() {
+		stamp = taskFileStamp(info)
+		if cached, ok := taskListedCache.getRaw(path, stamp); ok {
+			return cached, nil
+		}
+	}
+	t, doc, _, err := taskReadPath(path, readOnly, 0)
+	if err == nil && statErr == nil && info.Mode().IsRegular() && doc.Data != nil && doc.Warning == nil && !doc.ReadOnly {
+		taskListedCache.set(path, stamp, t)
+	} else {
+		taskListedCache.delete(path)
+	}
+	return t, err
+}
+
+// forEachTaskRecordStrict iterates saved task metadata without deep-cloning
+// full TaskMeta trees or O(N log N) sorting, failing closed on any unreadable
+// record just like ListTasks / ListTasksReadOnly.
+func forEachTaskRecordStrict(readOnly bool, fn func(TaskMeta) error) error {
+	dir, err := TasksDir()
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		taskListedCache.forget(nil)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	taskListedCache.grow(len(entries))
+	seen := make(map[string]bool, len(entries))
+	varproblems := make([]error, 0)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name(), "meta.json")
+		t, rerr := taskCachedMetaRaw(path, readOnly, seen)
+		if errors.Is(rerr, os.ErrNotExist) {
+			continue
+		}
+		if rerr != nil {
+			if !readOnly {
+				return fmt.Errorf("read task %s: %w", e.Name(), rerr)
+			}
+			varproblems = append(varproblems, fmt.Errorf("任务 %s（%s）：%w", e.Name(), path, rerr))
+			continue
+		}
+		if err := fn(t); err != nil {
+			return err
+		}
+	}
+	taskListedCache.forget(seen)
+	return errors.Join(varproblems...)
 }
 
 // taskCachedMetaQueued is taskCachedMeta for hasQueuedTasks: a cache hit
@@ -1928,13 +1999,14 @@ func startTaskSpec(spec TaskSpec, executable string, send *TaskMeta) (ret TaskMe
 		} else {
 			drainErr = DrainQueue()
 		}
-		if drainErr != nil {
-			return t, drainErr
-		}
-		// Report the state after the drain: a satisfied dependency chain may
-		// already be running.
+		// Always report the latest persisted state after the drain: t itself may
+		// have already transitioned to starting/running/failed/blocked before a
+		// later task or waker step returned drainErr.
 		if fresh, err := ReadTask(t.ID); err == nil {
 			t = fresh
+		}
+		if drainErr != nil {
+			return t, fmt.Errorf("已创建执行 %s，排队调度失败：%w", t.ID, drainErr)
 		}
 	}
 	if review != nil {
@@ -3572,7 +3644,7 @@ func waitTasks(ids []string, timeout time.Duration, processOnly, any, frozen boo
 		}
 		if refresh && queued && scan.Err() == nil && time.Since(drained) >= 2*time.Second {
 			didDrain, err := tryDrainQueue(scan)
-			if err != nil {
+			if err != nil && !(wake && waitInterrupted(scan, err)) {
 				return tasks, err
 			}
 			if didDrain {

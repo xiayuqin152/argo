@@ -14,10 +14,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -234,30 +237,144 @@ func withLock(fn func(*file) error) error {
 	return writeState(path, f)
 }
 
-// withRead runs fn under a shared lock without writing the state file.
-func withRead(fn func(*file) error) error {
+type cachedSetupState struct {
+	path        string
+	info        os.FileInfo
+	state       file
+	byCanonOnce sync.Once
+	byCanon     map[string]string
+}
+
+func (c *cachedSetupState) canonicalLookup(canon string) (string, Allocation, bool) {
+	if canon == "" {
+		return "", Allocation{}, false
+	}
+	c.byCanonOnce.Do(func() {
+		m := make(map[string]string, len(c.state.Allocations))
+		for k := range c.state.Allocations {
+			if ck := paths.Canonical(k); ck != "" {
+				if _, exists := m[ck]; !exists {
+					m[ck] = k
+				}
+			}
+		}
+		c.byCanon = m
+	})
+	if rawKey, ok := c.byCanon[canon]; ok {
+		if a, exists := c.state.Allocations[rawKey]; exists {
+			return rawKey, a, true
+		}
+	}
+	return "", Allocation{}, false
+}
+
+var setupStateCache = struct {
+	mu    sync.Mutex
+	entry *cachedSetupState
+}{}
+
+func invalidateSetupStateCache() {
+	setupStateCache.mu.Lock()
+	setupStateCache.entry = nil
+	setupStateCache.mu.Unlock()
+}
+
+var _ = statefile.OnTextRewritten(invalidateSetupStateCache)
+
+func cacheableSetupFileInfo(info os.FileInfo) bool {
+	if info == nil || !info.Mode().IsRegular() || info.Mode().Perm()&0400 == 0 {
+		return false
+	}
+	uid, _, _, _, ok := setupFileMeta(info)
+	return ok && uid == uint32(os.Geteuid())
+}
+
+func sameSetupFileInfo(a, b os.FileInfo) bool {
+	if a == nil || b == nil || a.Mode() != b.Mode() || a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime()) || !os.SameFile(a, b) {
+		return false
+	}
+	uidA, gidA, csecA, cnsecA, okA := setupFileMeta(a)
+	uidB, gidB, csecB, cnsecB, okB := setupFileMeta(b)
+	return okA && okB && uidA == uidB && gidA == gidB && csecA == csecB && cnsecA == cnsecB
+}
+
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	if cfg.Copy != nil {
+		out.Copy = slices.Clone(cfg.Copy)
+	}
+	if cfg.CopyModes != nil {
+		out.CopyModes = maps.Clone(cfg.CopyModes)
+	}
+	if cfg.SharedConfirmed != nil {
+		out.SharedConfirmed = slices.Clone(cfg.SharedConfirmed)
+	}
+	if cfg.SparsePresets != nil {
+		out.SparsePresets = make([]SparsePreset, len(cfg.SparsePresets))
+		for i, p := range cfg.SparsePresets {
+			out.SparsePresets[i] = SparsePreset{Name: p.Name, Paths: slices.Clone(p.Paths)}
+		}
+	}
+	return out
+}
+
+func readCachedSetupSnapshot() (*cachedSetupState, error) {
 	path, err := stateFile()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if info, serr := os.Stat(path); serr == nil && cacheableSetupFileInfo(info) {
+		setupStateCache.mu.Lock()
+		cached := setupStateCache.entry
+		if cached != nil && cached.path == path && sameSetupFileInfo(cached.info, info) {
+			setupStateCache.mu.Unlock()
+			return cached, nil
+		}
+		setupStateCache.mu.Unlock()
+	}
+
 	lp, err := lockFile()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	lock, err := os.OpenFile(lp, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lock.Close()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
-		return fmt.Errorf("锁定工作树配置失败：%v", err)
+		return nil, fmt.Errorf("锁定工作树配置失败：%v", err)
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	before, berr := os.Stat(path)
 	f, err := readState(path)
+	if err != nil {
+		invalidateSetupStateCache()
+		return nil, err
+	}
+	snap := &cachedSetupState{path: path, state: f}
+	after, aerr := os.Stat(path)
+	if berr == nil && aerr == nil && cacheableSetupFileInfo(before) && sameSetupFileInfo(before, after) && time.Since(after.ModTime()) >= 2*time.Second {
+		snap.info = after
+		setupStateCache.mu.Lock()
+		setupStateCache.entry = snap
+		setupStateCache.mu.Unlock()
+	} else {
+		invalidateSetupStateCache()
+	}
+	return snap, nil
+}
+
+// withRead runs fn with a read-only view of the state file, reusing the
+// stat-validated in-memory snapshot when settled and falling back to LOCK_SH.
+// Callers must treat the maps, slices, and pointers inside *file as read-only.
+func withRead(fn func(*file) error) error {
+	snap, err := readCachedSetupSnapshot()
 	if err != nil {
 		return err
 	}
-	return fn(&f)
+	cp := snap.state
+	return fn(&cp)
 }
 
 // stateKind is worktree-setup.json (D68). InPlace: an empty default is not
@@ -305,7 +422,9 @@ func readState(path string) (file, error) {
 
 func writeState(path string, f file) error {
 	f.Version = stateKind.Current
-	return stateKind.Write(path, f)
+	err := stateKind.Write(path, f)
+	invalidateSetupStateCache()
+	return err
 }
 
 // Checkout describes the selected directory's repository identity.
@@ -459,7 +578,7 @@ func Configs() (portBase int, repos map[string]Config, err error) {
 	err = withRead(func(f *file) error {
 		repos = make(map[string]Config, len(f.Repos))
 		for k, v := range f.Repos {
-			repos[k] = v
+			repos[k] = cloneConfig(v)
 		}
 		if f.PortBase != 0 {
 			portBase = portBaseOf(*f)
@@ -723,7 +842,7 @@ func (c Config) copyMode(pattern string) CopyMode {
 }
 
 func configView(c Checkout, base int, cfg Config) View {
-	view := View{Repo: c.Repo, PortBase: base, Config: cfg, Supported: true}
+	view := View{Repo: c.Repo, PortBase: base, Config: cloneConfig(cfg), Supported: true}
 	if c.Worktree {
 		view.Worktree = c.Path
 	}
@@ -764,28 +883,21 @@ func StatusForPath(path string) (Status, bool) {
 		}
 	}
 	// A restored file can omit a setup still running in this process.
+	snap, readErr := readCachedSetupSnapshot()
+	if readErr != nil {
+		return unknownStatus(keys[0], readErr), true
+	}
 	var matchedKey string
 	var matchedAlloc Allocation
 	var found bool
-	readErr := withRead(func(f *file) error {
-		for _, key := range keys {
-			if a, ok := f.Allocations[key]; ok || currentRun(key) != nil {
-				matchedKey, matchedAlloc, found = key, a, true
-				return nil
-			}
+	for _, key := range keys {
+		if a, ok := snap.state.Allocations[key]; ok || currentRun(key) != nil {
+			matchedKey, matchedAlloc, found = key, a, true
+			break
 		}
-		if canonKey != "" {
-			for k, a := range f.Allocations {
-				if paths.Canonical(k) == canonKey {
-					matchedKey, matchedAlloc, found = k, a, true
-					return nil
-				}
-			}
-		}
-		return nil
-	})
-	if readErr != nil {
-		return unknownStatus(keys[0], readErr), true
+	}
+	if !found && canonKey != "" {
+		matchedKey, matchedAlloc, found = snap.canonicalLookup(canonKey)
 	}
 	if !found {
 		return Status{Worktree: keys[0], State: StateNone}, false
@@ -886,6 +998,25 @@ func (c Checkout) status() Status {
 
 func (c Checkout) summary() Status {
 	worktree := c.Path
+	// Fast read-only path: settled records that need no orphan reconciliation
+	// avoid taking exclusive LOCK_EX across concurrent terminal/env queries.
+	if snap, rerr := readCachedSetupSnapshot(); rerr == nil {
+		a, ok := snap.state.Allocations[worktree]
+		if run := currentRun(worktree); run != nil && !sameRun(run.attempt, a) {
+			a, ok = run.attempt, true
+		}
+		if err := c.checkAllocation(a); err == nil {
+			if !ok {
+				return Status{Worktree: worktree, State: StateNone}
+			}
+			if a.State != StatePending && a.State != StateRunning {
+				return summaryFrom(worktree, a)
+			}
+			if _, changed := reconcile(a, time.Now(), activeRun(worktree, a)); !changed {
+				return summaryFrom(worktree, a)
+			}
+		}
+	}
 	var a Allocation
 	var ok bool
 	// Read, decide and write under the same exclusive lock. The runner's
@@ -989,11 +1120,21 @@ func statusFrom(worktree string, a Allocation) Status {
 }
 
 func summaryFrom(worktree string, a Allocation) Status {
+	var exitCode *int
+	if a.ExitCode != nil {
+		v := *a.ExitCode
+		exitCode = &v
+	}
+	var finished *time.Time
+	if a.Finished != nil {
+		v := *a.Finished
+		finished = &v
+	}
 	s := Status{
 		checkoutID: a.CheckoutID,
 		Worktree:   worktree, Repo: a.Repo, State: a.State, Port: a.Port,
-		Command: a.Command, ExitCode: a.ExitCode, Error: a.Error, LogPath: a.Log,
-		Started: a.Started, Finished: a.Finished,
+		Command: a.Command, ExitCode: exitCode, Error: a.Error, LogPath: a.Log,
+		Started: a.Started, Finished: finished,
 	}
 	if a.Port > 0 {
 		s.PortRange = a.PortRange()

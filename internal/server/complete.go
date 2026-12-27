@@ -967,15 +967,16 @@ func (s *Server) completeSessionList(w http.ResponseWriter, r *http.Request) {
 			own = sessionHomeKey(m.Profile.Engine, providers.BindExplicit(m).SessionID, providers.RunSessionHome(m))
 		}
 	}
-	views, err := s.sessionViews(r.Context(), ws, []workspace.Workspace{ws}, q.Get("q"))
+	rows, _, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, false, q.Get("q"), false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	out := []sessionCompletion{}
+	var homes canonicalHomes
 	mine, workers := 0, 0
-	for _, v := range views { // newest first
-		if sessionHomeKey(v.Engine, v.ID, v.Home) == own {
+	for v := range rows { // newest first
+		if own != "" && homes.key(v.Engine, v.ID, v.Home) == own {
 			continue
 		}
 		c := sessionCompletion{Source: v.Source, Engine: v.Engine, ID: v.ID, Title: v.Title, CLI: sessionCLI(v), Updated: v.Updated, Worker: v.Worker != "" || v.Kind == sessions.KindHeadless}
@@ -986,6 +987,9 @@ func (s *Server) completeSessionList(w http.ResponseWriter, r *http.Request) {
 		if *n < completeSessions {
 			*n++
 			out = append(out, c)
+			if mine >= completeSessions && workers >= completeSessions {
+				break
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1013,14 +1017,16 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("engine 只能是 claude 或 codex"))
 		return
 	}
-	views, indexed, err := s.sessionViewsWithList(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
+	rows, indexed, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	var matched []sessionView
 	var candidates []sessions.Session
-	for _, v := range views {
+	for v := range rows {
 		if v.Engine == engine && v.ID == id {
+			matched = append(matched, v)
 			candidates = append(candidates, v.Session)
 		}
 	}
@@ -1047,8 +1053,8 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	selected := sessions.SessionSource(sess)
-	i := slices.IndexFunc(views, func(v sessionView) bool { return v.Source == selected })
-	v := views[i]
+	i := slices.IndexFunc(matched, func(v sessionView) bool { return v.Source == selected })
+	v := matched[i]
 	changes, err := providers.SessionChanges(engine, id, sess.Transcript)
 	var files []string
 	for _, c := range changes {

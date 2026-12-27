@@ -584,7 +584,7 @@ extension TunnelWiringTests {
 
         let send = try LoomSource.slice(source, from: "private func send(_ line: Data)", to: "private func sendPing()")
         XCTAssertTrue(send.contains("guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }"))
-        XCTAssertTrue(send.contains("self.controlDown(.network(describe(error)), cause: .networkError)"))
+        XCTAssertTrue(send.contains("self.controlDown(.network(describeEstablished(error)), cause: .networkError)"))
 
         let socks = try LoomSource.slice(source, from: "final class SocksHandshake:", to: "\n#endif")
         XCTAssertTrue(socks.contains("private var timeoutWork: DispatchWorkItem?"))

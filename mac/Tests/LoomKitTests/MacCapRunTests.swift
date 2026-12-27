@@ -81,6 +81,16 @@ final class MacCapRunTests: XCTestCase {
         }
         XCTAssertThrowsError(try MacCapToolRule.resolve("./echo", args: [], rules: [], allowAll: true))
         XCTAssertThrowsError(try MacCapToolRule.resolve("/bin", args: [], rules: [], allowAll: true))
+        XCTAssertThrowsError(try MacCapToolRule.resolve("python3 -c 'open(\"/tmp/x\")'", args: [], rules: [], allowAll: true)) { error in
+            let mc = error as? MacCapError
+            XCTAssertEqual(mc?.code, .usage)
+            XCTAssertTrue(mc?.message.contains("不经过 shell") == true, "\(String(describing: mc))")
+        }
+        XCTAssertThrowsError(try MacCapToolRule.resolve("python3 --version", args: [], rules: [], allowAll: true)) { error in
+            let mc = error as? MacCapError
+            XCTAssertEqual(mc?.code, .notFound)
+            XCTAssertTrue(mc?.message.contains("不经过 shell") == true, "\(String(describing: mc))")
+        }
     }
 
     func testAllowAllUsesOrderedAbsoluteSearchDirectories() throws {

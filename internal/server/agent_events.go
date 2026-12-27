@@ -34,6 +34,7 @@ type agentEvent struct {
 	Compacting   bool      `json:"compacting,omitempty"`
 	CompactingAt time.Time `json:"compactingAt,omitzero"`
 	Removed      bool      `json:"removed,omitempty"`
+	Snapshot     bool      `json:"snapshot,omitempty"`
 	// Title also carries the managed card's resolved title, so title-only
 	// changes publish even when the transcript revision is unchanged.
 	// Terminal/Title/Pinned carry a user rename of a terminal that is not a
@@ -119,6 +120,7 @@ func (e agentEvent) sameAs(o agentEvent) bool {
 	e.stuckAt, o.stuckAt = time.Time{}, time.Time{}
 	e.notice, o.notice = nil, nil
 	e.rawJSON, o.rawJSON = "", ""
+	e.Snapshot, o.Snapshot = false, false
 	e.listed, o.listed, e.order, o.order = 0, 0, 0, 0
 	return e == o
 }
@@ -704,7 +706,7 @@ func (h *agentHub) takeSignals(sub *agentSub, ws string, refresh bool) []agentEv
 	return out
 }
 
-func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, known map[string]string, pending []agentEvent, emit func(agentEvent) bool) bool {
+func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, known map[string]string, pending []agentEvent, initialSnapshot bool, emit func(agentEvent) bool) bool {
 	if ctx.Err() != nil {
 		return true
 	}
@@ -766,6 +768,10 @@ func (h *agentHub) sendCards(ctx context.Context, sub *agentSub, ws string, know
 			}
 		}
 		ev.listed = cut
+		if initialSnapshot {
+			ev.Snapshot = true
+			ev.rawJSON = ""
+		}
 		h.subMu.Lock()
 		sub.noteRunLocked(run, ev.WS, ev.launch.id, ev.order)
 		h.subMu.Unlock()
@@ -1503,7 +1509,7 @@ func (s *Server) consumeAgentEvents(ctx context.Context, sub *agentSub, ws strin
 			}
 			batch = batch[1:]
 		}
-		return !refresh || h.sendCards(ctx, sub, ws, sub.cursor.known(), batch, emit)
+		return !refresh || h.sendCards(ctx, sub, ws, sub.cursor.known(), batch, false, emit)
 	}
 	var raceWake, background <-chan struct{}
 	if signal != nil {
@@ -1511,7 +1517,7 @@ func (s *Server) consumeAgentEvents(ctx context.Context, sub *agentSub, ws strin
 		defer stop()
 		raceWake = ch
 	}
-	if initial && !h.sendCards(ctx, sub, ws, nil, nil, emit) {
+	if initial && !h.sendCards(ctx, sub, ws, nil, nil, true, emit) {
 		return false
 	}
 	if signal != nil {

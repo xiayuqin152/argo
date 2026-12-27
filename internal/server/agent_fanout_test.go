@@ -33,7 +33,7 @@ func agentEventStreamFixture(t *testing.T) *Server {
 // Drive one resync or poll tick synchronously in tests.
 func (h *agentHub) resync(ctx context.Context, sub *agentSub, ws string, known map[string]string) []agentEvent {
 	var out []agentEvent
-	h.sendCards(ctx, sub, ws, maps.Clone(known), h.takeSignals(sub, ws, true), func(ev agentEvent) bool {
+	h.sendCards(ctx, sub, ws, maps.Clone(known), h.takeSignals(sub, ws, true), false, func(ev agentEvent) bool {
 		if ev.Removed {
 			delete(known, ev.Run)
 		} else if ev.card() {

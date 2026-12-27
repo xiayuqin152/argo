@@ -126,7 +126,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 				fail(w, err)
 				return
 			}
-			fgProcs = providers.ForegroundProcesses(info.PID)
+			fgProcs = s.terminalObservations.foreground(info, providers.ForegroundProcesses)
 			if err := ctx.Err(); err != nil {
 				fail(w, err)
 				return
@@ -167,13 +167,13 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		procs := providers.ForegroundProcesses(info.PID)
+		procs := s.terminalObservations.foreground(info, providers.ForegroundProcesses)
 		if err := ctx.Err(); err != nil {
 			fail(w, err)
 			return
 		}
 		fgProcs = procs
-		u, proven := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{wantUsage: true}, nil)
+		u, proven := s.unmanagedReadWithCache(ctx, info, procs, unmanagedReadOpts{wantUsage: true, useBindingCache: true}, nil)
 		if err := ctx.Err(); err != nil {
 			fail(w, err)
 			return
@@ -391,7 +391,7 @@ func (s *Server) terminalChatModels(w http.ResponseWriter, r *http.Request) {
 		}
 		defaultModel = cleanChatModelValue(providers.ResolveDefaultModelAt(p, cwd, p.Path).Model)
 	}
-	writeJSON(w, http.StatusOK, chatModelsResponse{
+	writeConditionalJSON(w, r, chatModelsResponse{
 		Engine:  engine,
 		Managed: managed,
 		Profile: profileName,

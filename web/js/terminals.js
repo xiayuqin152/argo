@@ -269,11 +269,11 @@ if (typeof document !== 'undefined') {
     termBatch.flushAll();
     if (!document.hidden) {
       for (const p of panes.values()) {
-        if (p._updateDirty && (visiblePane(p.key) || p.chat?.active)) { p._updateDirty = false; p.update(); }
+        if (p._updateDirty && visiblePane(p.key)) { p._updateDirty = false; p.update(); }
         p.sendViewerReady?.();
       }
       const fp = floating?.pane;
-      if (fp?._updateDirty && (floating.visible(fp) || fp.chat?.active)) { fp._updateDirty = false; fp.update(); }
+      if (fp?._updateDirty && floating.visible(fp)) { fp._updateDirty = false; fp.update(); }
       if (typeof refreshAgentState === 'function') refreshAgentState();
     }
   });
@@ -294,7 +294,7 @@ const titleUiSoon = soon(() => {
       const floated = isFloating(p);
       if (host === activeHost && p.ws === app.wsId && p.ctx === activeCtx) dirtyTabs = true;
       const shown = floated ? floating.visible(p) : (host === activeHost && visiblePane(p.key));
-      if (shown || p.chat?.active) { p._updateDirty = false; p.update(); }
+      if (shown) { p._updateDirty = false; p.update(); }
       else p._updateDirty = true;
       if (floated) floating.paint();
     }
@@ -303,7 +303,7 @@ const titleUiSoon = soon(() => {
   if (p?.titleDirty && !p.released) {
     p.titleDirty = false;
     if (p.hostID === activeHost && p.ws === app.wsId && p.ctx === activeCtx) dirtyTabs = true;
-    if (floating.visible(p) || p.chat?.active) { p._updateDirty = false; p.update(); }
+    if (floating.visible(p)) { p._updateDirty = false; p.update(); }
     else p._updateDirty = true;
     floating.paint();
   }
@@ -2585,8 +2585,7 @@ class TerminalPane {
       }
       if (infoChanged || this._updateDirty || !wasObserved) {
         const isVisible = typeof visiblePane !== 'function'
-          || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key))
-          || !!this.chat?.active;
+          || (isFloating(this) ? (typeof floating !== 'undefined' && !!floating?.visible?.(this)) : visiblePane(this.key));
         if (isVisible) {
           this._updateDirty = false;
           this.update(batch ? { dedupe: false } : undefined);
@@ -2714,38 +2713,47 @@ class TerminalPane {
       if (!this.el?.isConnected || !this.el.offsetWidth) return;
       if (this.released) this.revive();
       else if (!this.term) this.makeTerm();
-      const timing = switchTimings.pending(this);
-      switchTimings.stop(timing, 'non-xterm-surface');
       if (!this.sock) this.connect();
       pool.touch(poolKey(this.id, this.hostID));
       if (this._updateDirty) { this._updateDirty = false; this.update(); }
-      this.sendViewerReady?.();
-      return;
+      if (this.chat?.active) {
+        const timing = switchTimings.pending(this);
+        switchTimings.stop(timing, 'non-xterm-surface');
+        this.sendViewerReady?.();
+        return;
+      }
     }
     if (!this.host.isConnected || !this.host.offsetWidth) return;
     if (this.released) this.revive();
     else if (!this.term) this.makeTerm();
+    if (this._updateDirty) { this._updateDirty = false; this.update(); }
+    if (this.chat?.active) {
+      const timing = switchTimings.pending(this);
+      switchTimings.stop(timing, 'non-xterm-surface');
+      if (!this.sock) this.connect();
+      pool.touch(poolKey(this.id, this.hostID));
+      this.sendViewerReady?.();
+      return;
+    }
+    if (!this.host.isConnected || !this.host.offsetWidth) return;
     this.syncFont({ refit });
     // A hidden pane's last frame of output may still be queued; it belongs on
     // screen before the reveal continues.
     this.flushOutbox();
     const timing = switchTimings.pending(this);
     switchTimings.mark(timing, 'outputFlushMs');
-    if (this.chat?.active) switchTimings.stop(timing, 'non-xterm-surface');
     // W1: a pane the background queue has not reached yet is connected now,
     // ahead of the queue, because the user is looking at it.
     if (!this.sock) this.connect();
     pool.touch(poolKey(this.id, this.hostID));
     if (this.opened) {
       this._gridCache = null;
-      if (this._updateDirty) { this._updateDirty = false; this.update(); }
       this.reattachWebgl();
       this.term?._core?._viewport?.queueSync?.();
       this.sendViewerReady?.();
       return;
     }
     this._gridCache = null;
-    if (this._updateDirty) { this._updateDirty = false; this.update(); }
     this.openTerm();
     this.opened = true;
     this.attachWebgl();
@@ -5736,7 +5744,10 @@ function setZoom(ctx, tab, next, handoffKey = null) {
       for (const k of leafKeys(tab.tree)) {
         if (k === before) continue;
         const p = panes.get(k);
-        if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
+        if (p && (typeof isFloating !== 'function' || !isFloating(p))) {
+          if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+          if (p.chat && !p.chat.disposed) p.chat.onReveal?.();
+        }
       }
     }
     bgPump();
@@ -5895,6 +5906,17 @@ function renderTab(ctx, tab, syncCloseButtons = true) {
     }
   }
   renderTabHeaders(el, tab, ctx);
+  if (!el.hidden && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
+    const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
+    for (const k of leafKeys(tab.tree)) {
+      if (zk && k !== zk) continue;
+      const p = panes.get(k);
+      if (p?._updateDirty && (typeof isFloating !== 'function' || !isFloating(p))) {
+        p._updateDirty = false;
+        p.update?.({ dedupe: false });
+      }
+    }
+  }
   dedupeHeads(tab);
   applyBroadcast(tab);
   if (syncCloseButtons) syncPaneCloseButtons([el]);
@@ -6320,10 +6342,16 @@ function renderContext(ctx, changedTabs = null) {
       if (el.hidden !== hidden) {
         el.hidden = hidden;
         if (!hidden && ctx === cur() && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab?.tree) {
+          const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
           for (const k of leafKeys(tab.tree)) {
+            if (zk && k !== zk) continue;
             const p = panes.get(k);
-            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
+            if (p && (typeof isFloating !== 'function' || !isFloating(p))) {
+              if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+              if (p.chat && !p.chat.disposed) p.chat.onReveal?.();
+            }
           }
+          refitRevealedTab(ctx, tab, el);
         }
       }
     }
@@ -6379,7 +6407,9 @@ function activate(tabId) {
         if (suppressRevealKey && k === suppressRevealKey) continue;
         if (zk && k !== zk) continue;
         const p = panes.get(k);
-        if (!p?.chat || p.chat.disposed || (typeof isFloating === 'function' && isFloating(p))) continue;
+        if (!p || (typeof isFloating === 'function' && isFloating(p))) continue;
+        if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+        if (!p.chat || p.chat.disposed) continue;
         const wantLatest = (revealLatest && k === focusedKey)
           || (unreadPanes.has(p) && (wasHidden || k === focusedKey))
           || (wasHidden && p.chat.tailEnd !== undefined);
@@ -6507,6 +6537,7 @@ export function focusTerminal(id, { intent = beginNavigation(), valid = () => tr
   tab.focus = key;
   activate(tab.id, wantLatest ? { suppressRevealKey: key } : undefined);
   renderTab(p.ctx, tab);
+  if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
   if (wantLatest && p.chat && !p.chat.disposed) p.chat.revealLatest?.();
   const current = () => intent() && valid() && !!p.el?.isConnected && p.ctx === cur() && T()?.active === tab.id;
   if (!current()) return true;
@@ -7168,10 +7199,16 @@ function settleWorkspace(list, { save = true, prune = true, startedAt } = {}) {
       if (el.hidden !== hidden) {
         el.hidden = hidden;
         if (!hidden && typeof cur === 'function' && ctx === cur() && el._tab?.tree && typeof panes !== 'undefined' && typeof leafKeys === 'function') {
+          const zk = typeof zoomKey === 'function' ? zoomKey(el._tab) : null;
           for (const k of leafKeys(el._tab.tree)) {
+            if (zk && k !== zk) continue;
             const p = panes.get(k);
-            if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
+            if (p && (typeof isFloating !== 'function' || !isFloating(p))) {
+              if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+              if (p.chat && !p.chat.disposed) p.chat.onReveal?.();
+            }
           }
+          refitRevealedTab(ctx, el._tab, el);
         }
       }
     }
@@ -7374,9 +7411,14 @@ export function showContext(ctx) {
   if (tab) noteTabSwitch(tab, 'reveal');
   renderContext(ctx);
   if (wasSpaceHidden && tabAlreadyUnhidden && space(ctx).tabEls.get(tab.id)?.hidden === false && typeof panes !== 'undefined' && typeof leafKeys === 'function' && tab.tree) {
+    const zk = typeof zoomKey === 'function' ? zoomKey(tab) : null;
     for (const k of leafKeys(tab.tree)) {
+      if (zk && k !== zk) continue;
       const p = panes.get(k);
-      if (p?.chat && !p.chat.disposed && (typeof isFloating !== 'function' || !isFloating(p))) p.chat.onReveal?.();
+      if (p && (typeof isFloating !== 'function' || !isFloating(p))) {
+        if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+        if (p.chat && !p.chat.disposed) p.chat.onReveal?.();
+      }
     }
   }
 }
@@ -7444,7 +7486,7 @@ export function refreshAgentState() {
     if (!p.update) continue;
     const floatOwned = typeof isFloating === 'function' ? isFloating(p) : !!fltRef?.owns?.(p);
     const vis = floatOwned ? !!fltRef?.visible?.(p) : (!hasVis || visiblePane(p.key));
-    if (vis || p.chat?.active) {
+    if (vis) {
       p._updateDirty = false;
       p.update({ dedupe: false });
       const view = p.el?.closest?.('.term-tabview');
@@ -9210,7 +9252,9 @@ export function revealVisibleChats() {
   const t = activeTab();
   const zk = t && zoomKey(t);
   for (const p of tabPanes(t)) {
-    if (!p?.chat || p.chat.disposed || isFloating(p) || (zk && p.key !== zk)) continue;
+    if (!p || isFloating(p) || (zk && p.key !== zk)) continue;
+    if (p._updateDirty) { p._updateDirty = false; p.update?.(); }
+    if (!p.chat || p.chat.disposed) continue;
     p.chat.onReveal?.();
   }
 }

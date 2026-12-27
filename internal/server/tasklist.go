@@ -106,6 +106,8 @@ type taskRecords struct {
 	dirValid     bool
 	known        map[string]*taskEntry // active / recent (!old) readable tasks
 	oldIDs       map[string]oldTask    // ended tasks older than recentTasks (full TaskMeta evicted)
+	oldIDsHash   [sha256.Size]byte     // precomputed digest of oldIDs so 10s polls skip 5k-key sort+hash
+	oldIDsHashed bool
 	oldCheckIDs  map[string]bool       // oldIDs whose default check can be confirmed or retried
 	oldRefreshAt time.Time
 	pendingIDs   map[string]struct{} // mid-creation or broken task IDs to re-stat even without ReadDir
@@ -131,11 +133,13 @@ type oldTask struct {
 }
 
 type taskWindow struct {
-	tasks      []providers.TaskMeta
-	broken     map[string]error
-	oldIDs     map[string]oldTask
-	successors []providers.TaskMeta // includes ended successors outside the window
-	entries    []*taskEntry         // parallel to tasks, for the response cache fingerprint
+	tasks        []providers.TaskMeta
+	broken       map[string]error
+	oldIDs       map[string]oldTask
+	oldIDsHash   [sha256.Size]byte
+	oldIDsHashed bool
+	successors   []providers.TaskMeta // includes ended successors outside the window
+	entries      []*taskEntry         // parallel to tasks, for the response cache fingerprint
 }
 
 // recentTasks is how long an ended task stays in GET /api/tasks (the
@@ -244,6 +248,7 @@ func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 		}
 	} else {
 		next.oldIDs, next.oldCheckIDs = prev.oldIDs, prev.oldCheckIDs
+		next.oldIDsHash, next.oldIDsHashed = prev.oldIDsHash, prev.oldIDsHashed
 		toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.known))
 		toCheck = slices.AppendSeq(toCheck, maps.Keys(prev.pendingIDs))
 		if refresh {
@@ -261,6 +266,7 @@ func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 	next.pendingIDs = make(map[string]struct{})
 	// A regular poll can share the evicted records until one changes.
 	editOld := func() {
+		next.oldIDsHashed = false
 		if reuseOld {
 			next.oldIDs, next.oldCheckIDs = maps.Clone(prev.oldIDs), maps.Clone(prev.oldCheckIDs)
 			reuseOld = false
@@ -340,8 +346,29 @@ func (x *taskIndex) scan(ctx context.Context) (taskWindow, error) {
 			}
 		}
 	}
+	if !next.oldIDsHashed {
+		next.oldIDsHash = hashOldTaskIDs(next.oldIDs)
+		next.oldIDsHashed = true
+	}
 	window.oldIDs = next.oldIDs
+	window.oldIDsHash = next.oldIDsHash
+	window.oldIDsHashed = true
 	return publish(window)
+}
+
+func hashOldTaskIDs(oldIDs map[string]oldTask) [sha256.Size]byte {
+	f := taskListFingerprint{buf: make([]byte, 0, 64+len(oldIDs)*96)}
+	keys := slices.Sorted(maps.Keys(oldIDs))
+	f.u64(uint64(len(keys)))
+	for _, id := range keys {
+		past := oldIDs[id]
+		f.str(id)
+		f.stamp(past.stamp)
+		f.str(past.family)
+		f.i64(past.created.UnixNano())
+		f.str(past.autoPrev)
+	}
+	return sha256.Sum256(f.buf)
 }
 
 // statTaskMeta is os.Lstat of a task's meta.json; a variable so a test can
@@ -850,16 +877,11 @@ func taskListFingerprintOf(key taskListCacheKey, ws workspace.Workspace, locatio
 		}
 		f.stamp(stamp)
 	}
-	oldIDs := slices.Sorted(maps.Keys(window.oldIDs))
-	f.u64(uint64(len(oldIDs)))
-	for _, id := range oldIDs {
-		past := window.oldIDs[id]
-		f.str(id)
-		f.stamp(past.stamp)
-		f.str(past.family)
-		f.i64(past.created.UnixNano())
-		f.str(past.autoPrev)
+	oldHash := window.oldIDsHash
+	if !window.oldIDsHashed {
+		oldHash = hashOldTaskIDs(window.oldIDs)
 	}
+	f.buf = append(f.buf, oldHash[:]...)
 	broken := slices.Sorted(maps.Keys(window.broken))
 	f.u64(uint64(len(broken)))
 	for _, id := range broken {

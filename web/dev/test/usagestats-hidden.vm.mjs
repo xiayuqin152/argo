@@ -108,7 +108,7 @@ async function checkUsageHidden() {
   for (const timer of due) timer.fn();
   await flush();
   assert.equal(requests.length, 4);
-  assert.equal(requests[3].force, true, 'the 1.2 s scan keeps asking the server to refresh');
+  assert.equal(requests[3].force, false, 'the 1.2 s scan polls progress without forcing another rescan');
   requests[3].resolve({ days: 7, scanning: true });
   await flush();
   assert.equal(timers.size, 1);
@@ -118,7 +118,7 @@ async function checkUsageHidden() {
   document.hidden = false; document.emit();
   await flush();
   assert.equal(requests.length, 5, 'visible again performs one fresh read');
-  assert.equal(requests[4].force, true);
+  assert.equal(requests[4].force, false);
   requests[4].resolve({ days: 7, scanning: false });
   await flush();
   assert.equal(timers.size, 0, 'a finished scan stays stopped');

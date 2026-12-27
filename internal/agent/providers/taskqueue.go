@@ -1566,8 +1566,8 @@ func spawnQueueDrainOnceWithExecutable(executable string, env []string) error {
 }
 
 func wakeQueueIPCContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	const defaultTimeout = 2 * time.Second
-	const interruptedTimeout = 200 * time.Millisecond
+	const defaultTimeout = 10 * time.Second
+	const interruptedTimeout = 2 * time.Second
 	if ctx == nil {
 		return context.WithTimeout(context.Background(), defaultTimeout)
 	}
@@ -1625,6 +1625,9 @@ func tryWakeQueueViaDaemon(ctx context.Context, caller drainCallerScope) (handle
 		}
 		if strings.Contains(err.Error(), "未知方法") {
 			return false, nil
+		}
+		if ctx != nil && ctx.Err() != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+			return true, ctx.Err()
 		}
 		return true, err
 	}

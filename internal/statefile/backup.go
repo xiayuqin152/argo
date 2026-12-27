@@ -270,6 +270,9 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 		if err != nil {
 			return Snapshot{}, err
 		}
+		sum := sha256.Sum256(b)
+		hexSum := hex.EncodeToString(sum[:])
+		ver, _ := versionOf(bytes.TrimSpace(b))
 		dst := filepath.Join(tmp, string(e.kind.Root), filepath.FromSlash(e.rel))
 		dir := filepath.Dir(dst)
 		if !madeDirs[dir] {
@@ -281,15 +284,13 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 		if err := os.WriteFile(dst, b, 0600); err != nil {
 			return Snapshot{}, err
 		}
-		sum := sha256.Sum256(b)
-		ver, _ := versionOf(bytes.TrimSpace(b))
 		snap.Files = append(snap.Files, SnapFile{
 			Class:   e.kind.Class,
 			Kind:    e.kind.Name,
 			Root:    e.kind.Root,
 			Rel:     e.rel,
 			Size:    int64(len(b)),
-			SHA256:  hex.EncodeToString(sum[:]),
+			SHA256:  hexSum,
 			Version: ver,
 		})
 	}
@@ -298,9 +299,11 @@ func takeSnapshot(d Dirs, reason, build string, skipUnchanged bool, preloaded []
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "manifest.json"), append(b, '\n'), 0600); err != nil {
+	manifestTarget := filepath.Join(tmp, "manifest.json")
+	if err := os.WriteFile(manifestTarget, append(b, '\n'), 0600); err != nil {
 		return Snapshot{}, err
 	}
+	writeSnapshotHeader(tmp, snap, manifestTarget, false)
 	final := filepath.Join(root, snap.ID)
 	if err := os.Rename(tmp, final); err != nil {
 		return Snapshot{}, err
@@ -357,11 +360,60 @@ func pruneWithList(d Dirs, reason string, newest Snapshot, existing []Snapshot, 
 }
 
 type snapshotHeader struct {
-	Version int       `json:"version"`
-	ID      string    `json:"id"`
-	Created time.Time `json:"created"`
-	Reason  string    `json:"reason"`
-	Build   string    `json:"build,omitempty"`
+	Version          int       `json:"version"`
+	ID               string    `json:"id"`
+	Created          time.Time `json:"created"`
+	Reason           string    `json:"reason"`
+	Build            string    `json:"build,omitempty"`
+	ManifestSize     int64     `json:"manifestSize,omitempty"`
+	ManifestModNano  int64     `json:"manifestModNano,omitempty"`
+	ManifestDev      uint64    `json:"manifestDev,omitempty"`
+	ManifestIno      uint64    `json:"manifestIno,omitempty"`
+	ManifestCtimNano int64     `json:"manifestCtimNano,omitempty"`
+}
+
+func writeSnapshotHeader(dir string, snap Snapshot, manifestPath string, atomic bool) {
+	mst, err := os.Lstat(manifestPath)
+	if err != nil || !mst.Mode().IsRegular() {
+		return
+	}
+	dev, ino, ctimNano, ok := manifestFileIdentity(mst)
+	if !ok {
+		return
+	}
+	hdr := snapshotHeader{
+		Version:          snap.Version,
+		ID:               snap.ID,
+		Created:          snap.Created,
+		Reason:           snap.Reason,
+		Build:            snap.Build,
+		ManifestSize:     mst.Size(),
+		ManifestModNano:  mst.ModTime().UnixNano(),
+		ManifestDev:      dev,
+		ManifestIno:      ino,
+		ManifestCtimNano: ctimNano,
+	}
+	hb, herr := json.Marshal(hdr)
+	if herr != nil {
+		return
+	}
+	headerPath := filepath.Join(dir, "header.json")
+	if atomic {
+		if WriteAtomic(headerPath, append(hb, '\n')) != nil {
+			_ = os.Remove(headerPath)
+		}
+		return
+	}
+	_ = os.WriteFile(headerPath, append(hb, '\n'), 0600)
+}
+
+func readRegularSmallFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := paths.OpenRegular(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 func scanSnapshots(d Dirs, includeFiles bool) ([]Snapshot, []string, error) {
@@ -380,7 +432,42 @@ func scanSnapshots(d Dirs, includeFiles bool) ([]Snapshot, []string, error) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
-		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		manifestPath := filepath.Join(dir, "manifest.json")
+		mf, err := paths.OpenRegular(manifestPath, os.O_RDONLY, 0)
+		if err != nil {
+			unreadable = append(unreadable, dir)
+			continue
+		}
+		if !includeFiles {
+			if hb, herr := readRegularSmallFile(filepath.Join(dir, "header.json"), 64<<10); herr == nil {
+				var h snapshotHeader
+				if json.Unmarshal(hb, &h) == nil && h.ID == e.Name() && h.ManifestSize > 0 && h.ManifestIno != 0 && h.ManifestCtimNano != 0 {
+					mst, serr := mf.Stat()
+					if serr == nil && mst.Mode().IsRegular() {
+						dev, ino, ctimNano, ok := manifestFileIdentity(mst)
+						if ok && mst.Size() == h.ManifestSize && mst.ModTime().UnixNano() == h.ManifestModNano &&
+							dev == h.ManifestDev && ino == h.ManifestIno && ctimNano == h.ManifestCtimNano &&
+							time.Since(time.Unix(0, ctimNano)) >= 50*time.Millisecond {
+							_ = mf.Close()
+							s := Snapshot{
+								Version: h.Version,
+								ID:      h.ID,
+								Created: h.Created,
+								Reason:  h.Reason,
+								Build:   h.Build,
+								Dir:     dir,
+							}
+							_, perr := os.Lstat(filepath.Join(dir, pinFile))
+							s.Pinned = perr == nil
+							out = append(out, s)
+							continue
+						}
+					}
+				}
+			}
+		}
+		b, err := io.ReadAll(mf)
+		_ = mf.Close()
 		if err != nil {
 			unreadable = append(unreadable, dir)
 			continue
@@ -941,12 +1028,15 @@ func ScrubBackups(d Dirs, trees []string, fn ScrubFunc) (int, error) {
 		}
 		if changed {
 			s.Files = files
+			manifestPath := filepath.Join(s.Dir, "manifest.json")
 			b, err := json.MarshalIndent(s, "", "  ")
 			if err == nil {
-				err = WriteAtomic(filepath.Join(s.Dir, "manifest.json"), append(b, '\n'))
+				err = WriteAtomic(manifestPath, append(b, '\n'))
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("备份 %s 的清单：%w", s.ID, err))
+			} else {
+				writeSnapshotHeader(s.Dir, s, manifestPath, true)
 			}
 		}
 	}

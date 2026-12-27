@@ -524,13 +524,13 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         let owed = drops.report(Self.instant())
         conn.send(content: ControlMessage.clientHello(version: version, lastDisconnect: owed), completion: .contentProcessed { [weak self] error in
             guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }
-            self.controlDown(.network(describe(error)), cause: .networkError)
+            self.controlDown(.network(describeEstablished(error)), cause: .networkError)
         })
         if let owed { dropAck = (sendPing(), owed.at) }
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, g == self.generation else { return }
             switch state {
-            case .failed(let error): self.controlDown(.network(describe(error)))
+            case .failed(let error): self.controlDown(.network(describeEstablished(error)))
             case .cancelled: self.controlDown(.network("与远程的控制连接已关闭"))
             default: break
             }
@@ -560,7 +560,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
             }
             guard self.drainControl(g) else { return }
             if isComplete || error != nil {
-                self.controlDown(.network(error.map(describe) ?? "网关关闭了控制连接"),
+                self.controlDown(.network(error.map(describeEstablished) ?? "网关关闭了控制连接"),
                                  cause: error == nil ? .serverClosed : .networkError)
             } else {
                 self.readControl(conn, g)
@@ -636,7 +636,7 @@ public final class Tunnel: MacCapChannelTransport, @unchecked Sendable {
         let g = generation
         control?.send(content: line, completion: .contentProcessed { [weak self] error in
             guard let self, let error, g == self.generation, !self.stopped, self.control != nil else { return }
-            self.controlDown(.network(describe(error)), cause: .networkError)
+            self.controlDown(.network(describeEstablished(error)), cause: .networkError)
         })
     }
 
