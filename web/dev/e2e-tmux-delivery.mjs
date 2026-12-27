@@ -18,13 +18,8 @@ const env = { ...runMarker(), TMUX_TMPDIR: runtime, HOME: `${runtime}/home`, PAT
 for (const [key, dir] of Object.entries({ XDG_CONFIG_HOME: 'config', XDG_STATE_HOME: 'state', XDG_DATA_HOME: 'data', XDG_CACHE_HOME: 'cache', XDG_RUNTIME_DIR: 'run' })) env[key] = `${runtime}/${dir}`;
 for (const dir of [...Object.values(env).filter((v) => v.startsWith(runtime) && !v.includes(':')), `${runtime}/bin`]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 fs.symlinkSync('/usr/bin/tmux', `${runtime}/bin/tmux`);
-// Optional tool readiness is satisfied locally; this scenario never opens the editor.
+// Optional tool readiness is satisfied locally.
 fs.writeFileSync(`${runtime}/bin/rg`, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-const vscodeInstall = `${env.XDG_DATA_HOME}/loom/vscode/openvscode-server-v1.109.5-linux-x64`;
-for (const [file, mode] of [[`${vscodeInstall}/bin/openvscode-server`, 0o700], [`${vscodeInstall}/node`, 0o700], [`${vscodeInstall}/out/server-main.js`, 0o600]]) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '# fixture only: editor is not exercised\n', { mode });
-}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const wait = async (fn, what, ms = 30000) => { const end = Date.now() + ms; let last; while (Date.now() < end) { try { last = await fn(); if (last) return last; } catch (e) { last = e.message; } await sleep(60); } throw new Error(`timeout ${what}: ${JSON.stringify(last)}`); };
 const checks = [], errors = [], children = [];
@@ -89,8 +84,8 @@ try {
   await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('loom.lastWs.self', ${JSON.stringify(JSON.stringify(ws.id))});` });
   await page.send('Page.navigate', { url: `${base}/?t=${token}` });
   const ev = (js) => page.evaluate(js);
-  await wait(() => ev(`document.documentElement.dataset.ready === '1' && document.querySelector('.external-sessions')`), 'page');
-  await ev(`document.querySelector('.external-sessions > summary').click()`);
+  await wait(() => ev(`document.documentElement.dataset.ready === '1' && !!window.loom`), 'page');
+  await ev(`window.loom.command('externalSessions')`);
   const row = `.external-session-row[data-session="${sid}"]`;
   await wait(() => ev(`!!document.querySelector(${JSON.stringify(row)})?.parentElement.querySelector('.external-send:not([hidden])')`), 'send button');
   const open = async () => { await ev(`document.querySelector(${JSON.stringify(row)}).parentElement.querySelector('.external-send').click()`); await wait(() => ev(`!!document.querySelector('.external-delivery textarea')`), 'delivery editor'); };
@@ -141,9 +136,9 @@ try {
   const activity = await api('GET', '/api/activity?ws=' + ws.id);
   ok(activity.items.filter((it) => it.id.startsWith('delivery/')).length === 6 && activity.items.some((it) => it.failed), 'all sends, refusals and cancellation appear in the activity timeline');
   await ev(`window.loom.command('activityTimeline')`);
-  await wait(() => ev(`document.querySelector('#activity-timeline .at-row[data-id^="delivery/"]')`), 'delivery timeline row');
+  await wait(() => ev(`!!document.querySelector('#activity-timeline .at-row[data-id^="delivery/"]')`), 'delivery timeline row');
   await ev(`document.querySelector('#activity-timeline .at-row[data-id^="delivery/"]').click()`);
-  await wait(() => ev(`document.querySelector('#activity-timeline').hidden && document.querySelector('.session-view-pane')`), 'timeline opens outside conversation');
+  await wait(() => ev(`document.querySelector('#activity-timeline').hidden && !!document.querySelector('.session-view-pane')`), 'timeline opens outside conversation');
   ok(true, 'timeline receipt opens its outside conversation as a read-only view');
   ok((await api('GET', '/api/terminals')).length === 0, 'hosted delivery creates no Argo PTY and leaves the outside CLI alive');
   ok(errors.length === 0, 'no JavaScript exceptions: ' + errors.join('\n'));

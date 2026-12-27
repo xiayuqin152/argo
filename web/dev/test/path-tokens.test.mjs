@@ -1,19 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
+import { codePath } from '../../js/path-tokens.js';
 import { findPathTokens } from '../../js/linkage.js';
-
-// FT85-01: the page and loom-bridge share one rule set. loomd embeds web/ and
-// the extension separately, so the two files must stay byte-identical.
-test('web and loom-bridge path-tokens.js are one file', () => {
-  const web = fs.readFileSync(new URL('../../js/path-tokens.js', import.meta.url));
-  const bridgeFile = new URL('../../../vscode-ext/loom-bridge/path-tokens.js', import.meta.url);
-  assert.ok(web.equals(fs.readFileSync(bridgeFile)), 'copy vscode-ext/loom-bridge/path-tokens.js to web/js/');
-  const bridge = createRequire(import.meta.url)(bridgeFile.pathname);
-  const text = 'see `internal/a.go:5` and web/js/usage.js:176';
-  assert.deepEqual(bridge.findPathTokens(text), findPathTokens(text));
-});
 
 test('path tokens preserve raw boundaries and the existing display/path fields', () => {
   for (const [source, visible, raw, path, line, col] of [
@@ -33,13 +21,12 @@ test('path tokens preserve raw boundaries and the existing display/path fields',
 });
 
 test('codePath: a whole code span with an optional line range', () => {
-  const { codePath } = globalThis.loomPathTokens;
   for (const [text, want] of [
     ['internal/agent/state/stuck.go:57-67', ['internal/agent/state/stuck.go', 57, 67]],
     ['web/js/usage.js:176', ['web/js/usage.js', 176, 176]],
     ['/仓库/中文 文件.go:12:3', ['/仓库/中文 文件.go', 12, 12]],
     ['README.md', ['README.md', 0, 0]],
-    ['a.go:5:3-9', null], ['a.go:9-3', null], ['go test ./...', null], ['README', null],
+    ['a.go:5:3-9', ['a.go', 5, 9]], ['a.go:5:3-2', null], ['a.go:9-3', null], ['go test ./...', null], ['README', null],
     ['https://h/a.go:3', null], ['//h/a.go', null], ['a.go\n:3', null], ['./', null],
   ]) {
     const p = codePath(text);

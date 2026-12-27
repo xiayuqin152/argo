@@ -96,7 +96,7 @@ test('two-pane DOM reveal keeps instances, independent timing and the old change
     const body = source.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, 'm'))?.[0];
     assert.ok(body, name); return body;
   };
-  const renderTab = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('renderTab')}\nrenderTab`, {
+  const renderTab = vm.runInNewContext(`${section('noteTabSwitch')}\n${section('renderTab')}\n${section('refitRevealedTab')}\nrenderTab`, {
     switchTimings: h.switchTimings, activeHostID: () => 'host-A', app: { wsId: 'ws' }, document: h.doc,
     cur: () => 'ctx', ctxUi: () => state, space: () => ({ el: root, tabEls: new Map([[tab.id, panel]]) }),
     pendingNewTab: null, panes, leafKeys: () => [a.key, b.key], paneKey: leaf => `${leaf.k}:${leaf.id}`,
@@ -108,7 +108,11 @@ test('two-pane DOM reveal keeps instances, independent timing and the old change
   });
   a.write('old-a'); b.write('old-b'); b.host.offsetWidth = 400;
   h.wire.length = 0;
-  renderTab('ctx', tab); frames.splice(0).forEach(fn => fn()); h.frame();
+  const saved = JSON.stringify(state);
+  renderTab('ctx', tab);
+  assert.equal(JSON.stringify(state), saved, 'a pending refit is not a layout edit');
+  frames.splice(0).forEach(fn => fn()); h.frame();
+  assert.equal(JSON.stringify(state), saved, 'a completed refit leaves the layout unchanged');
   const first = a.sendNow(bytes('A')), second = b.sendNow(bytes('B'));
   await first;
   assert.deepEqual(h.inputs().map(input => input.id), ['a']);

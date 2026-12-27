@@ -10,11 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
+	"loom/internal/agent/store"
 	"loom/internal/argocli"
 	"loom/internal/rgdist/rgtest"
 	"loom/internal/sessions"
@@ -280,5 +283,140 @@ func TestAgentSessionCleanupNeedsApproval(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("approved record still present: %v", err)
+	}
+}
+
+func cleanupPlanRequest(s *Server, target string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	s.createSessionCleanupPlan(w, httptest.NewRequest(http.MethodPost, target, nil))
+	return w
+}
+
+func cleanupPlanIDs(t *testing.T, w *httptest.ResponseRecorder) []string {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("cleanup plan status=%d body=%s", w.Code, w.Body.String())
+	}
+	var plan sessionCleanupPlanView
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode cleanup plan: %v (%s)", err, w.Body.String())
+	}
+	if plan.Total != len(plan.Entries) {
+		t.Fatalf("plan total=%d entries=%d", plan.Total, len(plan.Entries))
+	}
+	ids := make([]string, 0, len(plan.Entries))
+	for _, e := range plan.Entries {
+		ids = append(ids, e.ID)
+	}
+	return ids
+}
+
+func TestSessionCleanupPlanEndFilter(t *testing.T) {
+	s, home := newVaultBodyCacheServer(t)
+	s.RG = func() string { return rgtest.Require(t) }
+	root := sessionRoot(t, &env{home: home}, "cleanup-end")
+	zero, bad := 0, 7
+	t0 := vaultEndAt
+
+	writeClaudeSession(t, home, root, "exit0-old", "CLEANUP_BODY_NEEDLE old", "exit0-old")
+	vaultEndRun(t, "exit0-old", t0, vaultEndedRuntime(model.EndExit, &zero, t0))
+
+	writeClaudeSession(t, home, root, "exit0-new", "other prompt", "exit0-new")
+	vaultEndRun(t, "exit0-new", t0, vaultEndedRuntime(model.EndExit, &zero, t0.Add(time.Hour)))
+
+	writeClaudeSession(t, home, root, "exit7", "CLEANUP_BODY_NEEDLE crashed", "exit7")
+	vaultEndRun(t, "exit7", t0, vaultEndedRuntime(model.EndExit, &bad, t0.Add(30*time.Minute)))
+
+	writeClaudeSession(t, home, root, "closed", "CLEANUP_BODY_NEEDLE closed", "closed")
+	vaultEndRun(t, "closed", t0, vaultEndedRuntime(model.EndUserClose, nil, t0.Add(45*time.Minute)))
+
+	writeClaudeSession(t, home, root, "lost", "CLEANUP_BODY_NEEDLE lost", "lost")
+	lostRun := vaultEndRun(t, "lost", t0, model.Runtime{})
+	if err := store.Write(lostRun.ID, "end_note.json", model.EndNote{LaunchID: lostRun.LaunchID, LostAt: &t0}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeClaudeSession(t, home, root, "running", "CLEANUP_BODY_NEEDLE running", "running")
+	vaultEndRun(t, "running", t0, model.Runtime{})
+
+	writeClaudeSession(t, home, root, "unmanaged", "CLEANUP_BODY_NEEDLE unmanaged", "unmanaged")
+
+	// Live session whose run previously exited 0 must still be excluded by liveSessionSet.
+	writeClaudeSession(t, home, root, "live-ended", "CLEANUP_BODY_NEEDLE live", "live-ended")
+	vaultEndRun(t, "live-ended", t0, vaultEndedRuntime(model.EndExit, &zero, t0.Add(2*time.Hour)))
+	liveProc := exec.Command("sleep", "60")
+	if err := liveProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { liveProc.Process.Kill(); liveProc.Wait() })
+	livePID := liveProc.Process.Pid
+	write(t, filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", livePID)),
+		fmt.Sprintf(`{"pid":%d,"sessionId":"live-ended","cwd":%q,"procStart":%q,"kind":"interactive","status":"busy","updatedAt":%d}`,
+			livePID, root, providers.ProcessStart(livePID), time.Now().UnixMilli()))
+
+	vaultEndScan(t, s)
+
+	// end=any: only ended non-live non-EndPTYDLost sessions, sorted newest-ended first (matching listSessionVault).
+	gotAny := cleanupPlanIDs(t, cleanupPlanRequest(s, "/api/sessions/cleanup-plans?end=any&hideEmpty=0"))
+	wantAny := []string{"exit0-new", "closed", "exit7", "exit0-old"}
+	if !reflect.DeepEqual(gotAny, wantAny) {
+		t.Fatalf("end=any cleanup plan = %v, want %v", gotAny, wantAny)
+	}
+	vaultAny := vaultEndIDs(decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?end=any&hideEmpty=0")).Sessions)
+	if !reflect.DeepEqual(gotAny, vaultAny) {
+		t.Fatalf("end=any cleanup plan %v != vault %v", gotAny, vaultAny)
+	}
+
+	// end=exit: only clean exit-0 sessions, newest-ended first.
+	gotExit := cleanupPlanIDs(t, cleanupPlanRequest(s, "/api/sessions/cleanup-plans?end=exit&hideEmpty=0"))
+	wantExit := []string{"exit0-new", "exit0-old"}
+	if !reflect.DeepEqual(gotExit, wantExit) {
+		t.Fatalf("end=exit cleanup plan = %v, want %v", gotExit, wantExit)
+	}
+
+	// body=1&end=exit: intersects body search with clean exit-0 filter and preserves ended order.
+	gotBodyExit := cleanupPlanIDs(t, cleanupPlanRequest(s, "/api/sessions/cleanup-plans?body=1&q=CLEANUP_BODY_NEEDLE&end=exit&hideEmpty=0"))
+	if !reflect.DeepEqual(gotBodyExit, []string{"exit0-old"}) {
+		t.Fatalf("body=1&end=exit cleanup plan = %v, want [exit0-old]", gotBodyExit)
+	}
+
+	// Corrupt runtime metadata: isolated when the row is excluded by earlier filters,
+	// propagated as 500 when the row reaches end evaluation.
+	writeClaudeSession(t, home, root, "corrupt-rt", "CORRUPT_ONLY_ROW", "corrupt-rt")
+	corruptRun := model.Manifest{Version: 1, ID: store.NewID(), LaunchID: "current", RootSessionID: "corrupt-rt", Created: t0, Profile: model.Profile{Name: "fixture", Engine: "claude"}}
+	if err := store.Create(corruptRun); err != nil {
+		t.Fatal(err)
+	}
+	corruptDir, err := store.Dir(corruptRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(corruptDir, "runtime.json"), "{bad json")
+	vaultEndScan(t, s)
+
+	// Excluded by q=CLEANUP_BODY_NEEDLE before vaultMatchesEnd -> succeeds.
+	gotIsolated := cleanupPlanIDs(t, cleanupPlanRequest(s, "/api/sessions/cleanup-plans?end=exit&q=CLEANUP_BODY_NEEDLE&hideEmpty=0"))
+	if !reflect.DeepEqual(gotIsolated, []string{"exit0-old"}) {
+		t.Fatalf("corrupt runtime error-isolation = %v, want [exit0-old]", gotIsolated)
+	}
+	// Unfiltered end=any reaches corrupt-rt -> fails with 500.
+	if w := cleanupPlanRequest(s, "/api/sessions/cleanup-plans?end=any&hideEmpty=0"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("unfiltered end=any with corrupt runtime = %d %s, want 500", w.Code, w.Body.String())
+	}
+}
+
+func TestSessionCleanupPlanWhitespaceBodyQueryMatchesVault(t *testing.T) {
+	s, home := newVaultBodyCacheServer(t)
+	s.RG = nil // Must not invoke ripgrep when q is whitespace-only.
+	root := sessionRoot(t, &env{home: home}, "cleanup-blank-q")
+	writeClaudeSession(t, home, root, "blank-q-1", "alpha prompt", "alpha")
+	writeClaudeSession(t, home, root, "blank-q-2", "beta prompt", "beta")
+	vaultEndScan(t, s)
+
+	planIDs := cleanupPlanIDs(t, cleanupPlanRequest(s, "/api/sessions/cleanup-plans?body=1&q=%20%09&hideEmpty=0"))
+	vaultResp := decodeVaultBody(t, vaultBodyRequest(s, "/api/sessions/vault?body=1&q=%20%09&hideEmpty=0"))
+	vaultIDs := vaultEndIDs(vaultResp.Sessions)
+	if len(planIDs) != 2 || !reflect.DeepEqual(planIDs, vaultIDs) {
+		t.Fatalf("whitespace body=1 cleanup plan %v != vault %v", planIDs, vaultIDs)
 	}
 }

@@ -1,11 +1,49 @@
 package server
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
 	"loom/internal/perfmode"
 )
+
+func TestUserTurnsCacheModeSwitch(t *testing.T) {
+	t.Cleanup(func() { perfmode.Refresh() })
+	switchTo := func(mode string) {
+		t.Setenv(perfmode.EnvVar, mode)
+		perfmode.Refresh()
+	}
+	var cache userTurnsCache
+	st := fileStamp{ok: true}
+	origin := terminalAgentIdentity{Engine: "codex", Session: "test"}
+	body := make([]byte, ecoUserTurnsCacheMaxEntry+1)
+	for range 2 {
+		switchTo("high")
+		for i := range ecoUserTurnsCacheMaxEntries + 1 {
+			cache.put(origin, strconv.Itoa(i), st, fileStamp{}, []byte("x"), "small")
+		}
+		cache.put(origin, "large", st, fileStamp{}, body, "large")
+		if _, _, ok := cache.get(origin, "large", st, fileStamp{}); !ok {
+			t.Fatal("high discarded a valid entry")
+		}
+		switchTo("eco")
+		if _, _, ok := cache.get(origin, "large", st, fileStamp{}); ok || cache.total != ecoUserTurnsCacheMaxEntries {
+			t.Fatalf("eco retained oversized or excess entries: hit=%v bytes=%d", ok, cache.total)
+		}
+		if _, _, ok := cache.get(origin, "0", st, fileStamp{}); ok {
+			t.Fatal("eco retained the least recently used entry")
+		}
+	}
+	switchTo("high")
+	for i := range ecoUserTurnsCacheMaxTotal/ecoUserTurnsCacheMaxEntry + 1 {
+		cache.put(origin, strconv.Itoa(i), st, fileStamp{}, body[:ecoUserTurnsCacheMaxEntry], "medium")
+	}
+	switchTo("eco")
+	if _, _, ok := cache.get(origin, "1", st, fileStamp{}); !ok || cache.total != ecoUserTurnsCacheMaxTotal {
+		t.Fatalf("eco byte limit: hit=%v bytes=%d", ok, cache.total)
+	}
+}
 
 func TestPerfModeServerCapsAndClosedRunPrune(t *testing.T) {
 	t.Cleanup(func() { perfmode.Refresh() })

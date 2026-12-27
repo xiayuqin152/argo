@@ -95,7 +95,25 @@ func newEnvWith(t *testing.T, timing Timing, extras ...Registrar) *env {
 	}, extras...)
 }
 
-func newEnvUsing(t *testing.T, create func(string, *workspace.Store, *ptyd.Client, fs.FS, string, ...Registrar) (*Server, error), extras ...Registrar) *env {
+type serverConstructor func(string, *workspace.Store, *ptyd.Client, fs.FS, string, ...Registrar) (*Server, error)
+
+func newEnvUsing(t *testing.T, create serverConstructor, extras ...Registrar) *env {
+	t.Helper()
+	e := newServerFixture(t, create, true, extras...)
+	e.srv = httptest.NewServer(e.s.Handler())
+	t.Cleanup(e.srv.Close)
+	e.host = strings.TrimPrefix(e.srv.URL, "http://")
+	return e
+}
+
+// newHandlerEnv exercises the same routes with in-process requests only.
+// A missing private PTY socket makes health report ptyd as offline.
+func newHandlerEnv(t *testing.T, create serverConstructor, extras ...Registrar) *env {
+	t.Helper()
+	return newServerFixture(t, create, false, extras...)
+}
+
+func newServerFixture(t *testing.T, create serverConstructor, withPTY bool, extras ...Registrar) *env {
 	t.Helper()
 	base, err := os.MkdirTemp("/tmp", "loom-srv-")
 	if err != nil {
@@ -120,7 +138,10 @@ func newEnvUsing(t *testing.T, create func(string, *workspace.Store, *ptyd.Clien
 	// files. Individual tests install their own fake shell when needed.
 	t.Setenv("SHELL", "/bin/false")
 	socket := filepath.Join(base, "state", "loom", ptyd.SocketName)
-	client := ptydtest.Start(t, socket)
+	var client *ptyd.Client
+	if withPTY {
+		client = ptydtest.Start(t, socket)
+	}
 	web := fstest.MapFS{
 		"index.html":        {Data: []byte(testPage)},
 		"favicon.svg":       {Data: []byte("<svg/>")},
@@ -141,9 +162,10 @@ func newEnvUsing(t *testing.T, create func(string, *workspace.Store, *ptyd.Clien
 	// not decide whether the fixture's worktrees are safe. Occupancy cases
 	// replace this reader; the real scanner is exercised by the browser e2e.
 	s.worktreeOccupants = func(context.Context, []string, []int) (map[string][]worktrees.Occupant, error) { return nil, nil }
-	srv := httptest.NewServer(s.Handler())
-	t.Cleanup(srv.Close)
-	return &env{t: t, home: home, srv: srv, s: s, host: strings.TrimPrefix(srv.URL, "http://")}
+	if !withPTY {
+		s.PTY = &ptyd.Client{Socket: socket}
+	}
+	return &env{t: t, home: home, s: s, host: "127.0.0.1:3430"}
 }
 
 type reqOpt func(*http.Request)
@@ -257,7 +279,7 @@ func (f *feedConn) Close(code websocket.StatusCode, reason string) error {
 	return f.c.Conn.Close(code, reason)
 }
 
-func git(t *testing.T, dir string, args ...string) string {
+func git(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "init.defaultBranch=master"}, args...)...)
 	cmd.Dir = dir
@@ -266,6 +288,15 @@ func git(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v %s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func createTestProject(t testing.TB, store *workspace.Store, name string, roots ...string) (workspace.Project, workspace.Workspace) {
+	t.Helper()
+	projects, err := store.CreateProjects(name, roots, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return projects[0].Project, projects[0].Workspace
 }
 
 func write(t *testing.T, path, content string) {

@@ -767,3 +767,119 @@ func TestSaveDoesNotMutateStateOrDiskOnPersistenceFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanWindowMidnightAndRegular(t *testing.T) {
+	shanghai := loc(t)
+	cases := []struct {
+		name     string
+		plan     time.Time
+		loc      *time.Location
+		wantFrom time.Time
+		wantTo   time.Time
+	}{
+		{
+			name:     "midnight rolls back to previous local day",
+			plan:     at(t, "2026-11-03T00:00:00+08:00"),
+			loc:      shanghai,
+			wantFrom: at(t, "2026-11-02T00:00:00+08:00"),
+			wantTo:   at(t, "2026-11-03T00:00:00+08:00"),
+		},
+		{
+			name:     "utc instant at local midnight converts to loc",
+			plan:     time.Date(2026, 11, 2, 16, 0, 0, 0, time.UTC),
+			loc:      shanghai,
+			wantFrom: at(t, "2026-11-02T00:00:00+08:00"),
+			wantTo:   at(t, "2026-11-03T00:00:00+08:00"),
+		},
+		{
+			name:     "00:01 keeps same local day",
+			plan:     at(t, "2026-11-03T00:01:00+08:00"),
+			loc:      shanghai,
+			wantFrom: at(t, "2026-11-03T00:00:00+08:00"),
+			wantTo:   at(t, "2026-11-03T00:01:00+08:00"),
+		},
+		{
+			name:     "regular evening plan keeps same local day",
+			plan:     at(t, "2026-11-02T19:00:00+08:00"),
+			loc:      shanghai,
+			wantFrom: at(t, "2026-11-02T00:00:00+08:00"),
+			wantTo:   at(t, "2026-11-02T19:00:00+08:00"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := planWindow(tc.plan, tc.loc)
+			if !w.From.Equal(tc.wantFrom) || !w.To.Equal(tc.wantTo) {
+				t.Fatalf("planWindow = [%v, %v), want [%v, %v)", w.From, w.To, tc.wantFrom, tc.wantTo)
+			}
+			if w.Loc != tc.loc || w.From.Location() != tc.loc || w.To.Location() != tc.loc {
+				t.Fatalf("locations = (Loc:%v From:%v To:%v), want %v", w.Loc, w.From.Location(), w.To.Location(), tc.loc)
+			}
+			if w.MultiDay() {
+				t.Fatalf("planWindow(%v) unexpectedly marked MultiDay", tc.plan)
+			}
+		})
+	}
+	// nil location defaults to time.Local and remains non-empty at midnight.
+	localMidnight := time.Date(2026, 11, 3, 0, 0, 0, 0, time.Local)
+	w := planWindow(localMidnight, nil)
+	if w.Loc != time.Local || !w.From.Before(w.To) || !w.To.Equal(localMidnight) {
+		t.Fatalf("nil loc midnight window = %+v", w)
+	}
+}
+
+func TestScheduleMidnightSendsPreviousDayWindow(t *testing.T) {
+	now := at(t, "2026-11-02T23:30:00+08:00")
+	send := &fakeSender{}
+	var windows []Window
+	build := func(w Window, ws string, _ map[string]string) (Report, error) {
+		windows = append(windows, w)
+		return Build(Input{
+			Window: w,
+			Agents: []Agent{{
+				ID:      "a1",
+				Title:   "修复登录",
+				Kind:    KindAgent,
+				State:   StateDone,
+				Started: at(t, "2026-11-02T14:00:00+08:00"),
+				Ended:   at(t, "2026-11-02T15:00:00+08:00"),
+			}},
+		}, w.To), nil
+	}
+	svc := newTestService(t, &now, build, send)
+	if _, err := svc.Save(Config{Enabled: true, Time: "00:00", Targets: []string{"t1"}, OnlyWhenContent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if s := svc.Settings(); s.NextPlan == nil || !s.NextPlan.Equal(at(t, "2026-11-03T00:00:00+08:00")) {
+		t.Fatalf("nextPlan = %v, want 2026-11-03T00:00:00+08:00", s.NextPlan)
+	}
+
+	now = at(t, "2026-11-03T00:00:00+08:00")
+	svc.Tick(now)
+
+	if len(windows) != 1 {
+		t.Fatalf("Build called %d times, want 1", len(windows))
+	}
+	got := windows[0]
+	wantFrom := at(t, "2026-11-02T00:00:00+08:00")
+	wantTo := at(t, "2026-11-03T00:00:00+08:00")
+	if !got.From.Equal(wantFrom) || !got.To.Equal(wantTo) {
+		t.Fatalf("window = [%v, %v), want [%v, %v)", got.From, got.To, wantFrom, wantTo)
+	}
+	if got.MultiDay() {
+		t.Fatalf("midnight window must stay single-day: %+v", got)
+	}
+	if send.count() != 1 {
+		t.Fatalf("sent %d times, want 1 (settings=%+v)", send.count(), svc.Settings())
+	}
+	s := svc.Settings()
+	if s.LastSkipped != "" || !s.LastOK {
+		t.Fatalf("settings = %+v, want delivered non-empty report", s)
+	}
+	if s.LastSentPlan == nil || !s.LastSentPlan.Equal(wantTo) {
+		t.Fatalf("lastSentPlan = %v, want %v", s.LastSentPlan, wantTo)
+	}
+	if s.NextPlan == nil || !s.NextPlan.Equal(at(t, "2026-11-04T00:00:00+08:00")) {
+		t.Fatalf("nextPlan = %v, want 2026-11-04T00:00:00+08:00", s.NextPlan)
+	}
+}

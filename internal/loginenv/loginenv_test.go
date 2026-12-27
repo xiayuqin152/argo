@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -169,6 +170,7 @@ func TestChangedFollowsTheStartupFilesOnly(t *testing.T) {
 // and the next call tries again (nothing cached from the failure).
 func TestSnapshotTimeoutLeavesNothing(t *testing.T) {
 	s, home := snapshot(t, "sleep 30 & echo $! > \"$HOME/bg.pid\"\nsleep 30\n")
+	normalTimeout := s.Timeout
 	s.Timeout = 500 * time.Millisecond
 	start := time.Now()
 	if _, err := s.Get(); err == nil || !strings.Contains(err.Error(), "没有结束") {
@@ -185,6 +187,9 @@ func TestSnapshotTimeoutLeavesNothing(t *testing.T) {
 		}
 	}
 	os.WriteFile(filepath.Join(home, ".profile"), []byte("export FT64_VAR=ok\n"), 0600)
+	// The successful _env helper is the test binary. Under -race it
+	// spends a second in the race runtime at exit.
+	s.Timeout = normalTimeout
 	env, err := s.Get()
 	if err != nil || !slices.Contains(env, "FT64_VAR=ok") {
 		t.Fatalf("retry: %v %v", env, err)
@@ -317,15 +322,129 @@ func TestLastRefreshesInTheBackground(t *testing.T) {
 // good one; Get reports the failure.
 func TestLastKeepsTheLastGoodSnapshot(t *testing.T) {
 	s, home := snapshot(t, "export FT64_VAR=one\n")
-	s.Timeout = 400 * time.Millisecond
 	if _, err := s.Get(); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(home, ".profile"), []byte("sleep 30\n"), 0600)
+	s.Timeout = 400 * time.Millisecond
 	if _, err := s.Get(); err == nil {
 		t.Fatal("hanging rc gave an environment")
 	}
 	if env, ok := s.Last(); !ok || !slices.Contains(env, "FT64_VAR=one") {
 		t.Fatalf("Last after a failure: %v %v", env, ok)
 	}
+}
+
+// Regression test for loginenv-capture-signals-reaped-pgid:
+// verifies that capture() never signals -pid concurrently with or after
+// cmd.Wait() reaps the session leader PID on normal exit (with or without
+// rc background jobs) or timeout.
+func TestCaptureNeverSignalsAfterWaitReaps(t *testing.T) {
+	type signalRec struct {
+		pid          int
+		sig          syscall.Signal
+		waitStarted  bool
+		waitFinished bool
+	}
+
+	runCase := func(t *testing.T, rc string, timeout time.Duration, wantTimeout bool, wantSig syscall.Signal) {
+		t.Helper()
+		var (
+			mu           sync.Mutex
+			waitStarted  bool
+			waitFinished bool
+			waitedPID    int
+			signals      []signalRec
+		)
+		origKill, origWait := killLoginEnvProcessGroup, waitLoginEnvCmd
+		t.Cleanup(func() {
+			killLoginEnvProcessGroup = origKill
+			waitLoginEnvCmd = origWait
+		})
+		killLoginEnvProcessGroup = func(pid int, sig syscall.Signal) error {
+			mu.Lock()
+			signals = append(signals, signalRec{
+				pid:          pid,
+				sig:          sig,
+				waitStarted:  waitStarted,
+				waitFinished: waitFinished,
+			})
+			mu.Unlock()
+			return origKill(pid, sig)
+		}
+		waitLoginEnvCmd = func(cmd *exec.Cmd) error {
+			mu.Lock()
+			waitStarted = true
+			if cmd.Process != nil {
+				waitedPID = cmd.Process.Pid
+			}
+			mu.Unlock()
+			err := origWait(cmd)
+			mu.Lock()
+			waitFinished = true
+			mu.Unlock()
+			return err
+		}
+
+		s, home := snapshot(t, rc)
+		if timeout > 0 {
+			s.Timeout = timeout
+		}
+		env, err := s.Get()
+		if wantTimeout {
+			if err == nil || !strings.Contains(err.Error(), "没有结束") {
+				t.Fatalf("expected timeout error, got env=%v err=%v", env, err)
+			}
+		} else {
+			if err != nil || !slices.Contains(env, "FT64_REAP=ok") {
+				t.Fatalf("capture failed: env=%v err=%v", env, err)
+			}
+		}
+
+		mu.Lock()
+		gotSignals := append([]signalRec(nil), signals...)
+		pid := waitedPID
+		finished := waitFinished
+		mu.Unlock()
+
+		if !finished || pid <= 0 {
+			t.Fatalf("cmd.Wait did not finish reaping pid=%d (finished=%v)", pid, finished)
+		}
+		if hasWaitLoginEnvChildExitNoReap {
+			sawWant := false
+			for _, rec := range gotSignals {
+				if rec.waitStarted || rec.waitFinished {
+					t.Fatalf("signaled -pid=%d with sig=%v during/after cmd.Wait (started=%v finished=%v)", rec.pid, rec.sig, rec.waitStarted, rec.waitFinished)
+				}
+				if rec.pid != pid {
+					t.Fatalf("signaled unexpected pid %d, want %d", rec.pid, pid)
+				}
+				if rec.sig == wantSig {
+					sawWant = true
+				}
+			}
+			if !sawWant {
+				t.Fatalf("expected pre-reap signal %v, got %+v", wantSig, gotSignals)
+			}
+		}
+
+		if b, rerr := os.ReadFile(filepath.Join(home, "bg.pid")); rerr == nil {
+			bgPID, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			for deadline := time.Now().Add(2 * time.Second); bgPID > 0 && syscall.Kill(bgPID, 0) == nil; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("background job %d survived capture", bgPID)
+				}
+			}
+		}
+	}
+
+	t.Run("normal exit without background job", func(t *testing.T) {
+		runCase(t, "export FT64_REAP=ok\n", 0, false, syscall.SIGTERM)
+	})
+	t.Run("normal exit with rc background job", func(t *testing.T) {
+		runCase(t, "export FT64_REAP=ok\nsleep 30 & echo $! > \"$HOME/bg.pid\"\n", 0, false, syscall.SIGTERM)
+	})
+	t.Run("timeout with rc background job", func(t *testing.T) {
+		runCase(t, "sleep 30 & echo $! > \"$HOME/bg.pid\"\nsleep 30\n", 400*time.Millisecond, true, syscall.SIGKILL)
+	})
 }

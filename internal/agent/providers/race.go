@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -287,7 +288,7 @@ type raceFile struct {
 
 // The purge of internal data rewrites a race record under its lock.
 var _ = statefile.LockText(raceKind.Name, func(path string, fn func() error) error {
-	return withRaceLock(strings.TrimSuffix(filepath.Base(path), ".json"), fn)
+	return withRaceLock(strings.TrimSuffix(filepath.Base(raceKind.LivePath(path)), ".json"), fn)
 })
 
 func withRaceLock(id string, change func() error) error {
@@ -331,6 +332,7 @@ type RaceSpec struct {
 	CheckTimeout string
 	Autonomy     string
 	Run          string
+	WorkspaceID  string
 	// Sparse makes every member's checkout partial: a saved preset's name or
 	// a comma-separated list of repository-relative directories (2026-11).
 	Sparse string
@@ -443,14 +445,18 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 			return RaceRecord{}, raceInvalid("--check-timeout 需要同时设置 --check")
 		}
 	}
+	limit, from, fromAgent, err := callerTaskCap()
+	if err != nil {
+		return RaceRecord{}, err
+	}
+	cap := callerCap{limit: limit, from: from, fromAgent: fromAgent}
 	if strings.TrimSpace(spec.Check) != "" {
-		limit, from, fromAgent, err := callerTaskCap()
-		if err != nil {
+		if err := checkCallerExplicitCheck(cap, nil, &TaskRace{Check: spec.Check}); err != nil {
 			return RaceRecord{}, err
 		}
-		if err := checkCallerExplicitCheck(callerCap{limit: limit, from: from, fromAgent: fromAgent}, nil, &TaskRace{Check: spec.Check}); err != nil {
-			return RaceRecord{}, err
-		}
+	}
+	if err := checkCallerWorktreeCreate(cap, true); err != nil {
+		return RaceRecord{}, err
 	}
 	prompt, with := spec.Prompt, []TaskWithFile(nil)
 	if len(spec.With) > 0 {
@@ -459,12 +465,12 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 			return RaceRecord{}, raceInvalid("%v", err)
 		}
 	}
-	workdir, err := filepath.Abs(firstNonEmpty(spec.Workdir, "."))
+	workdir, err := resolveTaskWorkdir(spec.Workdir)
 	if err != nil {
-		return RaceRecord{}, err
-	}
-	if workdir, err = filepath.EvalSymlinks(workdir); err != nil {
 		return RaceRecord{}, raceInvalid("仓库目录：%v", err)
+	}
+	if err := checkCallerWorktreeInit(cap, workdir, true); err != nil {
+		return RaceRecord{}, err
 	}
 	root, err := LoadTaskWorktreeRoot()
 	if err != nil {
@@ -507,7 +513,7 @@ func startRaceLocked(spec RaceSpec, executable string) (RaceRecord, error) {
 		t, err := StartTaskSpec(TaskSpec{
 			CLI: cli, Role: s.role, Autonomy: spec.Autonomy,
 			Name: spec.Name + "/" + s.member, Workdir: workdir, Prompt: prompt, WithMeta: with,
-			Worktree: branch, Base: rec.Base, BaseCommit: rec.BaseCommit, Run: spec.Run, Sparse: spec.Sparse,
+			Worktree: branch, Base: rec.Base, BaseCommit: rec.BaseCommit, Run: spec.Run, WorkspaceID: spec.WorkspaceID, Sparse: spec.Sparse,
 			Race: &TaskRace{ID: spec.Name, Member: s.member, Members: names, Check: rec.Check, CheckTimeout: spec.CheckTimeout},
 		}, executable)
 		if t.ID != "" {
@@ -543,7 +549,7 @@ func rollbackRace(created []TaskMeta, cause error) error {
 			continue
 		}
 		ids = append(ids, t.ID)
-		_ = StopTask(t.ID)
+		_ = stopTask(t.ID)
 	}
 	var waitErr error
 	if len(ids) > 0 {
@@ -560,9 +566,13 @@ func rollbackRace(created []TaskMeta, cause error) error {
 		case err != nil || !cur.Ended() || cur.Worktree == nil:
 			problems = append(problems, fmt.Errorf("回滚：成员任务 %s 没有结束或无法读取，保留它的目录和工作树", t.ID))
 			continue
+		case CheckInProgress(cur) || runnerBusy(cur.ID):
+			problems = append(problems, fmt.Errorf("回滚：成员任务 %s 的复核或 runner 仍在运行，保留它的目录和工作树", t.ID))
+			continue
 		default:
 			if err := rollbackTaskWorktree(cur.Worktree); err != nil {
 				problems = append(problems, err)
+				continue
 			}
 		}
 		if dir, err := taskDir(t.ID); err == nil {
@@ -594,15 +604,17 @@ func runTaskCheck(t TaskMeta) {
 	var started time.Time
 	check := &TaskCheck{Command: command, State: checkRunning, Queued: &queued, Log: logPath, Tail: []string{}}
 	claimed := false
-	if _, err := updateTask(t.ID, func(m *TaskMeta) bool {
+	updated, err := updateTask(t.ID, func(m *TaskMeta) bool {
 		if m.Check != nil {
 			return false // once
 		}
 		m.Check, claimed = check, true
 		return true
-	}); err != nil || !claimed {
+	})
+	if err != nil || !claimed {
 		return
 	}
+	t = updated
 	finish := func(state string, code *int, cause string) {
 		if state == checkError {
 			fmt.Fprintln(os.Stderr, "argo task: check could not run:", cause)
@@ -622,12 +634,54 @@ func runTaskCheck(t TaskMeta) {
 			fmt.Fprintln(os.Stderr, "argo task: record check:", err)
 		}
 	}
+	var expectedID string
+	if t.Worktree != nil {
+		if t.Worktree.RemovedAt != nil {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树已删除：%s；请用 --worktree 新建一个分支", t.Worktree.Path))
+			return
+		}
+		expectedID = t.Worktree.CheckoutID
+		if expectedID == "" {
+			id, err := gitx.WorktreeID(t.Worktree.Path)
+			if err != nil {
+				finish(checkError, nil, err.Error())
+				return
+			}
+			expectedID = id
+		}
+	}
 	// A check slot (FT115-01): the time limit starts once it is admitted.
 	if started, err = waitCheckSlot(t.ID); errors.Is(err, errCheckCancelled) {
 		return // the record says why
 	} else if err != nil {
 		finish(checkError, nil, "复核排队失败："+err.Error())
 		return
+	}
+	if t.Worktree != nil {
+		fresh, err := ReadTask(t.ID)
+		if err != nil {
+			finish(checkError, nil, err.Error())
+			return
+		}
+		w := fresh.Worktree
+		if w == nil || filepath.Clean(w.Path) != filepath.Clean(t.Worktree.Path) ||
+			w.Repo != t.Worktree.Repo || w.Branch != t.Worktree.Branch ||
+			w.GitDir != t.Worktree.GitDir ||
+			w.CheckoutID != "" && w.CheckoutID != expectedID {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树记录在复核排队期间发生变化：%s", t.Worktree.Path))
+			return
+		}
+		if w.RemovedAt != nil {
+			finish(checkError, nil, fmt.Sprintf("任务的工作树已删除：%s；请用 --worktree 新建一个分支", w.Path))
+			return
+		}
+		if w.CheckoutID == "" {
+			w.CheckoutID = expectedID
+		}
+		if err := checkReusableWorktree(w); err != nil {
+			finish(checkError, nil, err.Error())
+			return
+		}
 	}
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -643,7 +697,7 @@ func runTaskCheck(t TaskMeta) {
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The task's isolation (D76): loomd treats the check as the task.
-	inScope(cmd, taskScopeUnit(t.ID, "check"))
+	inScope(cmd, taskRunScopeUnit(t.ID, "check"))
 	if err := cmd.Start(); err != nil {
 		finish(checkError, nil, err.Error())
 		return
@@ -827,6 +881,8 @@ type RaceTally struct {
 	Checks    map[string]int // none, skipped, passed, failed, timeout, error
 	Settled   bool
 	Finished  *time.Time // the last member's end
+	// A page can choose a workspace without joining a team.
+	WorkspaceID string
 }
 
 // TallyRaces groups the race members among tasks by race id, sorted by id.
@@ -846,7 +902,7 @@ func TallyRaces(tasks []TaskMeta) []RaceTally {
 }
 
 func tallyRace(id string, members []TaskMeta) RaceTally {
-	r := RaceTally{ID: id, Members: len(members), Checks: map[string]int{}, Settled: true}
+	r := RaceTally{ID: id, WorkspaceID: members[0].WorkspaceID, Members: len(members), Checks: map[string]int{}, Settled: true}
 	want := map[string]bool{}
 	for _, name := range members[0].Race.Members {
 		want[name] = true
@@ -856,6 +912,9 @@ func tallyRace(id string, members []TaskMeta) RaceTally {
 		have[t.Race.Member] = true
 		if r.Run == "" {
 			r.Run = t.Run
+		}
+		if r.WorkspaceID == "" {
+			r.WorkspaceID = t.WorkspaceID
 		}
 		if r.Repo == "" && t.Worktree != nil {
 			r.Repo = t.Worktree.Repo
@@ -962,6 +1021,16 @@ func TaskCheckView(t TaskMeta) RaceCheckView {
 		command, _ := t.checkCommand()
 		return RaceCheckView{State: checkError, Command: firstNonEmpty(command, specCommand(t)), Error: err.Error()}
 	}
+	return taskCheckView(t, true)
+}
+
+// TaskCheckSnapshot keeps a list row and its check on the same metadata
+// revision. A result published after collection belongs to the next poll.
+func TaskCheckSnapshot(t TaskMeta) RaceCheckView {
+	return taskCheckView(t, false)
+}
+
+func taskCheckView(t TaskMeta, recheck bool) RaceCheckView {
 	if CheckAwaitsConfirm(t) {
 		switch {
 		case !t.Ended():
@@ -974,7 +1043,7 @@ func TaskCheckView(t TaskMeta) RaceCheckView {
 		return RaceCheckView{State: "skipped", Command: t.CheckSpec.Command, Error: "worker 没有 reported_done，没有运行检查"}
 	}
 	command, _ := t.checkCommand()
-	return checkViewAt(command, t, true)
+	return checkViewAt(command, t, recheck)
 }
 
 // checkViewAt renders one member's check. The caller got t from its own
@@ -1009,7 +1078,7 @@ func checkViewAt(command string, t TaskMeta, recheck bool) RaceCheckView {
 	case c == nil:
 		return RaceCheckView{State: "skipped", Command: command, Error: "worker 没有 reported_done，没有运行检查"}
 	}
-	v := RaceCheckView{State: c.State, Command: c.Command, ExitCode: c.ExitCode, DurationMs: c.DurationMs, Tail: c.Tail, Log: c.Log, Error: c.Error}
+	v := RaceCheckView{State: c.State, Command: c.Command, ExitCode: c.ExitCode, DurationMs: c.DurationMs, Tail: slices.Clone(c.Tail), Log: c.Log, Error: c.Error}
 	for i, l := range v.Tail {
 		v.Tail[i] = model.Clean(l)
 	}
@@ -1041,7 +1110,7 @@ func checkViewAt(command string, t TaskMeta, recheck bool) RaceCheckView {
 // changed decides whether the new record is worth rendering; an unreadable
 // record keeps the interruption report.
 func recheckAfterRunnerExit(t TaskMeta, changed func(TaskMeta) bool) (TaskMeta, bool) {
-	cur, err := RefreshTask(t.ID)
+	cur, err := ReadTaskReadOnly(t.ID)
 	if err != nil || !changed(cur) {
 		return TaskMeta{}, false
 	}
@@ -1173,13 +1242,49 @@ func PickRace(id, member string, merge bool, o RemoveOptions) (RacePickResult, e
 	return PickRaceInto(id, member, merge, "", o)
 }
 
+func authorizeRaceReadOnly(auth *taskTeamAuth, id string, rec RaceRecord) error {
+	if auth == nil || !auth.scoped {
+		return nil
+	}
+	if rec.Run != "" || len(rec.Members) == 0 {
+		if err := auth.authorizeRun("race", id, rec.Run); err != nil {
+			return err
+		}
+	}
+	for _, m := range rec.Members {
+		if _, err := auth.authorizeTaskReadOnly(m.Task); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // PickRaceInto is PickRace whose --merge goes into the integration checkout
 // into instead of the main checkout (UT-10); empty into is PickRace.
 func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (RacePickResult, error) {
-	var out RacePickResult
-	err := withRaceLock(id, func() error {
+	if err := checkCallerFullAutonomyReadOnly("选定同题比较结果"); err != nil {
+		return RacePickResult{}, err
+	}
+	auth, err := callerTaskTeamAuth()
+	if err != nil {
+		return RacePickResult{}, err
+	}
+	if auth.scoped {
 		rec, err := LoadRace(id)
 		if err != nil {
+			return RacePickResult{}, err
+		}
+		if err := authorizeRaceReadOnly(&auth, id, rec); err != nil {
+			return RacePickResult{}, err
+		}
+	}
+	var out RacePickResult
+	err = withRaceLock(id, func() error {
+		rec, err := LoadRace(id)
+		if err != nil {
+			return err
+		}
+		if err := authorizeRaceReadOnly(&auth, id, rec); err != nil {
 			return err
 		}
 		win, ok := rec.member(member)
@@ -1198,6 +1303,9 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			t, err := RefreshTask(m.Task)
 			if err != nil {
 				return fmt.Errorf("读取成员 %s 的任务失败：%v", m.Name, err)
+			}
+			if err := auth.authorizeRun("task", m.Task, t.Run); err != nil {
+				return err
 			}
 			if !t.Ended() {
 				return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", m.Name, t.Status, t.ID)
@@ -1270,24 +1378,46 @@ func PickRaceInto(id, member string, merge bool, into string, o RemoveOptions) (
 			return raceConflict("不能选 %s，下面的败者工作树不能删除，什么都没有改：\n  %s", member, strings.Join(problems, "\n  "))
 		}
 		doMerge := merge && rec.Merged == nil
-		target := ""
 		if doMerge {
-			var err error
-			if target, err = checkRaceMerge(rec, win, tasks[member], into, loadTasks); err != nil {
+			if err := func() error {
+				unlock, err := LockWorktreeMutation(rec.Repo)
+				if err != nil {
+					return err
+				}
+				defer unlock()
+				return withQueueLock(func() error {
+					winTask, err := RefreshTask(win.Task)
+					if err != nil {
+						return fmt.Errorf("读取成员 %s 的任务失败：%v", win.Name, err)
+					}
+					if err := auth.authorizeRun("task", win.Task, winTask.Run); err != nil {
+						return err
+					}
+					if !winTask.Ended() {
+						return raceConflict("成员 %s 的任务仍为 %s；等它结束或 argo task stop %s 后再选", win.Name, winTask.Status, winTask.ID)
+					}
+					if raceCheckView(rec, winTask).State == "checking" {
+						return raceConflict("成员 %s 的检查还在运行；等它结束再选，免得在检查脚下删掉工作树", win.Name)
+					}
+					target, err := checkRaceMerge(rec, win, winTask, into, ListTasks)
+					if err != nil {
+						return err
+					}
+					commit, err := mergeRaceWinner(rec, win, target)
+					if err != nil {
+						return err
+					}
+					rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
+					if into != "" {
+						rec.Merged.Into = target
+					}
+					return nil
+				})
+			}(); err != nil {
 				return err
 			}
 		}
 		out = RacePickResult{Race: id, Winner: member, Branch: win.Branch, Removed: []RaceRemoved{}, Kept: []string{}}
-		if doMerge {
-			commit, err := mergeRaceWinner(rec, win, target)
-			if err != nil {
-				return err
-			}
-			rec.Merged = &RaceMerge{Commit: commit, At: time.Now().UTC()}
-			if into != "" {
-				rec.Merged.Into = target
-			}
-		}
 		if rec.Winner == "" {
 			now := time.Now().UTC()
 			rec.Winner, rec.PickedAt = member, &now
@@ -1331,14 +1461,49 @@ func liveWorktreeTasks(path, exclude string) ([]string, error) {
 }
 
 func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string {
+	return raceWorktreeBusyTasks(tasks, path, exclude, true)
+}
+
+func raceMergeSourceBusyTasks(tasks []TaskMeta, path, exclude string) []string {
+	return raceWorktreeBusyTasks(tasks, path, exclude, false)
+}
+
+func raceWorktreeBusyTasks(tasks []TaskMeta, path, exclude string, deleting bool) []string {
+	canonTarget := paths.Canonical(path)
+	if canonTarget == "" {
+		return nil
+	}
+	matchesLive := func(t TaskMeta) bool {
+		if deleting {
+			return taskUsesWorktreePath(t, path)
+		}
+		if t.Autonomy != AutonomyReadonly {
+			return taskOwnCheckoutOverlapsWorktree(t, canonTarget, true) || taskAddDirsOverlapWorktree(t, canonTarget, true)
+		}
+		// Readonly observers cannot mutate the winner checkout during a
+		// non-destructive merge, unless they carry a check that may just have
+		// transitioned into CheckInProgress.
+		return HasCheck(t) && taskOwnCheckoutOverlapsWorktree(t, canonTarget, true)
+	}
 	var ids []string
 	for _, t := range tasks {
-		if t.ID == exclude || !taskUsesWorktreePath(t, path) {
+		if t.ID == exclude || (t.Ended() && !CheckInProgress(t)) {
 			continue
 		}
-		if !t.Ended() {
+		if t.Ended() {
+			if taskCheckOverlapsWorktree(t, canonTarget) {
+				ids = append(ids, t.ID)
+			}
+			continue
+		}
+		if !matchesLive(t) {
+			continue
+		}
+		if t.Status != TaskQueued {
 			if fresh, err := RefreshTask(t.ID); err == nil {
 				t = fresh
+			} else if errors.Is(err, os.ErrNotExist) {
+				continue
 			} else {
 				var incomplete taskCleanupIncompleteError
 				if errors.As(err, &incomplete) && !fresh.Ended() {
@@ -1346,7 +1511,17 @@ func raceLiveWorktreeTasksFrom(tasks []TaskMeta, path, exclude string) []string 
 				}
 			}
 		}
-		if !t.Ended() || CheckInProgress(t) {
+		if !t.Ended() {
+			if deleting {
+				if taskUsesWorktreePath(t, path) {
+					ids = append(ids, t.ID)
+				}
+			} else if t.Autonomy != AutonomyReadonly && (taskOwnCheckoutOverlapsWorktree(t, canonTarget, true) || taskAddDirsOverlapWorktree(t, canonTarget, true)) {
+				ids = append(ids, t.ID)
+			}
+			continue
+		}
+		if taskCheckOverlapsWorktree(t, canonTarget) {
 			ids = append(ids, t.ID)
 		}
 	}
@@ -1366,8 +1541,24 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loa
 	refuse := func(format string, a ...any) error {
 		return raceConflict("不合并：%s。什么都没有改；可以自己处理后手动合并：%s", fmt.Sprintf(format, a...), manualMerge(path, win))
 	}
+	if loadTasks == nil {
+		loadTasks = ListTasks
+	}
+	var all []TaskMeta
+	var loaded bool
+	getTasks := func() ([]TaskMeta, error) {
+		if !loaded {
+			var err error
+			all, err = loadTasks()
+			if err != nil {
+				return nil, err
+			}
+			loaded = true
+		}
+		return all, nil
+	}
 	if into != "" {
-		top, _, err := checkMergeInto(rec.Repo, into)
+		top, _, err := checkMergeIntoWith(rec.Repo, into, getTasks)
 		if err != nil {
 			return "", err
 		}
@@ -1384,16 +1575,24 @@ func checkRaceMerge(rec RaceRecord, win RaceMember, t TaskMeta, into string, loa
 		} else if dirty != "" {
 			return "", refuse("主检出 %s 有未提交改动", rec.Repo)
 		}
+		tasks, err := getTasks()
+		if err != nil {
+			return "", fmt.Errorf("检查主检出占用失败：%v", err)
+		}
+		if reason := mergeTargetBusyReason(rec.Repo, tasks); reason != "" {
+			return "", refuse("%s", reason)
+		}
 	}
 	if t.Worktree == nil || t.Worktree.RemovedAt != nil {
 		return "", refuse("胜者 %s 的工作树已不存在，无法确认它的改动都已提交", win.Name)
 	}
-	if loadTasks == nil {
-		loadTasks = ListTasks
+	wt := *t.Worktree
+	if err := checkReusableWorktree(&wt); err != nil {
+		return "", refuse("%v", err)
 	}
-	if all, err := loadTasks(); err != nil {
+	if all, err := getTasks(); err != nil {
 		return "", fmt.Errorf("检查胜者工作树占用失败：%v", err)
-	} else if users := raceLiveWorktreeTasksFrom(all, t.Worktree.Path, win.Task); len(users) > 0 {
+	} else if users := raceMergeSourceBusyTasks(all, t.Worktree.Path, win.Task); len(users) > 0 {
 		return "", refuse("胜者 %s 的工作树 %s 仍被任务 %s 使用，等它结束再合并", win.Name, t.Worktree.Path, strings.Join(users, ", "))
 	}
 	if dirty, err := gitTrim(t.Worktree.Path, "status", "--porcelain", "--untracked-files=all"); err != nil {

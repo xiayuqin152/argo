@@ -35,7 +35,7 @@ func writeTopProcs(t *testing.T, proc string, procs map[int]topProc) {
 // machine): Loom's own by owner, other processes by the workspace their
 // working directory is in, else by process name. Same names add up.
 func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
-	proc := fakeProc(t) // loadavg, meminfo, stat (pids 100–600 from fakeProc are left as they are)
+	proc := fakeProc(t)
 	baseCounters().write(t, proc)
 	work := t.TempDir()
 	repo := filepath.Join(work, "fix-xxx")
@@ -45,12 +45,12 @@ func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
 		701: {700, "go", 0, ""},                         //   go test under it
 		702: {700, "go", 0, ""},                         //   a second go: same owner, adds up
 		710: {1, "node", 0, filepath.Join(repo, "pkg")}, // outside Loom, in a workspace root
-		720: {1, "chrome", 0, "/"},                      // outside Loom and every workspace
+		720: {1, "code", 0, "/"},                        // local VS Code outside Loom and every workspace
 		730: {1, "sleep", 0, ""},                        // idle
 	}
 	writeTopProcs(t, proc, base)
 	clk := &clock{t: time.Date(2026, 11, 6, 14, 30, 0, 0, time.UTC)}
-	m := New(Options{Proc: proc, Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Now: clk.now, CPUs: func() int { return 4 },
+	m := New(Options{Proc: proc, Cgroup: t.TempDir(), Sys: standardSys(t), DiskPath: t.TempDir(), LoomdPID: 100, Now: clk.now, CPUs: func() int { return 4 },
 		Owners: func() (ProcOwners, error) {
 			return ProcOwners{
 				Workspaces: []OwnerWorkspace{{ID: "ws1", Name: "loom/fix-xxx", Roots: []string{repo}}},
@@ -60,7 +60,7 @@ func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
 	m.tick(clk.now()) // baseline
 	clk.add(time.Minute)
 	// One minute on 4 CPUs = 24000 ticks. go: 6000+3840 = 41 %; node 20 %;
-	// chrome 5 %; sleep 0.
+	// code 5 %; sleep 0.
 	bump := map[int]uint64{701: 6000, 702: 3840, 710: 4800, 720: 1200}
 	next := map[int]topProc{}
 	for pid, p := range base {
@@ -78,7 +78,7 @@ func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
 		t.Fatalf("%d points", len(pts))
 	}
 	got := fmt.Sprint(pts[0].Top)
-	want := "[{loom/fix-xxx · go test 41} {loom/fix-xxx · node 20} {chrome 5}]"
+	want := "[{loom/fix-xxx · go test 41} {loom/fix-xxx · node 20} {code 5}]"
 	if got != want {
 		t.Fatalf("top\n got %s\nwant %s", got, want)
 	}
@@ -92,7 +92,7 @@ func TestMinutePointsNameTheirTopCPUUsers(t *testing.T) {
 	writeTopProcs(t, proc, next)
 	m.tick(clk.now())
 	pts = m.history.after(time.Time{})
-	if got := fmt.Sprint(pts[1].Top); got != "[{go 41} {node 20} {chrome 5}]" {
+	if got := fmt.Sprint(pts[1].Top); got != "[{go 41} {node 20} {code 5}]" {
 		t.Fatalf("without owners: %s", got)
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +15,29 @@ import (
 	"loom/internal/ptyd"
 )
 
+// Tie screen changes to the acknowledged paste. Draft and dialog checks
+// can share a frame and do not have a fixed number of reads.
+func screenAfterPaste(t *testing.T, before, after ptyd.Screen) func() {
+	t.Helper()
+	var pasted atomic.Bool
+	write := queueWriteAgentInput
+	queueWriteAgentInput = func(s *Server, ctx context.Context, info ptyd.Info, data []byte, user bool, check func() error) error {
+		err := write(s, ctx, info, data, user, check)
+		if err == nil && strings.HasPrefix(string(data), pasteStart) {
+			pasted.Store(true)
+		}
+		return err
+	}
+	t.Cleanup(func() { queueWriteAgentInput = write })
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
+		if pasted.Load() {
+			return after, nil
+		}
+		return before, nil
+	}))
+	return func() { pasted.Store(false) }
+}
+
 // Screens of Claude Code 2.1.289 (composer report r7, bottom rows).
 var (
 	permissionScreen = ptyd.Screen{Lines: []string{" sleep 5; rm -rf build", " Do you want to proceed?", "   1. Yes", " ❯ 2. Yes, and always allow access to /tmp/repo/build from this", "      project", "   4. No", "", " Esc to cancel"}}
@@ -23,9 +47,7 @@ var (
 // showScreen makes resumeScreen return screen for the rest of the test.
 func showScreen(t *testing.T, screen ptyd.Screen) {
 	t.Helper()
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return screen, nil }
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return screen, nil }))
 }
 
 // BG86-01 / BG1-03: an arrow key on Claude's permission dialog answers
@@ -39,17 +61,15 @@ func TestPermissionKeysAnswerOnlyWhenTheDialogIsGone(t *testing.T) {
 	a, _ := e.repos()
 	ws := e.workspace(a)
 	term, m := notificationAgent(t, e, ws, a)
-	old := resumeScreen
-	t.Cleanup(func() { resumeScreen = old })
 	var current atomic.Value
 	current.Store(permissionScreen)
 	var unreadable atomic.Bool
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if unreadable.Load() {
 			return ptyd.Screen{}, errors.New("ptyd without screen")
 		}
 		return current.Load().(ptyd.Screen), nil
-	}
+	}))
 	permissionQuestion(t, m, "p1")
 	waitCard(t, e, ws, m.ID, func(c agentCard) bool { return c.Ask != nil && c.Ask.Kind == "permission" })
 	if err := e.s.PTY.Input(term.ID, []byte("\x1b[B")); err != nil {
@@ -131,27 +151,15 @@ func TestNoEnterOntoAPermissionDialog(t *testing.T) {
 	// CLI's input box and stays there after the dialog (measured, report
 	// r9): no Enter, and the message is never pasted again — a second paste
 	// would double it (BG103-04); it stays first, marked pasted (BG129-01).
-	// It says where the text is. The reads before the Enter's see the prompt:
-	// steer reads the draft, permissionShown and write's single pre-paste
-	// screenDialogBlock check (Claude's permission dialog + any dialog: D69);
-	// "now" only write's single pre-paste check.
-	for _, tc := range []struct {
-		when  string
-		reads int32
-	}{{"steer", 3}, {"now", 1}} {
-		var reads atomic.Int32
-		resumeScreen = func(*Server, string) (ptyd.Screen, error) {
-			if reads.Add(1) <= tc.reads {
-				return promptScreen, nil
-			}
-			return permissionScreen, nil
-		}
+	reset := screenAfterPaste(t, promptScreen, permissionScreen)
+	for _, when := range []string{"steer", "now"} {
+		reset()
 		typed, _ := os.ReadFile(log)
-		code, res, _ := post(map[string]any{"text": "先别删" + tc.when, "submit": true, "when": tc.when})
+		code, res, _ := post(map[string]any{"text": "先别删" + when, "submit": true, "when": when})
 		if code != http.StatusOK || res.Delivered || !res.Pasted || len(res.Queue.Items) != 1 || res.Queue.Items[0].Pasted == nil || !strings.Contains(res.Note, "已写进 Agent 的输入框") {
-			t.Fatalf("%s: dialog between paste and Enter: %d %+v", tc.when, code, res)
+			t.Fatalf("%s: dialog between paste and Enter: %d %+v", when, code, res)
 		}
-		stayLog(t, log, string(typed)+ps+"先别删"+tc.when+pe, 100*time.Millisecond)
+		stayLog(t, log, string(typed)+ps+"先别删"+when+pe, 100*time.Millisecond)
 		e.api(http.MethodDelete, "/api/agents/"+run+"/queue", map[string]any{"ids": queueIDs(t, e, run)}, nil)
 	}
 	if b, _ := os.ReadFile(log); strings.Contains(string(b), "\r") {

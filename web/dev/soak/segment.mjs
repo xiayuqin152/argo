@@ -326,18 +326,6 @@ class Segment {
       // and the browser action cannot exercise them.
       window.loom = { shell: { build: 1264, caps: ['browser.find', 'browser.zoom', 'browser.history', 'app.update'] } };
     })()`);
-    await this.context.addInitScript(`(() => {
-      try {
-        for (const id of ${JSON.stringify(this.world.workspaces.map((w) => w.id))}) {
-          const k = 'loom.ws.' + id;
-          const ui = JSON.parse(localStorage.getItem(k) || '{}');
-          ui.codeHidden = true;
-          ui.editorTabs = { tabs: [], active: null, manual: true };
-          ui.editorState = 1;
-          localStorage.setItem(k, JSON.stringify(ui));
-        }
-      } catch {}
-    })()`);
     await this.context.exposeBinding('__toHost', async (_src, msg) => { await this.onHostMessage(msg); });
     this.page = await this.context.newPage();
     this.page.on('console', (m) => {
@@ -736,7 +724,6 @@ function hostOf(url) {
 function classifyConsole(text, during) {
   if (/ResizeObserver loop/i.test(text)) return { allow: true, why: '浏览器自身的 ResizeObserver 告警' };
   if (/favicon/i.test(text)) return { allow: true, why: '页面没有 favicon，资源 404 不是应用状态' };
-  if (/vscode|workbench|coder/i.test(text)) return { allow: true, why: '编辑器列已隐藏，VS Code iframe 由独立服务提供' };
   if (/The user aborted a request|AbortError/i.test(text)) return { allow: true, why: '导航/重载时页面主动取消请求' };
   // The page deliberately closes sockets it is replacing (workspace/context
   // switch, layout rebuild). WebKit reports the in-flight close as an error

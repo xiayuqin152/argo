@@ -173,10 +173,10 @@ func cleanDetail(s string) string {
 // (the gateway closes first when it shuts down or revokes). A malformed
 // record is dropped, never an error: the hello itself stays valid.
 func (d *disconnects) add(dev Device, m *macDisconnect, now time.Time, window time.Duration) {
-	offline := time.Duration(m.OfflineMs) * time.Millisecond
-	if m.At <= 0 || m.OfflineMs < 0 || offline > maxOffline || m.SleptMs < 0 {
+	if m.At <= 0 || m.OfflineMs < 0 || m.OfflineMs > maxOffline.Milliseconds() || m.SleptMs < 0 {
 		return
 	}
+	offline := time.Duration(m.OfflineMs) * time.Millisecond
 	e := Disconnect{Device: dev.ID, Name: dev.Name, At: now.Add(-offline).UTC(), Back: now.UTC(), OfflineMs: m.OfflineMs,
 		SleptMs: min(m.SleptMs, m.OfflineMs), Reason: cleanToken(m.Reason), Cause: cleanToken(m.Cause),
 		Detail: cleanDetail(m.Detail), MacAt: m.At}

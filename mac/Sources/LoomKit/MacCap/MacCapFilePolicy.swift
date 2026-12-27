@@ -23,7 +23,7 @@ public struct MacCapFilePolicy: Sendable {
         ".codex", ".claude", ".config/op", ".config/1Password",
     ]
     /// Path components that are excluded wherever they appear.
-    public static let excludedComponents: Set<String> = [".ssh", ".gnupg", "keychains", ".password-store"]
+    public static let excludedComponents: Set<String> = [".ssh", ".gnupg", "keychains", ".password-store", ".loom-credentials"]
     /// File names that are credentials wherever they appear.
     public static let excludedNames: Set<String> = [
         ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf",
@@ -36,7 +36,7 @@ public struct MacCapFilePolicy: Sendable {
         ".node_repl_history", ".lesshst", ".viminfo",
     ]
     public static let excludedExtensions: Set<String> = [
-        "pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx", "jks", "keystore", "gpg", "asc",
+        "pem", "key", "p12", "pfx", "keychain", "keychain-db", "kdbx", "jks", "keystore", "gpg", "asc", "cred",
     ]
 
     /// `roots` may be absolute or start with `~`; missing ones are dropped.

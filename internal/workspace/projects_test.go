@@ -3,12 +3,15 @@ package workspace
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"loom/internal/discover"
 )
 
 func TestProjectRootNamesFollowCurrentCheckoutOnRead(t *testing.T) {
@@ -34,9 +37,14 @@ func TestProjectRootNamesFollowCurrentCheckoutOnRead(t *testing.T) {
 	}
 	// An old saved display value is deliberately wrong. Reading derives it
 	// from current Git metadata without a migration or a write to the store.
-	f, _ := s.read()
+	f, unlock, err := s.beginUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.Projects[0].Roots[0].Name = "/old/display/path"
-	if err := s.write(f); err != nil {
+	err = s.write(f)
+	unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(file)
@@ -146,6 +154,62 @@ func TestProjectCanonicalDirectoriesAndIndependentWorkspaces(t *testing.T) {
 	}
 }
 
+func TestProjectRegistersRenamedDirectoryWithExactPath(t *testing.T) {
+	base := t.TempDir()
+	oldPath := filepath.Join(base, "original")
+	newPath := filepath.Join(base, " checkout ")
+	if err := os.Mkdir(oldPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "workspaces.json")
+	s := OpenAt(path)
+	p, w, err := s.CreateProject("project", oldPath)
+	if err != nil || w.Name != "default" {
+		t.Fatalf("first workspace = %+v, %v", w, err)
+	}
+	if err := os.Rename(oldPath, newPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Get(w.ID); err != nil || got.Path != oldPath || len(got.Roots) != 1 || got.Roots[0].Path != oldPath {
+		t.Fatalf("saved identity after directory rename = %+v, %v", got, err)
+	}
+	if _, err := s.UpdateProject(p.ID, nil, &newPath); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("default directory before registration: %v", err)
+	}
+	if _, selected, err := s.AddProjectRoot(p.ID, newPath); err != nil || selected != newPath {
+		t.Fatalf("registered path = %q, %v", selected, err)
+	}
+	if _, err := s.UpdateProject(p.ID, nil, &newPath); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.ProjectRootRemovalPlan(p.ID, oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RemoveProjectRoot(p.ID, oldPath, plan.Revision); err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenAt(path).Get(w.ID)
+	if err != nil || got.ID != w.ID || got.Name != "default" || got.Path != newPath || len(got.Roots) != 1 || got.Roots[0].Path != newPath {
+		t.Fatalf("workspace after re-registering the directory = %+v, %v", got, err)
+	}
+	for _, name := range []string{"checkout ", " checkout", "checkout"} {
+		sibling := filepath.Join(base, name)
+		if err := os.Mkdir(sibling, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := got.Resolve(sibling); !errors.Is(err, ErrForbidden) {
+			t.Errorf("Resolve(%q) = %v, want ErrForbidden", sibling, err)
+		}
+		if _, err := discover.ParseRoots([]string{sibling}, got.Paths()); !errors.Is(err, discover.ErrNotAllowed) {
+			t.Errorf("roots %q = %v, want ErrNotAllowed", sibling, err)
+		}
+	}
+	if selected, err := discover.ParseRoots([]string{newPath}, got.Paths()); err != nil || len(selected) != 1 || selected[0] != newPath {
+		t.Fatalf("exact roots selection = %q, %v", selected, err)
+	}
+}
+
 // D68: another schema is opened read-only (older: nothing to show; newer:
 // best effort), never refused at startup, and never rewritten.
 func TestProjectOtherSchemasAreReadOnlyWithoutChangingBytes(t *testing.T) {
@@ -223,7 +287,7 @@ func TestProjectFailedWritesAreAtomic(t *testing.T) {
 			os.Chmod(dir, 0700)
 			entries, _ := os.ReadDir(dir)
 			for _, entry := range entries {
-				if entry.Name() != "workspaces.json" {
+				if entry.Name() != "workspaces.json" && entry.Name() != "workspaces.json.lock" {
 					t.Fatalf("temporary file leaked: %s", entry.Name())
 				}
 			}

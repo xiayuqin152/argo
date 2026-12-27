@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -207,4 +208,300 @@ func compact(b []byte) string {
 	var out bytes.Buffer
 	json.Compact(&out, b)
 	return out.String()
+}
+
+func TestOutboxNewerVersionStartsReadOnlyAndParksWorkers(t *testing.T) {
+	now := time.Now().UTC()
+	installKey := strings.Repeat("k", 64)
+	hostID := eventIdentity("notify-outbox-installation", installKey)
+
+	t.Run("compatible v2 shape", func(t *testing.T) {
+		f := newFake(t)
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "notify.json")
+		outPath := filepath.Join(dir, "notify-outbox.json")
+		if err := writeConfig(cfgPath, config{Version: configVersion, Targets: []Target{{
+			ID: "t1", Name: "群", Kind: KindJSON, URL: f.url + "/hook",
+			Events: []string{EventAgentQuestion}, Enabled: true,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		v2 := []byte(`{
+  "version": 2,
+  "hostID": "` + hostID + `",
+  "seq": 2,
+  "futureField": {"keep": true},
+  "records": [
+    {
+      "id": "t1-1",
+      "eventID": "` + hostID + `/1-a",
+      "target": "t1",
+      "targetName": "群",
+      "payload": {"event": "agent.question", "title": "旧待发"},
+      "created": "` + now.Add(-time.Minute).Format(time.RFC3339Nano) + `",
+      "expires": "` + now.Add(time.Hour).Format(time.RFC3339Nano) + `",
+      "attempts": 0,
+      "nextAttempt": "` + now.Add(-time.Minute).Format(time.RFC3339Nano) + `",
+      "status": "pending"
+    },
+    {
+      "id": "t1-2",
+      "eventID": "` + hostID + `/2-b",
+      "target": "t1",
+      "targetName": "群",
+      "payload": {"event": "agent.question", "title": "失败记录"},
+      "created": "` + now.Add(-2*time.Minute).Format(time.RFC3339Nano) + `",
+      "expires": "` + now.Add(time.Hour).Format(time.RFC3339Nano) + `",
+      "attempts": 1,
+      "status": "failed",
+      "error": "HTTP 500"
+    }
+  ],
+  "targets": {
+    "t1": {"lastOk": true, "attempts": 1}
+  }
+}
+`)
+		statefiletest.Write(t, outPath, v2)
+		s, err := New(Options{
+			ConfigFile:      cfgPath,
+			OutboxFile:      outPath,
+			InstallationKey: installKey,
+			Client:          f.client,
+			OutboxPoll:      5 * time.Millisecond,
+			RetryDelays:     []time.Duration{time.Millisecond},
+		})
+		if err != nil {
+			t.Fatalf("New on compatible v2 outbox failed: %v", err)
+		}
+		defer s.Close()
+
+		if !bytes.Equal(statefiletest.Read(t, outPath), v2) {
+			t.Fatal("v2 outbox was rewritten at startup")
+		}
+		if q := statefiletest.Siblings(t, outPath, ".invalid"); len(q) != 0 {
+			t.Fatalf("v2 outbox was quarantined: %v", q)
+		}
+		if h := s.History("t1", "", 10, time.Time{}); h.Total != 2 {
+			t.Fatalf("compatible v2 history not readable: %+v", h)
+		}
+		if rec, wait, active := s.nextDelivery("t1"); rec != "" || wait != 0 || !active {
+			t.Fatalf("v2 nextDelivery = (%q, %v, %v), want (\"\", 0, true)", rec, wait, active)
+		}
+		waitNone(t, f.ch, 60*time.Millisecond)
+
+		var ro *statefile.ReadOnlyError
+		if err := s.enqueue(s.cfg.Targets[0], Message{Event: EventAgentQuestion, Title: "新消息"}); !errors.As(err, &ro) {
+			t.Fatalf("enqueue on v2 outbox = %v, want ReadOnlyError", err)
+		}
+		if _, err := s.Retry("t1-2"); !errors.As(err, &ro) {
+			t.Fatalf("Retry on v2 outbox = %v, want ReadOnlyError", err)
+		}
+		if _, err := s.Test("t1"); !errors.As(err, &ro) {
+			t.Fatalf("Test on v2 outbox = %v, want ReadOnlyError", err)
+		}
+		s.reloadOutbox()
+		s.outboxMu.Lock()
+		roFlag, dirtyFlag := s.outboxReadOnly, s.outboxDirty
+		s.outboxMu.Unlock()
+		if !roFlag || dirtyFlag {
+			t.Fatalf("after v2 writes/reload: outboxReadOnly=%v outboxDirty=%v, want true/false", roFlag, dirtyFlag)
+		}
+		if !bytes.Equal(statefiletest.Read(t, outPath), v2) {
+			t.Fatal("v2 outbox bytes changed after refused writes")
+		}
+	})
+
+	t.Run("incompatible v2 shape", func(t *testing.T) {
+		f := newFake(t)
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "notify.json")
+		outPath := filepath.Join(dir, "notify-outbox.json")
+		if err := writeConfig(cfgPath, config{Version: configVersion, Targets: []Target{{
+			ID: "t1", Name: "群", Kind: KindJSON, URL: f.url + "/hook",
+			Events: []string{EventAgentQuestion}, Enabled: true,
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		v2Bad := []byte(`{"version":2,"hostID":"` + hostID + `","records":"not-an-array","targets":["bad"]}` + "\n")
+		statefiletest.Write(t, outPath, v2Bad)
+		s, err := New(Options{
+			ConfigFile:      cfgPath,
+			OutboxFile:      outPath,
+			InstallationKey: installKey,
+			Client:          f.client,
+			OutboxPoll:      5 * time.Millisecond,
+			RetryDelays:     []time.Duration{time.Millisecond},
+		})
+		if err != nil {
+			t.Fatalf("New on incompatible v2 outbox failed: %v", err)
+		}
+		defer s.Close()
+
+		if !bytes.Equal(statefiletest.Read(t, outPath), v2Bad) {
+			t.Fatal("incompatible v2 outbox was rewritten at startup")
+		}
+		if q := statefiletest.Siblings(t, outPath, ".invalid"); len(q) != 0 {
+			t.Fatalf("incompatible v2 outbox was quarantined: %v", q)
+		}
+		if rec, wait, active := s.nextDelivery("t1"); rec != "" || wait != 0 || !active {
+			t.Fatalf("incompatible v2 nextDelivery = (%q, %v, %v), want (\"\", 0, true)", rec, wait, active)
+		}
+		var ro *statefile.ReadOnlyError
+		if err := s.enqueue(s.cfg.Targets[0], Message{Event: EventAgentQuestion, Title: "新消息"}); !errors.As(err, &ro) {
+			t.Fatalf("enqueue on incompatible v2 outbox = %v, want ReadOnlyError", err)
+		}
+		if !bytes.Equal(statefiletest.Read(t, outPath), v2Bad) {
+			t.Fatal("incompatible v2 outbox bytes changed after refused write")
+		}
+	})
+}
+
+func TestOutboxUnchangedV1NotRewrittenAtStartup(t *testing.T) {
+	f := newFake(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "notify.json")
+	outPath := filepath.Join(dir, "notify-outbox.json")
+	installKey := strings.Repeat("u", 64)
+	hostID := eventIdentity("notify-outbox-installation", installKey)
+	now := time.Now().UTC()
+	if err := writeConfig(cfgPath, config{Version: configVersion, Targets: []Target{{
+		ID: "t1", Name: "群", Kind: KindJSON, URL: f.url + "/hook",
+		Events: []string{EventAgentQuestion}, Enabled: true,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Indented v1 JSON distinguishes an untouched file from persistOutboxLocked's compact JSON.
+	raw, err := json.MarshalIndent(outboxFile{
+		Version: outboxVersion,
+		HostID:  hostID,
+		Seq:     1,
+		Records: []*OutboxRecord{{
+			ID:         "t1-1",
+			EventID:    hostID + "/1-ok",
+			Target:     "t1",
+			TargetName: "群",
+			Payload:    OutboxPayload{Event: EventAgentQuestion, Title: "已送达"},
+			Created:    now.Add(-time.Minute),
+			Expires:    now.Add(time.Hour),
+			Attempts:   1,
+			Status:     outboxSent,
+			StatusAt:   now.Add(-time.Minute),
+			StatusCode: 200,
+		}},
+		Targets: map[string]outboxTarget{
+			"t1": {LastOK: true, LastStatus: 200, Attempts: 1},
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, '\n')
+	statefiletest.Write(t, outPath, raw)
+
+	s, err := New(Options{
+		ConfigFile:      cfgPath,
+		OutboxFile:      outPath,
+		InstallationKey: installKey,
+		Client:          f.client,
+		OutboxPoll:      5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if !bytes.Equal(statefiletest.Read(t, outPath), raw) {
+		t.Fatalf("unchanged v1 outbox was rewritten at startup:\ngot:\n%s\nwant:\n%s", statefiletest.Read(t, outPath), raw)
+	}
+}
+
+func TestOutboxPreservesForeignTargetsAcrossStartupAndEdits(t *testing.T) {
+	f := newFake(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "notify.json")
+	outPath := filepath.Join(dir, "notify-outbox.json")
+	installKey := strings.Repeat("f", 64)
+	hostID := eventIdentity("notify-outbox-installation", installKey)
+	now := time.Now().UTC()
+
+	cfgBody := `{"version":1,"publicUrl":"","targets":[` +
+		`{"id":"lark1","name":"飞书","kind":"json","url":"` + f.url + `/hook","events":["agent.question"],"includeBody":false,"onlyWhenAway":false,"enabled":true},` +
+		`{"id":"teams1","name":"Teams","kind":"teams","url":"https://example.com/t","events":["agent.question"],"enabled":true,"secret":"s3"}]}`
+	statefiletest.Write(t, cfgPath, []byte(cfgBody))
+
+	initial := outboxFile{
+		Version: outboxVersion,
+		HostID:  hostID,
+		Seq:     2,
+		Records: []*OutboxRecord{
+			{
+				ID: "lark1-1", EventID: hostID + "/1-lark", Target: "lark1", TargetName: "飞书",
+				Payload: OutboxPayload{Event: EventAgentQuestion, Title: "飞书历史"},
+				Created: now.Add(-2 * time.Minute), Expires: now.Add(time.Hour),
+				Status: outboxSent, StatusAt: now.Add(-2 * time.Minute), StatusCode: 200,
+			},
+			{
+				ID: "teams1-2", EventID: hostID + "/2-teams", Target: "teams1", TargetName: "Teams",
+				Payload: OutboxPayload{Event: EventAgentQuestion, Title: "外部目标历史"},
+				Created: now.Add(-time.Minute), Expires: now.Add(time.Hour),
+				Status: outboxPending, NextAttempt: now.Add(time.Minute),
+			},
+		},
+		Targets: map[string]outboxTarget{
+			"lark1":  {LastOK: true, LastStatus: 200, Attempts: 1},
+			"teams1": {LastOK: false, LastStatus: 503, LastError: "HTTP 503", Attempts: 2, Fails: 2, FailKey: "foreign-key"},
+		},
+	}
+	if err := outboxKind.Write(outPath, initial); err != nil {
+		t.Fatal(err)
+	}
+	rawBefore := statefiletest.Read(t, outPath)
+
+	s, err := New(Options{
+		ConfigFile:      cfgPath,
+		OutboxFile:      outPath,
+		InstallationKey: installKey,
+		Client:          f.client,
+		OutboxPoll:      5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if !bytes.Equal(statefiletest.Read(t, outPath), rawBefore) {
+		t.Fatal("startup rewrote outbox containing foreign target")
+	}
+	if h := s.History("teams1", "", 10, time.Time{}); h.Total != 1 || h.Records[0].ID != "teams1-2" {
+		t.Fatalf("foreign target history dropped at startup: %+v", h)
+	}
+
+	// Remove the known target via SetTargets: lark1's outbox state is dropped,
+	// while teams1's records and target status remain intact on disk and in memory.
+	if _, err := s.SetTargets(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h := s.History("lark1", "", 10, time.Time{}); h.Total != 0 {
+		t.Fatalf("removed known target history not dropped: %+v", h)
+	}
+	if h := s.History("teams1", "", 10, time.Time{}); h.Total != 1 || h.Records[0].ID != "teams1-2" {
+		t.Fatalf("foreign target history dropped by SetTargets: %+v", h)
+	}
+	var disk outboxFile
+	if err := json.Unmarshal(statefiletest.Read(t, outPath), &disk); err != nil {
+		t.Fatal(err)
+	}
+	if len(disk.Records) != 1 || disk.Records[0].ID != "teams1-2" {
+		t.Fatalf("disk records after SetTargets = %+v, want only teams1-2", disk.Records)
+	}
+	if got, ok := disk.Targets["teams1"]; !ok || got.Fails != 2 || got.FailKey != "foreign-key" || got.LastError != "HTTP 503" {
+		t.Fatalf("foreign target status lost on disk: %+v", disk.Targets)
+	}
+	if _, ok := disk.Targets["lark1"]; ok {
+		t.Fatalf("removed known target status still on disk: %+v", disk.Targets)
+	}
+	if _, err := os.Stat(outPath); err != nil {
+		t.Fatal(err)
+	}
 }

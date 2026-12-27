@@ -27,7 +27,7 @@ final class BrowserHostConnection {
     private var supportsAll = false
     private let access = BrowserAgentAccess.shared
     private var grant: BrowserGrant?
-    private var pendingGrant: (token: String, workspace: String)?
+    private var pendingGrant: (token: String, workspace: String, readyRevision: Int)?
     private var commandTasks: [Int: Task<Void, Never>] = [:]
     private var deadlineTasks: [Int: Task<Void, Never>] = [:]
     private var commands = BrowserCommandBook()
@@ -338,11 +338,12 @@ final class BrowserHostConnection {
             grantTtlMs = ttl
         }
         tabs.setHostState(connected: true, ready: false, grant: nil, reason: "")
-        _ = handshake.start(revision: catalog.revision)
-        apply(catalog)
-        send(["type": "ready", "protocol": protocolVersion, "epoch": epoch,
-              "revision": handshake.revision, "claims": true, "hostID": tabs.hostID.uuidString.lowercased()])
-        tabs.setHostState(connected: true, ready: handshake.ready, grant: nil, reason: "")
+        let applied = apply(catalog) {
+            let readyRevision = handshake.start(revision: catalog.revision)
+            send(["type": "ready", "protocol": protocolVersion, "epoch": epoch,
+                  "revision": readyRevision, "claims": true, "hostID": tabs.hostID.uuidString.lowercased()])
+        }
+        guard applied else { return }
         scheduleStableReset(generation)
         reconcileGrant()
     }
@@ -351,18 +352,25 @@ final class BrowserHostConnection {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
               let catalog = try? Self.jsonDecoder.decode(CatalogEnvelope.self, from: Data(raw.utf8)).catalog,
               catalog.revision >= handshake.revision else { return }
-        let readyRevision = handshake.catalog(revision: catalog.revision)
-        apply(catalog)
-        if let readyRevision {
-            send(["type": "ready", "protocol": protocolVersion, "epoch": epoch,
-                  "revision": readyRevision, "claims": true, "hostID": tabs.hostID.uuidString.lowercased()])
+        var sentReady = false
+        let applied = apply(catalog) {
+            if let readyRevision = handshake.catalog(revision: catalog.revision) {
+                sentReady = true
+                send(["type": "ready", "protocol": protocolVersion, "epoch": epoch,
+                      "revision": readyRevision, "claims": true, "hostID": tabs.hostID.uuidString.lowercased()])
+            }
+        }
+        guard applied else { return }
+        if sentReady {
+            tabs.resyncLiveTabs()
         }
         reconcileGrant()
     }
 
-    private func apply(_ catalog: BrowserCatalog) {
+    private func apply(_ catalog: BrowserCatalog, beforeReceipt: () -> Void) -> Bool {
         let applied = tabs.applyCatalog(catalog, epoch: epoch)
         if applied {
+            beforeReceipt()
             // This receipt carries no event content. loomd owns the checked
             // handoff/reuse transitions and persists them only for this epoch.
             send(["type": "catalogApplied", "epoch": epoch, "hostID": tabs.hostID.uuidString.lowercased(),
@@ -372,6 +380,7 @@ final class BrowserHostConnection {
                 tabs.setHostState(connected: true, ready: true, grant: grant, reason: "")
             }
         }
+        return applied
     }
 
     /// A committed catalog tab is no longer an uncommitted Agent page.
@@ -381,8 +390,8 @@ final class BrowserHostConnection {
 
     private func handleGrantState(_ object: [String: Any]) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch else { return }
-        handshake.settleInitial()
         let active = (object["active"] as? Bool) ?? false
+        handshake.observeGrantState(active: active)
         let token = object["token"] as? String
         let workspace = object["workspace"] as? String ?? ""
         let reason = object["reason"] as? String ?? ""
@@ -405,7 +414,14 @@ final class BrowserHostConnection {
             // An ack for some older token is ignored: it must never replace or
             // clear the current grant.
         } else if token == nil || pendingGrant?.token == token || grant?.token == token {
-            clearGrant(reason: reason, sendToServer: false)
+            let rejectedPending = (token == nil || pendingGrant?.token == token) ? pendingGrant : nil
+            let shouldRetry = rejectedPending.map {
+                handshake.shouldRetryPendingGrant(reason: reason, issuedAtReadyRevision: $0.readyRevision)
+            } ?? false
+            clearGrant(reason: shouldRetry ? "" : reason, sendToServer: false)
+            if shouldRetry, let rejectedPending {
+                reconcileGrant(requested: supportsAll ? nil : rejectedPending.workspace)
+            }
         }
     }
 
@@ -448,7 +464,7 @@ final class BrowserHostConnection {
         guard ready, pendingGrant == nil, grant?.workspace != ws else { return }
         if grant != nil { clearGrant(reason: "", sendToServer: false) }
         let token = "g_" + UUID().uuidString.lowercased()
-        pendingGrant = (token, ws)
+        pendingGrant = (token, ws, handshake.readySentRevision)
         send(["type": "grant", "epoch": epoch, "token": token, "workspace": ws])
     }
 
@@ -628,16 +644,18 @@ final class BrowserHostConnection {
     private func handleClosedAck(_ object: [String: Any]) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
               let tab = object["tab"] as? String else { return }
-        handshake.settleInitial()
-        tabs.closedAck(tab: tab, ok: (object["ok"] as? Bool) ?? false,
+        let ok = (object["ok"] as? Bool) ?? false
+        handshake.observeClosedAck(ok: ok, code: object["code"] as? String ?? "")
+        tabs.closedAck(tab: tab, ok: ok,
                        error: object["error"] as? String)
     }
 
     private func handleUIResult(_ object: [String: Any]) {
         guard let epoch = object["epoch"] as? String, epoch == self.epoch,
               let requestId = object["requestId"] as? String else { return }
-        handshake.settleInitial()
-        tabs.uiResult(requestId: requestId, ok: (object["ok"] as? Bool) ?? false,
+        let ok = (object["ok"] as? Bool) ?? false
+        handshake.observeUIResult(ok: ok, code: object["code"] as? String ?? "")
+        tabs.uiResult(requestId: requestId, ok: ok,
                       error: object["error"] as? String)
     }
 
@@ -699,7 +717,7 @@ final class BrowserHostConnection {
     // MARK: Page bridge callbacks
 
     private func sendState(tab: String, state: BrowserTabState) {
-        guard !stopped, !epoch.isEmpty else { return }
+        guard !stopped, ready, !epoch.isEmpty else { return }
         send(["type": "state", "epoch": epoch, "tab": tab, "seq": state.seq,
               "fields": ["url": state.url, "title": state.title, "loading": state.loading,
                          "canGoBack": state.canGoBack, "canGoForward": state.canGoForward,
@@ -707,7 +725,10 @@ final class BrowserHostConnection {
     }
 
     private func sendClosed(tab: String, reason: String) {
-        guard !stopped, !epoch.isEmpty else { return }
+        guard !stopped, ready, !epoch.isEmpty, task != nil else {
+            tabs.closedAck(tab: tab, ok: false, error: BrowserError.hostNotReady.message)
+            return
+        }
         send(["type": "closed", "epoch": epoch, "tab": tab, "reason": reason])
     }
 

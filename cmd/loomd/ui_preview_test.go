@@ -165,12 +165,12 @@ func TestE2EWindowSocketCarriesEveryFeed(t *testing.T) {
 	host := fmt.Sprintf("127.0.0.1:%d", e.port())
 	page := eventstest.Dial(t, host, eventstest.Header(host, e.token), client)
 	page.Subscribe("ui", ws.ID, nil)
-	page.Subscribe("bridge", ws.ID, nil)
 	page.Subscribe("watch", ws.ID, map[string]any{"roots": []string{root}})
 	page.Subscribe("browser", ws.ID, nil)
 	page.Subscribe("background", ws.ID, nil)
+	want := map[string]string{"ui": "hello", "watch": "git", "browser": "tabs", "background": "list"}
 	got := map[string]string{}
-	for deadline := time.Now().Add(20 * time.Second); len(got) < 5 && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(20 * time.Second); len(got) < len(want) && time.Now().Before(deadline); {
 		f, err := page.TryNext(time.Until(deadline))
 		if err != nil {
 			break
@@ -188,7 +188,6 @@ func TestE2EWindowSocketCarriesEveryFeed(t *testing.T) {
 			got[f.Src] = "list"
 		}
 	}
-	want := map[string]string{"ui": "hello", "bridge": "windows", "watch": "git", "browser": "tabs", "background": "list"}
 	for src, typ := range want {
 		if got[src] != typ {
 			t.Fatalf("first frame of %s = %q, want %q (all: %v)", src, got[src], typ, got)

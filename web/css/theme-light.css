@@ -23,19 +23,28 @@
   --worktree-sidebar: #f3f3f6;
   --worktree-sidebar-accent: #e6e6eb;
   --worktree-sidebar-ring: #8b8b93;
-  --editor-surface: #ffffff;
   --pane: #ffffff;
   --chat-surface: var(--pane);
-  --persona-sidebar: var(--worktree-sidebar);
+  --persona-sidebar: #f2f2f2;
+  --nav-ink: #414141;
+  --nav-selected: #e6e6e6;
+  --nav-card: #fcfcfc;
+  --nav-active-border: #adadad;
+  --nav-unread: #65359e;
+  --nav-seam: #d9d9d9;
+  --argo-action: #383838;
+  --shadow-entry: 0 5px 18px #00000009;
+  --shadow-mode: 0 1px 4px #0001;
+  --argo-on-action: #ffffff;
   --secondary: #eaebf0;
-  --message-user-bg: #d8e1ee;
+  --message-user-bg: #dfdfdf;
   --accent: #e2e3e9;
   --border: #00000014;
   --input: #00000024;
   --ring: #6b6b73;
   /* text */
   --foreground: #171717;
-  --muted-foreground: #585860;
+  --muted-foreground: #585858;
   --sidebar-current: #52525b;
   --sidebar-current-muted: #50505a;
   --accent-half: #f1f1f4;
@@ -43,9 +52,10 @@
   --primary-foreground: #fafafa;
   /* interaction */
   --destructive: #b42318;
-  --link: #475569;
+  --link: #515151;
   /* status: agent */
   --agent-working: #7e3b00;
+  --cli-agy: #5b5ce6;
   --agent-question: #c9410b;
   --agent-question-text: #802b05;
   --agent-done: #005b46;
@@ -82,10 +92,10 @@
   --shadow-menu: 0 6px 24px #0000001c;
   --shadow-edge: 0 4px 12px rgba(0, 0, 0, .10);
   --image-stage: #e9e9ec;
-  --hl-kw: #8250df;
+  --hl-kw: #7643ce;
   --hl-str: #116329;
   --hl-num: #0550ae;
-  --hl-com: #6e7781;
+  --hl-com: #5c6570;
   --hl-tag: #116329;
   --hl-attr: #0550ae;
   /* chat markdown emphasis (default scheme: clean-neutral-light; overridden live by chat-scheme.js; WCAG AA >= 4.5:1) */
@@ -116,3 +126,18 @@
   --mark-run-wash: rgba(183, 121, 31, .12);
   --mark-fail-wash: rgba(200, 40, 41, .14);
 }
+
+:root[data-theme='light'][data-workspace-mode='session'] {
+  --session-running: #ed9b12;
+  --session-meta: #686868;
+  --session-hint: #747474;
+  --session-meter: #606060;
+  --session-canvas: #ffffff;
+  --session-bar: #f8f8f8;
+  --session-tabs: #ebebeb;
+  --session-tab: #ffffff;
+  --session-user: #e6e6e6;
+  --session-entry: #ffffff;
+}
+:root[data-theme='light'] .sb-mode[aria-pressed="true"] { background: #fff; }
+:root[data-theme='light'] .start-sail, :root[data-theme='light'] .chat-empty::before { filter: brightness(.94); }

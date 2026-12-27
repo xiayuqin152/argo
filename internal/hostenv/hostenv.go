@@ -26,12 +26,20 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"loom/internal/paths"
 )
 
 // Program is the TERM_PROGRAM of Argo's terminals. Claude Code and Codex only
 // change behaviour for terminal names they know (vscode, iTerm.app, ghostty,
 // WezTerm, …), so an unknown name behaves exactly like the inherited "Orca".
 const Program = "Argo"
+
+// WorktreeKeys belong to the terminal's selected directory. Keep explicit
+// assignments for its children, but never copy them from a shared daemon.
+func WorktreeKeys() []string {
+	return []string{"ARGO_PORT", "ARGO_PORT_RANGE", "ARGO_ROOT_PATH", "ARGO_WORKTREE_PATH"}
+}
 
 // hostKeys are host-terminal variables by exact name.
 var hostKeys = []string{
@@ -149,21 +157,32 @@ const browserName = "argo-browser"
 // with spaces only when it carries %s. The file is rewritten only when its
 // content changes.
 func WriteBrowser(dir, loomd string) (string, error) {
+	if err := paths.PrivateDir(dir); err != nil {
+		return "", err
+	}
 	path := filepath.Join(dir, browserName)
 	quoted := "'" + strings.ReplaceAll(loomd, "'", `'\''`) + "'"
 	body := "#!/bin/sh\n# Argo: open a link in the Argo window (FT64-02). Written by argo serve.\nexec " + quoted + " ui url \"$@\"\n"
-	if old, err := os.ReadFile(path); err == nil && string(old) == body {
+	if old, err := paths.ReadIdentity(path); err == nil && string(old) == body {
 		return path, nil
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+browserName+".tmp-*")
+	if err != nil {
 		return "", err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0700); err != nil {
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0700); err != nil {
+		tmp.Close()
 		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if _, err := tmp.WriteString(body); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -268,6 +287,12 @@ func Scrub() {
 	}
 }
 
+// TerminalKeys lists the known launcher variables to clear when a new
+// terminal's environment is overlaid on a long-lived host's environment.
+func TerminalKeys() []string {
+	return slices.Concat(orcaKeys, herdrKeys, hostKeys)
+}
+
 // Overrides are CreateSpec.Env entries for a ptyd that may still hold the
 // launcher in its own environment (it stays up across loomd upgrades, D56).
 // exec keeps the last entry of a key, so a request can only replace an
@@ -280,14 +305,9 @@ func Scrub() {
 // session and tool entries are left to _agent's Scrub and a ptyd restart:
 // a Codex check for CODEX_CI, for one, sees an empty value as set.
 func Overrides(loginShell, browser string) []string {
-	env := make([]string, 0, len(orcaKeys)+len(herdrKeys)+len(hostKeys)+len(runtimeKeys))
-	for _, k := range orcaKeys {
-		env = append(env, k+"=")
-	}
-	for _, k := range herdrKeys {
-		env = append(env, k+"=")
-	}
-	for _, k := range hostKeys {
+	keys := TerminalKeys()
+	env := make([]string, 0, len(keys)+len(runtimeKeys))
+	for _, k := range keys {
 		switch k {
 		case "TERM_PROGRAM":
 			env = append(env, k+"="+Program)

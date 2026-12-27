@@ -282,25 +282,42 @@ func (s Store) historyPath() string { return filepath.Join(s.Dir, "history.json"
 // record array is upgraded to the version-1 envelope on load, and every source
 // URL has its credentials stripped before it reaches a caller.
 func (s Store) loadHistory() ([]Record, error) {
+	records, _, err := s.loadHistoryDoc(false)
+	return records, err
+}
+
+// loadHistoryForWrite loads history.json for a mutating operation. It runs
+// historyKind.Load first so a legacy v0 bare array upgrades to v1 cleanly, then
+// refuses any read-only document (newer-version, too-old, or failed upgrade)
+// with *statefile.ReadOnlyError before the caller touches disk.
+func (s Store) loadHistoryForWrite() ([]Record, error) {
+	records, _, err := s.loadHistoryDoc(true)
+	return records, err
+}
+
+func (s Store) loadHistoryDoc(forWrite bool) ([]Record, statefile.Doc, error) {
 	path := s.historyPath()
 	doc, err := historyKind.Load(path)
 	if err != nil {
-		return nil, err
+		return nil, statefile.Doc{}, err
+	}
+	if forWrite && doc.ReadOnly {
+		return nil, doc, &statefile.ReadOnlyError{Kind: historyKind, Path: path, Version: doc.From}
 	}
 	if doc.Data == nil {
-		return []Record{}, nil
+		return []Record{}, doc, nil
 	}
 	var f historyFile
 	if err = json.Unmarshal(doc.Data, &f); err != nil {
 		if _, e := historyKind.Reject(path, doc, err); e != nil {
-			return nil, e
+			return nil, doc, e
 		}
-		return []Record{}, nil
+		return []Record{}, doc, nil
 	}
 	for i := range f.Records {
 		f.Records[i].Source = SanitizeSource(f.Records[i].Source)
 	}
-	return f.Records, nil
+	return f.Records, doc, nil
 }
 
 // saveHistory persists the envelope at the current kind version, with no
@@ -669,19 +686,25 @@ func (s Store) Apply(nonce string) (Record, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return Record{}, err
 	}
+	all, err := s.loadHistoryForWrite()
+	if err != nil {
+		return Record{}, err
+	}
 	if err = os.MkdirAll(versionDir, 0700); err != nil {
 		return Record{}, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			os.RemoveAll(versionDir)
+		}
+	}()
 	if current.Version != "" {
 		if err = current.Write(filepath.Join(versionDir, "before")); err != nil {
 			return Record{}, err
 		}
 	}
 	if err = r.Package.Write(filepath.Join(versionDir, "after")); err != nil {
-		return Record{}, err
-	}
-	all, err := s.loadHistory()
-	if err != nil {
 		return Record{}, err
 	}
 	r.At = time.Now().UTC()
@@ -714,7 +737,10 @@ func (s Store) Apply(nonce string) (Record, error) {
 	}
 	restore := func(cause error) error {
 		if current.Version != "" {
-			return errors.Join(cause, os.Rename(filepath.Join(stage, "old"), dest))
+			if e := os.Rename(filepath.Join(stage, "old"), dest); e != nil {
+				committed = true
+				return errors.Join(cause, e)
+			}
 		}
 		return cause
 	}
@@ -723,10 +749,12 @@ func (s Store) Apply(nonce string) (Record, error) {
 	}
 	if err = s.saveHistory(all); err != nil {
 		if e := os.Rename(dest, filepath.Join(stage, "failed")); e != nil {
+			committed = true
 			return Record{}, errors.Join(err, e)
 		}
 		return Record{}, restore(err)
 	}
+	committed = true
 	// The applied preview and its package are consumed; version backups are
 	// pruned to VersionKeep per installed skill.
 	os.RemoveAll(filepath.Join(s.Dir, "reviews", r.ID))
@@ -737,9 +765,10 @@ func (s Store) Apply(nonce string) (Record, error) {
 }
 
 // Uninstall removes an installed skill. It runs the same path and symlink
-// safety checks as install, deletes the selected skill directory, that
-// skill's version backups and any unapplied preview of it, and appends an
-// uninstall record to history. A missing skill is ErrNotFound.
+// safety checks as install, stages the selected skill directory out of the way
+// on the same filesystem so a failed history write can restore it, and removes
+// the staged directory, version backups and any unapplied preview only after
+// the uninstall record is persisted to history. A missing skill is ErrNotFound.
 func (s Store) Uninstall(target Target, name string) (Record, error) {
 	transactions.Lock()
 	defer transactions.Unlock()
@@ -761,25 +790,46 @@ func (s Store) Uninstall(target Target, name string) (Record, error) {
 	if err = NoLinks(target.Root, dest); err != nil {
 		return Record{}, fmt.Errorf("%w：%s", ErrInvalid, err)
 	}
-	all, err := s.loadHistory()
+	all, err := s.loadHistoryForWrite()
 	if err != nil {
 		return Record{}, err
 	}
-	if err = os.RemoveAll(dest); err != nil {
+	if _, err = ResolveTarget(target); err != nil {
+		return Record{}, fmt.Errorf("%w：%s", ErrConflict, err)
+	}
+	if err = NoLinks(target.Root, dest); err != nil {
+		return Record{}, fmt.Errorf("%w：%s", ErrInvalid, err)
+	}
+	stage, err := os.MkdirTemp(target.Root, ".argo-uninstall-")
+	if err != nil {
 		return Record{}, err
 	}
-	for _, rec := range all {
-		if rec.Target.Root == target.Root && rec.Name == name && validID.MatchString(rec.ID) {
-			os.RemoveAll(filepath.Join(s.Dir, "versions", rec.ID))
+	keepStage := false
+	defer func() {
+		if !keepStage {
+			os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, "old")
+	if err = os.Rename(dest, staged); err != nil {
+		return Record{}, err
+	}
+	rec := Record{At: time.Now().UTC(), Action: "uninstall", Target: target, Name: name, Version: current.Version}
+	all = append(all, rec)
+	if err = s.saveHistory(all); err != nil {
+		if e := os.Rename(staged, dest); e != nil {
+			keepStage = true
+			return Record{}, errors.Join(err, e)
+		}
+		return Record{}, err
+	}
+	for _, old := range all[:len(all)-1] {
+		if old.Target.Root == target.Root && old.Name == name && validID.MatchString(old.ID) {
+			os.RemoveAll(filepath.Join(s.Dir, "versions", old.ID))
 		}
 	}
 	// Unapplied previews are not in history, so match them by the selected
 	// target and skill name stored inside each review document.
 	s.removeReviewsFor(target.Root, name)
-	rec := Record{At: time.Now().UTC(), Action: "uninstall", Target: target, Name: name, Version: current.Version}
-	all = append(all, rec)
-	if err = s.saveHistory(all); err != nil {
-		return Record{}, err
-	}
 	return rec, nil
 }

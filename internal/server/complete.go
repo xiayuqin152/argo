@@ -967,15 +967,16 @@ func (s *Server) completeSessionList(w http.ResponseWriter, r *http.Request) {
 			own = sessionHomeKey(m.Profile.Engine, providers.BindExplicit(m).SessionID, providers.RunSessionHome(m))
 		}
 	}
-	views, err := s.sessionViews(r.Context(), ws, []workspace.Workspace{ws}, q.Get("q"))
+	rows, _, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, false, q.Get("q"), false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	out := []sessionCompletion{}
+	var homes canonicalHomes
 	mine, workers := 0, 0
-	for _, v := range views { // newest first
-		if sessionHomeKey(v.Engine, v.ID, v.Home) == own {
+	for v := range rows { // newest first
+		if own != "" && homes.key(v.Engine, v.ID, v.Home) == own {
 			continue
 		}
 		c := sessionCompletion{Source: v.Source, Engine: v.Engine, ID: v.ID, Title: v.Title, CLI: sessionCLI(v), Updated: v.Updated, Worker: v.Worker != "" || v.Kind == sessions.KindHeadless}
@@ -986,6 +987,9 @@ func (s *Server) completeSessionList(w http.ResponseWriter, r *http.Request) {
 		if *n < completeSessions {
 			*n++
 			out = append(out, c)
+			if mine >= completeSessions && workers >= completeSessions {
+				break
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -999,7 +1003,7 @@ func sessionCLI(v sessionView) string {
 	return agentLabel(v.Engine)
 }
 
-// completeSessionRef is GET /api/complete/session-ref?ws=&engine=&id=:
+// completeSessionRef is GET /api/complete/session-ref?ws=&engine=&id=&source=:
 // {title, text}, the reference block of one session of the workspace.
 func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -1013,13 +1017,30 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("engine 只能是 claude 或 codex"))
 		return
 	}
-	views, all, err := s.sessionViewsWithList(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
+	rows, indexed, err := s.sessionViewRows(r.Context(), ws, []workspace.Workspace{ws}, false, "", false)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	sess, ok, err := sessions.Select(all, engine, id, sessions.Selection{Source: q.Get("source")})
+	var matched []sessionView
+	var candidates []sessions.Session
+	for v := range rows {
+		if v.Engine == engine && v.ID == id {
+			matched = append(matched, v)
+			candidates = append(candidates, v.Session)
+		}
+	}
+	source := q.Get("source")
+	sess, ok, err := sessions.Select(candidates, engine, id, sessions.Selection{Source: source})
 	if err != nil {
+		// Preserve 404 for an exact source outside the workspace and 409
+		// for a stale source when the workspace still contains this ID.
+		if errors.Is(err, sessions.ErrSourceChanged) && slices.ContainsFunc(indexed, func(v sessions.Session) bool {
+			return v.Engine == engine && v.ID == id && sessions.SessionSource(v) == source
+		}) {
+			writeError(w, http.StatusNotFound, errors.New("当前工作区没有这个会话"))
+			return
+		}
 		fail(w, err)
 		return
 	}
@@ -1027,12 +1048,13 @@ func (s *Server) completeSessionRef(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("没有这个会话"))
 		return
 	}
-	i := slices.IndexFunc(views, func(v sessionView) bool { return v.Source == sessions.SessionSource(sess) })
-	if i < 0 {
-		writeError(w, http.StatusNotFound, errors.New("当前工作区没有这个会话"))
+	if !s.sessions.HasHome(sess) {
+		fail(w, sessions.ErrSourceChanged)
 		return
 	}
-	v := views[i]
+	selected := sessions.SessionSource(sess)
+	i := slices.IndexFunc(matched, func(v sessionView) bool { return v.Source == selected })
+	v := matched[i]
 	changes, err := providers.SessionChanges(engine, id, sess.Transcript)
 	var files []string
 	for _, c := range changes {

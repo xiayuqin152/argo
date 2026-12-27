@@ -65,6 +65,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	s.linked.Kick()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

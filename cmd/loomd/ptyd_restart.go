@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"loom/internal/agent/providers"
 	"loom/internal/binname"
 	"loom/internal/paths"
 	"loom/internal/preflight"
@@ -35,9 +36,20 @@ const ptydRestartHelp = `Usage:
 
 const ptydRestartTTL = 10 * time.Minute
 
+var runPTYDCommand = ptydCommand
+
 func ptydCLICommand(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return ptydCommand()
+		if ignoreInheritedTermScopeIfVerifiedServeParent() {
+			ppid := daemonParentPID()
+			providers.IgnoreInheritedTermScopeOfPID(ppid)
+			ptyd.IgnoreInheritedTermScopeOfPID(ppid)
+		}
+		if err := requireOperatorCLI("argo ptyd", false, "启动本地 ptyd 终端守护进程属于高权限运维操作，仅允许服务自身或用户交互终端执行"); err != nil {
+			return err
+		}
+		providers.IgnoreInheritedTermScope()
+		return runPTYDCommand()
 	}
 	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprint(stdout, ptydRestartHelp)
@@ -56,6 +68,9 @@ func ptydCLICommand(args []string, stdout io.Writer) error {
 	}
 	if f.NArg() != 0 {
 		return usageError(errors.New("unexpected arguments to argo ptyd restart"))
+	}
+	if err := requireOperatorCLI("argo ptyd restart", false, "重启 ptyd 终端守护进程属于破坏性运维操作，仅允许用户交互终端直接执行"); err != nil {
+		return err
 	}
 	selected := *binary
 	if selected == "" {

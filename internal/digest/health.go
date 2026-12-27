@@ -40,7 +40,7 @@ func (s *Service) RetryHealth(key string) error {
 	s.mu.Lock()
 	w := Today(s.opts.Now(), loc)
 	if p := s.state.LastSentPlan; p != nil {
-		w = Window{From: startOfLocalDay(*p, loc), To: p.In(loc), Loc: loc}
+		w = planWindow(*p, loc)
 	}
 	s.mu.Unlock()
 	resp, err := s.SendNow(nil, w, "")

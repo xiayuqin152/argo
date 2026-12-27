@@ -1,11 +1,23 @@
 package macsim
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +26,29 @@ import (
 
 	"loom/internal/gateway"
 )
+
+// Some development hosts probe every new TCP listener. Keep the two
+// measured inputs private so only the test spends simulated round trips
+// or takes pooled streams. The link still reaches the gateway over TCP.
+func fixtureListener(t *testing.T) net.Listener {
+	t.Helper()
+	// The full test name in t.TempDir can exceed the Unix socket path limit.
+	dir, err := os.MkdirTemp("", "macsim-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+func dialFixture(ctx context.Context, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", addr)
+}
 
 // rig is a real gateway in front of a fake loomd API, reached through a Link.
 type rig struct {
@@ -73,10 +108,7 @@ func newRig(t *testing.T, rtt, jitter time.Duration, opt func(*gateway.Options))
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := NewLink("127.0.0.1:0", gw.Addr().String(), rtt, jitter, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	link := newLink(fixtureListener(t), gw.Addr().String(), rtt, jitter, 1)
 	t.Cleanup(link.Close)
 	r.link, r.ep, r.creds = link, Endpoint{Addr: link.Addr(), Fingerprint: code.Fingerprint}, creds
 	return r
@@ -112,10 +144,9 @@ func (r *rig) restart(freshCert bool) {
 func (r *rig) tunnel(cfg Config) *Tunnel {
 	r.t.Helper()
 	cfg.Endpoint, cfg.Creds = r.ep, r.creds
+	cfg.Dial = dialFixture
 	tn := New(cfg)
-	if err := tn.Start(); err != nil {
-		r.t.Fatal(err)
-	}
+	tn.start(fixtureListener(r.t))
 	r.t.Cleanup(tn.Close)
 	return tn
 }
@@ -170,10 +201,12 @@ func checkCharged(t *testing.T, what string, got []time.Duration, want ...time.D
 // not part of the request.
 func get(t *testing.T, addr, path string) time.Duration {
 	t.Helper()
-	tr := &http.Transport{}
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialFixture(ctx, addr)
+	}}
 	t.Cleanup(tr.CloseIdleConnections)
 	start := time.Now()
-	resp, err := (&http.Client{Transport: tr}).Get("http://" + addr + path)
+	resp, err := (&http.Client{Transport: tr}).Get("http://fixture" + path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +236,10 @@ func TestLinkChargesHandshakeAndOneWayDelay(t *testing.T) {
 		}
 	}()
 	const rtt = 100 * time.Millisecond
-	l, err := NewLink("127.0.0.1:0", ln.Addr().String(), rtt, 0, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := newLink(fixtureListener(t), ln.Addr().String(), rtt, 0, 1)
 	defer l.Close()
 	start := time.Now()
-	c, err := net.Dial("tcp", l.Addr())
+	c, err := net.Dial("unix", l.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +268,7 @@ func TestLinkChargesHandshakeAndOneWayDelay(t *testing.T) {
 func TestOpeningOneStreamCostsThreeRoundTrips(t *testing.T) {
 	const rtt = 100 * time.Millisecond
 	r := newRig(t, rtt, 0, nil)
-	s, err := Open(context.Background(), r.ep, r.creds, map[string]any{"op": "http"}, OpenTimeout, nil, nil)
+	s, err := Open(context.Background(), r.ep, r.creds, map[string]any{"op": "http"}, OpenTimeout, nil, dialFixture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +315,7 @@ func TestABurstBeyondThePreAuthLimitIsClosedByTheGateway(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c, err := net.Dial("tcp", tn.Addr())
+			c, err := net.Dial("unix", tn.Addr())
 			if err != nil {
 				return
 			}
@@ -337,7 +367,7 @@ func (r *rig) warmTunnel(rtt time.Duration, pool int, cfg Config) *Tunnel {
 // getOnce is one request on its own local connection, as a browser makes.
 func getOnce(addr, path string) (time.Duration, string, error) {
 	start := time.Now()
-	c, err := net.Dial("tcp", addr)
+	c, err := net.Dial("unix", addr)
 	if err != nil {
 		return 0, "", err
 	}
@@ -441,6 +471,14 @@ func TestAChangedCertificateHaltsTheTunnelAndEmptiesThePool(t *testing.T) {
 	tn := r.warmTunnel(rtt, 3, Config{MaxFailures: 50}) // outlasts the restart, see the test above
 	r.restart(true)
 	waitFor(t, "the tunnel to halt", 15*time.Second, func() bool { return tn.Stats().Halted })
+	// Opens records completions. Count starts, including attempts still in
+	// flight, so a late failure cannot look like another dial (or vice versa).
+	attempts := func() int {
+		tn.mu.Lock()
+		defer tn.mu.Unlock()
+		return len(tn.opens) + tn.opening
+	}
+	before := attempts()
 	st := tn.Stats()
 	// Retries that land before the new gateway listens fail as transport errors;
 	// the certificate is rejected once, and that is the last control stream tried.
@@ -462,10 +500,18 @@ func TestAChangedCertificateHaltsTheTunnelAndEmptiesThePool(t *testing.T) {
 	if st.Idle != 0 {
 		t.Fatalf("%d idle streams left to a gateway that is no longer trusted", st.Idle)
 	}
-	before := len(st.Opens)
+	var oe *OpenError
+	if _, err := tn.Token(context.Background()); !errors.As(err, &oe) || oe.Phase != "pin" {
+		t.Fatalf("token request after the halt: got %v, want the pin error", err)
+	}
 	time.Sleep(600 * time.Millisecond)
-	if after := len(tn.Stats().Opens); after != before {
+	if after := attempts(); after != before {
 		t.Fatalf("%d more streams opened after the halt", after-before)
+	}
+	for _, o := range tn.Stats().Opens[len(st.Opens):] {
+		if o.Err == "" {
+			t.Fatalf("in-flight stream succeeded after the halt: %+v", o)
+		}
 	}
 }
 
@@ -543,7 +589,7 @@ func TestFastOpenTakesOneRoundTripOffAStreamOpen(t *testing.T) {
 	r := newRig(t, rtt, 0, nil)
 	open := func() *Stream {
 		t.Helper()
-		s, err := Open(context.Background(), r.ep, r.creds, map[string]any{"op": "http"}, OpenTimeout, nil, nil)
+		s, err := Open(context.Background(), r.ep, r.creds, map[string]any{"op": "http"}, OpenTimeout, nil, dialFixture)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -601,4 +647,133 @@ func TestOnlyNewConnectionsFailingLooksLikeAHealthCheckThatNeverAnswers(t *testi
 		}
 	}
 	t.Logf("%d health probes in 2 s, all failed, control down %d times; first failure: %s", attempts, st.ControlDowns, st.Opens[0].Err)
+}
+
+func testTLSPair(t *testing.T) (*tls.Conn, *tls.Conn) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	c1, c2 := net.Pipe()
+	srv := tls.Server(c1, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	cli := tls.Client(c2, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Handshake() }()
+	if err := cli.Handshake(); err != nil {
+		srv.Close()
+		cli.Close()
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		srv.Close()
+		cli.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		cli.Close()
+	})
+	return cli, srv
+}
+
+func hasRunControlReaderGoroutine() bool {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return bytes.Contains(buf[:n], []byte("(*Tunnel).runControl.func"))
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+type repeatingLineReader struct {
+	line []byte
+	pos  int
+}
+
+func (r *repeatingLineReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.line) {
+		r.pos = 0
+	}
+	n := copy(p, r.line[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestRunControlDoesNotLeakReaderGoroutine(t *testing.T) {
+	t.Run("cancel with buffered frame", func(t *testing.T) {
+		for i := 0; i < 8; i++ {
+			cli, srv := testTLSPair(t)
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				_, _ = io.Copy(io.Discard, srv)
+			}()
+
+			tn := New(Config{})
+			tn.cancel()
+			// Ready newline-terminated frames in s.R guarantee the reader goroutine
+			// attempts to send on lines even after s.Close() and t.ctx cancellation.
+			s := &Stream{Conn: cli, R: bufio.NewReader(&repeatingLineReader{line: []byte("{\"type\":\"pong\"}\n")})}
+
+			done := make(chan error, 1)
+			go func() { done <- tn.runControl(s) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("runControl err = %v, want context.Canceled", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("runControl deadlocked on canceled context")
+			}
+			srv.Close()
+			<-srvDone
+			if hasRunControlReaderGoroutine() {
+				t.Fatal("runControl reader goroutine leaked after context cancellation")
+			}
+		}
+	})
+
+	t.Run("heartbeat timeout while blocked in read", func(t *testing.T) {
+		cli, srv := testTLSPair(t)
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			_, _ = io.Copy(io.Discard, srv)
+		}()
+
+		tn := New(Config{Heartbeat: 10 * time.Millisecond, DeadAfter: 25 * time.Millisecond})
+		defer tn.cancel()
+		s := &Stream{Conn: cli, R: bufio.NewReader(cli)}
+
+		done := make(chan error, 1)
+		go func() { done <- tn.runControl(s) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "heartbeat timeout") {
+				t.Fatalf("runControl err = %v, want heartbeat timeout", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("runControl deadlocked closing stream on heartbeat timeout")
+		}
+		srv.Close()
+		<-srvDone
+		if hasRunControlReaderGoroutine() {
+			t.Fatal("runControl reader goroutine leaked after heartbeat timeout")
+		}
+	})
 }

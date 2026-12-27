@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -155,30 +157,59 @@ func offeredValue(output, id, flag string, valid *regexp.Regexp) string {
 	return ""
 }
 
+// Test hooks for verifying that process-group signals are never sent after
+// cmd.Wait has reaped the leader PID.
+var (
+	killBackgroundProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitBackgroundCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type backgroundGroup struct {
+	mu     sync.Mutex
+	pid    int
+	reaped bool
+}
+
+func (g *backgroundGroup) kill() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	_ = killBackgroundProcessGroup(g.pid, syscall.SIGKILL)
+}
+
+func (g *backgroundGroup) killAndRelease(killRemaining bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killRemaining && g.pid > 0 {
+		_ = killBackgroundProcessGroup(g.pid, syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
 // runBackground runs one management subcommand and returns its stdout. A
 // non-zero exit is a *BackgroundRefused carrying the CLI's text. The child is
 // in its own process group, so cancellation or a timeout leaves no wrapper
 // children behind.
 func runBackground(ctx context.Context, p model.Profile, dir string, timeout time.Duration, args ...string) ([]byte, error) {
-	if p.Engine != "claude" {
-		return nil, fmt.Errorf("只有 Claude 系 CLI 支持后台会话")
+	argv, err := backgroundCommand(p, true, args...)
+	if err != nil {
+		return nil, err
 	}
-	cli := p.Command
-	var err error
 	if !p.Alias {
-		cli, err = Executable(p)
-		if err != nil {
-			return nil, fmt.Errorf("%s 未安装或不在 PATH 中：%w", p.Name, err)
-		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cli, args...)
-	if p.Alias {
-		// An alias/function only exists in the login shell.
-		argv := LoginShellCommand(append([]string{p.Command}, args...))
-		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
-	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = ChildEnvironment(os.Environ())
 	cmd.Dir = dir
 	if cmd.Dir == "" {
@@ -190,25 +221,24 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	// A hung wrapper must not leave children behind or keep a socket handler
 	// alive after its viewer disconnected.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 250 * time.Millisecond
 	out, stderr := backgroundBuffer{limit: 4 << 20}, backgroundBuffer{limit: 8 << 10}
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-	}()
+	if p.Alias {
+		err = runBackgroundAlias(ctx, cmd, &out, &stderr, timeout)
+	} else {
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		err = runBackgroundDirect(ctx, cmd)
+	}
 	name := p.Name + " " + strings.Join(args[:min(len(args), 2)], " ")
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%s：%w", name, ctx.Err())
-		}
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			text := strings.TrimSpace(model.Clean(out.data.String() + "\n" + stderr.data.String()))
-			return nil, &BackgroundRefused{Command: name, Output: model.Clip(text, 8000)}
-		}
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("%s：%w", name, ctx.Err())
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		text := strings.TrimSpace(model.Clean(out.data.String() + "\n" + stderr.data.String()))
+		return nil, &BackgroundRefused{Command: name, Output: model.Clip(text, 8000)}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%s 失败：%w", name, err)
 	}
 	if out.exceeded {
@@ -217,15 +247,240 @@ func runBackground(ctx context.Context, p model.Profile, dir string, timeout tim
 	return out.data.Bytes(), nil
 }
 
+func runBackgroundDirect(ctx context.Context, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	group := &backgroundGroup{pid: cmd.Process.Pid}
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() { done <- waitBackgroundCmd(cmd) }()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				group.kill()
+			}
+			err := <-done
+			if err == nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- waitChildExitNoReap(group.pid) }()
+	var (
+		waitNoReapErr error
+		canceled      bool
+	)
+	select {
+	case waitNoReapErr = <-exited:
+	case <-ctx.Done():
+		canceled = true
+		group.kill()
+		waitNoReapErr = <-exited
+	}
+	// While the leader pid is still an unreaped zombie pinning PGID pid,
+	// terminate any lingering wrapper children and disable further signals
+	// before cmd.Wait reaps pid.
+	group.killAndRelease(waitNoReapErr == nil)
+	err := waitBackgroundCmd(cmd)
+	if canceled && err == nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// The shell's stdio goes to /dev/null during startup. Only the command group
+// writes to the capture descriptors, starting with a readiness byte on stdout.
+func backgroundManagementScript(shell, command string) string {
+	ready := "command printf ."
+	switch shellBase(shell) {
+	case "bash", "zsh", "fish":
+		ready = "builtin printf ."
+	}
+	return shellCommandGroup(shell, ready+" && "+command) + " >&3 2>&4 3>&- 4>&-"
+}
+
+func runBackgroundAlias(ctx context.Context, cmd *exec.Cmd, out, stderr *backgroundBuffer, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var readers [2]*os.File
+	for i := range readers {
+		read, write, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		readers[i] = read
+		cmd.ExtraFiles = append(cmd.ExtraFiles, write)
+		defer read.Close()
+		defer write.Close()
+	}
+	timer := time.NewTimer(aliasTimeout)
+	defer timer.Stop()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	for _, write := range cmd.ExtraFiles {
+		_ = write.Close()
+	}
+	ready := make(chan struct{})
+	out.ready = ready
+	copied := make(chan error, len(readers))
+	for i, target := range []*backgroundBuffer{out, stderr} {
+		go func() {
+			_, err := io.Copy(target, readers[i])
+			copied <- err
+		}()
+	}
+	group := &backgroundGroup{pid: cmd.Process.Pid}
+	var (
+		err      error
+		timedOut bool
+		canceled bool
+		phase    = "登录 shell"
+	)
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() { done <- waitBackgroundCmd(cmd) }()
+	waitFallback:
+		for {
+			select {
+			case err = <-done:
+				break waitFallback
+			case <-ready:
+				ready = nil
+				timer.Reset(timeout)
+				phase = "后台命令"
+			case <-timer.C:
+				timedOut = true
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.kill()
+				}
+				err = <-done
+				break waitFallback
+			case <-ctx.Done():
+				canceled = true
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.kill()
+				}
+				err = <-done
+				break waitFallback
+			}
+		}
+	} else {
+		exited := make(chan error, 1)
+		go func() { exited <- waitChildExitNoReap(group.pid) }()
+		var waitNoReapErr error
+	wait:
+		for {
+			select {
+			case waitNoReapErr = <-exited:
+				break wait
+			case <-ready:
+				ready = nil
+				timer.Reset(timeout)
+				phase = "后台命令"
+			case <-timer.C:
+				timedOut = true
+				group.kill()
+				waitNoReapErr = <-exited
+				break wait
+			case <-ctx.Done():
+				canceled = true
+				group.kill()
+				waitNoReapErr = <-exited
+				break wait
+			}
+		}
+		// A process started by an rc file can inherit the capture descriptors.
+		// Signal the group while the login shell leader pid is still an unreaped
+		// zombie pinning PGID pid, before cmd.Wait reaps it.
+		group.killAndRelease(waitNoReapErr == nil)
+		err = waitBackgroundCmd(cmd)
+	}
+	if timedOut {
+		err = fmt.Errorf("%s 超时：%w", phase, context.DeadlineExceeded)
+	} else if canceled {
+		err = ctx.Err()
+	}
+	deadline := time.Now().Add(cmd.WaitDelay)
+	for _, read := range readers {
+		if err := read.SetReadDeadline(deadline); err != nil {
+			_ = read.Close()
+		}
+	}
+	readErr := errors.Join(<-copied, <-copied)
+	var exit *exec.ExitError
+	if !timedOut && !canceled && out.ready != nil && (err == nil || errors.As(err, &exit)) {
+		return errors.New("登录 shell 退出，未执行管理命令")
+	}
+	if err != nil {
+		return err
+	}
+	return readErr
+}
+
+// BackgroundCommand selects the same CLI and declared home for listing and
+// attachment. The home is part of the terminal command so a job ID in a
+// different declared home cannot reuse an existing attached terminal.
+func BackgroundCommand(p model.Profile, args ...string) ([]string, error) {
+	return backgroundCommand(p, false, args...)
+}
+
+func backgroundCommand(p model.Profile, management bool, args ...string) ([]string, error) {
+	if p.Engine != "claude" {
+		return nil, fmt.Errorf("只有 Claude 系 CLI 支持后台会话")
+	}
+	var env []string
+	if p.NativeHome != "" {
+		home, _, err := taskHome(p)
+		if err != nil {
+			return nil, err
+		}
+		env = nativeHomeEnvironment(nil, p.Engine, home)
+	}
+	var argv []string
+	if p.Alias {
+		argv = LoginShellCommand(append([]string{p.Command}, args...), env...)
+		if management {
+			argv[2] = backgroundManagementScript(argv[0], argv[2])
+		}
+	} else {
+		cli, err := Executable(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s 未安装或不在 PATH 中：%w", p.Name, err)
+		}
+		argv = append([]string{cli}, args...)
+	}
+	// An rc file may choose the alias definition based on this directory.
+	if len(env) != 0 {
+		argv = append(append([]string{"/usr/bin/env"}, env...), argv...)
+	}
+	return argv, nil
+}
+
 type backgroundBuffer struct {
 	data     bytes.Buffer
 	limit    int
 	exceeded bool
+	ready    chan struct{}
 }
 
 func (b *backgroundBuffer) Write(p []byte) (int, error) {
 	n := len(p)
-	if n > b.limit-b.data.Len() {
+	if b.ready != nil && n != 0 {
+		close(b.ready)
+		b.ready = nil
+		p = p[1:]
+	}
+	if len(p) > b.limit-b.data.Len() {
 		p = p[:b.limit-b.data.Len()]
 		b.exceeded = true
 	}
@@ -261,7 +516,7 @@ func BackgroundHomes(list []model.Profile) []BackgroundHome {
 			out = append(out, BackgroundHome{Path: home, Profile: p})
 			continue
 		}
-		if filepath.Base(out[i].Profile.Command) != "claude" && filepath.Base(p.Command) == "claude" {
+		if !IsNativeCommand(out[i].Profile) && IsNativeCommand(p) {
 			out[i].Profile = p
 		}
 	}

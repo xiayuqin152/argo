@@ -254,6 +254,85 @@ func TestTaskUntrackedAbbreviationUsesRepositoryObjects(t *testing.T) {
 	}
 }
 
+// Regression for providers-taskdiff-untracked-batch-fails-in-sparse-worktree:
+// taskUntrackedBatchDiff must pass -c core.sparseCheckout=false so DiffTask
+// works on sparse-checkout worktrees containing untracked files outside the
+// sparse cone.
+func TestTaskUntrackedBatchDiffInSparseWorktree(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	repo := newGitRepo(t)
+	for name, body := range map[string]string{
+		"a/tracked.txt": "a\n",
+		"b/tracked.txt": "b\n",
+	} {
+		p := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitFixture(t, repo, "add", "-A")
+	gitFixture(t, repo, "commit", "-qm", "seed dirs")
+	baseCommit := strings.TrimSpace(gitFixture(t, repo, "rev-parse", "HEAD"))
+
+	wt := filepath.Join(t.TempDir(), "sparse-wt")
+	if _, err := gitx.AddWorktreeID(context.Background(), repo, wt, []string{"-b", "feat/sparse", wt, "HEAD"}, []string{"a"}); err != nil {
+		t.Fatalf("AddWorktreeID: %v", err)
+	}
+	for name, body := range map[string]string{
+		"a/in.txt":       "inside cone\n",
+		"outside/u1.txt": "outside one\n",
+		"outside/u2.txt": "outside two\n",
+	} {
+		p := filepath.Join(wt, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	paths := taskDiffUntrackedPaths(t, wt)
+	expected := legacyTaskUntrackedDiff(t, wt, paths)
+	actual, err := taskUntrackedDiff(wt, paths)
+	if err != nil {
+		t.Fatalf("taskUntrackedDiff on sparse worktree: %v", err)
+	}
+	if actual != expected {
+		t.Fatalf("sparse untracked diff mismatch:\ngot:\n%s\nwant:\n%s", actual, expected)
+	}
+	if got := strings.TrimSpace(gitFixture(t, wt, "config", "--get", "core.sparseCheckout")); got != "true" {
+		t.Fatalf("core.sparseCheckout mutated to %q", got)
+	}
+
+	// Verify DiffTask(id, "full") end-to-end on the sparse task worktree.
+	gitDir, err := gitx.GitDir(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTaskFixture(t, TaskMeta{
+		ID: "sparse-diff", CLI: "dscc", Engine: "claude", Autonomy: AutonomyFull,
+		Workdir: wt, Status: TaskDone, Outcome: OutcomeReportedDone,
+		Worktree: &TaskWorktree{
+			Repo: repo, Branch: "feat/sparse", Base: "master", BaseCommit: baseCommit,
+			Path: wt, GitDir: gitDir,
+		},
+	}, "p")
+	diff, err := DiffTask("sparse-diff", "full")
+	if err != nil {
+		t.Fatalf("DiffTask(full) on sparse worktree: %v", err)
+	}
+	if diff.UntrackedDiff != expected {
+		t.Fatalf("DiffTask untracked diff mismatch:\ngot:\n%s\nwant:\n%s", diff.UntrackedDiff, expected)
+	}
+}
+
 func BenchmarkTaskUntrackedLatency(b *testing.B) {
 	repo := b.TempDir()
 	if _, err := gitx.Run(context.Background(), repo, nil, "init", "-q"); err != nil {

@@ -241,7 +241,7 @@ function loadTerminalPaneFixture({ initialAgent = null, unmanaged = undefined } 
     applyBroadcast: () => { broadcastApplied++; },
     reconcileBroadcast: () => { broadcastReconciled++; },
     bus: { emit: (name, data) => events.push({ name, data }) },
-    permissionMark: () => null,
+    hasRunTasks: () => false, permissionMark: () => null,
     usageHead: () => ({ known: false }),
     usageMetrics: () => ({ model: '' }),
     cacheChip: () => null,

@@ -339,9 +339,9 @@ async function runEngine(pw, engine) {
       await until(`document.documentElement.getAttribute('data-theme') === 'light'`, 'data-theme=light');
       ok(await ev(`window.__noReload`) === 'same page', '页面被刷新了');
       ok(await ev(`document.querySelector('meta[name="color-scheme"]').getAttribute('content')`) === 'light', 'meta color-scheme');
-      ok(await css('--background') === '#f1f1f3' && await css('--foreground') === '#171717', `令牌 ${await css('--background')} / ${await css('--foreground')}`);
+      ok(await css('--background') === '#f9f9fb' && await css('--foreground') === '#171717', `令牌 ${await css('--background')} / ${await css('--foreground')}`);
       ok(await ev(`getComputedStyle(document.documentElement).colorScheme`) === 'light', 'color-scheme');
-      ok(await ev(`getComputedStyle(document.body).backgroundColor`) === 'rgb(241, 241, 243)', `body 背景 ${await ev('getComputedStyle(document.body).backgroundColor')}`);
+      ok(await ev(`getComputedStyle(document.body).backgroundColor`) === 'rgb(249, 249, 251)', `body 背景 ${await ev('getComputedStyle(document.body).backgroundColor')}`);
       const posted = (await native('appearance')).at(-1);
       ok(posted && posted.mode === 'light' && posted.persist === true, `壳收到 ${JSON.stringify(posted)}`);
       ok((await ev(`JSON.parse(localStorage.getItem('loom.settings')).uiAppearance`)) === 'light', '写进设置');

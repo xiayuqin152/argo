@@ -121,24 +121,34 @@ private final class RuntimeFixture {
     deinit { try? FileManager.default.removeItem(at: root) }
 }
 
+private let standaloneStop = ["stop", "--if-local", "34567", "12345", "1760000000.123456"]
+private let supervisedStop = standaloneStop + ["9001", "1760000000.000001"]
+
 private func statusJSON(running: Bool, verified: Bool, port: Int?, mode: String = "local",
                         reason: String? = nil, version: String = "0.1.0", commit: String = "abc123",
-                        supervisorRunning: Bool = false, build: Int? = nil) -> String {
-    var serve: [String: Any] = ["running": running, "verified": verified,
-                                "pid": 12_345, "start": "1760000000.123456"]
-    if let port {
-        serve["port"] = port
-        serve["bound"] = "127.0.0.1:\(port)"
+                        supervisorRunning: Bool = false, supervisorVerified: Bool = true, supervisorPID: Int? = 9001,
+                        supervisorStart: String? = "1760000000.000001", build: Int? = nil,
+                        pid: Int = 12_345) -> String {
+    var serve: [String: Any] = ["running": running, "verified": verified, "pid": pid, "mode": mode]
+    serve["port"] = port
+    // status --json only includes the listener and version of a verified serve.
+    if verified {
+        serve["start"] = "1760000000.123456"
+        if let port { serve["bound"] = "127.0.0.1:\(port)" }
+        serve["version"] = version
+        serve["commit"] = commit
     }
-    serve["mode"] = mode
-    serve["version"] = version
-    serve["commit"] = commit
     if let build { serve["build"] = build }
     if let reason { serve["reason"] = reason }
+    var supervisor: [String: Any] = ["running": supervisorRunning, "verified": supervisorRunning && supervisorVerified]
+    if supervisorRunning {
+        supervisor["pid"] = supervisorPID
+        supervisor["start"] = supervisorStart
+    }
     let doc: [String: Any] = [
         "schema": 1,
         "serve": serve,
-        "supervisor": ["running": supervisorRunning, "verified": supervisorRunning],
+        "supervisor": supervisor,
         "ptyd": ["running": false, "verified": false],
         "gateway": "disabled",
         "tailcat": "disabled",
@@ -250,7 +260,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                     stdout: statusJSON(running: true, verified: true, port: 34567,
                                        build: state.started ? targetBuild : runningBuild), stderr: "")
             }
-            if call.arguments == ["stop"] {
+            if call.arguments == standaloneStop {
                 XCTAssertTrue(restart)
                 XCTAssertEqual(state.installed, install)
                 await transition.didStop()
@@ -290,6 +300,221 @@ final class LocalRuntimeStarterTests: XCTestCase {
                                        targetBuild: 3701, install: false, restart: true)
     }
 
+    func testLinkUpgradeReplacesOldBuildRecoveredBySupervisor() async throws {
+        try await checkSupervisorUpgrade(reserved: true)
+        try await checkSupervisorUpgrade(reserved: false)
+    }
+
+    private func checkSupervisorUpgrade(reserved: Bool, replaced: Bool = false) async throws {
+        let fixture = try RuntimeFixture(build: 3701)
+        let paths = fixture.paths()
+        try paths.ensure()
+        try fixture.makeToken(paths)
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        let transition = RuntimeTransition()
+        let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
+        let gone = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone",
+                              supervisorRunning: true, build: 0, pid: 12_344)
+        let upgradePort = reserved ? 34567 : 34588
+        let current = statusJSON(running: true, verified: true, port: upgradePort, supervisorRunning: true,
+                                 supervisorPID: 9002, build: 3701, pid: 12_346)
+        let recover = ["serve", "--local", "--daemon", "--port", "34567", "--link", paths.link.path]
+        let restart = ["serve", "--local", "--daemon", "--port", String(upgradePort), "--link", paths.link.path]
+        let resolutions = IntCounter()
+        let runner = RecordingRunner { call in
+            XCTAssertEqual(call.environment["XDG_STATE_HOME"], paths.state.path)
+            let state = await transition.snapshot
+            if call.arguments == ["version", "--json"] {
+                return .init(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":3699}"#, stderr: "")
+            }
+            if call.arguments == ["status", "--json"] {
+                guard state.installed else { return .init(exitCode: 1, stdout: "", stderr: "old status unavailable") }
+                let status = !state.started ? gone : (state.stopped ? current : old)
+                return .init(exitCode: 0, stdout: status, stderr: "")
+            }
+            if call.arguments == ["install", "--link", paths.link.path, "--json"] {
+                await transition.didInstall()
+            } else if call.arguments == (state.stopped ? restart : recover) {
+                XCTAssertEqual(call.environment["PATH"], "/opt/argo-test")
+                await transition.didStart()
+            } else if call.arguments == supervisedStop {
+                XCTAssertEqual(call.executable, paths.link.path)
+                XCTAssertTrue(state.started, "process_gone alone must not authorize a stop")
+                await transition.didStop()
+                if replaced { return .init(exitCode: 1, stdout: "local_changed\n", stderr: "changed") }
+            } else {
+                XCTFail("unexpected command \(call.arguments)")
+            }
+            return .init(exitCode: 0, stdout: "", stderr: "")
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { port, _ in
+                let state = await transition.snapshot
+                XCTAssertTrue(state.stopped, "must not probe the recovered old build")
+                XCTAssertEqual(port, upgradePort)
+                return Health.Info(capabilities: ["serve.local"])
+            }, portChooser: { preferred in
+                XCTAssertFalse(reserved)
+                XCTAssertEqual(preferred, 34567)
+                XCTAssertEqual(runner.snapshot.last?.arguments, supervisedStop, "only choose a new port after stopping")
+                return 34588
+            }, portReserver: { port in
+                XCTAssertEqual(port, 34567)
+                return reserved
+            })
+        let endpoint = try await starter.start(preferredPort: 9999, baseEnvironment: [:], resolveStartEnvironment: {
+            await resolutions.increment()
+            return ["PATH": "/opt/argo-test"]
+        })
+        let resolutionCount = await resolutions.count
+        XCTAssertEqual(resolutionCount, 1)
+        XCTAssertEqual(endpoint.status.serve?.build, 3701)
+        XCTAssertEqual(endpoint.status.serve?.pid, 12_346)
+        XCTAssertEqual(runner.snapshot.dropFirst(2).map(\.arguments), [
+            ["install", "--link", paths.link.path, "--json"], ["status", "--json"],
+            recover, ["status", "--json"], supervisedStop,
+        ] + (replaced ? [] : [restart]) + [["status", "--json"]])
+    }
+
+    private enum LaunchFailure { case version, owner, mode, stop, replaced }
+
+    private func checkRejectedLaunch(initial: String, launched: String, commands: [String],
+                                     failure: LaunchFailure = .version,
+                                     file: StaticString = #filePath, line: UInt = #line) async throws {
+        let fixture = try RuntimeFixture(build: 3701)
+        let paths = fixture.paths()
+        try paths.ensure()
+        try Data().write(to: paths.link)
+        let bundle = try await fixture.bundle()
+        let transition = RuntimeTransition()
+        let runner = RecordingRunner { call in
+            switch call.arguments.first {
+            case "version":
+                return .init(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":3701}"#, stderr: "")
+            case "status":
+                let state = await transition.snapshot
+                return .init(exitCode: 0, stdout: state.started || state.stopped ? launched : initial, stderr: "")
+            case "serve": await transition.didStart()
+            case "stop":
+                if failure == .stop { return .init(exitCode: 1, stdout: "", stderr: "still running") }
+                if failure == .replaced {
+                    XCTAssertEqual(call.arguments, supervisedStop, file: file, line: line)
+                    await transition.didStop()
+                    return .init(exitCode: 1, stdout: "local_changed\n", stderr: "changed")
+                }
+            default: XCTFail("unexpected command \(call.arguments)", file: file, line: line)
+            }
+            return .init(exitCode: 0, stdout: "", stderr: "")
+        }
+        // No token file: attempting to read it would throw .token instead.
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { _, _ in XCTFail("unexpected health probe", file: file, line: line); return nil },
+            portChooser: { _ in 34567 })
+        do {
+            _ = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTFail("unexpectedly accepted \(launched)", file: file, line: line)
+        } catch let error as LocalRuntimeError {
+            switch (failure, error) {
+            case (.version, .invalidStatus(let detail)):
+                let status = try JSONDecoder().decode(LoomdStatus.self, from: Data(launched.utf8))
+                let serve = try XCTUnwrap(status.serve)
+                let actual = [try XCTUnwrap(serve.version), try XCTUnwrap(serve.commit), "build \(serve.build ?? 0)"]
+                let target = [fixture.version, fixture.commit, "build \(bundle.buildNumber)"]
+                for value in actual + target + ["34567"] {
+                    XCTAssertTrue(detail.contains(value), detail, file: file, line: line)
+                }
+            case (.owner, .unknownOwner), (.mode, .wrongMode), (.replaced, .invalidStatus): break
+            case (.stop, .commandFailed(command: "argo stop", status: 1, stderr: "still running")): break
+            default: XCTFail("unexpected launch failure \(error)", file: file, line: line)
+            }
+        }
+        XCTAssertEqual(runner.snapshot.dropFirst(2).compactMap { $0.arguments.first }, commands, file: file, line: line)
+    }
+
+    func testUpgradeRejectsPersistentVersionCommitOrBuildMismatchBeforeToken() async throws {
+        let initial = statusJSON(running: true, verified: true, port: 34567, build: 3699, pid: 12_344)
+        for stale in [
+            statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", build: 3701),
+            statusJSON(running: true, verified: true, port: 34567, commit: "old", build: 3701),
+            statusJSON(running: true, verified: true, port: 34567, build: 3699),
+            statusJSON(running: true, verified: true, port: 34567),
+        ] {
+            try await checkRejectedLaunch(initial: initial, launched: stale, commands: ["stop", "serve", "status"])
+        }
+    }
+
+    func testSupervisorRecoveryDoesNotStopOrProbeAnotherProcess() async throws {
+        let gone = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone", supervisorRunning: true)
+        let cases: [(String, LaunchFailure)] = [
+            (statusJSON(running: false, verified: false, port: 34567, reason: "identity_mismatch", supervisorRunning: true), .owner),
+            (statusJSON(running: true, verified: true, port: 34567, mode: "default", supervisorRunning: true, build: 3699), .mode),
+            (statusJSON(running: true, verified: true, port: 34568, supervisorRunning: true, build: 3699), .owner),
+            (statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true,
+                        supervisorVerified: false, build: 3699), .version),
+            (statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true,
+                        supervisorPID: 9002, build: 3699), .version),
+            (statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true,
+                        supervisorStart: "1760000001.000001", build: 3699), .version),
+        ]
+        for (other, failure) in cases {
+            try await checkRejectedLaunch(initial: gone, launched: other, commands: ["serve", "status"], failure: failure)
+        }
+    }
+
+    func testRecoveryRequiresOriginalLocalRecordAndVerifiedSupervisor() async throws {
+        let cases: [(Int?, String?, Int?)] = [(nil, "s", 34567), (9001, nil, 34567), (9001, "s", nil)]
+        for (pid, start, port) in cases {
+            let gone = statusJSON(running: false, verified: false, port: port, reason: "process_gone",
+                                  supervisorRunning: true, supervisorPID: pid, supervisorStart: start)
+            let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true,
+                                 supervisorPID: pid, supervisorStart: start, build: 3699)
+            try await checkRejectedLaunch(initial: gone, launched: old, commands: ["serve", "status"])
+        }
+        let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
+        let unverified = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone",
+                                    supervisorRunning: true, supervisorVerified: false)
+        let cold = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone")
+        let otherMode = statusJSON(running: false, verified: false, port: 34567, mode: "default",
+                                   reason: "process_gone", supervisorRunning: true)
+        for initial in [unverified, cold, otherMode] {
+            try await checkRejectedLaunch(initial: initial, launched: old, commands: ["serve", "status"])
+        }
+    }
+
+    func testLiveUpgradeRequiresCompleteSupervisorIdentity() async throws {
+        for status in [
+            statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, supervisorVerified: false),
+            statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, supervisorStart: nil),
+        ] {
+            try await checkRejectedLaunch(initial: status, launched: status, commands: [], failure: .owner)
+        }
+    }
+
+    func testRecoveredBuildStillStaleAfterOneRestartIsRejected() async throws {
+        let gone = statusJSON(running: false, verified: false, port: 34567, reason: "process_gone", supervisorRunning: true)
+        let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
+        try await checkRejectedLaunch(initial: gone, launched: old, commands: ["serve", "status", "stop", "serve", "status"])
+        try await checkRejectedLaunch(initial: gone, launched: old, commands: ["serve", "status", "stop"], failure: .stop)
+    }
+
+    func testUpgradeRechecksSamePortReplacementWithoutStoppingIt() async throws {
+        // After recovery the replacement is already current. No second launch.
+        try await checkSupervisorUpgrade(reserved: true, replaced: true)
+
+        // A running old build can be replaced before stop, too. Recheck once
+        // without reading the token for a stale or different listener.
+        let old = statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699)
+        for replacement in [
+            statusJSON(running: true, verified: true, port: 34567, build: 3699, pid: 12_346),
+            statusJSON(running: true, verified: true, port: 34568, build: 3701, pid: 12_346),
+            statusJSON(running: true, verified: true, port: 34567, mode: "default", build: 3701, pid: 12_346),
+        ] {
+            try await checkRejectedLaunch(initial: old, launched: replacement,
+                                          commands: ["stop", "status"], failure: .replaced)
+        }
+    }
+
     func testOldLinkIsUpdatedWithoutRestartingCurrentBuild() async throws {
         try await checkBuildTransition(installedBuild: 3699, runningBuild: 3701,
                                        targetBuild: 3701, install: true, restart: false)
@@ -305,6 +530,47 @@ final class LocalRuntimeStarterTests: XCTestCase {
     func testExplicitOlderBundleReplacesNewerLocalBuild() async throws {
         try await checkBuildTransition(installedBuild: 3701, runningBuild: 3701,
                                        targetBuild: 3699, install: true, restart: true)
+    }
+
+    func testCancelledUpgradePreflightKeepsHealthyRuntimeAndLink() async throws {
+        let fixture = try RuntimeFixture(build: 3701)
+        let paths = fixture.paths()
+        try paths.ensure()
+        try fixture.makeToken(paths)
+        let oldBinary = fixture.root.appendingPathComponent("old-argo")
+        try Data().write(to: oldBinary)
+        try FileManager.default.createSymbolicLink(at: paths.link, withDestinationURL: oldBinary)
+        let bundle = try await fixture.bundle()
+        let installArgs = ["install", "--link", paths.link.path, "--json"]
+        let runner = RecordingRunner { call in
+            switch call.arguments {
+            case ["version", "--json"]:
+                return LocalRuntimeCommandResult(exitCode: 0,
+                    stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1,"build":3699}"#, stderr: "")
+            case ["status", "--json"]:
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
+                    running: true, verified: true, port: 34567, supervisorRunning: true, build: 3699), stderr: "")
+            case installArgs:
+                return LocalRuntimeCommandResult(exitCode: 1,
+                    stdout: #"{"code":"ptyd_mismatch","confirm":"C1","error":"terminals running"}"#, stderr: "")
+            default:
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+        }
+        let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
+            healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) })
+
+        do {
+            _ = try await starter.start(preferredPort: nil, baseEnvironment: [:], confirmUpgrade: { _ in false })
+            XCTFail("cancelled upgrade must throw")
+        } catch LocalRuntimeError.cancelled {
+        }
+
+        let endpoint = try await starter.probe(baseEnvironment: [:])
+        XCTAssertEqual(endpoint.status.serve?.build, 3699)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: paths.link.path), oldBinary.path)
+        let lifecycle = runner.snapshot.map(\.arguments).filter { $0.first != "status" && $0.first != "version" }
+        XCTAssertEqual(lifecycle, [installArgs])
     }
 
     func testFreshStartInstallsPassesLinkAndUsesVerifiedStatusBeforeToken() async throws {
@@ -469,21 +735,21 @@ final class LocalRuntimeStarterTests: XCTestCase {
                                                 withIntermediateDirectories: true)
         try Data().write(to: paths.link)
         let bundle = try await fixture.bundle()
-        var started = false
-        var chose: [Int?] = []
+        let transition = RuntimeTransition()
         let runner = RecordingRunner { call in
             if call.arguments == ["version", "--json"] {
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
             }
             if call.arguments == ["status", "--json"] {
-                return LocalRuntimeCommandResult(exitCode: 0, stdout: started
-                    ? statusJSON(running: true, verified: true, port: 34567)
+                let state = await transition.snapshot
+                return LocalRuntimeCommandResult(exitCode: 0, stdout: state.started
+                    ? statusJSON(running: true, verified: true, port: 34567, supervisorRunning: true)
                     : statusJSON(running: false, verified: false, port: 34567,
                                  reason: "process_gone", supervisorRunning: true), stderr: "")
             }
             if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]) {
                 XCTAssertEqual(call.arguments[4], "34567")
-                started = true
+                await transition.didStart()
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if call.arguments.first == "stop" { XCTFail("restart must not stop the supervisor") }
@@ -491,10 +757,135 @@ final class LocalRuntimeStarterTests: XCTestCase {
         }
         let starter = LocalRuntimeStarter(paths: paths, bundle: bundle, runner: runner,
                                           healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
-                                          portChooser: { preferred in chose.append(preferred); return 9999 })
+                                          portChooser: { _ in XCTFail("a restarting supervisor keeps its port"); return 9999 })
         let endpoint = try await starter.start(preferredPort: nil, baseEnvironment: [:])
         XCTAssertEqual(endpoint.port, 34567)
-        XCTAssertTrue(chose.isEmpty, "a verified restarting supervisor keeps its recorded port")
+    }
+
+    func testSupervisedMissingOrInvalidServePortDoesNotForcePreferredPort() async throws {
+        final class PortBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _startedPort: Int?
+            private var _chosenPreferred: [Int?] = []
+            private var _reservedPorts: [Int] = []
+
+            var startedPort: Int? { lock.withLock { _startedPort } }
+            func setStartedPort(_ port: Int) { lock.withLock { _startedPort = port } }
+            var chosenPreferred: [Int?] { lock.withLock { _chosenPreferred } }
+            func recordChosen(_ preferred: Int?) { lock.withLock { _chosenPreferred.append(preferred) } }
+            var reservedPorts: [Int] { lock.withLock { _reservedPorts } }
+            func recordReserved(_ port: Int) { lock.withLock { _reservedPorts.append(port) } }
+        }
+
+        // 1. preferredPort: 0 (e.g. fresh LoomHost.local().localPort) with running supervisor
+        //    and missing/zero serve.port must not fail with missing loopback port or invoke portReserver.
+        for (servePort, reason) in [(nil as Int?, "process_gone" as String?), (nil, nil), (0, "process_gone")] {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            let box = PortBox()
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    if let port = box.startedPort {
+                        return LocalRuntimeCommandResult(exitCode: 0,
+                            stdout: statusJSON(running: true, verified: true, port: port, supervisorRunning: true),
+                            stderr: "")
+                    }
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: statusJSON(running: false, verified: false, port: servePort,
+                                           reason: reason, supervisorRunning: true),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]),
+                   let port = Int(call.arguments[4]) {
+                    box.setStartedPort(port)
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                portChooser: { preferred in
+                    box.recordChosen(preferred)
+                    return 34588
+                },
+                portReserver: { port in
+                    box.recordReserved(port)
+                    XCTFail("portReserver must not be invoked when serve.port is missing/invalid")
+                    return false
+                }
+            )
+            let endpoint = try await starter.start(preferredPort: 0, baseEnvironment: [:])
+            XCTAssertEqual(endpoint.port, 34588)
+            XCTAssertEqual(box.startedPort, 34588)
+            XCTAssertEqual(box.chosenPreferred, [nil], "invalid preferredPort 0 must be sanitized to nil")
+            XCTAssertEqual(box.reservedPorts, [])
+        }
+
+        // 2. Non-zero preferredPort that is in excludedPorts must not be forced when serve.port is nil.
+        for (reason, chooserReturnsExcluded) in [("process_gone" as String?, false), (nil, false), ("process_gone", true)] {
+            let fixture = try RuntimeFixture()
+            let paths = fixture.paths()
+            try fixture.makeToken(paths)
+            try FileManager.default.createDirectory(at: paths.link.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data().write(to: paths.link)
+            let bundle = try await fixture.bundle()
+            let box = PortBox()
+            let runner = RecordingRunner { call in
+                if call.arguments == ["version", "--json"] {
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: #"{"version":"0.1.0","commit":"abc123","ptyd":1}"#, stderr: "")
+                }
+                if call.arguments == ["status", "--json"] {
+                    if let port = box.startedPort {
+                        return LocalRuntimeCommandResult(exitCode: 0,
+                            stdout: statusJSON(running: true, verified: true, port: port, supervisorRunning: true),
+                            stderr: "")
+                    }
+                    return LocalRuntimeCommandResult(exitCode: 0,
+                        stdout: statusJSON(running: false, verified: false, port: nil,
+                                           reason: reason, supervisorRunning: true),
+                        stderr: "")
+                }
+                if call.arguments.starts(with: ["serve", "--local", "--daemon", "--port"]),
+                   let port = Int(call.arguments[4]) {
+                    box.setStartedPort(port)
+                    return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return LocalRuntimeCommandResult(exitCode: 1, stdout: "", stderr: "unexpected \(call.arguments)")
+            }
+            let starter = LocalRuntimeStarter(
+                paths: paths, bundle: bundle, runner: runner,
+                healthProbe: { _, _ in Health.Info(capabilities: ["serve.local"]) },
+                excludedPorts: [34567],
+                portChooser: { preferred in
+                    box.recordChosen(preferred)
+                    return chooserReturnsExcluded ? (preferred ?? 34567) : 34589
+                },
+                portReserver: { port in
+                    box.recordReserved(port)
+                    XCTFail("portReserver must not be invoked when serve.port is nil")
+                    return false
+                }
+            )
+            let endpoint = try await starter.start(preferredPort: 34567, baseEnvironment: [:])
+            XCTAssertEqual(box.reservedPorts, [])
+            XCTAssertEqual(box.chosenPreferred, [34567])
+            XCTAssertNotEqual(endpoint.port, 34567, "excluded preferredPort must not be forced")
+            XCTAssertTrue((1...65535).contains(endpoint.port))
+            if !chooserReturnsExcluded {
+                XCTAssertEqual(endpoint.port, 34589)
+            }
+            XCTAssertEqual(box.startedPort, endpoint.port)
+        }
     }
 
     func testVersionUpgradeInstallsStopsThenStartsWithLink() async throws {
@@ -522,7 +913,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: statusJSON(
                     running: true, verified: true, port: 34567), stderr: "")
             }
-            if call.arguments == ["stop"] {
+            if call.arguments == standaloneStop {
                 stopped = true
                 return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
             }
@@ -567,7 +958,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         ? statusJSON(running: true, verified: true, port: 34567)
                         : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     events.add("stop")
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
                 }
@@ -615,7 +1006,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         ? statusJSON(running: true, verified: true, port: 34588)
                         : statusJSON(running: true, verified: true, port: 34567, version: "0.0.9", commit: "old"), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     events.add("stop")
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "stopped", stderr: "")
                 }
@@ -1005,7 +1396,7 @@ final class LocalRuntimeStarterTests: XCTestCase {
                         stdout: statusJSON(running: true, verified: true, port: 34567,
                                            build: state.started ? 3701 : 3699), stderr: "")
                 }
-                if call.arguments == ["stop"] {
+                if call.arguments == standaloneStop {
                     await transition.didStop()
                     return LocalRuntimeCommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
@@ -1569,6 +1960,56 @@ final class LocalRuntimeConnectionTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.verified(original), "recovery binds a fresh ungranted epoch")
         XCTAssertFalse(page.requiresReauth(for: original),
                        "the surviving page cookie still matches the recovered credential")
+    }
+
+    func testVerifiedReplacementStartsANewBrowserRetryBudget() throws {
+        let original = try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")
+        let replacement = try endpoint(pid: 100, start: "s2", port: 34567, token: "t1")
+        var tracker = LocalRuntimeConnectionTracker()
+        let recovery = BrowserReconnectPolicy()
+
+        XCTAssertTrue(tracker.verified(original))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        for _ in 0..<3 { _ = recovery.transportClosed(code: nil) }
+        XCTAssertTrue(recovery.isExhausted)
+
+        tracker.invalidate()
+        recovery.stop()
+        XCTAssertTrue(tracker.verified(replacement))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        XCTAssertFalse(recovery.isExhausted, "a verified replacement gets its own budget even at the same port and token")
+        XCTAssertEqual(recovery.transportClosed(code: nil), .reconnect(after: 1))
+        XCTAssertEqual(recovery.transportClosed(code: nil), .reconnect(after: 2))
+        XCTAssertEqual(recovery.transportClosed(code: nil), .exhausted)
+
+        XCTAssertFalse(tracker.verified(replacement))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        XCTAssertTrue(recovery.isExhausted)
+
+        // A replacement between two successful probes needs no intervening failure.
+        XCTAssertTrue(tracker.verified(try endpoint(pid: 201, start: "s2", port: 34567, token: "t1")))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        XCTAssertEqual(recovery.transportClosed(code: nil), .reconnect(after: 1))
+    }
+
+    func testReverifiedSameDaemonKeepsTheExhaustedBrowserBudget() throws {
+        let original = try endpoint(pid: 100, start: "s1", port: 34567, token: "t1")
+        var tracker = LocalRuntimeConnectionTracker()
+        let recovery = BrowserReconnectPolicy()
+
+        XCTAssertTrue(tracker.verified(original))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        for _ in 0..<3 { _ = recovery.transportClosed(code: nil) }
+
+        tracker.invalidate()
+        recovery.stop()
+        XCTAssertTrue(tracker.verified(original), "a missed probe requires rebinding the transport")
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        XCTAssertTrue(recovery.isExhausted)
+
+        XCTAssertTrue(tracker.verified(try endpoint(pid: 100, start: "s1", port: 34567, token: "t2")))
+        recovery.bindVerifiedLocalRuntime(try XCTUnwrap(tracker.identity))
+        XCTAssertTrue(recovery.isExhausted, "rotating the credential rebinds the socket for the same process")
     }
 
     func testOldGenerationCannotClearWatchOrIdentity() {

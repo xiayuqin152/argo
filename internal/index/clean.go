@@ -15,7 +15,7 @@ type syntax struct {
 	nestedBlock  bool     // block comments nest (Rust, Kotlin)
 	quotes       string   // single-line string delimiters, e.g. `"'`
 	multiline    bool     // quoted strings may span lines (shell)
-	backtick     bool     // `...` strings span lines (JS template literals)
+	javascript   bool     // template literals and JSX text
 	triple       bool     // """...""" and '''...''' (Python, Kotlin, Java)
 	cppRaw       bool     // R"delim(...)delim"
 	rustRaw      bool     // r"..." r#"..."#
@@ -46,7 +46,7 @@ func initSyntax(sy syntax) syntax {
 	if sy.rustRaw {
 		sy.interest['r'] = true
 	}
-	if sy.backtick {
+	if sy.javascript {
 		sy.interest['`'] = true
 	}
 	return sy
@@ -54,7 +54,7 @@ func initSyntax(sy syntax) syntax {
 
 var (
 	cSyntax      = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, cppRaw: true, charLiteral: true})
-	jsSyntax     = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, backtick: true})
+	jsSyntax     = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, javascript: true})
 	javaSyntax   = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", quotes: `"'`, triple: true, charLiteral: true})
 	kotlinSyntax = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, triple: true, charLiteral: true})
 	rustSyntax   = initSyntax(syntax{lineComments: []string{"//"}, blockOpen: "/*", blockClose: "*/", nestedBlock: true, quotes: `"'`, rustRaw: true, charLiteral: true})
@@ -183,7 +183,7 @@ func blank(src []byte, sy syntax) []byte {
 				continue
 			}
 		}
-		if sy.backtick && c == '`' {
+		if sy.javascript && c == '`' {
 			j := i + 1
 			for j < n && src[j] != '`' {
 				if src[j] == '\\' {
@@ -196,6 +196,10 @@ func blank(src []byte, sy syntax) []byte {
 			continue
 		}
 		if c < 0x80 && containsByte(sy.quotes, c) {
+			if c == '\'' && sy.javascript && jsApostrophe(src, i) {
+				i++
+				continue
+			}
 			if c == '\'' && sy.charLiteral {
 				// 'x', '\n', '\u{1F600}', but not 'a lifetimes or 1'000 separators.
 				if i > 0 && isIdentByte(src[i-1]) {

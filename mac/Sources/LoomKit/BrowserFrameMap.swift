@@ -116,11 +116,15 @@ public final class BrowserFrameMap {
     @discardableResult
     public func report(token: String, isMain: Bool, url: String, path: [Int]?, width: Double, height: Double) -> Int {
         if isMain, token != mainToken {
+            let previousMain = mainToken
             let oldMain = Array(liveMainTokens)
-            for k in oldMain { markDocDead(k) }
+            mainToken = token
+            for k in oldMain where k != token { markDocDead(k) }
+            if let previousMain, previousMain != token, docs[previousMain]?.alive == false {
+                docs[previousMain] = nil
+            }
             let oldSub = Array(liveTokens)
             for k in oldSub { markDocDead(k) }
-            mainToken = token
         }
         var doc: BrowserFrameDoc
         if let existing = docs[token] {
@@ -170,6 +174,9 @@ public final class BrowserFrameMap {
         docs[token] = doc
         if doc.isMain {
             liveMainTokens.remove(token)
+            if token != mainToken {
+                docs[token] = nil
+            }
         } else {
             liveTokens.remove(token)
             deadCount += 1

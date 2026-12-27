@@ -9,10 +9,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"testing/fstest"
 
 	"loom/internal/fetch"
 )
@@ -34,7 +37,7 @@ func tarball(t *testing.T, name string, typ byte, body []byte) []byte {
 	return buf.Bytes()
 }
 
-func pin(t *testing.T, data []byte) *httptest.Server {
+func pin(t *testing.T, data []byte) fstest.MapFS {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -43,15 +46,19 @@ func pin(t *testing.T, data []byte) *httptest.Server {
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
 	h := sha256.Sum256(data)
-	old, oldBase := Releases, URLBase
+	old, oldBase, oldClient := Releases, URLBase, fetch.Client
 	Releases = map[string]Release{"amd64": {Triple: "x86_64-unknown-linux-musl", SHA256: hex.EncodeToString(h[:])}}
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
-	URLBase = s.URL + "/"
-	t.Cleanup(func() { Releases, URLBase = old, oldBase; s.Close() })
-	return s
+	files := fstest.MapFS{archiveName + ".tar.gz": {Data: data}}
+	URLBase = "file:///"
+	fetch.Client = func(_ func(*http.Request) (*url.URL, error)) *http.Client {
+		return &http.Client{Transport: http.NewFileTransportFS(files)}
+	}
+	t.Cleanup(func() { Releases, URLBase, fetch.Client = old, oldBase, oldClient })
+	return files
 }
 
-const member = "ripgrep-" + Version + "-x86_64-unknown-linux-musl/rg"
+const archiveName = "ripgrep-" + Version + "-x86_64-unknown-linux-musl"
+const member = archiveName + "/rg"
 
 func TestInstallDownloads(t *testing.T) {
 	pin(t, tarball(t, member, tar.TypeReg, []byte("#!/bin/sh\necho rg\n")))
@@ -85,8 +92,8 @@ func TestInstallRefusesUnpinned(t *testing.T) {
 
 func TestInstallOfflineTarball(t *testing.T) {
 	data := tarball(t, member, tar.TypeReg, []byte("ok"))
-	s := pin(t, data)
-	s.Close() // offline
+	files := pin(t, data)
+	clear(files) // offline
 	file := filepath.Join(t.TempDir(), "rg.tar.gz")
 	os.WriteFile(file, data, 0600)
 	if _, err := Install(context.Background(), Options{GOARCH: "amd64", Tarball: file}); err != nil {
@@ -101,13 +108,16 @@ func TestInstallRejectsNonRegularMember(t *testing.T) {
 	}
 }
 
-func TestUnknownArch(t *testing.T) {
-	if _, err := For("mips"); err == nil {
-		t.Fatal("mips accepted")
+func TestPlatformReleases(t *testing.T) {
+	if _, err := For("mips"); err == nil || !strings.Contains(err.Error(), runtime.GOOS+"/mips") {
+		t.Fatalf("unsupported architecture: %v", err)
 	}
-	for _, a := range []string{"amd64", "arm64"} {
-		if r, err := For(a); err != nil || len(r.SHA256) != 64 {
-			t.Fatal(a)
+	for arch, triple := range map[string]string{"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"} {
+		if r := releasesFor("linux")[arch]; r.Triple != triple || len(r.SHA256) != 64 {
+			t.Errorf("linux/%s: %+v", arch, r)
+		}
+		if r, ok := releasesFor("darwin")[arch]; ok {
+			t.Errorf("darwin/%s selected %+v", arch, r)
 		}
 	}
 }

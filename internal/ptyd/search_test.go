@@ -201,6 +201,20 @@ func TestAltScreenModesAtOffset(t *testing.T) {
 	}
 }
 
+func TestSearchPreservesExplicitWorkspace(t *testing.T) {
+	s := &Server{terms: map[string]*terminal{}}
+	for _, meta := range []Info{{ID: "unbound", External: true}, {ID: "bound", External: true, WS: "A"}, {ID: "local"}} {
+		term := newTestTerminal(nil, meta, 1024)
+		term.replay.Write([]byte("match\r\n"))
+		s.terms[meta.ID] = term
+	}
+	// The directory snapshot predates an explicit binding on reconnect.
+	r := s.search(t.Context(), Request{WS: "B", IncludeIDs: []string{"unbound", "bound", "local"}, Query: "match"})
+	if !r.OK || len(r.Search) != 1 || r.Search[0].ID != "unbound" || r.Search[0].WS != "B" {
+		t.Fatalf("stale search scope: %+v", r)
+	}
+}
+
 func TestServerSearchFilteringExitedAndAlt(t *testing.T) {
 	t.Parallel()
 	c, _ := startDaemon(t)
@@ -598,5 +612,184 @@ func TestSearchUTF8CaseFoldFastPathAndLongSingleLineWindow(t *testing.T) {
 	rs := s.search(context.Background(), Request{Op: "search", WS: "ws1", Query: "long s", Limit: 20})
 	if !rs.OK || len(rs.Search) != 1 || rs.Search[0].Total != 1 {
 		t.Fatalf("long-s fold search failed: %+v", rs)
+	}
+}
+
+func referenceSearchMatches(raw []byte, start int64, opts SearchOptions, want int) ([]SearchMatch, int, error) {
+	re, err := searchPattern(opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	var v visibleText
+	v.feed(raw, start)
+	text := v.text
+	locs := re.FindAllIndex(text, -1)
+	total := len(locs)
+	if total == 0 {
+		return nil, 0, nil
+	}
+	n := min(total, want)
+	out := make([]SearchMatch, 0, n)
+	lineNo := 0
+	prevIdx := 0
+	for i := range n {
+		startIdx, endIdx := locs[i][0], locs[i][1]
+		if startIdx < 0 || endIdx > len(text) || startIdx >= len(text) {
+			continue
+		}
+		if startIdx > prevIdx {
+			lineNo += bytes.Count(text[prevIdx:startIdx], newlineByte)
+			prevIdx = startIdx
+		}
+		lineStart := bytes.LastIndexByte(text[:startIdx], '\n') + 1
+		lineEnd := len(text)
+		if nl := bytes.IndexByte(text[startIdx:], '\n'); nl >= 0 {
+			lineEnd = startIdx + nl
+		}
+		m, ok := matchAtLine(text, &v, lineNo, lineStart, lineEnd, startIdx, endIdx, nil)
+		if ok {
+			m.Occurrence = i
+			out = append(out, m)
+		}
+	}
+	return out, total, nil
+}
+
+func TestSearchRegexStreamingParityWithFindAllIndex(t *testing.T) {
+	t.Parallel()
+
+	patterns := []struct {
+		pat  string
+		mode regexStreamMode
+	}{
+		// Zero-width and unanchored / forward-anchored patterns -> regexStreamFull
+		{"error|", regexStreamFull},
+		{"a||b", regexStreamFull},
+		{".*", regexStreamFull},
+		{"(?s).*", regexStreamFull},
+		{"a*", regexStreamFull},
+		{"(foo)?", regexStreamFull},
+		{"(?m)$", regexStreamFull},
+		{"$", regexStreamFull},
+		{`\z`, regexStreamFull},
+		{"error|$", regexStreamFull},
+		{"x|(?m)$", regexStreamFull},
+		{`(?m)$|\n`, regexStreamFull},
+		{"中*", regexStreamFull},
+		{"😀|", regexStreamFull},
+		{"(?:)", regexStreamFull},
+		{"a+", regexStreamFull},
+		// Backward-anchored single-line patterns without \A/\z -> regexStreamLine
+		{"(?m)^", regexStreamLine},
+		{"(?m)^foo", regexStreamLine},
+		{"(?m)^.*$", regexStreamLine},
+		{"(?m)^|", regexStreamLine},
+		{`\b`, regexStreamLine},
+		{`\B`, regexStreamLine},
+		{`\bword\b`, regexStreamLine},
+		{`a|\b`, regexStreamLine},
+		{`a|\B`, regexStreamLine},
+		{`\b\S+\b`, regexStreamLine},
+		// Text-anchored or newline-capable backward-anchored patterns -> regexStreamNone
+		{"^", regexStreamNone},
+		{"^foo", regexStreamNone},
+		{`\A`, regexStreamNone},
+		{`\Afoo`, regexStreamNone},
+		{`\bfoo\nbar\b`, regexStreamNone},
+		{`(?m)^foo\s+bar`, regexStreamNone},
+		{`\b[^a]+`, regexStreamNone},
+		{`(?s)\b.*`, regexStreamNone},
+	}
+
+	inputs := []string{
+		"",
+		"\n",
+		"\n\n",
+		"a",
+		"a\n",
+		"\na",
+		"a\nb",
+		"a\n\nb",
+		"error",
+		"errorx",
+		"xerror",
+		"ERROR\nerror\n",
+		"ab\ncd",
+		"word word_2\nfoo\nbar",
+		"foo\nbar\nbaz\n",
+		"中文😀hello\n世界\n",
+		"   \n\t\n",
+		"\x1b[31merror\x1b[0m\r\nword_1\x1b[1m word\x1b[0m\n",
+		"a\xffb\n\xfe",
+	}
+
+	wants := []int{1, 3, 100}
+
+	for _, p := range patterns {
+		for _, cs := range []bool{true, false} {
+			opts := SearchOptions{Query: p.pat, Regex: true, CaseSensitive: cs}
+			if gotMode := classifyRegexStream(opts); gotMode != p.mode {
+				t.Fatalf("classifyRegexStream(%q, cs=%v) = %d, want %d", p.pat, cs, gotMode, p.mode)
+			}
+			m, err := newSearchMatcher(opts)
+			if err != nil {
+				t.Fatalf("newSearchMatcher(%q): %v", p.pat, err)
+			}
+			for _, in := range inputs {
+				for _, want := range wants {
+					gotMatches, gotTotal := searchReplayCompiledWithScratch(context.Background(), []byte(in), 100, nil, m, want, nil)
+					wantMatches, wantTotal, err := referenceSearchMatches([]byte(in), 100, opts, want)
+					if err != nil {
+						t.Fatalf("referenceSearchMatches(%q): %v", p.pat, err)
+					}
+					if gotTotal != wantTotal || len(gotMatches) != len(wantMatches) {
+						t.Fatalf("pat=%q cs=%v in=%q want=%d: got total=%d len=%d, ref total=%d len=%d",
+							p.pat, cs, in, want, gotTotal, len(gotMatches), wantTotal, len(wantMatches))
+					}
+					for i := range wantMatches {
+						g, w := gotMatches[i], wantMatches[i]
+						if g.Offset != w.Offset || g.Line != w.Line || g.Column != w.Column || g.Text != w.Text || g.Occurrence != w.Occurrence || fmt.Sprint(g.Ranges) != fmt.Sprint(w.Ranges) {
+							t.Fatalf("pat=%q cs=%v in=%q match[%d]:\n got=%+v\nwant=%+v", p.pat, cs, in, i, g, w)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSearchRegexStreamingCancellation(t *testing.T) {
+	t.Parallel()
+
+	raw := bytes.Repeat([]byte("alpha word beta error gamma\n"), 20000) // ~560 KiB
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, pat := range []string{"error|", ".*", "(?m)^alpha", `\bword\b`, `\B`, `\balpha\nalpha\b`} {
+		m, err := newSearchMatcher(SearchOptions{Query: pat, Regex: true})
+		if err != nil {
+			t.Fatalf("compile %q: %v", pat, err)
+		}
+		matches, total := searchReplayCompiledWithScratch(canceledCtx, raw, 0, nil, m, 50, nil)
+		if matches != nil || total != 0 {
+			t.Fatalf("canceled search %q returned matches=%d total=%d, want 0", pat, len(matches), total)
+		}
+	}
+
+	// Mid-scan cancellation on a zero-width regex over a 2 MiB buffer must stop promptly.
+	big := bytes.Repeat([]byte("0123456789abcdef\n"), 128<<10) // >2 MiB
+	m, err := newSearchMatcher(SearchOptions{Query: "error|", Regex: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		stop()
+	}()
+	start := time.Now()
+	_, _ = searchReplayCompiledWithScratch(ctx, big, 0, nil, m, 50, nil)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("mid-scan cancellation took too long: %v", elapsed)
 	}
 }

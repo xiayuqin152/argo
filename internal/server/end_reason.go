@@ -79,7 +79,6 @@ type endRecorder struct {
 	alive     map[string]string // run → launch id alive in ptydPID's last listing
 	pending   map[string]endVerdict
 	applying  bool
-	runLocks  map[string]*sync.Mutex
 	scannedAt int // ptyd PID whose restore list and lost wrappers are read
 	scanDone  int // the same, once that read finished
 	// lost: run → workspace of the launches found lost at the last scan
@@ -87,13 +86,15 @@ type endRecorder struct {
 	// snapshot lists them from here.
 	lost map[string]string
 
+	runLocks keyedLocks
+
 	// parent reports a wrapper's parent and whether it is a loomd ptyd;
 	// tests replace it.
 	parent func(pid int) (ppid int, ptyd bool)
 }
 
 func newEndRecorder(s *Server) *endRecorder {
-	return &endRecorder{s: s, applyEvery: endApplyEvery, pending: map[string]endVerdict{}, runLocks: map[string]*sync.Mutex{}, parent: ptydParent}
+	return &endRecorder{s: s, applyEvery: endApplyEvery, pending: map[string]endVerdict{}, parent: ptydParent}
 }
 
 // ptydParent is the parent of pid and whether that parent is `loomd ptyd`.
@@ -108,15 +109,7 @@ func ptydParent(pid int) (int, bool) {
 
 // lockRun serializes a verdict's write with a relaunch of the same run.
 func (r *endRecorder) lockRun(run string) func() {
-	r.mu.Lock()
-	l := r.runLocks[run]
-	if l == nil {
-		l = &sync.Mutex{}
-		r.runLocks[run] = l
-	}
-	r.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return r.runLocks.lock(run)
 }
 
 // observePTYD is called with every successful hub listing: the ptyd PID that

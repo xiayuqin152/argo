@@ -47,6 +47,9 @@ func TestTaskBoardResumedWriterContinuation(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	t.Setenv("HOME", dir)
+	if err := os.Mkdir(filepath.Join(dir, ".claude"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("PATH", testisolate.Path(dir))

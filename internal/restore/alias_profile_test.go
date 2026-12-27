@@ -87,9 +87,9 @@ func TestReopenSavedAliasProfile(t *testing.T) {
 						update = model.CodexContextUpdate{Present: true, Value: want.CodexContext}
 					}
 				}
-				expectedSession := m.RootSessionID
+				expectedSession := BoundSession(m, providers.BindExplicit(m))
 				if outcome == "session-changed" {
-					expectedSession = store.UUID()
+					expectedSession.ID = store.UUID()
 				}
 				launches := 0
 				launchErr := errors.New("fixture launch failed")

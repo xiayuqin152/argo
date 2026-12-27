@@ -14,14 +14,21 @@ type CallFunc func(ctx context.Context, op string, args map[string]any) (*Reply,
 // ReadFile reads a whole Mac file (≤ MaxFile) in MaxChunk pieces.
 func ReadFile(ctx context.Context, call CallFunc, path string) ([]byte, error) {
 	var out []byte
+	size := int64(MaxFile)
+	var version string
 	for {
-		rep, err := call(ctx, "fs.read", map[string]any{"path": path, "offset": len(out), "length": MaxChunk})
+		// A short chunk can leave the next offset unaligned. Never request
+		// beyond the file (or beyond MaxFile before we know its size).
+		length := min(MaxChunk, int(size)-len(out))
+		rep, err := call(ctx, "fs.read", map[string]any{"path": path, "offset": len(out), "length": length})
 		if err != nil {
 			return nil, err
 		}
 		var r struct {
-			Data string `json:"data"`
-			Size int64  `json:"size"`
+			Data    string `json:"data"`
+			Offset  *int   `json:"offset"`
+			Size    int64  `json:"size"`
+			Version string `json:"version"`
 		}
 		if err := json.Unmarshal(rep.Result, &r); err != nil {
 			return nil, failed("Argo 客户端返回的文件内容无效")
@@ -29,15 +36,23 @@ func ReadFile(ctx context.Context, call CallFunc, path string) ([]byte, error) {
 		if r.Size > MaxFile {
 			return nil, failed("文件 %d 字节，超过 %d MiB 上限", r.Size, MaxFile>>20)
 		}
+		if r.Offset != nil && *r.Offset != len(out) {
+			return nil, failed("文件分块偏移不一致，请重试")
+		}
 		b, err := base64.StdEncoding.DecodeString(r.Data)
 		if err != nil {
 			return nil, failed("Argo 客户端返回的文件内容不是 base64")
 		}
-		out = append(out, b...)
-		if int64(len(out)) > r.Size {
+		// Older hosts omit version on every chunk. A switch in either
+		// direction also breaks continuity with the first chunk.
+		if len(out) == 0 {
+			size, version = r.Size, r.Version
+		}
+		if r.Size != size || r.Version != version || int64(len(out)+len(b)) > size {
 			return nil, failed("文件在读取过程中变了，请重试")
 		}
-		if int64(len(out)) == r.Size {
+		out = append(out, b...)
+		if int64(len(out)) == size {
 			return out, nil
 		}
 		if len(b) == 0 {

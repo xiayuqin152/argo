@@ -239,3 +239,61 @@ func TestTerminalDiagnosticsMetadataReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalDiagnosticsUsesTerminalWSForPreferredWS(t *testing.T) {
+	e := uibustest.New(t)
+	ws2 := e.Twin("ws2")
+	wsOther := e.Twin("ws-other")
+	e.BindRun("run-ws2", ws2)
+	e.BindRun("run-other", wsOther)
+
+	page := e.Connect(ws2, func(ev uibus.Event) (*uibus.Ack, bool) {
+		data, _ := json.Marshal(diagnosticReport(ev))
+		return &uibus.Ack{ID: ev.ID, OK: true, Result: data}, true
+	})
+	page.Present()
+
+	e.Bus.TerminalWS = nil
+	e.Bus.TerminalWSFor = func(id, preferredWS string) (string, error) {
+		switch id {
+		case "caller-ws2":
+			return ws2, nil
+		case "hc-shared":
+			if preferredWS == ws2 {
+				return ws2, nil
+			}
+			return e.WS, nil
+		default:
+			return "", fmt.Errorf("missing terminal %s", id)
+		}
+	}
+
+	// Both plain terminal in ws2 and a ws2 run running inside hc-shared succeed.
+	for _, tc := range []struct{ name, run, term string }{
+		{"plain-ws2", "", "caller-ws2"},
+		{"run-in-hc-shared", "run-ws2", "hc-shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LOOM_RUN_ID", tc.run)
+			t.Setenv("LOOM_TERMINAL_ID", tc.term)
+			out, err := diagnosticCall(t, "hc-shared")
+			if err != nil || out.Status != "known" || out.WS != ws2 || out.ID != "hc-shared" {
+				t.Fatalf("diagnostics: %+v %v", out, err)
+			}
+			if ev := next(t, page); ev.Op != "terminal.diagnostics" || ev.WS != ws2 || ev.TargetTerminal != "hc-shared" {
+				t.Fatalf("event = %+v", ev)
+			}
+		})
+	}
+
+	// Non-matching workspace caller is rejected for both req.Terminal and target ID.
+	t.Setenv("LOOM_RUN_ID", "run-other")
+	t.Setenv("LOOM_TERMINAL_ID", "hc-shared")
+	if out, err := diagnosticCall(t, "hc-shared"); err == nil {
+		t.Fatalf("mismatched run with hc-shared unexpectedly succeeded: %+v", out)
+	}
+	t.Setenv("LOOM_TERMINAL_ID", "")
+	if out, err := diagnosticCall(t, "hc-shared"); err == nil {
+		t.Fatalf("mismatched run targeting hc-shared unexpectedly succeeded: %+v", out)
+	}
+}

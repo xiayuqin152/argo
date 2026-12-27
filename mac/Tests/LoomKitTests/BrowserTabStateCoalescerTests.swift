@@ -174,6 +174,22 @@ final class BrowserTabStateCoalescerTests: XCTestCase {
         XCTAssertEqual(shell.sent.last?.state.title, "New", "a resync that did not change the title does not open a window")
     }
 
+    func testInitialResyncOnAdoptPublishesImmediatelyWithoutThrottlingNextTitle() {
+        // Provisional/popup tab redirected and loaded while adopt was in flight:
+        // adopt calls refresh(view, trigger: .resync) as the tab's first entry.
+        let shell = ShellModel(page(title: "", url: "https://sso.example.com/callback", loading: false, back: true), tab: "t_adopt")
+        shell.resync(at: 10.0)
+        XCTAssertEqual(shell.sent.count, 1)
+        XCTAssertEqual(shell.sent[0].state.url, "https://sso.example.com/callback")
+        XCTAssertEqual(shell.sent[0].state.canGoBack, true)
+        // A real title arriving 10 ms later must not be throttled by the 250 ms title window.
+        shell.kvo(at: 10.01) { $0.title = "Signed In" }
+        XCTAssertEqual(shell.sent.count, 2)
+        XCTAssertEqual(shell.sent[1].state.title, "Signed In")
+        XCTAssertEqual(shell.sent[1].at, 10.01)
+        XCTAssertEqual(shell.timersArmed, 0)
+    }
+
     func testForgetStartsFreshAndTabsAreIndependent() {
         var c = BrowserTabStateCoalescer()
         XCTAssertEqual(c.decide(tab: "a", page(title: "1"), at: 0), .send)

@@ -167,9 +167,11 @@ func (m *Module) flush() error {
 
 func (m *Module) appendDay(day string, points []Point) error {
 	path := m.storePath(day)
+	last, empty, err := lastByte(path)
+	created := errors.Is(err, os.ErrNotExist)
 	var buf bytes.Buffer
-	switch last, err := lastByte(path); {
-	case errors.Is(err, os.ErrNotExist):
+	switch {
+	case created || (err == nil && empty):
 		h, _ := json.Marshal(storeHeader{Kind: storeKind, Version: storeVersion})
 		buf.Write(h)
 		buf.WriteByte('\n')
@@ -193,28 +195,37 @@ func (m *Module) appendDay(day string, points []Point) error {
 		return err
 	}
 	if _, err := f.Write(buf.Bytes()); err != nil {
+		if created || empty {
+			_ = f.Truncate(0)
+		}
 		f.Close()
+		if created {
+			_ = os.Remove(path)
+		}
 		return err
 	}
 	return f.Close()
 }
 
-// lastByte is the file's last byte ('\n' for an empty file).
-func lastByte(path string) (byte, error) {
+// lastByte returns the file's last byte, or empty=true when the file has size 0.
+func lastByte(path string) (last byte, empty bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil || fi.Size() == 0 {
-		return '\n', err
+	if err != nil {
+		return 0, false, err
+	}
+	if fi.Size() == 0 {
+		return 0, true, nil
 	}
 	b := make([]byte, 1)
 	if _, err := f.ReadAt(b, fi.Size()-1); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return b[0], nil
+	return b[0], false, nil
 }
 
 // flushLogged is the minute loop's flush: an error is logged and retried by

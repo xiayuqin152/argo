@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 )
 
@@ -63,5 +64,42 @@ func TestCodexAsyncQuestionIsNotAnsweredWithDialogKeys(t *testing.T) {
 	}
 	if got := c.ptyInput(); got != before {
 		t.Fatalf("a reply after the turn ended reached the terminal: %q", strings.TrimPrefix(got, before))
+	}
+}
+
+func TestCodexRejectedAsyncAskDoesNotStayWaiting(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	c := startCodexAgent(t, false)
+	c.working()
+	c.record("response_item", map[string]any{
+		"type":      "function_call",
+		"name":      "request_user_input_async",
+		"call_id":   "ask-rejected-1",
+		"arguments": `{"questions":[{"title":"Pick an option","options":["A","B"]}]}`,
+	})
+	waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.Ask != nil && card.Ask.Async })
+
+	c.record("response_item", map[string]any{
+		"type":    "function_call_output",
+		"call_id": "ask-rejected-1",
+		"output":  `{"accepted":false,"error":"closed"}`,
+	})
+	c.done()
+
+	card := waitCard(t, c.e, c.ws, c.run, func(card agentCard) bool { return card.State == state.Done && card.Ask == nil })
+	if card.State != state.Done || card.Ask != nil {
+		t.Fatalf("rejected async ask card = state:%v ask:%+v, want done/nil", card.State, card.Ask)
+	}
+	if info, ok := c.e.s.AgentNotice(c.run); ok && (info.Question != "" || info.Async) {
+		t.Fatalf("rejected async ask still has question notice: %+v", info)
+	}
+	var snapshot struct {
+		Waiting []attentionQuestion `json:"waiting"`
+	}
+	c.e.api(http.MethodGet, "/api/attention", nil, &snapshot)
+	if len(snapshot.Waiting) != 0 {
+		t.Fatalf("/api/attention still reports waiting questions: %+v", snapshot.Waiting)
 	}
 }

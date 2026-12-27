@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ func TestDrainAfterConvergesAndRechecks(t *testing.T) {
 		writeTaskFixture(t, first, "first")
 		second := TaskMeta{ID: "after-dependent", Status: TaskQueued, Created: time.Now(), After: []string{first.ID}}
 		writeTaskFixture(t, second, "second")
-		if _, _, err := drainQueueLocked(); err != nil {
+		if _, _, err := drainQueueLocked(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		first, err := ReadTask(first.ID)
@@ -89,7 +90,7 @@ func TestDrainAfterConvergesAndRechecks(t *testing.T) {
 		writeTaskFixture(t, first, "first")
 		second := TaskMeta{ID: "after-waiting", Status: TaskQueued, Created: time.Now(), After: []string{first.ID}}
 		writeTaskFixture(t, second, "second")
-		held, wake, err := drainQueueLocked()
+		held, wake, err := drainQueueLocked(context.Background())
 		if err != nil || held == nil || held.ID != second.ID || wake.IsZero() || time.Until(wake) <= 0 || time.Until(wake) > taskLoadRecheck {
 			t.Fatalf("after hold has no bounded recheck: held=%+v wake=%v err=%v", held, wake, err)
 		}

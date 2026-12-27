@@ -5,9 +5,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"loom/internal/ptyd"
+	"loom/internal/ptyd/ptydtest"
 	"loom/internal/statefile"
 )
 
@@ -52,6 +55,94 @@ func livePTYD(t *testing.T, e Env, v int, list string) {
 }
 
 const twoTerminals = `{"version":1,"terminals":[{"id":"t1","title":"vim","cwd":"/a","cwdNow":"/a/sub"},{"id":"t2","cwd":"/b"}]}`
+
+func TestCheckBeforePTYDManifestWrite(t *testing.T) {
+	e := env(t)
+	// Expose the real daemon's socket separately from its background writer
+	// so the missing and stale manifests below are independent of scheduling.
+	c := ptydtest.Start(t, filepath.Join(t.TempDir(), ptyd.SocketName))
+	socket := filepath.Join(e.PTYDDir, ptyd.SocketName)
+	if err := os.Symlink(c.Socket, socket); err != nil {
+		t.Fatal(err)
+	}
+	create := func(title string) Terminal {
+		t.Helper()
+		info, err := c.Create(ptyd.CreateSpec{
+			WS: "w", Title: title, CWD: e.Dirs.Config, Command: []string{"sleep", "60"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Terminal{ID: info.ID, Title: title, CWD: e.Dirs.Config, PTYD: ptyd.Version}
+	}
+	check := func(target Target, want ...Terminal) Report {
+		t.Helper()
+		r, err := Check(e, target)
+		if err != nil || !slices.Equal(r.Stranded, want) {
+			t.Fatalf("%s: got %+v %v, want %+v", target.Version, r, err, want)
+		}
+		if (r.Confirm == "") != (len(want) == 0) || r.Err(target, r.Confirm) != nil {
+			t.Fatalf("%s: invalid confirmation in %+v", target.Version, r)
+		}
+		return r
+	}
+
+	first := create("build")
+	const v = ptyd.Version
+	next := Target{Version: "next", PTYD: v + 1, PTYDAttachable: []int{v + 1}, State: statefile.Declared()}
+	r := check(next, first)
+	if r.Err(next, "") == nil {
+		t.Fatal("unconfirmed switch before first manifest")
+	}
+	check(Target{Version: "old", PTYD: v, State: next.State})
+	check(Target{Version: "wide", PTYD: v + 1, PTYDAttachable: []int{v, v + 1}, State: next.State})
+
+	if err := os.WriteFile(ptyd.PathsFor(socket).Manifest, []byte(twoTerminals), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := create("test")
+	updated := check(next, first, second)
+	if updated.Err(next, r.Confirm) == nil {
+		t.Fatal("old confirmation covered a newly created terminal")
+	}
+	for _, term := range updated.Stranded {
+		if err := c.Kill(term.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(next) // An empty live list also supersedes the stale manifest.
+}
+
+func TestLiveTerminalsMatchManifest(t *testing.T) {
+	got := liveTerminals([]ptyd.Info{
+		{ID: "a", Alive: true, Title: "vim", CWD: "/a", CwdNow: "/a/sub"},
+		{ID: "exited"},
+		{ID: "external", Alive: true, External: true},
+		{ID: "b", Alive: true, CWD: "/b"},
+	})
+	want := []Terminal{
+		{ID: "a", Title: "vim", CWD: "/a/sub", PTYD: ptyd.Version},
+		{ID: "b", CWD: "/b", PTYD: ptyd.Version},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestCheckOtherProtocolUsesManifest(t *testing.T) {
+	e := env(t)
+	livePTYD(t, e, 0, twoTerminals)
+	livePTYD(t, e, ptyd.Version, "") // accepts and closes without answering hello
+	current := Target{Version: "current", PTYD: ptyd.Version, State: statefile.Declared()}
+	r, err := Check(e, current)
+	if err != nil || len(r.Stranded) != 2 || r.Stranded[0].PTYD != 0 || r.Stranded[0].CWD != "/a/sub" || r.Confirm == "" {
+		t.Fatalf("older protocol: %+v %v", r, err)
+	}
+	next := Target{Version: "next", PTYD: ptyd.Version + 1, PTYDAttachable: []int{0, ptyd.Version + 1}, State: current.State}
+	if _, err := Check(e, next); !errors.Is(err, ptyd.ErrNoAnswer) {
+		t.Fatalf("no live answer and no manifest: %v", err)
+	}
+}
 
 func TestStrandedTerminalsNeedTheirOwnConfirmation(t *testing.T) {
 	e := env(t)

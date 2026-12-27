@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,10 @@ import (
 
 // maxTranscriptChunk is the byte budget for one TaskTranscript read. A
 // complete event may exceed it; splitting JSON would expose raw fragments.
-const maxTranscriptChunk = 1 << 20
+const (
+	maxTranscriptChunk             = 1 << 20
+	oversizedTranscriptPlaceholder = "✗ 已跳过超过 32 MiB 的单条事件记录\n"
+)
 
 // TaskTranscriptSnapshot binds a byte cursor to its retry generation under
 // the same lock used to archive a round. A new round starts at byte zero even
@@ -101,28 +105,72 @@ func (r transcriptContextReader) Read(p []byte) (int, error) {
 }
 
 func readTaskTranscript(ctx context.Context, t TaskMeta, source io.Reader, offset int64) (text string, next int64, err error) {
-	reader := bufio.NewReader(transcriptContextReader{ctx: ctx, Reader: source})
+	reader := bufio.NewReaderSize(transcriptContextReader{ctx: ctx, Reader: source}, 64<<10)
 	var out strings.Builder
+	var long []byte
 	next = offset
 	for next-offset < maxTranscriptChunk {
 		if err := ctx.Err(); err != nil {
 			return "", offset, err
 		}
-		line, err := reader.ReadBytes('\n')
-		if ctx.Err() != nil {
-			return "", offset, ctx.Err()
-		}
-		if err == io.EOF {
-			break // leave a partially written event for the next read
-		}
-		if err != nil {
+		frag, readErr := reader.ReadSlice('\n')
+		if err := ctx.Err(); err != nil {
 			return "", offset, err
 		}
-		next += int64(len(line))
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
+		var line []byte
+		lineBytes := int64(len(frag))
+		oversized := false
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			long = append(long[:0], frag...)
+			for errors.Is(readErr, bufio.ErrBufferFull) {
+				if err := ctx.Err(); err != nil {
+					return "", offset, err
+				}
+				frag, readErr = reader.ReadSlice('\n')
+				if err := ctx.Err(); err != nil {
+					return "", offset, err
+				}
+				lineBytes += int64(len(frag))
+				if oversized {
+					continue
+				}
+				if len(long)+len(frag) > maxTaskStreamRecord {
+					oversized = true
+					long = nil
+					continue
+				}
+				long = append(long, frag...)
+			}
+			if !oversized {
+				line = long
+			}
+		} else {
+			line = frag
 		}
-		out.WriteString(renderEvent(line, t.Engine))
+		if readErr == io.EOF {
+			if oversized {
+				if !t.Ended() {
+					break
+				}
+			} else if !t.Ended() || !json.Valid(line) {
+				// Only an ended stream can finish a JSON event without a newline.
+				break
+			}
+		} else if readErr != nil {
+			return "", offset, readErr
+		}
+		next += lineBytes
+		if oversized {
+			out.WriteString(oversizedTranscriptPlaceholder)
+		} else if len(bytes.TrimSpace(line)) > 0 {
+			out.WriteString(renderEvent(line, t.Engine))
+		}
+		if cap(long) > 256<<10 {
+			long = nil
+		}
+		if readErr == io.EOF {
+			break
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", offset, err

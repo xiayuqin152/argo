@@ -169,6 +169,10 @@ cat %q/%s-"$mode"
 	if answered.Prev != qID || answered.TaskID != q.TaskID || answered.SessionID != q.SessionID || answered.Autonomy != q.Autonomy || answered.Profile != q.Profile {
 		t.Fatalf("answer identity changed: %+v", answered)
 	}
+	home := filepath.Join(e.base, "home", ".claude")
+	if q.HomeSource != "native-default" || !sameCanonicalPath(t, q.NativeHome, home) || answered.NativeHome != q.NativeHome || answered.HomeSource != q.HomeSource {
+		t.Fatalf("answer home: %q (%s) -> %q (%s)", q.NativeHome, q.HomeSource, answered.NativeHome, answered.HomeSource)
+	}
 	if out, code := e.loomdIn(nil, "task", "answer", qID, "--question", message, "-t", "case:done", "--run", "lead"); code == 0 {
 		t.Fatalf("duplicate answer: %s", out)
 	}
@@ -185,4 +189,15 @@ cat %q/%s-"$mode"
 		t.Fatal("stop failed")
 	}
 	wait(slow, 1, "--process-only")
+
+	// Resolving to the same default path must not recreate a lost session home.
+	if err := os.Rename(home, home+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := e.loomdIn(nil, "task", "send", next, "-t", "continue"); code != 1 || !strings.Contains(out, "native_home unavailable") {
+		t.Fatalf("send after moving the recorded home: %d %s", code, out)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("expected the recorded home to remain absent, stat: %v", err)
+	}
 }

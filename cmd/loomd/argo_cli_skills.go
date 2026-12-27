@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -33,6 +34,9 @@ func argoSkills(args []string, stdout, stderr io.Writer) error {
 	confirm := f.Bool("confirm", false, "确认执行卸载这一破坏性操作")
 	pos, err := parseInterleaved(f, args, terminalUsage)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, argoSkillsHelp)
+		}
 		return err
 	}
 	if len(pos) < 1 {

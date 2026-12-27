@@ -104,4 +104,35 @@ final class ShortcutSettingsTests: XCTestCase {
         XCTAssertTrue(ShortcutSettings.reservedSpecs.contains("mod+q"))
         XCTAssertTrue(ShortcutSettings.reservedSpecs.contains("mod+c"))
     }
+
+    func testOverridableIdsIncludeHelpCommandsAndStoreDelegatesToIt() throws {
+        let validIds = CommandMenu.overridableIds
+        for spec in CommandMenu.all + CommandMenu.aliases + CommandMenu.help {
+            XCTAssertTrue(validIds.contains(spec.id), "missing overridable command id \(spec.id)")
+        }
+        XCTAssertTrue(validIds.contains("keyboardShortcuts"))
+        XCTAssertTrue(validIds.contains("userGuide"))
+
+        let raw: [String: Any] = [
+            "userGuide": "Mod+Shift+U",
+            "keyboardShortcuts": "Mod+Shift+/",
+        ]
+        let parsed = ShortcutSettings.parse(raw, validIds: validIds)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed["userGuide"] ?? nil, ShortcutSettings.Equivalent(key: "u", modifiers: [.command, .shift]))
+        XCTAssertEqual(parsed["keyboardShortcuts"] ?? nil, ShortcutSettings.Equivalent(key: "/", modifiers: [.command, .shift]))
+
+        let cleared = ShortcutSettings.parse(["userGuide": NSNull()], validIds: validIds)
+        XCTAssertTrue(cleared.keys.contains("userGuide"))
+        if case .some(let value) = cleared["userGuide"] {
+            XCTAssertNil(value)
+        } else {
+            XCTFail("cleared help command entry missing")
+        }
+
+        let store = try LoomSource.read("ShortcutOverrideStore.swift")
+        XCTAssertTrue(store.contains("static var validIds: Set<String> { CommandMenu.overridableIds }"), store)
+        let commands = try LoomSource.read("Commands.swift")
+        XCTAssertTrue(commands.contains("Commands.help(overrides)"), commands)
+    }
 }

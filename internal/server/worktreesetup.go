@@ -18,7 +18,7 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("repo 必须是绝对路径"))
 		return
 	}
-	cfg, c, err := worktreesetup.LoadConfig(repo)
+	view, err := worktreesetup.LoadConfigView(repo)
 	if err != nil {
 		if errors.Is(err, worktreesetup.ErrNotRepository) {
 			writeJSON(w, http.StatusOK, map[string]any{"repo": repo, "supported": false,
@@ -28,15 +28,10 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	base, err := worktreesetup.PortBase()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	out := map[string]any{"repo": c.Repo, "portBase": base, "config": cfg, "supported": true}
-	if c.Worktree {
-		out["worktree"] = c.Path
-		st, _ := worktreesetup.StatusForDir(c.Path)
+	out := map[string]any{"repo": view.Repo, "portBase": view.PortBase, "config": view.Config, "supported": true}
+	if view.Worktree != "" {
+		out["worktree"] = view.Worktree
+		st, _ := worktreesetup.StatusForDir(view.Worktree)
 		out["status"] = st
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -44,16 +39,9 @@ func (s *Server) worktreeSetupGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Repo            string                            `json:"repo"`
-		Copy            []string                          `json:"copy"`
-		CopyModes       map[string]worktreesetup.CopyMode `json:"copyModes"`
-		SharedConfirmed []string                          `json:"sharedConfirmed"`
-		Init            string                            `json:"init"`
-		Archive         string                            `json:"archive"`
-		TimeoutSeconds  int                               `json:"timeoutSeconds"`
-		Check           string                            `json:"check"`
-		PortBase        *int                              `json:"portBase"`
-		SparsePresets   []worktreesetup.SparsePreset      `json:"sparsePresets"`
+		Repo     string `json:"repo"`
+		PortBase *int   `json:"portBase"`
+		worktreesetup.Config
 	}
 	if err := decode(r, 1<<20, &body); err != nil {
 		fail(w, err)
@@ -63,16 +51,8 @@ func (s *Server) worktreeSetupPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("repo 必须是绝对路径"))
 		return
 	}
-	if body.PortBase != nil {
-		if err := worktreesetup.SetPortBase(*body.PortBase); err != nil {
-			fail(w, invalid("%v", err))
-			return
-		}
-	}
-	view, err := worktreesetup.SaveConfig(body.Repo, worktreesetup.Config{
-		Copy: body.Copy, CopyModes: body.CopyModes, SharedConfirmed: body.SharedConfirmed,
-		Init: body.Init, Archive: body.Archive, TimeoutSeconds: body.TimeoutSeconds, Check: body.Check,
-		SparsePresets: body.SparsePresets,
+	view, err := worktreesetup.UpdateConfig(body.Repo, body.PortBase, func(cfg *worktreesetup.Config) {
+		*cfg = body.Config
 	})
 	if err != nil {
 		fail(w, err)
@@ -152,23 +132,22 @@ func (s *Server) worktreeSetupHintOff(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// setupBlock reports whether an Agent launch in cwd must wait for its
-// worktree's initialisation, with the message the API returns. skip is
-// honoured only for a failed or unreadable setup state (the user decides),
-// never for a run still in progress.
-func setupBlock(cwd string, skip bool) (worktreesetup.Status, string, bool) {
-	st, ok := worktreesetup.StatusForDir(cwd)
-	if !ok || st.State == worktreesetup.StateNone || st.State == worktreesetup.StateSucceeded {
-		return st, "", false
+// setupBlock reports whether an Agent launch must wait for its worktree's
+// initialisation, with the message the API returns. skip is honoured only for
+// a failed or unreadable setup state (the user decides), never for a run still
+// in progress.
+func setupBlock(st worktreesetup.Status, skip bool) string {
+	if st.State == worktreesetup.StateNone || st.State == worktreesetup.StateSucceeded {
+		return ""
 	}
 	if st.State != worktreesetup.StateFailed && st.State != worktreesetup.StateUnknown {
-		return st, "工作树正在初始化，完成后才能启动 Agent", true
+		return "工作树正在初始化，完成后才能启动 Agent"
 	}
 	if skip {
-		return st, "", false
+		return ""
 	}
 	if st.State == worktreesetup.StateUnknown {
-		return st, st.Error + "；Agent 没有启动", true
+		return st.Error + "；Agent 没有启动"
 	}
 	msg := "工作树初始化失败"
 	if st.Error != "" {
@@ -181,5 +160,5 @@ func setupBlock(cwd string, skip bool) (worktreesetup.Status, string, bool) {
 		}
 		msg += "）"
 	}
-	return st, msg, true
+	return msg
 }

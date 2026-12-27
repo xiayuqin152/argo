@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,10 +18,8 @@ import (
 	"loom/internal/rgdist"
 	"loom/internal/rgdist/rgtest"
 	"loom/internal/testisolate"
-	"loom/internal/vscode"
 )
 
-// Short paths also keep the VS Code unix sockets under sun_path's limit.
 func setupTestHome(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "loom-setup-")
@@ -45,7 +44,8 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 	setupTestHome(t)
 	path, _ := fetch.ConfigPath()
 	os.MkdirAll(filepath.Dir(path), 0700)
-	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789}`)
+	// Older versions allowed an invalid port. An explicit edit can replace it.
+	before := []byte(`{"gateway":{"listen":"127.0.0.1:0"},"profiles":[{"name":"keep"}],"custom":1234567890123456789,"network":{"mode":"custom","proxy":"http://proxy.example:65536","terminals":true,"noProxy":["local.test"]}}`)
 	os.WriteFile(path, before, 0600)
 	var out bytes.Buffer
 	if err := setupProxy(&out, "http://user:secret@proxy.example:8080"); err != nil {
@@ -65,7 +65,7 @@ func TestSetupProxyPersistsExplicitURL(t *testing.T) {
 		t.Fatalf("unrelated config changed: %s", after)
 	}
 	cur, _ := fetch.LoadNetworkSettings()
-	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" {
+	if cur.Mode != fetch.NetworkModeCustom || cur.Proxy != "http://user:secret@proxy.example:8080" || !cur.Terminals || len(cur.NoProxy) != 1 || cur.NoProxy[0] != "local.test" {
 		t.Fatalf("saved settings: %+v", cur)
 	}
 	if strings.Contains(out.String(), "secret") {
@@ -87,7 +87,7 @@ func TestSetupProxyRejectsInvalidURL(t *testing.T) {
 	before := `{"gateway":{"listen":"127.0.0.1:0"}}`
 	os.WriteFile(path, []byte(before), 0600)
 	var out bytes.Buffer
-	for _, bad := range []string{"127.0.0.1:7890", "ftp://proxy.example:21"} {
+	for _, bad := range []string{"127.0.0.1:7890", "ftp://proxy.example:21", "http://proxy.example:65536"} {
 		err := setupProxy(&out, bad)
 		if err == nil || !strings.Contains(err.Error(), "保存远程代理") {
 			t.Fatalf("accepted %q: %v", bad, err)
@@ -134,7 +134,7 @@ func TestSetupProxyRejectsMalformedConfig(t *testing.T) {
 	}
 }
 
-// The real setup command installs itself, reuses installed dependencies,
+// The real setup command installs itself, reuses the installed rg,
 // enables a fake systemd unit and prints a QR through the real daemon.
 func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	e := newE2E(t)
@@ -142,17 +142,6 @@ func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	data := filepath.Join(e.base, "data")
 	e.env = append(e.env, "XDG_DATA_HOME="+data, "XDG_CACHE_HOME="+filepath.Join(e.base, "cache"),
 		"XDG_RUNTIME_DIR="+filepath.Join(e.base, "runtime"), "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=")
-	// Existing VS Code should be reused without fetching or starting it.
-	arch := "x64"
-	if runtime.GOARCH == "arm64" {
-		arch = "arm64"
-	}
-	vs := filepath.Join(data, "loom", "vscode", "openvscode-server-"+vscode.Version+"-linux-"+arch)
-	for name, body := range map[string]string{"bin/openvscode-server": "#!/bin/sh\nexit 91\n", "node": "#!/bin/sh\nexit 92\n", "out/server-main.js": "// fake\n"} {
-		path := filepath.Join(vs, name)
-		os.MkdirAll(filepath.Dir(path), 0700)
-		os.WriteFile(path, []byte(body), 0700)
-	}
 	for name, body := range map[string]string{"systemctl": "#!/bin/sh\nexit 0\n", "loginctl": "#!/bin/sh\necho yes\n"} {
 		os.WriteFile(filepath.Join(e.base, "bin", name), []byte(body), 0700)
 	}
@@ -205,11 +194,66 @@ func TestSetupAndDoctorEndToEnd(t *testing.T) {
 	assertDoctorE2E(t, e, lastSetup)
 }
 
+func TestRGWithoutPinnedRelease(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	home := setupTestHome(t)
+	t.Setenv("PATH", home)
+	// Simulate a missing release on Linux. On Darwin use the actual release list.
+	old, oldBase := rgdist.Releases, rgdist.URLBase
+	if runtime.GOOS == "linux" {
+		rgdist.Releases = nil
+	}
+	rgdist.URLBase = "file:///"
+	t.Cleanup(func() { rgdist.Releases, rgdist.URLBase = old, oldBase })
+
+	var out bytes.Buffer
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), "PATH") || strings.Contains(out.String(), "后台") {
+		t.Fatalf("setup without rg: %v %s", err, out.String())
+	}
+	c := doctorRG()
+	if c.Status != "error" || !strings.Contains(c.Remedy, "PATH") || strings.Contains(c.Remedy, "argo ") {
+		t.Fatalf("doctor without rg: %+v", c)
+	}
+	out.Reset()
+	for _, args := range [][]string{{"install", "--progress"}, {"install", "--tarball", "missing"}} {
+		err := rgCommand(args, &out)
+		if err == nil || !strings.Contains(err.Error(), runtime.GOOS+"/"+runtime.GOARCH) || !strings.Contains(err.Error(), "PATH") || out.Len() != 0 {
+			t.Fatalf("rg %v: %v %s", args, err, out.String())
+		}
+	}
+	if err := setupCommand([]string{"--rg-tarball", "missing"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "PATH") || out.Len() != 0 {
+		t.Fatalf("explicit setup: %v %s", err, out.String())
+	}
+
+	rg := filepath.Join(home, "rg")
+	if err := os.WriteFile(rg, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), rg) {
+		t.Fatalf("setup with rg on PATH: %v %s", err, out.String())
+	}
+	if c := doctorRG(); c.Status != "ok" || c.Detail != rg || c.Remedy != "" {
+		t.Fatalf("doctor with rg on PATH: %+v", c)
+	}
+}
+
 func TestSetupOfflineRGAndInstallFailure(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pinned rg tarballs are Linux-only")
+	}
 	if isolate(t) {
 		return
 	}
 	setupTestHome(t)
+	var out bytes.Buffer
+	if err := setupDependencies(t.Context(), &out, ""); err != nil || !strings.Contains(out.String(), "后台下载安装") {
+		t.Fatalf("setup without rg on Linux: %v %s", err, out.String())
+	}
+	if c := doctorRG(); c.Remedy != "argo rg install 或 argo setup" {
+		t.Fatalf("doctor without rg on Linux: %+v", c)
+	}
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
@@ -230,19 +274,24 @@ func TestSetupOfflineRGAndInstallFailure(t *testing.T) {
 	rgdist.Releases = map[string]rgdist.Release{runtime.GOARCH: {Triple: release.Triple, SHA256: hex.EncodeToString(sum[:])}}
 	t.Cleanup(func() { rgdist.Releases = old })
 	path := filepath.Join(t.TempDir(), "rg.tar.gz")
-	os.WriteFile(path, archive.Bytes(), 0600)
-	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-	var out bytes.Buffer
-	err = setupCommand([]string{"--rg-tarball", path, "--vscode-tarball", path + ".missing"}, strings.NewReader(""), &out)
-	if err == nil || !strings.Contains(err.Error(), "安装 VS Code") {
-		t.Fatalf("expected VS Code failure: %v", err)
+	if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := setupDependencies(t.Context(), &out, path); err != nil {
+		t.Fatal(err)
 	}
 	rg, _ := rgdist.Dest()
 	installed, err := os.ReadFile(rg)
 	if err != nil || string(installed) != body {
 		t.Fatalf("offline rg: %v %s", err, installed)
 	}
-	// Failed dependencies stop before writing autostart or issuing a pairing.
+	// An explicit tarball takes precedence over the installed rg.
+	out.Reset()
+	err = setupCommand([]string{"--rg-tarball", path + ".missing"}, strings.NewReader(""), &out)
+	if err == nil || !strings.Contains(err.Error(), "安装 rg") {
+		t.Fatalf("expected rg install failure: %v", err)
+	}
 	if strings.Contains(out.String(), "argo1:") || strings.Contains(out.String(), "安装完成") {
 		t.Fatal(out.String())
 	}
@@ -274,11 +323,12 @@ func TestE2EDaemonHasRipgrepWithoutDownloading(t *testing.T) {
 	}
 }
 
-// IN-02: setup installs loomd, autostart and the pairing and leaves rg and
-// VS Code to serve's background installation (D37). With no rg, no VS Code
-// and no reachable download, setup still prints the pairing code, says what
-// is installed later, and serve has taken the installations over.
+// IN-02: setup still prints the pairing code when rg is missing and serve
+// cannot download it in the background.
 func TestSetupLeavesDownloadsToServe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux serve installs rg")
+	}
 	e := newE2E(t)
 	e.env = append(e.env, "XDG_DATA_HOME="+filepath.Join(e.base, "data"), "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=",
 		"PATH="+testisolate.Path(filepath.Join(e.base, "bin")))
@@ -295,7 +345,7 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 	if err != nil || !strings.Contains(out, "argo1:") || !strings.Contains(out, "安装完成") {
 		t.Fatalf("setup did not finish without the downloads: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "rg、VS Code 由 Argo 在后台下载安装") || strings.Contains(out, "安装 rg：") || strings.Contains(out, "安装 VS Code：") {
+	if !strings.Contains(out, "rg 由 Argo 在后台下载安装") || strings.Contains(out, "安装 rg：") {
 		t.Fatalf("setup output:\n%s", out)
 	}
 	tok, err := e.loomd("token")
@@ -312,9 +362,27 @@ func TestSetupLeavesDownloadsToServe(t *testing.T) {
 	if c := e.api("GET", "/api/health", nil, &health); c != 200 {
 		t.Fatalf("health: %d", c)
 	}
-	for _, name := range []string{"rg", "vscode"} {
-		if st := health.Installations[name].State; st == "" || st == "idle" || st == "ready" {
-			t.Fatalf("%s installation is not serve's: %+v", name, health)
+	if st := health.Installations["rg"].State; st == "" || st == "idle" || st == "ready" {
+		t.Fatalf("rg installation is not serve's: %+v", health)
+	}
+}
+
+func TestSetupPairTransport(t *testing.T) {
+	for _, mode := range []string{"", "direct", "tailcat"} {
+		f := flag.NewFlagSet("setup", flag.ContinueOnError)
+		value := pairTransportFlag(f)
+		var args []string
+		expected := "direct"
+		if mode != "" {
+			args = []string{"--transport", mode}
+			expected = mode
 		}
+		if err := f.Parse(args); err != nil || *value != expected {
+			t.Fatalf("transport %q -> %q: %v", mode, *value, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := setupCommand([]string{"--transport", "unknown"}, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), "direct or tailcat") {
+		t.Fatalf("setup should reject unsupported transport before installing: %v", err)
 	}
 }

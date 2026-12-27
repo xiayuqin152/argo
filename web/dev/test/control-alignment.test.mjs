@@ -64,7 +64,7 @@ test('settings tabs and segmented buttons grow without changing ordinary heights
   const tab = appRule('.settings-tab');
   const segmented = style(appRule('.seg button'), appRule('#settings .seg button'));
   for (const scale of [1, 2]) {
-    assertContains(geometry(tab, 13 * scale), scale === 1 ? 30 : undefined, `settings-tab-${scale * 100}`);
+    assertContains(geometry(tab, 13 * scale), scale === 1 ? 32 : undefined, `settings-tab-${scale * 100}`);
     assertContains(geometry(segmented, 12 * scale), scale === 1 ? 24 : undefined, `settings-segmented-${scale * 100}`);
   }
   assert.equal(tab['text-overflow'], undefined, 'the child span owns horizontal ellipsis');

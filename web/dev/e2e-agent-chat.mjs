@@ -14,6 +14,7 @@ import { RawWebSocket } from './raw-ws.mjs';
 
 const argv = process.argv.slice(2), engine = opt(argv, '--engine', 'chromium');
 const sourceLinksOnly = argv.includes('--source-links-only');
+const reviewOnly = argv.includes('--review-only');
 const shots = opt(argv, '--shots', '/tmp/argo-agent-chat-shots'); fs.mkdirSync(shots, { recursive: true });
 const base = fs.mkdtempSync('/tmp/argo-chat-e2e-'), env = { ...process.env };
 for (const k of Object.keys(env)) if (/^(LOOM_|ORCA_|CODEX_HOME$|CLAUDE_CONFIG_DIR$|ARGO_CLI_COMMAND$|https?_proxy$|all_proxy$|HTTPS?_PROXY$|ALL_PROXY$)/.test(k)) delete env[k];
@@ -24,6 +25,13 @@ const fixtureEnvs = [env];
 let registration;
 const fake = String.raw`#!/usr/bin/env python3
 import os,sys,json,uuid,datetime,time,select,tty,re,subprocess,base64
+if 'exec' in sys.argv and '--json' in sys.argv:
+ with open(os.path.join(os.environ['HOME'],'answer-task.json'),'w') as out:
+  json.dump({'args':sys.argv[1:], 'cwd':os.getcwd()}, out)
+ print(json.dumps({'type':'thread.started','thread_id':str(uuid.uuid4())}))
+ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Fixture answer.'}}))
+ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':10,'output_tokens':2}}))
+ sys.exit(0)
 if '--version' in sys.argv or '--help' in sys.argv or not os.isatty(0):
  print('Native fixture 1.0');sys.exit(0)
 engine='claude' if os.path.basename(sys.argv[0])=='fake-cc' else 'codex'
@@ -82,6 +90,7 @@ def tools():
  tool('grep','Grep' if engine=='claude' else 'exec_command',{'pattern':'foo'} if engine=='claude' else {'cmd':'rg -n foo .'},'Found 12 matches')
  tool('web','WebSearch' if engine=='claude' else 'web.run',{'query':'Go test documentation'} if engine=='claude' else {'search_query':[{'search':'Go test documentation'}]},'Documentation found')
  tool('unknown','ExampleTool',{'target':'sample','nested':{'value':1}},'Example result')
+ tool('user-notice','send_message_to_user_async',{'message':'USER-NOTICE-OUTSIDE-PROCESS'},json.dumps({'accepted':True}))
 if engine=='codex':record({'type':'session_meta','payload':{'id':sid,'cwd':cwd}})
 else:record({'type':'ai-title','sessionId':sid,'cwd':cwd,'aiTitle':'Chat fixture'})
 for i in range(180 if label=='claude-managed' else 2):user('history '+str(i));assistant('History answer '+str(i))
@@ -115,6 +124,11 @@ while True:
     elif cmd.get('type')=='draft':buf=cmd['text'];draw(buf)
     elif cmd.get('type')=='draw':draw(cmd.get('text',''))
     elif cmd.get('type')=='terminal':sys.stdout.write('\r\nBACKGROUND-OUTPUT\r\n'+mark+' ');sys.stdout.flush()
+    elif cmd.get('type')=='done' and busy:
+     busy=False
+     if engine=='claude':record({'type':'user','uuid':'busy-result','message':{'content':[{'type':'tool_result','tool_use_id':'busy-call','content':'ok'}]}})
+     else:record({'type':'response_item','payload':{'type':'function_call_output','call_id':'busy-call','output':'Process exited with code 0\nok'}})
+     assistant('Test complete');draw()
     elif cmd.get('type')=='busy':
      busy=True;user('请运行测试')
      if engine=='claude':record({'type':'assistant','uuid':'busy-call','message':{'content':[{'type':'tool_use','id':'busy-call','name':'Bash','input':{'command':'go test ./busy'}}]}})
@@ -160,6 +174,16 @@ while True:
 for (const name of ['fake-cc', 'fake-cx']) fs.writeFileSync(`${base}/bin/${name}`, fake, { mode: 0o755 });
 fs.writeFileSync(`${env.XDG_CONFIG_HOME}/loom/config.json`, JSON.stringify({ ext: false, gateway: { listen: '127.0.0.1:0' }, profiles: [{ name: 'FakeClaude', engine: 'claude', command: 'fake-cc' }, { name: 'FakeCodex', engine: 'codex', command: 'fake-cx' }] }));
 const bin = loomdBinary(argv, base), port = await freePort(), root = `${base}/project`; fs.mkdirSync(root);
+if (reviewOnly) {
+ const git = (...args) => execFileSync('git', args, { cwd: root, env, stdio: 'pipe' });
+ git('init', '-q');
+ fs.writeFileSync(`${root}/example.go`, 'package example\n// old\n');
+ git('add', 'example.go');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'Initial');
+ fs.writeFileSync(`${root}/tracked.txt`, 'MR revision\n');
+ git('add', 'tracked.txt');
+ git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'For review');
+}
 fs.writeFileSync(`${root}/example.go`, 'package example\n// ++new\n');
 env.ARGO_CHAT_FIXTURE_BINARY = bin;
 const log = fs.openSync(`${base}/daemon.log`, 'a');
@@ -200,8 +224,113 @@ async function openReceipts(pane) {
  const receipts = pane.locator('.chat-pending');
  if (!await receipts.evaluate((el) => el.open)) await receipts.locator(':scope > summary').click();
 }
-async function setActivity(pane, open) {
- for (const summary of await pane.locator('.chat-activity > summary').all()) {
+// A script can dispatch tasks without a matching command in the transcript.
+// Exercise the real task feed, suppressing only the workspace list response.
+async function exerciseTaskProgress(page, pane, id) {
+ const group = pane.locator('.delegate-batch');
+ await page.evaluate(async id => {
+  const run = __loom.term.paneOf(id).agent.run;
+  const raw = window.fetch, { refreshBgTasks } = await import('/js/bgtasks.js');
+  const names = ['检查窗口恢复', '核对目录归属', '验证共享终端', '检查断线续传', '对比索引速度', '复现输入延迟', '测试回放边界', '复核未读状态',
+   '检查批量取消', '比较安装包', '验证离线升级', '检查更新回退', '复测后台启动'];
+  const created = new Date().toISOString();
+  const rows = names.map((name, i) => ({ id: 'bulk-' + i, run, name, created, model: 'Codex', state: 'running' }));
+  rows.push({ ...rows[0], id: 'sibling', run: 'other', name: '隔壁会话' });
+  window.fetch = (url, init) => String(url).includes('/api/tasks?ws=') && !String(url).includes('history=')
+   ? Promise.resolve(Response.json({ tasks: rows })) : raw(url, init);
+  window.testTaskProgress = { async finish() {
+   rows[0] = { ...rows[0], state: 'done', outcome: 'reported_done' };
+   rows[1] = { ...rows[1], state: 'done', outcome: 'blocked', ask: '子任务内部提问' };
+   rows[2] = { ...rows[2], progress: '已完成第 3 次重连' };
+   return refreshBgTasks();
+  }, async clear() { window.fetch = raw; delete window.testTaskProgress; return refreshBgTasks(); } };
+  await refreshBgTasks();
+ }, id);
+ try {
+  await until(() => group.count().then(n => n === 1), 'script task progress appears in the conversation');
+  ok(await group.evaluate(el => !el.open && !el.querySelector('.delegate-line') &&
+    el.querySelector('.delegate-fraction')?.textContent === '13 项进行中' && !el.querySelector('.delegate-count')?.textContent),
+   'script tasks start collapsed with one running count and no per-task rendering');
+  const summary = group.locator(':scope > summary');
+  await summary.press('Enter');
+  await until(() => group.locator('.delegate-line').count().then(n => n === 12), 'one screen of task summaries on keyboard expand');
+  await group.locator(':scope > button.delegate-more').click();
+  await page.evaluate(() => window.testTaskProgress.finish());
+  await until(() => group.locator('.delegate-fraction').textContent().then(s => s.includes('1/13 完成')), 'task completion updates the open disclosure');
+  ok(await group.evaluate(el => el.open && el.querySelectorAll('.delegate-line').length === 13 &&
+    el.innerText.includes('1 受阻') && el.innerText.includes('已完成第 3 次重连') && !/子任务内部提问|隔壁会话/.test(el.innerText)), 'task updates keep the open state and exclude sibling jobs and worker questions');
+  await summary.press('Space');
+  await until(() => group.evaluate(el => !el.open), 'space collapses task progress');
+  await exerciseTaskHistory(page, pane, id);
+ } finally {
+  await page.evaluate(() => window.testTaskProgress.clear());
+ }
+ await until(() => group.count().then(n => n === 0), 'retired tasks leave no empty group');
+}
+
+// Exercise actual provider metadata, session scoping and both page sizes.
+async function exerciseTaskHistory(page, pane, id) {
+ const { run, ws, panel } = await page.evaluate(async id => {
+  const p = __loom.term.paneOf(id);
+  return { run: p.agent.run, ws: p.ws, panel: (await import('/js/file-explorer.js')).rightPanel() };
+ }, id);
+ const dirs = [], roster = page.locator('.delegates-pane');
+ const seed = (i, family, name, summary, owner = run) => {
+  const key = 'archive-' + i, dir = path.join(env.XDG_STATE_HOME, 'loom', 'tasks', key);
+  const stamp = Date.now() - 3 * 86400000 + 60000 * i;
+  const created = new Date(stamp).toISOString(), finished = new Date(stamp + 12000).toISOString();
+  fs.mkdirSync(dir, { recursive: true });
+  dirs.push(dir);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({
+   id: key, task_id: family || key, protocol_version: 1, name, cli: 'codex', engine: 'codex', autonomy: 'full', run: owner,
+   workdir: root, status: 'done', outcome: 'reported_done', created, started: created, finished,
+   report: { status: 'done', summary, changed: [], commits: [], verified: [{ cmd: 'make test', ok: true }], assumptions: [], blockers: [] },
+   coordination: { sequence: 0, acked_through: 0, messages: [], native_complete: true },
+  }));
+ };
+ try {
+  const entry = pane.locator('.pane-members');
+  await until(() => entry.isVisible(), 'only script tasks still provide the header entry');
+  await entry.click();
+  await until(() => roster.getByText('已完成第 3 次重连').isVisible(), 'header selects the originating session');
+  ok(!/子任务内部提问|隔壁会话/.test(await roster.innerText()), 'running roster excludes worker questions and siblings');
+  for (let i = 0; i < 52; i++) seed(i, '', '检查构建 ' + i, '完成构建 ' + i);
+  seed(52, 'archive-52', '早期检查', '旧版的首次验证通过');
+  seed(53, 'archive-52', '二次检查', '最新版本通过');
+  seed(54, '', '同目录其他会话', '其他结果', 'sibling-run');
+  const scope = '/api/tasks?' + new URLSearchParams({ ws, history: '1', teamRun: run });
+  const first = await api('GET', scope), next = await api('GET', scope + '&before=' + encodeURIComponent(first.next));
+  const history = first.rows.concat(next.rows).filter(row => row.id.startsWith('archive-'));
+  ok(first.scopeRun === run && first.rows.length === 50 && history.length === 53 && !next.next &&
+    history.every(row => row.run === run) && history[0].rounds === 2 && history[0].id === 'archive-53', 'real history has one head per family across two pages in this run');
+  await roster.locator('.delegates-filters button').last().click();
+  const more = roster.locator('.delegates-more');
+  await until(() => roster.getByText('二次检查', { exact: true }).isVisible(), 'live tasks and archive merge');
+  await more.click();
+  await until(() => more.innerText().then(t => t.includes('更早')), 'local render limit is independent of server cursor');
+  await more.click();
+  await until(() => roster.getByText('检查构建 0', { exact: true }).isVisible(), 'last item on the next server page');
+  ok(!/同目录其他会话|子任务内部提问/.test(await roster.innerText()) && await roster.locator('.delegates-section').count() === 1,
+    'all tasks have one divider for finished work and no unrelated text');
+  const search = roster.locator('.delegates-search');
+  await search.fill('首次验证');
+  await until(() => roster.getByText('旧版的首次验证通过').isVisible(), 'matching older round survives a newer head');
+  await roster.locator('.delegates-rounds').click();
+  await until(() => roster.getByText('最新版本通过').isVisible(), 'family view contains both saved summaries');
+  ok(await roster.getByText('旧版的首次验证通过').isVisible() && await roster.getByText('12 秒').count() === 2,
+    'elapsed time is fixed for completed rounds');
+  await roster.locator('.delegates-back').click();
+  await until(() => search.isVisible(), 'return to filtered archive');
+  ok(await search.inputValue() === '首次验证' && await roster.locator('.delegates-rounds').evaluate(el => el === document.activeElement),
+    'the match retains keyboard focus and its query');
+ } finally {
+  await page.evaluate(async panel => (await import('/js/file-explorer.js')).setRightPanel(panel), panel);
+  for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+ }
+}
+
+async function setProcess(pane, open) {
+ for (const summary of await pane.locator('.chat-process > summary').all()) {
   if (await summary.evaluate((el) => el.parentElement.open) !== open) await summary.click();
  }
 }
@@ -221,13 +350,39 @@ async function followLatest(pane) {
  }), 'tool result test follows the latest page');
 }
 async function pasteImage(pane) {
- await pane.locator('.chat-input').evaluate((el) => {
+ await pane.locator('.chat-input, .start-input').evaluate((el) => {
   const dt = new DataTransfer();
   const data = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/2ioAAAAASUVORK5CYII='), (c) => c.charCodeAt(0));
   dt.items.add(new File([data], 'sample.png', { type: 'image/png' }));
   const e = new Event('paste', { bubbles: true, cancelable: true }); Object.defineProperty(e, 'clipboardData', { value: dt }); el.dispatchEvent(e);
  });
- await until(() => pane.locator('.chat-attachment').count().then((n) => n > 0), 'pasted image chip');
+ await until(() => pane.locator('.chat-attachment, .start-image').count().then((n) => n > 0), 'pasted image chip');
+}
+async function checkOpeningImages(page, ws) {
+ await page.locator('.sb-mode[data-mode=session]').click();
+ for (const [driver, profile, text] of [['codex', 'FakeCodex', '图里哪一步耗时最长？'], ['claude', 'FakeClaude', '']]) {
+  const log = path.join(env.HOME, driver + '-managed-input');
+  const before = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0;
+  await page.locator('.ws-card[data-active=true] .ws-compose').click();
+  const box = page.locator('.start-box:visible').last();
+  await box.locator('.start-cli').selectOption(profile);
+  if (text) await box.locator('.start-input').fill(text);
+  await pasteImage(box);
+  const posted = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/agents');
+  await box.locator('.start-submit').click();
+  const response = await posted;
+  ok(response.ok(), driver + ' launch accepted ' + response.status());
+  const req = response.request().postDataJSON();
+  const created = await response.json();
+  ok(req.images?.length === 1 && (req.prompt || '') === text && req.cwd === root && req.ws === ws.id, driver + ' opening message uses the current workspace');
+  const host = page.locator(`.pane[data-term="${created.id}"]`);
+  const logged = () => fs.readFileSync(log, 'utf8').slice(before).trim().split('\n').map(line => JSON.parse(line));
+  const own = host.locator('.chat-message[data-role=user]:has(.chat-message-images img)').last();
+  await until(() => own.locator('img').first().evaluate(img => img.complete && img.naturalWidth > 0), driver + ' native chat echoes the opening image');
+  ok(await own.evaluate(node => Math.abs(node.getBoundingClientRect().right - node.closest('.chat-list').getBoundingClientRect().right) < 1), driver + ' actual image is on the right');
+  assert.deepEqual(logged(), [{ images: req.images, text }]);
+  ok(true, driver + ' CLI received one complete opening, including the picture');
+ }
 }
 async function dropFile(pane) {
  await pane.locator('.chat-composer').evaluate((el) => {
@@ -267,18 +422,68 @@ async function sourceLinksChecks(page, terms, ws) {
   const answer = pane.locator('.chat-message').filter({ hasText: `Source links ${t.label}` });
   await until(() => answer.count(), `${t.label} source answer`);
   const local = [['Absolute', sourcePath, 3], [sourcePath + ':7-9', sourcePath, 7]];
-  if (t.label.startsWith('claude')) local.push(['Escaped', sourcePath, 4], ['Encoded', sourcePath, 5], ['Bareline', `${root}/example.go`, 2], ['Fragment', sourcePath, 8], ['source files/a (b).go:6', sourcePath, 6]);
-  ok(await answer.locator('a.chat-source-link').count() === local.length, `${t.label}: links use recorded cwd; missing cwd leaves relative references plain`);
+  local.push(['Escaped', sourcePath, 4], ['Encoded', sourcePath, 5], ['Bareline', `${root}/example.go`, 2], ['Fragment', sourcePath, 8], ['source files/a (b).go:6', sourcePath, 6]);
+  await until(async () => (await answer.locator('a.chat-source-link').count()) === local.length, `${t.label}: relative and verified inline-code links resolve`);
+  ok(await answer.locator('a.chat-source-link').count() === local.length, `${t.label}: relative links use the recorded or rendered session directory`);
   ok(await answer.locator('pre a, a[href^="file:"], a[href^="javascript:"], a[href^="//"]').count() === 0, `${t.label}: fences and unsafe URIs are never local source links`);
   ok(await answer.getByRole('link', { name: 'Web docs', exact: true }).getAttribute('href') === 'https://example.test/docs', `${t.label}: HTTP retains its external route`);
   for (const [label, file, line] of local) {
-   await page.evaluate((id) => { __loom.term.paneOf(id).cwdNow = '/wrong-current-cwd'; }, t.id);
+   await page.evaluate((id) => { __loom.term.paneOf(id).info.cwdNow = '/wrong-current-cwd'; }, t.id);
    await answer.getByRole('link', { name: label, exact: true }).click();
-   const filePane = page.locator('.file-view-pane').filter({ has: page.locator('.file-location', { hasText: file }) });
-   await until(() => filePane.locator(`.file-line.selected[data-line="${line}"]`).count(), `${t.label} opens ${label} at line ${line}`);
+   await until(() => page.evaluate(({ file, line }) => {
+     const doc = __loom.term.focusedPane()?.activeDocument;
+     return doc?.file.path === file && doc.code?.location().line === line;
+   }, { file, line }), `${t.label} opens ${label} at line ${line}`);
    ok(true, `${t.label}: ${label} opens the source file at line ${line}`);
-   await page.evaluate(async ({ ws, file }) => (await import('/js/terminals.js')).closePane(`file:${ws}@${file}`), { ws: ws.id, file });
+   await page.locator('.reader-close').click();
    await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
+  }
+  await page.evaluate(({ id, root }) => { __loom.term.paneOf(id).info.cwdNow = root; }, { id: t.id, root });
+  const inputLog = () => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
+  const input = pane.locator('.chat-input');
+  const original = fs.readFileSync(sourcePath, 'utf8');
+  const quote = async (dirty = false) => {
+   await answer.getByRole('link', { name: 'Absolute', exact: true }).click();
+   await until(() => page.evaluate(() => __loom.term.focusedPane()?.activeDocument?.code?.view.hasFocus), 'source ready to quote');
+   await page.evaluate((edit) => {
+    const code = __loom.term.focusedPane().activeDocument.code;
+    if (edit) code.view.dispatch({ changes: { from: 0, insert: '// private draft\n' } });
+    const { from, to } = code.view.state.doc.line(edit ? 1 : 3);
+    code.view.dispatch({ selection: { anchor: from, head: to } });
+    code.quote();
+   }, dirty);
+   await until(() => input.evaluate(el => el === document.activeElement && el.offsetParent !== null), t.label + ' source quote returns to originating chat');
+   await until(() => pane.locator('.chat-attachment').count().then(n => n === 1), 'chat owns one code reference');
+   await page.locator('.reader-close').click();
+   if (dirty) await page.getByRole('button', { name: '放弃修改', exact: true }).click();
+   await until(() => page.locator('.file-group').count().then(n => n === 0), 'reader closed before send');
+  };
+  const before = inputLog();
+  await quote();
+  ok(inputLog() === before && (await pane.locator('.chat-attachment').innerText()).includes('#3'), t.label + ' source selection stages line 3 without sending');
+  const message = 'Explain the quoted source ' + t.label;
+  await input.fill(message);
+  await input.press('Enter');
+  await until(() => inputLog().slice(before.length).includes(message), t.label + ' received source quote');
+  const received = JSON.parse(inputLog().slice(before.length).trim().split('\n').at(-1));
+  ok(received.includes('a (b).go"#3') && (!t.label.startsWith('codex') || received.includes('// source line 3')), t.label + ' receives a quoted path, range and native code context');
+  if (t.label === 'codex-managed') {
+   await quote();
+   const delivered = inputLog();
+   fs.writeFileSync(sourcePath, '// moved\n' + original);
+   await input.fill('STALE LINE');
+   await input.press('Enter');
+   await until(() => pane.innerText().then(s => s.includes('引用的文件已变化')), 'stale quote rejected at send time');
+   ok(inputLog() === delivered && await input.inputValue() === 'STALE LINE', 'no stale range sent, user draft restored');
+   await pane.locator('.chat-attachment button').click();
+   await input.fill('');
+   fs.writeFileSync(sourcePath, original);
+   await quote(true);
+   await input.fill('USE DRAFT');
+   await input.press('Enter');
+   await until(() => inputLog().includes('USE DRAFT'), 'unsaved quote received');
+   const last = JSON.parse(inputLog().trim().split('\n').at(-1));
+   ok(last.includes('未保存快照') && last.includes('// private draft') && fs.readFileSync(sourcePath, 'utf8') === original, 'unsaved quote carries the snapshot without touching the checkout');
   }
   await answer.locator('a.chat-source-link').first().evaluate((el) => { window.__staleSourceLink = el; });
  }
@@ -320,6 +525,9 @@ try {
    if (transcriptReads.length > 50) transcriptReads.shift();
   } catch { /* the browser may close before a response body is read */ }
  });
+ // Layout interactions keep their own deadline. WebKit also waits for
+ // document fonts on every capture, including immediately after a theme change.
+ const capture = name => page.screenshot({ path: path.join(shots, name), timeout: 20000 });
  page.setDefaultTimeout(5000);
  page.setDefaultNavigationTimeout(40000);
  // Match page-engine.mjs / e2e-port-forward.mjs: WPE's pageerror stream
@@ -362,7 +570,10 @@ try {
  await until(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).length === 4, 'four terminals');
  await page.evaluate(() => __loom.term.refresh?.());
  await sleep(11000); // Let private fixture startup hints expire before review captures.
- if (sourceLinksOnly) {
+ if (reviewOnly) {
+  const { verifyHandoff } = await import('./review-handoff-checks.mjs');
+  await verifyHandoff({ page, terms, ws, root, env, api, ok, until });
+ } else if (sourceLinksOnly) {
   await sourceLinksChecks(page, terms, ws);
  } else {
  for (const t of terms) {
@@ -380,20 +591,46 @@ try {
    chat.observer.chatCallback([{ isIntersecting: false }, { isIntersecting: true }]);
    return chat.visible && chat.canPoll();
   }, t.id), `${t.label}: batched visibility uses the final observation`);
-  ok(await pane.locator('.chat-tool[data-type="thinking"]').count() > 0, `${t.label}: native thinking is folded`);
+  if (t.label === 'codex-managed') await exerciseTaskProgress(page, pane, t.id);
+  const processEntries = pane.locator('.chat-process');
+  const processEntry = processEntries.first();
+  ok(await processEntries.count() === 3 && await pane.locator('.chat-activity').count() === 0, `${t.label}: contiguous activity runs fold into chronological process entries with no nested activity layer`);
+  ok(await pane.locator('.chat-process .chat-message').count() === 0, `${t.label}: assistant prose never folds into .chat-process`);
+  ok(await processEntry.locator(':scope > .chat-process-body > .chat-tool[data-type="thinking"]').count() > 0, `${t.label}: native thinking is folded into the process body`);
   ok(!await page.evaluate(() => window.chatUnsafe), `${t.label}: transcript HTML remains text`);
   ok(!(await pane.locator('.chat-tool > summary').allTextContents()).some((s) => /file_path|new_string|"questions"|"cmd"/.test(s)), `${t.label}: collapsed tools use semantic summaries`);
   ok(await pane.locator('.chat-tool[data-type="result"]').count() === 0, `${t.label}: tool results stay with their calls`);
-  ok(await pane.locator('.chat-activity[open]').count() === 0, `${t.label}: tool activity starts collapsed`);
-  ok((await pane.locator('.chat-activity > summary').allTextContents()).some((s) => s.includes('项失败')), `${t.label}: folded activity exposes failures in text`);
-  await setActivity(pane, true);
+  ok(await processEntries.evaluateAll((els) => els.every((el) => !el.open)), `${t.label}: processes start collapsed`);
+  ok((await processEntry.locator('.chat-process-failure').innerText()).includes('失败'), `${t.label}: collapsed process exposes failure status`);
+  const userNotice = pane.locator('.chat-user-notice').filter({ hasText: 'USER-NOTICE-OUTSIDE-PROCESS' });
+  ok(await userNotice.count() === 1 && await userNotice.isVisible(), `${t.label}: async user notice stays visible while the process is collapsed`);
+  ok(await userNotice.evaluate((el) => !el.closest('.chat-process')), `${t.label}: async user notice is primary content outside the process`);
+  await userNotice.evaluate((el) => { window.__chatUserNotice = el; });
+  const processSummary = processEntry.locator(':scope > summary');
+  await processSummary.focus();
+  await processSummary.press('ArrowRight');
+  ok(await processEntry.evaluate((el) => el.open), `${t.label}: ArrowRight expands the process`);
+  await processSummary.press('ArrowRight');
+  ok(await processEntry.evaluate((el) => el.contains(document.activeElement) && document.activeElement.matches('.chat-process-body > .chat-tool > summary')), `${t.label}: keyboard enters a direct tool detail without an activity layer`);
+  await page.keyboard.press('Escape');
+  ok(await processEntry.evaluate((el) => !el.open) && await processSummary.evaluate((el) => document.activeElement === el), `${t.label}: Escape collapses the process and restores summary focus`);
+  await setProcess(pane, true);
+  ok(await processEntry.locator(':scope > .chat-process-body').evaluate((el) => parseFloat(getComputedStyle(el).borderLeftWidth) > 0), `${t.label}: expanded process shows its vertical detail rail`);
   const edit = pane.locator('.chat-tool[data-tool="edit"]').filter({ hasText: 'example.go' }).first();
   ok((await edit.locator('summary').innerText()).includes('+1') && (await edit.locator('summary').innerText()).includes('−1'), `${t.label}: edit summary counts changed lines`);
   await edit.locator('summary').click();
   await until(() => pane.locator('.chat-diff').count(), `${t.label} lazy diff`);
   ok(true, `${t.label}: tool call expands with diff`);
   const reads = pane.locator('.chat-tool[data-tool="reads"]');
-  ok((await reads.locator(':scope > summary').innerText()).includes('读取了 5 个文件'), `${t.label}: consecutive reads collapse`);
+  const readsSummary = reads.locator(':scope > summary');
+  ok((await readsSummary.innerText()).includes('读取了 5 个文件'), `${t.label}: consecutive reads collapse`);
+  await until(() => reads.evaluate((el) => el.open), `${t.label} first process expansion auto-opens reads`);
+  ok(true, `${t.label}: first process expansion auto-opens reads`);
+  ok(await reads.locator(':scope > .chat-read-run > .chat-tool').count() === 5, `${t.label}: automatic reads expansion mounts every read detail`);
+  await readsSummary.click();
+  ok(await reads.evaluate((el) => !el.open), `${t.label}: reads can be manually collapsed after automatic reveal`);
+  await readsSummary.click();
+  ok(await reads.evaluate((el) => el.open), `${t.label}: manually collapsed reads can be reopened`);
   const cmd = pane.locator('.chat-tool[data-tool="command"]').filter({ hasText: '运行 go test ./x' });
   ok((await cmd.locator('summary').innerText()).includes('失败'), `${t.label}: failed command visible on one row`);
   await cmd.locator('summary').click();
@@ -407,9 +644,11 @@ try {
   command(t.label, [{ type: 'record', record: nativeResult(t.label, 'test-command', fullOutput + '\nUPDATED-OUTPUT-LINE', true) }]);
   await until(() => cmd.locator('.chat-tool-text').allTextContents().then((xs) => xs.join('').includes('UPDATED-OUTPUT-LINE')), `${t.label} updated command output`);
   ok(await cmd.locator('.chat-output-all').evaluate((el) => el.getAttribute('aria-expanded') === 'true' && document.activeElement === el), `${t.label}: latest command updates retain full output and keyboard focus`);
+  ok(await userNotice.evaluate((el) => el === window.__chatUserNotice && el.isConnected && !el.closest('.chat-process')), `${t.label}: user notice DOM survives process toggles and native result updates`);
   await cmd.locator('summary').click();
-  await reads.locator(':scope > summary').click();
+  ok(await reads.evaluate((el) => el.open), `${t.label}: reads stay open for nested detail checks`);
   const read = reads.locator('.chat-tool').first();
+  ok(await read.isVisible(), `${t.label}: nested read detail is visible before expansion`);
   await read.locator(':scope > summary').click();
   const longRead = 'read output\n'.repeat(500) + 'READ-OUTPUT-END';
   await followLatest(pane);
@@ -431,15 +670,28 @@ try {
   ok((await pane.locator('.chat-tool[data-tool="web"] > summary').innerText()).includes('搜索网页 Go test documentation'), `${t.label}: native web search uses a semantic summary`);
   ok(await pane.locator('.chat-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth + 1), `${t.label}: wide output and code never widen the pane`);
   if (t.label.endsWith('-managed')) {
-   await setActivity(pane, false);
+   await setProcess(pane, false);
    await pane.locator('.chat-message[data-role="user"]').filter({ hasText: `native welcome ${t.label}` }).scrollIntoViewIfNeeded();
    for (const theme of ['light', 'dark']) {
-    await page.emulateMedia({ colorScheme: theme }); await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
-    await setActivity(pane, true);
+    await page.emulateMedia({ colorScheme: theme }); await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
+    await setProcess(pane, true);
     const contrast = await pane.locator('.agent-chat').evaluate((root) => {
-     const rgb = (s) => s.match(/[\d.]+/g)?.map(Number);
+     // Resolve color(srgb ...) and rgb(...) in the same 8-bit color space.
+     const canvas = document.createElement('canvas');
+     canvas.width = canvas.height = 1;
+     const ctx = canvas.getContext('2d', { willReadFrequently: true });
+     const rgb = (s) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = s;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+     };
      const lum = (v) => v.slice(0, 3).map((x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((s, x, i) => s + x * [.2126, .7152, .0722][i], 0);
-     return ['.chat-turn-head', '.chat-activity > summary', '.chat-activity-failure', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
+     return ['.chat-turn-head', '.chat-process > summary', '.chat-process-failure', '.chat-user-notice', '.chat-tool > summary', '.chat-file', '.chat-tool-failure', '.chat-keyboard-hint', '.chat-added', '.chat-removed'].flatMap((selector) => {
       const el = root.querySelector(selector); if (!el || !el.getClientRects().length || !el.textContent) return [];
       let bg = el, color;
       while (bg) { color = rgb(getComputedStyle(bg).backgroundColor); if (color?.length === 3 || color?.[3] === 1) break; bg = bg.parentElement; }
@@ -448,11 +700,12 @@ try {
      });
     });
     contrasts.push({ pane: t.label, theme, values: contrast });
-    ok(contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
-    await setActivity(pane, false);
-    await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-${theme}.png`) });
+    if (contrast.some((v) => v.ratio < 4.5)) console.error('Low contrast', contrast);
+    ok(['.chat-process > summary', '.chat-process-failure', '.chat-user-notice'].every((selector) => contrast.some((v) => v.selector === selector)) && contrast.every((v) => v.ratio >= 4.5), `${t.label}: ${theme} chat text contrast >= 4.5:1`);
+    await setProcess(pane, false);
+    await capture(`${engine}-${t.label}-${theme}.png`);
    }
-   await setActivity(pane, true);
+   await setProcess(pane, true);
   }
   fs.mkdirSync(`${root}/b`, { recursive: true });
   fs.writeFileSync(`${root}/example.go`, 'ROOT-EXAMPLE\n');
@@ -474,6 +727,7 @@ try {
   await page.evaluate(() => { window.__copiedPath = ''; navigator.clipboard.writeText = async (text) => { window.__copiedPath = text; }; });
   await missingCwd.locator('.chat-file-copy').evaluate((el) => el.click());
   ok(await page.evaluate(() => window.__copiedPath) === 'other.go', 'missing cwd copies path without opening a guessed file');
+  ok(await page.locator('.toasts .toast').evaluateAll(nodes => nodes.some(el => el.textContent === '已复制文件路径') && !nodes.some(el => el.textContent === 'undefined')), 'path copy has meaningful feedback');
   await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
   const answer = pane.locator('.chat-message').filter({ hasText: 'Markdown works' });
   await answer.locator('.chat-copy').focus();
@@ -486,6 +740,7 @@ try {
   await input.fill('短消息');
   const shortHeight = await input.evaluate((el) => el.clientHeight);
   await input.fill(Array.from({ length: 18 }, (_, i) => `第 ${i + 1} 行，检查输入框自动增高`).join('\n'));
+  await until(() => input.evaluate((el, h) => el.clientHeight > h, shortHeight), 'composer layout after multiline input');
   const tall = await input.evaluate((el) => ({ height: el.clientHeight, scroll: el.scrollHeight, resize: getComputedStyle(el).resize }));
   ok(tall.height > shortHeight && tall.height <= 216 && tall.scroll > tall.height && tall.resize === 'none', `${t.label}: composer grows to a bounded scrollable height`);
   await input.fill('');
@@ -557,7 +812,7 @@ try {
   await followLatest(pane);
   command(t.label, [{ type: 'busy' }]);
   await until(() => pane.locator('.chat-run').isVisible(), `${t.label} live run footer`);
-  await until(() => pane.locator('.chat-run').innerText().then((s) => s.includes('go test ./busy') && s.includes('已用时')), `${t.label} active tool and elapsed time`);
+  await until(() => pane.locator('.chat-run').evaluate(el => el.querySelector('.chat-run-text').innerText.includes('go test ./busy') && /\d+ 秒/.test(el.querySelector('time').innerText)), `${t.label} active tool and elapsed time`);
   if (t.label.endsWith('-managed')) {
    await pane.locator('.chat-input').fill('working steer check');
    ok(await pane.locator('.chat-interject').isVisible() && await pane.locator('.chat-interject').isEnabled(), `${t.label}: managed working Chat exposes enabled 插话 button`);
@@ -565,17 +820,19 @@ try {
   } else {
    ok(await pane.locator('.chat-interject').isHidden(), `${t.label}: unmanaged working Chat keeps 插话 hidden`);
   }
-  await pane.locator('.chat-activity').last().locator(':scope > summary').click();
-  await pane.locator('.chat-activity').last().locator('.chat-tool > summary').click();
-  await pane.locator('.chat-activity').last().evaluate((el) => { window.__runningActivity = el; });
-  await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-running.png`) });
+  const runningProcess = pane.locator('.chat-process').last();
+  ok(await runningProcess.evaluate((el) => !el.open && el.dataset.running === 'true'), `${t.label}: running process starts collapsed with live status`);
+  await runningProcess.locator(':scope > summary').click();
+  await runningProcess.locator(':scope > .chat-process-body > .chat-tool > summary').click();
+  await runningProcess.evaluate((el) => { window.__runningProcess = el; });
+  await capture(`${engine}-${t.label}-running.png`);
   await followLatest(pane);
-  await pane.locator('.chat-run').getByRole('button', { name: '打断', exact: true }).click();
+  await pane.getByRole('button', { name: '打断当前回复', exact: true }).click();
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('"interrupt"'), `${t.label} CLI interrupt key`);
   ok(true, `${t.label}: running footer interrupts the owning managed or manual CLI`);
   await until(() => pane.locator('.chat-run').isHidden(), `${t.label} footer stops`);
-  await until(() => pane.locator('.chat-activity').last().innerText().then((s) => s.includes('项失败')), `${t.label} interrupted activity receives native result`);
-  ok(await pane.locator('.chat-activity').last().evaluate((el) => el === window.__runningActivity && el.open && el.querySelector('.chat-tool').open), `${t.label}: result updates preserve the expanded activity and tool`);
+  await until(() => runningProcess.locator('.chat-process-failure').innerText().then((s) => s.includes('失败')), `${t.label} interrupted process receives native failure`);
+  ok(await runningProcess.evaluate((el) => el === window.__runningProcess && el.open && el.dataset.running === 'false' && el.querySelector('.chat-process-body > .chat-tool').open), `${t.label}: result updates preserve the expanded process and direct tool`);
   const beforeAttach = fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
   const chooser = page.waitForEvent('filechooser');
   await pane.getByRole('button', { name: '添加附件', exact: true }).click();
@@ -590,7 +847,7 @@ try {
   await until(() => pane.locator('.chat-attachment').count().then((n) => n === 2), `${t.label} attachments uploaded`);
   ok(await page.evaluate(async (id) => (await import('/js/delivery.js')).composerDraftTerminals().includes(id), t.id), `${t.label}: attachment-only drafts protect automatic delivery`);
   ok(fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8') === beforeAttach, `${t.label}: uploads wait for explicit send`);
-  await page.screenshot({ path: path.join(shots, `${engine}-${t.label}-attachments.png`) });
+  await capture(`${engine}-${t.label}-attachments.png`);
   if (t.label === 'codex-manual') {
    await page.reload(); await page.waitForFunction(() => document.documentElement.dataset.ready === '1', null, { timeout: 40000 });
    await page.evaluate((id) => __loom.term.focusTerminal(id), t.id);
@@ -622,6 +879,15 @@ try {
   await until(() => fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8').includes('查看附件'), `${t.label} attachment input`);
   await until(() => pane.locator('.chat-pending').isHidden(), `${t.label}: echoed attachment send auto-clears delivery receipt`);
   await until(() => pane.locator('.chat-message[data-role="user"] .chat-message-images img').last().evaluate((img) => img.complete && img.naturalWidth > 0 && img.src.includes('/chat/image')), `${t.label}: echoed image attachment renders loaded thumbnail via /chat/image`);
+  const sent = pane.locator('.chat-message[data-role="user"]').last();
+  const fileChip = sent.locator('.chat-message-file');
+  ok((await fileChip.locator('span').textContent()) === 'notes.txt' && await fileChip.isVisible() && !(await sent.innerText()).includes('文件引用：'), `${t.label}: file reference shows a short name instead of an upload path`);
+  await page.evaluate(() => { navigator.clipboard.writeText = async (text) => { window.__copiedPath = text; }; });
+  await fileChip.click();
+  const copiedFile = await page.evaluate(() => window.__copiedPath);
+  ok(copiedFile.startsWith('/') && copiedFile.endsWith('/notes.txt') && fs.readFileSync(copiedFile, 'utf8') === 'file attachment body', `${t.label}: click copies the original file path`);
+  await sent.locator('.chat-copy').click();
+  ok((await page.evaluate(() => window.__copiedPath)).includes(copiedFile), `${t.label}: copying the whole message retains the attachment reference`);
   const rawAfterAttach = decodeRawLog(fs.readFileSync(`${env.HOME}/${t.label}-raw`, 'utf8'));
   const inputAfterAttach = fs.readFileSync(`${env.HOME}/${t.label}-input`, 'utf8');
   ok(imgAttachPath && rawAfterAttach.includes(`\x1b[200~${imgAttachPath} \x1b[201~`) && rawAfterAttach.includes('\x1b[200~查看附件'), `${t.label}: CLI receives separate native bracketed pastes for image path and text`);
@@ -670,7 +936,7 @@ try {
  const queuedPane = page.locator(`.pane[data-term="${queuedTarget.id}"]`);
  await until(() => queuedPane.locator('.chat-run').isVisible(), 'queued target working before send');
  await queuedPane.locator('.chat-input').fill('other-queued');
- await queuedPane.locator('.chat-send').click();
+ await queuedPane.locator('.chat-interject[data-when=queue]').click();
  await until(() => queuedPane.locator('.chat-queue').isVisible() && queuedPane.locator('.chat-queue-row').innerText().then((s) => s.includes('other-queued')), 'queued send appears in inline .chat-queue strip');
  await queuedPane.locator('.agent-chat-toggle button').nth(1).evaluate((el) => el.click());
  await api('POST', `/api/terminals/${queuedTarget.id}/input`, { data: 'other-queued\n' });
@@ -711,11 +977,37 @@ try {
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('native welcome claude-managed')), 'long-session page restored after reload');
  const scroll = pane.locator('.chat-scroll');
  await until(() => scroll.evaluate((el) => el.scrollHeight > el.clientHeight + 150), 'long-session viewport has scrollable history');
- await scroll.evaluate((el) => { el.scrollTop = 80; });
- await sleep(150);
- const before = await scroll.evaluate((el) => el.scrollTop);
+ await page.waitForFunction(id => !__loom.term.paneOf(id).chat.pinningLayout, target.id);
+ const viewport = await scroll.boundingBox();
+ await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
+ // Register before the gesture: WebKit can pause between wheel steps.
+ await scroll.evaluate(el => {
+  el.historyScrollDone = false;
+  if ('onscrollend' in el) el.addEventListener('scrollend', () => { el.historyScrollDone = true; }, { once: true });
+  else {
+   const moved = () => {
+    clearTimeout(el.historyScrollTimer);
+    el.historyScrollTimer = setTimeout(() => {
+     el.removeEventListener('scroll', moved);
+     el.historyScrollDone = true;
+    }, 150);
+   };
+   el.addEventListener('scroll', moved);
+  }
+ });
+ await page.mouse.wheel(0, -400);
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return !chat.stuck && chat.scroller.historyScrollDone;
+ }, target.id);
+ const before = await scroll.evaluate(el => el.scrollTop);
  command(label, [{ type: 'assistant', text: 'STREAM UPDATE while reading history' }]);
- await until(() => pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
+ // Scrolling alone reveals the jump button. Wait for the actual new row.
+ await page.waitForFunction(id => {
+  const chat = __loom.term.paneOf(id).chat;
+  return chat.tailEnd > chat.end;
+ }, target.id);
+ ok(await pane.locator('.chat-jump').isVisible(), 'incremental update indicator while reading');
  ok(Math.abs(await scroll.evaluate((el) => el.scrollTop) - before) < 2, 'new messages preserve an upward-scrolled viewport');
  await pane.locator('.chat-jump').click();
  await until(() => pane.locator('.chat-list').innerText().then((s) => s.includes('STREAM UPDATE')), 'incremental append after jump');
@@ -733,7 +1025,7 @@ try {
  pane = page.locator(`.pane[data-term="${target.id}"]`);
  await until(() => pane.locator('.chat-input').inputValue().then((s) => s === '重载后恢复的草稿'), 'draft reload');
  ok(true, 'view selection and session-scoped draft survive page reload');
- await setActivity(pane, false);
+ await setProcess(pane, false);
  for (const width of [1600, 900]) {
   await page.setViewportSize({ width, height: 1000 });
   await pane.locator('.chat-input').fill(Array.from({ length: 7 }, () => '调整分栏宽度时，输入框保持自适应高度。').join('\n'));
@@ -744,7 +1036,7 @@ try {
   ok(layout.scrollWidth <= layout.viewport + 1 && layout.dockWidth <= Math.min(layout.width, 1362) && layout.composer.left >= layout.outer.left && layout.composer.right <= layout.outer.right + 1, `responsive ${width}px: transcript and composer fit the pane`);
   await pane.locator('.chat-input').fill('重载后恢复的草稿');
   await pane.locator('.chat-jump').isVisible().then(async (visible) => { if (visible) await pane.locator('.chat-jump').click(); });
-  await page.screenshot({ path: path.join(shots, `${engine}-responsive-${width}.png`) });
+  await capture(`${engine}-responsive-${width}.png`);
  }
  await page.setViewportSize({ width: 1600, height: 1000 });
  await pane.locator('.chat-input').evaluate((el) => { el.focus(); el.setSelectionRange(2, 7); });
@@ -768,7 +1060,7 @@ try {
   });
   ok(bounds.receipts && bounds.input.height >= 50 && bounds.input.top >= bounds.top && bounds.send.bottom <= bounds.bottom + 1 && bounds.question.height > 0 && bounds.dockScroll <= bounds.dockHeight + 1, `short ${height}px: multiline composer and send fit with failed receipts and a question`);
   ok(await pane.locator('.chat-input').isEditable(), `short ${height}px: composer remains editable`);
-  await page.screenshot({ path: path.join(shots, `${engine}-short-${height}.png`) });
+  await capture(`${engine}-short-${height}.png`);
  }
  await page.setViewportSize({ width: 720, height: 440 });
  await pane.locator('.chat-input').evaluate(el => { el.focus(); el.setSelectionRange(2, 7); });
@@ -783,7 +1075,7 @@ try {
   return { reachable: input.top >= outer.top && send.bottom <= outer.bottom + 1, inputHeight: input.height, scrollIndependent: scroll.scrollTop > 0 && transcript.scrollTop === before, resultVisible };
  });
  ok(navigationBounds.reachable && navigationBounds.inputHeight >= 50 && navigationBounds.scrollIndependent && navigationBounds.resultVisible, `720x440: navigation results, composer/send and independent scrolling remain available with failed receipts/question ${JSON.stringify(navigationBounds)}`);
- await page.screenshot({ path: path.join(shots, `${engine}-navigation-short-440.png`) });
+ await capture(`${engine}-navigation-short-440.png`);
  await pane.getByRole('button', { name: '关闭会话导航', exact: true }).click();
  ok(await pane.locator('.chat-input').evaluate(el => document.activeElement === el && el.selectionStart === 2 && el.selectionEnd === 7), '720x440: closing navigation restores composer focus/selection');
  await page.setViewportSize({ width: 1600, height: 1000 });
@@ -816,8 +1108,11 @@ try {
  await until(() => pane.locator('.chat-pending').isHidden(), 'echoed message during approval auto-clears receipt');
  for (const theme of ['light', 'dark']) {
   await page.emulateMedia({ colorScheme: theme });
-  await page.evaluate((v) => { document.documentElement.dataset.theme = v; }, theme);
-  await page.screenshot({ path: path.join(shots, `${engine}-${theme}.png`) });
+  await page.evaluate(async (v) => {
+     __loom.app.settings.uiAppearance = v;
+     (await import('/js/appearance.js')).applyAppearance(false);
+    }, theme);
+  await capture(`${engine}-${theme}.png`);
  }
  // A second REAL daemon owns the remote transcript and receives the input.
  const remoteBase = `${base}/remote`, remoteEnv = { ...env };
@@ -862,7 +1157,10 @@ try {
  ok(requests.some(r => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat/navigation`), 'remote conversation search carries the owning host prefix');
  await remotePane.locator('.chat-find-result').filter({ hasText: 'remote-only chat message' }).first().click();
  await until(() => remotePane.locator('.chat-location').count(), 'remote search locates its own message');
- await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click(); await remotePane.locator('.chat-jump').click();
+ await remotePane.getByRole('button', { name: '关闭会话导航', exact: true }).click();
+ // A short transcript can already be at the latest turn after closing search.
+ if (await remotePane.locator('.chat-jump').isVisible()) await remotePane.locator('.chat-jump').click();
+ await until(() => remotePane.locator('.chat-scroll').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 4), 'remote conversation returns to the latest turn');
  ok(requests.some((r) => r.method === 'GET' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/chat`), 'remote chat reads carry the owning host prefix');
  ok(requests.some((r) => r.method === 'POST' && r.path === `/api/hosts/${remoteID}/terminals/${remoteTerm.id}/input`), 'remote chat sends carry the owning host prefix');
  await pasteImage(remotePane); await dropFile(remotePane);
@@ -1025,14 +1323,17 @@ try {
   }
  }
  await page.evaluate((id) => __loom.focusHost(id), remoteID);
- await page.screenshot({ path: path.join(shots, `${engine}-remote.png`) });
+ await capture(`${engine}-remote.png`);
+ await page.evaluate(id => __loom.focusHost(id), localHostID);
+ await page.evaluate(id => __loom.switchWorkspace(id), ws.id);
+ await checkOpeningImages(page, ws);
  }
  ok(errors.length === 0, `no page errors: ${errors.join('; ')}`);
  fs.writeFileSync(`${shots}/${engine}-result.json`, JSON.stringify({ engine, base, checks, errors, diagnostics, contrasts, queuedWrites }, null, 2));
  console.log(`PASS ${checks.length} checks, screenshots ${shots}`);
 } catch (e) {
  const p = browser?.contexts()[0]?.pages()[0];
- if (p) {
+ if (p && !p.isClosed() && !errors.includes('browser page crashed')) {
   await p.screenshot({ path: path.join(shots, `${engine}-failure.png`) }).catch(() => {});
   const chatState = await p.evaluate(() => [...document.querySelectorAll('.pane-term')].map((el) => {
    const pane = __loom.term.paneOf(el.dataset.term), chat = pane?.chat;

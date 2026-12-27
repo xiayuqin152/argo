@@ -275,12 +275,17 @@ func TestPendingLaunchActionsAfterStateChanged(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e, ws, _, wt, _ := launchEnv(t, readyInit)
+	e, ws, _, wt, gate := launchEnv(t, readyInit)
 	waitStarted(t, wt)
 	_, out := postPending(t, e, map[string]any{"ws": ws, "cwd": wt, "profile": "Fake CC"})
 	id := out["pending"].(string)
-	if !e.s.launches.claim(id, launchWaiting) {
-		t.Fatal("claim")
+	h := e.s.launches
+	h.mu.Lock()
+	err := h.setStateLocked(h.recs[id], launchLaunching, "")
+	rec := h.recs[id]
+	h.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, action := range []string{"cancel", "retry", "skip"} {
 		// The page (and its e2e stub) relies on the code, not the text.
@@ -288,10 +293,11 @@ func TestPendingLaunchActionsAfterStateChanged(t *testing.T) {
 			t.Fatalf("%s while launching: %d %s", action, w.Code, w.Body)
 		}
 	}
-	e.s.launches.mu.Lock()
-	rec := e.s.launches.recs[id]
-	e.s.launches.mu.Unlock()
-	if _, err := e.s.launches.launch(rec); err != nil {
+	gate.Release()
+	if st := waitSetup(t, e, wt); st.State != worktreesetup.StateSucceeded {
+		t.Fatalf("setup: %+v", st)
+	}
+	if _, err := h.launch(t.Context(), rec, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, action := range []string{"cancel", "skip", "retry"} {

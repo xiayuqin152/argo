@@ -274,6 +274,7 @@ test('conversation groups come from live sessions with matches', () => {
   assert.deepEqual(groups.map((g) => [g.run, g.terminal, g.ws, g.title, g.matches.length]), [['r1', 't1', 'w1', '修复限流', 1], ['r2', 't2', 'w2', '会话二', 1]]);
   assert.deepEqual(convoGroups(null), []);
   assert.equal(convoNotice(null), null);
+  assert.match(convoNotice({ body: { dependency: 'rg', installation: { managed: false } } }).text, /~\/\.local\/bin\/rg/);
   assert.deepEqual([convoNotice({ body: { dependency: 'rg' } }), convoNotice({ status: 429 })].map((n) => [/ripgrep|过多/.test(n.text), n.error]), [[true, false], [true, false]]);
   assert.deepEqual(convoNotice({ message: 'boom' }), { text: 'Agent 对话搜索失败：boom', error: true });
 });

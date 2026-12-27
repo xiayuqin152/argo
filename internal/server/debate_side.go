@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/state"
+	"loom/internal/agent/store"
 	"loom/internal/debate"
 	"loom/internal/ptyd"
 	"loom/internal/usagestats"
@@ -67,6 +69,13 @@ func (h *debateHub) snapRun(side debate.Side) (debateSnap, error) {
 	man, err := s.agents.manifest(side.Run)
 	if err != nil {
 		return debateSnap{}, err
+	}
+	rt, err := store.ReadWrapperProcess(side.Run)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return debateSnap{}, err
+	}
+	if rt.Exited != nil && (rt.LaunchID == "" || man.LaunchID == "" || rt.LaunchID == man.LaunchID) {
+		return debateSnap{}, errDebateGone
 	}
 	current := managedOrigin(man)
 	out := debateSnap{Info: info, Engine: man.Profile.Engine, CWD: man.CWD, Session: current.Session, Origin: current}
@@ -160,32 +169,18 @@ func answerOfTurn(ctx context.Context, engine string, lead model.Agent, k int) (
 		}
 		lead = cut
 	}
-	_, _, answer, final := latestTurn(lead)
+	_, _, answer, final := splitTurn(lead, true)
 	if len(answer) == 0 {
 		return "", false, nil
 	}
-	var ids []string
-	for _, a := range answer {
-		if a.NativeID == "" {
-			return "", false, errAnswerGone
-		}
-		if len(ids) == 0 || ids[len(ids)-1] != a.NativeID {
-			ids = append(ids, a.NativeID)
-		}
-	}
-	texts, err := providers.AnswerTexts(ctx, engine, lead.Source, ids)
+	text, ok, err := providers.AnswerText(ctx, engine, lead.Source, answer, 0)
 	if err != nil {
 		return "", false, err
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		text, ok := texts[id]
-		if !ok {
-			return "", false, errAnswerGone
-		}
-		parts = append(parts, text)
+	if !ok {
+		return "", false, errAnswerGone
 	}
-	text := strings.TrimSpace(strings.Join(parts, "\n\n"))
+	text = strings.TrimSpace(text)
 	if len(text) > maxAnswerBytes {
 		return "", false, errAnswerLarge
 	}
@@ -257,27 +252,28 @@ func roleName(role string) string {
 	return "审阅方"
 }
 
-// markerSeen reports a message already recorded by its side: a restart
-// between the write and the save must not send it twice.
-func (h *debateHub) markerSeen(d debate.Debate, o debate.Out) bool {
-	snap, err := h.snap(d.Side(o.To))
-	return err == nil && snap.Ready && turnOf(snap.Lead, d.Marker(o.Seq)) >= 0
-}
-
 // deliver writes o into its side. sent means the CLI (or its queue) holds the
 // message now; hold says why it waits otherwise.
 func (h *debateHub) deliver(d debate.Debate, o debate.Out) (sent bool, hold string, err error) {
 	side := d.Side(o.To)
+	snap, err := h.snap(side)
+	if err != nil {
+		return false, "", err
+	}
+	if side.BindPending && (o.Kind != debate.OutReview || side.Role != debate.RoleReviewer) {
+		return false, "", errDebateGone
+	}
 	if h.hasDraft(side.Terminal) {
 		return false, roleName(o.To) + "的页面输入框里有草稿；发出或清空后再送达", nil
 	}
-	if h.markerSeen(d, o) {
+	// A restart between the write and the save must not send it twice.
+	if snap.Ready && turnOf(snap.Lead, d.Marker(o.Seq)) >= 0 {
 		return true, "", nil
 	}
 	if side.Run != "" {
 		return h.deliverRun(d, side, o)
 	}
-	return h.deliverTerminal(side, o)
+	return h.deliverTerminal(side, o, snap)
 }
 
 func (h *debateHub) deliverRun(d debate.Debate, side debate.Side, o debate.Out) (bool, string, error) {
@@ -319,7 +315,8 @@ func (h *debateHub) queueHold(t target, id string) string {
 		if err := h.checkQueueIdentity(t.run, id); err != nil {
 			return "参与者已切换会话，对抗审阅不再投递"
 		}
-		if out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped ||
+		closingAllowed := out.Kind == debate.OutClosing && d.Status == debate.StatusStopped && d.Stop != nil && (d.Stop.Reason == debate.StopConclusion || d.Stop.Reason == debate.StopQuiet)
+		if (out.Kind == debate.OutVerdict && d.Status == debate.StatusStopped) || closingAllowed ||
 			d.Status == debate.StatusRunning && out.Kind != debate.OutBrief && out.Kind != debate.OutVerdict ||
 			out.Kind == debate.OutBrief && d.Status == debate.StatusBriefing {
 			if h.hasDraft(t.info.ID) {
@@ -397,6 +394,26 @@ func (h *debateHub) checkQueueIdentity(run, id string) error {
 	return err
 }
 
+// inactiveQueueIdentity checks a queued debate item whose debate is no longer
+// active (StatusStopped, StatusInterrupted, or missing). Active debates remain
+// owned by debateHub's DebateGrace/sideGone path; inactive debates are never
+// stepped again, so items whose target session changed must be discarded by
+// the queue loop instead of wedging queue.json.
+func (h *debateHub) inactiveQueueIdentity(run, id string) error {
+	parts := strings.Split(id, "-")
+	if len(parts) != 3 || parts[0] != "debate" {
+		return errWakeOrigin
+	}
+	d, ok := h.store.Get(parts[1])
+	if !ok {
+		return errWakeOrigin
+	}
+	if d.Active() {
+		return nil
+	}
+	return h.checkQueueIdentity(run, id)
+}
+
 // Once pause replies, a queue write that selected before pause has finished;
 // every following selection observes the persisted paused state.
 func (h *debateHub) quiesceQueues(d debate.Debate) {
@@ -417,12 +434,8 @@ func (h *debateHub) quiesceQueues(d debate.Debate) {
 // deliverTerminal writes into a hand-started CLI. It never has a queue, so
 // the engine itself waits until the CLI is idle and nothing of the user's is
 // in its input box, then uses the guarded write every quick command uses.
-func (h *debateHub) deliverTerminal(side debate.Side, o debate.Out) (bool, string, error) {
+func (h *debateHub) deliverTerminal(side debate.Side, o debate.Out, snap debateSnap) (bool, string, error) {
 	s := h.s
-	snap, err := h.snap(side)
-	if err != nil {
-		return false, "", err
-	}
 	who := roleName(side.Role)
 	switch {
 	case !snap.Ready:
@@ -436,11 +449,11 @@ func (h *debateHub) deliverTerminal(side debate.Side, o debate.Out) (bool, strin
 	}
 	// The user's own words in the input box are never sent together with a
 	// message (CMP-Q): hold until they are sent or cleared.
-	if screen, err := resumeScreen(s, snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
+	if screen, err := s.screen(snap.Info.ID); err == nil && providers.ComposerDraft(snap.Engine, screen.Lines, screen.CursorX, screen.CursorY) {
 		return false, who + "的输入框里有你还没发出的内容；发出或清空后再送达", nil
 	}
 	data, user := string(bracketedPaste(o.Text)), false
-	err = s.writeTerminalInput(snap.Info.ID, terminalInput{Data: &data, User: &user, Submit: true, Guard: true, automatic: true, origin: side.Origin})
+	err := s.writeTerminalInput(snap.Info.ID, terminalInput{Data: &data, User: &user, Submit: true, Guard: true, automatic: true, origin: side.Origin})
 	var refused refusal
 	var held errHeld
 	switch {

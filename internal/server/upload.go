@@ -208,10 +208,11 @@ func uploadRoot() (string, error) {
 
 // uploadSink writes the files of one request and can undo all of them.
 type uploadSink struct {
-	root    string
-	dateDir string
-	made    []string // random directories created by this request
-	maxFile int64
+	root     string
+	dateDir  string
+	made     []string // random directories created by this request
+	releases []func()
+	maxFile  int64
 }
 
 type uploaded struct {
@@ -291,7 +292,7 @@ func (k *uploadSink) put(rawName, declared string, body io.Reader) (uploaded, er
 	if err != nil {
 		return uploaded{}, err
 	}
-	defer release() // an in-flight directory is never trimmed by another request
+	k.releases = append(k.releases, release) // keep every dir protected until the request finishes
 	k.made = append(k.made, dir)
 	path := filepath.Join(dir, name)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -351,6 +352,14 @@ func (k *uploadSink) put(rawName, declared string, body io.Reader) (uploaded, er
 		return uploaded{}, &uploadError{http.StatusInternalServerError, "上传完成但无法标记完成，请重试"}
 	}
 	return uploaded{Path: path, Name: name, Size: n}, nil
+}
+
+// release unregisters every directory created by this request from liveUploadDirs.
+func (k *uploadSink) release() {
+	for _, fn := range k.releases {
+		fn()
+	}
+	k.releases = nil
 }
 
 // undo removes everything this request wrote and returns what it could not remove.
@@ -421,6 +430,7 @@ func (s *Server) uploadMultipart(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	defer k.release()
 	out := []uploaded{}
 	k.maxFile = limit
 	for {
@@ -486,6 +496,7 @@ func (s *Server) pasteImage(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	defer k.release()
 	f, err := k.put("paste-"+now.Format("20060102-150405")+imageTypes[kind], kind, br)
 	if err != nil {
 		var tooBig *http.MaxBytesError

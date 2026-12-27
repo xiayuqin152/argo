@@ -251,12 +251,12 @@ try {
     await shot('07-project-errors-1440');
     await click(byText('footer .btn', '取消'));
     await click(q('#sidebar .project-row .project-add')); await until(`!!${q('#nw-name')}`, '新建工作区对话框');
-    await click(q('#nw-name')); await type('默认'); await click(byText('footer .btn.primary', '创建'));
+    await click(q('#nw-name')); await type('default'); await click(byText('footer .btn.primary', '创建'));
     await until(`document.querySelector('[role=dialog] .error-text')?.innerText.includes('已有同名工作区')`, '重名工作区被拒绝');
     await shot('07-duplicate-workspace-1440');
     await click(byText('footer .btn', '取消'));
     const list = await ctx.api('GET', '/api/workspaces');
-    ok(list.filter((w) => w.name === '默认').length === 1, '没有产生第二个「默认」工作区');
+    ok(list.filter((w) => w.name === 'default').length === 1, '没有产生第二个「default」工作区');
     await resize(900, 700); await sleep(200); await shot('07-duplicate-workspace-900');
   });
 

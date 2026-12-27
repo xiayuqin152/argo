@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,5 +153,50 @@ func TestDigestUsagePerAgentAndOther(t *testing.T) {
 	}
 	if o := r.Usage.Other; o == nil || o.Output != 5 || len(o.Dirs) != 1 || o.Dirs[0].Name != "~/scratch" {
 		t.Fatalf("other = %+v", o)
+	}
+}
+
+func TestValidDigestBranchDisambiguatesBranchesOverSameNamedTags(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@invalid",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@invalid",
+			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	gitRun("init", "-q", "-b", "main")
+	gitRun("commit", "-q", "--allow-empty", "-m", "init")
+	head := gitRun("rev-parse", "refs/heads/main")
+	gitRun("update-ref", "refs/remotes/origin/main", head)
+	blob := gitRun("hash-object", "-w", "--stdin")
+	// Shadow local and remote branches with non-commit blob tags.
+	gitRun("tag", "main", blob)
+	gitRun("tag", "origin/main", blob)
+	gitRun("tag", "blob-only", blob)
+	gitRun("tag", "v1.0", head)
+
+	// ValidBranch runs against the git common dir (<repo>/.git).
+	common := filepath.Join(dir, ".git")
+	for _, okRef := range []string{"main", "origin/main", "v1.0", "refs/tags/v1.0", "HEAD", head, "v1.0~0", "HEAD~0"} {
+		if err := validDigestBranch(common, okRef); err != nil {
+			t.Fatalf("validDigestBranch(%q) = %v, want nil", okRef, err)
+		}
+	}
+	for _, badRef := range []string{"blob-only", "refs/tags/main", "gone"} {
+		if err := validDigestBranch(common, badRef); err == nil || !strings.Contains(err.Error(), "仓库里没有分支 "+badRef) {
+			t.Fatalf("validDigestBranch(%q) = %v, want missing-branch error", badRef, err)
+		}
 	}
 }

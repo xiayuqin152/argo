@@ -252,9 +252,10 @@ async function launchHeadful() {
   }
   return { xvfb, proc, debug, browser, openPage };
 }
-async function samePTY(page, id) {
+async function samePTY(page, id, target) {
   const [s, p] = await Promise.all([paneState(page, id), readPty(id)]);
-  return !!s && s.cols === p.cols && s.rows === p.rows;
+  return !!s && s.cols === p.cols && s.rows === p.rows
+    && (!target || (target.cols === p.cols && target.rows === p.rows));
 }
 // The workspace editor and side panels restore asynchronously; the terminal
 // host must be at its final width before geometry ownership is asserted.
@@ -265,7 +266,7 @@ async function settleGrid(page, id) {
     if (s?.proposed) {
       if (prev && prev.cols === s.proposed.cols && prev.rows === s.proposed.rows) {
         await page.evaluate('__loom.term.refitAll()');
-        await until(() => samePTY(page, id), 'settled pane fits its PTY');
+        await until(() => samePTY(page, id, s.proposed), 'settled pane fits its measured grid');
         return s.proposed;
       }
       prev = s.proposed;
@@ -357,7 +358,7 @@ try {
 
   // ---- 3. The focused view owns the size; focus swaps it back ----
   await B.page.evaluate('window.__geomFocus=true; window.dispatchEvent(new Event("focus"))');
-  await until(async () => (await readPty(agent.id)).cols === bAt800.proposed.cols, 'focused second view claims its grid');
+  await until(() => samePTY(B.page, agent.id, bAt800.proposed), 'focused second view claims its grid');
   const ownerB = await paneState(B.page, agent.id);
   ok(ownerB.cols === ownerB.proposed.cols, `focused view claimed its own grid (${ownerB.cols})`);
   await until(async () => (await paneState(A.page, agent.id)).cols === ownerB.cols, 'first view adopts the new owner grid');
@@ -365,7 +366,7 @@ try {
   await setFocus(B.page, false);
   await setFocus(A.page, true, { dispatch: true });
   ok(!!await until(async () => (await readPty(agent.id)).cols === ownerA.cols && (await paneState(A.page, agent.id)).cols === ownerA.cols, 'focus back re-claims the first view grid'), 'focus back re-claims the first view grid');
-  ok((await paneState(B.page, agent.id)).cols === ownerA.cols, 'second view adopts the reclaimed owner grid');
+  ok(await until(() => samePTY(B.page, agent.id, ownerA), 'second view reflow'), 'second view adopts the reclaimed owner grid');
 
   // ---- 4. Typing in an already-focused view re-claims without a focus event,
   //         and the resize must reach the PTY before the key bytes ----
@@ -380,7 +381,7 @@ try {
     `the key arrived after the resize: fixture saw ${typed[inputsBefore].cols} columns, expected ${ownerA.cols}`);
   ok(typed[inputsBefore].data.includes('78'), 'fixture received the typed key bytes');
   ok(!!await until(async () => (await readPty(agent.id)).cols === ownerA.cols, 'typing in the focused view restores its grid'), 'typing in the focused view restores its grid');
-  ok((await paneState(B.page, agent.id)).cols === ownerA.cols, 'typing re-claim moved the other view to the owner grid');
+  ok(await until(() => samePTY(B.page, agent.id, ownerA), 'other view reflow after typing'), 'typing re-claim moved the other view to the owner grid');
 
   // ---- 5. Reconnect of a passive view must not claim ----
   await setFocus(A.page, false);
@@ -423,6 +424,8 @@ try {
     ok(realAState.focus === true && realAState.vis === 'visible', 'real focus: front page is genuinely focused and visible');
     ok((await readPty(agent.id)).cols === realAGrid.cols, `real focus: front page claimed its grid (${realAGrid.cols})`);
 
+    const claim = `(()=>{const p=${paneRef(agent.id)};return { group:new URL(p.sock.ws.url).searchParams.get('focusGroup'),seq:p.viewClaim?.seq }})()`;
+    const claimA = await realA.evaluate(claim);
     const realB = await headful.openPage({ width: 900, height: 800, background: true });
     await ensurePaneContext(realB, agent.id, 'real focus second');
     await realB.send('Page.bringToFront');
@@ -433,6 +436,15 @@ try {
     ok(realBGrid.cols < realAGrid.cols, `real focus: second page is narrower (${realBGrid.cols} < ${realAGrid.cols})`);
     ok(!!await until(async () => (await readPty(agent.id)).cols === realBGrid.cols, 'real focus: newly focused page claims its grid'), 'real focus: newly focused page claims its grid');
 
+    const claimB = await realB.evaluate(claim);
+    ok(claimA.group && claimA.group === claimB.group && claimA.seq < claimB.seq, 'real focus: windows order claims across one origin');
+    // Deliver A's pre-switch resize late. The next byte on A's stream is a
+    // barrier: the private TUI must receive it on B's grid.
+    const late = { type: 'resize', cols: realAGrid.cols, rows: realAGrid.rows, focusSeq: claimA.seq };
+    const start = tuiInputs().length;
+    await realA.evaluate(`(()=>{const s=${paneRef(agent.id)}.sock;s.sendJSON(${JSON.stringify(late)});s.sendInput(new TextEncoder().encode('z'))})()`);
+    const received = await until(() => tuiInputs().slice(start).find(e => e.data.includes('7a')), 'late resize barrier');
+    ok(received.cols === realBGrid.cols && received.rows === realBGrid.rows, 'real focus: a delayed resize from the hidden tab cannot steal the PTY');
     await realA.send('Page.bringToFront');
     ok(!!await until(async () => (await readPty(agent.id)).cols === realAGrid.cols, 'real focus: returning focus re-claims the first page grid'), 'real focus: returning focus re-claims the first page grid');
     const backA = await paneState(realA, agent.id);

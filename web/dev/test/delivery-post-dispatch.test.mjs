@@ -140,7 +140,9 @@ test('composer answers retain a valid receipt and refuse a changed owner before 
   assert.equal(p.calls.filter(x=>x.method==='POST').length,1);assert.equal(p.nodes.lastRetry.hidden,true);
   const stale=composerPage(ev);stale.pane.agent.run='other-run';await stale.answer();
   assert.equal(stale.calls.filter(x=>x.method==='POST').length,0);
-  assert.equal(stale.state.lastView.kind,'failed');assert.equal(stale.nodes.lastRetry.hidden,false);
+  assert.equal(stale.state.lastView.kind,'failed');assert.equal(stale.nodes.lastRetry.hidden,true);
+  await stale.retry();
+  assert.equal(stale.calls.filter(x=>x.method==='POST').length,0, 'an interrupted answer cannot be retried as a fresh prompt');
   assert.equal(stale.ta.value,'synthetic receipt/cancellation question');
   assert.equal(stale.state.lastView.run,ev.after.run);assert.equal(stale.state.lastView.questionID,'private-question');
 });

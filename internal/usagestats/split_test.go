@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"loom/internal/agent/providers"
 )
 
 // TestSplitMessageCountsEachCounterMaximum covers US-01: the kiro gateway
@@ -61,7 +63,7 @@ func TestSplitMessageCountsEachCounterMaximum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := svc2.loadCache(svc2.loc, svc2.tz)[main]; st == nil || st.Offset <= headBytes || st.Claude == nil || st.Claude.Key != "k2" {
+	if st := svc2.loadCache(svc2.loc, svc2.tz)[main]; st == nil || st.Offset <= headBytes || st.Claude == nil || st.Claude.Hash != (providers.NativeUsage{Key: "k2"}).KeyHash() {
 		t.Fatalf("stored state: %+v", st)
 	}
 	appendFile(t, main, claudeRecord("k2", "2026-11-02T11:00:03+08:00", "/work/proj-a", model, 5, 40, 600, 0))
@@ -86,7 +88,6 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		codexMeta("2026-11-02T10:00:00+08:00", "/work/proj-b", "gpt-5-codex")+
 			codexTokens("2026-11-02T10:00:00+08:00", 1000, 200, 100))
 	state := filepath.Join(t.TempDir(), "state", "usage-stats.json")
-	// Version 2 cut days in the host zone and stored no zone.
 	opts := Options{
 		StateFile: state, Location: time.Local, Now: fixedNow,
 		Homes: []Home{{Path: claude, Engine: "claude", Label: "Claude Code"}, {Path: codex, Engine: "codex", Label: "Codex"}},
@@ -100,12 +101,13 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Rewrite the index as the previous version would have left it: the Claude
-	// message at its first line, and a Codex bucket marked with a value no
-	// reread could produce. Both sentinels must be replaced.
+	// Version 6 skipped oversized Claude rows and had cumulative-only Codex
+	// cursors. Leave paths, timestamps and time zone intact so only the
+	// schema upgrade triggers a rebuild of both completed files.
 	c := readCacheFile(t, state)
 	day := dayNumber(fixedNow(), time.Local)
-	c.Version, c.TZ = cacheVersion-1, ""
+	c.Version = 6
+	c.Files[xf].Codex = &providers.CodexTotal{CodexCall: providers.CodexCall{Total: 1100}}
 	c.Files[cf].Claude = nil
 	c.Files[cf].Buckets = []aggregate{{Day: day, Model: "kiro/claude-opus-5-5", CWD: "/work/proj-a", Input: 10, CacheRead: 1000, Requests: 1}}
 	c.Files[xf].Buckets = []aggregate{{Day: day, Model: "gpt-5-codex", CWD: "/work/proj-b", Input: 777777, Requests: 1}}
@@ -134,7 +136,7 @@ func TestOldCacheRebuildsAllFiles(t *testing.T) {
 		t.Fatalf("codex was not rebuilt: %+v", got)
 	}
 	after := readCacheFile(t, state)
-	if after.Version != cacheVersion || after.Files[cf].Claude == nil || after.Files[cf].Claude.Key != "k1" {
+	if after.Version != cacheVersion || after.Files[cf].Claude == nil || after.Files[cf].Claude.Hash != (providers.NativeUsage{Key: "k1"}).KeyHash() {
 		t.Fatalf("upgraded index: version %d claude %+v", after.Version, after.Files[cf].Claude)
 	}
 }
@@ -312,4 +314,59 @@ func TestRangeWithinRoots(t *testing.T) {
 			t.Errorf("%s: input %d, want %d", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestClaudeInterleavedSplitAcrossScans(t *testing.T) {
+	home := t.TempDir()
+	main := filepath.Join(home, "projects", "-w", sid+".jsonl")
+	const first = "2026-11-01T23:59:59+08:00"
+	const later = "2026-11-02T00:00:01+08:00"
+	pad := line(map[string]string{"type": "user", "text": strings.Repeat("x", headBytes)})
+	a := claudeRecord("a", first, "/work/proj-a", "A", 3, 0, 5, 1)
+	b := claudeRecord("b", later, "/work/proj-b", "B", 4, 2, 6, 3)
+	writeFile(t, main, pad+a+b)
+	s := newTestService(t, home, t.TempDir(), "")
+	scan(t, s)
+	if u, err := s.SessionUsage("claude", home, "", sid); err != nil || u.Output != 2 || u.Requests != 2 {
+		t.Fatalf("initial session = %+v, %v", u, err)
+	}
+	check := func(s *Service, output int64) {
+		t.Helper()
+		scan(t, s)
+		sum := s.Summary(2)
+		yesterday := Bucket{Input: 3, Output: output, CacheRead: 5, CacheWrite: 2, Requests: 1, Total: 10 + output}
+		today := Bucket{Input: 4, Output: 2, CacheRead: 6, CacheWrite: 3, Requests: 1, Total: 15}
+		if sum.Daily[0].Bucket != yesterday || sum.Today != today || len(sum.Warnings) != 0 {
+			t.Fatalf("split attribution = %+v, warnings %v", sum.Daily, sum.Warnings)
+		}
+		st := s.files[main]
+		if len(st.IDs) != 2 || len(st.Buckets) != 2 || st.Buckets[0].Model != "A" || st.Buckets[0].CWD != "/work/proj-a" {
+			t.Fatalf("split moved buckets or duplicated an ID: %+v", st)
+		}
+		if u, err := s.SessionUsage("claude", home, "", sid); err != nil || u.Bucket != sum.Totals {
+			t.Fatalf("session = %+v, %v, history = %+v", u, err, sum.Totals)
+		}
+	}
+	// The scanner resumed b. Both new lines of a belong to its original bucket.
+	tail := claudeRecord("a", later, "/work/proj-b", "B", 1, 7, 3, 2)
+	appendFile(t, main, tail+a+b)
+	info, err := os.Stat(main)
+	if err != nil || classify(main, s.files[main], info, time.Time{}) != actionAppend {
+		t.Fatal("fixture must exercise an append")
+	}
+	check(s, 7)
+	s.Close()
+	if st := readCacheFile(t, s.statePath).Files[main]; st == nil || st.Offset != info.Size() {
+		t.Fatalf("split cursor not persisted: %+v", st)
+	}
+	// Recover b from disk and supplement a again. Replays do not add requests.
+	restarted, err := New(s.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	appendFile(t, main, tail+claudeRecord("a", later, "/work/proj-b", "B", 0, 9, 0, 0))
+	check(restarted, 9)
+	appendFile(t, main, tail)
+	check(restarted, 9)
 }

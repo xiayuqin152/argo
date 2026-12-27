@@ -1,18 +1,5 @@
-// Review & comments, web side (docs/api.md v1.9, v1.11, v1.12): the message
-// and data contracts this page uses, in one place (see web/docs/review.md).
-// Pure module, no DOM: runs under `node --test` too.
-//
-// page → loomd (the "bridge" feed of the window socket /api/events; the message is the frame's data):
-//   {type:"review", context, repo?, mode, base?, head?, run?, mr?}
-//   {type:"pickedAgent", requestId, target}            reply to pickAgent
-//   {id, result} | {id, error}                         reply to sendNote carrying an id
-//   {type:"agentTextResult", requestId, ok, error?}  agentText 的投递回执
-// loomd → page (same socket):
-//   {type:"pickAgent", requestId, context?}
-//   {type:"agentText", requestId, context?, target, text}
-//   {type:"sendNote", id?, context?, target, text}
+// Native comparisons, references and Agent review targets.
 import { whenText } from './time-text.js';
-import { bracketed } from './linkage.js';
 import { redactText } from './redact.js';
 
 export const REVIEW_MODES = ['worktree', 'branch', 'refs', 'agent', 'mr'];
@@ -30,7 +17,7 @@ let mrParser = null;
 export function setMrParser(fn) { mrParser = typeof fn === 'function' ? fn : null; }
 export const mrSupported = () => !!mrParser;
 
-// Build a validated bridge `review` message. Throws Error(中文) on bad input.
+// Normalize review options before changing the workspace or opening a comparison.
 export function reviewMessage({ context, repo, mode, base, head, run, mr, filter, note }) {
   if (typeof context !== 'string' || !context) throw new Error('缺少上下文');
   if (!REVIEW_MODES.includes(mode)) throw new Error('未知的审阅方式');
@@ -100,28 +87,6 @@ export function sentLine(sum) {
   };
 }
 
-// ---------- unresolved counts ----------
-const nonNeg = (n) => (Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
-// One count record (GET list item or pushed {type:"notes"} event) → {repo, open, unread} | null
-export function parseCount(x) {
-  if (!x || typeof x !== 'object' || typeof x.repo !== 'string' || !x.repo) return null;
-  return { repo: x.repo, open: nonNeg(x.open), unread: nonNeg(x.unread) };
-}
-// Counts of a sidebar item ({roots}) from Map(repo -> {open, unread}).
-export function countsFor(map, roots) {
-  let open = 0, unread = 0;
-  for (const r of roots || []) { const c = map.get(r); if (c) { open += c.open; unread += c.unread; } }
-  return { open, unread };
-}
-export function countLabel({ open, unread }) {
-  return [open ? `${open} 条未解决评论` : '', unread ? '有新回答' : ''].filter(Boolean).join('，');
-}
-
-// ---------- 问 Agent ----------
-// The pickAgent dialog's choice → the bridge `target`.
-//   {kind:"recent", terminal} | {kind:"agent", run} | {kind:"new", cli} | null (cancelled)
-// choice.name (who the user saw) travels along so the extension can say
-// whom it sent to and loomd can name the thread's target (RV-04).
 export function pickedTarget(choice) {
   if (!choice) return null;
   const named = (t) => (typeof choice.name === 'string' && choice.name ? { ...t, name: choice.name.slice(0, 200) } : t);
@@ -133,26 +98,10 @@ export function pickedTarget(choice) {
   if (choice.kind === 'new' && typeof choice.cli === 'string' && choice.cli) return named({ newTask: { cli: choice.cli } });
   return null;
 }
-// RV-04: a follow-up in a thread goes to the thread's previous target when
-// it is still there: the same live Agent run (its terminal may have
-// changed), or the same CLI for a read-only answer. A terminal alone is not
-// enough (BG1-24): after its Agent ended it may run another one, so the user
-// confirms. null: the user picks again. agents: Map run → {terminal};
-// live(id) tells a live Agent terminal.
-export function followAnswer(prev, { agents, live }) {
-  if (!prev || typeof prev !== 'object') return null;
-  const name = typeof prev.name === 'string' && prev.name ? { name: prev.name.slice(0, 200) } : {};
-  if (typeof prev.run === 'string' && prev.run) {
-    const a = agents.get(prev.run);
-    if (a?.terminal && live(a.terminal)) return { run: prev.run, ...name };
-  }
-  if (!prev.run && !prev.terminal && typeof prev.cli === 'string' && prev.cli) return { newTask: { cli: prev.cli }, ...name };
-  return null;
-}
 // WF-07: the live Agents working in the comment's repository (cwd at or under
 // it), most recently active first: working or waiting ones before the rest,
 // then by when their state last changed. cwdOf/alive/since read the page's
-// state; repo is the git top level the extension sent.
+// state; repo is the repository root.
 //
 // RP-N: an Agent belongs to the innermost repository around its cwd, so one
 // working in a repository nested in repo (gitRoots: the workspace's git
@@ -182,10 +131,8 @@ export function baseHint(list, fallback = '默认 origin/HEAD 指向的分支') 
   if (labels.length === 1) return { placeholder: `默认：${labels[0]}`, label: labels[0] };
   return { placeholder: '默认：每个仓库各自的基准（悬停查看）', label: '各仓库的默认基准', title: known.map((x) => `${x.name}：${x.info.label}`).join('\n') };
 }
-export const requestIdOk = (id) => typeof id === 'string' && id.length > 0 && id.length <= 128;
-
 export const NOTE_MAX = 64 << 10;
-// Note text coming from the bridge is typed into a terminal: keep \n and \t,
+// For text typed into a terminal, keep \n and \t,
 // fold CR/CRLF to \n, drop every other control character (so ESC[201~ cannot
 // end the bracketed paste early and nothing is "typed" as a key), mask
 // credentials, then cap the size.
@@ -195,12 +142,6 @@ export function cleanNote(text) {
   s = redactText(s);
   if (s.length > NOTE_MAX) s = s.slice(0, NOTE_MAX);
   return s;
-}
-// v1.10: Agent terminals always get a bracketed paste; plain shells only when they turned on 2004.
-export function notePayload(text, { agent, bracketedMode }) {
-  const s = cleanNote(text);
-  if (!s) return '';
-  return agent || bracketedMode ? bracketed(s) : s;
 }
 // Resolve a sendNote target against what the page knows.
 //   terms: Map(id -> {agent?}); agents: Map(run -> {terminal})
@@ -226,10 +167,4 @@ export function resolveNoteTarget(target, { terms, agents }) {
 export function handoffAgents(list, repo, deps) {
   const own = repoAgents(list, repo, deps);
   return { own, others: own.length ? [] : list.filter((a) => deps.alive(a)) };
-}
-// The handoff dialog's answer → the bridge target: {run} | {skip:true} | null (cancelled).
-export function handoffTarget(choice) {
-  if (choice === 'skip') return { skip: true };
-  if (choice && typeof choice.run === 'string' && choice.run) return { run: choice.run };
-  return choice && typeof choice.terminal === 'string' && choice.terminal ? { terminal: choice.terminal } : null;
 }

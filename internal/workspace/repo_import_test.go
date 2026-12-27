@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -262,39 +261,29 @@ func TestScanRepositories(t *testing.T) {
 			t.Fatalf("default count: %+v %v", result, err)
 		}
 	})
-	t.Run("time limits skip blocked directory metadata", func(t *testing.T) {
+	t.Run("time limits bound waits for directory reads", func(t *testing.T) {
 		base := t.TempDir()
-		bad := filepath.Join(base, "blocked")
-		os.MkdirAll(filepath.Join(bad, ".git"), 0700)
-		fifo := filepath.Join(bad, ".git", "HEAD")
-		if err := syscall.Mkfifo(fifo, 0600); err != nil {
-			t.Fatal(err)
+		for range cap(repoScanSlots) {
+			repoScanSlots <- struct{}{}
 		}
-		release := func() {
-			fd, err := syscall.Open(fifo, syscall.O_RDWR|syscall.O_NONBLOCK, 0600)
-			if err != nil {
-				t.Fatal(err)
+		defer func() {
+			for range cap(repoScanSlots) {
+				<-repoScanSlots
 			}
-			defer syscall.Close(fd)
-			syscall.Write(fd, []byte("ref: refs/heads/main\n"))
-			// The timed-out worker may be in ReadAll until EOF.
-		}
+		}()
 		start := time.Now()
-		_, err := readRepoDirectory(context.Background(), bad, 20*time.Millisecond)
+		_, err := readRepoDirectory(context.Background(), base, 20*time.Millisecond)
 		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
 			t.Fatalf("directory timeout: %v", err)
 		}
-		release()
 		result, err := ScanRepositories(context.Background(), RepoScanOptions{Path: base, DirTimeoutMS: 20}, nil)
 		if err != nil || len(result.Warnings) != 1 {
 			t.Fatalf("skip hung directory: %+v %v", result, err)
 		}
-		release()
-		result, err = ScanRepositories(context.Background(), RepoScanOptions{Path: bad, TimeoutMS: 10}, nil)
+		result, err = ScanRepositories(context.Background(), RepoScanOptions{Path: base, TimeoutMS: 10}, nil)
 		if err != nil || result.Stopped != "timeout" {
 			t.Fatalf("overall timeout: %+v %v", result, err)
 		}
-		release()
 	})
 	t.Run("bounds reject invalid requests", func(t *testing.T) {
 		for _, opts := range []RepoScanOptions{{Path: "relative"}, {Path: "/repo/.git"}, {Path: "/repo/node_modules/child"}, {Path: "/", Depth: 11}, {Path: "/", Limit: 1001}, {Path: "/", TimeoutMS: 30001}, {Path: "/", DirTimeoutMS: 1001}} {

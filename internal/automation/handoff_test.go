@@ -288,15 +288,24 @@ func TestCommandObservationErrorsFromTheSourceAreQuiet(t *testing.T) {
 		}
 	}
 	src.ch <- ev
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if st, _ := f.s.SetHandoff("shell", 6, true); st.Forwarded == "error" {
-			if len(f.s.Status().Notices) != 0 {
-				t.Fatalf("noticed: %+v", f.s.Status().Notices)
-			}
-			return
-		} else {
-			f.s.SetHandoff("shell", 6, false)
+	dk := droppedKey("shell", 6)
+	dropped := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		f.s.mu.Lock()
+		_, dropped = f.s.dropped.evs[dk]
+		f.s.mu.Unlock()
+		if dropped {
+			break
 		}
 	}
-	t.Fatalf("the source's error never reached the handoff (notices %+v)", f.s.Status().Notices)
+	if !dropped {
+		t.Fatalf("the source's error never reached dropped failures (notices %+v)", f.s.Status().Notices)
+	}
+	st, err := f.s.SetHandoff("shell", 6, true)
+	if err != nil || st.Forwarded != "error" {
+		t.Fatalf("late handoff: %+v %v (notices %+v)", st, err, f.s.Status().Notices)
+	}
+	if len(f.s.Status().Notices) != 0 {
+		t.Fatalf("noticed: %+v", f.s.Status().Notices)
+	}
 }

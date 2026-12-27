@@ -1123,11 +1123,13 @@
       "$.files.*.root",
       "$.files.*.size",
       "$.files.*.summary",
+      "$.files.*.tail",
       "$.files.*.updated",
       "$.version"
     ],
     "discardSafe": {
-      "$.files.*.first_reply": "可由原生会话记录重建；旧版写回丢弃后，下一次普通索引扫描会重新生成。"
+      "$.files.*.first_reply": "可由原生会话记录重建；旧版写回丢弃后，下一次普通索引扫描会重新生成。",
+      "$.files.*.tail": "旧版丢弃末尾摘要后，记录增长时会从头扫描并重建摘要。"
     }
   },
   "skills-history": {

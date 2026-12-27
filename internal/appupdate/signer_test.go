@@ -1,7 +1,6 @@
 package appupdate
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +11,7 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"os"
 	"strings"
@@ -215,44 +215,28 @@ func signedZip(t *testing.T, build string, exe []byte) string {
 	return writeRawZip(t, t.TempDir(), "Argo-macos-arm64.zip", entries)
 }
 
-// The CLI is the LD: it replaces a package from another signer whatever its
-// build. A Mac's upload never replaces another signer's package, newer or
-// not, and says so; same signer keeps the build rule.
+// A signer has its own build sequence. Within the sequence, only a newer
+// build can replace the current one without --force.
 func TestPublishSignerRules(t *testing.T) {
 	ld, colleague := testCert(t, "LD"), testCert(t, "colleague")
 	ldExe, colleagueExe := signedMachO(cms(t, ld)), signedMachO(cms(t, colleague))
-	upload := func(t *testing.T, build string, exe []byte) (Manifest, error) {
-		b, _ := os.ReadFile(signedZip(t, build, exe))
-		return PublishUpload(bytes.NewReader(b), "arm64")
-	}
 	stateDir(t)
-	m, err := Publish(signedZip(t, "120", ldExe), "", "", "", false)
-	if err != nil || m.Signer != digest(ld) {
-		t.Fatalf("LD publish: %+v %v", m, err)
-	}
-	if _, err := upload(t, "125", colleagueExe); err == nil || !strings.Contains(err.Error(), "签名不同") ||
-		!strings.Contains(err.Error(), digest(ld)[:12]) || !strings.Contains(err.Error(), digest(colleague)[:12]) {
-		t.Fatalf("other signer's upload: %v", err)
-	}
-	if got, _ := Latest("arm64"); got != m {
-		t.Fatalf("refused upload replaced the release: %+v", got)
-	}
-	if got, err := upload(t, "121", ldExe); err != nil || got.Build != "121" {
-		t.Fatalf("same signer, newer: %+v %v", got, err)
-	}
-	if _, err := upload(t, "121", ldExe); err == nil || !strings.Contains(err.Error(), "不大于") {
-		t.Fatalf("same signer, same build: %v", err)
-	}
-
-	// A colleague's package got there first (no package before it).
-	stateDir(t)
-	if _, err := upload(t, "125", colleagueExe); err != nil {
-		t.Fatal(err)
+	if got, err := Publish(signedZip(t, "125", colleagueExe), "", "", "", false); err != nil || got.Signer != digest(colleague) {
+		t.Fatalf("first signer: %+v %v", got, err)
 	}
 	if got, err := Publish(signedZip(t, "120", ldExe), "", "", "", false); err != nil || got.Build != "120" || got.Signer != digest(ld) {
-		t.Fatalf("LD blocked by another signer's higher build: %+v %v", got, err)
+		t.Fatalf("second signer's lower build: %+v %v", got, err)
 	}
-	if _, err := Publish(signedZip(t, "119", ldExe), "", "", "", false); err == nil || !strings.Contains(err.Error(), "不大于") {
-		t.Fatalf("same signer lower build without --force: %v", err)
+	m, err := Publish(signedZip(t, "121", ldExe), "", "", "", false)
+	if err != nil || m.Build != "121" || m.Signer != digest(ld) {
+		t.Fatalf("same signer, newer build: %+v %v", m, err)
+	}
+	for _, build := range []string{"120", "121"} {
+		if _, err := Publish(signedZip(t, build, ldExe), "", "", "", false); !errors.Is(err, ErrNotNewer) {
+			t.Fatalf("same signer, build %s: %v", build, err)
+		}
+	}
+	if got, err := Latest("arm64"); err != nil || got != m {
+		t.Fatalf("latest after refused publishes: %+v %v", got, err)
 	}
 }

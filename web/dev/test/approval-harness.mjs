@@ -54,7 +54,7 @@ export function approvalHarness(initial = []) {
   const page = pageEvents([{ file: 'agent-approvals.js', names: ['approvalSnapshotVersion', 'agentApprovalCard'] }], { globals: {
     h, apiFor, clientFor: (ref) => typeof ref === 'string' ? { hostID: ref } : ref, activeClient: () => active, activeHostID: () => active.hostID,
     toast(body, kind, options) {
-      const card = h('div.toast', {}, body); card.body = body; card.options = options; toasts.push(card); return card;
+      const card = h('div.toast', {}, body); card.body = body; card.options = options; card._restart = ms => { card.timeout = ms; }; toasts.push(card); return card;
     },
     toastError(prefix, error) { errors.push(prefix + error.message); },
   } });

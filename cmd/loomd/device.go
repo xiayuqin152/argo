@@ -26,6 +26,10 @@ func DeviceMain(args []string) error {
 	if args[0] != "bridge" || len(args) < 2 {
 		return macUsageErr("用法：argo device bridge list|enable|disable")
 	}
+	if args[1] == "-h" || args[1] == "--help" || args[1] == "help" {
+		fmt.Println("argo device bridge list [--json] | enable <adb|hdc|usbmux> [--tcp PORT] | disable <adb|hdc|usbmux>")
+		return nil
+	}
 	f := flag.NewFlagSet("argo device bridge", flag.ContinueOnError)
 	tcp := f.Int("tcp", 0, "远程回环 TCP 端口（Mac 单独确认）")
 	asJSON := f.Bool("json", false, "JSON")

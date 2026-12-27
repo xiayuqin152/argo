@@ -62,6 +62,9 @@ while IFS= read -r line; do printf 'line:%s\n' "$line" >> "$log.stdin"; done
 const forkFakeCodex = `#!/bin/bash
 name=$(basename "$0")
 log="$FAKE_DIR/$name-$LOOM_RUN_ID"
+if [[ -f "$FAKE_DIR/codex-source" ]]; then
+  exec 9<"$(<"$FAKE_DIR/codex-source")" && echo ready > "$log.open"
+fi
 printf '%s\n' "$@" > "$log.args"
 echo "FAKE $name run=$LOOM_RUN_ID"
 sleep 1.5
@@ -391,14 +394,18 @@ func TestForkAgent(t *testing.T) {
 	}
 
 	// 3. Codex → Codex: codex fork <sid>; nothing to type without an instruction.
+	csid := "019a0000-0000-7000-8000-00000000c0de"
+	ctr := filepath.Join(codexHome, "sessions", "2026", "10", "31", "rollout-2026-10-31T00-00-00-"+csid+".jsonl")
+	put(ctr, fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":%q,"cwd":%q}}`+"\n", stamp(0), csid, proj), 0600)
+	put(filepath.Join(fakes, "codex-source"), ctr, 0600)
 	var csrc term
 	if c := e.api(http.MethodPost, "/api/agents", map[string]any{"ws": ws.ID, "cwd": proj, "profile": "FakeCodex"}, &csrc); c != http.StatusOK {
 		t.Fatalf("codex source: %d", c)
 	}
-	csid := "019a0000-0000-7000-8000-00000000c0de"
-	ctr := filepath.Join(codexHome, "sessions", "2026", "10", "31", "rollout-2026-10-31T00-00-00-"+csid+".jsonl")
-	put(ctr, fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":%q,"cwd":%q}}`+"\n", stamp(0), csid, proj), 0600)
-	put(filepath.Join(e.base, "state", "loom", "sessions", csrc.Agent.Run, "binding.json"), fmt.Sprintf(`{"session_id":%q,"transcript_path":%q}`, csid, ctr), 0600)
+	waitFile(filepath.Join(fakes, "fakecodex-"+csrc.Agent.Run+".open"), "ready")
+	if err := os.Remove(filepath.Join(fakes, "codex-source")); err != nil {
+		t.Fatal(err)
+	}
 	var cf forkResult
 	if c := e.api(http.MethodPost, "/api/agents/"+csrc.Agent.Run+"/fork", map[string]any{"placement": "tab"}, &cf); c != http.StatusOK {
 		t.Fatalf("codex fork: %d", c)

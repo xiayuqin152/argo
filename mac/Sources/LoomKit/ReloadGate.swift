@@ -1,10 +1,8 @@
 import Foundation
 
-/// N3: when a shown page that needs new server code reloads. The new hello
-/// (FT63-03's background upgrade, or another Mac upgrading loomd) used to
-/// reload at once: in the middle of a sentence typed into the page, and
-/// before any of the changed files were cached, so the reload then fetched
-/// them while the user watched. The gate waits until the page has prefetched
+/// A server update used to reload the page as soon as the new hello arrived,
+/// interrupting typing and fetching the changed files one by one while the
+/// user watched. The gate waits until the page has prefetched
 /// the changed hashed files (at most `prefetchLimit`) and the user has not
 /// typed for `quiet`, and never longer than `limit`: the old page runs
 /// against the new server meanwhile, and its lazy imports name old hashes.

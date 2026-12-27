@@ -89,13 +89,15 @@ func TestUIToolsCallTheUIControlMethods(t *testing.T) {
 		call(7, "ui_notify", map[string]any{"path": "/w/a", "title": "x"}), // not a tool, even with a path
 	)
 	var names []string
+	wantDesc := map[string]string{"ui_open": "行号", "ui_diff": "内置审阅", "ui_preview": "预览文件"}
 	for _, r := range replies {
 		if r["id"] == float64(1) {
 			for _, tool := range r["result"].(map[string]any)["tools"].([]any) {
 				tl := tool.(map[string]any)
-				names = append(names, tl["name"].(string))
-				if !strings.Contains(tl["description"].(string), "不要每改一个文件就打开") {
-					t.Errorf("%s description lacks the when-to-call rule", tl["name"])
+				name, desc := tl["name"].(string), tl["description"].(string)
+				names = append(names, name)
+				if !strings.Contains(desc, wantDesc[name]) || !strings.Contains(desc, "不要每改一个文件就打开") {
+					t.Errorf("%s description: %s", name, desc)
 				}
 			}
 		}
@@ -149,8 +151,12 @@ func TestUIMCPReportsConnected(t *testing.T) {
 	t.Parallel()
 	n := 0
 	m := &MCP{Version: "test", Connected: func() { n++ }}
-	if err := m.Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n"), io.Discard); err != nil {
+	var out strings.Builder
+	if err := m.Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n"), &out); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "指定行") || !strings.Contains(out.String(), "内置审阅") {
+		t.Errorf("missing file navigation or review instructions: %s", out.String())
 	}
 	if n != 1 {
 		t.Fatalf("Connected ran %d times", n)

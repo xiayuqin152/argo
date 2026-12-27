@@ -45,9 +45,16 @@ async function compactNow(pane) {
     return;
   }
   closeUsagePopover();
-  if (pane.agent) { await deliver({ terminal: pane.id, text: cmd, submit: true, source: 'compact' }); return; }
+  const hostID = pane.hostID || activeHostID();
+  if (pane.agent) {
+    if (hostID !== activeHostID()) {
+      toast('请先切回这个 Agent 所在的主机，再发送压缩命令', 'warn');
+      return;
+    }
+    await deliver({ terminal: pane.id, run: pane.agent.run, hostID, text: cmd, submit: true, source: 'compact' });
+    return;
+  }
   // The host is the terminal's own, not whichever is focused when loomd answers.
-  const hostID = pane.hostID;
   try {
     await apiFor(hostID).compactTerminal(pane.id);
     if (hostID === activeHostID()) focusTerminal(pane.id);

@@ -29,7 +29,7 @@ func lifecycleAuditFixture(t *testing.T) (TaskMeta, string) {
 		`printf '%s\n' "$*" >> "$LIFECYCLE_AUDIT_LAUNCHES"`+"\nexit 0")
 	// Stand in for an already-present queue waker. DrainQueue itself still
 	// executes; this prevents any timer process or real task from being run.
-	lock, ok, err := tryDrainLock()
+	lock, ok, err := tryQueueFile(".drain.lock")
 	if err != nil || !ok {
 		t.Fatalf("private drain lock: %v %v", ok, err)
 	}

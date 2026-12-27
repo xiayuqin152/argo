@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,9 +97,10 @@ type Options struct {
 	External func(ctx context.Context) ([]ExternalSession, error)
 	// ExternalInterval is how often External is polled.
 	ExternalInterval time.Duration
-	// WorkspaceOf names the workspace holding a repository, for a race
-	// started without a team run. nil or "" leaves the summary unlinked.
-	WorkspaceOf func(path string) (id, name string)
+	// WorkspaceName resolves an explicit dispatch. WorkspaceOf locates
+	// races that recorded only a repository.
+	WorkspaceName func(id string) string
+	WorkspaceOf   func(path string) (id, name string)
 
 	Logf func(format string, args ...any)
 
@@ -115,6 +117,38 @@ type agentRuntime struct {
 	lastState string
 	lastAt    time.Time // the last state's evidence time
 	sent      map[string]time.Time
+	questions map[string]struct{} // structured questions already observed on this run
+	turns     agentTurns
+}
+
+// A restored run can replay native history or the same PTY bytes with a
+// newer display time. Keep just the last evidence, never the reply text.
+type agentTurns struct {
+	run, terminal string
+	offset        int64
+	done, failed  time.Time
+}
+
+func (t *agentTurns) advance(run, state string, ev *AgentStateEvidence) bool {
+	switch {
+	case state == "error":
+		if !ev.NativeAt.After(t.failed) {
+			return false
+		}
+		t.failed = ev.NativeAt // remember failures merged by the flap window too
+	case ev.DoneOffset != 0:
+		if ev.Terminal == t.terminal && ev.DoneOffset <= t.offset {
+			return false
+		}
+		t.terminal, t.offset = ev.Terminal, ev.DoneOffset
+	default:
+		if !ev.NativeAt.After(t.done) {
+			return false
+		}
+		t.done = ev.NativeAt
+	}
+	t.run = run
+	return true
 }
 
 type targetRuntime struct {
@@ -130,18 +164,18 @@ type targetRuntime struct {
 	fails   int
 	failKey string
 	// stop ends this target's one long-lived delivery worker; wake asks it
-	// to re-read the outbox (a new record, a manual retry, a config change).
+	// to re-read the outbox (a new record, a manual retry, a config change);
+	// done closes when that worker goroutine exits.
 	// They are guarded by Service.mu, not mu.
 	stop chan struct{}
 	wake chan struct{}
+	done chan struct{}
 }
 
-// AgentSource is the existing Agent state stream (server.OnAgentState). at is
-// the evidence time of the state (a question's or failure's native time), not
-// the delivery time; a startup snapshot carries a time before the daemon
-// started.
+// AgentSource reports states and their notification evidence from the Agent
+// event hub. A startup snapshot carries a state time before the daemon started.
 type AgentSource interface {
-	OnAgentState(fn func(ws, run, state string, at time.Time)) func()
+	OnAgentNotification(fn func(ws, run, state string, at time.Time, evidence AgentStateEvidence)) func()
 }
 
 // StuckSource is an AgentSource that also reports a run turning suspected
@@ -167,8 +201,9 @@ type Service struct {
 	// (FT141-01). Memory only: a restart forgets them.
 	removed map[string]removedTarget
 
-	agentMu sync.Mutex
-	agents  map[string]*agentRuntime
+	agentMu      sync.Mutex
+	agents       map[string]*agentRuntime
+	removedTurns []agentTurns // only removed runs count against the history bound
 	// stuck: runs whose agent.stuck was decided (sent or baseline), EX1-09.
 	stuck map[string]bool
 
@@ -195,6 +230,9 @@ type Service struct {
 	// A failed write leaves bounded in-memory decisions/results to flush on
 	// the next worker poll. No further attempt starts until that write succeeds.
 	outboxDirty bool
+	// outboxReadOnly is set when notify-outbox.json belongs to another version
+	// and must not be overwritten; target workers park instead of polling.
+	outboxReadOnly bool
 
 	externalMu   sync.Mutex
 	externalSeen map[string]externalSeen
@@ -236,8 +274,13 @@ func New(o Options) (*Service, error) {
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
 	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if o.Client == nil {
-		o.Client = &http.Client{Timeout: o.Timeout}
+		o.Client = &http.Client{Timeout: o.Timeout, CheckRedirect: noRedirect}
+	} else if o.Client.CheckRedirect == nil {
+		c := *o.Client
+		c.CheckRedirect = noRedirect
+		o.Client = &c
 	}
 	if o.RateLimit <= 0 {
 		o.RateLimit = defaultRateLimit
@@ -347,9 +390,11 @@ func (s *Service) Close() {
 	s.once.Do(func() {
 		s.cancel()
 		s.mu.Lock()
-		for id, rt := range s.runtime {
-			s.stopWorkerLocked(id)
-			rt.stop = nil
+		dones := make([]<-chan struct{}, 0, len(s.runtime))
+		for id := range s.runtime {
+			if done := s.stopWorkerLocked(id); done != nil {
+				dones = append(dones, done)
+			}
 		}
 		s.mu.Unlock()
 		s.sourceMu.Lock()
@@ -361,6 +406,7 @@ func (s *Service) Close() {
 				stop()
 			}
 		}
+		waitWorkers(dones)
 		s.workers.Wait()
 		if s.opts.APNS != nil {
 			s.opts.APNS.http.CloseIdleConnections()
@@ -404,7 +450,9 @@ func (s *Service) ensureSources() {
 	s.sourcesOn = true
 	s.started = s.now() // set before any source can deliver
 	if s.agentSource != nil {
-		s.stops = append(s.stops, s.agentSource.OnAgentState(s.HandleAgentState))
+		s.stops = append(s.stops, s.agentSource.OnAgentNotification(func(ws, run, state string, at time.Time, evidence AgentStateEvidence) {
+			s.handleAgentState(ws, run, state, at, &evidence)
+		}))
 		if stuck, ok := s.agentSource.(StuckSource); ok {
 			s.stops = append(s.stops, stuck.OnAgentStuck(s.HandleAgentStuck))
 		}
@@ -490,11 +538,55 @@ func (s *Service) Away(at time.Time) bool {
 // structured; the same words the Mac panel and the page show.
 const noQuestionBody = "问题内容见终端"
 
-// HandleAgentState is one state event from server.OnAgentState. Only the
-// transitions into waiting/error are events; every other state still updates
-// the transition memory so a flap is recognised. at is when the state's
-// evidence happened; a state older than this Service is a startup snapshot.
+// HandleAgentState handles a state reported without a snapshot, using the
+// configured AgentInfo resolver. The live hub provides evidence with its events.
 func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
+	s.handleAgentState(ws, run, state, at, nil)
+}
+
+func (s *Service) handleAgentState(ws, run, state string, at time.Time, evidence *AgentStateEvidence) {
+	if state == "waiting" && evidence != nil && len(evidence.Questions) > 0 {
+		var info AgentInfo
+		for _, q := range evidence.Questions {
+			if !s.noteAgentState(run, state, q.At, q.ID, nil) {
+				continue
+			}
+			if info.Run == "" {
+				info = s.agentInfo(ws, run)
+			}
+			info.Question, info.Browser, info.Async = q.Text, q.Browser, q.Async
+			s.sendAgentState(info, state, q.At, q.ID, nil)
+		}
+		return
+	}
+	if evidence != nil && !evidence.NativeAt.IsZero() {
+		at = evidence.NativeAt
+	}
+	var turn *AgentStateEvidence
+	if evidence != nil && (state == "done" && !evidence.SuppressDone && (evidence.DoneOffset != 0 || !evidence.NativeAt.IsZero()) ||
+		state == "error" && !evidence.NativeAt.IsZero()) {
+		turn = evidence
+	}
+	if !s.noteAgentState(run, state, at, "", turn) {
+		return
+	}
+	if state == "done" && evidence != nil && evidence.SuppressDone {
+		return
+	}
+	info := s.agentInfo(ws, run)
+	if evidence != nil {
+		info.Question, info.Browser, info.Async = "", false, false
+		info.Reply, info.Error, info.Text = evidence.Reply, evidence.Error, evidence.Text
+	} else if state == "done" && (info.Interrupted || info.Reset) {
+		return
+	}
+	s.sendAgentState(info, state, at, "", turn)
+}
+
+func (s *Service) sendAgentState(info AgentInfo, state string, at time.Time, questionID string, turn *AgentStateEvidence) {
+	if questionID == "" && turn == nil && !s.claimAgentSent(info.Run, state, at) {
+		return
+	}
 	event := ""
 	switch state {
 	case "waiting":
@@ -503,19 +595,6 @@ func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
 		event = EventAgentError
 	case "done":
 		event = EventAgentDone
-	default:
-		s.noteAgentState(run, state, at)
-		return
-	}
-	if !s.noteAgentState(run, state, at) {
-		return
-	}
-	info := s.agentInfo(ws, run)
-	if event == EventAgentDone && (info.Interrupted || info.Reset) {
-		return // not a finished turn (BG376-01)
-	}
-	if !s.claimAgentSent(run, state) {
-		return
 	}
 	body := strings.TrimSpace(info.Question)
 	if event == EventAgentError {
@@ -547,6 +626,11 @@ func (s *Service) HandleAgentState(ws, run, state string, at time.Time) {
 		suffix = "问了一个问题，但没停下，还在继续做"
 	}
 	msg := s.agentMessage(event, info, suffix, body, at)
+	if questionID != "" {
+		msg.ID = eventIdentity(event, info.Run, questionID)
+	} else if turn != nil && turn.DoneOffset != 0 {
+		msg.ID = eventIdentity(event, info.Run, turn.Terminal, strconv.FormatInt(turn.DoneOffset, 10))
+	}
 	// FT104-03: an async question goes out only while the user is away.
 	msg.AwayOnly = event == EventAgentQuestion && info.Async
 	s.dispatch(msg)
@@ -640,39 +724,79 @@ func (s *Service) AutoContinue(ws, run, status, body string) {
 	s.dispatch(s.agentMessage(EventAgentContinue, s.agentInfo(ws, run), suffix, body, s.now()))
 }
 
-// noteAgentState records a transition and reports whether it is a new event.
-// The same state is never sent twice, and a return to the same event state
-// within DedupWindow is merged into the first send. A run's first observation
-// carries the state's evidence time: if it predates this Service, it is the
-// snapshot the hub publishes for an already-existing Agent at startup, so it
-// only seeds the baseline (task notifications use the same s.started rule). A
-// state that happened after startup, including a brand-new Agent's error, is
-// sent normally.
-func (s *Service) noteAgentState(run, state string, at time.Time) bool {
-	now := s.now()
+// Compare completions on the turn clock even if several callbacks drain at
+// once. Other states retain their observation-time flap window.
+func (s *Service) agentDedupTime(state string, at time.Time) time.Time {
+	if state == "done" && !at.IsZero() {
+		return at
+	}
+	return s.now()
+}
+
+// Claim questions and identified turns before resolving the current card.
+func (s *Service) noteAgentState(run, state string, at time.Time, questionID string, turn *AgentStateEvidence) bool {
+	now := s.agentDedupTime(state, at)
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
+	rt := s.agents[run]
 	if state == "" {
-		// The Agent terminal is gone (the hub sends state "" for Removed).
-		// Forgetting the run keeps this map bounded by live Agents instead of
-		// by every Agent a long-lived daemon ever saw.
+		if rt != nil && rt.turns.run != "" {
+			if len(s.removedTurns) == s.opts.OutboxTotal {
+				s.removedTurns = s.removedTurns[1:]
+			}
+			s.removedTurns = append(s.removedTurns, rt.turns)
+		}
 		delete(s.agents, run)
 		delete(s.stuck, run)
 		return false
 	}
-	rt := s.agents[run]
 	if rt == nil {
 		rt = &agentRuntime{sent: map[string]time.Time{}}
-		s.agents[run] = rt
-		if at.IsZero() || at.Before(s.started) {
-			rt.lastState, rt.lastAt = state, at
-			return false
+		for i, turns := range s.removedTurns {
+			if turns.run == run {
+				rt.turns = turns
+				s.removedTurns = slices.Delete(s.removedTurns, i, i+1)
+				break
+			}
 		}
+		s.agents[run] = rt
+	}
+	if turn != nil && !rt.turns.advance(run, state, turn) {
+		return false // replays must not change the current state
+	}
+	var seen bool
+	if questionID != "" {
+		if rt.questions == nil {
+			rt.questions = map[string]struct{}{}
+		}
+		_, seen = rt.questions[questionID]
+		rt.questions[questionID] = struct{}{}
+	}
+	// History can arrive in several snapshots, including after a live
+	// observation. Remember old question IDs without rearming a live state.
+	if at.IsZero() || at.Before(s.started) {
+		if rt.lastAt.Before(s.started) {
+			rt.lastState, rt.lastAt = state, at
+		}
+		return false
+	}
+	if turn != nil && state == "done" {
+		// Real turns can be much shorter than the fallback flap window.
+		rt.sent[state] = at
+		rt.lastState, rt.lastAt = state, at
+		return true
+	}
+	if questionID != "" {
+		rt.lastState, rt.lastAt = state, at
+		return !seen
 	}
 	// A turn shorter than the Agent poll arrives as done → done with a later
 	// state time: its working phase fell between two polls (EX1-09).
 	newTurn := state == "done" && rt.lastState == "done" && at.After(rt.lastAt)
 	if rt.lastState == state && !newTurn {
+		if at.After(rt.lastAt) {
+			rt.lastAt = at
+		}
 		return false
 	}
 	rt.lastState, rt.lastAt = state, at
@@ -684,14 +808,17 @@ func (s *Service) noteAgentState(run, state string, at time.Time) bool {
 	if at, ok := rt.sent[state]; ok && now.Sub(at) < s.opts.DedupWindow {
 		return false
 	}
+	if turn != nil {
+		rt.sent[state] = now
+	}
 	return true
 }
 
 // claimAgentSent stamps the dedup window once HandleAgentState has confirmed
 // the event will actually be dispatched, so suppressed Interrupted/Reset done
 // transitions do not poison rt.sent["done"].
-func (s *Service) claimAgentSent(run, state string) bool {
-	now := s.now()
+func (s *Service) claimAgentSent(run, state string, at time.Time) bool {
+	now := s.agentDedupTime(state, at)
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
 	rt := s.agents[run]
@@ -1117,6 +1244,7 @@ func (s *Service) PollTasksOnce() {
 	s.taskMu.Unlock()
 	nextSeen := make(map[string]string, len(tasks))
 	var races []providers.TaskMeta
+	var latest map[string]*providers.TaskMeta
 	for _, task := range tasks {
 		prev, seen := prevSeen[task.ID]
 		nextSeen[task.ID] = task.Status
@@ -1145,7 +1273,14 @@ func (s *Service) PollTasksOnce() {
 		switch task.Status {
 		case providers.TaskDone:
 			event = EventTaskDone
-			if task.Run == "" && providers.TaskAsk(task) != "" {
+			if providers.TaskWaitsOnUser(task) {
+				// A reply or restart may already have arrived between polls.
+				if latest == nil {
+					latest = providers.LatestTaskRounds(tasks)
+				}
+				if latest[providers.FamilyID(task)].ID != task.ID {
+					continue
+				}
 				event = EventTaskQuestion
 			}
 		case providers.TaskFailed, providers.TaskCrashed:
@@ -1230,13 +1365,7 @@ func (s *Service) raceMessage(r providers.RaceTally) (Message, bool) {
 	if r.Success == 0 {
 		event = EventTaskFailed
 	}
-	info := AgentInfo{}
-	if r.Run != "" && s.opts.AgentInfo != nil {
-		// Reuse the same display identity the task notifications use.
-		if ai, ok := s.opts.AgentInfo(r.Run); ok {
-			info = ai
-		}
-	}
+	info := s.taskInfo(r.Run, r.WorkspaceID)
 	if info.WS == "" && r.Repo != "" && s.opts.WorkspaceOf != nil {
 		info.WS, info.WSName = s.opts.WorkspaceOf(r.Repo)
 	}
@@ -1262,17 +1391,25 @@ func (s *Service) raceMessage(r providers.RaceTally) (Message, bool) {
 	}, true
 }
 
+func (s *Service) taskInfo(run, ws string) AgentInfo {
+	if run != "" && s.opts.AgentInfo != nil {
+		if ai, ok := s.opts.AgentInfo(run); ok && (ws == "" || ai.WS == ws) {
+			return ai
+		}
+	}
+	info := AgentInfo{WS: ws}
+	if ws != "" && s.opts.WorkspaceName != nil {
+		info.WSName = s.opts.WorkspaceName(ws)
+	}
+	return info
+}
+
 func (s *Service) onTask(t providers.TaskMeta, event string) {
 	name := strings.TrimSpace(t.Name)
 	if name == "" {
 		name = t.ID
 	}
-	info := AgentInfo{}
-	if t.Run != "" && s.opts.AgentInfo != nil {
-		if ai, ok := s.opts.AgentInfo(t.Run); ok {
-			info = ai
-		}
-	}
+	info := s.taskInfo(t.Run, t.WorkspaceID)
 	body := ""
 	if t.Report != nil {
 		body = t.Report.Summary
@@ -1285,7 +1422,7 @@ func (s *Service) onTask(t providers.TaskMeta, event string) {
 	case EventTaskFailed:
 		suffix = "失败"
 	case EventTaskQuestion:
-		suffix, body = "在等你回答", providers.TaskAsk(t)+"（argo task answer "+t.ID+"）"
+		suffix, body = "受阻", ""
 	}
 	at := s.now().UTC()
 	if t.Finished != nil {
@@ -1516,12 +1653,12 @@ func (s *Service) post(t Target, m Message) (int, int, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.URL, strings.NewReader(string(raw)))
 	if err != nil {
-		return 0, 0, fmt.Errorf("构造请求失败：%s", sanitizeErr(err, t.URL))
+		return 0, 0, fmt.Errorf("构造请求失败：%s", sanitizeErr(err, t))
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := s.opts.Client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("请求失败：%s", sanitizeErr(err, t.URL))
+		return 0, 0, fmt.Errorf("请求失败：%s", sanitizeErr(err, t))
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -1536,32 +1673,121 @@ func (s *Service) post(t Target, m Message) (int, int, error) {
 			}
 		}
 		if r.Code != nil && *r.Code != 0 {
-			return resp.StatusCode, *r.Code, fmt.Errorf("飞书返回错误 %d：%s", *r.Code, clipClean(r.Msg, 200))
+			return resp.StatusCode, *r.Code, fmt.Errorf("飞书返回错误 %d：%s", *r.Code, clipClean(scrubTargetText(r.Msg, t), 200))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(string(b), 200))
+			return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(scrubTargetText(string(b), t), 200))
 		}
 		return resp.StatusCode, 0, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(string(b), 200))
+		return resp.StatusCode, 0, fmt.Errorf("HTTP %d：%s", resp.StatusCode, clipClean(scrubTargetText(string(b), t), 200))
 	}
 	return resp.StatusCode, 0, nil
 }
 
-// sanitizeErr removes the URL (and therefore its query and secret) from the
-// transport error. Feishu bot tokens are part of the path, so only the host is
-// logged.
-func sanitizeErr(err error, raw string) string {
+type scrubRule struct {
+	old  string
+	repl string
+}
+
+// scrubTargetText removes target secrets, URL path/query components, and
+// general credentials from outbound error text before it is clipped, persisted,
+// or logged.
+func scrubTargetText(s string, t Target) string {
+	s = strings.ToValidUTF8(model.Clean(s), "")
+	if s == "" {
+		return ""
+	}
+	var rules []scrubRule
+	add := func(old, repl string) {
+		if old == "" {
+			return
+		}
+		for _, r := range rules {
+			if r.old == old {
+				return
+			}
+		}
+		rules = append(rules, scrubRule{old: old, repl: repl})
+	}
+	if t.URL != "" {
+		add(t.URL, redactedURL(t.URL))
+		if u, err := url.Parse(t.URL); err == nil {
+			if reqURI := u.RequestURI(); reqURI != "" && reqURI != "/" {
+				add(reqURI, "/…")
+			}
+			if u.RawQuery != "" && u.Path != "" && u.Path != "/" {
+				add(u.Path+"?"+u.RawQuery, "/…")
+			}
+			if ep := u.EscapedPath(); ep != "" && ep != "/" {
+				add(ep, "/…")
+			}
+			if u.Path != "" && u.Path != "/" {
+				add(u.Path, "/…")
+				if escaped := strings.ReplaceAll(u.Path, "/", `\/`); escaped != u.Path {
+					add(escaped, "/…")
+				}
+			}
+			if u.RawQuery != "" {
+				add(u.RawQuery, redact.Mask)
+				if strings.Contains(u.RawQuery, "&") {
+					add(strings.ReplaceAll(u.RawQuery, "&", "&amp;"), redact.Mask)
+					add(strings.ReplaceAll(u.RawQuery, "&", "\\u0026"), redact.Mask)
+				}
+			}
+			if u.User != nil {
+				if pass, ok := u.User.Password(); ok && pass != "" {
+					add(pass, redact.Mask)
+				}
+			}
+		}
+	}
+	if t.Secret != "" {
+		add(t.Secret, redact.Mask)
+	}
+	if len(rules) > 0 {
+		// Longer patterns first so a shorter component (e.g. a path or secret
+		// contained inside the full URL) cannot split a longer match starting
+		// at the same offset.
+		sort.SliceStable(rules, func(i, j int) bool {
+			return len(rules[i].old) > len(rules[j].old)
+		})
+		pairs := make([]string, 0, len(rules)*2)
+		for _, r := range rules {
+			pairs = append(pairs, r.old, r.repl)
+		}
+		s = strings.NewReplacer(pairs...).Replace(s)
+	}
+	if t.Secret != "" {
+		s = strings.ReplaceAll(s, t.Secret, redact.Mask)
+	}
+	return redact.Text(s)
+}
+
+// sanitizeErr removes the URL (and therefore its query and secret), target
+// credentials, and general secret patterns from the transport error. Feishu
+// bot tokens are part of the path, so only the host is kept.
+func sanitizeErr(err error, t Target) string {
+	if err == nil {
+		return ""
+	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Sprintf("%s %s：%v", ue.Op, redactedURL(ue.URL), ue.Err)
+		inner := ""
+		if ue.Err != nil {
+			inner = sanitizeErr(ue.Err, t)
+		}
+		if ue.URL != "" && ue.URL != t.URL {
+			inner = scrubTargetText(inner, Target{URL: ue.URL})
+		}
+		out := fmt.Sprintf("%s %s：%s", ue.Op, redactedURL(ue.URL), inner)
+		if t.Secret != "" {
+			out = strings.ReplaceAll(out, t.Secret, redact.Mask)
+		}
+		return out
 	}
-	s := err.Error()
-	if raw != "" {
-		s = strings.ReplaceAll(s, raw, redactedURL(raw))
-	}
-	return s
+	return scrubTargetText(err.Error(), t)
 }
 
 func clipClean(s string, max int) string {

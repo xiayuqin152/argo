@@ -217,12 +217,11 @@ func (s *Store) UnretireTask(id, name string) (saved Workspace, missing []string
 }
 
 func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginTaskUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for j := range f.Workspaces {
 		record := &f.Workspaces[j]
 		if record.ID != id {
@@ -237,6 +236,7 @@ func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (
 			if p.ID != record.ProjectID {
 				continue
 			}
+			saved := len(p.Roots)
 			if err := change(p, &w); err != nil {
 				return Workspace{}, err
 			}
@@ -244,7 +244,12 @@ func (s *Store) mutateTask(id string, change func(*Project, *Workspace) error) (
 			if err := s.write(f); err != nil {
 				return Workspace{}, err
 			}
-			return f.workspace(*record)
+			// Only FinishTask can append roots. Metadata-only edits can
+			// reuse the checked workspace membership from this transaction.
+			if len(p.Roots) != saved {
+				return f.workspace(*record)
+			}
+			return workspaceFromProject(*record, *p, f.taskOf[p.ID], w.Roots), nil
 		}
 	}
 	return Workspace{}, ErrNotFound

@@ -65,109 +65,78 @@ jobs:
           set -euo pipefail
           prev_dir="$RUNNER_TEMP/prev-release"
           mkdir -p "$prev_dir"
-          gh release download --repo "$GITHUB_REPOSITORY" \
-            --pattern 'Argo-macos-arm64.json' --dir "$prev_dir" 2>/dev/null || true
+          if ! gh release download --repo "$GITHUB_REPOSITORY" \
+            --pattern 'Argo-macos-arm64.json' --dir "$prev_dir"; then
+            if [ "$EVENT_NAME" != workflow_dispatch ] || [ "$INPUT_PUBLISH" != false ]; then
+              echo "Cannot determine the current public version" >&2
+              exit 1
+            fi
+          fi
 
           python3 - "$prev_dir/Argo-macos-arm64.json" <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
+          import json, os, re, subprocess, sys
           from pathlib import Path
 
-          manifest_path = Path(sys.argv[1])
-          floor_version = "1.0.43"
-          floor_build = 5200
+          def version_tuple(value):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) or len(value) > 63:
+                  raise SystemExit(f"Expected MAJOR.MINOR.PATCH, got {value!r}")
+              return tuple(map(int, value.split(".")))
 
-          def parse_ver(value):
-              parts = value.strip().split(".")
-              if not (1 <= len(parts) <= 4) or not all(p.isdigit() for p in parts):
-                  return None
-              return tuple(int(p) for p in parts)
+          previous = Path(sys.argv[1])
+          last = json.loads(previous.read_text()) if previous.is_file() else {"version": "1.0.43", "build": 5200}
+          base = version_tuple(last["version"])
+          git_count = int(subprocess.check_output(["git", "rev-list", "--count", "HEAD"]))
+          build = max(int(str(last["build"]).split(".")[0]) + 1, git_count)
+          dispatch = os.environ["EVENT_NAME"] == "workflow_dispatch"
+          publish = not dispatch or os.environ["INPUT_PUBLISH"] != "false"
+          on_tag = os.environ["FULL_REF"].startswith("refs/tags/v")
+          requested = os.environ["REF_NAME"] if on_tag else os.environ["INPUT_VERSION"].strip()
+          version = requested.removeprefix("v") if requested else f"{base[0]}.{base[1]}.{base[2]+1}"
+          if version_tuple(version) <= base and publish:
+              raise SystemExit(f"Release {version} must be newer than {last['version']}")
+          tag = f"v{version}"
+          if publish and not on_tag and subprocess.run(
+              ["git", "show-ref", "--quiet", "--verify", f"refs/tags/{tag}"]
+          ).returncode == 0:
+              raise SystemExit(f"{tag} already exists. Pick a new patch version.")
 
-          def pad(v, n):
-              return v + (0,) * (n - len(v))
-
-          def ver_gt(a, b):
-              n = max(len(a), len(b))
-              return pad(a, n) > pad(b, n)
-
-          def bump_ver(value):
-              parts = [int(p) for p in value.strip().split(".")]
-              parts[-1] += 1
-              return ".".join(str(p) for p in parts)
-
-          prev_version = None
-          prev_build = 0
-          if manifest_path.is_file():
-              try:
-                  data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                  v = str(data.get("version", "")).strip()
-                  if parse_ver(v) is not None:
-                      prev_version = v
-                  b = str(data.get("build", "")).strip()
-                  if b.isdigit():
-                      prev_build = int(b)
-                  elif b and b.split(".")[0].isdigit():
-                      prev_build = int(b.split(".")[0])
-              except Exception as exc:
-                  print(f"warning: could not parse previous manifest: {exc}", file=sys.stderr)
-
-          git_count = int(subprocess.check_output(["git", "rev-list", "--count", "HEAD"], text=True).strip())
-          build = max(floor_build + 1, prev_build + 1, git_count)
-
-          base_version = floor_version
-          if prev_version and ver_gt(parse_ver(prev_version), parse_ver(floor_version)):
-              base_version = prev_version
-
-          event_name = os.environ.get("EVENT_NAME", "")
-          full_ref = os.environ.get("FULL_REF", "")
-          ref_name = os.environ.get("REF_NAME", "")
-          input_version = os.environ.get("INPUT_VERSION", "").strip()
-          input_publish = os.environ.get("INPUT_PUBLISH", "").strip().lower()
-
-          publish_release = "true"
-          if event_name == "workflow_dispatch" and input_publish == "false":
-              publish_release = "false"
-
-          if event_name == "workflow_dispatch" and input_version:
-              version = input_version.lstrip("v")
-              tag_candidate = f"v{version}"
-          elif full_ref.startswith("refs/tags/v"):
-              version = ref_name.lstrip("v")
-              tag_candidate = ref_name
-          else:
-              version = bump_ver(base_version)
-              tag_candidate = f"v{version}"
-
-          if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", version):
-              raise SystemExit(f"invalid version: {version!r}")
-
-          tag = tag_candidate
-          if not full_ref.startswith("refs/tags/v"):
-              existing = subprocess.run(
-                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-              ).returncode == 0
-              if not existing:
-                  existing = subprocess.run(
-                      ["gh", "release", "view", tag, "--repo", os.environ["GITHUB_REPOSITORY"]],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                  ).returncode == 0
-              if existing:
-                  tag = f"v{version}-b{build}"
-
-          out = Path(os.environ["GITHUB_OUTPUT"])
-          with out.open("a", encoding="utf-8") as f:
-              f.write(f"version={version}\n")
-              f.write(f"build={build}\n")
-              f.write(f"tag={tag}\n")
-              f.write(f"publish_release={publish_release}\n")
-
-          print(f"Prepared release: version={version} build={build} tag={tag} publish={publish_release}")
-          print(f"Previous manifest: version={prev_version} build={prev_build} git_count={git_count}")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as f:
+              print(f"version={version}\nbuild={build}\ntag={tag}\npublish_release={str(publish).lower()}", file=f)
+          print(f"Argo {tag} build {build}, publish={publish}")
           PY
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: |
+            go.sum
+            tools/tailcat-helper/go.sum
+      - name: Build standalone Linux releases
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+        run: |
+          set -euo pipefail
+          make check-scripts
+          scripts/build-linux-release.sh dist "$TAG" "$BUILD" "$GITHUB_SHA"
+          dist/argo-linux-amd64 version --json | jq -e \
+            '.version == env.TAG and .commit == env.GITHUB_SHA and .build == (env.BUILD | tonumber)'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Argo-linux
+          if-no-files-found: error
+          path: |
+            dist/argo-linux-amd64
+            dist/argo-linux-arm64
+            dist/argo-linux.json
+            dist/argo-install.sh
 
   build:
     needs: prepare
@@ -256,6 +225,7 @@ jobs:
           app="mac/build/Argo.app"
           zip="dist/Argo-macos-arm64.zip"
           codesign --verify --strict --deep "$app"
+          python3 scripts/verify-mac-bundle.py "$app" --arch arm64
           if [ "$SIGNING_MODE" = "local" ]; then
             dr="$(codesign -d -r - "$app" 2>&1)"
             echo "$dr"
@@ -349,7 +319,7 @@ jobs:
           fi
 
   release:
-    needs: [prepare, build]
+    needs: [prepare, build, linux]
     if: needs.prepare.outputs.publish_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -357,15 +327,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: Argo-macos-*
+          pattern: Argo-*
           merge-multiple: true
           path: dist
 
       - name: Validate release assets
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD: ${{ needs.prepare.outputs.build }}
         run: |
           set -euo pipefail
           python3 - dist/Argo-macos-arm64.json dist/Argo-macos-arm64.zip <<'PY'
-          import hashlib, json, sys
+          import hashlib, json, os, sys
           from pathlib import Path
 
           manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -375,7 +348,19 @@ jobs:
           assert manifest.get("signer") == expected_signer, manifest.get("signer")
           assert manifest.get("size") == len(data), (manifest.get("size"), len(data))
           assert manifest.get("sha256") == hashlib.sha256(data).hexdigest(), "sha256 mismatch"
-          print(f"Release assets verified: v{manifest['version']} build {manifest['build']} ({len(data)} bytes)")
+          linux = json.loads(Path("dist/argo-linux.json").read_text())
+          installer = Path("dist/argo-install.sh").read_text()
+          tag = os.environ["TAG"]
+          assert tag == linux["version"] == "v" + manifest["version"]
+          assert os.environ["BUILD"] == str(linux["build"]) == manifest["build"]
+          assert os.environ["GITHUB_SHA"] == linux["commit"] == manifest["commit"]
+          assert f"version='{tag}'" in installer
+          for arch in ("amd64", "arm64"):
+              path = Path(f"dist/argo-linux-{arch}")
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              assert linux["sha256"][arch] == digest, path
+              assert f"{arch}_sha256='{digest}'" in installer, arch
+          print(f"Verified Mac and Linux assets for {tag} build {manifest['build']}")
           PY
 
       - name: Publish GitHub Release atomically
@@ -391,6 +376,7 @@ jobs:
           create_args=(
             release create "$TAG"
             dist/Argo-macos-*
+            dist/argo-linux-{amd64,arm64} dist/argo-linux.json dist/argo-install.sh
             --repo "$GITHUB_REPOSITORY"
             --draft
             --title "Argo v${VERSION} (build ${BUILD})"

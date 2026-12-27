@@ -27,7 +27,7 @@ func TestTaskTranscriptLargeRecordHandler(t *testing.T) {
 	}
 	first = append(first, '\n')
 	tail := "worker diagnostic: exit 2\n"
-	events := string(first) + tail
+	events := string(first) + tail + `{"type":"result"}`
 	protocolTaskFixture(t, meta, events)
 	s := &Server{}
 	read := func(query string) transcriptView {
@@ -50,7 +50,7 @@ func TestTaskTranscriptLargeRecordHandler(t *testing.T) {
 		t.Fatalf("generation reset/first page: text_bytes=%d next=%d generation=%d", len(firstPage.Text), firstPage.Next, firstPage.Generation)
 	}
 	lastPage := read(fmt.Sprintf("?since=%d&generation=1", firstPage.Next))
-	if lastPage.Next != int64(len(events)) || lastPage.Text != tail {
+	if lastPage.Next != int64(len(events)) || lastPage.Text != tail+"■ 结束\n" {
 		t.Fatalf("second page: %+v", lastPage)
 	}
 	end := read(fmt.Sprintf("?since=%d&generation=1", lastPage.Next))

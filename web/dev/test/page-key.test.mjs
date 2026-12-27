@@ -2,71 +2,39 @@
 // origin's storage, leaves the address bar, and rides on changes and sockets.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { takePageKey, pageKey, mediaKey, keyHeaders, keyURL, keyPath, mediaURL, ensureEditorKey, ensureMediaKey, retryImageWithMediaKey } from '../../js/page-key.js';
+import { takePageKey, pageKey, mediaKey, keyHeaders, keyURL, mediaURL, ensureMediaKey, retryImageWithMediaKey } from '../../js/page-key.js';
 
-const K = 'ab'.repeat(32), K2 = '12'.repeat(32), E = 'cd'.repeat(32), M = 'ef'.repeat(32), M2 = '34'.repeat(32);
+const K = 'ab'.repeat(32), K2 = '12'.repeat(32), M = 'ef'.repeat(32), M2 = '34'.repeat(32);
 const store = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m }; };
 
 test('the fragment key is stored and removed from the address bar', () => {
   const storage = store();
   const replaced = [];
   const history = { state: { s: 1 }, replaceState: (state, _t, url) => replaced.push([state, url]) };
-  assert.equal(takePageKey({ hash: '#loom-key=' + K + '&loom-editor=' + E, pathname: '/', search: '?ws=a' }, storage, history), K);
+  assert.equal(takePageKey({ hash: '#loom-key=' + K, pathname: '/', search: '?ws=a' }, storage, history), K);
   assert.equal(storage.m.get('loom.pageKey'), K);
-  assert.equal(storage.m.get('loom.editorKey'), E);
   assert.deepEqual(replaced, [[{ s: 1 }, '/?ws=a']]);
   assert.equal(pageKey(), K);
-  // A reload (no fragment) reads both back.
+  // A reload (no fragment) reads the key back.
   assert.equal(takePageKey({ hash: '', pathname: '/', search: '' }, storage, history), K);
-  assert.equal(keyPath('/vscode/'), '/vscode/~' + E + '/');
   assert.equal(replaced.length, 1);
 });
 
 test('requests carry the key; nothing is added without one', () => {
-  takePageKey({ hash: '#loom-key=' + K + '&loom-editor=' + E, pathname: '/', search: '' }, store(), null);
+  takePageKey({ hash: '#loom-key=' + K, pathname: '/', search: '' }, store(), null);
   assert.deepEqual(keyHeaders({ 'Content-Type': 'application/json' }), { 'Content-Type': 'application/json', 'X-Loom-Session': K });
   assert.deepEqual(keyHeaders(undefined), { 'X-Loom-Session': K });
   assert.equal(keyURL('ws://h/api/x?ws=a'), 'ws://h/api/x?ws=a&pk=' + K);
   assert.equal(keyURL('ws://h/api/x'), 'ws://h/api/x?pk=' + K);
-  assert.equal(keyPath('/vscode/?folder=%2Fa'), '/vscode/~' + E + '/?folder=%2Fa', 'the editor key, never the page key');
-  assert.equal(keyPath('/api/x'), '/api/x');
   takePageKey({ hash: '#other', pathname: '/', search: '' }, store(), null);
   assert.equal(pageKey(), '');
   assert.equal(keyHeaders(undefined), undefined);
   assert.equal(keyURL('ws://h/api/x'), 'ws://h/api/x');
-  assert.equal(keyPath('/vscode/?folder=%2Fa'), '/vscode/?folder=%2Fa');
-});
-
-// BG69-02: a page restored with only its page key asks for the editor key
-// (POST with the page key, like any change); without one it says so.
-test('a page without its editor key asks argo for it, and only with the page key', async () => {
-  const storage = store();
-  storage.setItem('loom.pageKey', K); // saved before editor keys
-  takePageKey({ hash: '', pathname: '/', search: '' }, storage, null);
-  assert.equal(keyPath('/vscode/'), '/vscode/', 'no editor key yet');
-  const calls = [];
-  const answer = (status, body) => async (url, init) => {
-    calls.push({ url, method: init.method, key: init.headers['X-Loom-Session'], credentials: init.credentials });
-    return { ok: status === 200, status, json: async () => body };
-  };
-  assert.equal(await ensureEditorKey(answer(401, { error: 'x' }), storage), false, 'a refused request');
-  assert.equal(await ensureEditorKey(answer(200, { key: 'not-hex' }), storage), false, 'a malformed answer');
-  assert.equal(await ensureEditorKey(async () => { throw new Error('offline'); }, storage), false, 'no connection');
-  assert.equal(await ensureEditorKey(answer(200, { key: E }), storage), true, 'a failure is not remembered');
-  assert.deepEqual(calls[0], { url: '/api/auth/editor-key', method: 'POST', key: K, credentials: 'same-origin' });
-  assert.equal(keyPath('/vscode/'), '/vscode/~' + E + '/');
-  assert.equal(storage.m.get('loom.editorKey'), E);
-  const n = calls.length;
-  assert.equal(await ensureEditorKey(answer(500, {}), storage), true, 'kept: no second request');
-  assert.equal(calls.length, n);
-  // No page key at all: nothing to ask with.
-  takePageKey({ hash: '', pathname: '/', search: '' }, store(), null);
-  assert.equal(await ensureEditorKey(() => assert.fail('asked without a page key'), store()), false);
 });
 
 test('Bug #09: ensureMediaKey, mediaURL, and stale mediaKey clearing on pageKey rotation', async () => {
   const storage = store();
-  takePageKey({ hash: '#loom-key=' + K + '&loom-editor=' + E, pathname: '/', search: '' }, storage, null);
+  takePageKey({ hash: '#loom-key=' + K, pathname: '/', search: '' }, storage, null);
   assert.equal(mediaKey(), '');
   assert.equal(mediaURL('/api/image?ws=w1&path=%2Fa.png'), '/api/image?ws=w1&path=%2Fa.png', 'no media key yet');
 
@@ -116,7 +84,7 @@ test('Bug #09: ensureMediaKey, mediaURL, and stale mediaKey clearing on pageKey 
   assert.equal(mediaKey(), M);
 
   // Fresh #loom-key= with rotated key clears mediaKey and removes stale storage entries.
-  takePageKey({ hash: '#loom-key=' + K2 + '&loom-editor=' + E, pathname: '/', search: '' }, storage, null);
+  takePageKey({ hash: '#loom-key=' + K2, pathname: '/', search: '' }, storage, null);
   assert.equal(mediaKey(), '');
   assert.equal(storage.m.has('loom.mediaKey'), false);
   assert.equal(storage.m.has('loom.mediaKeyOwner'), false);
@@ -146,7 +114,7 @@ test('F03/F05: strict mediaKeyOwner, same-session #loom-key restore, atomic quot
 
   // 2. Reload via #loom-key=<same key> restores valid cached mediaKey when prevOwner === key.
   storage.setItem('loom.mediaKeyOwner', K);
-  takePageKey({ hash: '#loom-key=' + K + '&loom-editor=' + E, pathname: '/', search: '' }, storage, null);
+  takePageKey({ hash: '#loom-key=' + K, pathname: '/', search: '' }, storage, null);
   assert.equal(mediaKey(), M, 'F03: same-session #loom-key reload preserves matching cached mediaKey');
   assert.equal(storage.m.get('loom.mediaKey'), M);
   assert.equal(storage.m.get('loom.mediaKeyOwner'), K);
@@ -161,7 +129,7 @@ test('F03/F05: strict mediaKeyOwner, same-session #loom-key restore, atomic quot
       this.m.set(k, String(v));
     },
   };
-  takePageKey({ hash: '#loom-key=' + K2 + '&loom-editor=' + E, pathname: '/', search: '' }, quotaStore, null);
+  takePageKey({ hash: '#loom-key=' + K2, pathname: '/', search: '' }, quotaStore, null);
   assert.equal(mediaKey(), '');
   assert.equal(quotaStore.m.has('loom.mediaKey'), false, 'F05: stale mediaKey cleared before STORE write');
   assert.equal(quotaStore.m.has('loom.mediaKeyOwner'), false, 'F05: stale mediaKeyOwner cleared before STORE write');

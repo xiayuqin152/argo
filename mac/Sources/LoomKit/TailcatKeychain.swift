@@ -1,65 +1,64 @@
-#if canImport(Security)
 import Foundation
-import Security
 
-/// The gateway device tokens, one generic password per saved host in the
-/// login keychain (api.md v1.14: 「token 在钥匙串」). Readable after the first
-/// unlock so a reconnect after wake works with the screen locked; never
-/// synced to other devices.
+/// The Tailcat credentials, one `0600` file per saved host in the local
+/// credential store (`~/Library/Application Support/Loom/.loom-credentials`).
+/// Credentials previously stored in the legacy login keychain
+/// (`dev.loom.Loom.tailcat`) are migrated lazily on first read, after which
+/// reads never touch Keychain.
 public enum TailcatCredentialStore {
     public static let service = "dev.loom.Loom.tailcat"
 
-    private static func query(_ id: UUID) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: id.uuidString,
-        ]
-    }
-
-    /// Stores (or replaces) the token for a host.
+    /// Stores (or replaces) the Tailcat credential for a host in local `0600`
+    /// storage and best-effort removes any legacy Keychain entry non-interactively.
     public static func save(_ token: String, for id: UUID) throws {
-        guard TailcatCode.validAddress(token) else { throw LoomError.message("内部错误：Tailcat 凭据格式不对") }
-        let data = Data(token.utf8)
-        let update: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        var status = SecItemUpdate(query(id) as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = query(id)
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            add[kSecAttrLabel as String] = "Argo 远程凭据"
-            add[kSecAttrDescription as String] = "Argo 网关Tailcat 凭据"
-            status = SecItemAdd(add as CFDictionary, nil)
+        try save(token, for: id, store: .shared)
+    }
+
+    static func save(_ token: String, for id: UUID, store: LocalCredentialStore) throws {
+        guard TailcatCode.validAddress(token) else {
+            throw LoomError.message("内部错误：Tailcat 凭据格式不对")
         }
-        guard status == errSecSuccess else {
-            throw LoomError.message("无法把Tailcat 凭据存进钥匙串：\(describe(status))")
+        do {
+            try store.save(token, for: id, kind: .tailcat)
+        } catch {
+            throw LoomError.message("无法把 Tailcat 凭据存进本地凭据存储：\(error.localizedDescription)")
         }
     }
 
-    /// The token, nil when there is none; other keychain failures throw.
+    /// The Tailcat credential, nil when there is none; local store safety
+    /// errors or legacy keychain failures throw.
     public static func read(_ id: UUID) throws -> String? {
-        var q = query(id)
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else {
-            throw LoomError.message("无法从钥匙串读取Tailcat 凭据：\(describe(status))")
+        try read(id, store: .shared)
+    }
+
+    static func read(_ id: UUID, store: LocalCredentialStore) throws -> String? {
+        do {
+            return try store.read(id, kind: .tailcat, validate: TailcatCode.validAddress)
+        } catch {
+            throw LoomError.message("无法从凭据存储读取 Tailcat 凭据：\(error.localizedDescription)")
         }
-        let token = String(decoding: data, as: UTF8.self)
-        return TailcatCode.validAddress(token) ? token : nil
+    }
+
+    /// Reads the Tailcat credential without showing any UI, returning both its
+    /// launch access state and the validated credential when available.
+    public static func readNonInteractive(_ id: UUID) -> (access: TokenAccess, token: String?) {
+        readNonInteractive(id, store: .shared)
+    }
+
+    static func readNonInteractive(_ id: UUID, store: LocalCredentialStore) -> (access: TokenAccess, token: String?) {
+        store.readNonInteractive(id, kind: .tailcat, validate: TailcatCode.validAddress)
+    }
+
+    /// Whether the Tailcat credential is readable right now without any UI.
+    public static func access(_ id: UUID) -> TokenAccess {
+        readNonInteractive(id).access
     }
 
     public static func delete(_ id: UUID) {
-        SecItemDelete(query(id) as CFDictionary)
+        delete(id, store: .shared)
     }
 
-    private static func describe(_ status: OSStatus) -> String {
-        (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
+    static func delete(_ id: UUID, store: LocalCredentialStore) {
+        store.delete(id, kind: .tailcat)
     }
 }
-#endif

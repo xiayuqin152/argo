@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
+	"loom/internal/paths"
 	"loom/internal/ptyd"
 	"loom/internal/testisolate"
 	"loom/internal/workspace"
@@ -204,9 +206,8 @@ func TestSession(t *testing.T) {
 	}
 }
 
-// Dedup key: agents with the same cwd and native session (a re-offered entry,
-// or two entries of one session) collapse to one; runs without a session are
-// kept apart by run id.
+// Two entries for a native session in one cwd collapse even if they spell its
+// home differently. A separate home can have a separate session with that ID.
 func TestDedupKey(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
 	home := t.TempDir()
@@ -215,13 +216,17 @@ func TestDedupKey(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0700); err != nil {
 		t.Fatal(err)
 	}
-	mk := func(cwd, sid string) model.Manifest {
-		m := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, Profile: model.Profile{Engine: "claude"}, RootSessionID: sid}
+	alias := filepath.Join(t.TempDir(), "home alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(cwd, sid, nativeHome string) model.Manifest {
+		m := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, Profile: model.Profile{Engine: "claude"}, NativeHome: nativeHome, RootSessionID: sid}
 		if err := store.Create(m); err != nil {
 			t.Fatal(err)
 		}
 		if sid != "" {
-			p := filepath.Join(home, "projects", providers.ClaudeProjectPath(cwd), sid+".jsonl")
+			p := providers.ClaudeTranscriptPath(providers.NativeHome(m), cwd, sid)
 			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -231,11 +236,12 @@ func TestDedupKey(t *testing.T) {
 		}
 		return m
 	}
-	a := mk(cwd, "sid-1")
-	b := mk(cwd, "sid-1") // another run, same cwd and session
-	c := mk(cwd, "sid-2")
-	d := mk(filepath.Join(cwd, "sub"), "sid-1")
-	e := mk(cwd, "")
+	a := mk(cwd, "sid-1", "") // legacy default home
+	b := mk(cwd, "sid-1", alias)
+	c := mk(cwd, "sid-2", home)
+	d := mk(filepath.Join(cwd, "sub"), "sid-1", home)
+	e := mk(cwd, "", home)
+	f := mk(cwd, "sid-1", t.TempDir())
 	if err := os.MkdirAll(filepath.Join(cwd, "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -243,8 +249,37 @@ func TestDedupKey(t *testing.T) {
 	if key(a.ID) != key(b.ID) {
 		t.Fatalf("same cwd+session: %q != %q", key(a.ID), key(b.ID))
 	}
-	if key(a.ID) == key(c.ID) || key(a.ID) == key(d.ID) || key(a.ID) == key(e.ID) {
-		t.Fatalf("different sessions/cwds collapsed: %q %q %q", key(c.ID), key(d.ID), key(e.ID))
+	if key(a.ID) == key(c.ID) || key(a.ID) == key(d.ID) || key(a.ID) == key(e.ID) || key(a.ID) == key(f.ID) {
+		t.Fatalf("different sessions, cwds or homes collapsed: %q %q %q %q", key(c.ID), key(d.ID), key(e.ID), key(f.ID))
+	}
+	other := mk(cwd, "sid-1", home)
+	otherPath := providers.ClaudeTranscriptPath(t.TempDir(), cwd, other.RootSessionID)
+	if err := os.MkdirAll(filepath.Dir(otherPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Write(other.ID, "binding.json", providers.Binding{SessionID: other.RootSessionID, Transcript: otherPath}); err != nil {
+		t.Fatal(err)
+	}
+	if key(a.ID) == key(other.ID) {
+		t.Error("restore collapsed copies in separate native homes")
+	}
+	codex := model.Manifest{Version: 1, ID: store.NewID(), CWD: cwd, NativeHome: home, Profile: model.Profile{Engine: "codex"}, RootSessionID: a.RootSessionID}
+	if err := store.Create(codex); err != nil {
+		t.Fatal(err)
+	}
+	if key(a.ID) == key(codex.ID) {
+		t.Error("restore collapsed Claude and Codex")
+	}
+	first := key(codex.ID)
+	codex.ID, codex.NativeHome = store.NewID(), alias
+	if err := store.Create(codex); err != nil {
+		t.Fatal(err)
+	}
+	if first != key(codex.ID) {
+		t.Error("restore treated a home alias as a separate session")
 	}
 }
 
@@ -475,6 +510,151 @@ func TestFailedItemSplitsTheLaunchError(t *testing.T) {
 	}
 }
 
+// After repeated disconnects the pending list can contain several launches
+// of the same run. Only the selected terminal for the current launch can win.
+func TestRestorePrefersCurrentLaunch(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	root := t.TempDir()
+	s, st, paths := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "restore", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Hour)
+	for _, run := range []string{"a", "b"} {
+		m := model.Manifest{Version: 1, ID: run, CWD: root, WorkspaceID: ws.ID, Created: start,
+			LaunchID: "L-" + run, RootSessionID: store.UUID(),
+			Profile: model.Profile{Engine: "codex", Command: "/bin/false"}}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := func(run, id, launch string, offset time.Duration) ptyd.ManifestEntry {
+		meta, _ := json.Marshal(agentMeta{Run: run, Launch: launch, Engine: "codex"})
+		return ptyd.ManifestEntry{ID: id, WS: ws.ID, CWD: root, Context: "task:" + id, Agent: meta, Created: start.Add(offset)}
+	}
+	if err := ptyd.UpdateRestorable(paths, func([]ptyd.ManifestEntry) []ptyd.ManifestEntry {
+		return []ptyd.ManifestEntry{
+			entry("a", "old-a", "prior-a", 0), entry("b", "current-b", "L-b", time.Minute),
+			entry("a", "current-a", "L-a", 2*time.Minute), entry("b", "old-b", "prior-b", 3*time.Minute),
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.o.PTY = func() *ptyd.Client { return &ptyd.Client{Socket: filepath.Join(root, "absent.sock")} }
+	s.o.Gap = -1
+	var launched []string
+	fail := true
+	s.o.Launch = func(m model.Manifest, _, _, _, context string, _, _ int, _ ...bool) (ptyd.Info, error) {
+		launched = append(launched, context)
+		if fail && m.ID == "b" {
+			return ptyd.Info{}, errors.New("fixture launch failed")
+		}
+		return ptyd.Info{ID: "new-" + m.ID}, nil
+	}
+	post := func(status int, ids ...string) result {
+		t.Helper()
+		body, _ := json.Marshal(request{WS: ws.ID, IDs: ids})
+		w := do(t, s, bytes.NewReader(body))
+		var got result
+		if w.Code != status || (status == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &got) != nil) {
+			t.Fatalf("restore %v: %d %s", ids, w.Code, w.Body)
+		}
+		return got
+	}
+	if got := post(http.StatusOK, "old-a"); len(launched) != 0 || len(got.Failed) != 1 || got.Failed[0].From != "old-a" {
+		t.Fatalf("stale selection: launched=%v result=%+v", launched, got)
+	}
+	got := post(http.StatusOK, "old-b", "current-a", "current-b", "old-a")
+	if !reflect.DeepEqual(launched, []string{"task:current-a", "task:current-b"}) ||
+		len(got.Restored) != 1 || got.Restored[0].From != "current-a" || got.Restored[0].ID != "new-a" || !got.Restored[0].Resumed ||
+		len(got.Failed) != 1 || got.Failed[0].From != "current-b" || len(got.Skipped) != 2 {
+		t.Fatalf("mixed batch: launched=%v result=%+v", launched, got)
+	}
+	if pending, err := ptyd.Restorable(paths); err != nil || len(pending) != 1 || pending[0].ID != "current-b" {
+		t.Fatalf("pending after failure: %+v %v", pending, err)
+	}
+	fail = false
+	if got := post(http.StatusOK, "current-b"); len(got.Restored) != 1 || got.Restored[0].From != "current-b" {
+		t.Fatalf("retry: %+v", got)
+	}
+	post(http.StatusNotFound, "current-b")
+	if got := post(http.StatusOK); len(got.Restored)+len(got.Skipped)+len(got.Failed) != 0 || len(launched) != 3 {
+		t.Fatalf("repeat: launched=%v result=%+v", launched, got)
+	}
+}
+
+func TestRestoreDropsStaleEndedAgent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	s, st, _ := newTestService(t, root)
+	ws, err := workspacetest.Create(st, "restore", []workspace.Root{{Path: root, Kind: workspace.KindFolder}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := model.Manifest{
+		Version: 1, ID: store.NewID(), CWD: root, WorkspaceID: ws.ID, LaunchID: "released",
+		Profile: model.Profile{Name: "fixture", Engine: "codex", Command: "/bin/sh"},
+	}
+	if err := store.Create(m); err != nil {
+		t.Fatal(err)
+	}
+	ended, _ := json.Marshal(agentMeta{Run: m.ID, Launch: m.LaunchID, Engine: m.Profile.Engine})
+	released := ptyd.ManifestEntry{
+		ID: "released-shell", WS: ws.ID, CWD: root, Context: "task:fixture", Title: "released shell", Pinned: true,
+		EndedAgent: ended, Creator: &ptyd.TerminalCreator{Execution: "fixture"},
+	}
+	if spec, err := s.shellSpec(ws, released, 80, 24); err != nil || !bytes.Equal(spec.EndedAgent, ended) {
+		t.Fatalf("current EndedAgent: %s, err %v", spec.EndedAgent, err)
+	}
+	legacyRun := m
+	legacyRun.ID, legacyRun.LaunchID = store.NewID(), ""
+	if err := store.Create(legacyRun); err != nil {
+		t.Fatal(err)
+	}
+	for _, meta := range []agentMeta{{Run: m.ID}, {Run: legacyRun.ID, Launch: "unknown"}, {Run: store.NewID(), Launch: "unavailable"}} {
+		legacy := released
+		legacy.EndedAgent, _ = json.Marshal(meta)
+		if spec, err := s.shellSpec(ws, legacy, 80, 24); err != nil || !bytes.Equal(spec.EndedAgent, legacy.EndedAgent) {
+			t.Fatalf("lost released shell history without a superseding launch: %s, err %v", spec.EndedAgent, err)
+		}
+	}
+
+	launch := m.LaunchID
+	s.o.Launch = func(got model.Manifest, cli, ws, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
+		if got.ID != m.ID || got.LaunchID == "" || got.LaunchID == launch {
+			t.Fatalf("expected a new launch of the same run, got %s/%s", got.ID, got.LaunchID)
+		}
+		launch = got.LaunchID
+		return ptyd.Info{ID: "active-terminal", Alive: true}, nil
+	}
+	// Restart A after its original terminal has become a shell. After cold
+	// start, restore the active Agent before restoring that retained shell.
+	if _, _, err := s.Reopen(ws.ID, m.ID, "", "", 80, 24, nil); err != nil {
+		t.Fatal(err)
+	}
+	active, _ := json.Marshal(agentMeta{Run: m.ID, Launch: launch, Engine: m.Profile.Engine})
+	entry := ptyd.ManifestEntry{ID: "active-a", WS: ws.ID, CWD: root, Agent: active}
+	if _, _, err := s.reopenAgent(ws, entry, agentOf(entry), 80, 24, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.shellSpec(ws, released, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.EndedAgent) != 0 {
+		t.Fatalf("superseded EndedAgent was restored: %s", got.EndedAgent)
+	}
+	want := ptyd.CreateSpec{
+		WS: ws.ID, WSName: ws.Name, CWD: root, Cols: 80, Rows: 24,
+		Context: released.Context, Title: released.Title, Creator: released.Creator,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored shell spec = %+v, want %+v", got, want)
+	}
+}
+
 // Audit #6: a restored agent starts through the shared launch path, with the
 // CLI the profile detected (not only what PATH finds).
 func TestReopenAgentUsesTheSharedLaunch(t *testing.T) {
@@ -625,7 +805,7 @@ func TestReopenAgentOnAnotherProfile(t *testing.T) {
 	}
 	script := func(name string) string {
 		p := filepath.Join(t.TempDir(), name)
-		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0700); err != nil {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nprintf '%s' \"$CLAUDE_CONFIG_DIR\"\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -633,8 +813,11 @@ func TestReopenAgentOnAnotherProfile(t *testing.T) {
 	from, to := script("claude-a"), script("claude-b")
 	m := model.Manifest{Version: 1, ID: store.NewID(), CWD: root, LaunchID: "old", RootSessionID: "sid-1", NativeHome: t.TempDir(),
 		Profile: model.Profile{Name: "A", Command: "claude-a", Path: from, Engine: "claude"}}
-	// An explicit profile switch resumes an existing native conversation.
-	transcript := providers.ClaudeTranscriptPath(m.NativeHome, root, m.RootSessionID)
+	// The observed conversation lives in a different home from the older
+	// launch record. Reopening and the manifest commit must agree on it.
+	home := paths.Canonical(t.TempDir())
+	transcript := providers.ClaudeTranscriptPath(home, root, m.RootSessionID)
+	m.Transcript = transcript
 	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +827,7 @@ func TestReopenAgentOnAnotherProfile(t *testing.T) {
 	if err := store.Create(m); err != nil {
 		t.Fatal(err)
 	}
-	target := model.Profile{Name: "B", Command: "claude-b", Path: to, Engine: "claude", Args: []string{"--model", "x"}}
+	target := model.Profile{Name: "B", Command: "claude-b", Path: to, Engine: "claude", NativeHome: home, Args: []string{"--model", "x"}}
 	entry := ptyd.ManifestEntry{ID: "e1", WS: ws.ID, CWD: root}
 
 	var gotCLI string
@@ -657,21 +840,26 @@ func TestReopenAgentOnAnotherProfile(t *testing.T) {
 	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, &target); !errors.Is(err, fail) {
 		t.Fatalf("failed launch: %v", err)
 	}
-	if gotCLI != to || got.Profile.Name != "B" || got.Profile.Args[1] != "x" {
+	if gotCLI != to || got.Profile.Name != "B" || got.Profile.Args[1] != "x" || got.NativeHome != home {
 		t.Fatalf("the failed attempt started cli=%q profile=%+v", gotCLI, got.Profile)
 	}
-	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "A" || saved.LaunchID != "old" {
-		t.Fatalf("a failed launch left profile %q launch %q, want A and old", saved.Profile.Name, saved.LaunchID)
+	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "A" || saved.LaunchID != "old" || saved.NativeHome != m.NativeHome {
+		t.Fatalf("a failed launch left profile %q launch %q home %q", saved.Profile.Name, saved.LaunchID, saved.NativeHome)
 	}
 
 	s.o.Launch = func(lm model.Manifest, c, w, cwd, context string, cols, rows int, viewer ...bool) (ptyd.Info, error) {
 		gotCLI, got = c, lm
+		cmd := exec.Command(c)
+		cmd.Env = providers.AgentHomeEnvironment(os.Environ(), lm)
+		if out, err := cmd.Output(); err != nil || string(out) != home {
+			t.Fatalf("fake CLI received CLAUDE_CONFIG_DIR=%q, want %q: %v", out, home, err)
+		}
 		return ptyd.Info{ID: "t1"}, nil
 	}
 	if _, _, err := s.reopenAgent(ws, entry, &agentMeta{Run: m.ID}, 80, 24, &target); err != nil {
 		t.Fatalf("reopen on B: %v", err)
 	}
-	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "B" || saved.Profile.Command != "claude-b" || saved.LaunchID == "old" || saved.LaunchID != got.LaunchID {
+	if saved, _ := store.Manifest(m.ID); saved.Profile.Name != "B" || saved.Profile.Command != "claude-b" || saved.LaunchID == "old" || saved.LaunchID != got.LaunchID || saved.NativeHome != home {
 		t.Fatalf("saved %+v, launched %q", saved.Profile, got.LaunchID)
 	}
 

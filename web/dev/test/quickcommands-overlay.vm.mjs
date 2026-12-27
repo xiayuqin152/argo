@@ -58,8 +58,8 @@ async function page({ commandsList = null, profileGate = null } = {}) {
     'perf.js': { count: noop },
     'page-state.js': { hydratePageState: noop, mirrorWrite: noop },
     'time-text.js': Object.fromEntries(['whenText', 'relText', 'waitText', 'fullText', 'overnight'].map(k => [k, String])),
+    'profiles-cache.js': { refreshProfiles: () => { profileReads.push({ ...scope }); return profileGate ? profileGate.promise : Promise.resolve([]); } },
     'state.js': { app, hostIdentity: () => scope.hostID,
-      loadProfiles: () => { profileReads.push({ ...scope }); return profileGate ? profileGate.promise : Promise.resolve([]); },
       focusRef: () => ({ hostID: scope.hostID, wsID: app.wsId }),
       stillFocused: ref => !!ref && ref.hostID === scope.hostID && ref.wsID === app.wsId },
     'host-client.js': { activeHostID: () => currentHost, HostScopedMap },
@@ -215,7 +215,7 @@ function watchRecent(p) {
   const writes = [];
   const original = p.util.store.set;
   p.util.store.set = (key, value) => {
-    if (key === 'loom.quickCommands.recent') writes.push(value);
+    if (key.startsWith('loom.quickCommands.recent.')) writes.push(value);
     return original(key, value);
   };
   return writes;

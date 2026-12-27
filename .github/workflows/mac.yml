@@ -74,59 +74,8 @@ jobs:
           set -euo pipefail
           app=mac/build/Argo.app
           arch="${{ matrix.arch }}"
-          swift_arch="${{ matrix.swift_arch }}"
-          lipo_archs="$(lipo -archs "$app/Contents/MacOS/Argo")"
-          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "Argo arch: $lipo_archs" >&2; exit 1;; esac
-          lipo_archs="$(lipo -archs "$app/Contents/Resources/tailcat/darwin-$arch/argo-tailcat")"
-          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "tailcat arch: $lipo_archs" >&2; exit 1;; esac
-          lipo_archs="$(lipo -archs "$app/Contents/Resources/local/darwin-$arch/argo")"
-          case " $lipo_archs " in *" $swift_arch "*) ;; *) echo "local argo arch: $lipo_archs" >&2; exit 1;; esac
-          codesign --verify --strict "$app"
-          if go version -m "$app/Contents/Resources/local/darwin-$arch/argo" | grep -q 'tailcatbundle'; then
-            echo "local argo must not embed the remote Tailcat helper" >&2
-            exit 1
-          fi
-          if ! go version -m "$app/Contents/Resources/local/darwin-$arch/argo" | grep -q 'herdrcorebundle'; then
-            echo "local argo must embed the herdr-core seed" >&2
-            exit 1
-          fi
-          python3 - "$app" "$arch" <<'PY'
-          import hashlib
-          import json
-          import sys
-          from pathlib import Path
-
-          app, arch = Path(sys.argv[1]), sys.argv[2]
-          res = app / "Contents/Resources"
-
-          def digest(path):
-              data = path.read_bytes()
-              return len(data), hashlib.sha256(data).hexdigest()
-
-          remote = json.loads((res / "remote/manifest.json").read_text())
-          assert remote["loomd"]["version"], "remote manifest lacks version"
-          assert set(remote["files"]) == {"linux-amd64/argo", "linux-arm64/argo"}, remote["files"]
-          for name, entry in remote["files"].items():
-              size, sha = digest(res / "remote" / name)
-              assert size == entry["size"] and sha == entry["sha256"], name
-
-          tailcat = json.loads((res / "tailcat/manifest.json").read_text())
-          assert set(tailcat) == {f"darwin-{arch}/argo-tailcat"}, tailcat
-          for name, entry in tailcat.items():
-              size, sha = digest(res / "tailcat" / name)
-              assert size == entry["size"] and sha == entry["sha256"], name
-          assert (res / "tailcat/licenses/modules.json").is_file()
-
-          local = json.loads((res / "local/manifest.json").read_text())
-          assert set(local["files"]) == {f"darwin-{arch}/argo"}, local["files"]
-          for name, entry in local["files"].items():
-              size, sha = digest(res / "local" / name)
-              assert size == entry["size"] and sha == entry["sha256"], name
-          assert local["loomd"]["version"] and local["loomd"]["commit"]
-          assert local["loomd"]["ptyd"] is not None
-
-          print(json.dumps({"remote": remote, "tailcat": tailcat, "local": local}, indent=2))
-          PY
+          codesign --verify --strict --deep "$app"
+          python3 scripts/verify-mac-bundle.py "$app" --arch "$arch"
       - name: Size report
         run: |
           python3 scripts/package-size-report.py mac/build/Argo.app --top 20

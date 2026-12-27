@@ -31,9 +31,8 @@ final class HostActions {
             if let session, case .stopped = session.core.state { session.manualReconnect() }
             else { session?.startIfNeeded() }
         case "reconnect", "upgrade":
-            // A new recovery cycle with a fresh U049 budget. For a host whose
-            // loomd is below the minimum protocol (D64) it pushes the bundled
-            // loomd first, whatever the automatic-upgrade switch says.
+            // Older pages may still call reconnect "upgrade". Both actions
+            // start a connection cycle against the service already installed.
             session?.manualReconnect()
         case "add":
             pair(existing: nil, window: window)
@@ -63,13 +62,18 @@ final class HostActions {
 
     private func pair(existing: LoomHost?, window: NSWindow?) {
         guard writable(window) else { return }
-        present(on: window) { close in
-            PairingSheet(existing: existing) { saved in
-                // A host that was already saved (paired again) is not connecting
-                // on its own: start it with a fresh budget. A new host connects
-                // as soon as its session is created.
-                if let session = HostSessionCenter.shared.existingSession(saved.id), !session.isConnecting, !session.isOnline {
-                    session.manualReconnect()
+        present(on: window, host: existing?.id) { close in
+            PairingSheet(existing: existing) { saved, isExisting in
+                // A host that was already saved (paired again) must restart with
+                // its fresh pairing credentials even if an old tunnel or connect
+                // pass is still active. A new host connects as soon as its
+                // session is created.
+                if let session = HostSessionCenter.shared.existingSession(saved.id) {
+                    if isExisting {
+                        session.reconnectAfterRepair()
+                    } else if !session.isConnecting, !session.isOnline {
+                        session.manualReconnect()
+                    }
                 }
                 close()
             } cancel: {
@@ -80,19 +84,39 @@ final class HostActions {
 
     private func edit(_ host: LoomHost, window: NSWindow?) {
         guard writable(window) else { return }
-        present(on: window) { close in
-            HostEditor(host: host) { _ in
+        present(on: window, host: host.id) { close in
+            HostEditor(host: host) { saved, credentialsChanged in
+                if credentialsChanged {
+                    HostSessionCenter.shared.existingSession(saved.id)?.reconnectForCredentialsChange()
+                }
                 close()
             } repair: { [weak self, weak window] in
                 self?.dismissSheet { [weak self, weak window] in
-                    guard let self, let window else { return }
-                    let current = HostStore.shared.host(host.id) ?? host
+                    guard let self, let window, let current = HostStore.shared.host(host.id) else { return }
                     self.pair(existing: current, window: window)
                 }
             } cancel: {
                 close()
             }
         }
+    }
+
+    private func presentAlert(
+        _ alert: NSAlert,
+        on window: NSWindow,
+        host: UUID? = nil,
+        onFinish: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil
+    ) async -> NSApplication.ModalResponse {
+        if let controller = window.windowController as? LoomWindowController {
+            return await controller.presentAlert(alert, host: host, onFinish: onFinish)
+        }
+        let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated { continuation.resume(returning: response) }
+            }
+        }
+        onFinish?(response)
+        return response
     }
 
     private func writable(_ window: NSWindow?) -> Bool {
@@ -102,7 +126,10 @@ final class HostActions {
         alert.messageText = "远程列表现在是只读的"
         alert.informativeText = HostStore.shared.storageError ?? "保存远程的文件不可写，请检查后重启 Argo。"
         alert.addButton(withTitle: "好")
-        alert.beginSheetModal(for: window)
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window else { return }
+            _ = await self.presentAlert(alert, on: window)
+        }
         return false
     }
 
@@ -113,22 +140,27 @@ final class HostActions {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除「\(host.displayName)」？"
-        alert.informativeText = "删除这台远程的连接配置、钥匙串里的设备凭据，以及这台 Mac 上保存的布局、浏览器 Cookie、登录态、浏览历史、网页缩放、浏览器设置、Mac 能力授权和 Mac 能力审计日志。远程上的 Argo、终端和文件不受影响。远程上可用 argo devices revoke 撤销这台 Mac。"
+        alert.informativeText = "删除这台远程的连接配置、本地凭据存储里的设备凭据，以及这台 Mac 上保存的布局、浏览器 Cookie、登录态、浏览历史、网页缩放、浏览器设置、Mac 能力授权和 Mac 能力审计日志。远程上的 Argo、终端和文件不受影响。远程上可用 argo devices revoke 撤销这台 Mac。"
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")
         alert.buttons.first?.hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn else { return }
-            Task { @MainActor in
+        Task { @MainActor [weak self, weak window] in
+            guard let self, let window, HostStore.shared.host(host.id) != nil else { return }
+            _ = await self.presentAlert(alert, on: window, host: host.id) { [weak self, weak window] response in
+                guard response == .alertFirstButtonReturn else { return }
+                guard HostStore.shared.host(host.id) != nil else { return }
                 AppDelegate.shared?.removeHost(host.id)
-                HostStore.shared.delete(host.id) { [weak window] failures in
-                    guard let window, !failures.isEmpty else { return }
+                HostStore.shared.delete(host.id) { [weak self, weak window] failures in
+                    guard let self, let window, !failures.isEmpty else { return }
                     let failure = NSAlert()
                     failure.alertStyle = .warning
                     failure.messageText = "「\(host.displayName)」已删除，但本地数据没有全部清理"
                     failure.informativeText = failures.joined(separator: "\n")
                     failure.addButton(withTitle: "好")
-                    failure.beginSheetModal(for: window)
+                    Task { @MainActor [weak self, weak window] in
+                        guard let self, let window else { return }
+                        _ = await self.presentAlert(failure, on: window)
+                    }
                 }
             }
         }
@@ -140,7 +172,11 @@ final class HostActions {
     /// instead of capturing the window: capturing it would make a cycle through
     /// the hosting view. Closing the parent window or finishing `beginSheet`
     /// always clears the slot so a later sheet is never locked out.
-    private func present<Content: View>(on window: NSWindow?, _ content: (@escaping () -> Void) -> Content) {
+    private func present<Content: View>(
+        on window: NSWindow?,
+        host: UUID? = nil,
+        _ content: (@escaping () -> Void) -> Content
+    ) {
         guard let window, sheet == nil else { return }
         sheetID &+= 1
         let id = sheetID
@@ -163,6 +199,24 @@ final class HostActions {
             MainActor.assumeIsolated {
                 self?.handleParentWindowClose(id: id)
             }
+        }
+        if let controller = window.windowController as? LoomWindowController {
+            Task { @MainActor [weak self, weak controller] in
+                guard let self, self.sheetID == id, self.sheet === created else { return }
+                guard let controller else {
+                    self.finishSheet(id: id, runAfterDismiss: false)
+                    return
+                }
+                if let host, HostStore.shared.host(host) == nil {
+                    self.finishSheet(id: id, runAfterDismiss: false)
+                    return
+                }
+                let response = await controller.presentSheet(created, host: host) { [weak self] response in
+                    self?.finishSheet(id: id, runAfterDismiss: response != .abort)
+                }
+                self.finishSheet(id: id, runAfterDismiss: response != .abort)
+            }
+            return
         }
         window.beginSheet(created) { [weak self] _ in
             MainActor.assumeIsolated {

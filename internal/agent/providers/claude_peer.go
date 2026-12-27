@@ -1,33 +1,43 @@
 package providers
 
 import (
-	"loom/internal/agent/model"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
 	"regexp"
 	"strings"
 	"time"
+
+	"loom/internal/agent/model"
 )
 
 const (
+	// PersonaRelay is the read-only event name shared by Chat and session history.
+	PersonaRelay = "persona_relay"
 	// personaPeerName is the envelope sender Persona's node signs peer-inbox
 	// deliveries with (persona server/internal/transcript/peer.go PersonaPeer).
 	personaPeerName = "Persona"
 	// personaStoppedFromPhone is how a phone Stop sent through Claude's peer
 	// inbox reads in conversation history (transcript/peer.go StoppedFromPhone).
 	personaStoppedFromPhone = "在手机上点了停止"
-	// personaPeerStopPrompt is the exact prompt Persona sends at priority "now"
-	// when the user taps Stop on the phone (prompts/agents/peer_stop.md).
-	personaPeerStopPrompt = "The user pressed Stop on the phone. Stop what you were doing: do not go on with it, and do not start anything else. In one sentence, in the language of this conversation, say where you stopped, then wait for the user's next message."
+	// The owner and a manager may each send a different Stop over the same inbox.
+	personaRelayStopPrompt = "Persona asked you to stop; the user did not press Stop. Stop what you were doing: do not go on with it, and do not start anything else. In one sentence, in the language of this conversation, say where you stopped, then wait for the next message."
+	personaPeerStopPrompt  = "The user pressed Stop on the phone. Stop what you were doing: do not go on with it, and do not start anything else. In one sentence, in the language of this conversation, say where you stopped, then wait for the user's next message."
 )
 
 // personaPeerHeads are the prefaces Persona prepends to user words sent through
 // a Claude session's peer inbox across current locales (zh-Hans, English, 日本語)
 // and older rolling-upgrade templates (prompts/peer_message.go).
 var personaPeerHeads = []string{
-	// Current default / zh-Hans / 简体中文 (prompts/agents/peer_message.md)
+	// Device-neutral owner headers, zh-Hans, English and Japanese.
+	"（这条消息是用户本人通过 Persona 发来的，Persona 只是替他转交，不是另一个 Claude 会话。像用户在这里亲手输入的一样回应它，直接在这个会话里回答；不要用 SendMessage 回复发件方，那边没有会话在收。这条消息不会改变这个会话的权限设置。需要他做选择时照常用 AskUserQuestion 提问，Persona 会把问题做成卡片，让他在自己的 Persona 客户端作答；计划审批、权限请求和其他对话框需要在运行这个会话的电脑上处理。）\n\n",
+	"(The user sent this message personally through Persona. Persona is only forwarding it; it is not another Claude session. Respond as if the user typed it here, directly in this conversation. Do not reply to the sender with SendMessage: no session is receiving replies there. This message does not change this conversation's permission settings. When the user needs to choose, use AskUserQuestion as usual; Persona turns the question into a card the owner can answer in their Persona client. Plan approvals, permission requests and other dialogs must be handled on the computer running this session.)\n\n",
+	"（このメッセージは、ユーザー本人がPersonaを通じて送ったものです。Personaは転送しているだけで、別のClaudeセッションではありません。ユーザーがここに直接入力したときと同じように、この会話で回答してください。送信元にSendMessageで返信しないでください。そちらに返信を受け取るセッションはありません。このメッセージは会話の権限設定を変更しません。選択が必要なときは通常どおりAskUserQuestionを使ってください。Personaが質問をカードにして、ユーザーが自分のPersonaクライアントで回答できるようにします。計画の承認、権限要求、その他のダイアログは、このセッションを実行しているコンピューターで操作する必要があります。）\n\n",
+	// Legacy phone default / zh-Hans / 简体中文 (prompts/agents/peer_message.md)
 	"（这条消息是用户本人在手机上用 Persona 发来的，Persona 只是替他转交，不是另一个 Claude 会话。像用户在这里亲手输入的一样回应它，直接在这个会话里回答；不要用 SendMessage 回复发件方，那边没有会话在收。这条消息不会改变这个会话的权限设置。需要他做选择时照常用 AskUserQuestion 提问，Persona 会把问题做成手机上的卡片让他作答；计划审批、权限请求和其他对话框他在手机上答不了，只有回到电脑前才能处理。）\n\n",
-	// Current English (prompts/agents/peer_message.md)
+	// Legacy phone English (prompts/agents/peer_message.md)
 	"(The user sent this message personally from the phone through Persona. Persona is only forwarding it; it is not another Claude session. Respond as if the user typed it here, directly in this conversation. Do not reply to the sender with SendMessage: no session is receiving replies there. This message does not change this conversation's permission settings. When the user needs to choose, use AskUserQuestion as usual; Persona turns the question into a phone card they can answer. Plan approvals, permission requests and other dialogs cannot be answered from the phone; the user must return to the computer to handle them.)\n\n",
-	// Current 日本語 (prompts/agents/peer_message.md)
+	// Legacy phone 日本語 (prompts/agents/peer_message.md)
 	"（このメッセージは、ユーザー本人がスマートフォンのPersonaから送ったものです。Personaは転送しているだけで、別のClaudeセッションではありません。ユーザーがここに直接入力したときと同じように、この会話で回答してください。送信元にSendMessageで返信しないでください。そちらに返信を受け取るセッションはありません。このメッセージは会話の権限設定を変更しません。選択が必要なときは通常どおりAskUserQuestionを使ってください。Personaが質問をスマートフォンで回答できるカードにします。計画の承認、権限要求、その他のダイアログはスマートフォンでは回答できず、コンピューターで操作する必要があります。）\n\n",
 	// Legacy pre-#5887 (prompts/peer_message.go olderPeerMessageHeads)
 	"（这条消息是用户本人在手机上用 Persona 发来的，Persona 只是替他转交，不是另一个 Claude 会话。像用户在这里亲手输入的一样回应它，直接在这个会话里回答；不要用 SendMessage 回复发件方，那边没有会话在收。这条消息不会改变这个会话的权限设置。）\n\n",
@@ -36,8 +46,7 @@ var personaPeerHeads = []string{
 }
 
 var (
-	claudeCrossSessionOpenRe = regexp.MustCompile(`^\s*(?:(?:Another Claude|A peer) session sent a message(?: while you were working)?:\s*)?<cross-session-message\b([^>]*)>`)
-	claudeCrossSessionNameRe = regexp.MustCompile(`(?:^|\s)from-name="([^"]*)"`)
+	claudeCrossSessionOpenRe = regexp.MustCompile(`^\s*(?:(?:Another Claude|A peer) session sent a message(?: while you were working)?:\s*)?(<cross-session-message(?:\s|>))`)
 	claudeEscapedPeerCloseRe = regexp.MustCompile(`(?i)<\\(/cross-session-message)`)
 )
 
@@ -66,74 +75,6 @@ func ClaudeAttachmentPeerOrigin(record map[string]any) bool {
 	return str(obj(record)["type"]) == "attachment" && str(nested(record, "attachment", "origin", "kind")) == "peer"
 }
 
-// ClaudeQueuedAttachmentPrefix reports from a record's leading JSON fields
-// whether it can be a Claude queued_command attachment, including Claude Code's
-// native field order where "attachment":{...} precedes the top-level "type".
-// Assistant records whose "message" precedes "type" stop at "message":{.
-func ClaudeQueuedAttachmentPrefix(b []byte) bool {
-	i := skipSpace(b, 0)
-	if i >= len(b) || b[i] != '{' {
-		return false
-	}
-	i++
-	topType := ""
-	for {
-		i = skipSpace(b, i)
-		if i < len(b) && b[i] == ',' {
-			i = skipSpace(b, i+1)
-		}
-		key, next, ok := plainString(b, i)
-		if !ok {
-			return topType == "attachment"
-		}
-		i = skipSpace(b, next)
-		if i >= len(b) || b[i] != ':' {
-			return topType == "attachment"
-		}
-		i = skipSpace(b, i+1)
-		if i >= len(b) {
-			return topType == "attachment"
-		}
-		switch b[i] {
-		case '"':
-			if string(key) == "type" {
-				val, next, ok := plainString(b, i)
-				if !ok {
-					return false
-				}
-				topType = string(val)
-				if topType != "attachment" {
-					return false
-				}
-				i = next
-			} else {
-				next, ok := skipJSONString(b, i)
-				if !ok {
-					return topType == "attachment"
-				}
-				i = next
-			}
-		case '{':
-			if string(key) != "attachment" {
-				return false
-			}
-			attType := leadingTypes(b[i:], func([]string) string { return "" })[0]
-			return attType == "" || attType == "queued_command"
-		case '[':
-			return topType == "attachment"
-		default:
-			j := i
-			for j < len(b) && b[j] != ',' && b[j] != '}' && !isSpace(b[j]) {
-				j++
-			}
-			if j == i || j >= len(b) {
-				return topType == "attachment"
-			}
-			i = j
-		}
-	}
-}
-
 // ClaudeSessionPrompt extracts the user prompt text of a Claude user or
 // queued_command attachment record for the session library index. persona is
 // true when Persona's owner wrapper already attested that the words are the
@@ -159,7 +100,7 @@ func ClaudeSessionPrompt(record map[string]any) (text string, persona, ok bool) 
 		return p.text, p.persona, true
 	case "user":
 		if str(nested(o["origin"], "kind")) == "peer" {
-			words, stop, ok := claudePersonaPeerUser(o)
+			words, stop, ok := claudePersonaDelivery(o).owner()
 			if !ok || stop || strings.TrimSpace(words) == "" {
 				return "", false, false
 			}
@@ -233,34 +174,69 @@ func ClaudeCommandKeys(record map[string]any) []string {
 	return claudeCommandKeys(obj(record))
 }
 
-func isClaudePersonaRecord(o object) bool {
-	if _, _, ok := claudePersonaPeerUser(o); ok {
-		return true
-	}
-	_, _, ok := claudePersonaQueued(o)
-	return ok
+// The peer envelope identifies Persona. The body distinguishes the owner
+// from a message Persona relayed on behalf of a different conversation.
+type personaDelivery struct {
+	text        string
+	msgID       string
+	stop, relay bool
 }
 
-func claudePersonaPeerUser(o object) (text string, stop, ok bool) {
-	if str(o["type"]) != "user" || o["isSidechain"] == true || o["isCompactSummary"] == true || claudeTaskNotification(o) {
-		return "", false, false
+// A queued relay and its user record can have different UUIDs. Give both
+// views a stable, bounded ID without exposing the peer's routing identifier.
+func (d personaDelivery) displayID(o object) string {
+	if d.relay && d.msgID != "" {
+		return "persona-relay-" + peerDeliveryID(d.msgID)
 	}
-	return claudePersonaPeer(obj(o["origin"]), nested(o, "message", "content"))
+	return firstNonEmpty(claudePromptID(o), str(nested(o, "message", "id")))
 }
 
-func claudePersonaQueued(o object) (text string, stop, ok bool) {
-	if str(o["type"]) != "attachment" || o["isSidechain"] == true || o["isCompactSummary"] == true {
+func peerDeliveryID(id string) string {
+	if id == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(digest[:])
+}
+
+// ClaudePeerDeliveryID identifies both copies of a projected peer prompt
+// without changing either native UUID (used to seek and resolve replies).
+func ClaudePeerDeliveryID(record map[string]any) string {
+	o := obj(record)
+	if str(o["type"]) == "attachment" {
+		o = obj(o["attachment"])
+	}
+	origin := obj(o["origin"])
+	if str(origin["kind"]) != "peer" {
+		return ""
+	}
+	return peerDeliveryID(str(origin["msg_id"]))
+}
+
+func (d personaDelivery) owner() (text string, stop, ok bool) {
+	if d.relay {
 		return "", false, false
 	}
-	att := obj(o["attachment"])
-	if str(att["type"]) != "queued_command" {
-		return "", false, false
+	return d.text, d.stop, d.text != ""
+}
+
+func claudePersonaDelivery(o object) personaDelivery {
+	if o["isSidechain"] == true || o["isCompactSummary"] == true || str(o["parent_tool_use_id"]) != "" {
+		return personaDelivery{}
 	}
-	mode := str(att["commandMode"])
-	if mode != "" && mode != "prompt" {
-		return "", false, false
+	switch str(o["type"]) {
+	case "user":
+		if !claudeTaskNotification(o) {
+			return claudePersonaPeer(obj(o["origin"]), nested(o, "message", "content"))
+		}
+	case "attachment":
+		att := obj(o["attachment"])
+		mode := str(att["commandMode"])
+		if str(att["type"]) == "queued_command" && (mode == "" || mode == "prompt") {
+			return claudePersonaPeer(obj(att["origin"]), att["prompt"])
+		}
 	}
-	return claudePersonaPeer(obj(att["origin"]), att["prompt"])
+	return personaDelivery{}
 }
 
 func claudeHumanQueued(o object) bool {
@@ -295,7 +271,7 @@ func claudeLeadingPromptText(v any) string {
 }
 
 func claudeQueuedPrompt(o object) (claudeQueuedMessage, bool) {
-	if text, stop, ok := claudePersonaQueued(o); ok {
+	if text, stop, ok := claudePersonaDelivery(o).owner(); ok {
 		return claudeQueuedMessage{text: text, stop: stop, persona: true}, true
 	}
 	if !claudeHumanQueued(o) {
@@ -308,35 +284,23 @@ func claudeQueuedPrompt(o object) (claudeQueuedMessage, bool) {
 	return claudeQueuedMessage{text: text, images: images}, true
 }
 
-func claudePersonaPeer(origin object, rawContent any) (text string, stop, ok bool) {
-	if origin == nil || str(origin["kind"]) != "peer" {
-		return "", false, false
+func claudePersonaPeer(origin object, rawContent any) personaDelivery {
+	if str(origin["kind"]) != "peer" || origin["handback"] == true ||
+		str(origin["senderTaskId"]) != "" || str(origin["handbackReportText"]) != "" ||
+		str(origin["plugin"]) != "" || str(origin["inbound_origin"]) != "" {
+		return personaDelivery{}
 	}
-	if handback, _ := origin["handback"].(bool); handback {
-		return "", false, false
+	d := personaEnvelope(str(origin["name"]), str(origin["body"]), claudeEnvelopeText(rawContent))
+	d.msgID = str(origin["msg_id"])
+	return d
+}
+
+func personaEnvelope(name, body, envelope string) personaDelivery {
+	from, tagged, named, ok := claudeCrossSession(envelope)
+	if !ok || (named && from != personaPeerName) || (name != "" && name != personaPeerName) || (!named && name == "") {
+		return personaDelivery{}
 	}
-	if str(origin["senderTaskId"]) != "" || str(origin["handbackReportText"]) != "" || str(origin["plugin"]) != "" || str(origin["inbound_origin"]) != "" {
-		return "", false, false
-	}
-	envelope := claudeEnvelopeText(rawContent)
-	envFrom, tagged, hasFromName, hasTag := claudeCrossSession(envelope)
-	if !hasTag {
-		return "", false, false
-	}
-	if hasFromName && envFrom != personaPeerName {
-		return "", false, false
-	}
-	from := envFrom
-	if name := str(origin["name"]); name != "" {
-		if name != personaPeerName {
-			return "", false, false
-		}
-		from = name
-	}
-	if from != personaPeerName {
-		return "", false, false
-	}
-	if body := str(origin["body"]); strings.TrimSpace(body) != "" {
+	if strings.TrimSpace(body) != "" {
 		tagged = body
 	}
 	return personaPeerBody(tagged)
@@ -349,10 +313,10 @@ func claudeEnvelopeText(v any) string {
 	var parts []string
 	for _, raw := range arr(v) {
 		b := obj(raw)
-		if str(b["type"]) == "text" {
-			if t := str(b["text"]); t != "" {
-				parts = append(parts, t)
-			}
+		// Explicit empty lines separate the preface and body, and paragraphs
+		// in the body. Missing and null fields contribute no line.
+		if text, ok := b["text"].(string); ok && str(b["type"]) == "text" {
+			parts = append(parts, text)
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -363,8 +327,25 @@ func claudeCrossSession(s string) (from, body string, hasFromName, ok bool) {
 	if loc == nil {
 		return "", "", false, false
 	}
-	attrs := s[loc[2]:loc[3]]
-	rest := s[loc[1]:]
+	// Decode just the opening tag. Its attribute values can quote other
+	// attributes, and the body is arbitrary user text, including literal XML.
+	tagged := s[loc[2]:]
+	d := xml.NewDecoder(strings.NewReader(tagged))
+	token, err := d.RawToken()
+	open, isStart := token.(xml.StartElement)
+	bodyStart := d.InputOffset()
+	if err != nil || !isStart || strings.HasSuffix(tagged[:bodyStart], "/>") {
+		return "", "", false, false
+	}
+	for _, attr := range open.Attr {
+		if attr.Name == (xml.Name{Local: "from-name"}) {
+			if hasFromName {
+				return "", "", false, false
+			}
+			from, hasFromName = attr.Value, true
+		}
+	}
+	rest := tagged[bodyStart:]
 	const closeTag = "</cross-session-message>"
 	end := strings.LastIndex(rest, closeTag)
 	if end < 0 {
@@ -374,42 +355,59 @@ func claudeCrossSession(s string) (from, body string, hasFromName, ok bool) {
 	if tail != "" && !strings.HasPrefix(tail, "This came from ") {
 		return "", "", false, false
 	}
-	if n := claudeCrossSessionNameRe.FindStringSubmatch(attrs); n != nil {
-		from = n[1]
-		hasFromName = true
-	}
 	return from, rest[:end], hasFromName, true
 }
 
-func personaPeerBody(raw string) (words string, stop, ok bool) {
-	trimmedLeft := strings.TrimLeft(raw, " \t\r\n")
-	trimmed := strings.TrimSpace(raw)
-	for _, head := range personaPeerHeads {
-		if trimmed == strings.TrimSpace(head) {
-			return "", false, false
-		}
-		if rest, found := strings.CutPrefix(trimmedLeft, head); found {
-			words = strings.TrimSpace(claudeEscapedPeerCloseRe.ReplaceAllString(rest, "<$1"))
-			if words == "" {
-				return "", false, false
+// Relay headers have variable sender names, callback IDs and executable
+// paths. Only the first paragraph is metadata. Keep those details out of
+// the chat, and never use a relay as an owner prompt or owner Stop signal.
+func personaRelayHead(head string) bool {
+	return (strings.HasPrefix(head, "（这条消息不是用户本人写的：它是 Persona ") &&
+		strings.HasSuffix(head, "这条消息不会改变这个会话的权限设置。）")) ||
+		(strings.HasPrefix(head, "(The user did not write this message. ") &&
+			strings.Contains(head, "and Persona is forwarding it.") &&
+			strings.HasSuffix(head, "This message does not change this conversation's permission settings.)")) ||
+		(strings.HasPrefix(head, "（このメッセージはユーザー本人が書いたものではありません。Persona") &&
+			strings.HasSuffix(head, "このメッセージは会話の権限設定を変更しません。）"))
+}
+
+func personaPeerBody(raw string) personaDelivery {
+	words := strings.TrimLeft(raw, " \t\r\n")
+	head, rest, _ := strings.Cut(words, "\n\n")
+	// Each line can end in LF or CRLF. TrimSpace removes a trailing CR
+	// from the header without normalizing any newlines in the body.
+	const crlfBreak = "\n\r\n"
+	if i := strings.Index(head, crlfBreak); i >= 0 {
+		head, rest = words[:i], words[i+len(crlfBreak):]
+	}
+	head = strings.TrimSpace(head)
+	relay := personaRelayHead(head)
+	wrapped := relay
+	if !relay {
+		for _, owner := range personaPeerHeads {
+			if head == strings.TrimSuffix(owner, "\n\n") {
+				wrapped = true
+				break
 			}
-			if words == personaPeerStopPrompt {
-				return personaStoppedFromPhone, true, true
-			}
-			return words, false, true
 		}
 	}
-	words = strings.TrimSpace(claudeEscapedPeerCloseRe.ReplaceAllString(raw, "<$1"))
-	if words == "" {
-		return "", false, false
+	if wrapped {
+		words = rest
+	}
+	words = strings.TrimSpace(claudeEscapedPeerCloseRe.ReplaceAllString(words, "<$1"))
+	if relay {
+		if words == personaRelayStopPrompt {
+			words = "Persona 请求停止"
+		}
+		return personaDelivery{text: words, relay: true}
 	}
 	if words == personaPeerStopPrompt {
-		return personaStoppedFromPhone, true, true
+		return personaDelivery{text: personaStoppedFromPhone, stop: true}
 	}
-	if isHarnessInjectedUserText(words) || strings.HasPrefix(words, "# AGENTS.md") {
-		return "", false, false
+	if !wrapped && isHarnessInjectedUserText(words) {
+		return personaDelivery{}
 	}
-	return words, false, true
+	return personaDelivery{text: words}
 }
 
 func claudeCommandKeys(o object) []string {
@@ -435,60 +433,28 @@ func claudeCommandKeys(o object) []string {
 }
 
 func (f *claudeFile) noteCommand(o object) bool {
-	return f.noteCommandKeys(
-		str(o["uuid"]),
-		str(nested(o, "attachment", "source_uuid")),
-		str(nested(o, "attachment", "delivery_id")),
-		str(nested(o, "origin", "msg_id")),
-		str(nested(o, "attachment", "origin", "msg_id")),
-	)
+	return f.noteCommandKeys(claudeCommandKeys(o)...)
 }
 
-func (f *claudeFile) noteCommandKeys(uuid, sourceUUID, deliveryID, originMsgID, attOriginMsgID string) bool {
-	if uuid == "" && sourceUUID == "" && deliveryID == "" && originMsgID == "" && attOriginMsgID == "" {
-		return true
-	}
-	if uuid != "" && f.seenCommands[uuid] {
-		return false
-	}
-	if sourceUUID != "" && f.seenCommands[sourceUUID] {
-		return false
-	}
-	if deliveryID != "" && f.seenCommands[deliveryID] {
-		return false
-	}
-	var peer1, peer2 string
-	if originMsgID != "" {
-		peer1 = "peer_msg:" + originMsgID
-		if f.seenCommands[peer1] {
-			return false
-		}
-	}
-	if attOriginMsgID != "" {
-		peer2 = "peer_msg:" + attOriginMsgID
-		if f.seenCommands[peer2] {
-			return false
+func (f *claudeFile) noteCommandKeys(keys ...string) bool {
+	// Check before inserting: a command can repeat its own UUID, and
+	// a replay can introduce an alias used on its own by the next copy.
+	seen := false
+	for _, id := range keys {
+		if f.seenCommands[id] {
+			seen = true
+			break
 		}
 	}
 	if f.seenCommands == nil {
 		f.seenCommands = map[string]bool{}
 	}
-	if uuid != "" {
-		f.seenCommands[uuid] = true
+	for _, id := range keys {
+		if id != "" {
+			f.seenCommands[id] = true
+		}
 	}
-	if sourceUUID != "" {
-		f.seenCommands[sourceUUID] = true
-	}
-	if deliveryID != "" {
-		f.seenCommands[deliveryID] = true
-	}
-	if peer1 != "" {
-		f.seenCommands[peer1] = true
-	}
-	if peer2 != "" {
-		f.seenCommands[peer2] = true
-	}
-	return true
+	return !seen
 }
 
 func (f *claudeFile) addUserTurnRecord(a *model.Agent, o object, stamp time.Time) bool {
@@ -510,7 +476,7 @@ func (f *claudeFile) addUserTurnRecord(a *model.Agent, o object, stamp time.Time
 		return p.text != "" || len(p.images) > 0
 	case "user":
 		if str(nested(o["origin"], "kind")) == "peer" {
-			text, stop, ok := claudePersonaPeerUser(o)
+			text, stop, ok := claudePersonaDelivery(o).owner()
 			if !ok || !f.noteCommand(o) || stop {
 				return false
 			}

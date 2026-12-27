@@ -13,8 +13,8 @@ from pathlib import Path
 
 BASE = Path(sys.argv[1])
 BASE.mkdir(parents=True, exist_ok=True)
-QUERY = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]4;0;?\x1b\\\x1b]4;1;?\x1b\\"
-REPLY = re.compile(rb"\x1b\](10|11|4);(.*?)(\x07|\x1b\\)", re.S)
+QUERY = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b]4;0;?\x1b\\\x1b]4;1;?\x1b\\"
+REPLY = re.compile(rb"\x1b\](10|11|12|4);(.*?)(\x07|\x1b\\)", re.S)
 pending = b""
 commands = []
 colors = {}
@@ -105,7 +105,7 @@ def query():
     query_started = time.monotonic()
     os.write(1, QUERY)
     deadline = query_started + 0.5
-    expected = {"10", "11", "4;0", "4;1"}
+    expected = {"10", "11", "12", "4;0", "4;1"}
     while time.monotonic() < deadline and not expected.issubset(current_replies):
         remaining = deadline - time.monotonic()
         if remaining <= 0:

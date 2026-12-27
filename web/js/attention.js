@@ -43,7 +43,7 @@ export async function focusAttention(target, io, intent = io.beginNavigation()) 
     await switchToTarget();
     if (!current()) return false;
     if (typeof target.terminal === 'string' && target.terminal) {
-      const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent });
+      const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent, revealLatest: true });
       if (!current()) return false;
       if (!opened) throw new Error('这个 Agent 的终端已关闭');
     }
@@ -76,7 +76,7 @@ export async function focusAttention(target, io, intent = io.beginNavigation()) 
     if (t.ws !== target.ws || !t.alive || !t.unmanaged?.engine) throw new Error('这个手动启动的 Agent 已结束');
     await switchToTarget();
     if (!current()) return false;
-    const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent });
+    const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent, revealLatest: true });
     if (!current()) return false;
     if (!opened) throw new Error('这个 Agent 的终端已关闭');
     return true;
@@ -95,7 +95,7 @@ export async function focusAttention(target, io, intent = io.beginNavigation()) 
   const refreshed = list.find((a) => a.run === target.run);
   if (!refreshed) throw new Error('这个 Agent 已经不在了');
   if (!matches(refreshed)) throw new Error('Agent 的工作区或终端已改变，请在「等你回答」中重试');
-  const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent });
+  const opened = await io.focusTerminal(target.terminal, { hostID: focus.hostID, ws: target.ws, valid: current, intent, revealLatest: true });
   if (!current()) return false;
   if (!opened) throw new Error('这个 Agent 的终端已关闭');
   // B-01: a browser ask-user opens the tab the Agent waits in, beside its

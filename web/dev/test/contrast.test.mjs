@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { appCss as css, darkRoot as root, reader, solid, mix, ratio } from './contrast-helpers.mjs';
 
 const tok = reader(root);
-const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane', 'editor-surface'];
+const surfaces = ['background', 'card', 'popover', 'worktree-sidebar', 'worktree-sidebar-accent', 'secondary', 'pane'];
 const pairs = [];
 for (const s of surfaces) for (const f of ['foreground', 'muted-foreground']) pairs.push([f, s]);
 pairs.push(['primary-foreground', 'primary'], ['link', 'card'], ['link', 'background'], ['destructive', 'popover'],
@@ -75,7 +75,6 @@ test('WOW-03/06 question and error text on sidebar rows and the pane-head chip',
   }
 });
 test('Orca project folder glyph and empty-focus hint stay readable', () => {
-  assert.match(css, /\.t-row\.project-row \.project-ico \{[^}]*color: var\(--muted-foreground\)/, 'project folder uses muted foreground');
   assert.ok(ratio(tok('muted-foreground'), tok('worktree-sidebar')) >= 4.5, 'project glyph on the sidebar');
   const hint = mix(tok('agent-question'), 0.10, tok('worktree-sidebar'));
   assert.ok(ratio(tok('agent-question-text'), hint) >= 4.5, 'empty-focus hint on its orange wash');

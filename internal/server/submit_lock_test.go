@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -193,7 +195,22 @@ func TestSubmitLockRemovedByPTYKill(t *testing.T) {
 
 func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Response) *ptyd.Client {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "submit.sock")
+	return fakePTYWithHello(t, func() *ptyd.Response {
+		return &ptyd.Response{OK: true, Version: ptyd.Version}
+	}, handle)
+}
+
+func fakePTYWithHello(t *testing.T, hello func() *ptyd.Response, handle func(ptyd.Request) ptyd.Response) *ptyd.Client {
+	t.Helper()
+	// t.TempDir includes the full subtest name, which can exceed the Unix
+	// socket path limit. Match newEnv's short socket root and clean it after
+	// the listener and all connection goroutines have stopped.
+	dir, err := os.MkdirTemp("/tmp", "submit-lock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "submit.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +236,10 @@ func fakePTYForSubmitTest(t *testing.T, handle func(req ptyd.Request) ptyd.Respo
 				if _, _, err := ptyd.ReadFrame(c); err != nil {
 					return
 				}
-				_ = ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version})
+				reply := hello()
+				if reply == nil || ptyd.WriteJSON(c, reply) != nil || !reply.OK {
+					return
+				}
 				_, data, err := ptyd.ReadFrame(c)
 				if err != nil {
 					return
@@ -375,7 +395,12 @@ func TestSubmitLockWarmFastPathAndDropGenConcurrency(t *testing.T) {
 	})
 
 	t.Run("closed draining lock is never overwritten", func(t *testing.T) {
+		var alive atomic.Bool
+		alive.Store(true)
 		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if !alive.Load() {
+				return ptyd.Response{Error: "terminal not found"}
+			}
 			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, Alive: true}}
 		})
 		s := &Server{PTY: client}
@@ -385,7 +410,9 @@ func TestSubmitLockWarmFastPathAndDropGenConcurrency(t *testing.T) {
 		orig := s.submitLocks["drain"]
 		s.submitMu.Unlock()
 
-		// Close while held: lock stays in map with closed=true, waiters=1.
+		// Close while held: fake PTY reports terminal not found and lock stays
+		// draining in map with closed=true, waiters=1.
+		alive.Store(false)
 		s.dropSubmitLock("drain")
 
 		// Another lockSubmit must return no-op and never overwrite orig or bump waiters.
@@ -407,4 +434,184 @@ func TestSubmitLockWarmFastPathAndDropGenConcurrency(t *testing.T) {
 			t.Fatalf("after draining lock released: %d entries, want 0", n)
 		}
 	})
+
+	t.Run("reused external id reopens draining lock and serializes beginCompact", func(t *testing.T) {
+		var alive atomic.Bool
+		alive.Store(true)
+		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if !alive.Load() {
+				return ptyd.Response{Error: "terminal not found"}
+			}
+			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, External: true, Alive: true}}
+		})
+		s := &Server{PTY: client}
+
+		unlockA := s.lockSubmit("hc-t1")
+		s.submitMu.Lock()
+		orig := s.submitLocks["hc-t1"]
+		s.submitMu.Unlock()
+
+		// Delete old hc-t1 while Request A is in flight; herdr-core immediately
+		// reuses address t1 so fake PTY still serves a live hc-t1.
+		s.dropSubmitLock("hc-t1")
+
+		now := time.Now()
+		u := &terminalUnmanaged{
+			identity: terminalAgentIdentity{Engine: "claude", PID: 1001, Start: "s1", Started: now, Session: "sess-reused"},
+			Usage:    &usageView{Context: 180000},
+		}
+
+		reqBStarted := make(chan struct{})
+		reqBAcquired := make(chan struct{})
+		reqBRelease := make(chan struct{})
+		reqBDone := make(chan error, 1)
+		go func() {
+			close(reqBStarted)
+			unlockB, err := s.lockSubmitContext(context.Background(), "hc-t1")
+			if err != nil {
+				reqBDone <- err
+				return
+			}
+			defer unlockB()
+			close(reqBAcquired)
+			p, why := s.beginCompact("hc-t1", u, now)
+			if p == nil || why != "" {
+				reqBDone <- fmt.Errorf("beginCompact failed: p=%v why=%q", p, why)
+				return
+			}
+			// A duplicate beginCompact on the same identity while pending must be refused.
+			if dup, dupWhy := s.beginCompact("hc-t1", u, now); dup != nil || dupWhy == "" {
+				reqBDone <- fmt.Errorf("duplicate beginCompact not rejected: dup=%v why=%q", dup, dupWhy)
+				return
+			}
+			<-reqBRelease
+			reqBDone <- nil
+		}()
+		<-reqBStarted
+
+		// Wait until Request B has probed PTY, reopened orig, and queued on orig.mu.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			s.submitMu.Lock()
+			cur := s.submitLocks["hc-t1"]
+			ready := cur == orig && !cur.closed && cur.waiters == 2
+			s.submitMu.Unlock()
+			if ready {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Request B must still be blocked behind Request A (serialization preserved).
+		select {
+		case <-reqBAcquired:
+			t.Fatal("Request B acquired submit lock while Request A still held it")
+		default:
+		}
+
+		// Releasing Request A must keep orig in s.submitLocks and unblock Request B.
+		unlockA()
+		select {
+		case <-reqBAcquired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Request B did not acquire reopened submit lock after Request A released")
+		}
+
+		// Request C must also serialize behind Request B on the same mutex.
+		reqCAcquired := make(chan struct{})
+		reqCDone := make(chan struct{})
+		go func() {
+			defer close(reqCDone)
+			unlockC := s.lockSubmit("hc-t1")
+			close(reqCAcquired)
+			unlockC()
+		}()
+		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-reqCAcquired:
+			t.Fatal("Request C acquired submit lock while Request B still held it")
+		default:
+		}
+
+		close(reqBRelease)
+		if err := <-reqBDone; err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-reqCAcquired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Request C did not acquire submit lock after Request B released")
+		}
+		<-reqCDone
+
+		// Finally close hc-t1 for real and confirm the lock is reaped.
+		alive.Store(false)
+		s.dropSubmitLock("hc-t1")
+		if n := submitLockCount(s); n != 0 {
+			t.Fatalf("after final hc-t1 close: %d lock entries, want 0", n)
+		}
+	})
+
+	t.Run("transient error while draining still serializes and reaps without leak", func(t *testing.T) {
+		var failTransient atomic.Bool
+		client := fakePTYForSubmitTest(t, func(req ptyd.Request) ptyd.Response {
+			if failTransient.Load() {
+				return ptyd.Response{Error: "temporary ipc failure"}
+			}
+			return ptyd.Response{OK: true, Terminal: &ptyd.Info{ID: req.ID, External: true, Alive: true}}
+		})
+		s := &Server{PTY: client}
+
+		unlockA := s.lockSubmit("hc-transient")
+		failTransient.Store(true)
+		s.dropSubmitLock("hc-transient")
+
+		reqBAcquired := make(chan struct{})
+		reqBDone := make(chan struct{})
+		go func() {
+			defer close(reqBDone)
+			unlockB := s.lockSubmit("hc-transient")
+			close(reqBAcquired)
+			unlockB()
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			s.submitMu.Lock()
+			l := s.submitLocks["hc-transient"]
+			ready := l != nil && l.closed && l.waiters == 2
+			s.submitMu.Unlock()
+			if ready {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case <-reqBAcquired:
+			t.Fatal("Request B bypassed draining lock during transient PTY error")
+		default:
+		}
+		unlockA()
+		select {
+		case <-reqBAcquired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Request B did not unblock after Request A released")
+		}
+		<-reqBDone
+		if n := submitLockCount(s); n != 0 {
+			t.Fatalf("transient draining lock leaked %d entries, want 0", n)
+		}
+	})
+}
+
+func TestBeginCompactMissingLockRefusesWithoutPanic(t *testing.T) {
+	now := time.Now()
+	u := &terminalUnmanaged{
+		identity: terminalAgentIdentity{Engine: "claude", PID: 42, Start: "s", Started: now, Session: "sess"},
+		Usage:    &usageView{Context: 200000},
+	}
+	s := &Server{}
+	p, why := s.beginCompact("hc-gone", u, now)
+	if p != nil || why == "" {
+		t.Fatalf("beginCompact with nil lock = (%v, %q), want (nil, non-empty refusal)", p, why)
+	}
 }

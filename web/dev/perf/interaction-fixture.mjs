@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const DEV = path.join(REPO, 'web/dev');
 const { freePort, processStart } = await import(path.join(DEV, 'cdp.mjs'));
-const { recordOwned, stopOwned, trackTestEnv, runMarker, installVSCode } = await import(path.join(DEV, 'e2e-args.mjs'));
+const { recordOwned, stopOwned, trackTestEnv, runMarker } = await import(path.join(DEV, 'e2e-args.mjs'));
 const { createProjectFixture } = await import(path.join(DEV, 'project-fixture.mjs'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -195,12 +195,10 @@ export async function startEnv({ out, binary, nLive = 60, nEnded = 100, nOld = 8
   write(path.join(BIN, 'uxerr1'), pyAgent({ mode: 'error', rate: 1, argo }), 0o755); profiles.push({ name: 'UxErr1', engine: 'claude', command: 'uxerr1' });
   write(path.join(BIN, 'uxerr2'), pyAgent({ mode: 'error', rate: 2, argo }), 0o755); profiles.push({ name: 'UxErr2', engine: 'claude', command: 'uxerr2' });
   write(path.join(BIN, 'uxbrowser'), browserAgent(argo), 0o755); profiles.push({ name: 'UxBrowser', engine: 'claude', command: 'uxbrowser' });
-  write(path.join(base, 'config/loom/config.json'), JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, ext: false, profiles }), 0o600);
+  write(path.join(base, 'config/loom/config.json'), JSON.stringify({ gateway: { listen: '127.0.0.1:0' }, profiles }), 0o600);
   // 外部会话用的「假 claude」进程：sleep 的别名，名字叫 claude，让进程分类认它
   write(path.join(BIN, 'claude'), '#!/bin/sh\nif [ "$1" = --version ]; then echo "2.1.289 (Claude Code)"; exit; fi\nexec sleep 100000\n', 0o755);
 
-  installVSCode(argo, env);
-  log('vscode installed (private)');
   const port = await freePort();
   const BASE = `http://127.0.0.1:${port}`;
   const token = 'ab'.repeat(32);

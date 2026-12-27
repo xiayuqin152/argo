@@ -62,3 +62,70 @@ func TestChangesCountsCommitsSinceTheTaskBase(t *testing.T) {
 		t.Fatalf("no remote at all: %+v", got[0])
 	}
 }
+
+func TestAddRepoWorktreesAndFetchRefsIgnoreShadowingTag(t *testing.T) {
+	repo := setupRepo(t)
+	c1 := gitOut(t, repo, "rev-parse", "HEAD")
+	gitTest(t, repo, "tag", "release", c1)
+	gitTest(t, repo, "checkout", "-q", "-b", "release")
+	gitTest(t, repo, "commit", "-q", "--allow-empty", "-m", "release-tip")
+	c2 := gitOut(t, repo, "rev-parse", "HEAD")
+	if c1 == c2 {
+		t.Fatalf("expected distinct commits, got %s", c1)
+	}
+
+	// Empty base while checked out on branch "release" with tag "release" at C1.
+	created, err := AddRepoWorktrees([]string{repo}, "feat-from-empty", nil)
+	if err != nil || len(created) != 1 {
+		t.Fatalf("empty base: %+v, %v", created, err)
+	}
+	if created[0].Base != "release" || created[0].Commit != c2 {
+		t.Fatalf("empty base created = %+v, want Base=release Commit=%s", created[0], c2)
+	}
+	if head := gitOut(t, created[0].Path, "rev-parse", "HEAD"); head != c2 {
+		t.Fatalf("empty base worktree HEAD = %s, want %s", head, c2)
+	}
+	if recorded := gitx.BranchBase(context.Background(), repo, "feat-from-empty"); recorded != c2 {
+		t.Fatalf("empty base argoBase = %q, want %s", recorded, c2)
+	}
+
+	// Explicit base "release" resolves refs/heads/release (C2), not refs/tags/release (C1).
+	created, err = AddRepoWorktrees([]string{repo}, "feat-from-explicit", []string{"release"})
+	if err != nil || len(created) != 1 {
+		t.Fatalf("explicit base: %+v, %v", created, err)
+	}
+	if created[0].Base != "release" || created[0].Commit != c2 {
+		t.Fatalf("explicit base created = %+v, want Base=release Commit=%s", created[0], c2)
+	}
+	if head := gitOut(t, created[0].Path, "rev-parse", "HEAD"); head != c2 {
+		t.Fatalf("explicit base worktree HEAD = %s, want %s", head, c2)
+	}
+	if recorded := gitx.BranchBase(context.Background(), repo, "feat-from-explicit"); recorded != c2 {
+		t.Fatalf("explicit base argoBase = %q, want %s", recorded, c2)
+	}
+
+	// FetchRefs(ctx, repo, []string{""}) must recognize branch.release.argoBase
+	// when checked out on "release" despite same-named tag "release".
+	if err := gitx.SetBranchBase(repo, "release", c1); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(t.TempDir(), "unreachable.git")
+	gitTest(t, repo, "remote", "add", "origin", gone)
+	fetched, err := FetchRefs(context.Background(), repo, []string{""})
+	if err != nil || len(fetched) != 0 {
+		t.Fatalf("FetchRefs with branch.release.argoBase: fetched=%v err=%v", fetched, err)
+	}
+
+	// Existing branch "release" checked out from another branch reports Commit == C2.
+	gitTest(t, repo, "checkout", "-q", "main")
+	created, err = AddRepoWorktrees([]string{repo}, "release", nil)
+	if err != nil || len(created) != 1 {
+		t.Fatalf("existing branch: %+v, %v", created, err)
+	}
+	if created[0].NewBranch || created[0].Base != "release" || created[0].Commit != c2 {
+		t.Fatalf("existing branch created = %+v, want NewBranch=false Base=release Commit=%s", created[0], c2)
+	}
+	if head := gitOut(t, created[0].Path, "rev-parse", "HEAD"); head != c2 {
+		t.Fatalf("existing branch worktree HEAD = %s, want %s", head, c2)
+	}
+}

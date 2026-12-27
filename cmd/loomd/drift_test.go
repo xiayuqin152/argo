@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,4 +352,139 @@ func TestLiveWrapperPIDsStatStampCache(t *testing.T) {
 	if stillCached {
 		t.Fatal("deleted run directory was not pruned from wrapperRuntimes cache")
 	}
+}
+
+func fakePtydListSocket(t *testing.T, terminals []ptyd.Info) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ptyd-idle-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "ptyd.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				for {
+					kind, payload, err := ptyd.ReadFrame(c)
+					if err != nil || kind != ptyd.FrameJSON {
+						return
+					}
+					var req ptyd.Request
+					if err := json.Unmarshal(payload, &req); err != nil {
+						return
+					}
+					switch req.Op {
+					case "hello":
+						if ptyd.WriteJSON(c, ptyd.Response{OK: true, Version: ptyd.Version, PID: os.Getpid()}) != nil {
+							return
+						}
+					case "list":
+						if ptyd.WriteJSON(c, ptyd.Response{OK: true, PID: os.Getpid(), Terminals: terminals}) != nil {
+							return
+						}
+					default:
+						_ = ptyd.WriteJSON(c, ptyd.Response{OK: false, Error: "unexpected op " + req.Op})
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+		os.RemoveAll(dir)
+	})
+	return socket
+}
+
+func TestPtydIdleIgnoresExternalTerminals(t *testing.T) {
+	cases := []struct {
+		name      string
+		terminals []ptyd.Info
+		wantIdle  bool
+		wantWhy   string
+	}{
+		{
+			name:      "no terminals",
+			terminals: nil,
+			wantIdle:  true,
+			wantWhy:   "",
+		},
+		{
+			name: "only external terminals",
+			terminals: []ptyd.Info{
+				{ID: "ext-1", Alive: true, External: true},
+				{ID: "ext-2", Alive: true, External: true},
+			},
+			wantIdle: true,
+			wantWhy:  "",
+		},
+		{
+			name: "mixed external and owned terminals",
+			terminals: []ptyd.Info{
+				{ID: "ext-1", Alive: true, External: true},
+				{ID: "own-1", Alive: true, External: false},
+				{ID: "ext-2", Alive: true, External: true},
+				{ID: "own-2", Alive: true, External: false},
+			},
+			wantIdle: false,
+			wantWhy:  "还有 2 个终端",
+		},
+		{
+			name: "only owned terminal",
+			terminals: []ptyd.Info{
+				{ID: "own-1", Alive: true, External: false},
+			},
+			wantIdle: false,
+			wantWhy:  "还有 1 个终端",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := fakePtydListSocket(t, tc.terminals)
+			var f features
+			f.srv.Store(&server.Server{PTY: &ptyd.Client{Socket: sock}})
+			gotIdle, gotWhy := f.ptydIdle()
+			if gotIdle != tc.wantIdle || gotWhy != tc.wantWhy {
+				t.Fatalf("ptydIdle() = (%v, %q), want (%v, %q)", gotIdle, gotWhy, tc.wantIdle, tc.wantWhy)
+			}
+		})
+	}
+
+	t.Run("not ready", func(t *testing.T) {
+		var f features
+		if idle, why := f.ptydIdle(); idle || why != "Argo 尚未就绪" {
+			t.Fatalf("nil server ptydIdle() = (%v, %q)", idle, why)
+		}
+		f.srv.Store(&server.Server{})
+		if idle, why := f.ptydIdle(); idle || why != "Argo 尚未就绪" {
+			t.Fatalf("nil PTY ptydIdle() = (%v, %q)", idle, why)
+		}
+	})
+
+	t.Run("list error", func(t *testing.T) {
+		var f features
+		f.srv.Store(&server.Server{PTY: &ptyd.Client{Socket: filepath.Join(t.TempDir(), "missing.sock")}})
+		if idle, why := f.ptydIdle(); idle || !strings.HasPrefix(why, "读不到终端列表：") {
+			t.Fatalf("unreachable ptydIdle() = (%v, %q)", idle, why)
+		}
+	})
 }

@@ -1,7 +1,9 @@
 package gitx
 
 import (
+	"bytes"
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,5 +288,98 @@ func TestAbortPlanAndRestoreWithRenames(t *testing.T) {
 				t.Fatalf("%s operation-owned rename misclassified into Backup: %q", kind, plan.Backup)
 			}
 		})
+	}
+}
+
+func TestBackupDoesNotCorruptSplitIndex(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "a.txt"), "a\n")
+	put(t, filepath.Join(dir, "b.txt"), "b\n")
+	gitT(t, dir, "init", "-q")
+	gitT(t, dir, "add", ".")
+	gitT(t, dir, "commit", "-qm", "base")
+
+	gitT(t, dir, "config", "core.splitIndex", "true")
+	gitT(t, dir, "config", "splitIndex.maxPercentChange", "0")
+	gitT(t, dir, "config", "splitIndex.sharedIndexExpire", "now")
+	gitT(t, dir, "update-index", "--split-index")
+
+	gitDir := filepath.Join(dir, ".git")
+	readShared := func() map[string][]byte {
+		t.Helper()
+		entries, err := os.ReadDir(gitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]byte{}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "sharedindex.") {
+				b, err := os.ReadFile(filepath.Join(gitDir, e.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out[e.Name()] = b
+			}
+		}
+		return out
+	}
+	sharedBefore := readShared()
+	if len(sharedBefore) != 1 {
+		t.Fatalf("expected 1 sharedindex.* before Backup, got %d", len(sharedBefore))
+	}
+	indexBefore, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	put(t, filepath.Join(dir, "a.txt"), "a-edited\n")
+	put(t, filepath.Join(dir, "new.txt"), "new\n")
+	if err := os.Remove(filepath.Join(dir, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	ref, err := Backup(ctx, dir, []string{"a.txt", "b.txt", "new.txt"}, "split-index backup")
+	if err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	if !strings.HasPrefix(ref, BackupPrefix) {
+		t.Fatalf("unexpected ref: %q", ref)
+	}
+
+	if !maps.EqualFunc(sharedBefore, readShared(), bytes.Equal) {
+		t.Fatal("Backup mutated .git/sharedindex.*")
+	}
+	indexAfter, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatal("Backup mutated real .git/index")
+	}
+	// Real index must still be readable by git.
+	_ = gitT(t, dir, "status", "--porcelain=v1")
+
+	// Verify the backup restores cleanly after discarding changes.
+	gitT(t, dir, "checkout", "--", "a.txt", "b.txt")
+	if err := os.Remove(filepath.Join(dir, "new.txt")); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := RestoreBackup(ctx, dir, ref)
+	if err != nil {
+		t.Fatalf("RestoreBackup: %v", err)
+	}
+	slices.Sort(restored)
+	if !slices.Equal(restored, []string{"a.txt", "b.txt", "new.txt"}) {
+		t.Fatalf("restored = %v", restored)
+	}
+	if got := read(t, filepath.Join(dir, "a.txt")); got != "a-edited\n" {
+		t.Fatalf("a.txt = %q", got)
+	}
+	if got := read(t, filepath.Join(dir, "b.txt")); got != "<missing>" {
+		t.Fatalf("b.txt = %q", got)
+	}
+	if got := read(t, filepath.Join(dir, "new.txt")); got != "new\n" {
+		t.Fatalf("new.txt = %q", got)
 	}
 }

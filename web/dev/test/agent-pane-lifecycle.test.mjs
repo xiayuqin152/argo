@@ -37,7 +37,7 @@ async function fixture(t) {
     const original = f.context.document[method];
     f.context.document[method] = (...args) => { nodes++; return original(...args); };
   }
-  const p = f.createPane();
+  const p = f.createPane({ memberId: f.card.members[0].id });
   t.after(async () => {
     p.dispose(); await clock.advance(1000);
     assert.equal(clock.timers.size, 0, 'all pane timers are reaped');
@@ -46,28 +46,24 @@ async function fixture(t) {
   return { ...f, p, clock, nodes: () => nodes };
 }
 
-function visibility(f, mode, visible) {
-  if (mode === 'page') {
-    f.context.document.hidden = !visible;
-    f.context.document.visibilityState = visible ? 'visible' : 'hidden';
-    f.context.document.dispatchEvent({ type: 'visibilitychange' });
-  } else if (mode === 'detached') f.p.el.isConnected = visible;
-  else f.p.el.offsetParent = visible ? {} : null;
-  f.p.refit();
+function visibility(f, visible) {
+  f.context.document.hidden = !visible;
+  f.context.document.visibilityState = visible ? 'visible' : 'hidden';
+  f.context.document.dispatchEvent({ type: 'visibilitychange' });
 }
 
-for (const mode of ['pane', 'page', 'detached']) test(`${mode}: hidden events retain waiting state without projection or clock work`, async t => {
+test('hidden events retain waiting state without projection or clock work', async t => {
   const f = await fixture(t), { p, clock } = f;
   await clock.advance(2000);
   assert.equal(clock.intervals(), 2, 'visible elapsed time keeps ticking');
-  visibility(f, mode, false);
+  visibility(f, false);
   const before = { nodes: f.nodes(), reads: f.calls.length, intervals: clock.intervals() };
   for (let i = 0; i < 12; i++) {
     f.app.agents.set('lead', { ...f.card, title: `waiting-update-${i}`, state: 'waiting' });
     p.onAgents(new Set(['lead']));
   }
   await clock.advance(30000);
-  const counts = { mode, events: 12, seconds: 30, nodes: f.nodes() - before.nodes,
+  const counts = { events: 12, seconds: 30, nodes: f.nodes() - before.nodes,
     reads: f.calls.length - before.reads, intervals: clock.intervals() - before.intervals, timers: clock.timers.size };
   t.diagnostic(JSON.stringify(counts));
   assert.equal(p.agent.state, 'waiting', 'real waiting updates remain in the model');
@@ -76,11 +72,11 @@ for (const mode of ['pane', 'page', 'detached']) test(`${mode}: hidden events re
   assert.equal(counts.nodes, 0, 'hidden headers and bodies must not construct DOM');
   assert.equal(counts.intervals, 0, 'hidden pane clock must stop');
   assert.equal(counts.timers, 0);
-  visibility(f, mode, true);
+  visibility(f, true);
   p.ensureOpen(); await flush();
   assert.equal(f.calls.slice(before.reads).filter(c => c[0] === 'agent').length, 1, 'one fresh read consumes all hidden events');
   assert.equal(f.calls.slice(before.reads).filter(c => c[0] === 'member').length, 1);
-  assert.match(p.nameEl.textContent, /waiting-update-11/);
+  assert.match(p.dialog.box.querySelector('header > h2').textContent, /waiting-update-11/);
   const resumed = clock.intervals(); await clock.advance(2000);
   assert.equal(clock.intervals() - resumed, 2, 'a visible pane restarts its clock');
 });
@@ -89,7 +85,7 @@ test('an in-flight hidden Lead updates its model without starting secondary read
   const f = await fixture(t), { p } = f, reply = deferred();
   f.state.agent = () => reply.promise;
   const reading = p.load(); await flush();
-  visibility(f, 'pane', false);
+  visibility(f, false);
   const before = f.calls.length;
   reply.resolve({ ...f.detail(), title: 'accepted-in-flight' });
   await reading; await flush();
@@ -98,7 +94,7 @@ test('an in-flight hidden Lead updates its model without starting secondary read
   assert.equal(p.detail.title, 'accepted-in-flight', 'hide does not discard the request already in flight');
   assert.equal(secondaryReads, 0, 'secondary work waits for a visible pane');
   f.state.agent = null;
-  visibility(f, 'pane', true); await flush();
+  visibility(f, true); await flush();
   assert.equal(f.calls.slice(before).filter(c => c[0] === 'agent').length, 1);
   assert.equal(f.calls.slice(before).filter(c => c[0] === 'artifacts').length, 1);
 });
@@ -122,26 +118,16 @@ test('dispose cancels the clock, queued refresh and reads; late answers stay ret
   assert.doesNotMatch(p.body.textContent, /retired-lead|retired-member/);
 });
 
-test('one hidden pane cannot stop another visible pane clock, and a clean reveal resumes it', async t => {
-  const f = await fixture(t), second = f.createPane();
-  try {
-    await flush(); visibility(f, 'pane', false);
-    await f.clock.advance(2000); assert.equal(f.clock.intervals(), 2);
-    second.dispose(); await f.clock.advance(1000);
-    const paused = f.clock.intervals();
-    await f.clock.advance(10000); assert.equal(f.clock.intervals(), paused);
-    // No feed event or dirty body: ensureOpen must still restart elapsed time.
-    visibility(f, 'pane', true);
-    await f.clock.advance(2000); assert.equal(f.clock.intervals() - paused, 2);
-  } finally { second.dispose(); }
-});
-
-test('a CSS-only hide retires after at most one clock callback', async t => {
-  const f = await fixture(t), before = f.clock.intervals();
-  f.p.el.offsetParent = null; // no refit or visibility event
-  await f.clock.advance(30000);
-  assert.equal(f.clock.intervals() - before, 1);
-  assert.equal(f.clock.timers.size, 0);
-  f.p.el.offsetParent = {}; f.p.ensureOpen();
-  await f.clock.advance(2000); assert.equal(f.clock.intervals() - before, 3);
+test('a clean page reveal restarts the dialog clock and closing it stops ticks', async t => {
+  const f = await fixture(t);
+  visibility(f, false);
+  const paused = f.clock.intervals();
+  await f.clock.advance(10000);
+  assert.equal(f.clock.intervals(), paused);
+  visibility(f, true);
+  await f.clock.advance(2000);
+  assert.equal(f.clock.intervals() - paused, 2);
+  f.p.close();
+  await f.clock.advance(10000);
+  assert.equal(f.clock.intervals() - paused, 2);
 });

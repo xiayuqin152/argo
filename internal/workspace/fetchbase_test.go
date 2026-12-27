@@ -504,3 +504,225 @@ func TestSyncLocalDefaultFetchesOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("unreachable origin: %+v", ff)
 	}
 }
+
+func TestFetchRemoteBaseAndFastForwardIgnoreShadowingOriginRefs(t *testing.T) {
+	t.Run("shadowing-tag", func(t *testing.T) {
+		clone, _, newer, old := ffClone(t)
+		gitTest(t, clone, "tag", "origin/trunk", old)
+		enableLocalMainFastForward(t)
+
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-shadow-tag")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb.Base != "origin/trunk" || rb.Commit != newer {
+			t.Fatalf("FetchRemoteBase with shadowing tag = %+v, want Commit=%s", rb, newer)
+		}
+		if rb.FastForward == nil || !rb.FastForward.Updated || rb.FastForward.To != newer {
+			t.Fatalf("FastForward with shadowing tag = %+v, want Updated to %s", rb.FastForward, newer)
+		}
+		if got := gitOut(t, clone, "rev-parse", "refs/heads/trunk"); got != newer {
+			t.Fatalf("local trunk = %s, want %s", got, newer)
+		}
+
+		created, err := AddRepoWorktrees([]string{clone}, "feat-shadow-tag", []string{rb.Base})
+		if err != nil || len(created) != 1 {
+			t.Fatalf("AddRepoWorktrees(%q): %+v, %v", rb.Base, created, err)
+		}
+		if created[0].Commit != newer {
+			t.Fatalf("created Commit = %s, want %s", created[0].Commit, newer)
+		}
+		if head := gitOut(t, created[0].Path, "rev-parse", "HEAD"); head != newer {
+			t.Fatalf("worktree HEAD = %s, want %s", head, newer)
+		}
+	})
+
+	t.Run("shadowing-local-branch", func(t *testing.T) {
+		clone, _, newer, old := ffClone(t)
+		gitTest(t, clone, "branch", "origin/trunk", old)
+		enableLocalMainFastForward(t)
+
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-shadow-branch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb.Base != "origin/trunk" || rb.Commit != newer {
+			t.Fatalf("FetchRemoteBase with shadowing branch = %+v, want Commit=%s", rb, newer)
+		}
+		if rb.FastForward == nil || !rb.FastForward.Updated || rb.FastForward.To != newer {
+			t.Fatalf("FastForward with shadowing branch = %+v, want Updated to %s", rb.FastForward, newer)
+		}
+		if got := gitOut(t, clone, "rev-parse", "refs/heads/trunk"); got != newer {
+			t.Fatalf("local trunk = %s, want %s", got, newer)
+		}
+	})
+}
+
+func TestLocalMainFastForwardAncestorIgnoredFilesAndValidatedOID(t *testing.T) {
+	t.Run("ancestor-ignored-regular-file-deduped", func(t *testing.T) {
+		seed := setupRepo(t)
+		base := filepath.Dir(seed)
+		gitTest(t, seed, "branch", "-m", "trunk")
+		if err := os.WriteFile(filepath.Join(seed, ".gitignore"), []byte("out\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitTest(t, seed, "add", ".gitignore")
+		gitTest(t, seed, "commit", "-qm", "ignore out")
+		origin := filepath.Join(base, "origin.git")
+		gitTest(t, base, "clone", "-q", "--bare", seed, origin)
+		clone := filepath.Join(base, "clone")
+		gitTest(t, base, "clone", "-q", origin, clone)
+		old := gitOut(t, clone, "rev-parse", "trunk")
+		gitTest(t, seed, "remote", "add", "origin", origin)
+		if err := os.MkdirAll(filepath.Join(seed, "out"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a.txt", "b.txt"} {
+			if err := os.WriteFile(filepath.Join(seed, "out", name), []byte("tracked\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gitTest(t, seed, "add", "-f", "out/a.txt", "out/b.txt")
+		gitTest(t, seed, "commit", "-qm", "upstream adds out dir")
+		gitTest(t, seed, "push", "-q", "origin", "trunk")
+
+		if err := os.WriteFile(filepath.Join(clone, "out"), []byte("SECRET LOCAL DATA\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		enableLocalMainFastForward(t)
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-anc-file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ff := rb.FastForward
+		if ff == nil || ff.Updated || !strings.Contains(ff.Text, "1 个被忽略的本地文件会被这次快进覆盖（out），未快进") {
+			t.Fatalf("ancestor ignored file: %+v", ff)
+		}
+		if body, err := os.ReadFile(filepath.Join(clone, "out")); err != nil || string(body) != "SECRET LOCAL DATA\n" {
+			t.Fatalf("ancestor ignored file was modified or deleted: %q %v", body, err)
+		}
+		if got := gitOut(t, clone, "rev-parse", "trunk"); got != old {
+			t.Fatalf("local trunk moved: %s, want %s", got, old)
+		}
+	})
+
+	t.Run("ancestor-ignored-symlink-to-dir", func(t *testing.T) {
+		seed := setupRepo(t)
+		base := filepath.Dir(seed)
+		gitTest(t, seed, "branch", "-m", "trunk")
+		if err := os.WriteFile(filepath.Join(seed, ".gitignore"), []byte("out\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitTest(t, seed, "add", ".gitignore")
+		gitTest(t, seed, "commit", "-qm", "ignore out")
+		origin := filepath.Join(base, "origin.git")
+		gitTest(t, base, "clone", "-q", "--bare", seed, origin)
+		clone := filepath.Join(base, "clone")
+		gitTest(t, base, "clone", "-q", origin, clone)
+		old := gitOut(t, clone, "rev-parse", "trunk")
+		gitTest(t, seed, "remote", "add", "origin", origin)
+		if err := os.MkdirAll(filepath.Join(seed, "out"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seed, "out", "x.txt"), []byte("tracked\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitTest(t, seed, "add", "-f", "out/x.txt")
+		gitTest(t, seed, "commit", "-qm", "upstream adds out/x.txt")
+		gitTest(t, seed, "push", "-q", "origin", "trunk")
+
+		realDir := filepath.Join(base, "target-dir")
+		if err := os.MkdirAll(realDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(clone, "out")); err != nil {
+			t.Fatal(err)
+		}
+		enableLocalMainFastForward(t)
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-anc-sym")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ff := rb.FastForward
+		if ff == nil || ff.Updated || !strings.Contains(ff.Text, "1 个被忽略的本地文件会被这次快进覆盖（out），未快进") {
+			t.Fatalf("ancestor ignored symlink: %+v", ff)
+		}
+		if target, err := os.Readlink(filepath.Join(clone, "out")); err != nil || target != realDir {
+			t.Fatalf("ignored symlink was unlinked or modified: %q %v", target, err)
+		}
+		if got := gitOut(t, clone, "rev-parse", "trunk"); got != old {
+			t.Fatalf("local trunk moved: %s, want %s", got, old)
+		}
+	})
+
+	t.Run("real-ancestor-dir-with-unrelated-ignored-tree-still-fast-forwards", func(t *testing.T) {
+		clone, _ := ffIgnoredClone(t, "sub/new.txt", "upstream\n")
+		if err := os.MkdirAll(filepath.Join(clone, "sub", "node_modules", "pkg"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(clone, "sub", "node_modules", "pkg", "index.js"), []byte("keep-nm\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(clone, "sub", "unrelated.local"), []byte("keep-local\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		enableLocalMainFastForward(t)
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-sub-nm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ff := rb.FastForward; ff == nil || !ff.Updated {
+			t.Fatalf("real ancestor dir with unrelated ignored files falsely refused fast-forward: %+v", ff)
+		}
+		if body, err := os.ReadFile(filepath.Join(clone, "sub", "unrelated.local")); err != nil || string(body) != "keep-local\n" {
+			t.Fatalf("unrelated ignored file altered: %q %v", body, err)
+		}
+		if body, err := os.ReadFile(filepath.Join(clone, "sub", "new.txt")); err != nil || string(body) != "upstream\n" {
+			t.Fatalf("fast-forwarded file missing: %q %v", body, err)
+		}
+	})
+
+	t.Run("tracked-file-replaced-by-directory-upstream-allowed", func(t *testing.T) {
+		seed := setupRepo(t)
+		base := filepath.Dir(seed)
+		gitTest(t, seed, "branch", "-m", "trunk")
+		if err := os.WriteFile(filepath.Join(seed, "out"), []byte("tracked-v1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitTest(t, seed, "add", "out")
+		gitTest(t, seed, "commit", "-qm", "add tracked file out")
+		origin := filepath.Join(base, "origin.git")
+		gitTest(t, base, "clone", "-q", "--bare", seed, origin)
+		clone := filepath.Join(base, "clone")
+		gitTest(t, base, "clone", "-q", origin, clone)
+		gitTest(t, seed, "remote", "add", "origin", origin)
+		gitTest(t, seed, "rm", "-q", "out")
+		if err := os.MkdirAll(filepath.Join(seed, "out"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seed, "out", "x.txt"), []byte("dir-v2\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitTest(t, seed, "add", "out/x.txt")
+		gitTest(t, seed, "commit", "-qm", "replace tracked file out with dir")
+		gitTest(t, seed, "push", "-q", "origin", "trunk")
+		newer := gitOut(t, seed, "rev-parse", "HEAD")
+
+		enableLocalMainFastForward(t)
+		rb, err := FetchRemoteBase(context.Background(), clone, "feat-tracked-dir")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ff := rb.FastForward; ff == nil || !ff.Updated || ff.To != newer {
+			t.Fatalf("tracked file -> dir replacement refused: %+v", ff)
+		}
+		if body, err := os.ReadFile(filepath.Join(clone, "out", "x.txt")); err != nil || string(body) != "dir-v2\n" {
+			t.Fatalf("new dir file missing: %q %v", body, err)
+		}
+		// Verify merge ran against the validated commit OID rather than mutable remote ref.
+		reflog := gitOut(t, clone, "log", "-g", "-n", "1", "--format=%gs", "refs/heads/trunk")
+		if !strings.Contains(reflog, "merge "+newer+": Fast-forward") {
+			t.Fatalf("reflog = %q, want merge %s: Fast-forward", reflog, newer)
+		}
+	})
+}

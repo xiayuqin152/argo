@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
 	"loom/internal/agent/store"
 	"loom/internal/ptyd"
@@ -94,10 +96,13 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	waitUnmanaged(t, e, term.ID, func(u *terminalUnmanaged) bool { return u.Session != nil })
 	info, _ := e.s.PTY.Get(term.ID)
 	u := e.s.unmanagedOf(info)
-	originalScreen, originalInput := resumeScreen, interruptInput
-	defer func() { resumeScreen, interruptInput = originalScreen, originalInput }()
+	originalInput := interruptInput
+	defer func() { interruptInput = originalInput }()
 	var writes int
-	interruptInput = func(s *Server, info ptyd.Info, data []byte) error {
+	interruptInput = func(s *Server, _ context.Context, info ptyd.Info, data []byte, check func() error) error {
+		if err := check(); err != nil {
+			return err
+		}
 		if info.ID != term.ID || string(data) != "\x1b" {
 			t.Errorf("wrong interrupt: %s %q", info.ID, data)
 		}
@@ -107,24 +112,24 @@ func TestTerminalChatManualInterrupt(t *testing.T) {
 	post := func(target terminalAgentIdentity) int {
 		return e.do("POST", "/api/terminals/"+term.ID+"/interrupt", map[string]any{"target": target}, bearer).Code
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) { return busyScreen, nil }
+	defer swapResumeScreen(func(*Server, string) (ptyd.Screen, error) { return busyScreen, nil })()
 	stale := u.identity
 	stale.Session = "another-session"
 	if post(stale) != http.StatusConflict || writes != 0 {
 		t.Fatal("stale target received interrupt")
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
-	}
+	})
 	if post(u.identity) != http.StatusOK || writes != 0 {
 		t.Fatal("Esc sent to idle prompt")
 	}
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		if writes > 0 {
 			return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
 		}
 		return busyScreen, nil
-	}
+	})
 	if post(u.identity) != http.StatusOK || writes != 1 {
 		t.Fatal("working native target not interrupted")
 	}
@@ -142,23 +147,24 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 	ws := e.workspace(root)
 	term, m := notificationAgent(t, e, ws, root)
 	expected := managedOrigin(m)
-	original := resumeScreen
+	before, err := e.s.PTY.Get(term.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var switchOnce sync.Once
-	var bindErr error
-	// Switch the native binding inside the first paste's read-screen guard.
-	// This precedes Enter deterministically, even on a heavily loaded host.
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
-		switchOnce.Do(func() {
-			bindErr = store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-native"})
-		})
-		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, bindErr
-	}
-	defer func() { resumeScreen = original }()
+	// Switch only after the paste, during the guard for Enter.
+	defer swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
+		if info, err := s.PTY.Get(id); err == nil && info.InputAt.After(before.InputAt) {
+			switchOnce.Do(func() {
+				if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: "replacement-native"}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return ptyd.Screen{Lines: []string{"❯ "}, CursorY: 0, CursorX: 2}, nil
+	})()
 	data := "CHAT-PASTE"
-	err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected})
-	if bindErr != nil {
-		t.Fatal(bindErr)
-	}
+	err = e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected})
 	if err == nil {
 		t.Fatal("identity change before Enter was accepted")
 	}
@@ -172,9 +178,9 @@ func TestTerminalChatInputRechecksIdentityBeforeEnter(t *testing.T) {
 	if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: expected.Session}); err != nil {
 		t.Fatal(err)
 	}
-	resumeScreen = func(s *Server, id string) (ptyd.Screen, error) {
+	swapResumeScreen(func(s *Server, id string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"❯ unsent-user-draft"}, CursorY: 0, CursorX: 19}, nil
-	}
+	})
 	data = "DO-NOT-APPEND"
 	if err := e.s.writeTerminalInput(term.ID, terminalInput{Data: &data, Submit: true, Guard: true, Target: &expected}); err == nil {
 		t.Fatal("terminal draft guard was bypassed")
@@ -422,6 +428,62 @@ func TestTerminalChatIdentityOnlyEndpoint(t *testing.T) {
 	}
 }
 
+func TestTerminalChatIdentitySourceMatchesOrdinaryPage(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	e := notificationEnvWith(t, Timing{LoadEvery: time.Millisecond, PollEvery: 20 * time.Millisecond, QueueEvery: time.Hour, EnterDelay: time.Millisecond})
+	root, _ := e.repos()
+	ws := e.workspace(root)
+	term, m := notificationAgent(t, e, ws, root)
+	path := providers.ClaudeTranscriptPath(providers.NativeHome(m), root, m.RootSessionID)
+	base := "/api/terminals/" + term.ID + "/chat"
+
+	assertSource := func(requireSource bool, wantEnd int64) {
+		t.Helper()
+		var ordinary struct {
+			Source string `json:"source"`
+		}
+		e.api(http.MethodGet, base+"?session="+m.RootSessionID, nil, &ordinary)
+		w := e.do(http.MethodGet, base+"?identity=1&session="+m.RootSessionID, nil, bearer)
+		if w.Code != http.StatusOK {
+			t.Fatalf("identity=1 status = %d %s", w.Code, w.Body)
+		}
+		var identity struct {
+			Identity terminalAgentIdentity `json:"identity"`
+			Source   string                `json:"source"`
+			End      int64                 `json:"end"`
+			Items    json.RawMessage       `json:"items"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &identity); err != nil {
+			t.Fatal(err)
+		}
+		if !identity.Identity.Valid() || identity.Identity.Session != m.RootSessionID {
+			t.Fatalf("identity=1 identity = %+v", identity.Identity)
+		}
+		if identity.Source != ordinary.Source || requireSource && ordinary.Source == "" {
+			t.Fatalf("identity source = %q, ordinary page source = %q", identity.Source, ordinary.Source)
+		}
+		if len(identity.Items) != 0 {
+			t.Fatalf("identity=1 returned items: %s", identity.Items)
+		}
+		if identity.End != wantEnd {
+			t.Fatalf("identity=1 end = %d, want %d", identity.End, wantEnd)
+		}
+		body := w.Body.String()
+		if strings.Contains(body, path) || strings.Contains(body, root) || strings.Contains(body, e.home) {
+			t.Fatalf("identity=1 leaked an absolute path: %s", body)
+		}
+	}
+
+	// A missing transcript keeps the same source semantics as the ordinary
+	// fresh page; identity=1 must not infer a different source.
+	assertSource(false, 0)
+	line := `{"type":"user","uuid":"u","message":{"content":"native user"}}` + "\n"
+	write(t, path, line)
+	assertSource(true, int64(len(line)))
+}
+
 func TestTerminalChatUnmanagedClaudePasteOnlyAndNotSent(t *testing.T) {
 	if isolate(t) {
 		return
@@ -553,13 +615,11 @@ func TestTerminalChatStructuredConflictCodes(t *testing.T) {
 func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 	rule := strings.Repeat("─", 40)
 	s := new(Server)
-	orig := resumeScreen
-	t.Cleanup(func() { resumeScreen = orig })
 
 	// 1. Claude parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	t.Cleanup(swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{rule, "❯ ", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
-	}
+	}))
 	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err != nil {
 		t.Fatalf("Claude empty parked box rejected for allowParkedEmptyBox: %v", err)
 	}
@@ -570,9 +630,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 
 	// 2. Claude parked cursor with NON-EMPTY box: allowed for paste-only (allowMultiLineDraft)
 	// and Stage 2 Enter, but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{rule, "❯ existing draft", rule, "status line"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "claude", errAgentWaiting, false, true); err == nil {
 		t.Fatal("submit=true Stage 1 accepted non-empty parked box")
 	}
@@ -585,9 +645,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 
 	// 3. Codex parked cursor with EMPTY box: allowed for submit=true Stage 1 (allowParkedEmptyBox),
 	// rejected for automatic (both flags false).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› Ask Codex to do anything", "", "  ? for shortcuts"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, false, true); err != nil {
 		t.Fatalf("Codex empty parked box rejected for allowParkedEmptyBox: %v", err)
 	}
@@ -598,9 +658,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 	// 4. Codex borderless open NON-EMPTY box: allowed for paste-only Stage 1 and Stage 2 Enter
 	// (matching Claude parity so a paste into a parked Codex box is not stranded without Enter),
 	// but REJECTED for submit=true Stage 1 (allowParkedEmptyBox).
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"", "› draft text", "  second line", "gpt-5.4 high · 95% left · ~/repo"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaiting, true, false); err != nil {
 		t.Fatalf("Codex paste-only rejected borderless open box: %v", err)
 	}
@@ -611,9 +671,9 @@ func TestTerminalChatScreenTakesInputAndWaitDraftParity(t *testing.T) {
 		t.Fatalf("Codex Stage 2 Enter rejected open Codex box: %v", err)
 	}
 	// Stage 2 Enter still rejects a parked Codex screen when no open input box exists.
-	resumeScreen = func(*Server, string) (ptyd.Screen, error) {
+	swapResumeScreen(func(*Server, string) (ptyd.Screen, error) {
 		return ptyd.Screen{Lines: []string{"• Working...", "  running checks"}, CursorX: 0, CursorY: 0}, nil
-	}
+	})
 	if err := s.screenTakesInputFor("t1", "codex", errAgentWaitingEnter, false, true); err == nil {
 		t.Fatal("Codex Stage 2 Enter accepted screen without open box")
 	}
@@ -649,9 +709,9 @@ func TestTerminalChatCachesUnmanagedResolutionAndRefreshesOnFallback(t *testing.
 		fgCalls.Add(1)
 		return origFG(pid)
 	}
-	chatBindManualSession = func(engine string, procs []providers.ForegroundProcess, managed ...string) (providers.ManualSession, bool) {
+	chatBindManualSession = func(s *Server, ctx context.Context, engine string, procs []providers.ForegroundProcess, cwd string) (providers.ManualSession, bool, bool) {
 		bindCalls.Add(1)
-		return origBind(engine, procs, managed...)
+		return origBind(s, ctx, engine, procs, cwd)
 	}
 	chatLiveUnmanagedIdentity = func(s *Server, info ptyd.Info) (string, string, string, terminalAgentIdentity, string) {
 		liveCalls.Add(1)
@@ -717,5 +777,129 @@ func TestTerminalChatCachesUnmanagedResolutionAndRefreshesOnFallback(t *testing.
 	e.api(http.MethodGet, "/api/terminals/"+shell.ID+"/chat", nil, &waitingResp)
 	if waitingResp["waiting"] == nil || liveCalls.Load() != 5 {
 		t.Fatalf("unbound terminal did not refresh live: resp=%+v live=%d", waitingResp, liveCalls.Load())
+	}
+}
+
+func TestTerminalChatCodexTranscriptFallbackOrdering(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	codexHome := filepath.Join(tmp, "codex-home")
+	session := "synthetic-thread-fallback-01"
+	m := model.Manifest{
+		ID:            "run-synthetic-codex-fallback",
+		CWD:           filepath.Join(tmp, "repo"),
+		NativeHome:    codexHome,
+		RootSessionID: session,
+		Profile:       model.Profile{Engine: "codex"},
+	}
+	binding := providers.Binding{SessionID: session}
+
+	touch := func(path string, at time.Time) {
+		t.Helper()
+		write(t, path, `{"type":"session_meta","payload":{"id":"`+session+`"}}`+"\n")
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// 1. Only archived rollouts: highest mtime wins; equal mtime picks later sorted filename.
+	archOld := filepath.Join(codexHome, "archived_sessions", "rollout-2026-12-08T10-00-00-"+session+".jsonl")
+	archNew := filepath.Join(codexHome, "archived_sessions", "rollout-2026-12-09T10-00-00-"+session+".jsonl")
+	touch(archOld, baseTime)
+	touch(archNew, baseTime)
+	if got := managedChatTranscriptPath(m, binding); got != archNew {
+		t.Fatalf("archived equal-mtime fallback = %q, want %q", got, archNew)
+	}
+	touch(archOld, baseTime.Add(time.Minute))
+	if got := managedChatTranscriptPath(m, binding); got != archOld {
+		t.Fatalf("archived higher-mtime fallback = %q, want %q", got, archOld)
+	}
+
+	// 2. Active sessions/ always beat archived_sessions/, even when archived has a newer mtime.
+	activeOld := filepath.Join(codexHome, "sessions", "2026", "12", "08", "rollout-2026-12-08T10-00-00-"+session+".jsonl")
+	touch(activeOld, baseTime.Add(-time.Hour))
+	touch(archNew, baseTime.Add(2*time.Hour))
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
+		t.Fatalf("active vs newer archived fallback = %q, want active %q", got, activeOld)
+	}
+
+	// 3. Multiple active sessions/: equal mtime picks last sorted entry (not files[0]).
+	activeNew := filepath.Join(codexHome, "sessions", "2026", "12", "10", "rollout-2026-12-10T10-00-00-"+session+".jsonl")
+	touch(activeOld, baseTime)
+	touch(activeNew, baseTime)
+	if got := managedChatTranscriptPath(m, binding); got != activeNew {
+		t.Fatalf("active equal-mtime fallback = %q, want %q", got, activeNew)
+	}
+
+	// 4. Multiple active sessions/: strictly newer mtime wins even on an earlier-dated path.
+	touch(activeOld, baseTime.Add(5*time.Minute))
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
+		t.Fatalf("active higher-mtime fallback = %q, want %q", got, activeOld)
+	}
+
+	// Older manifests may only carry the home on the profile. The
+	// daemon's CODEX_HOME can contain another copy of the same thread.
+	otherHome := t.TempDir()
+	t.Setenv("CODEX_HOME", otherHome)
+	touch(filepath.Join(otherHome, "sessions", "2026", "12", "08", filepath.Base(activeOld)), baseTime)
+	m.NativeHome, m.Profile.NativeHome = "", codexHome
+	if got := managedChatTranscriptPath(m, binding); got != activeOld {
+		t.Fatalf("Codex chat fallback left the profile home: got %q, want %q", got, activeOld)
+	}
+
+	// 5. Claude fallback still selects the main transcript (files[0]), never a newer subagent file.
+	claudeHome := filepath.Join(tmp, "claude-home")
+	claudeCWD := filepath.Join(tmp, "claude-repo")
+	claudeSession := "synthetic-claude-fallback-01"
+	claudeMain := providers.ClaudeTranscriptPath(claudeHome, claudeCWD, claudeSession)
+	claudeSub := filepath.Join(strings.TrimSuffix(claudeMain, ".jsonl"), "subagents", "agent-01.jsonl")
+	write(t, claudeMain, `{"type":"user","uuid":"u1","message":{"content":"synthetic main"}}`+"\n")
+	write(t, claudeSub, `{"type":"user","uuid":"u2","message":{"content":"synthetic subagent"}}`+"\n")
+	if err := os.Chtimes(claudeMain, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(claudeSub, baseTime.Add(time.Hour), baseTime.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	cm := model.Manifest{
+		ID:            "run-synthetic-claude-fallback",
+		CWD:           claudeCWD,
+		NativeHome:    claudeHome,
+		RootSessionID: "other-session-to-force-fallback",
+		Profile:       model.Profile{Engine: "claude"},
+	}
+	if got := managedChatTranscriptPath(cm, providers.Binding{SessionID: claudeSession}); got != claudeMain {
+		t.Fatalf("claude fallback = %q, want main transcript %q", got, claudeMain)
+	}
+}
+
+func TestTerminalChatCodexFallbackChecksRootIdentity(t *testing.T) {
+	_, _, id, m, _ := savedLaunchFixture(t, "codex")
+	original := m.Transcript
+	m.Transcript = ""
+	for day, meta := range map[string]map[string]any{
+		"16": {"id": id + "-copy", "cwd": m.CWD},
+		"17": {"id": id, "cwd": t.TempDir()},
+		"18": {"id": id, "cwd": m.CWD, "source": map[string]any{"subagent": map[string]any{"thread_spawn": map[string]any{}}}},
+	} {
+		path := filepath.Join(m.NativeHome, "sessions", "2026", "11", day, filepath.Base(original))
+		data, err := json.Marshal(map[string]any{"type": "session_meta", "payload": meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, path, string(data)+"\n")
+	}
+	if _, got := managedChatSource(m); got != original {
+		t.Fatalf("recovered %q, want original root %q", got, original)
+	}
+	if err := os.Rename(original, original+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, got := managedChatSource(m); got != "" {
+		t.Fatalf("unrelated rollout selected after the original moved: %q", got)
 	}
 }

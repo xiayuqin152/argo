@@ -176,6 +176,245 @@ func TestPrepareSessionOriginKeepsAutonomy(t *testing.T) {
 	}
 }
 
+// A wrapper can bind a different home's copy of the launch ID. Both
+// transcripts retain the restriction, but only the launch can supply its team.
+func TestSessionHistoryBoundHome(t *testing.T) {
+	for _, engine := range []string{"codex", "claude"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newResumeOriginFixture(t, engine)
+			m := f.old
+			m.Leader, m.Autonomy = false, providers.AutonomyReadonly
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			b := sessions.Session{Engine: engine, ID: m.RootSessionID, Home: t.TempDir(), CWD: m.CWD}
+			b.Transcript = writeSessionReadOutput(t, engine, b.Home, b.CWD, b.ID, "bound", "review", "ok")
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(b.Home, alias); err != nil {
+				t.Fatal(err)
+			}
+			bound := providers.Binding{SessionID: b.ID, Transcript: alias + strings.TrimPrefix(b.Transcript, b.Home)}
+			if err := store.Write(m.ID, "binding.json", bound); err != nil {
+				t.Fatal(err)
+			}
+			target := m.Profile
+			target.Name, target.NativeHome = "bound", b.Home
+			writeAdoptProfiles(t, m.Profile, target)
+			f.server.sessions.AddHome(engine, b.Home)
+			if err := f.server.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.server.LoginEnvPeek = func() ([]string, bool) { return []string{"PATH=" + os.Getenv("PATH")}, true }
+			f.request.Profile, f.request.Source = target.Name, sessions.SessionSource(b)
+			for _, fork := range []bool{false, true} {
+				plan := f.prepare(t, fork)
+				if plan.m.Autonomy != providers.AutonomyReadonly || plan.m.NativeHome != b.Home || plan.sess.Transcript != b.Transcript ||
+					plan.trustedRunID != "" || plan.carryLedger != "" || plan.m.TeamID == m.ID || plan.m.Title != "" {
+					t.Fatalf("fork=%t: autonomy=%q home=%q transcript=%q trusted=%q ledger=%q team=%q title=%q",
+						fork, plan.m.Autonomy, plan.m.NativeHome, plan.sess.Transcript, plan.trustedRunID, plan.carryLedger, plan.m.TeamID, plan.m.Title)
+				}
+			}
+			preview, refused := f.server.prepareSessionPreview(t.Context(), f.request, b.ID)
+			if refused != nil || preview.resumePreview().Autonomy != providers.AutonomyReadonly {
+				t.Fatalf("readonly preview: plan=%+v refusal=%+v", preview, refused)
+			}
+			f.request.Leader = true
+			if _, r := f.server.prepareSession(t.Context(), f.request, b.ID, false); r == nil || r.err == nil || !strings.Contains(r.err.Error(), "团队 Leader") {
+				t.Fatalf("restricted source allowed Leader: %+v", r)
+			}
+			if engine == "claude" {
+				// Claude can report the worktree's synthetic project path
+				// while still writing the original record in the bound home.
+				hook := providers.Binding{SessionID: b.ID, Transcript: filepath.Join(alias, "projects", "worktree", b.ID+".jsonl")}
+				if err := store.Write(m.ID, "binding.json", hook); err != nil {
+					t.Fatal(err)
+				}
+				if h, err := inspectSessionHistory(t.Context(), b, "other"); err != nil || h.strictestAutonomy != m.Autonomy || !h.hasForeignWS {
+					t.Fatalf("worktree hook lost bound permissions: %+v %v", h, err)
+				}
+				if _, r := f.server.prepareSessionPreview(t.Context(), f.request, b.ID); r == nil || r.err == nil || !strings.Contains(r.err.Error(), "团队 Leader") {
+					t.Fatalf("worktree preview allowed restricted Leader: %+v", r)
+				}
+			}
+
+			a := sessions.Session{Engine: engine, ID: b.ID, Home: m.NativeHome, Transcript: m.Transcript}
+			if h, err := inspectSessionHistory(t.Context(), a, "other"); err != nil || h.strictestAutonomy != m.Autonomy || !h.hasForeignWS || h.newestWorkspace != m.WorkspaceID {
+				t.Fatalf("lost original launch: %+v %v", h, err)
+			}
+			other := b
+			other.Transcript = filepath.Join(filepath.Dir(b.Transcript), "other.jsonl")
+			if h, err := inspectSessionHistory(t.Context(), other, "other"); err != nil || h != (sessionHistoryMeta{}) {
+				t.Fatalf("same ID, different transcript inherited history: %+v %v", h, err)
+			}
+			m.WorkspaceID = "other"
+			if err := store.Write(m.ID, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			f.request.Leader = false
+			caller := context.WithValue(t.Context(), cliCallerKey{}, cliCaller{Agent: true, Workspace: f.request.WS})
+			if _, r := f.server.prepareSession(caller, f.request, b.ID, false); r == nil || r.status != http.StatusForbidden {
+				t.Fatalf("foreign binding escaped the workspace check: %+v", r)
+			}
+			if err := store.WriteFile(m.ID, "binding.json", []byte("{broken")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inspectSessionHistory(t.Context(), a, m.WorkspaceID); err == nil || !strings.Contains(err.Error(), "绑定记录不可读") {
+				t.Fatalf("unreadable restricted binding accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionHistoryThroughParentOfLink(t *testing.T) {
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newResumeOriginFixture(t, engine)
+			old := f.old
+			other := t.TempDir()
+			child, link := filepath.Join(old.NativeHome, "child"), filepath.Join(other, "link")
+			if err := os.Mkdir(child, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(child, link); err != nil {
+				t.Fatal(err)
+			}
+			// Both homes contain the same native ID and relative transcript.
+			suffix := strings.TrimPrefix(old.Transcript, old.NativeHome)
+			write(t, other+suffix, "{}\n")
+			old.NativeHome = link + "/.."
+			old.Transcript = old.NativeHome + suffix
+			old.Leader, old.Autonomy = false, providers.AutonomyReadonly
+			if err := store.Write(old.ID, "manifest.json", old); err != nil {
+				t.Fatal(err)
+			}
+			binding := providers.Binding{SessionID: old.RootSessionID, Transcript: old.Transcript}
+			for _, home := range []string{f.old.NativeHome, other} {
+				want := home == f.old.NativeHome
+				record := sessions.Session{Engine: engine, ID: old.RootSessionID, Home: home, Transcript: home + suffix}
+				if (sessionSourceOf(engine, binding) == sessions.SessionSource(record)) != want {
+					t.Errorf("incorrect source for %s in %q, want match=%t", engine, home, want)
+				}
+				hist, err := inspectSessionHistory(t.Context(), record, old.WorkspaceID)
+				if err != nil || (hist.strictestAutonomy == old.Autonomy) != want {
+					t.Errorf("permission history in %q: %+v, want match=%t, err=%v", home, hist, want, err)
+				}
+				next := model.Manifest{ID: store.NewID(), Created: time.Now(), WorkspaceID: old.WorkspaceID, Profile: old.Profile,
+					Resume: true, NativeHome: home, RootSessionID: record.ID, Transcript: record.Transcript}
+				_, prev, err := providers.ResolveResumeFrom(next, []model.Manifest{old})
+				if err != nil || (prev.ID == old.ID) != want {
+					t.Errorf("resume predecessor in %q: %q, want match=%t, err=%v", home, prev.ID, want, err)
+				}
+			}
+			// Queue migration follows the current binding, not a launch alias.
+			if err := store.Write(old.ID, "binding.json", binding); err != nil {
+				t.Fatal(err)
+			}
+			next := f.old
+			next.ID = store.NewID()
+			if runs, err := runsOfSession(next, next.NativeHome, binding.SessionID); err != nil || !reflect.DeepEqual(runs, []string{old.ID}) {
+				t.Errorf("lost the original queue: %v, %v", runs, err)
+			}
+			if !sameQueueTranscript(binding.Transcript, next.Transcript) || sameQueueTranscript(binding.Transcript, other+suffix) {
+				t.Error("receipt cursor followed the copy")
+			}
+			live := liveRuns{{m: old}}
+			index := live.index()
+			copy := sessions.Session{Engine: engine, ID: binding.SessionID, Home: other, Transcript: other + suffix}
+			if _, owned := live.owner(copy); owned {
+				t.Error("live run blocked the copy")
+			}
+			for _, snapshot := range [][]sessions.Session{nil, {copy}} {
+				got := f.server.liveSearchCandidates(index, "", "", snapshot, map[string]liveOwner{})
+				if len(got) != 1 || got[0].Transcript != next.Transcript {
+					t.Errorf("live search followed the copy (indexed=%d): %+v", len(snapshot), got)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeLaunchProjectThroughParentOfLink(t *testing.T) {
+	f := newResumeOriginFixture(t, "claude")
+	old := f.old
+	old.Transcript, old.Leader, old.Autonomy = "", false, providers.AutonomyReadonly
+	other := t.TempDir()
+	link, child := filepath.Join(other, "link"), filepath.Join(old.CWD, "child")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	old.CWD = link + "/.."
+	if err := store.Write(old.ID, "manifest.json", old); err != nil {
+		t.Fatal(err)
+	}
+	// The current binding has already moved. Only the launch cwd can
+	// distinguish these copies of the original ID under the same home.
+	for _, cwd := range []string{f.old.CWD, other} {
+		want := cwd == f.old.CWD
+		s := sessions.Session{Engine: "claude", ID: old.RootSessionID, CWD: cwd, Home: old.NativeHome}
+		s.Transcript = filepath.Join(s.Home, "projects", providers.ClaudeProjectPath(cwd), s.ID+".jsonl")
+		if !want {
+			write(t, s.Transcript, "{}\n")
+		}
+		h, err := inspectSessionHistory(t.Context(), s, old.WorkspaceID)
+		if err != nil || (h.strictestAutonomy == old.Autonomy) != want {
+			t.Errorf("launch permission for %q: %+v, want match=%t, err=%v", cwd, h, want, err)
+		}
+		next := f.old
+		next.ID, next.Created, next.Resume, next.Transcript, next.CWD = store.NewID(), time.Now(), true, s.Transcript, cwd
+		_, prev, err := providers.ResolveResumeFrom(next, []model.Manifest{old})
+		if err != nil || (prev.ID == old.ID) != want {
+			t.Errorf("launch predecessor for %q: %q, want match=%t, err=%v", cwd, prev.ID, want, err)
+		}
+	}
+}
+
+func TestSessionHistoryRecordedTranscripts(t *testing.T) {
+	for _, engine := range []string{"codex", "claude"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			b := sessions.Session{Engine: engine, ID: store.UUID(), Home: t.TempDir(), CWD: t.TempDir()}
+			b.Transcript = writeSessionReadOutput(t, engine, b.Home, b.CWD, b.ID, "review", "task", "ok")
+			// With no binding file, the manifest transcript itself records B.
+			m := model.Manifest{Version: 1, ID: store.NewID(), Created: time.Now(), Profile: model.Profile{Engine: engine},
+				WorkspaceID: "foreign", CWD: b.CWD, NativeHome: t.TempDir(), RootSessionID: b.ID, Transcript: b.Transcript, Autonomy: providers.AutonomyWorkspace}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			// An older manifest format can have only the launch ID. The
+			// binding after /clear is its only evidence of the native home.
+			m.ID, m.Created, m.WorkspaceID = store.NewID(), m.Created.Add(time.Second), "local"
+			m.NativeHome, m.Transcript, m.Autonomy = "", "", providers.AutonomyShell
+			m.CWD = filepath.Join(t.TempDir(), "linked-project")
+			if err := os.Symlink(b.CWD, m.CWD); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			next := providers.Binding{SessionID: store.UUID()}
+			next.Transcript = writeSessionReadOutput(t, engine, b.Home, b.CWD, next.SessionID, "after", "clear", "ok")
+			if err := store.Write(m.ID, "binding.json", next); err != nil {
+				t.Fatal(err)
+			}
+			// Neither workspace nor workspace-shell contains the other.
+			h, err := inspectSessionHistory(t.Context(), b, "local")
+			if err != nil || h.strictestAutonomy != providers.AutonomyReadonly || !h.hasForeignWS || h.newestWorkspace != "local" {
+				t.Fatalf("lost one of the two restrictions: %+v %v", h, err)
+			}
+			if engine == "claude" {
+				b.CWD = t.TempDir()
+				b.Transcript = writeSessionReadOutput(t, engine, b.Home, b.CWD, b.ID, "unrelated", "task", "ok")
+				if h, err := inspectSessionHistory(t.Context(), b, "local"); err != nil || h != (sessionHistoryMeta{}) {
+					t.Fatalf("unrelated Claude project inherited launch restrictions: %+v %v", h, err)
+				}
+			}
+		})
+	}
+}
+
 func TestPrepareSessionOriginRejectsForeignIdentity(t *testing.T) {
 	for _, change := range []string{"workspace", "home", "engine", "session", "transcript", "forged-team", "unreadable-binding", "current-workspace", "current-home"} {
 		t.Run(change, func(t *testing.T) {

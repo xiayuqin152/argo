@@ -31,13 +31,6 @@ final class AppUpdateSignerTests: XCTestCase {
 
     /// The seed is offered only where it could be published and installed:
     /// no package, or a package from the same signer.
-    func testSeedSkipsHostsWithAnotherSignersPackage() {
-        let hosts = [sg, cn, old].map { AppUpdateSeedHost(id: $0, name: "h", canPublish: true) }
-        let result = AppUpdateCheckResult(answeredHosts: [sg, cn, old],
-                                          offers: [offer(sg, "SG", build: "90", signer: theirs), offer(cn, "CN", build: "90", signer: mine)],
-                                          publishedPackages: 2)
-        XCTAssertEqual(AppUpdateSeed.targets(currentBuild: "100", hosts: hosts, result: result, ownSigner: mine).map(\.hostID), [cn, old])
-    }
 
     func testManifestSignerIsValidated() throws {
         let json = #"{"arch":"arm64","build":"1","version":"0.1","size":1,"sha256":"\#(String(repeating: "c", count: 64))","publishedAt":"2026-11-06T12:00:00Z","file":"a.zip","signer":"\#(theirs)"}"#
@@ -50,14 +43,12 @@ final class AppUpdateSignerTests: XCTestCase {
 
 final class AppUpdateSignerWiringTests: XCTestCase {
     /// The check decides on usable offers only, says why the others are
-    /// missing, and the seed sees every published package with this Mac's
-    /// signer.
+    /// missing, with this Mac's signer.
     func testCheckFiltersBySignerBeforeDeciding() throws {
-        let body = try LoomSource.slice(LoomSource.read("AppUpdateCenter.swift"), from: "private func runCheck", to: "// MARK: Publish")
+        let body = try LoomSource.slice(LoomSource.read("AppUpdateCenter.swift"), from: "private func runCheck", to: "// MARK: Install")
         let split = try XCTUnwrap(body.range(of: "let split = AppUpdateSigner.split(result.offers, own: ownSigner)"))
         let decide = try XCTUnwrap(body.range(of: "usable.decide(currentBuild: build"))
         XCTAssertTrue(split.lowerBound < decide.lowerBound, body)
-        XCTAssertTrue(body.contains("AppUpdateSeed.targets(currentBuild: build, hosts: seedHosts, result: result, ownSigner: ownSigner)"), body)
         XCTAssertTrue(body.contains("AppUpdateSigner.foreignNote(split.foreign)"), body)
         XCTAssertTrue(try LoomSource.read("AppUpdateSigning.swift").contains("static func currentSigner() -> String?"))
     }

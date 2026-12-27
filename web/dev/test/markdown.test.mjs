@@ -82,10 +82,10 @@ test('inline edge cases: unclosed destination, mixed image/link nesting, ****a**
     { type: 'link', href: 'https://a.com/', relative: false, children: [{ type: 'text', text: 'a' }] },
   ]);
 
-  // ****a** preserves empty-match fallback (noDoubleStar only set on indexOf === -1).
+  // ****a** resolves via CommonMark delimiter runs (`**` + `<strong>a</strong>`).
   assert.deepEqual(parseInline('****a**'), [
-    { type: 'text', text: '*' },
-    { type: 'strong', children: [{ type: 'text', text: '*a' }] },
+    { type: 'text', text: '**' },
+    { type: 'strong', children: [{ type: 'text', text: 'a' }] },
   ]);
 
   // Backslash before CR, U+2028, U+2029, or EOF fails link label match.

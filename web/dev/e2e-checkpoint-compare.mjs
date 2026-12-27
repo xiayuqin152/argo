@@ -7,14 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { startExtRuntime } from './ext-runtime.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { launchEngine } from './page-engine.mjs';
 import { opt } from './e2e-args.mjs';
 
-const require = createRequire(import.meta.url);
-const { normalizeTarget, specParams } = require('../../vscode-ext/loom-bridge/review-model.js');
 const argv = process.argv.slice(2), engineArg = opt(argv, '--engine', 'both');
 const engines = engineArg === 'both' ? ['chromium', 'webkit'] : [engineArg];
 if (!engines.every((e) => ['chromium', 'webkit'].includes(e))) throw new Error('--engine 需要 chromium|webkit|both');
@@ -162,24 +159,37 @@ try {
       await shot('compare-900');
       await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
 
-      // Exercise the real page→daemon bridge, then the extension's actual
-      // normalizer and the real review API. Snapshot siblings must use direct.
-      const ctx = 'root:' + repos[0];
-      await ev(`__loom.bus.emit('open-path', {ctx:${JSON.stringify(ctx)}, path:${JSON.stringify(path.join(repos[0], 'new.txt'))}})`);
-      const src = await until(`(() => { const f = ${q(`.code-frame[data-ctx="${ctx}"]:not([hidden]) iframe`)}; return f?.src.includes('workspace=') ? f.src : ''; })()`, '实际编辑器 scope');
-      await runtime.connectBridge(ws.id, repos[0], new URL(src).searchParams.get('workspace'));
-      await until(`(async () => (await import('/js/vsbridge.js')).expectedWindowID(${JSON.stringify(ctx)}))()`, 'bridge 已连接');
-      const bridgeBefore = runtime.bridgeLog.length;
-      await click(`${pane}.querySelector('.ck-compare-diff .btn')`);
-      const message = await wait(() => runtime.bridgeLog.slice(bridgeBefore).find((m) => m.type === 'review'), 'refs 审阅 bridge');
-      const spec = specParams(normalizeTarget(message));
-      const reviewed = await api('GET', '/api/review/files?' + new URLSearchParams({ ws: ws.id, repo: repos[0], ...spec }));
-      const aRepo = A.cp.repos.find((r) => r.path === repos[0]), bRepo = B.cp.repos.find((r) => r.path === repos[0]);
-      ok(reviewed.compare.base === aRepo.commit && reviewed.compare.head === bRepo.commit && reviewed.compare.mode === 'direct', 'refs 审阅保留 A/B，未改为共同祖先');
-      await click(`${pane}.querySelectorAll('.ck-compare-diff .btn')[1]`);
-      const stagedMessage = await wait(() => runtime.bridgeLog.slice(bridgeBefore).find((m) => m.type === 'review' && m.base.includes('^')), '暂存区 refs 审阅');
-      const stagedReview = await api('GET', '/api/review/files?' + new URLSearchParams({ ws: ws.id, repo: repos[0], ...specParams(normalizeTarget(stagedMessage)) }));
-      ok(stagedReview.files.some((f) => f.path === 'stage-only.txt'), '暂存区独有差异进入原审阅 API');
+
+      // The two checkpoints can be siblings. Check the request the page made,
+      // the real resolved commits, and the files actually shown in the dialog.
+      const readComparison = async index => {
+        const button = `${pane}.querySelectorAll('.ck-compare-diff .btn')[${index}]`;
+        await click(button);
+        await until(`!!document.querySelector('.change-dialog .change-file')`, '快照文件差异');
+        const paths = await ev(`[...document.querySelectorAll('.change-dialog .change-file')].map(b => b.title)`);
+        const url = await wait(() => requests.shift(), '比较请求');
+        const result = await api('GET', url.pathname + url.search);
+        ok(result.compare.mode === 'direct' && result.compare.repo === repos[0], '按选定的仓库直接比较两份快照');
+        ok(result.files.every(f => paths.includes(f.path)), '界面展示真实快照中的差异文件');
+        await click(q('.change-dialog .dlg-close'));
+        await until(`!document.querySelector('.change-dialog')`, '返回检查点对比');
+        return result;
+      };
+      const requests = [];
+      const record = raw => {
+        const u = new URL(raw);
+        if (u.pathname.endsWith('/review/files') && u.searchParams.get('kind') === 'refs') requests.push(u);
+      };
+      if (engine === 'webkit') browser.browser.contexts()[0].pages()[0].on('request', r => record(r.url()));
+      else {
+        page.on('Network.requestWillBeSent', ({ request }) => record(request.url));
+        await page.send('Network.enable');
+      }
+      const reviewed = await readComparison(0);
+      const aRepo = A.cp.repos.find(r => r.path === repos[0]), bRepo = B.cp.repos.find(r => r.path === repos[0]);
+      ok(reviewed.compare.base === aRepo.commit && reviewed.compare.head === bRepo.commit, '保留 A、B 两端的提交');
+      const stagedReview = await readComparison(1);
+      ok(stagedReview.files.some(f => f.path === 'stage-only.txt'), '暂存区独有差异进入直接比较');
 
       // Seed a prior draft through the existing delivery path, then return
       // to the comparison and prepare the investigation without any PTY write.

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -229,47 +231,24 @@ func (s *Service) overrideTree(ctx context.Context, repo, tree string, override 
 	defer os.Remove(idx)
 	defer os.Remove(idx + ".lock")
 	env := []string{"GIT_INDEX_FILE=" + idx}
-	if _, err := s.git(ctx, repo, env, nil, "read-tree", tree); err != nil {
+	if _, err := s.git(ctx, repo, env, nil, "-c", "core.splitIndex=false", "read-tree", tree); err != nil {
 		return "", err
 	}
-	if _, err := s.git(ctx, repo, env, info.Bytes(), "update-index", "-z", "--index-info"); err != nil {
+	if _, err := s.git(ctx, repo, env, info.Bytes(), "-c", "core.splitIndex=false", "update-index", "-z", "--index-info"); err != nil {
 		return "", err
 	}
-	return s.gitTextEnv(ctx, repo, env, "write-tree")
+	return s.gitTextEnv(ctx, repo, env, "-c", "core.splitIndex=false", "write-tree")
 }
 
-// WorktreeIndex prepares a private index that sees the working tree the way
-// WorktreeCommit records it, without writing git objects: a copy of the
-// user's index plus intent-to-add entries for the untracked files a snapshot
-// holds (git writes the empty blob for those once, nothing else). Run with
-// GIT_INDEX_FILE=index, `git diff <snapshot>` compares a snapshot with the
-// working tree: untracked files on both sides line up, and nothing is
-// recorded per comparison (BG1-12). done removes the index.
-func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index string, done func(), err error) {
-	if maxFileSize <= 0 {
-		maxFileSize = DefaultMaxFileSize
+// CopyIndex returns a private copy of the worktree's index for Git commands
+// that can refresh it. The path stays absent on an unborn, unstaged branch.
+// Call done to remove the copy and any lock left by a cancelled command.
+func CopyIndex(repo string) (index string, done func(), err error) {
+	gitDir, _, ok := gitx.Dirs(repo)
+	if !ok {
+		return "", nil, gitx.ErrNotWorkTree
 	}
-	s := &Service{maxFileSize: maxFileSize, gitTimeout: time.Minute, now: time.Now}
-	var gitDir string
-	if info, err := os.Stat(repo); err == nil && info.IsDir() {
-		if canon := paths.Canonical(repo); canon != "" {
-			if top := gitx.WorkTreeOf(canon); top != "" {
-				dotgit := filepath.Join(top, ".git")
-				if canon != dotgit && !strings.HasPrefix(canon, dotgit+string(filepath.Separator)) {
-					if gd, common, ok := gitx.Dirs(top); ok && gitx.IsGitDir(gd, common) {
-						gitDir = gd
-					}
-				}
-			}
-		}
-	}
-	if gitDir == "" {
-		gitDir, err = s.gitText(ctx, repo, "rev-parse", "--absolute-git-dir")
-		if err != nil {
-			return "", nil, err
-		}
-	}
-	idx, err := s.tempIndex()
+	idx, err := new(Service).tempIndex()
 	if err != nil {
 		return "", nil, err
 	}
@@ -277,36 +256,163 @@ func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index s
 	// git replaces the index by renaming index.lock over it, so the file
 	// read here is always a complete one, even while a writer holds the lock.
 	// The copy keeps the index's time (keepIndexTime).
-	if src, err := os.Open(filepath.Join(gitDir, "index")); err == nil {
-		dst, err := os.OpenFile(idx, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-		if err == nil {
-			_, copyErr := io.Copy(dst, src)
-			closeErr := dst.Close()
-			err = errors.Join(copyErr, closeErr)
-		}
-		if err == nil {
-			err = keepIndexTime(src, idx)
-		}
-		src.Close()
-		if err != nil {
-			done()
-			return "", nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := copyIndexFile(filepath.Join(gitDir, "index"), idx, true); err != nil {
 		done()
 		return "", nil, err
 	}
+	return idx, done, nil
+}
+
+func copyIndexFile(from, to string, allowMissing bool) error {
+	src, err := paths.OpenRegular(from, os.O_RDONLY, 0)
+	if allowMissing && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if err = errors.Join(err, dst.Close()); err != nil {
+		os.Remove(to)
+		return err
+	}
+	if err := keepIndexTime(src, to); err != nil {
+		os.Remove(to)
+		return err
+	}
+	return nil
+}
+
+// IndexReadEnv keeps incidental writes by Git out of a preview's repository.
+// Sparse expansion (even ls-files or check-attr) can write trees, and add -N
+// writes the empty blob. A split index also refreshes its shared file's mtime.
+func IndexReadEnv(ctx context.Context, repo string, intentToAdd bool) ([]string, func(), error) {
+	gitDir, common, ok := gitx.Dirs(repo)
+	if !ok {
+		return nil, nil, gitx.ErrNotWorkTree
+	}
+	files, err := os.ReadDir(gitDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	split := slices.ContainsFunc(files, func(e os.DirEntry) bool { return strings.HasPrefix(e.Name(), "sharedindex.") })
+	if !intentToAdd && !split {
+		if _, err := os.Stat(filepath.Join(gitDir, "info", "sparse-checkout")); errors.Is(err, os.ErrNotExist) {
+			return nil, func() {}, nil
+		} else if err != nil {
+			return nil, nil, err
+		}
+	}
+	dir, err := os.MkdirTemp("", "loom-review-objects-")
+	if err != nil {
+		return nil, nil, err
+	}
+	done := func() { os.RemoveAll(dir) }
+	alt := strconv.Quote(filepath.Join(common, "objects"))
+	if inherited := os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"); inherited != "" {
+		alt += string(os.PathListSeparator) + inherited
+	}
+	env := []string{"GIT_OBJECT_DIRECTORY=" + dir, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + alt}
+	if split {
+		env, err = splitIndexEnv(ctx, repo, gitDir, common, dir, env)
+		if err != nil {
+			done()
+			return nil, nil, err
+		}
+	}
+	return env, done, nil
+}
+
+// Git freshens sharedindex.* in GIT_DIR even with optional locks off. Use
+// a private gitdir for that lookup. Git reads the base from beside the
+// original index when absent here, so it can tell us which one to copy.
+func splitIndexEnv(ctx context.Context, repo, gitDir, common, dir string, env []string) ([]string, error) {
+	head, err := gitx.ReadGitFileWithError(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "HEAD"), head, 0600); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte(common+"\n"), 0600); err != nil {
+		return nil, err
+	}
+	if err := os.Symlink(filepath.Join(gitDir, "config.worktree"), filepath.Join(dir, "config.worktree")); err != nil {
+		return nil, err
+	}
+	private := append(env, "GIT_DIR="+dir, "GIT_WORK_TREE="+repo, "GIT_INDEX_FILE="+filepath.Join(gitDir, "index"))
+	// core.splitIndex=false hides a still-referenced base. Force the probe
+	// to report it, or a zero ID for an index that is no longer split.
+	args := gitx.WithoutHooks("-c", "index.sparse=false", "-c", "core.splitIndex=true", "rev-parse", "--shared-index-path")
+	out, err := gitx.RunEnv(ctx, repo, private, nil, args...)
+	if err != nil || len(out) == 0 {
+		return env, err
+	}
+	name := filepath.Base(strings.TrimSuffix(string(out), "\n"))
+	if oid, ok := strings.CutPrefix(name, "sharedindex."); ok && strings.Trim(oid, "0") == "" {
+		return env, nil
+	}
+	return private, copyIndexFile(filepath.Join(gitDir, name), filepath.Join(dir, name), false)
+}
+
+// WorktreeIndex adds intent-to-add entries for the untracked files included
+// by WorktreeCommit to a private copy of the user's index. With GIT_INDEX_FILE
+// set to this copy (and -c index.sparse=false so Git does not re-collapse
+// out-of-cone intent-to-add entries on sparse-index repos), `git diff
+// <snapshot>` lines up untracked files on both sides without recording
+// anything in the repository (BG1-12). Call done to remove the index.
+func WorktreeIndex(ctx context.Context, repo string, maxFileSize int64) (index string, done func(), err error) {
+	env, discard, err := IndexReadEnv(ctx, repo, true)
+	if err != nil {
+		return "", nil, err
+	}
+	defer discard()
+	idx, done, err := CopyIndex(repo)
+	if err != nil {
+		return "", nil, err
+	}
+	env = append(env, "GIT_INDEX_FILE="+idx)
+	if maxFileSize <= 0 {
+		maxFileSize = DefaultMaxFileSize
+	}
+	s := &Service{maxFileSize: maxFileSize, gitTimeout: time.Minute, now: time.Now}
 	var picked snapshot
-	if _, err := s.pickUntracked(ctx, repo, &picked); err != nil {
+	if _, err := s.pickUntracked(ctx, repo, env, &picked); err != nil {
 		done()
 		return "", nil, err
 	}
 	if len(picked.Untracked) > 0 {
+		// Git 2.39 `add -N` does not expand collapsed sparse-directory entries
+		// before inserting an out-of-cone intent-to-add path, which corrupts a
+		// sparse-index copy. Expand the private index first when sparse rules
+		// are present; real .git/index and objects stay untouched via env.
+		if gitDir, _, ok := gitx.Dirs(repo); ok {
+			if _, serr := os.Stat(filepath.Join(gitDir, "info", "sparse-checkout")); serr == nil {
+				if _, ierr := os.Stat(idx); ierr == nil {
+					expand := gitx.WithoutHooks("-c", "core.splitIndex=false", "-c", "index.sparse=false", "update-index", "--index-info")
+					if _, err := s.git(ctx, repo, env, []byte{}, expand...); err != nil {
+						done()
+						return "", nil, err
+					}
+				}
+			}
+		}
 		var spec bytes.Buffer
 		for _, rel := range picked.Untracked {
-			spec.WriteString(":(literal)" + rel + "\x00")
+			spec.WriteString(rel + "\x00")
 		}
-		if _, err := s.git(ctx, repo, []string{"GIT_INDEX_FILE=" + idx}, spec.Bytes(), "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		// The private index also needs untracked files outside the cone. Keep
+		// index.sparse=false so Git 2.39 does not re-collapse the expanded
+		// private index around out-of-cone CE_INTENT_TO_ADD entries (which
+		// segfaults when an out-of-cone directory has only untracked files).
+		args := gitx.WithoutHooks("--literal-pathspecs", "-c", "core.splitIndex=false", "-c", "index.sparse=false",
+			"add", "--sparse", "-N", "--pathspec-from-file=-", "--pathspec-file-nul")
+		if _, err := s.git(ctx, repo, env, spec.Bytes(), args...); err != nil {
 			done()
 			return "", nil, err
 		}

@@ -117,6 +117,48 @@ final class BrowserDialogTests: XCTestCase {
         XCTAssertEqual(BrowserUploadFile.cleanName(".."), "file")
     }
 
+    func testUploadReservationsEnforcePerTabExclusivityAndTokenRelease() throws {
+        var reservations = BrowserUploadReservations()
+        XCTAssertFalse(reservations.isReserved("t1"))
+
+        let tokenA = try reservations.reserve("t1")
+        XCTAssertTrue(reservations.isReserved("t1"))
+        XCTAssertEqual(reservations.tabs, ["t1"])
+
+        // Concurrent same-tab upload fails fast with canonical failed code + busy message.
+        XCTAssertThrowsError(try reservations.reserve("t1")) { error in
+            let browserError = error as? BrowserError
+            XCTAssertEqual(browserError?.code, "failed")
+            XCTAssertEqual(browserError?.message, BrowserUploadReservations.busyMessage)
+        }
+
+        // Different tab can upload concurrently without contention.
+        let tokenB = try reservations.reserve("t2")
+        XCTAssertEqual(reservations.tabs, ["t1", "t2"])
+
+        // Wrong token cannot release another upload's reservation.
+        XCTAssertFalse(reservations.release("t1", token: UUID()))
+        XCTAssertTrue(reservations.isReserved("t1"))
+
+        // Matching token releases t1 and allows a subsequent upload on t1.
+        XCTAssertTrue(reservations.release("t1", token: tokenA))
+        XCTAssertFalse(reservations.isReserved("t1"))
+        let tokenC = try reservations.reserve("t1")
+        XCTAssertNotEqual(tokenC, tokenA)
+
+        // Tab teardown forgets t2; a stale deferred release from tokenB cannot disturb a newer owner.
+        XCTAssertTrue(reservations.forget("t2"))
+        XCTAssertFalse(reservations.isReserved("t2"))
+        let tokenD = try reservations.reserve("t2")
+        XCTAssertFalse(reservations.release("t2", token: tokenB))
+        XCTAssertTrue(reservations.isReserved("t2"))
+        XCTAssertTrue(reservations.release("t2", token: tokenD))
+
+        reservations.clearAll()
+        XCTAssertTrue(reservations.tabs.isEmpty)
+        XCTAssertFalse(reservations.isReserved("t1"))
+    }
+
     func testDialogOriginTitleAndNativeDialogWiring() throws {
         // Standard hosts and default ports omit the port.
         XCTAssertEqual(BrowserDialogOrigin.title(host: "example.com", port: 0, scheme: "https", isMainFrame: true, pageURL: nil), "example.com")

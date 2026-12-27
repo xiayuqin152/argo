@@ -10,8 +10,8 @@ import { beginNavigation } from './navigation.js';
 // show under their source in the sidebar and the drawer; forks an agent
 // started itself (`loomd agent fork`) are put next to their source here.
 import { h, icon, bus, store, cliLogo, cliLabel, isMac, modKey, asset, ensureStylesheet, debounce } from './util.js';
-import { apiFor, api } from './api.js';
-import { app, loadProfiles, focusRef, stillFocused } from './state.js';
+import { apiFor } from './api.js';
+import { app, focusRef, stillFocused } from './state.js';
 import { HostScopedSet } from './host-client.js';
 import { storageSlot } from './host-storage.js';
 import { formatTokens } from './usage.js';
@@ -57,14 +57,37 @@ function currentRun() {
 }
 
 // openForkDialog forks a run; mode 'handoff' preselects the summary (精简重开).
-export async function openForkDialog(run = currentRun(), { mode = '', target = null, valid = () => true, intent = beginNavigation() } = {}) {
+export async function openForkDialog(run = currentRun(), { mode = '', target = null, source = null, waitClose = true, valid = () => true, intent = beginNavigation() } = {}) {
   ensureStylesheet('fork', asset('/css/fork.css'));
   const focus = focusRef();
   if (!intent() || !valid()) return false;
   if (target && (!stillFocused({ hostID: target.hostID, wsID: target.ws }) || target.run !== run)) return false;
-  const readSource = () => target
-    ? app.agentsByWs.bound(target.hostID).get(target.ws)?.find((a) => a.run === run)
-    : run && app.agents.get(run);
+  const sourceHostID = target ? target.hostID : (source?.hostID || focus.hostID);
+  const readSource = () => {
+    if (target) return app.agentsByWs.bound(target.hostID).get(target.ws)?.find((a) => a.run === run);
+    if (!run) return null;
+    if (source) {
+      const targetWs = source.ws || focus.wsID;
+      const inFocus = sourceHostID === focus.hostID && targetWs === focus.wsID ? app.agents.get(run) : null;
+      if (inFocus) return inFocus;
+      const listed = app.agentsByWs.bound(sourceHostID).get(targetWs)?.find((a) => a.run === run);
+      if (listed) return listed;
+      const pane = source.terminal ? term.paneOf(source.terminal, sourceHostID) : null;
+      if (pane && !pane.released && pane.agent?.run === run && (!source.ws || pane.ws === source.ws)) {
+        return {
+          run,
+          ws: pane.ws,
+          terminal: pane.id,
+          hostID: sourceHostID,
+          title: pane.label?.() || '',
+          engine: pane.agent.engine,
+          profile: pane.agent.profile,
+        };
+      }
+      return null;
+    }
+    return app.agents.get(run);
+  };
   const a = readSource();
   if (!a) { toast(run ? '这个 Agent 已经不在了' : '当前上下文没有可分叉的 Agent', 'warn'); return false; }
   if (target && (a.hostID !== target.hostID || a.ws !== target.ws || a.terminal !== target.terminal)) {
@@ -75,16 +98,17 @@ export async function openForkDialog(run = currentRun(), { mode = '', target = n
     if (!intent() || !valid() || !stillFocused(focus)) return false;
     const fresh = readSource();
     if (!fresh) { toast('这个 Agent 已经不在了', 'warn'); return false; }
-    if (fresh.run !== run || fresh.ws !== sourceWs || fresh.terminal !== sourceTerminal || fresh.hostID && fresh.hostID !== focus.hostID) {
+    if (fresh.run !== run || fresh.ws !== sourceWs || fresh.terminal !== sourceTerminal || (fresh.hostID && fresh.hostID !== sourceHostID)) {
       toast('Agent 的工作区或终端已改变，请重新打开提示', 'warn'); return false;
     }
     return true;
   };
-  const hostApi = apiFor(focus.hostID);
-  const placed = placedAll.bound(focus.hostID);
-  const exited = term.paneOf(a.terminal)?.info?.alive === false;
+  const hostApi = apiFor(sourceHostID);
+  const placed = placedAll.bound(sourceHostID);
+  const exited = term.paneOf(a.terminal, sourceHostID)?.info?.alive === false;
   return forkDialog({
-    validSource, intent,
+    hostID: sourceHostID,
+    validSource, intent, waitClose,
     title: a.title || cliLabel(a.profile), engine: a.engine, profile: a.profile, mode, placement: true, draftId: a.run,
     context: a.usage?.context,
     note: exited ? '源 Agent 的 CLI 已退出，已保存的原会话记录仍可只读参考。' : '',
@@ -95,26 +119,44 @@ export async function openForkDialog(run = currentRun(), { mode = '', target = n
       // workspace's next list read shows the fork. The same workspace (A→B→A)
       // keeps it; adoptTerminal focuses a fork already shown instead of adding
       // a second pane.
-      const ws = app.wsId;
       const res = await hostApi.forkAgent(a.run, body);
-      remember(focus.hostID, res.agent?.run, body); // UD-09: what 「重试」 sends again
-      if (!stillFocused(focus)) return;
-      placed.add(res.id);
-      term.adoptTerminal(res, { nextTo: res.fork?.sourceTerminal || a.terminal, placement: res.fork?.placement || body.placement, focus: false });
-      bus.emit('agents-changed');
+      remember(sourceHostID, res.agent?.run, body); // UD-09: what 「重试」 sends again
+      const onSourceWs = stillFocused({ hostID: sourceHostID, wsID: sourceWs });
+      if (!onSourceWs && !stillFocused(focus)) return;
+      if (onSourceWs) {
+        placed.add(res.id);
+        term.adoptTerminal(res, { nextTo: res.fork?.sourceTerminal || a.terminal, placement: res.fork?.placement || body.placement, focus: false });
+      }
+      if (focusRef().hostID === sourceHostID) bus.emit('agents-changed');
       toast(`已分叉到 ${cliLabel(res.agent?.profile || body.cli)}（${modeLabel(res.fork?.mode)}）${res.fork?.message ? '，就绪后自动发送指令' : ''}${res.fork?.handedOff ? '；原 Agent 已标为已交接' : ''}`);
-      if (res.fork?.handOffError) retryHandOff(a.run, res.agent?.run, res.fork.handOffError);
+      if (res.fork?.handOffError) retryHandOff(a.run, res.agent?.run, res.fork.handOffError, sourceHostID);
     },
   });
 }
 
 // The fork runs; only the mark on its source failed (FT34-04).
-async function retryHandOff(run, to, error) {
-  const hostApi = apiFor(activeHostID());
-  for (let msg = error; ;) {
-    const again = await modal({ title: '原 Agent 未能标为已交接', center: true, body: h('p', msg), buttons: [{ label: '不用了', value: false }, { label: '重试', primary: true, value: true }] });
-    if (!again || !to) return;
-    try { await hostApi.markHanded(run, to); bus.emit('agents-changed'); toast('原 Agent 已标为已交接'); return; } catch (e) { msg = '未能标为已交接：' + e.message; }
+async function retryHandOff(run, to, error, hostID = activeHostID()) {
+  const hostApi = apiFor(hostID);
+  const originHost = activeHostID();
+  let hostSwitched = false;
+  const offHost = typeof bus?.on === 'function' ? bus.on('host', () => { hostSwitched = true; }) : null;
+  try {
+    for (let msg = error; ;) {
+      if (hostSwitched || activeHostID() !== originHost) return;
+      const again = await modal({ title: '原 Agent 未能标为已交接', center: true, body: h('p', msg), buttons: [{ label: '不用了', value: false }, { label: '重试', primary: true, value: true }] });
+      if (!again || !to || hostSwitched || activeHostID() !== originHost) return;
+      try {
+        await hostApi.markHanded(run, to);
+        if (activeHostID() === hostID) bus.emit('agents-changed');
+        toast('原 Agent 已标为已交接');
+        return;
+      } catch (e) {
+        msg = '未能标为已交接：' + e.message;
+        if (hostSwitched || activeHostID() !== originHost) { toast(msg, 'err'); return; }
+      }
+    }
+  } finally {
+    offHost?.();
   }
 }
 
@@ -131,20 +173,22 @@ export function openSessionFork(s, launch, ws = app.wsId) {
 let open = false;
 async function forkDialog(src) {
   const focus = focusRef();
+  const hostID = src.hostID || focus.hostID;
   const intent = src.intent || beginNavigation();
   const current = () => intent() && stillFocused(focus);
-  const hostApi = apiFor(focus.hostID);
+  const hostApi = apiFor(hostID);
   if (open) return true;
-  if (!app.profiles.length) {
+  let profiles = hostID === focus.hostID ? app.profiles : [];
+  if (!profiles.length) {
     try {
-      const profiles = await hostApi.profiles();
+      profiles = await hostApi.profiles();
       if (!current()) return false;
-      app.profiles = profiles;
+      if (hostID === focus.hostID) app.profiles = profiles;
     } catch (e) { if (current()) toastError('读取 Agent 配置失败：', e); return false; }
   }
   if (!current() || src.validSource && !src.validSource()) return false;
-  const recent = store.get(RECENT_KEY(focus.hostID), []);
-  const groups = groupProfiles(app.profiles, { sourceEngine: src.engine, recent });
+  const recent = store.get(RECENT_KEY(hostID), []);
+  const groups = groupProfiles(profiles, { sourceEngine: src.engine, recent });
   const prompt = h('textarea.text.fork-prompt', { id: 'fork-prompt', rows: '3', spellcheck: 'false', placeholder: `输入分叉任务（可空；Enter 换行，${modKey}Enter 提交）` });
   const cli = h('select.text.fork-cli', { id: 'fork-cli' });
   for (const g of groups) {
@@ -157,7 +201,7 @@ async function forkDialog(src) {
   const ctxGroup = h('div.fork-ctx', { role: 'radiogroup', 'aria-label': '上下文' });
   const ctxNote = h('span.hint.fork-ctx-note', src.context ? `原会话上下文约 ${formatTokens(src.context)} token；聚焦交接只携带最新状态，缺少细节时再读原记录。` : '');
   const mode = h('p.hint.fork-mode', { id: 'fork-mode', 'aria-live': 'polite' });
-  const target = () => app.profiles.find((x) => x.name === cli.value);
+  const target = () => profiles.find((x) => x.name === cli.value);
   const chosenMode = () => (contextChoices(src.engine, target()).length ? ctxMode : 'handoff');
   const showMode = () => {
     const choices = contextChoices(src.engine, target());
@@ -242,33 +286,33 @@ async function forkDialog(src) {
     busy = true; err.textContent = '正在分叉…';
     try {
       await (src.send || src.launch)(body);
-      store.set(RECENT_KEY(focus.hostID), pushRecent(recent, body.cli));
+      store.set(RECENT_KEY(hostID), pushRecent(recent, body.cli));
       return true;
     } catch (e) { showError(err, e, '分叉失败：'); busy = false; return false; }
   };
   open = true;
-  try {
-    await modal({
-      title: `${src.other ? '换 CLI 接着做' : '分叉'}「${src.title}」`, center: true, draftKey: 'fork:' + src.draftId, // a draft belongs to its source
-      body: h('div.fork-dialog',
-        h('div.form-row', h('label', { for: 'fork-prompt' }, '新指令'), prompt,
-          h('p.hint.fork-submit-hint', `Enter 换行；${modKey}Enter 或「分叉」提交；Esc 取消。`)),
-        h('div.fork-cols' + (src.placement ? '' : '.one'),
-          h('div.form-row', h('label', { for: 'fork-cli' }, '用什么 Agent'), cli),
-          src.placement ? h('div.form-row', h('label', { for: 'fork-place' }, '位置'), placement) : null),
-        ctxGroup, ctxNote,
-        mode,
-        handoffContexts,
-        preview,
-        h('div.form-row', ro),
-        handGroup,
-        src.note ? h('p.hint.fork-exited', src.note) : null,
-        h('p.hint.fork-note', CONTEXT_NOTE, '；源 Agent 正在执行的那一步不会带过去。'),
-        err),
-      buttons: [{ label: '取消', value: null }, { label: '分叉', primary: true, onClick: submit }],
-      init: () => setTimeout(() => prompt.focus(), 0),
-    });
-  } finally { open = false; pvCtl?.abort(); }
+  const modalDone = modal({
+    title: `${src.other ? '换 CLI 接着做' : '分叉'}「${src.title}」`, center: true, draftKey: 'fork:' + src.draftId, // a draft belongs to its source
+    body: h('div.fork-dialog',
+      h('div.form-row', h('label', { for: 'fork-prompt' }, '新指令'), prompt,
+        h('p.hint.fork-submit-hint', `Enter 换行；${modKey}Enter 或「分叉」提交；Esc 取消。`)),
+      h('div.fork-cols' + (src.placement ? '' : '.one'),
+        h('div.form-row', h('label', { for: 'fork-cli' }, '用什么 Agent'), cli),
+        src.placement ? h('div.form-row', h('label', { for: 'fork-place' }, '位置'), placement) : null),
+      ctxGroup, ctxNote,
+      mode,
+      handoffContexts,
+      preview,
+      h('div.form-row', ro),
+      handGroup,
+      src.note ? h('p.hint.fork-exited', src.note) : null,
+      h('p.hint.fork-note', CONTEXT_NOTE, '；源 Agent 正在执行的那一步不会带过去。'),
+      err),
+    buttons: [{ label: '取消', value: null }, { label: '分叉', primary: true, onClick: submit }],
+    init: () => setTimeout(() => prompt.focus(), 0),
+  }).finally(() => { open = false; loadPreview.cancel?.(); pvCtl?.abort(); });
+  if (src.waitClose === false) return true;
+  await modalDone;
   return true;
 }
 
@@ -328,7 +372,7 @@ export async function retryFork(card, button = null) {
 }
 bus.on('fork-retry', ({ card, button } = {}) => retryFork(card, button));
 // FT44-03: the composer's 「精简重开…」 (delivery.js does not import this module).
-bus.on('fork-open', ({ run, mode } = {}) => openForkDialog(run, { mode }));
+bus.on('fork-open', ({ run, mode, source } = {}) => openForkDialog(run, { mode, source }));
 
 register('forkAgent', { title: '分叉 Agent…', run: () => openForkDialog(), icon: 'branch', category: 'Agent', enabled: () => !!app.ui.ctx });
 
@@ -342,7 +386,10 @@ term.paneActions.push((pane) => {
   if (!pane.agent) return null;
   const btn = h('button.icon-btn.fork-btn', {
     type: 'button', title: '分叉：带上下文开另一个 Agent', 'aria-label': '分叉 Agent',
-    onclick: () => { const run = pane.agent?.run; if (run) openForkDialog(run); },
+    onclick: () => {
+      const run = pane.agent?.run;
+      if (run) openForkDialog(run, { source: { hostID: pane.hostID, ws: pane.ws, terminal: pane.id } });
+    },
   }, icon('branch'));
   forkBtns.set(pane, btn);
   pane.onHeadUpdate?.(() => paintForkBtn(pane));

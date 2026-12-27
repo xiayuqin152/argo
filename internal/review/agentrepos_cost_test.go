@@ -16,11 +16,13 @@ import (
 	"loom/internal/workspace"
 )
 
-// A team opened at a workspace root must not spawn a git process for every
-// directory lookup on each refresh. Apart from the changed paths' authoritative
-// repoIn checks, only uncached reflogs need git.
+// At a workspace root, Git discovery scales with touched checkouts, not
+// edit directories. Only uncached reflogs need additional subprocesses.
 func TestTouchedReposGitWorkScalesWithReflogs(t *testing.T) {
 	e := newRootEnv(t)
+	nested := newRepo(t, filepath.Join(e.pack, "nested"))
+	write(t, filepath.Join(e.pack, "gen/new.go"), "package gen\n")
+	run(t, e.exp, "commit", "--allow-empty", "-qm", "work")
 	now := time.Now()
 	m := model.Manifest{Version: 1, ID: "run-cost", CWD: e.root, Created: now.Add(-time.Hour)}
 	if err := store.Create(m); err != nil {
@@ -28,7 +30,11 @@ func TestTouchedReposGitWorkScalesWithReflogs(t *testing.T) {
 	}
 	fakeSnapshots(t, map[string]model.Snapshot{m.ID: {Agents: []model.Agent{{
 		Status: model.Active, UserTurns: []model.Entry{{Time: now.Add(-time.Minute)}}, Seen: now,
-		Changes: []model.Change{{Path: filepath.Join(e.exp, "deleted/sub/a.go")}, {Path: "repos/pack/main/new.go"}},
+		Changes: []model.Change{
+			{Path: filepath.Join(e.exp, "src/app.go")}, {Path: filepath.Join(e.exp, "deleted/sub/a.go")},
+			{Path: "repos/pack/main/src/app.go"}, {Path: "repos/pack/main/gen/new.go"},
+			{Path: filepath.Join(nested, "src/app.go")}, {Path: filepath.Join(nested, "README.md")},
+		},
 	}}}})
 	trace := filepath.Join(e.base, "git-trace.jsonl")
 	t.Setenv("GIT_TRACE2_EVENT", trace)
@@ -42,7 +48,8 @@ func TestTouchedReposGitWorkScalesWithReflogs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 2 || got[0].Repo != e.pack || got[1].Repo != e.exp || got[0].Common == "" || got[1].Common == "" {
+		if len(got) != 3 || got[0].Repo != e.pack || got[1].Repo != nested || got[2].Repo != e.exp || !got[2].Commits ||
+			got[0].Common == "" || got[1].Common == "" || got[2].Common == "" {
 			t.Fatalf("touched repos: %+v", got)
 		}
 		if pass > 0 {
@@ -70,10 +77,43 @@ func TestTouchedReposGitWorkScalesWithReflogs(t *testing.T) {
 		}
 		f.Close()
 	}
-	// Four HEAD reflogs plus two changed-path repoIn checks on the first pass;
-	// unchanged reflogs need no subprocess on the second pass.
-	if counts[0] > 6 || counts[1] != 2 {
-		t.Fatalf("git subprocesses cold=%d warm=%d; want at most 6 cold reads and 2 changed-path checks when warm", counts[0], counts[1])
+	// Only exp's log has a recent commit. Each touched checkout needs
+	// one repoIn, even when reached by multiple directories and a commit.
+	if counts[0] > 4 || counts[1] != 3 {
+		t.Fatalf("git subprocesses cold=%d warm=%d; want at most 4 cold reads and 3 checkout checks when warm", counts[0], counts[1])
+	}
+}
+
+func TestAgentFilesSkipsOtherSnapshotsForCommittedChanges(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now()
+	for _, id := range []string{"run-main", "run-other"} {
+		if err := store.Create(model.Manifest{Version: 1, ID: id, CWD: e.root, Created: now.Add(-time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readOther := false
+	SetSnapshots(func(m model.Manifest, _ time.Duration) (model.Snapshot, bool) {
+		if m.ID != "run-main" {
+			readOther = true
+		}
+		return model.Snapshot{Agents: []model.Agent{{Status: model.Active, Started: now.Add(-time.Minute)}}}, true
+	})
+	t.Cleanup(func() { SetSnapshots(nil) })
+	write(t, filepath.Join(e.exp, "README.md"), "committed\n")
+	run(t, e.exp, "commit", "-qam", "work")
+
+	var resp filesResponse
+	path := "/api/review/files?" + q("ws", e.ws.ID, "repo", e.exp, "kind", KindAgent, "run", "run-main")
+	if code := e.do(t, "GET", path, nil, &resp); code != 200 || readOther || len(resp.Files) != 0 || resp.Compare.ViaCommits != 1 {
+		t.Fatalf("committed files status=%d readOther=%v response=%+v", code, readOther, resp)
+	}
+	// A new command change during both runs must still be withheld.
+	write(t, filepath.Join(e.exp, "shared.txt"), "shared\n")
+	resp = filesResponse{}
+	if code := e.do(t, "GET", path, nil, &resp); code != 200 || !readOther || len(resp.Files) != 0 ||
+		resp.Compare.Unlisted != 1 || resp.Compare.ViaCommits != 1 {
+		t.Fatalf("mixed files status=%d readOther=%v response=%+v", code, readOther, resp)
 	}
 }
 
@@ -147,6 +187,25 @@ func TestCommittedInSkipsUnchangedWorktreeCreation(t *testing.T) {
 	}
 }
 
+func TestCommittedInOlderRunAndNewCommit(t *testing.T) {
+	e := newRootEnv(t)
+	now := time.Now().Truncate(time.Second)
+	earlier := now.Add(-time.Hour)
+	gitAt(t, e.pack, earlier, "commit", "--allow-empty", "-qm", "earlier run")
+	gitAt(t, e.pack, earlier.Add(-time.Minute), "commit", "--allow-empty", "-qm", "clock moved back")
+	current := []span{{now, now}}
+	if committedIn(t.Context(), e.pack, current) || committedIn(t.Context(), e.idle, current) {
+		t.Fatal("old commits counted in the current run")
+	}
+	if !committedIn(t.Context(), e.pack, []span{{earlier, earlier}}) {
+		t.Fatal("an older run lost its commit at the span boundary")
+	}
+	gitAt(t, e.idle, now, "commit", "--allow-empty", "-qm", "new commit")
+	if !committedIn(t.Context(), e.idle, current) {
+		t.Fatal("appending a commit did not invalidate the old log result")
+	}
+}
+
 func TestReflogPrefilterKeepsGitFallbacks(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "logs", "HEAD")
@@ -157,29 +216,30 @@ func TestReflogPrefilterKeepsGitFallbacks(t *testing.T) {
 		"cherry-pick: new", "revert: new", "reset: ambiguous\tseparator",
 	} {
 		write(t, path, header+"\t"+message+"\n")
-		if !reflogMayContainCommit(dir) {
+		if _, needGit := scanReflog(dir, time.Time{}); !needGit {
 			t.Errorf("Git must decide %q", message)
 		}
 	}
 	for _, raw := range []string{
+		strings.Replace(header, "> 1 ", "> bad ", 1) + "\tcommit: invalid timestamp\n",
 		strings.Repeat(header+"\treset: moving to HEAD\n", maxReflog+1),
 		header + "\treset: " + strings.Repeat("x", 128<<10) + "\n",
 	} {
 		write(t, path, raw)
-		if !reflogMayContainCommit(dir) {
-			t.Fatal("bounded scan must leave long logs/records to Git")
+		if _, needGit := scanReflog(dir, time.Now()); !needGit {
+			t.Fatal("bounded scan must leave uncertain or long records to Git")
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if reflogMayContainCommit(dir) {
+	if _, needGit := scanReflog(dir, time.Time{}); needGit {
 		t.Fatal("absent reflog has no commits")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if !reflogMayContainCommit(dir) {
+	if _, needGit := scanReflog(dir, time.Time{}); !needGit {
 		t.Fatal("unreadable log must retain Git's existing failure path")
 	}
 }

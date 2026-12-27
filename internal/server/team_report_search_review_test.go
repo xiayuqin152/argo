@@ -425,3 +425,106 @@ func TestTeamReportSearchMissingLearnedBindingCoverage(t *testing.T) {
 		})
 	}
 }
+
+func TestTeamReportSearchIgnoresForeignUnboundAndPendingRuns(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	assertHealthyDefaultSearch := func(t *testing.T, s *Server, leadID, wsID, wantTaskID string) {
+		t.Helper()
+		out, w := reportSearchRead(t, s, leadID, wsID, "needle", "")
+		if w.Code != 200 || out.Total != 1 || len(out.Rows) != 1 || out.Rows[0].ID != wantTaskID ||
+			out.Coverage.ScopeUnreadable != 0 || len(out.Coverage.Errors) != 0 || out.Coverage.Truncated {
+			t.Fatalf("default team report search degraded: status=%d body=%s", w.Code, w.Body)
+		}
+	}
+
+	t.Run("foreign-workspace-and-other-engine", func(t *testing.T) {
+		s, ws, task, lead := reviewScopedSearch(t)
+		task.ID, task.TaskID = "scoped-task", "scoped-task"
+		protocolTaskFixture(t, task, "")
+
+		foreignCodex := model.Manifest{
+			Version: 1, ID: "foreign-ws-unbound", Created: lead.Created.Add(time.Minute),
+			WorkspaceID: "other-ws", CWD: t.TempDir(),
+			NativeHome: filepath.Join(t.TempDir(), "other-codex"),
+			Profile:    model.Profile{Engine: "codex", Command: "codex"},
+		}
+		sameWSOther := model.Manifest{
+			Version: 1, ID: "same-ws-other-engine", Created: lead.Created.Add(2 * time.Minute),
+			WorkspaceID: ws.ID, CWD: task.Workdir,
+			Profile: model.Profile{Engine: "other", Command: "gemini"},
+		}
+		foreignOther := model.Manifest{
+			Version: 1, ID: "foreign-ws-other-engine", Created: lead.Created.Add(3 * time.Minute),
+			WorkspaceID: "other-ws", CWD: t.TempDir(),
+			Profile: model.Profile{Engine: "other", Command: "opencode"},
+		}
+		for _, m := range []model.Manifest{foreignCodex, sameWSOther, foreignOther} {
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A task from a same-workspace other-engine run must stay excluded
+		// without triggering !team.KnownRuns[task.Run].
+		otherTask := task
+		otherTask.ID, otherTask.TaskID, otherTask.Run = "other-engine-task", "other-engine-task", sameWSOther.ID
+		protocolTaskFixture(t, otherTask, "")
+
+		assertHealthyDefaultSearch(t, s, lead.ID, ws.ID, task.ID)
+	})
+
+	t.Run("fresh-unbound-same-workspace-runs", func(t *testing.T) {
+		s, ws, task, lead := reviewScopedSearch(t)
+		task.ID, task.TaskID = "scoped-task", "scoped-task"
+		protocolTaskFixture(t, task, "")
+
+		freshCodex := model.Manifest{
+			Version: 1, ID: "fresh-codex-tab", Created: lead.Created.Add(time.Minute),
+			WorkspaceID: ws.ID, CWD: task.Workdir, NativeHome: lead.NativeHome,
+			Profile: model.Profile{Engine: "codex", Command: "codex"},
+		}
+		freshClaude := model.Manifest{
+			Version: 1, ID: "fresh-claude-tab", Created: lead.Created.Add(2 * time.Minute),
+			WorkspaceID: ws.ID, CWD: task.Workdir, NativeHome: filepath.Join(t.TempDir(), "claude-home"),
+			Profile: model.Profile{Engine: "claude", Command: "claude"}, RootSessionID: store.UUID(),
+		}
+		for _, m := range []model.Manifest{freshCodex, freshClaude} {
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertHealthyDefaultSearch(t, s, lead.ID, ws.ID, task.ID)
+	})
+
+	t.Run("pending-worktree-launch", func(t *testing.T) {
+		s, ws, task, lead := reviewScopedSearch(t)
+		task.ID, task.TaskID = "scoped-task", "scoped-task"
+		protocolTaskFixture(t, task, "")
+
+		if err := store.CreatePending("pending-worktree-launch"); err != nil {
+			t.Fatal(err)
+		}
+		assertHealthyDefaultSearch(t, s, lead.ID, ws.ID, task.ID)
+	})
+
+	t.Run("unbound-run-after-historical-resume", func(t *testing.T) {
+		s, ws, task, lead := reviewScopedSearch(t)
+		task.ID, task.TaskID = "scoped-task", "scoped-task"
+		protocolTaskFixture(t, task, "")
+
+		hist := lead
+		hist.ID, hist.Resume, hist.TeamID, hist.Created = "historical-resume", true, "", lead.Created.Add(time.Minute)
+		freshAfter := model.Manifest{
+			Version: 1, ID: "fresh-after-historical", Created: lead.Created.Add(2 * time.Minute),
+			WorkspaceID: ws.ID, CWD: task.Workdir, NativeHome: lead.NativeHome,
+			Profile: model.Profile{Engine: "codex", Command: "codex"},
+		}
+		for _, m := range []model.Manifest{hist, freshAfter} {
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertHealthyDefaultSearch(t, s, lead.ID, ws.ID, task.ID)
+	})
+}

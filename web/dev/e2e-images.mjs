@@ -61,13 +61,12 @@ try {
   await page.evaluate(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{write:async(items)=>{window.copied=await items[0].getType('image/png')}}});
     [...document.querySelectorAll('.image-tools button')].find(b=>b.textContent==='复制图片').click()`);
   await until('window.copied?.type==="image/png"');
-  await page.evaluate('[...document.querySelectorAll(".image-tools button")].find(b=>b.textContent==="在 VS Code 打开").click()');
-  assert.deepEqual(await page.evaluate('opened.at(-1)'), { ctx: 'c', path: '/repo/a.png', terminal: 't' });
-  await page.evaluate('document.querySelector(".dialog header button").click()');
+  await page.evaluate('[...document.querySelectorAll(".image-tools button")].find(b=>b.textContent==="在标签页打开").click()');
+  assert.deepEqual(await page.evaluate('opened.at(-1)'), { ws: 'w', cwd: '/repo', ctx: 'c', terminal: 't', hostID: 'self', path: '/repo/a.png' });
+  await until('!document.querySelector(".dialog")');
   await page.evaluate('document.querySelectorAll(".image-thumb")[1].click()');
   await until('document.querySelector(".image-full")?.naturalWidth===1');
-  await page.evaluate('[...document.querySelectorAll(".image-tools button")].find(b=>b.textContent==="在 VS Code 打开").click()');
-  assert.equal(await page.evaluate('opened.at(-1).image.startsWith("data:image/png;base64,")'), true);
+  assert.equal(await page.evaluate('[...document.querySelectorAll(".image-tools button")].find(b=>b.textContent==="在标签页打开")?.hidden'), true);
   await page.evaluate('document.querySelector(".dialog header button").click()');
   await page.evaluate(`images.hoverImage(new MouseEvent('mousemove',{clientX:30,clientY:30}),{ws:'w',path:'/repo/a.png',terminal:'t'})`);
   assert.equal(await page.evaluate('!!document.querySelector(".image-hover")'), false);

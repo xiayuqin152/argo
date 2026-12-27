@@ -1,6 +1,7 @@
 package statefile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -702,4 +703,144 @@ func TestPruneWithListPreservesConcurrentPinAndDoesNotMutateCallerSlice(t *testi
 	if !snapshotPinned(t, d, oldest.ID) {
 		t.Fatalf("concurrently pinned oldest snapshot %s lost its pin", oldest.ID)
 	}
+}
+
+var (
+	testPinTooOld = Register(Kind{
+		Text: NoText, Name: "t-pin-too-old", Class: "tpinold", Label: "测试过旧记录",
+		Root: StateRoot, Glob: "pin-old/*/m.json", Current: 3, Legacy: 2,
+		Steps: []Step{{From: 2, Up: SameShape}},
+	})
+	testPinMigFail = Register(Kind{
+		Text: NoText, Name: "t-pin-mig-fail", Class: "tpinmig", Label: "测试迁移失败记录",
+		Root: StateRoot, Glob: "pin-mig/*/m.json", Current: 2, Legacy: 1, InPlace: true,
+		Steps: []Step{{From: 1, Up: func(b []byte) ([]byte, error) {
+			if bytes.Contains(b, []byte(`"good":true`)) {
+				return b, nil
+			}
+			return nil, errors.New("migration rejected")
+		}}},
+	})
+	testPinSchema = Register(Kind{
+		Text: NoText, Name: "t-pin-schema", Class: "tpinschema", Label: "测试语义损坏记录",
+		Root: StateRoot, Glob: "pin-schema/*/m.json", Current: 2, Legacy: 1, InPlace: true,
+	})
+)
+
+func TestPinnedSnapshotSurvivesValidJSONBrokenFiles(t *testing.T) {
+	rotate := func(t *testing.T, d Dirs) {
+		t.Helper()
+		for range Keep + 1 {
+			time.Sleep(2 * time.Millisecond)
+			if _, err := TakeSnapshot(d, ReasonHourly, "", false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	setup := func(t *testing.T, rel, good string) (Dirs, string, Snapshot) {
+		t.Helper()
+		base := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "c"))
+		t.Setenv("XDG_STATE_HOME", filepath.Join(base, "s"))
+		d, err := DefaultDirs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(d.State, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, p, good)
+		s0, err := TakeSnapshot(d, ReasonHourly, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d, p, s0
+	}
+
+	t.Run("too-old version", func(t *testing.T) {
+		d, p, s0 := setup(t, "pin-old/r1/m.json", `{"version":3,"ok":true}`)
+		write(t, p, `{"version":1,"old":true}`)
+		doc, err := testPinTooOld.Load(p)
+		if err != nil || doc.Warning == nil || !strings.Contains(doc.Warning.Message, "--at "+s0.ID) {
+			t.Fatalf("too-old Load = (%+v, %v), want warning naming %s", doc, err, s0.ID)
+		}
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("too-old file lost its pinned backup")
+		}
+		if _, err := os.Stat(s0.Dir); err != nil {
+			t.Fatalf("pinned snapshot removed: %v", err)
+		}
+		// Replacing with different still-too-old bytes must also keep S0 pinned.
+		write(t, p, `{"version":0,"stillOld":true}`)
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("different too-old bytes unpinned S0")
+		}
+		// Replacing with a valid current-version file releases the pin.
+		write(t, p, `{"version":3,"fixed":true}`)
+		rotate(t, d)
+		if snapshotPinned(t, d, s0.ID) {
+			t.Fatal("valid replacement did not release too-old pin")
+		}
+	})
+
+	t.Run("failed InPlace migration", func(t *testing.T) {
+		d, p, s0 := setup(t, "pin-mig/r1/m.json", `{"version":2,"ok":true}`)
+		write(t, p, `{"version":1,"bad":1}`)
+		var ue *UnreadableError
+		if _, err := testPinMigFail.Load(p); !errors.As(err, &ue) || !strings.Contains(err.Error(), "--at "+s0.ID) {
+			t.Fatalf("failed migration Load = %v, want UnreadableError naming %s", err, s0.ID)
+		}
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("failed migration lost its pinned backup")
+		}
+		if _, err := os.Stat(s0.Dir); err != nil {
+			t.Fatalf("pinned snapshot removed: %v", err)
+		}
+		// Replacing with different still-failing v1 bytes must keep S0 pinned.
+		write(t, p, `{"version":1,"bad":2}`)
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("different failing-migration bytes unpinned S0")
+		}
+		// Replacing with a valid current-version file releases the pin.
+		write(t, p, `{"version":2,"fixed":true}`)
+		rotate(t, d)
+		if snapshotPinned(t, d, s0.ID) {
+			t.Fatal("valid replacement did not release migration pin")
+		}
+	})
+
+	t.Run("owner-schema-invalid valid JSON", func(t *testing.T) {
+		d, p, s0 := setup(t, "pin-schema/r1/m.json", `{"version":2,"ok":true}`)
+		write(t, p, `{"version":2,"bad":true}`)
+		hint := testPinSchema.RestoreHint(p)
+		if !strings.Contains(hint, "--at "+s0.ID) {
+			t.Fatalf("RestoreHint = %q, want %s", hint, s0.ID)
+		}
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("owner-schema-invalid valid JSON lost its pinned backup")
+		}
+		if _, err := os.Stat(s0.Dir); err != nil {
+			t.Fatalf("pinned snapshot removed: %v", err)
+		}
+		// Updating the pin for newly written broken bytes keeps S0 pinned until fixed.
+		write(t, p, `{"version":2,"bad":2}`)
+		pin(d, s0, StateRoot, "pin-schema/r1/m.json")
+		rotate(t, d)
+		if !snapshotPinned(t, d, s0.ID) {
+			t.Fatal("updated pin digest did not keep S0 pinned")
+		}
+		// Replacing with a valid current-version file releases the pin.
+		write(t, p, `{"version":2,"ok":true}`)
+		rotate(t, d)
+		if snapshotPinned(t, d, s0.ID) {
+			t.Fatal("valid replacement did not release owner-schema pin")
+		}
+	})
 }

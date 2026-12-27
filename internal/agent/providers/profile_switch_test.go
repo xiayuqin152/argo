@@ -1,12 +1,14 @@
 package providers
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"loom/internal/agent/model"
+	"loom/internal/agent/store"
 	"loom/internal/testisolate"
 )
 
@@ -58,6 +60,8 @@ func TestCheckSwitchProfile(t *testing.T) {
 		{"wrapper in another home", src, wrapper(b), "不同"},
 		{"wrapper without a declared home uses the engine default", src, wrapper(""), ""},
 		{"another engine", src, model.Profile{Name: "CX", Engine: "codex", Command: "codex"}, "同一引擎"},
+		{"same name different engine", src, model.Profile{Name: "CC", Engine: "codex", Command: "codex"}, "同一引擎"},
+		{"same name different home", src, model.Profile{Name: "CC", Engine: "claude", Command: "claude", NativeHome: b}, "不同"},
 		{"transcript decides the run's home: its wrapper's home", elsewhere, wrapper(b), ""},
 		{"transcript decides the run's home: the default one is not it", elsewhere, wrapper(a), "不同"},
 		{"lower level the target cannot keep", lowered, wrapper(a, "--permission-mode", "dontAsk"), "权限"},
@@ -99,7 +103,14 @@ func TestCheckSwitchProfileKeepsThePermission(t *testing.T) {
 		wantErr string // "" = the switch is allowed
 	}{
 		{"restricted to plain would raise to full", plan, profile("CC-plain", "claude"), "权限会从「profile 自带 --permission-mode plan」变成「完全自主」"},
+		{"same profile name changed permission", plan, profile(plan.Name, "claude"), "权限会从"},
 		{"plain to restricted would lower", profile("CC-plain", "claude"), plan, "权限会从「完全自主」变成「profile 自带 --permission-mode plan」"},
+		{"same Claude mode allows a new writer", profile("CC-ro", "claude", "--permission-mode", "dontAsk", "--allowedTools", "Read"), profile("CC-write", "claude", "--permission-mode", "dontAsk", "--allowedTools", "Read", "Write"), "权限"},
+		{"same Codex approval with a weaker sandbox", profile("CX-ro", "codex", "-a", "never", "-s", "read-only"), profile("CX-write", "codex", "-a", "never", "-s", "workspace-write"), "权限"},
+		{"same Codex approval with a stronger sandbox", profile("CX-write", "codex", "-a", "never", "-s", "workspace-write"), profile("CX-ro", "codex", "-a", "never", "-s", "read-only"), "权限会从"},
+		{"same Codex approval removes sandbox", profile("CX-write", "codex", "-a", "never", "-s", "workspace-write"), profile("CX-full", "codex", "-a", "never", "-s", "danger-full-access"), "权限会从"},
+		{"same Claude mode and readonly tools", profile("CC-ro", "claude", "--permission-mode", "dontAsk", "--allowedTools", "Read"), profile("CC-ro2", "claude", "--permission-mode", "dontAsk", "--allowedTools", "Read", "Grep"), ""},
+		{"same sandbox with another model", profile("CX-ro", "codex", "-a", "never", "-s", "read-only"), profile("CX-ro2", "codex", "-a", "never", "--sandbox=read-only", "--model", "other"), ""},
 		{"the same restriction on another profile", plan, profile("CC-plan2", "claude", "--permission-mode", "plan"), ""},
 		{"another restriction", plan, profile("CC-edits", "claude", "--permission-mode", "acceptEdits"), "权限会从「profile 自带 --permission-mode plan」变成「profile 自带 --permission-mode acceptEdits」"},
 		{"plain to plain", profile("CC-plain", "claude"), profile("CC-plain2", "claude"), ""},
@@ -114,6 +125,60 @@ func TestCheckSwitchProfileKeepsThePermission(t *testing.T) {
 		err := CheckSwitchProfile(runOn(tc.from), tc.to)
 		if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 			t.Errorf("%s: %v (want %q)", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestNativeHomeFollowsBoundSessionAndSeparatesRoot(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old, observed, env := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", env)
+	t.Setenv("CODEX_HOME", env)
+	for _, engine := range []string{"claude", "codex"} {
+		m := model.Manifest{ID: store.NewID(), RootSessionID: "root", Profile: model.Profile{Engine: engine, Command: engine, NativeHome: old}}
+		if got := NativeHome(m); got != old {
+			t.Errorf("legacy profile home ignored by %s: %q", engine, got)
+		}
+		m.NativeHome = old
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(observed, "projects", "cwd", "active.jsonl")
+		if engine == "codex" {
+			path = filepath.Join(observed, "archived_sessions", "active.jsonl")
+		}
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{PID: os.Getpid(), ProcessStart: ProcessStart(os.Getpid())}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(m.ID, "binding.json", Binding{SessionID: "active", Transcript: path}); err != nil {
+			t.Fatal(err)
+		}
+		target := m.Profile
+		target.Name = "target"
+		if err := CheckSwitchProfile(m, target); err == nil {
+			t.Errorf("%s restart accepted the old home after binding changed", engine)
+		}
+		target.NativeHome = observed
+		if err := CheckSwitchProfile(m, target); err != nil {
+			t.Errorf("%s restart rejected the bound home: %v", engine, err)
+		}
+		if engine == "codex" && CheckForkHome(m, target) == nil {
+			t.Error("Codex fork followed a binding outside the original home")
+		}
+		for _, tc := range []struct {
+			sid, home string
+			want      bool
+		}{{"root", old, true}, {"root", observed, false}, {"active", old, false}, {"active", observed, true}} {
+			if got, err := MatchesNativeSession(m, engine, tc.home, tc.sid); err != nil || got != tc.want {
+				t.Errorf("owner mismatch for %s %s in %s: got %v, want %v, %v", engine, tc.sid, tc.home, got, tc.want, err)
+			}
+			err := SessionBusyReadOnly(t.Context(), engine, tc.home, tc.sid)
+			if tc.want && !errors.Is(err, ErrTaskSessionBusy) || !tc.want && err != nil {
+				t.Errorf("busy check disagrees with bound home for %s %s in %s: %v", engine, tc.sid, tc.home, err)
+			}
 		}
 	}
 }

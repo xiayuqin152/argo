@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, initialTree, entry, flush, deferred } from './support/file-browser-fixture.mjs';
-import { MarkdownEditModel, applySourceInput } from '../../js/markdown-edit-model.js';
+import { TextEditModel, applySourceInput } from '../../js/text-edit-model.js';
 
 const trees = f => f.reads.filter(r => r.kind === 'tree');
 const searches = f => f.reads.filter(r => r.kind === 'search');
@@ -306,9 +306,9 @@ async function finishTextProbe(f) {
   await flush();
 }
 async function openLifecycleMarkdown(f) {
-  const { MarkdownEditModel, applySourceInput } = await import('../../js/markdown-edit-model.js');
+  const { TextEditModel, applySourceInput } = await import('../../js/text-edit-model.js');
   const pane = f.view.openFileView({ hostID: f.hostID(), ws: f.app.wsId, ctx: f.app.ui.ctx, path: '/fixture/repo-a/lifecycle.md' });
-  pane.edit = new MarkdownEditModel({ text: 'base', revision: 'r1' });
+  pane.edit = new TextEditModel({ text: 'base', revision: 'r1' });
   pane.applySourceInput = applySourceInput; pane.updateEditUI();
   return pane;
 }
@@ -330,6 +330,23 @@ test('text probes belong to their load: replacement and AbortError never start f
   assert.equal(downloads(f).length, 2, 'AbortError is not a fallback condition');
   p.dispose();
   assert.equal(second.signal.aborted, true);
+});
+
+test('an equal-size preview replacement changes both workspace and terminal stamps', async () => {
+  const f = await fixture({ realPanes: true }), p = openTextProbe(f);
+  await finishTextProbe(f);
+  stats(f)[0].resolve({ mtime: 1, size: 11, stamp: 'first' }); await flush();
+  assert.equal(p.stamp, 'first');
+  const changed = p.probe();
+  stats(f).at(-1).resolve({ mtime: 1, size: 11, stamp: 'second' });
+  assert.equal(await changed, 'second');
+  const temp = p.probe();
+  stats(f).at(-1).reject(Object.assign(new Error('temporary file'), { status: 403 })); await flush();
+  downloads(f).at(-1).resolve({ ok: true, status: 206, headers: new Headers({
+    'x-loom-file-stamp': 'second', 'content-range': 'bytes 0-0/11', 'content-length': '1',
+  }) });
+  assert.equal(await temp, 'second');
+  p.dispose();
 });
 
 test('an active stat fallback and its HEAD share the load signal', async () => {
@@ -600,7 +617,7 @@ const markdownFile = f => ({ hostID: f.hostID(), ws: f.app.wsId, ctx: f.app.ui.c
 const saves = f => f.reads.filter(r => r.kind === 'save');
 function openMarkdown(f, text = 'base', revision = 'r1') {
   const pane = f.view.openFileView(markdownFile(f));
-  pane.edit = new MarkdownEditModel(snapshot(text, revision));
+  pane.edit = new TextEditModel(snapshot(text, revision));
   pane.applySourceInput = applySourceInput; pane.updateEditUI();
   return pane;
 }
@@ -746,7 +763,7 @@ test('Markdown save: parked failure without a live pane survives reopening and a
   first.setDraft('first');
   const saving = first.save();
   f.navigate({ host: 'host-b' });
-  assert.equal(f.panes.some(p => p.edit === first.edit && !p.disposed), false);
+  assert.equal(f.panes.some(p => p.activeDocument?.edit === first.edit && !p.disposed), false);
   saves(f)[0].reject(new Error('away EACCES'));
   assert.equal(await saving, false);
   f.navigate({ host: 'host-a' });

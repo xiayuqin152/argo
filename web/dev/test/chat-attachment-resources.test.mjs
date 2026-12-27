@@ -37,7 +37,7 @@ function fixture(t, { honorAbort = true, hostID = 'host-a', values = new Map() }
     bus: { emit: (...args) => events.push(args) }, captureDelivery: request => { delivered.push(request); return { ok: true }; } };
   vm.runInNewContext(`${source}\nglobalThis.AgentChat = AgentChat;setChatDelivery(captureDelivery);`, context);
   const c = Object.create(context.AgentChat.prototype), identity = { engine: 'claude', session: 'one' };
-  Object.assign(c, { identity, identityKey: JSON.stringify(identity), active: true, visible: true, seq: 0, items: new Map(), windowPage: new ChatWindow(),
+  Object.assign(c, { renderPerformance() {}, identity, identityKey: JSON.stringify(identity), active: true, visible: true, seq: 0, items: new Map(), windowPage: new ChatWindow(),
     p: { hostID, ws: 'workspace', id: 'pane', info: { unmanaged: { engine: 'claude' } }, el: element(), flushOutbox() {}, refit() {} },
     attachments: [], pending: [], input: element(), notice: element(), draftWarning: element(), toggle: element(),
     modelBtn: element(), sendBtn: element(), attachBtn: element(), stopBtn: element(), jump: element(), approvals: element(),

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -168,7 +169,25 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	if body.ID == iosscreenshottools.ID {
+	toolID := body.ID
+	if toolID == "" {
+		toolID = "adb"
+	}
+	if toolID == iosscreenshottools.ID {
+		if err := r.Context().Err(); err != nil {
+			writeError(w, http.StatusRequestTimeout, err)
+			return
+		}
+		lock, err := devicetools.TryAcquireLock(iosscreenshottools.ID)
+		if err != nil {
+			if errors.Is(err, devicetools.ErrToolBusy) {
+				writeError(w, http.StatusConflict, fmt.Errorf("iOS 截图工具正在安装中，请等待当前安装完成后再试"))
+				return
+			}
+			writeError(w, 500, err)
+			return
+		}
+		defer lock.Release()
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 		defer cancel()
 		client, err := deviceToolsClient()
@@ -177,7 +196,7 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		defer client.CloseIdleConnections()
-		path, err := iosscreenshottools.Install(ctx, client)
+		path, err := iosscreenshottools.InstallLocked(ctx, client, lock)
 		if err != nil {
 			writeError(w, 502, err)
 			return
@@ -185,17 +204,27 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 200, map[string]any{"id": iosscreenshottools.ID, "version": iosscreenshottools.Version, "path": path, "changed": true})
 		return
 	}
-	if body.ID != "" && body.ID != "adb" {
+	if toolID != "adb" {
 		writeError(w, 400, fmt.Errorf("未知设备插件"))
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	lock, err := devicetools.AcquireLock(ctx, "adb")
+	if err != nil {
+		if ctx.Err() != nil {
+			writeError(w, http.StatusRequestTimeout, fmt.Errorf("等待设备工具更新锁已取消：%w", err))
+			return
+		}
+		writeError(w, 500, err)
+		return
+	}
+	defer lock.Release()
 	active, _, err := adbtools.Spec().Active()
 	if err != nil {
 		writeError(w, 500, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
-	defer cancel()
 	client, err := deviceToolsClient()
 	if err != nil {
 		writeError(w, 500, err)
@@ -227,7 +256,7 @@ func (s *Server) handleDeviceToolsUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer os.Remove(archive)
-	if _, err := candidate.InstallArtifact(archive, artifact); err != nil {
+	if _, err := lock.InstallArtifact(candidate, archive, artifact); err != nil {
 		writeError(w, 500, err)
 		return
 	}

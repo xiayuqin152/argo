@@ -21,6 +21,44 @@ type resourceCase struct {
 	Processes []processIdentity
 }
 
+func TestLiveProcessScanOnlySkipsOlderIdentities(t *testing.T) {
+	if newLiveProcessScan(processIdentity{Start: "unknown"}) != nil {
+		t.Fatal("unknown owner start must leave the full scan enabled")
+	}
+	scan := newLiveProcessScan(processIdentity{Start: "100"})
+	scan.advance(200, true)
+	for _, tc := range []struct {
+		pid           int
+		start         string
+		older, cached bool
+	}{
+		{101, "99", true, true},
+		{102, "100", false, false}, // child born in the owner's tick
+		{103, "101", false, false},
+		{104, "unknown", false, false},
+		{201, "99", true, false}, // ahead of the allocation cursor
+	} {
+		id := processIdentity{PID: tc.pid, Start: tc.start}
+		if older := scan.predatesOwner(id); older != tc.older || scan.older[tc.pid] != tc.cached {
+			t.Errorf("pid %d start %q: older=%t cached=%t", tc.pid, tc.start, older, scan.older[tc.pid])
+		}
+	}
+	scan.advance(220, true)
+	if !scan.older[101] {
+		t.Fatal("stable older process would be read again")
+	}
+	scan.advance(110, true)
+	if scan.older[101] || scan.predatesOwner(processIdentity{PID: 101, Start: "150"}) {
+		t.Fatal("skipped a new incarnation after PID wrap")
+	}
+	old := processIdentity{PID: 105, Start: "99"}
+	scan.predatesOwner(old)
+	scan.advance(0, false)
+	if len(scan.older) != 0 || !scan.predatesOwner(old) || scan.older[old.PID] {
+		t.Fatal("without a cursor, age must be checked again on each scan")
+	}
+}
+
 // The subprocess owns only these private fake children. The ready receipt is
 // written after both the shell and its setsid descendant have been observed.
 func TestResourceOwnerChild(t *testing.T) {

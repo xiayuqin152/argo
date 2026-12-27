@@ -170,9 +170,9 @@ final class BrowserFindArgsTests: XCTestCase {
     func testFindIsReadOnlyAndSnapshotTakesTokenOptions() {
         XCTAssertTrue(BrowserRequest.ops.contains("find"))
         XCTAssertFalse(BrowserRequest.mutating.contains("find"))
-        XCTAssertEqual(BrowserRequest.argKeys["find"], ["role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps"])
+        XCTAssertEqual(BrowserRequest.argKeys["find"], ["role", "name", "text", "label", "placeholder", "testId", "exact", "limit", "root", "frame", "scroll", "scrollSteps", "timeout"])
         XCTAssertFalse(BrowserRequest(id: 1, op: "find", args: ["text": "客户"]).mutates)
         XCTAssertTrue(BrowserRequest(id: 1, op: "find", args: ["text": "客户", "scroll": true]).mutates)
-        XCTAssertEqual(BrowserRequest.argKeys["snapshot"], ["interactive", "diff", "viewport", "max", "root"])
+        XCTAssertEqual(BrowserRequest.argKeys["snapshot"], ["interactive", "diff", "viewport", "max", "root", "timeout"])
     }
 }

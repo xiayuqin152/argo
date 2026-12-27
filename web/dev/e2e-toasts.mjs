@@ -88,7 +88,8 @@ try {
   await until(`document.documentElement.dataset.ready === '1'`, '页面就绪', 30000);
   await until(`__loom.app.wsId === ${JSON.stringify(ws.id)}`, '测试工作区');
   await ev(`__loom.switchContext(${JSON.stringify('root:' + roots.web)})`);
-  await until(`!!document.getElementById('titlebar')?.textContent.includes('toasts')`, '标题栏显示上下文');
+  await until(`document.title.includes('toasts') && document.querySelector('#statusbar .ctx')?.innerText.includes('toasts')`, '系统标题保留上下文，窗内只在状态栏显示');
+  ok(await ev(`!document.getElementById('titlebar')`), '不再单独绘制重复标题');
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 });
 
   console.log('FT61-06 播报区预建');
@@ -171,7 +172,7 @@ try {
   ok(await ev(`document.querySelectorAll('.toast.warn').length === 1 && window.__u.querySelector('.toast-text').textContent === '断开 2 次' && !!window.__u.querySelector('.toast-copy')`), 'toastUpdate 只改正文、保留按钮；同文案不叠加');
 
   console.log('FT73-02 最近的提示');
-  const where = await ev(`document.getElementById('titlebar')?.textContent || ''`);
+  const where = await ev(`document.title.replace(/^\\(\\d+\\) /, '').replace(/ — Argo$/, '')`);
   await make('后台检查失败：exit 1', 'err', 300);
   await make('已保存', '', 300);
   await until(`!document.querySelector('.toast:not(.warn)')`, '新提示都已消失', 3000);

@@ -134,7 +134,8 @@ for (const alreadyMounted of [false, true]) test(`terminal-list removal retry fo
   vm.runInContext(section('export function addPane(', '// Move one pane'), scope);
   vm.runInContext(section('export function adoptTerminal(', '// Reuse existing panes'), scope);
   vm.runInContext(section('export function revealPane(', 'export const tabOfPane'), scope);
-  vm.runInContext(section('function renderContext(', '// ---------- deferred focus ownership'), scope);
+  vm.runInContext(section('function refitRevealedTab(', 'function mountedNode(')
+    + section('function renderContext(', '// ---------- deferred focus ownership'), scope);
   vm.runInContext(section('let pendingFocusFrames =', '// Focus a terminal anywhere'), scope);
   vm.runInContext(section('async function closePane(', '// FT13-02')
     + section('function dropClosedPane(', '// FT16-02')

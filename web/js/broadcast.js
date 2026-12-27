@@ -59,8 +59,9 @@ export function classifyInput(data, { user = true, source = 'keyboard' } = {}) {
 export const broadcastable = (kind) => kind === 'keyboard' || kind === 'paste';
 
 // A pane that may take part in broadcast: a live terminal that is not an
-// agent, whether managed (`agent`) or a CLI started by hand (`agentCli`).
-export const plainShell = (p) => !!p && p.kind === 'terminal' && p.alive !== false && !p.agent && !p.agentCli;
+// agent, whether managed (`agent`) or a CLI started by hand (`agentCli`),
+// and is not detached into the floating terminal overlay (`floating`).
+export const plainShell = (p) => !!p && p.kind === 'terminal' && p.alive !== false && !p.agent && !p.agentCli && !p.floating;
 
 // Every participating pane of the tab (the source included: its own keyboard
 // input is what the other panes copy). FT160-01: a plain shell the user

@@ -62,7 +62,8 @@ func OpenAt(path string, changed func(Debate)) (*Store, error) {
 	s.mu.Lock()
 	err := s.reloadLocked()
 	s.mu.Unlock()
-	if err != nil {
+	var ro *statefile.ReadOnlyError
+	if err != nil && !errors.As(err, &ro) {
 		return nil, err
 	}
 	s.untext = statefile.OnTextRewritten(func() {
@@ -84,9 +85,16 @@ func (s *Store) reloadLocked() error {
 	s.items, s.conf = nil, nil
 	if err == nil && doc.Data != nil {
 		var f File
-		if err = json.Unmarshal(doc.Data, &f); err == nil {
+		if uerr := json.Unmarshal(doc.Data, &f); uerr != nil {
+			if _, qerr := stateKind.Reject(s.path, doc, uerr); qerr != nil {
+				err = qerr
+			}
+		} else {
 			s.items, s.conf = f.Items, f.Settings
 		}
+	}
+	if err == nil && doc.ReadOnly {
+		err = &statefile.ReadOnlyError{Kind: stateKind, Path: s.path, Version: doc.From}
 	}
 	s.loadErr = err
 	return err
@@ -150,22 +158,25 @@ func (s *Store) Create(d Debate) (Debate, error) {
 	}
 	now := s.now().UTC()
 	d.Created, d.Updated = now, now
+	prev := slices.Clone(s.items)
+	// Leave room for the new entry so pruning can never drop &d itself, even
+	// when every older entry is protected.
+	s.pruneLocked(maxKept - 1)
 	s.items = append(s.items, &d)
 	if err := s.saveLocked(); err != nil {
-		s.items = s.items[:len(s.items)-1]
+		s.items = prev
 		s.mu.Unlock()
 		return Debate{}, err
 	}
-	s.pruneLocked()
 	out := d.Clone()
 	s.mu.Unlock()
 	s.publish(out)
 	return out, nil
 }
 
-func (s *Store) pruneLocked() {
-	for len(s.items) > maxKept {
-		drop := slices.IndexFunc(s.items, func(d *Debate) bool { return !d.Active() && d.Status != StatusBriefReady })
+func (s *Store) pruneLocked(limit int) {
+	for len(s.items) > limit {
+		drop := slices.IndexFunc(s.items, func(d *Debate) bool { return !d.Busy() && d.Status != StatusBriefReady })
 		if drop < 0 {
 			return
 		}
@@ -218,6 +229,9 @@ func (s *Store) BusyIDs() []string {
 func (s *Store) ids(keep func(*Debate) bool) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return nil
+	}
 	var out []string
 	for _, d := range s.items {
 		if keep(d) {

@@ -215,6 +215,47 @@ func TestTaskInboxHistoryPaginationAndReadOnly(t *testing.T) {
 	}
 }
 
+// Each page observes current metadata in time order. A new sweep must
+// include late unacknowledged receipts, even before the previous cursor.
+func TestTaskInboxNewSweepIncludesLateMessages(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	state := inboxEnvironment(t)
+	first := inboxMessage("running", "blocked", 1)
+	second := inboxMessage("running", "blocked", 2)
+	second.At = first.At.Add(time.Second)
+	task := inboxRecord("running", "run", first, second)
+	task.Status, task.Coordination.Sequence = providers.TaskRunning, second.Seq
+	writeTeamTask(t, task)
+	page, _, err := readInboxCLI(t, "--run", "run", "--limit", "1")
+	if err != nil || len(page.Items) != 1 || page.Items[0].MessageID != first.ID || page.NextCursor == "" {
+		t.Fatalf("first page: %+v %v", page, err)
+	}
+
+	late := inboxMessage(task.ID, "blocked", 3)
+	late.At = first.At.Add(-time.Second)
+	task.Coordination.Sequence = late.Seq
+	task.Coordination.Messages = append(task.Coordination.Messages, late)
+	writeTeamTask(t, task)
+	other := inboxMessage("late", "blocked", 1)
+	other.At = late.At.Add(-time.Second)
+	writeTeamTask(t, inboxRecord("late", "run", other))
+	if _, err := providers.AckTask(task.ID, first.ID, task.Run); err != nil {
+		t.Fatal(err)
+	}
+
+	before := inboxState(t, state)
+	fresh, _, err := readInboxCLI(t, "--run", "run")
+	var got []string
+	for _, item := range fresh.Items {
+		got = append(got, item.MessageID)
+	}
+	if err != nil || !slices.Equal(got, []string{other.ID, late.ID, second.ID}) || !reflect.DeepEqual(before, inboxState(t, state)) {
+		t.Fatalf("read-only sweep after ack: messages=%v err=%v", got, err)
+	}
+}
+
 func TestTaskInboxDiagnosticsAndResultEvidence(t *testing.T) {
 	if isolate(t) {
 		return

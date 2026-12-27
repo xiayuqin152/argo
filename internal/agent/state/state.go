@@ -112,10 +112,32 @@ func Of(s model.Snapshot, resetAt, now time.Time) Result {
 			return Result{State: Working, At: latest(wfSince, resetAt)}
 		}
 	}
-	if lead.Status == model.Unknown || !after(lead.StatusAt) {
-		return Result{State: Done, At: resetAt}
+	// A finished turn is over when its latest subagent or workflow ends, not
+	// only when the lead wrote its own final record: a member or workflow can
+	// settle after the lead. Keeping the latest end here makes the completed
+	// turn compare against SeenAt at the moment the work really finished.
+	doneAt := lead.StatusAt
+	for i := 1; i < len(s.Agents); i++ {
+		a := &s.Agents[i]
+		if a.OwnsRunner() || (a.Status != model.Done && !a.Status.Ended()) {
+			continue
+		}
+		if a.StatusAt.After(resetAt) {
+			doneAt = latest(doneAt, a.StatusAt)
+		}
 	}
-	r := Result{State: Done, Interrupted: lead.Interrupted || lead.Status == model.Stopped, At: lead.StatusAt}
+	for _, w := range s.Workflows {
+		if w.Status == model.WorkflowRunning || w.Status == "" {
+			continue
+		}
+		if end := latest(w.Updated, w.Started); end.After(resetAt) {
+			doneAt = latest(doneAt, end)
+		}
+	}
+	if lead.Status == model.Unknown || !after(lead.StatusAt) {
+		return Result{State: Done, At: latest(resetAt, doneAt)}
+	}
+	r := Result{State: Done, Interrupted: lead.Interrupted || lead.Status == model.Stopped, At: doneAt}
 	bgOwners := 0
 	singleIdx := -1
 	for i := range s.Agents {

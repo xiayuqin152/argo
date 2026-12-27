@@ -1,5 +1,5 @@
 /* 导出配置 / 导入配置 (FT28-01): the settings footer and the import preview. */
-.settings-foot { max-width: 780px; display: flex; align-items: center; gap: 8px; padding: 12px 28px 20px;
+.settings-foot { max-width: 880px; margin-inline: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 16px 36px 24px;
   border-top: 1px solid var(--border); }
 .settings-foot-text { flex: 1; min-width: 0; color: var(--muted-foreground); font-size: var(--fs-md); line-height: 1.5; }
 @media (max-width: 720px) { .settings-foot { padding: 12px 16px 16px; flex-wrap: wrap; } }

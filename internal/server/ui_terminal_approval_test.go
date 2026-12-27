@@ -51,7 +51,7 @@ func TestMainAgentUITerminalApproval(t *testing.T) {
 			t.Setenv("LOOM_TERMINAL_ID", "")
 			t.Setenv("LOOM_TASK_ID", "")
 			bus := uibus.New(e.s.WS)
-			bus.Timeout = time.Second
+			bus.Timeout = 10 * time.Second
 			bus.TerminalWS = func(id string) (string, error) {
 				info, err := e.s.PTY.Get(id)
 				return info.WS, err

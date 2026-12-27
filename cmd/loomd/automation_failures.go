@@ -45,11 +45,10 @@ func (f *features) branchAt(ctx context.Context, wsID, cwd, want string) (automa
 	if err != nil {
 		return automation.Branch{}, err
 	}
-	out, err = gitx.Run(ctx, top.Real, nil, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, err := headBranch(ctx, top.Real)
 	if err != nil {
 		return automation.Branch{}, err
 	}
-	branch := strings.TrimSpace(string(out))
 	if want != "" && want != branch {
 		return automation.Branch{}, fmt.Errorf("%s 当前分支 %s 与失败来源分支 %s 不一致", top.Real, branch, want)
 	}

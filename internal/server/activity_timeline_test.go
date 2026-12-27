@@ -570,3 +570,89 @@ func TestActivityTimelineHandlerWithAgent(t *testing.T) {
 		t.Fatalf("不存在的工作区应返回空，got %d 条", len(empty.Items))
 	}
 }
+
+func TestActivityCollectRunEventsNamespacesMessageGitAskIDsAcrossRuns(t *testing.T) {
+	t0 := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+	mkView := func(run, term string) teamView {
+		return teamView{
+			Run: run, WS: "ws-1", Terminal: term, Title: "agent-" + run,
+			UserTurns: []userTurnView{
+				{NativeID: "u-shared", At: t0, Text: "same user prompt"},
+				{NativeID: "", At: t0.Add(time.Second), Text: "same fallback prompt"},
+			},
+			Checkout: []checkoutNotice{
+				{ID: "g-shared", Kind: "commit", At: t0.Add(2 * time.Second), Repo: "/repo", Commit: "abc1234"},
+			},
+			Asks: []askView{
+				{QuestionID: "q-shared", At: t0.Add(3 * time.Second), Text: "approve?"},
+			},
+		}
+	}
+
+	evA := collectRunEvents(mkView("run-a", "term-a"))
+	evB := collectRunEvents(mkView("run-b", "term-b"))
+	if len(evA) != 4 || len(evB) != 4 {
+		t.Fatalf("expected 4 events per run, got run-a=%d run-b=%d", len(evA), len(evB))
+	}
+	for _, ev := range evA {
+		if !strings.HasPrefix(ev.ID, "run-a/") {
+			t.Fatalf("run-a event ID not namespaced with run: %+v", ev)
+		}
+	}
+	for _, ev := range evB {
+		if !strings.HasPrefix(ev.ID, "run-b/") {
+			t.Fatalf("run-b event ID not namespaced with run: %+v", ev)
+		}
+	}
+
+	// Combine in both orders and confirm deterministic sorting and zero ID collisions.
+	allAB := append(append([]activityEvent{}, evA...), evB...)
+	allBA := append(append([]activityEvent{}, evB...), evA...)
+	sortActivityEvents(allAB)
+	sortActivityEvents(allBA)
+	if len(allAB) != 8 {
+		t.Fatalf("expected 8 combined events, got %d", len(allAB))
+	}
+	seenIDs := map[string]bool{}
+	for i := range allAB {
+		if allAB[i].ID != allBA[i].ID {
+			t.Fatalf("non-deterministic sort at %d: %q vs %q", i, allAB[i].ID, allBA[i].ID)
+		}
+		if seenIDs[allAB[i].ID] {
+			t.Fatalf("duplicate event ID across runs: %q", allAB[i].ID)
+		}
+		seenIDs[allAB[i].ID] = true
+	}
+
+	// Paginate backwards with limit=1 using nextCursor; every event from both
+	// runs must be returned exactly once without dropping the sibling run's event.
+	var collected []activityEvent
+	var filter activityFilter
+	for step := 0; step < 20; step++ {
+		filtered := filterActivityEvents(allAB, filter)
+		sortActivityEvents(filtered)
+		page, next := pageActivityEvents(filtered, 1)
+		if len(page) != 1 {
+			t.Fatalf("step %d: expected 1 item per page, got %d", step, len(page))
+		}
+		collected = append(collected, page[0])
+		if next == "" {
+			break
+		}
+		cur, ok := decodeActivityCursor(next)
+		if !ok {
+			t.Fatalf("step %d: invalid cursor %q", step, next)
+		}
+		filter = activityFilter{Cursor: cur, HasCursor: true}
+	}
+	if len(collected) != len(allAB) {
+		t.Fatalf("limit=1 pagination dropped events: collected %d, want %d", len(collected), len(allAB))
+	}
+	for i := range allAB {
+		want := allAB[len(allAB)-1-i]
+		got := collected[i]
+		if got.ID != want.ID || got.Run != want.Run {
+			t.Fatalf("page %d: got (%s, %s), want (%s, %s)", i, got.Run, got.ID, want.Run, want.ID)
+		}
+	}
+}

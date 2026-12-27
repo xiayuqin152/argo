@@ -54,10 +54,11 @@ export async function checkLayoutOffer({ hostID, wsId, since, ui, live, isCurren
   }
   check.done = true;
   const current = syncLayout(ui());
-  publisher.baseline(key, initial);
+  const own = Array.isArray(devices) && devices.find(d => d?.device === device);
+  publisher.baseline(key, initial, Number.isSafeInteger(own?.savedAt) ? own.savedAt : since);
   const changed = publisher.saved(key, current);
   if (!Array.isArray(devices)) return null;
-  if (!changed && !devices.some((d) => d?.device === device)) publisher.seed(key, current, since);
+  if (!changed && !own) publisher.seed(key, current, since);
   const offeredKey = OFFERED_PREFIX + encodeURIComponent(hostID) + '.' + wsId;
   const offer = pickOffer({ devices, self: device, since, offered: store.get(offeredKey, ''), live: live(), ui: ui() });
   if (offer) store.set(offeredKey, offerKey(offer));

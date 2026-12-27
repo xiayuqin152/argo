@@ -114,6 +114,47 @@ func TestTeamReportSearchHistoryFieldsAndScope(t *testing.T) {
 	}
 }
 
+func TestTeamReportSearchAdoptedCheckout(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	s, ws, task := reportSearchEnv(t)
+	repo := t.TempDir()
+	git(t, repo, "init", "-q")
+	git(t, repo, "commit", "--allow-empty", "-qm", "base")
+	wt := filepath.Join(task.Workdir, "original")
+	git(t, repo, "worktree", "add", "-qb", "feature", wt)
+	task.WorkspaceID = ws.ID
+	task.Workdir = git(t, wt, "rev-parse", "--show-toplevel")
+	task.Worktree = &providers.TaskWorktree{Repo: repo, Path: task.Workdir, Branch: "feature", Adopted: true,
+		GitDir: git(t, wt, "rev-parse", "--absolute-git-dir")}
+	protocolTaskFixture(t, task, "")
+	// A shared path must not override an explicit workspace ID.
+	foreign := task
+	foreign.ID, foreign.TaskID, foreign.WorkspaceID = "other", "other", "another-workspace"
+	protocolTaskFixture(t, foreign, "")
+	check := func(want int) {
+		t.Helper()
+		got, w := reportSearchRead(t, s, task.Run, ws.ID, "needle", "")
+		if w.Code != 200 || len(got.Rows) != want || want == 1 && got.Rows[0].ID != task.ID {
+			t.Fatalf("search: %d %s, want %d rows", w.Code, w.Body, want)
+		}
+	}
+	check(1)
+	other := wt + "-other"
+	git(t, repo, "worktree", "move", wt, other)
+	if err := os.Symlink(other, wt); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if err := os.Remove(wt); err != nil {
+		t.Fatal(err)
+	}
+	git(t, other, "checkout", "-q", "--detach")
+	git(t, repo, "worktree", "add", "-q", wt, "feature")
+	check(0)
+}
+
 func TestTeamReportSearchIncompleteAndUnaccepted(t *testing.T) {
 	if isolate(t) {
 		return

@@ -15,10 +15,12 @@ import (
 	"loom/internal/apiproto"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +67,7 @@ type env struct {
 	g        *Gateway
 	dir      string
 	apiToken string
+	apiDials atomic.Int64
 	clock    *clock
 	log      *logBuf
 	addr     string
@@ -103,6 +106,15 @@ func newEnv(t testing.TB, opt func(*Options)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// DialContext reports this gateway's attempts through g.ctx. Counting
+	// accepts on the API listener would include unrelated loopback probes.
+	g.ctx = httptrace.WithClientTrace(g.ctx, &httptrace.ClientTrace{
+		ConnectStart: func(_, addr string) {
+			if addr == o.API {
+				e.apiDials.Add(1)
+			}
+		},
+	})
 	if err := g.Start(); err != nil {
 		t.Fatal(err)
 	}

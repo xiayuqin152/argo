@@ -198,7 +198,7 @@ func (s *Service) handleUpstream(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureFreshHTTP(r.Context()) {
 		return
 	}
-	if r.URL.Query().Get("refresh") == "1" {
+	if r.URL.Query().Get("refresh") == "1" && !s.scanInFlight() {
 		s.Refresh()
 	}
 	writeJSON(w, http.StatusOK, s.UpstreamStatus(days))
@@ -221,7 +221,7 @@ func (s *Service) handleSummary(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureFreshHTTP(r.Context()) {
 		return
 	}
-	if r.URL.Query().Get("refresh") == "1" {
+	if r.URL.Query().Get("refresh") == "1" && !s.scanInFlight() {
 		s.Refresh()
 	}
 	writeJSON(w, http.StatusOK, s.Summary(days))

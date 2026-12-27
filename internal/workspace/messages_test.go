@@ -70,14 +70,14 @@ func TestWorkspaceNamesAreUniqueWithinProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create("默认", p.ID); err == nil || !strings.Contains(err.Error(), "已有同名工作区") {
+	if _, err := s.Create("default", p.ID); err == nil || !strings.Contains(err.Error(), "已有同名工作区") {
 		t.Fatalf("duplicate create: %v", err)
 	}
 	b, err := s.Create("需求 B", p.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	taken := "默认"
+	taken := "default"
 	if _, err := s.Update(b.ID, &taken, nil); err == nil || !strings.Contains(err.Error(), "已有同名工作区") {
 		t.Fatalf("duplicate rename: %v", err)
 	}

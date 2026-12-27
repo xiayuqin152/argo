@@ -5,11 +5,58 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"loom/internal/sessions"
 )
+
+func TestSessionTrashUndoKeepsNativeCopiesSeparate(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			e := newEnv(t)
+			root := sessionRoot(t, e, "undo")
+			const id = "5f0c6a7e-5555-4000-8000-000000000091"
+			a, b := filepath.Join(e.home, "."+engine), t.TempDir()
+			e.s.sessions.AddHome(engine, b)
+			original := writeSessionReadOutput(t, engine, a, root, id, "original", "A", "answer A")
+			source := sessions.SessionSource(sessions.Session{Engine: engine, Home: a, ID: id, Transcript: original})
+			if err := e.s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var receipt struct{ Trash string }
+			e.api(http.MethodDelete, "/api/sessions/"+id, map[string]any{"engine": engine, "source": source, "confirm": true}, &receipt)
+			if _, err := os.Stat(original); !os.IsNotExist(err) || receipt.Trash == "" {
+				t.Fatalf("missing deletion receipt or wrong source: %+v, %v", receipt, err)
+			}
+			// Only a unique record can be deleted. A second copy can appear
+			// before undo, while the receipt still names A's original path.
+			copyB := writeSessionReadOutput(t, engine, b, root, id, "copy", "B", "answer B")
+			if err := e.s.sessions.Scan(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e.api(http.MethodPost, "/api/sessions/trash/"+receipt.Trash+"/restore", nil, nil)
+			for path, want := range map[string]string{original: "answer A", copyB: "answer B"} {
+				if body, err := os.ReadFile(path); err != nil || !strings.Contains(string(body), want) {
+					t.Fatalf("wrong content at %s after undo: %s, %v", path, body, err)
+				}
+			}
+			got, ok, err := e.s.lookupSession(t.Context(), engine, id, "", source)
+			if err != nil || !ok || got.Transcript != original {
+				t.Fatalf("undo changed the selected record: %+v, %v", got, err)
+			}
+			var detail vaultDetails
+			e.api(http.MethodGet, "/api/sessions/"+id+"/details?engine="+engine+"&source="+source, nil, &detail)
+			if detail.Source != source || detail.Deletable {
+				t.Fatalf("restored duplicate became deletable: %+v", detail)
+			}
+		})
+	}
+}
 
 func TestSessionTrashAPI(t *testing.T) {
 	if isolate(t) {

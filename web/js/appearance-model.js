@@ -13,3 +13,9 @@ export const resolveAppearance = (setting, systemPrefersDark) => {
   if (setting === 'system') return systemPrefersDark ? 'dark' : 'light';
   return setting === 'light' ? 'light' : 'dark';
 };
+
+export const CHAT_WIDTHS = [
+  ['compact', '紧凑', '780 px'], ['comfortable', '舒适', '900 px'],
+  ['wide', '宽屏', '1080 px'], ['full', '铺满', '使用整个窗格'],
+];
+export const CHAT_SIZES = [['small', '小'], ['standard', '标准'], ['large', '大']];

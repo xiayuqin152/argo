@@ -17,9 +17,6 @@ ARCH_TO_SWIFT = {
     "amd64": "x86_64",
 }
 
-EXPECTED_REMOTE_FILES = {"linux-amd64/argo", "linux-arm64/argo"}
-
-
 class BundleVerifyError(Exception):
     """Raised when an Argo.app bundle fails integrity verification."""
 
@@ -118,13 +115,8 @@ def verify_bundle(
 
     _verify_local_go_tags(local_bin, go_bin)
 
-    remote = _load_json(res / "remote" / "manifest.json", "remote manifest")
-    if not isinstance(remote, dict):
-        raise BundleVerifyError("remote manifest must be a JSON object")
-    remote_loomd = remote.get("loomd")
-    if not isinstance(remote_loomd, dict) or not remote_loomd.get("version"):
-        raise BundleVerifyError("remote manifest lacks loomd.version")
-    _verify_file_entries(res / "remote", remote.get("files"), EXPECTED_REMOTE_FILES, "remote")
+    if (res / "remote").exists():
+        raise BundleVerifyError("unexpected remote payload in Mac bundle")
 
     tailcat = _load_json(res / "tailcat" / "manifest.json", "tailcat manifest")
     _verify_file_entries(res / "tailcat", tailcat, {tailcat_rel}, "tailcat")
@@ -142,7 +134,7 @@ def verify_bundle(
     if local_loomd.get("ptyd") is None:
         raise BundleVerifyError("local manifest lacks loomd.ptyd")
 
-    return {"remote": remote, "tailcat": tailcat, "local": local}
+    return {"tailcat": tailcat, "local": local}
 
 
 def main(argv: list[str] | None = None) -> int:

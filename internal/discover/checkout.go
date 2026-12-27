@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"loom/internal/gitx"
 )
 
 // ErrNotCheckout identifies an existing directory that has no usable Git metadata.
@@ -15,8 +16,11 @@ var ErrNotCheckout = errors.New("不是 Git 检出")
 // other working tree. Common is the real Git common directory, the identity
 // shared by linked worktrees; a submodule has its own Common.
 type Checkout struct {
-	Path, Common, Primary string
-	Linked, HasWorktrees  bool
+	Path, GitDir, Common, Primary string
+	Linked, HasWorktrees          bool
+	// A symlink in a metadata pointer can change the checkout's identity
+	// without changing the pointer or any files in its previous target.
+	Indirect bool `json:"-"`
 }
 
 // Inspect recognises only a checkout's own .git entry. Directory names never
@@ -31,7 +35,7 @@ func Inspect(path string) (Checkout, error) {
 // in a single pass without opening .git/gitdir twice.
 func InspectWithHead(path string) (Checkout, GitHead, error) {
 	c := Checkout{Path: path}
-	gd, err := gitDir(path)
+	gd, lookup, err := gitDir(path)
 	if err != nil {
 		return c, GitHead{}, err
 	}
@@ -47,16 +51,14 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 	if err != nil {
 		return c, GitHead{}, err
 	}
-	c.Common = gd
+	c.GitDir, c.Common = gd, gd
+	c.Indirect = indirectGitPath(path, lookup, gd)
 	c.Primary = path
-	b, err := os.ReadFile(filepath.Join(gd, "commondir"))
+	b, err := gitx.ReadGitFileWithError(filepath.Join(gd, "commondir"))
 	if err == nil {
-		common := strings.TrimSpace(string(b))
-		if common == "" {
-			return c, GitHead{}, fmt.Errorf("空 commondir: %s", gd)
-		}
-		if !filepath.IsAbs(common) {
-			common = filepath.Join(gd, common)
+		common, commonLookup, ok := gitx.ParseGitPath(gd, b, "")
+		if !ok {
+			return c, GitHead{}, fmt.Errorf("无效的 commondir: %s", gd)
 		}
 		common, err = filepath.EvalSymlinks(common)
 		if err != nil {
@@ -64,13 +66,13 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		}
 		// The backlink distinguishes a real linked worktree from an unrelated
 		// .git file (e.g. a submodule or --separate-git-dir checkout).
-		backlink, err := os.ReadFile(filepath.Join(gd, "gitdir"))
+		backlink, err := gitx.ReadGitFileWithError(filepath.Join(gd, "gitdir"))
 		if err != nil {
 			return c, GitHead{}, err
 		}
-		target := strings.TrimSpace(string(backlink))
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(gd, target)
+		target, backLookup, ok := gitx.ParseGitPath(gd, backlink, "")
+		if !ok {
+			return c, GitHead{}, fmt.Errorf("无效的 worktree gitdir: %s", gd)
 		}
 		real, err := filepath.EvalSymlinks(target)
 		if err != nil {
@@ -84,6 +86,7 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 			return c, GitHead{}, fmt.Errorf("worktree gitdir 不匹配: %s", path)
 		}
 		c.Common, c.Linked = common, true
+		c.Indirect = c.Indirect || indirectGitPath(gd, commonLookup, common) || indirectGitPath(gd, backLookup, own)
 		c.Primary = common
 		if filepath.Base(common) == ".git" {
 			c.Primary = filepath.Dir(common)
@@ -99,6 +102,17 @@ func InspectWithHead(path string) (Checkout, GitHead, error) {
 		c.HasWorktrees = err == nil && fi.IsDir()
 	}
 	return c, head, nil
+}
+
+// Accept the direct absolute and relative spellings (usually "../.." for
+// commondir). Cleaning the lookup first would erase a symlink followed by
+// ".." that currently leads to the same directory but can be repointed.
+func indirectGitPath(base, lookup, resolved string) bool {
+	if lookup == resolved {
+		return false
+	}
+	rel, err := filepath.Rel(base, resolved)
+	return err != nil || lookup != base+string(filepath.Separator)+rel
 }
 
 // Root describes only the selected checkout. Repository identity is an
@@ -118,23 +132,4 @@ func (c Checkout) Root() Root {
 		name += " · " + wt
 	}
 	return Root{Path: c.Path, Name: name, Repo: c.Primary, Kind: kind, Worktree: wt}
-}
-
-// LabelRoots uses an explicitly selected primary checkout for linked labels
-// when Git metadata lives elsewhere (separate Git directory or submodule).
-func LabelRoots(checkouts []Checkout) []Root {
-	primary := map[string]string{}
-	for _, c := range checkouts {
-		if !c.Linked {
-			primary[c.Common] = c.Path
-		}
-	}
-	roots := make([]Root, len(checkouts))
-	for i, c := range checkouts {
-		if p, ok := primary[c.Common]; ok && c.Linked {
-			c.Primary = p
-		}
-		roots[i] = c.Root()
-	}
-	return roots
 }

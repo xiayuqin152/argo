@@ -11,15 +11,12 @@ import (
 
 	"loom/internal/agent/model"
 	"loom/internal/agent/providers"
-	"loom/internal/paths"
 	"loom/internal/sessions"
 	"loom/internal/workspace"
 )
 
-// sessionScope maps a native cwd to the workspace root it belongs to. The
-// CLIs record the resolved cwd (getcwd) while a root may be saved through a
-// symlink (/home/u → /real/home/u, the same issue as usage_fix US-02), so
-// each root matches in both spellings and the context keeps the saved one.
+// Compare physical directories on both sides. The context keeps the saved
+// spelling so a linked root can still be selected by the client.
 type sessionScope struct {
 	roots []scopeRoot
 }
@@ -29,39 +26,39 @@ type scopeRoot struct{ path, spelling string }
 func newSessionScope(ws workspace.Workspace) sessionScope {
 	var sc sessionScope
 	for _, root := range ws.Roots {
-		for _, spelling := range paths.Spellings(root.Path) {
-			sc.roots = append(sc.roots, scopeRoot{path: root.Path, spelling: spelling})
-		}
+		sc.roots = append(sc.roots, scopeRoot{path: root.Path, spelling: providers.SessionDir(root.Path)})
 	}
 	return sc
 }
 
 // context is "root:<saved root>" for the deepest root containing cwd, or "".
 func (sc sessionScope) context(cwd string) string {
-	if cwd == "" {
-		return ""
+	key, _ := sc.resolve(cwd)
+	return key
+}
+
+// Pass the same physical directory on to workspace validation. Cleaning
+// the recorded spelling first can change the target of a link followed by ..
+func (sc sessionScope) resolve(cwd string) (key, dir string) {
+	dir = providers.SessionDir(cwd)
+	if dir == "" {
+		return "", ""
 	}
 	best := scopeRoot{}
 	for _, r := range sc.roots {
-		if workspace.Within(cwd, r.spelling) && len(r.spelling) > len(best.spelling) {
+		if workspace.Within(dir, r.spelling) && len(r.spelling) > len(best.spelling) {
 			best = r
 		}
 	}
 	if best.path == "" {
-		return ""
+		return "", ""
 	}
-	return "root:" + best.path
+	return "root:" + best.path, dir
 }
 
-// sessionWithin reports that a native cwd is below path in either spelling
-// of path.
 func sessionWithin(cwd, path string) bool {
-	for _, spelling := range paths.Spellings(path) {
-		if workspace.Within(cwd, spelling) {
-			return true
-		}
-	}
-	return false
+	cwd, path = providers.SessionDir(cwd), providers.SessionDir(path)
+	return cwd != "" && path != "" && workspace.Within(cwd, path)
 }
 
 type sessionPageView struct {
@@ -131,9 +128,14 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request) {
 		fail(w, invalid("before、after、around 只能用一个"))
 		return
 	}
-	sess, ok, err := s.lookupSessionReadOnly(r.Context(), engine, r.PathValue("id"), q.Get("profile"), q.Get("source"))
-	if err == nil && !ok && q.Get("external") == "1" {
-		sess, ok, err = s.lookupExternalSessionReadOnly(engine, r.PathValue("id"), q.Get("profile"), q.Get("source"))
+	id, profile, source := r.PathValue("id"), q.Get("profile"), q.Get("source")
+	external := q.Get("external") == "1"
+	var sess sessions.Session
+	var ok bool
+	if external {
+		sess, _, ok, err = s.lookupExternalSessionReadOnly(engine, id, profile, source)
+	} else {
+		sess, ok, err = s.lookupSessionReadOnly(r.Context(), engine, id, profile, source)
 	}
 	if err != nil {
 		fail(w, err)
@@ -144,18 +146,18 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	context := newSessionScope(ws).context(sess.CWD)
-	if context == "" && q.Get("external") != "1" {
+	if context == "" && !external {
 		writeError(w, http.StatusNotFound, errors.New("这个会话的工作目录不在当前工作区"))
 		return
 	}
 	var page sessions.Page
 	switch {
 	case hasAfter:
-		page, err = sessions.ReadPageAfter(r.Context(), sess.Engine, sess.Transcript, after, sessions.PageMessages)
+		page, err = sess.ReadPageAfter(r.Context(), after, sessions.PageMessages)
 	case hasAround:
-		page, err = sessions.ReadPageAround(r.Context(), sess.Engine, sess.Transcript, around)
+		page, err = sess.ReadPageAround(r.Context(), around)
 	default:
-		page, err = sessions.ReadPage(r.Context(), sess.Engine, sess.Transcript, before, sessions.PageMessages)
+		page, err = sess.ReadPage(r.Context(), before, sessions.PageMessages)
 	}
 	if errors.Is(err, sessions.ErrBadCursor) {
 		writeError(w, http.StatusBadRequest, err)

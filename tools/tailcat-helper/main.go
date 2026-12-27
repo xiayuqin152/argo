@@ -22,10 +22,19 @@ import (
 )
 
 type config struct {
-	Mode    string `json:"mode"`
-	Address string `json:"address,omitempty"`
-	Port    int    `json:"port"`
-	KeyFile string `json:"keyFile,omitempty"`
+	Mode         string `json:"mode"`
+	Address      string `json:"address,omitempty"`
+	Port         int    `json:"port"`
+	KeyFile      string `json:"keyFile,omitempty"`
+	IPv6Loopback bool   `json:"ipv6Loopback,omitempty"`
+}
+
+func (c config) gatewayAddress() string {
+	host := "127.0.0.1"
+	if c.IPv6Loopback {
+		host = "::1"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(c.Port))
 }
 
 // Only these stage identifiers cross the diagnostic boundary. Upstream errors
@@ -94,6 +103,7 @@ func run(ctx context.Context, input io.Reader, output io.Writer) error {
 		} else {
 			s.RegionID = identity.Public.RegionID
 		}
+		gatewayAddress := cfg.gatewayAddress()
 		var flows connections
 		s.OnTCP = func(port uint16) func(net.Conn) {
 			if int(port) != cfg.Port {
@@ -107,7 +117,7 @@ func run(ctx context.Context, input io.Reader, output io.Writer) error {
 				defer flows.remove(c)
 				dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				up, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port)))
+				up, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", gatewayAddress)
 				if err != nil {
 					c.Close()
 					return

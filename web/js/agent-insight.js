@@ -10,11 +10,13 @@ import { h, icon, bus } from './util.js';
 import { apiFor } from './api.js';
 import { app, focusRef, stillFocused } from './state.js';
 import { toast, confirmDialog, toastError } from './ui.js';
+import { copyText } from './clipboard.js';
 import { sessionNotices, memberResults, memberExtras, memberOrder, memberGroups, saidNode, foldText } from './agents.js';
 import { paneOf, focusTerminal, swapTerminal, adoptTerminal, defaultSize } from './terminals.js';
 import { draftInsert } from './delivery.js';
 import { whenText } from './time-text.js';
 import { restartAgent } from './restart.js';
+import { renderMarkdown } from './session-markdown.js';
 import { HOOK_FAILURE_TEXT, RESTART_LABEL, hookFailureTitle, restartBlock, foldResult, resultQuote, workflowLine, runningWorkflows, orderWorkflowMembers, workflowGroup } from './agent-insight-model.js';
 
 const cardOf = (run) => {
@@ -109,18 +111,25 @@ memberResults.push((rec, a, p) => {
   const toggle = () => { if (open) p.resultOpen.delete(key); else p.resultOpen.add(key); p.render(); };
   const quote = () => {
     if (!a.terminal || !focusTerminal(a.terminal)) { toast('主 Agent 的终端已经关闭', 'warn'); return; }
-    if (draftInsert(a.terminal, resultQuote(name, r))) toast('已放进主 Agent 的输入框；补充说明后发送');
+    p.close?.(false);
+    if (draftInsert(a.terminal, resultQuote(name, r), a.hostID || p.hostID)) toast('已放进主 Agent 的输入框；补充说明后发送');
   };
   const copy = async () => {
+    if (typeof copyText === 'function') { await copyText(r.text, '已复制交回的结果'); return; }
     try { await navigator.clipboard.writeText(r.text); toast('已复制交回的结果'); }
     catch { toast('复制失败：浏览器不允许访问剪贴板', 'err'); }
   };
+  const sliceText = open ? String(r.text || '').replace(/\s+$/, '') : fold.text;
+  const mdNodes = typeof renderMarkdown === 'function' ? renderMarkdown(sliceText) : null;
+  const resultNode = Array.isArray(mdNodes)
+    ? h('div.dr-result-text.sv-text', { tabindex: '0' }, ...mdNodes)
+    : h('pre.dr-result-text', { tabindex: '0' }, sliceText);
   return h('div.dr-result', { role: 'region', 'aria-label': '交回的结果' },
     h('div.sec', '交回的结果', r.partial ? h('span.dr-result-partial', { title: '它没有正常完成，这是它最后写下的内容' }, `未完成 · ${r.reason || '未完成'}`) : null,
       h('span.dr-result-acts',
         h('button.btn.sm', { type: 'button', onclick: copy }, icon('copy'), '复制'),
         a.terminal ? h('button.btn.sm', { type: 'button', title: '把这段结果作为引用放进主 Agent 的输入框', onclick: quote }, icon('send'), '引用到输入框') : null)),
-    h('pre.dr-result-text', { tabindex: '0' }, open ? String(r.text || '').replace(/\s+$/, '') : fold.text),
+    resultNode,
     more ? h('button.btn.sm.dr-result-more', { type: 'button', 'aria-expanded': String(open), onclick: toggle },
       open ? '收起' : `展开其余 ${more} 行`) : null);
 });

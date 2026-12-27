@@ -170,3 +170,85 @@ func commonOf(t *testing.T, dir string) string {
 	}
 	return c
 }
+
+func TestMergedSameNamedTagDoesNotShadowBranch(t *testing.T) {
+	dir := mergeRepo(t)
+	gitRun := func(date string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@invalid",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@invalid",
+			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		)
+		if date != "" {
+			cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE="+date, "GIT_COMMITTER_DATE="+date)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Create a same-named tag pointing at the initial pre-window master commit.
+	oldSHA := gitRun("", "rev-parse", "refs/heads/master")
+	gitRun("", "tag", "next", oldSHA)
+	// Also create a remote-tracking ref origin/next and a same-named tag pointing to oldSHA.
+	nextSHA := gitRun("", "rev-parse", "refs/heads/next")
+	gitRun("", "update-ref", "refs/remotes/origin/next", nextSHA)
+	gitRun("", "tag", "origin/next", oldSHA)
+	// Tag-only commit ref and non-commit blob tag.
+	gitRun("", "tag", "v1.0", nextSHA)
+	blobSHA := gitRun("", "hash-object", "-w", "--stdin")
+	gitRun("", "tag", "blob-only", blobSHA)
+
+	common := commonOf(t, dir)
+	w := mergeWindow(t)
+
+	// 1) Local branch "next" wins over refs/tags/next; display Branch stays "next".
+	m := &Merger{DefaultBranch: func(context.Context, string) (string, error) { return "next", nil }}
+	got := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, nil, w)
+	if len(got) != 1 || got[0].Error != "" || got[0].Branch != "next" || got[0].Total != 14 {
+		t.Fatalf("default branch shadowed by tag: %+v", got)
+	}
+
+	// 2) User-chosen remote-tracking branch "origin/next" wins over refs/tags/origin/next.
+	gotRemote := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: "origin/next"}, w)
+	if len(gotRemote) != 1 || gotRemote[0].Error != "" || gotRemote[0].Branch != "origin/next" || gotRemote[0].Total != 14 {
+		t.Fatalf("remote branch shadowed by tag: %+v", gotRemote)
+	}
+
+	// 3) Explicit "refs/tags/next" intentionally resolves to the tag (0 commits in window).
+	gotTag := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: "refs/tags/next"}, w)
+	if len(gotTag) != 1 || gotTag[0].Error != "" || gotTag[0].Branch != "refs/tags/next" || gotTag[0].Total != 0 {
+		t.Fatalf("explicit refs/tags/next: %+v", gotTag)
+	}
+
+	// 4) Tag-only commit ref "v1.0", full 40-char commit OID, HEAD, and rev expression still work.
+	for _, ref := range []string{"v1.0", nextSHA, "HEAD", "HEAD~1"} {
+		res := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: ref}, w)
+		if len(res) != 1 || res[0].Error != "" || res[0].Branch != ref || res[0].Total != 14 {
+			t.Fatalf("passthrough ref %q: %+v", ref, res)
+		}
+	}
+
+	// 5) Non-commit blob tag returns an explicit error instead of silently caching 0 commits.
+	gotBlob := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: "blob-only"}, w)
+	if len(gotBlob) != 1 || gotBlob[0].Error == "" || !strings.Contains(gotBlob[0].Error, "blob-only") {
+		t.Fatalf("blob-only tag should report error, got: %+v", gotBlob)
+	}
+
+	// 6) Cache invalidates when local branch tip moves while the same-named tag stays old.
+	wide := Window{From: at(t, "2026-11-02T00:00:00+08:00"), To: at(t, "2026-11-08T00:00:00+08:00"), Loc: loc(t)}
+	before := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: "next"}, wide)
+	if len(before) != 1 || before[0].Total != 15 {
+		t.Fatalf("before new commit: %+v", before)
+	}
+	gitRun("2026-11-07T09:00:00+08:00", "commit", "-q", "--allow-empty", "-m", "feat: after tag")
+	after := m.Collect(context.Background(), []RepoRoot{{Path: dir, Name: "proj"}}, map[string]string{common: "next"}, wide)
+	if len(after) != 1 || after[0].Total != 16 {
+		t.Fatalf("after new commit total = %+v, want 16", after)
+	}
+}

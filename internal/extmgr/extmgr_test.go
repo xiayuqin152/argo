@@ -84,14 +84,6 @@ func TestExtMgrHelperDaemon(t *testing.T) {
 	mux.HandleFunc("GET /_ext/check-login", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "cli": "/usr/local/bin/example-cli"})
 	})
-	mux.HandleFunc("GET /_ext/vscode-env", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"env": []string{"EXAMPLE_EXT=1"}})
-	})
-	mux.HandleFunc("POST /_ext/vscode/call", func(w http.ResponseWriter, r *http.Request) {
-		var req map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"echo": req["method"]}})
-	})
 	mux.HandleFunc("POST /_ext/worktree/protection", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Paths []string `json:"paths"`
@@ -189,9 +181,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(extDir, "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(extDir, "vscode"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(extDir, "web", "js", "entry.js"), []byte("export function activate() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -199,9 +188,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extDir, "prompts", "lead.txt"), []byte("Use example-cli for code.example.com tasks.\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(extDir, "vscode", "index.js"), []byte("module.exports = { activate() {} };\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extDir, "cli_rules.json"), []byte(`{"clis":[{"binary":"example-cli","help_text":"看 example-cli 帮助","rules":[{"path":["mr","status"],"text":"查示例 MR"}]}]}`), 0o644); err != nil {
@@ -243,11 +229,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 				Entry:  "js/entry.js",
 				Styles: []WebStyleDef{{Path: "css/theme.css", Cap: "example-corp"}},
 			},
-			VSCode: &VSCodeSpec{
-				Dir:         "vscode",
-				Entry:       "index.js",
-				EnvEndpoint: "/_ext/vscode-env",
-			},
 			CLIRules:     "cli_rules.json",
 			AgentPrompts: &AgentPromptsSpec{LeadAppendFile: "prompts/lead.txt"},
 		},
@@ -272,7 +253,7 @@ func TestDummyExtensionE2E(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	// 1. Capabilities, doctor tools, credential checks, title scrubber, lead prompt, VSCode env & bridge call
+	// 1. Capabilities, doctor tools, credential checks, title scrubber, lead prompt
 	if caps := mgr.Capabilities(); len(caps) != 1 || caps[0] != "example-corp" {
 		t.Fatalf("Capabilities = %v", caps)
 	}
@@ -287,12 +268,6 @@ func TestDummyExtensionE2E(t *testing.T) {
 	}
 	if extra := mgr.LeadPromptExtra(); !strings.Contains(extra, "code.example.com") {
 		t.Fatalf("LeadPromptExtra = %q", extra)
-	}
-	if env := mgr.VSCodeEnv(); !strings.Contains(strings.Join(env, "\n"), "EXAMPLE_EXT=1") || !strings.Contains(strings.Join(env, "\n"), "ARGO_VSCODE_EXTENSIONS=") {
-		t.Fatalf("VSCodeEnv = %v", env)
-	}
-	if res, err := mgr.VSCodeCall(ctx, "example-corp", "mr.status", nil, []string{"/repo"}); err != nil || res.(map[string]any)["echo"] != "mr.status" {
-		t.Fatalf("VSCodeCall = %v, %v", res, err)
 	}
 
 	// 2. Worktree protection
@@ -387,6 +362,32 @@ func TestDummyExtensionE2E(t *testing.T) {
 	}
 	if err := json.NewDecoder(conn).Decode(&ctrlResp); err != nil || ctrlResp.Error != "" || ctrlResp.Result["method"] != "example.status" {
 		t.Fatalf("control call = %+v, err=%v", ctrlResp, err)
+	}
+}
+
+func TestDiscoverIgnoresUnknownContributions(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "example")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"id":"example","contributes":{
+		"vscode":{"dir":"unused","entry":"index.js"},
+		"mr_backend":true,
+		"web":{"dir":"web","entry":"entry.js"},
+		"api":{"prefixes":["/api/example/"]}
+	}}`
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list, err := DiscoverIn(root)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("DiscoverIn = %+v, %v", list, err)
+	}
+	c := list[0].Manifest.Contributes
+	if !c.MRBackend || c.Web == nil || c.Web.Dir != "web" || c.Web.Entry != "entry.js" ||
+		c.API == nil || !slices.Equal(c.API.Prefixes, []string{"/api/example/"}) {
+		t.Fatalf("mr_backend = %t, web = %+v, api = %+v", c.MRBackend, c.Web, c.API)
 	}
 }
 
@@ -839,4 +840,332 @@ func TestMediaSSEPathsValidation(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("MediaSSEPaths() = %v, want %v", got, want)
 	}
+}
+
+func newMockProtectionExt(id string, fn func(paths []string) (int, string)) *Extension {
+	return &Extension{
+		Installed: Installed{
+			Manifest: Manifest{
+				ID:          id,
+				Contributes: Contributes{WorktreeProtection: true},
+			},
+		},
+		client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				b, _ := io.ReadAll(r.Body)
+				var req struct {
+					Paths []string `json:"paths"`
+				}
+				_ = json.Unmarshal(b, &req)
+				status, body := fn(req.Paths)
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+		done: make(chan struct{}),
+	}
+}
+
+func TestWorktreeProtectionFailsClosed(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+
+	t.Run("stopped or crashed extension fails closed", func(t *testing.T) {
+		closed := make(chan struct{})
+		close(closed)
+		mgr := &Manager{exts: []*Extension{
+			{
+				Installed: Installed{Manifest: Manifest{ID: "prot-stopped", Contributes: Contributes{WorktreeProtection: true}}},
+				client:    &http.Client{},
+				done:      closed,
+			},
+			{
+				Installed: Installed{Manifest: Manifest{ID: "prot-no-runtime", Contributes: Contributes{WorktreeProtection: true}}},
+			},
+		}}
+		got := mgr.WorktreeProtection(context.Background(), []string{"/tmp/wt1", "/tmp/wt2"})
+		for _, p := range []string{"/tmp/wt1", "/tmp/wt2"} {
+			if got[p].Error == "" || !strings.Contains(got[p].Error, "prot-stopped") || !strings.Contains(got[p].Error, "prot-no-runtime") || !strings.Contains(got[p].Error, "；") {
+				t.Fatalf("path %s protection = %+v, want errors from both extensions joined by ；", p, got[p])
+			}
+		}
+	})
+
+	t.Run("http 500 fails closed with single-line error and continues merging", func(t *testing.T) {
+		bad := newMockProtectionExt("prot-500", func([]string) (int, string) {
+			return http.StatusInternalServerError, "db error\nstack trace line"
+		})
+		good := newMockProtectionExt("prot-ok", func(paths []string) (int, string) {
+			res := map[string]worktrees.Protection{}
+			for _, p := range paths {
+				res[p] = worktrees.Protection{Reasons: []worktrees.KeepReason{{Kind: "link", Label: "tracked"}}}
+			}
+			b, _ := json.Marshal(map[string]any{"worktrees": res})
+			return http.StatusOK, string(b)
+		})
+		mgr := &Manager{exts: []*Extension{bad, good}}
+		got := mgr.WorktreeProtection(context.Background(), []string{"/tmp/wt1"})
+		if got["/tmp/wt1"].Error == "" || !strings.Contains(got["/tmp/wt1"].Error, "prot-500") || strings.Contains(got["/tmp/wt1"].Error, "\n") {
+			t.Fatalf("http 500 error = %q, want single-line error naming prot-500", got["/tmp/wt1"].Error)
+		}
+		if len(got["/tmp/wt1"].Reasons) != 1 || got["/tmp/wt1"].Reasons[0].Label != "tracked" {
+			t.Fatalf("second extension reasons not merged: %+v", got["/tmp/wt1"])
+		}
+	})
+
+	t.Run("partial map, unrequested keys, empty 200 body, null map, and duplicate paths", func(t *testing.T) {
+		partial := newMockProtectionExt("prot-partial", func([]string) (int, string) {
+			return http.StatusOK, `{"worktrees":{"/tmp/wt-a":{"reasons":[{"kind":"link","label":"kept"}]},"/tmp/unrequested":{"reasons":[{"kind":"link","label":"leak"}]}}}`
+		})
+		mgr := &Manager{exts: []*Extension{partial}}
+		// Also test nil ctx normalization and duplicate paths deduplication.
+		got := mgr.WorktreeProtection(nil, []string{"/tmp/wt-a", "/tmp/wt-a", "/tmp/wt-missing"})
+		if len(got) != 2 {
+			t.Fatalf("unexpected keys in result: %+v", got)
+		}
+		if _, leaked := got["/tmp/unrequested"]; leaked {
+			t.Fatalf("unrequested key leaked into result: %+v", got)
+		}
+		if got["/tmp/wt-a"].Error != "" || len(got["/tmp/wt-a"].Reasons) != 1 {
+			t.Fatalf("wt-a = %+v, want 1 reason without duplication and empty error", got["/tmp/wt-a"])
+		}
+		if got["/tmp/wt-missing"].Error == "" || !strings.Contains(got["/tmp/wt-missing"].Error, "prot-partial") {
+			t.Fatalf("wt-missing = %+v, want non-empty error naming prot-partial", got["/tmp/wt-missing"])
+		}
+
+		for _, tc := range []struct {
+			name, body string
+		}{
+			{"empty-200-body", ""},
+			{"null-worktrees", `{"worktrees":null}`},
+			{"empty-worktrees", `{"worktrees":{}}`},
+		} {
+			ext := newMockProtectionExt("prot-"+tc.name, func([]string) (int, string) {
+				return http.StatusOK, tc.body
+			})
+			res := (&Manager{exts: []*Extension{ext}}).WorktreeProtection(context.Background(), []string{"/tmp/wt1"})
+			if res["/tmp/wt1"].Error == "" || !strings.Contains(res["/tmp/wt1"].Error, "prot-"+tc.name) {
+				t.Fatalf("%s: got %+v, want fail-closed error", tc.name, res["/tmp/wt1"])
+			}
+		}
+	})
+
+	t.Run("does not block on unrelated booting extension or empty paths", func(t *testing.T) {
+		neverReady := make(chan struct{})
+		unrelated := &Extension{Installed: Installed{Manifest: Manifest{ID: "unrelated-booting"}}}
+		mgr := &Manager{exts: []*Extension{unrelated}, readyCh: neverReady}
+		// No worktree_protection extension -> returns immediately without WaitReady.
+		got := mgr.WorktreeProtection(context.Background(), []string{"/tmp/wt1"})
+		if got["/tmp/wt1"].Error != "" {
+			t.Fatalf("no declaring ext should not fail: %+v", got["/tmp/wt1"])
+		}
+		// Already-running worktree_protection extension + unrelated booting ext -> does not block.
+		okExt := newMockProtectionExt("prot-ready", func([]string) (int, string) {
+			return http.StatusOK, `{"worktrees":{"/tmp/wt1":{}}}`
+		})
+		mgr2 := &Manager{exts: []*Extension{unrelated, okExt}, readyCh: neverReady}
+		got2 := mgr2.WorktreeProtection(context.Background(), []string{"/tmp/wt1"})
+		if got2["/tmp/wt1"].Error != "" {
+			t.Fatalf("already-running ext blocked or failed: %+v", got2["/tmp/wt1"])
+		}
+		// Empty paths with booting worktree_protection ext -> returns immediately.
+		bootingProt := &Extension{Installed: Installed{Manifest: Manifest{ID: "prot-booting", Contributes: Contributes{WorktreeProtection: true}}}}
+		mgr3 := &Manager{exts: []*Extension{bootingProt}, readyCh: neverReady}
+		if empty := mgr3.WorktreeProtection(context.Background(), nil); len(empty) != 0 {
+			t.Fatalf("empty paths = %+v, want empty map", empty)
+		}
+		// Booting worktree_protection ext + canceled/timed-out ctx -> fails closed with WaitReady error.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		got3 := mgr3.WorktreeProtection(ctx, []string{"/tmp/wt1"})
+		if got3["/tmp/wt1"].Error == "" || !strings.Contains(got3["/tmp/wt1"].Error, "prot-booting") {
+			t.Fatalf("booting timeout = %+v, want fail-closed error naming prot-booting", got3["/tmp/wt1"])
+		}
+	})
+
+	t.Run("waits for StartAsync booting worktree_protection extension", func(t *testing.T) {
+		root := t.TempDir()
+		gate := filepath.Join(t.TempDir(), "prot.gate")
+		writeHelperExtension(t, root, "prot-async", []string{"ARGO_EXT_TEST_HEALTH_GATE_FILE=" + gate})
+		// Mark worktree_protection: true in manifest.
+		mpath := filepath.Join(root, "prot-async", ManifestFile)
+		var man Manifest
+		raw, err := os.ReadFile(mpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &man); err != nil {
+			t.Fatal(err)
+		}
+		man.Contributes.WorktreeProtection = true
+		updated, _ := json.Marshal(man)
+		if err := os.WriteFile(mpath, updated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewFromDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		mgr.StartAsync(context.Background())
+
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			_ = os.WriteFile(gate, []byte("ok"), 0o600)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		got := mgr.WorktreeProtection(ctx, []string{"/tmp/wt-async"})
+		if got["/tmp/wt-async"].Error != "" || len(got["/tmp/wt-async"].Reasons) != 1 {
+			t.Fatalf("StartAsync WorktreeProtection = %+v, want 1 reason and empty error", got["/tmp/wt-async"])
+		}
+	})
+}
+
+func TestExtMRBackendRPCStatusAndOKFlag(t *testing.T) {
+	if os.Getenv("ARGO_EXT_TEST_HELPER") == "1" {
+		return
+	}
+	ctx := context.Background()
+	ref := review.MRRef{Host: "code.example.com", Repo: "acme/svc", Number: 9}
+
+	cases := []struct {
+		name           string
+		status         int
+		body           string
+		wantSentinel   error
+		noTrailingCols bool
+	}{
+		{"http-500-empty-object", http.StatusInternalServerError, `{}`, review.ErrBackendFailed, false},
+		{"http-503-ok-false", http.StatusServiceUnavailable, `{"ok":false}`, review.ErrBackendUnavailable, false},
+		{"http-502-plain-text", http.StatusBadGateway, `bad gateway`, review.ErrBackendUnavailable, false},
+		{"http-504-plain-text", http.StatusGatewayTimeout, `gateway timeout`, review.ErrBackendUnavailable, false},
+		{"http-400-structured-invalid", http.StatusBadRequest, `{"error":"bad json","kind":"invalid"}`, review.ErrInvalid, false},
+		{"http-200-ok-false-empty-error", http.StatusOK, `{"ok":false}`, review.ErrBackendFailed, false},
+		{"http-200-missing-ok", http.StatusOK, `{}`, review.ErrBackendFailed, false},
+		{"http-200-ok-false-kind-failed-empty-msg", http.StatusOK, `{"ok":false,"kind":"failed"}`, review.ErrBackendFailed, true},
+		{"http-200-ok-false-kind-invalid-empty-msg", http.StatusOK, `{"ok":false,"kind":"invalid"}`, review.ErrInvalid, true},
+		{"http-200-ok-false-kind-unavailable-empty-msg", http.StatusOK, `{"ok":false,"kind":"unavailable"}`, review.ErrBackendUnavailable, true},
+		{"http-200-ok-false-kind-not-logged-in-empty-msg", http.StatusOK, `{"ok":false,"kind":"not_logged_in"}`, review.ErrNotLoggedIn, true},
+		{"http-200-ok-false-unknown-kind-empty-msg", http.StatusOK, `{"ok":false,"kind":"mystery"}`, review.ErrBackendFailed, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newMockMRBackend(t, func([]byte) (int, string) {
+				return tc.status, tc.body
+			})
+			for _, op := range []struct {
+				name string
+				run  func() error
+			}{
+				{"Publish", func() error { return b.Publish(ctx, ref, "lgtm") }},
+				{"DeleteDraft", func() error { return b.DeleteDraft(ctx, ref, "d1") }},
+				{"Get", func() error {
+					raw, info, err := b.Get(ctx, ref)
+					if err == nil {
+						return nil
+					}
+					if raw != nil || info != (review.MRInfo{}) {
+						t.Errorf("Get leaked values on error: raw=%q info=%+v", raw, info)
+					}
+					return err
+				}},
+			} {
+				err := op.run()
+				if !errors.Is(err, tc.wantSentinel) {
+					t.Fatalf("%s err = %v, want errors.Is %v", op.name, err, tc.wantSentinel)
+				}
+				if tc.noTrailingCols && strings.HasSuffix(err.Error(), ": ") {
+					t.Fatalf("%s err = %q has dangling colon", op.name, err.Error())
+				}
+			}
+		})
+	}
+
+	t.Run("stopped installed MR extension returns ErrBackendUnavailable while Enabled is false", func(t *testing.T) {
+		closed := make(chan struct{})
+		close(closed)
+		mgr := &Manager{exts: []*Extension{{
+			Installed: Installed{Manifest: Manifest{ID: "mr-down", Contributes: Contributes{MRBackend: true}}},
+			client:    &http.Client{},
+			done:      closed,
+		}}}
+		b := mgr.MRBackend()
+		if b.Enabled() {
+			t.Fatal("Enabled() = true on stopped extension, want false")
+		}
+		if _, _, err := b.Get(ctx, ref); !errors.Is(err, review.ErrBackendUnavailable) {
+			t.Fatalf("Get on stopped extension = %v, want ErrBackendUnavailable", err)
+		}
+		if err := b.Publish(ctx, ref, "lgtm"); !errors.Is(err, review.ErrBackendUnavailable) {
+			t.Fatalf("Publish on stopped extension = %v, want ErrBackendUnavailable", err)
+		}
+	})
+
+	t.Run("no MR extension installed keeps ErrNoMR", func(t *testing.T) {
+		b := (&Manager{}).MRBackend()
+		if b.Enabled() {
+			t.Fatal("Enabled() = true with no extension")
+		}
+		if _, _, err := b.Get(ctx, ref); !errors.Is(err, review.ErrNoMR) {
+			t.Fatalf("Get with no extension = %v, want ErrNoMR", err)
+		}
+	})
+
+	t.Run("already-running MR extension does not block on unrelated booting extension", func(t *testing.T) {
+		neverReady := make(chan struct{})
+		b := newMockMRBackend(t, func([]byte) (int, string) {
+			return http.StatusOK, `{"ok":true,"enabled":true}`
+		})
+		b.m.exts = append([]*Extension{{Installed: Installed{Manifest: Manifest{ID: "unrelated-slow"}}}}, b.m.exts...)
+		b.m.readyCh = neverReady
+		if !b.Enabled() {
+			t.Fatal("already-running MR extension blocked behind unrelated slow extension")
+		}
+	})
+
+	t.Run("booting MR extension waits for WaitReady under StartAsync", func(t *testing.T) {
+		root := t.TempDir()
+		gate := filepath.Join(t.TempDir(), "mr.gate")
+		writeHelperExtension(t, root, "mr-async", []string{"ARGO_EXT_TEST_HEALTH_GATE_FILE=" + gate})
+		mpath := filepath.Join(root, "mr-async", ManifestFile)
+		var man Manifest
+		raw, err := os.ReadFile(mpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &man); err != nil {
+			t.Fatal(err)
+		}
+		man.Contributes.MRBackend = true
+		updated, _ := json.Marshal(man)
+		if err := os.WriteFile(mpath, updated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewFromDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		mgr.StartAsync(context.Background())
+
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			_ = os.WriteFile(gate, []byte("ok"), 0o600)
+		}()
+		b := mgr.MRBackend()
+		tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, info, err := b.Get(tctx, ref)
+		if err != nil || info.Title != "Example MR" {
+			t.Fatalf("booting Get = (%+v, %v), want Example MR", info, err)
+		}
+	})
 }

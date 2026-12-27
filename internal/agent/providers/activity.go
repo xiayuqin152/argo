@@ -393,10 +393,14 @@ func resolved(path string) string {
 // question) and optional options that are strings or {label} objects.
 func codexAsk(in object, at time.Time) *model.Ask {
 	return askOf(arr(in["questions"]), at, func(q object) model.AskItem {
-		item := model.AskItem{Text: firstNonEmpty(str(q["title"]), str(q["question"]), str(q["header"]))}
-		for _, o := range arr(q["options"]) {
+		item := model.AskItem{Text: model.Clip(model.Clean(firstNonEmpty(str(q["title"]), str(q["question"]), str(q["header"]))), maxAskText)}
+		opts := arr(q["options"])
+		if len(opts) > maxAskOptions {
+			opts = opts[:maxAskOptions]
+		}
+		for _, o := range opts {
 			if label := firstNonEmpty(str(o), str(obj(o)["label"])); label != "" {
-				item.Options = append(item.Options, model.OneLine(label))
+				item.Options = append(item.Options, model.Clip(model.OneLine(label), maxOptionLabel))
 				item.OptionNotes = append(item.OptionNotes, optionNote(o))
 			}
 		}
@@ -405,8 +409,57 @@ func codexAsk(in object, at time.Time) *model.Ask {
 	})
 }
 
+const (
+	// maxOptionPreview bounds one AskUserQuestion option preview in runes.
+	maxOptionPreview         = 4096
+	maxOptionPreviewRawBytes = maxOptionPreview * 16
+	maxAskPreviewRunes       = 32768
+	maxAskQuestions          = 16
+	maxAskOptions            = 32
+	maxAskText               = 65536
+	maxOptionLabel           = 200
+)
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && cut > maxBytes-4 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
+}
+
 // optionNote is the description a dialog shows under one option (FT76-02).
-func optionNote(o any) string { return model.Clip(model.OneLine(str(obj(o)["description"])), 200) }
+func optionNote(o any) string {
+	return model.Clip(model.OneLine(truncateUTF8Bytes(str(obj(o)["description"]), 4096)), 200)
+}
+
+// optionPreview is the multi-line preview a dialog shows for one option,
+// preserving \n and \t while stripping other control characters.
+func optionPreview(o any, budget *int) string {
+	if budget != nil && *budget <= 0 {
+		return ""
+	}
+	raw := truncateUTF8Bytes(str(obj(o)["preview"]), maxOptionPreviewRawBytes)
+	if raw == "" {
+		return ""
+	}
+	clean := model.Clean(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if strings.TrimSpace(clean) == "" {
+		return ""
+	}
+	limit := maxOptionPreview
+	if budget != nil && *budget < limit {
+		limit = *budget
+	}
+	clipped := model.Clip(clean, limit)
+	if budget != nil {
+		*budget -= len([]rune(clipped))
+	}
+	return clipped
+}
 
 // notesOrNil keeps option notes only when at least one option has one.
 func notesOrNil(notes []string) []string {
@@ -419,13 +472,19 @@ func notesOrNil(notes []string) []string {
 }
 
 func claudeAsk(in object, at time.Time) *model.Ask {
+	previewBudget := maxAskPreviewRunes
 	return askOf(arr(in["questions"]), at, func(q object) model.AskItem {
 		multi, _ := q["multiSelect"].(bool)
-		item := model.AskItem{Text: firstNonEmpty(str(q["question"]), str(q["header"])), Multi: multi}
-		for _, o := range arr(q["options"]) {
+		item := model.AskItem{Text: model.Clip(model.Clean(firstNonEmpty(str(q["question"]), str(q["header"]))), maxAskText), Multi: multi}
+		opts := arr(q["options"])
+		if len(opts) > maxAskOptions {
+			opts = opts[:maxAskOptions]
+		}
+		for _, o := range opts {
 			if label := firstNonEmpty(str(obj(o)["label"]), str(o)); label != "" {
-				item.Options = append(item.Options, model.OneLine(label))
+				item.Options = append(item.Options, model.Clip(model.OneLine(label), maxOptionLabel))
 				item.OptionNotes = append(item.OptionNotes, optionNote(o))
+				item.OptionPreviews = append(item.OptionPreviews, optionPreview(o, &previewBudget))
 			}
 			// Claude's own test: !multiSelect && options.some(o => o.preview !== undefined).
 			if _, ok := obj(o)["preview"]; ok && !multi {
@@ -433,6 +492,7 @@ func claudeAsk(in object, at time.Time) *model.Ask {
 			}
 		}
 		item.OptionNotes = notesOrNil(item.OptionNotes)
+		item.OptionPreviews = notesOrNil(item.OptionPreviews)
 		return item
 	})
 }
@@ -444,15 +504,19 @@ func askOf(questions []any, at time.Time, item func(object) model.AskItem) *mode
 	if len(questions) == 0 {
 		return nil
 	}
+	totalQuestions := len(questions)
+	if len(questions) > maxAskQuestions {
+		questions = questions[:maxAskQuestions]
+	}
 	items := make([]model.AskItem, len(questions))
 	for i, q := range questions {
 		items[i] = item(obj(q))
 	}
 	first := items[0]
 	ask := &model.Ask{Kind: "question", Text: first.Text, Options: first.Options, OptionNotes: first.OptionNotes,
-		Multi: first.Multi, Preview: first.Preview, Questions: len(questions), At: at}
-	if len(questions) > 1 {
-		ask.Text += fmt.Sprintf("（另有 %d 个问题）", len(questions)-1)
+		OptionPreviews: first.OptionPreviews, Multi: first.Multi, Preview: first.Preview, Questions: totalQuestions, At: at}
+	if totalQuestions > 1 {
+		ask.Text += fmt.Sprintf("（另有 %d 个问题）", totalQuestions-1)
 		ask.Items = items
 	}
 	if strings.TrimSpace(ask.Text) == "" {

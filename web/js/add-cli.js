@@ -4,13 +4,13 @@
 // profile through POST /api/agents/profiles and remembers the new catalog, so
 // the next ＋ menu already lists the CLI.
 import { h } from './util.js';
-import { api } from './api.js';
+import { activeHostID } from './host-client.js';
 import { modal, toast, toastError } from './ui.js';
-import { rememberProfiles } from './profiles-cache.js';
+import { editProfile } from './profiles-cache.js';
 
 // addCliDialog resolves to the new profile list, or null when cancelled or
 // refused (the failure is a toast).
-export async function addCliDialog() {
+export async function addCliDialog(hostID = activeHostID()) {
   const command = h('input.text', { placeholder: '命令，例如 opencode', 'aria-label': '命令' });
   const name = h('input.text', { placeholder: '显示名，例如 My Agent', 'aria-label': '显示名' });
   const engine = h('select', { 'aria-label': '引擎' },
@@ -30,11 +30,11 @@ export async function addCliDialog() {
   });
   if (!v) return null;
   try {
-    const list = await api.editProfile({ action: 'add', ...v });
-    rememberProfiles(list);
+    const list = await editProfile(hostID, { action: 'add', ...v });
+    if (hostID !== activeHostID()) return null;
     const added = list.find((p) => p.name === v.name);
     // Detection did not know this command; say whether the dev machine has it.
-    if (added && added.available === false) toast(`已添加 ${v.name}，但远程的 PATH 里找不到 ${v.command}`, 'warn');
+    if (added && added.available === false) toast(`已添加 ${v.name}，但这台主机的 PATH 里找不到 ${v.command}`, 'warn');
     else toast(`已添加 Agent CLI ${v.name}`);
     return list;
   } catch (e) {

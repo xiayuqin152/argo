@@ -2,8 +2,8 @@
 // It lists the conflict files and the three ways on: 让 Agent 解决, 在终端里
 // 继续 (typed, not run), 中止 (after a confirm, POST /api/git/abort). Reads
 // app.git when opened, so a badge never acts on the state it was drawn with.
-import { app } from './state.js';
-import { api } from './api.js';
+import { app, focusRef, stillFocused } from './state.js';
+import { apiFor } from './api.js';
 import { h, bus, cliLabel } from './util.js';
 import { contextMenu, toast, modal, toastError } from './ui.js';
 import { opsOf, opText, continueCommand, abortConfirm, backupText, agentText, agentsInRoot } from './git-op-model.js';
@@ -24,28 +24,50 @@ const nameOf = (a) => a.title || cliLabel(a.profile) || 'Agent';
 // targetKey) leads.
 const repoAgents = (root, first) => agentsInRoot(deliverableAgents(app.terms, app.agents.values(), app.wsId), rootKey(root), (a) => contextOf(app.ws, effectiveCwd(a) || ''), first);
 
+function scopedModal(focus, opts) {
+  let dlgCtl = null;
+  const check = () => { if (!stillFocused(focus)) dlgCtl?.close?.(null); };
+  const offHost = bus.on('host', check);
+  const offWs = bus.on('workspace', check);
+  return modal({
+    ...opts,
+    init: (ctl) => {
+      dlgCtl = ctl;
+      opts.init?.(ctl);
+    },
+    onDispose: (v) => {
+      offHost();
+      offWs();
+      opts.onDispose?.(v);
+    },
+  });
+}
+
 async function tellAgent(a, root) {
+  const focus = focusRef(), hostApi = apiFor(focus.hostID);
   const op = app.git.get(root)?.op;
   if (!op) { toast('这个仓库已经不在 rebase / 合并中', 'warn'); return; }
   // A hand-started CLI has no run and no queue: deliver()'s terminal branch.
   if (!a.run) {
-    const r = await deliver({ terminal: a.terminal, text: agentText(op, root), submit: true, source: 'git-op', focus: false });
-    if (r.ok) toast(`已发给 Agent「${nameOf(a)}」`);
+    const r = await deliver({ terminal: a.terminal, hostID: focus.hostID, valid: () => stillFocused(focus), text: agentText(op, root), submit: true, source: 'git-op', focus: false });
+    if (r.ok && stillFocused(focus)) toast(`已发给 Agent「${nameOf(a)}」`);
     return;
   }
   try {
-    const out = await api.enqueue(a.run, { text: agentText(op, root), submit: true, source: 'git-op', when: 'auto' });
-    toast(out.delivered ? `已发给 Agent「${nameOf(a)}」` : queuedMessage(out, nameOf(a)));
-  } catch (e) { toastError('发给 Agent 失败：', e); }
+    const out = await hostApi.enqueue(a.run, { text: agentText(op, root), submit: true, source: 'git-op', when: 'auto' });
+    if (stillFocused(focus)) toast(out.delivered ? `已发给 Agent「${nameOf(a)}」` : queuedMessage(out, nameOf(a)));
+  } catch (e) { if (stillFocused(focus)) toastError('发给 Agent 失败：', e); }
 }
 
 async function continueInTerminal(root) {
+  const focus = focusRef();
   const op = app.git.get(root)?.op;
   if (!op) return;
   const info = await newTerminal(root);
-  if (!info) return;
+  if (!info || !stillFocused(focus)) return;
   await afterPrompt(info.id);
-  await writeTo(info.id, continueCommand(op.kind));
+  if (!stillFocused(focus)) return;
+  await writeTo(info.id, continueCommand(op.kind), focus.hostID, () => stillFocused(focus));
 }
 
 const changed = (e, code) => e.status === 409 && e.body?.code === code;
@@ -55,48 +77,57 @@ const fileList = (paths) => h('ul.git-op-files', paths.map((p) => h('li', h('cod
 // so, back the user's own changes up and abort; then offer them back
 // (BG35-01). A plan that changed under the dialog asks again.
 async function abort(root) {
+  const focus = focusRef(), hostApi = apiFor(focus.hostID);
   const ws = app.ws, op = app.git.get(root)?.op;
   if (!ws || !op) return;
   let plan;
-  try { plan = await api.abortPlan(ws.id, root, op.kind); }
+  try { plan = await hostApi.abortPlan(ws.id, root, op.kind); }
   catch (e) {
+    if (!stillFocused(focus)) return;
     toast(changed(e, 'operation_changed') ? '仓库状态已变化，没有执行中止' : '读取中止计划失败：' + e.message, 'warn');
     bus.emit('git-refresh', [root]);
     return;
   }
+  if (!stillFocused(focus)) return;
   const c = abortConfirm(op, root, plan);
-  const go = await modal({ title: c.title, center: true,
+  const go = await scopedModal(focus, { title: c.title, center: true,
     body: h('div.git-op-abort', h('p', c.body), c.backup ? h('p', c.backup) : null, c.backup ? fileList(plan.backup) : null),
     buttons: [{ label: '取消', value: false }, { label: c.ok, value: true, danger: true }] });
-  if (go !== true) return;
+  if (go !== true || !stillFocused(focus)) return;
   try {
-    const res = await api.abortGit(ws.id, root, op.kind, plan.backup);
+    const res = await hostApi.abortGit(ws.id, root, op.kind, plan.backup);
+    if (!stillFocused(focus)) return;
     bus.emit('git-refresh', [root]);
-    if (res.backup) await offerRestore(ws, root, op, res.backup, `已${c.ok}`);
+    if (res.backup) await offerRestore(focus, hostApi, ws, root, op, res.backup, `已${c.ok}`);
     else toast(`已${c.ok}`);
     return;
   } catch (e) {
+    if (!stillFocused(focus)) return;
     bus.emit('git-refresh', [root]);
     if (changed(e, 'plan_changed')) { toast('要备份的改动已变化，请重新确认', 'warn'); return abort(root); }
-    // The work tree moved on while the dialog was open (finished, aborted in
-    // a terminal, another operation): nothing ran.
     toast(changed(e, 'operation_changed') ? '仓库状态已变化，没有执行中止' : e.message, 'warn');
   }
 }
 
-async function offerRestore(ws, root, op, backup, title) {
+async function offerRestore(focus, hostApi, ws, root, op, backup, title) {
   const t = backupText(op, backup);
-  await modal({ title, center: true,
+  await scopedModal(focus, { title, center: true,
     body: h('div.git-op-abort', h('p', t.body), fileList(backup.paths), h('p.hint', t.later)),
     buttons: [{ label: '关闭', value: null }, { label: '恢复这些改动', primary: true, onClick: async (ctl) => {
+      if (!stillFocused(focus)) { ctl.close(null); return false; }
       try {
-        const out = await api.restoreAbortBackup(ws.id, root, backup.ref);
+        const out = await hostApi.restoreAbortBackup(ws.id, root, backup.ref);
         ctl.close(null);
-        toast(`已恢复 ${out.restored.length} 个文件（未暂存）`);
+        if (stillFocused(focus)) {
+          toast(`已恢复 ${out.restored.length} 个文件（未暂存）`);
+          bus.emit('git-refresh', [root]);
+        }
       } catch (e) {
-        toast(changed(e, 'restore_conflict') ? `这些文件在中止之后又有改动，没有恢复：${e.body.paths.join('、')}` : '恢复失败：' + e.message, 'warn');
+        if (stillFocused(focus)) {
+          toast(changed(e, 'restore_conflict') ? `这些文件在中止之后又有改动，没有恢复：${e.body.paths.join('、')}` : '恢复失败：' + e.message, 'warn');
+          bus.emit('git-refresh', [root]);
+        }
       }
-      bus.emit('git-refresh', [root]);
       return false;
     } }] });
 }

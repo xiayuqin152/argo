@@ -385,6 +385,8 @@ func TestManualTailsSnapshotMutationIsolation(t *testing.T) {
 			object{"type": "tool_result", "tool_use_id": "t1", "content": "Task #1 created"},
 			object{"type": "tool_result", "tool_use_id": "t2", "content": "Task #2 created"},
 			object{"type": "tool_result", "tool_use_id": "tu2", "content": "Updated task #2"},
+		}}, nil),
+		claudeRec("user", ts(2), object{"role": "user", "content": []any{
 			object{"type": "tool_result", "tool_use_id": "wf1", "content": "launched"},
 		}}, object{"toolUseResult": object{"taskId": "tw1", "runId": runID}}),
 		claudeAssistant(ts(3), "end_turn", object{"type": "text", "text": "dispatched"}),

@@ -1,5 +1,17 @@
 // Native tool arguments are data, never evaluated (including Codex code mode).
 import { chatDiffCounts } from './agent-chat-model.js';
+import { annotateTurnChanges, toolEdits } from './agent-chat-changes.js';
+import { plainMarkdownExcerpt } from './markdown-model.js';
+
+export function thinkingSummaryText(raw, max = 64) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const firstBlock = s.split(/\r?\n\s*\r?\n/)[0] || s;
+  const excerpt = typeof plainMarkdownExcerpt === 'function'
+    ? plainMarkdownExcerpt(firstBlock, max)
+    : firstBlock.replace(/^\s*(?:#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return excerpt || '';
+}
 const compact = (v, n = 100) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
@@ -12,16 +24,277 @@ export function toolArgs(text) {
 }
 const commandTools = ['bash', 'exec_command', 'commandexecution', 'shell', 'shell_command', '命令'];
 const isCommand = (key, args) => commandTools.includes(key) || key === 'exec' && !!(args.cmd || args.command);
+export function isUserNoticeToolName(name) {
+  return name === 'send_message_to_user_async' || name === 'functions.send_message_to_user_async';
+}
+const isUserNoticeTool = (name, args) => isUserNoticeToolName(name)
+  && typeof args.message === 'string' && !!args.message.trim();
+
+export function extractTruncatedNoticeMessage(text) {
+  if (typeof text !== 'string') return '';
+  let i = 0;
+  const n = text.length;
+  const end = n > 0 && text[n - 1] === '…' ? n - 1 : n;
+  const atTruncEnd = () => i >= end;
+  const skipWS = () => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) i++;
+  };
+  const isHex = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+  const hex4 = (pos) => {
+    if (pos + 4 > n) return -1;
+    let v = 0;
+    for (let k = 0; k < 4; k++) {
+      const c = text.charCodeAt(pos + k);
+      if (c >= 48 && c <= 57) v = (v << 4) | (c - 48);
+      else if (c >= 65 && c <= 70) v = (v << 4) | (c - 55);
+      else if (c >= 97 && c <= 102) v = (v << 4) | (c - 87);
+      else return -1;
+    }
+    return v;
+  };
+  const isTruncHexPrefix = (pos) => {
+    if (pos > end || end - pos >= 4) return false;
+    for (let k = pos; k < end; k++) {
+      if (!isHex(text.charCodeAt(k))) return false;
+    }
+    return true;
+  };
+  const isTruncLowSurrogateEscape = (pos) => {
+    if (pos > end || end - pos >= 6) return false;
+    return /^(?:\\(?:u(?:[dD](?:[c-fC-F][0-9a-fA-F]?)?)?)?)?$/.test(text.slice(pos, end));
+  };
+  const parseString = (allowTruncated) => {
+    if (i >= n || text[i] !== '"') return { ok: false, closed: false, value: '' };
+    i++;
+    let out = '';
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '"') {
+        i++;
+        return { ok: true, closed: true, value: out };
+      }
+      if (ch === '\\') {
+        if (i + 1 >= n) return allowTruncated ? { ok: true, closed: false, value: out } : { ok: false, closed: false, value: '' };
+        const esc = text[i + 1];
+        switch (esc) {
+          case '"': out += '"'; i += 2; break;
+          case '\\': out += '\\'; i += 2; break;
+          case '/': out += '/'; i += 2; break;
+          case 'b': out += '\b'; i += 2; break;
+          case 'f': out += '\f'; i += 2; break;
+          case 'n': out += '\n'; i += 2; break;
+          case 'r': out += '\r'; i += 2; break;
+          case 't': out += '\t'; i += 2; break;
+          case 'u': {
+            const code = hex4(i + 2);
+            if (code < 0) {
+              return allowTruncated && isTruncHexPrefix(i + 2)
+                ? { ok: true, closed: false, value: out }
+                : { ok: false, closed: false, value: '' };
+            }
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              if (i + 12 <= n && text[i + 6] === '\\' && text[i + 7] === 'u') {
+                const low = hex4(i + 8);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                  out += String.fromCharCode(code, low);
+                  i += 12;
+                  break;
+                }
+              }
+              return allowTruncated && isTruncLowSurrogateEscape(i + 6)
+                ? { ok: true, closed: false, value: out }
+                : { ok: false, closed: false, value: '' };
+            }
+            if (code >= 0xDC00 && code <= 0xDFFF) {
+              return { ok: false, closed: false, value: '' };
+            }
+            out += String.fromCharCode(code);
+            i += 6;
+            break;
+          }
+          default:
+            return allowTruncated && esc === '…' && i + 2 === n
+              ? { ok: true, closed: false, value: out }
+              : { ok: false, closed: false, value: '' };
+        }
+        continue;
+      }
+      const code = text.charCodeAt(i);
+      if (code < 0x20) {
+        return { ok: false, closed: false, value: '' };
+      }
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        if (i + 1 < n) {
+          const low = text.charCodeAt(i + 1);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            out += text.slice(i, i + 2);
+            i += 2;
+            continue;
+          }
+        }
+        return allowTruncated && i + 1 === end
+          ? { ok: true, closed: false, value: out }
+          : { ok: false, closed: false, value: '' };
+      }
+      if (code >= 0xDC00 && code <= 0xDFFF) {
+        return { ok: false, closed: false, value: '' };
+      }
+      out += ch;
+      i++;
+    }
+    return allowTruncated ? { ok: true, closed: false, value: out } : { ok: false, closed: false, value: '' };
+  };
+  const numRe = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const truncNumRe = /^-?(?:0|[1-9]\d*)(?:\.$|(?:\.\d+)?[eE][+-]?$)/;
+  const matchLiteral = (lit, allowTruncated) => {
+    if (text.startsWith(lit, i)) {
+      i += lit.length;
+      return 'ok';
+    }
+    if (allowTruncated && i < end && end - i < lit.length && lit.startsWith(text.slice(i, end))) {
+      i = n;
+      return 'truncated';
+    }
+    return null;
+  };
+  const skipValue = (depth, allowTruncated) => {
+    if (depth > 32) return 'error';
+    skipWS();
+    if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+    const ch = text[i];
+    if (ch === '"') {
+      const str = parseString(allowTruncated);
+      if (!str.ok) return 'error';
+      return str.closed ? 'ok' : 'truncated';
+    }
+    if (ch === '{') {
+      i++;
+      let first = true;
+      while (i < n) {
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] === '}') { i++; return 'ok'; }
+        if (!first) {
+          if (text[i] !== ',') return 'error';
+          i++;
+          skipWS();
+          if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        }
+        first = false;
+        const k = parseString(allowTruncated);
+        if (!k.ok) return 'error';
+        if (!k.closed) return 'truncated';
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] !== ':') return 'error';
+        i++;
+        const st = skipValue(depth + 1, allowTruncated);
+        if (st !== 'ok') return st;
+      }
+      return allowTruncated ? 'truncated' : 'error';
+    }
+    if (ch === '[') {
+      i++;
+      let first = true;
+      while (i < n) {
+        skipWS();
+        if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        if (text[i] === ']') { i++; return 'ok'; }
+        if (!first) {
+          if (text[i] !== ',') return 'error';
+          i++;
+          skipWS();
+          if (atTruncEnd()) return allowTruncated ? 'truncated' : 'error';
+        }
+        first = false;
+        const st = skipValue(depth + 1, allowTruncated);
+        if (st !== 'ok') return st;
+      }
+      return allowTruncated ? 'truncated' : 'error';
+    }
+    const lit = matchLiteral('true', allowTruncated) || matchLiteral('false', allowTruncated) || matchLiteral('null', allowTruncated);
+    if (lit) return lit;
+    numRe.lastIndex = i;
+    const num = numRe.exec(text);
+    if (num) {
+      const next = i + num[0].length;
+      if (allowTruncated && next < end && (text[next] === '.' || text[next] === 'e' || text[next] === 'E')) {
+        if (truncNumRe.test(text.slice(i, end))) {
+          i = n;
+          return 'truncated';
+        }
+      }
+      i = next;
+      return 'ok';
+    }
+    if (allowTruncated && i + 1 === end && text[i] === '-') {
+      i = n;
+      return 'truncated';
+    }
+    return 'error';
+  };
+
+  skipWS();
+  if (i >= n || text[i] !== '{') return '';
+  i++;
+  let found = false;
+  let message = '';
+  let first = true;
+  while (i < n) {
+    skipWS();
+    if (atTruncEnd()) break;
+    if (text[i] === '}') {
+      i++;
+      skipWS();
+      if (!atTruncEnd()) return '';
+      break;
+    }
+    if (!first) {
+      if (text[i] !== ',') return '';
+      i++;
+      skipWS();
+      if (atTruncEnd()) break;
+    }
+    first = false;
+    if (text[i] !== '"') return '';
+    const key = parseString(found);
+    if (!key.ok) return '';
+    if (!key.closed) break;
+    skipWS();
+    if (atTruncEnd()) break;
+    if (text[i] !== ':') return '';
+    i++;
+    skipWS();
+    if (atTruncEnd()) break;
+    if (key.value === 'message') {
+      if (text[i] !== '"') return '';
+      const val = parseString(true);
+      if (!val.ok) return '';
+      if (!val.closed) {
+        if (!val.value.trim()) return '';
+        return val.value.endsWith('…') ? val.value : `${val.value}…`;
+      }
+      found = true;
+      message = val.value;
+    } else {
+      const st = skipValue(0, found);
+      if (st === 'error') return '';
+      if (st === 'truncated') break;
+    }
+  }
+  return found && message.trim() ? message : '';
+}
 function outputOf(it, result, key, args) {
-  const raw = result?.output ?? result?.text ?? it.output ?? '';
+  const userNotice = isUserNoticeTool(it.name, args);
+  const raw = userNotice && result && !result.output && result.text ? result.text : result?.output ?? result?.text ?? it.output ?? '';
   const textResult = result && result.output === undefined;
   // Claude Bash returns plain stdout; its native is_error is already Failed.
   const command = key !== 'bash' && (isCommand(key, args) || key === 'write_stdin');
   const mcp = /^(?:functions\.)?mcp(?:__|\.)/.test(it.name || '');
   // The provider has normalized native objects into Output/Failed/Exit.
-  // Only serialized Codex command/MCP results still need envelope parsing;
-  // normalized Output and CommandExecution stdout are always plain data.
-  const parsed = textResult && (command || mcp) ? toolArgs(raw) : {};
+  // Only serialized Codex command/MCP results and the exact user-notice tool
+  // need envelope parsing; normalized Output and command stdout stay plain data.
+  const parsed = userNotice || textResult && (command || mcp) ? toolArgs(raw) : {};
   let output = typeof parsed.output === 'string' ? parsed.output : Array.isArray(parsed.content)
     ? parsed.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : raw;
   const error = parsed.error;
@@ -44,7 +317,9 @@ function outputOf(it, result, key, args) {
     // A code-mode script's own outcome is separate from any command it prints.
     scriptFailed = key === 'exec' && !command && /^Script failed(?:\r?\n|$)/.test(raw);
   }
-  return { output, exit, failed: !!(it.failed || result?.failed || parsed.isError === true || hasError || scriptFailed || exit !== null && exit !== 0) };
+  // Older hosts returned the literal first line of an apply_patch receipt.
+  const rejected = key === 'apply_patch' && /^(?:patch rejected by user(?:\r?\n|$)|apply_patch (?:verification failed|rejected):)/.test(raw);
+  return { output, exit, failed: !!(it.failed || result?.failed || rejected || parsed.isError === true || hasError || userNotice && parsed.accepted === false || scriptFailed || exit !== null && exit !== 0) };
 }
 // A deliberately small shell subset: classify only a single known read-only
 // executable with literal arguments. Operators/expansions keep the command
@@ -84,22 +359,76 @@ function searchCount(info, args) {
   if (count) info.label += `（${count[1]} ${/files/i.test(count[0]) ? '个文件' : '处'}）`;
   else if ((args.output_mode === 'content' || args.output_mode === 'files_with_matches') && info.output.trim()) info.label += `（${info.output.trim().split('\n').length} 项）`;
 }
+const scalarText = (value) => typeof value === 'string' ? value.trim() : '';
+
+// A launch receipt is not the worker's reply. Only join a live member by its
+// native identifier, never by a display name or a nearby timestamp.
+function nativeDispatch(info, args, result, key) {
+  const claude = key === 'agent' || key === 'task';
+  const follow = key === 'followup_task';
+  if (!claude && !follow && key !== 'spawn_agent') return null;
+  const prompt = scalarText(claude ? args.prompt : args.message);
+  if (!prompt || !/^(?:(?:functions|collaboration)\.)?(?:agent|task|followup_task|spawn_agent)$/i.test(info.name)) return null;
+  const receipt = claude ? {} : toolArgs(info.output);
+  const id = claude ? result?.childID || info.childID
+    : scalarText(receipt.agent_id) || scalarText(receipt.id) || (follow && scalarText(args.target));
+  const title = scalarText(args.description) || scalarText(args.task_name) || scalarText(receipt.nickname)
+    || scalarText(args.subagent_type) || scalarText(args.agent_type) || compact(prompt, 72);
+  const status = result?.childStatus || info.childStatus;
+  const launched = !claude || status === 'active' || args.run_in_background === true && !status;
+  const failed = info.failed || status === 'error' || !!receipt.error;
+  const reply = failed ? scalarText(receipt.error?.message) || scalarText(receipt.error) || (claude ? info.output : '未能派发任务')
+    : launched ? '' : info.output.replace(/\n?agentId:\s*\S+\s+\(for resuming [^\n]+\)\s*$/i, '').trim();
+  return { id: failed ? '' : id || '', title, prompt, model: scalarText(args.model), reply,
+    tone: failed ? 'error' : !info.done ? 'starting' : status === 'stopped' ? 'stopped' : launched ? 'sent' : 'done' };
+}
+
+function taskDispatch(info) {
+  if (info.failed || !/^\s*argo(?:-cli)?\s+task\s+(?:start|send)(?=\s)/.test(info.command)) return null;
+  const receipt = /^(t\d{4}-\d{6}-[a-f0-9]{8})\r?\n(已在后台启动|已排队|已在 )([^\r\n]*)/.exec(info.output);
+  if (!receipt || !receipt[3].includes(`argo task wait ${receipt[1]}`)) return null;
+  return { id: `task:${receipt[1]}`, task: receipt[1], title: /「([^」]+)」/.exec(receipt[3])?.[1] || '后台任务', tone: 'sent' };
+}
+
 export function toolPresentation(it, result) {
-  const a = toolArgs(it.text), name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
-  const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.output !== undefined || it.exit !== undefined };
+  let a = toolArgs(it.text);
+  const name = (it.name || '').split('.').pop(), key = it.name === 'web.run' ? 'web' : name.toLowerCase();
+  const textTruncated = Array.isArray(it.truncatedFields)
+    ? it.truncatedFields.includes('text')
+    : it.truncated === true;
+  if (isUserNoticeToolName(it.name) && !isUserNoticeTool(it.name, a) && textTruncated) {
+    const message = extractTruncatedNoticeMessage(it.text);
+    if (message.trim()) a = { message };
+  }
+  const info = { ...it, ...outputOf(it, result, key, a), kind: 'other', label: name || '工具', detail: '', paths: [], readonly: false, done: !!result || it.completed === true || it.output !== undefined || it.exit !== undefined };
+  const dispatch = nativeDispatch(info, a, result, key);
+  if (dispatch) info.delegate = dispatch;
   const resultImages = tagItemImages(result?.images, result?.id, result?.offset);
   if (resultImages) info.images = resultImages;
   const invalid = () => ({ ...info, kind: 'other', label: `${name} · 参数格式无法识别`, readonly: false });
-  const path = a.file_path || a.path || a.image_path || a.file || '';
+  if (isUserNoticeTool(it.name, a)) {
+    info.kind = 'user-notice';
+    info.label = '发送消息';
+    info.message = a.message;
+    return info;
+  }
+  // FileChange carries a dictionary keyed by path (a file may be named "path").
+  const nativeFiles = key === '文件改动';
+  const path = nativeFiles ? '' : a.file_path || a.path || a.image_path || a.file || '';
   if (typeof path !== 'string') return invalid();
-  let patch = a.patch || a.input || it.diff || '';
+  let patch = nativeFiles ? it.diff || '' : a.patch || a.input || it.diff || '';
   if (typeof patch !== 'string') return invalid();
   if (key === 'apply_patch' && !patch) patch = it.text;
   if (['edit', 'write', 'multiedit', 'apply_patch', '文件改动'].includes(key)) {
     info.kind = 'edit';
     info.paths = path ? [path] : [...String(patch).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ b\/)(.+)$/gm)].map((m) => m[1]);
     info.paths = [...new Set(info.paths)];
+    const resultPatch = !info.failed && ['edit', 'multiedit', 'write'].includes(key)
+      && typeof result?.diff === 'string' && result.diff;
+    if (resultPatch) patch = resultPatch;
     info.diff = patch;
+    info.editFiles = toolEdits(info, key, a, resolveToolFile, resultPatch ? result : null);
+    if (info.editFiles.length && nativeFiles) info.paths = info.editFiles.map(file => file.path);
     const counts = chatDiffCounts(patch);
     info.added = counts.added;
     info.removed = counts.removed;
@@ -113,6 +442,8 @@ export function toolPresentation(it, result) {
     if (typeof info.command !== 'string') return invalid();
     info.label = `运行 ${compact(info.command, 180)}`;
     info.detail = info.command;
+    const task = taskDispatch(info);
+    if (task) info.delegate = task;
     const read = readonlyCommand(info.command);
     if (read) { Object.assign(info, read); searchCount(info, a); }
   } else if (key === 'exec') {
@@ -131,8 +462,15 @@ export function toolPresentation(it, result) {
     info.detail = [path, pattern, a.offset ? `从第 ${a.offset} 行` : '', a.limit ? `最多 ${a.limit} 行` : ''].filter(Boolean).join(' · ');
   } else if (['askuserquestion', 'request_user_input', 'request_user_input_async'].includes(key)) {
     if (!Array.isArray(a.questions) || a.questions.some((q) => !q || typeof q !== 'object' || typeof (q.question || q.title) !== 'string'
-      || q.options && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string' && (!o || typeof o.label !== 'string'))))) return invalid();
+      || q.options && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string' && (!o || typeof o.label !== 'string'
+        || (o.description != null && typeof o.description !== 'string')
+        || (o.preview != null && typeof o.preview !== 'string')))))) return invalid();
     info.kind = 'question'; info.label = '询问你'; info.questions = a.questions;
+  } else if (key === 'exitplanmode' && typeof a.plan === 'string' && a.plan.trim()) {
+    info.kind = 'plan-doc';
+    info.label = '提交计划';
+    info.planText = a.plan;
+    info.planFilePath = typeof a.planFilePath === 'string' ? a.planFilePath : '';
   } else if (['todowrite', 'update_plan'].includes(key)) {
     info.kind = 'plan'; info.label = '更新计划'; info.steps = a.todos || a.plan || []; info.detail = a.explanation || '';
     if (!Array.isArray(info.steps) || info.steps.some((s) => !s || typeof s !== 'object' || typeof (s.step || s.content) !== 'string') || typeof info.detail !== 'string') return invalid();
@@ -220,41 +558,116 @@ export function cleanCompactSummary(text) {
   return kept.join('\n').trim();
 }
 
-function nextNonResult(rows, from) {
+const isBareCompactEvent = (row) => row?.type === 'event' && row.name === 'compact'
+  && !row.failed && String(row.text || '').trim() === '已压缩上下文';
+function compactEventsClose(a, b) {
+  const ta = a?.at ? Date.parse(a.at) : NaN;
+  const tb = b?.at ? Date.parse(b.at) : NaN;
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return true;
+  return Math.abs(tb - ta) <= 5000;
+}
+
+function nextNonResult(rows, from, skipped) {
   let j = from;
-  while (j < rows.length && rows[j].type === 'result') j++;
+  while (j < rows.length && (rows[j].type === 'result' || skipped?.has(rows[j]))) j++;
   return j < rows.length ? j : -1;
+}
+
+const codexFunctionCalls = new Set(['exec_command', 'shell', 'functions.exec_command', 'functions.shell']);
+function codexCommandKey(it) {
+  const args = toolArgs(it.text);
+  let command = args.cmd || args.command;
+  if (Array.isArray(command)) {
+    if (command.some((part) => typeof part !== 'string')) return '';
+    if (command.length === 3 && (command[1] === '-lc' || command[1] === '-c')) command = command[2];
+    else command = command.join(' ');
+  }
+  return typeof command === 'string' ? command.trim() : '';
+}
+
+// A rollout writes one ordinary shell invocation as both function_call and
+// CommandExecution. Pair only their distinct native shapes with one call ID and
+// the same command; code-mode exec-* records and ambiguous repeats stay intact.
+function pairCodexCommands(rows, previous) {
+  const candidates = new Map(), paired = new Map(), completed = new Set();
+  for (const it of rows) {
+    if (it.type !== 'tool' || !it.id || !it.call) continue;
+    const functionCall = codexFunctionCalls.has(it.name) && it.id !== it.call && it.output === undefined && it.exit === undefined;
+    const execution = it.name === 'exec_command' && it.id === it.call
+      && (it.completed === true || it.output !== undefined || it.exit !== undefined || it.failed !== undefined);
+    if (!functionCall && !execution) continue;
+    let entry = candidates.get(it.call);
+    if (!entry) { entry = {}; candidates.set(it.call, entry); }
+    const key = functionCall ? 'call' : 'execution';
+    if (entry[key]) entry.ambiguous = true;
+    else entry[key] = it;
+  }
+  for (const entry of candidates.values()) {
+    if (entry.ambiguous || !entry.call || !entry.execution) continue;
+    if (previous?.tools?.get(entry.call)?.execution === entry.execution) {
+      paired.set(entry.call, entry.execution);
+      completed.add(entry.execution);
+      continue;
+    }
+    const command = codexCommandKey(entry.call);
+    if (!command || command !== codexCommandKey(entry.execution)) continue;
+    paired.set(entry.call, entry.execution);
+    completed.add(entry.execution);
+  }
+  return { paired, completed };
 }
 
 // Pair before grouping: a native result may arrive in a later poll, or after
 // another call. It must update its own row instead of becoming assistant prose.
-export function projectChat(rows, previous) {
-  const results = new Map(), calls = new Set();
+export function projectChat(rows, previous, edges) {
+  const results = new Map(), calls = new Set(), commandPairs = pairCodexCommands(rows, previous);
   for (const it of rows) {
     if (it.type === 'result' && it.call) results.set(it.call, it);
     if (it.type === 'tool' && it.call) calls.add(it.call);
   }
   // Keep only this window's native identities. A replacement with the same
   // ID still needs a fresh view, including when only its result changed.
-  const tools = new Map(), reads = new Map(), users = new Map(), userBlocks = new Map();
+  const tools = new Map(), reads = new Map(), readsByMember = new Map(), users = new Map(), userBlocks = new Map();
   const events = new Map(), eventBlocks = new Map();
   for (const group of previous?.groups || []) for (const child of group.children || []) {
-    if (child.kind === 'reads') reads.set(child.children[0], child);
+    if (child.kind === 'reads') {
+      reads.set(child.children[0], child);
+      for (const sub of child.children || []) {
+        if (sub?.id && !readsByMember.has(sub.id)) readsByMember.set(sub.id, child.id);
+      }
+    }
   }
-  const groups = []; let group;
+  const groups = []; let group, lastReply, dispatches;
+  // A compact or command event splits assistant blocks, not the user's
+  // request. Attach all dispatches to the last answer before the next prompt.
+  function finishReply() {
+    if (dispatches) {
+      if (lastReply) lastReply.children.push(...dispatches);
+      else groups.push({ id: `turn:${dispatches[0].id}`, kind: 'assistant', children: dispatches });
+    }
+    lastReply = dispatches = null;
+  }
   for (let i = 0; i < rows.length; i++) {
     const it = rows[i];
-    if (it.type === 'result') continue;
+    if (it.type === 'result' || commandPairs.completed.has(it)) continue;
     if (it.type === 'event') {
       const run = [it];
       let compactBlock = it.name === 'compact' ? it : null;
       let compactOut = null;
       if (it.name === 'compact') {
-        const j = nextNonResult(rows, i + 1);
+        if (isBareCompactEvent(it)) {
+          let next = nextNonResult(rows, i + 1, commandPairs.completed);
+          while (next >= 0 && isBareCompactEvent(rows[next]) && compactEventsClose(it, rows[next])) {
+            run.push(rows[next]);
+            i = next;
+            next = nextNonResult(rows, i + 1, commandPairs.completed);
+          }
+        }
+        const j = nextNonResult(rows, i + 1, commandPairs.completed);
         if (j >= 0 && rows[j].type === 'event') {
           if (rows[j].name === 'command' && !rows[j].failed && isCompactCommandText(rows[j].text)
             && !/^已自动压缩/.test(String(it.text || '').trim())) {
-            const k = nextNonResult(rows, j + 1);
+            const k = nextNonResult(rows, j + 1, commandPairs.completed);
             if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output') {
               if (!rows[k].failed) {
                 run.push(rows[j]);
@@ -276,19 +689,19 @@ export function projectChat(rows, previous) {
           }
         }
       } else if (it.name === 'command') {
-        const j = nextNonResult(rows, i + 1);
+        const j = nextNonResult(rows, i + 1, commandPairs.completed);
         if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'compact') {
           compactBlock = rows[j];
           run.push(rows[j]);
           i = j;
-          const k = nextNonResult(rows, j + 1);
+          const k = nextNonResult(rows, j + 1, commandPairs.completed);
           if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'command_output' && !rows[k].failed && isCompactOutputText(rows[k].text)) {
             run.push(rows[k]);
             compactOut = rows[k];
             i = k;
           }
         } else if (!it.failed && isCompactCommandText(it.text) && j >= 0 && rows[j].type === 'event' && rows[j].name === 'command_output' && !rows[j].failed && isCompactOutputText(rows[j].text)) {
-          const k = nextNonResult(rows, j + 1);
+          const k = nextNonResult(rows, j + 1, commandPairs.completed);
           if (k >= 0 && rows[k].type === 'event' && rows[k].name === 'compact') {
             compactBlock = rows[k];
             compactOut = rows[j];
@@ -325,7 +738,7 @@ export function projectChat(rows, previous) {
           ...(summary ? { summary } : {}),
           failed: !!anchor.failed,
           offset: anchor.offset,
-          at: compactOut?.at || anchor.at || run[0].at || '',
+          at: compactOut?.at || anchor.at || run.at(-1).at || run[0].at || '',
           mergedIds: run.map((b) => b.id),
         };
       } else if (run.length === 2) {
@@ -362,12 +775,13 @@ export function projectChat(rows, previous) {
       continue;
     }
     if (it.type === 'message' && it.role === 'user') {
+      finishReply();
       const run = [it];
       const numericOffset = typeof it.offset === 'number' && Number.isFinite(it.offset);
       if (numericOffset) {
         let j = i + 1;
         while (j < rows.length) {
-          if (rows[j].type === 'result') { j++; continue; }
+          if (rows[j].type === 'result' || commandPairs.completed.has(rows[j])) { j++; continue; }
           if (rows[j].type === 'message' && rows[j].role === 'user' && rows[j].offset === it.offset) {
             run.push(rows[j]);
             i = j;
@@ -424,12 +838,31 @@ export function projectChat(rows, previous) {
       group = null;
       continue;
     }
-    if (!group) { group = { id: `turn:${it.id}`, kind: 'assistant', children: [] }; groups.push(group); }
     let item = it;
     if (it.type === 'tool') {
-      const result = results.get(it.call), cached = previous?.tools?.get(it);
-      item = cached && cached.result === result ? cached.view : toolPresentation(it, result);
-      tools.set(it, { result, view: item });
+      const result = results.get(it.call), execution = commandPairs.paired.get(it), cached = previous?.tools?.get(it);
+      let source = it;
+      if (execution) {
+        source = { ...it };
+        for (const field of ['output', 'failed', 'exit', 'completed', 'images']) {
+          if (Object.hasOwn(execution, field)) source[field] = execution[field];
+        }
+        if (execution.truncatedFields?.includes('output')) {
+          source.truncated = true;
+          source.truncatedFields = [...new Set([...(it.truncatedFields || []), 'output'])];
+        }
+      }
+      item = cached && cached.result === result && cached.execution === execution ? cached.view : toolPresentation(source, result);
+      tools.set(it, { result, execution, view: item });
+    }
+    if (item.delegate) {
+      (dispatches ??= []).push(item);
+      continue;
+    }
+    if (!group) {
+      const first = !lastReply && dispatches ? dispatches[0] : it;
+      lastReply = group = { id: `turn:${first.id}`, kind: 'assistant', children: [] };
+      groups.push(group);
     }
     const last = group.children.at(-1);
     if (item.readonly && (last?.readonly || last?.kind === 'reads')) {
@@ -437,14 +870,62 @@ export function projectChat(rows, previous) {
       else group.children.splice(-1, 1, { id: `reads:${last.id}`, kind: 'reads', children: [last, item] });
     } else group.children.push(item);
   }
+  finishReply();
+  const claimedReads = new Set();
+  const resolvedReads = new Set();
   for (const group of groups) for (const [index, child] of (group.children || []).entries()) {
     if (child.kind !== 'reads') continue;
     const before = reads.get(child.children[0]);
-    if (before?.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) group.children[index] = before;
+    if (before && !claimedReads.has(before.id) && before.children.length === child.children.length && child.children.every((item, i) => item === before.children[i])) {
+      group.children[index] = before;
+      resolvedReads.add(before);
+      claimedReads.add(before.id);
+    }
   }
+  if (readsByMember.size || claimedReads.size) {
+    for (const group of groups) for (const child of group.children || []) {
+      if (child.kind !== 'reads' || resolvedReads.has(child)) continue;
+      if (!claimedReads.has(child.id) && (child.children || []).some((sub) => sub?.id && readsByMember.get(sub.id) === child.id)) {
+        resolvedReads.add(child);
+        claimedReads.add(child.id);
+      }
+    }
+    for (const group of groups) for (const child of group.children || []) {
+      if (child.kind !== 'reads' || resolvedReads.has(child)) continue;
+      let assigned = false;
+      for (const sub of child.children || []) {
+        const prevId = sub?.id ? readsByMember.get(sub.id) : '';
+        if (prevId && !claimedReads.has(prevId)) {
+          child.id = prevId;
+          assigned = true;
+          break;
+        }
+      }
+      if (!assigned && claimedReads.has(child.id)) {
+        let fallback = '';
+        for (const sub of child.children || []) {
+          const candidate = sub?.id ? `reads:${sub.id}` : '';
+          if (candidate && !claimedReads.has(candidate)) {
+            fallback = candidate;
+            break;
+          }
+        }
+        if (fallback) {
+          child.id = fallback;
+        } else {
+          const base = child.id;
+          let suffix = 2;
+          while (claimedReads.has(`${base}#${suffix}`)) suffix++;
+          child.id = `${base}#${suffix}`;
+        }
+      }
+      claimedReads.add(child.id);
+    }
+  }
+  const changes = annotateTurnChanges(groups, edges, previous?.changes);
   let orphans = 0;
   for (const id of results.keys()) if (!calls.has(id)) orphans++;
-  return { groups, tools, users, userBlocks, events, eventBlocks, orphans };
+  return { groups, tools, users, userBlocks, events, eventBlocks, changes, orphans };
 }
 
 export function readRunLabel(items) {

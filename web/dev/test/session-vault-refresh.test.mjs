@@ -86,7 +86,7 @@ function fixture(t) {
   const nodes = selector => findAll(pane.el, n => n.selector === selector);
   const one = selector => nodes(selector)[0];
   return {
-    pane, reads, details, deletes, menus, notices, bus, one, nodes,
+    pane, reads, details, deletes, menus, notices, bus, one, nodes, timers,
     poll() { const [id, fn] = [...timers].at(-1); timers.delete(id); fn(); },
     async load(sessions, total, nextOffset) {
       pane.search({ query: 'needle', focus: true });
@@ -97,6 +97,37 @@ function fixture(t) {
     },
   };
 }
+
+test('a trailing input cannot reset explicit pagination to page one', async t => {
+  const f = fixture(t);
+  await f.load([session()], 200, 100);
+  const input = f.one('input.text.vault-search');
+  input.oninput();
+  f.one('button.btn.vault-more').onclick();
+  assert.equal(f.reads.at(-1).query.offset, 100);
+  assert.equal(f.timers.size, 0);
+  f.reads.at(-1).resolve(view([session('last')], 200));
+  await settle();
+  f.poll();
+  assert.equal(f.reads.at(-1).query.offset, 100);
+});
+
+test('a pending search replaces the old page only once when the pane is revealed', async t => {
+  const f = fixture(t);
+  await f.load([session()], 200, 100);
+  f.one('button.btn.vault-more').onclick();
+  f.reads.at(-1).resolve(view([session('last')], 200));
+  await settle();
+  const input = f.one('input.text.vault-search');
+  input.value = 'another';
+  input.oninput();
+  f.pane.ensureOpen();
+  assert.equal(f.reads.length, 2);
+  f.poll();
+  assert.equal(f.reads.length, 3);
+  assert.equal(f.reads.at(-1).query.q, 'another');
+  assert.equal(f.reads.at(-1).query.offset, 0);
+});
 
 test('refresh discards opened details when the native source changes, without mixing engines', async t => {
   const f = fixture(t), original = session();

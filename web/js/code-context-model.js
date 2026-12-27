@@ -6,7 +6,7 @@ const editorKey = (s, source) => JSON.stringify([s.ws, source?.tabID || s.contex
 // The reference a chip names: the same path and range is the same reference
 // even when the buffer version moves on.
 const referenceKey = (e) => JSON.stringify([e.ref?.path, e.mode, e.mode === 'selection' ? e.ref.startLine : 0, e.mode === 'selection' ? e.ref.endLine : 0]);
-const signature = (m) => JSON.stringify([m.window, m.path, m.version || 0, !!m.hasSelection, m.startLine, m.endLine, m.selectionEndLine, m.startCharacter || 0, m.endCharacter || 0]);
+const signature = (m) => JSON.stringify([m.path, m.version || 0, !!m.hasSelection, m.startLine, m.endLine, m.selectionEndLine, m.startCharacter || 0, m.endCharacter || 0]);
 // Only a real non-empty selection (or non-empty selected text) stages a
 // draft automatically. Opening or focusing a file is not a reference.
 export const hasRealSelection = (m) => !!m?.hasSelection || !!m?.text && m.startLine > 0;
@@ -20,7 +20,6 @@ export const MAX_CODE_CONTEXTS = 5;
 // selection); pins holds earlier explicit references the user kept (AG-05).
 export class CodeContexts {
   entries = new Map();
-  editors = new Map();
   dismissed = new Map();
   displaced = [];
   pins = new Map(); // scope key -> [{...entry, scope, key: unique, text}]
@@ -38,7 +37,6 @@ export class CodeContexts {
     if (!msg?.path || !msg.path.startsWith('/') || /[\x00-\x1f\x7f]/.test(msg.path)) { this.invalidate(scope.ws, scope.context); return null; }
     const ref = { ...msg, hasSelection: hasRealSelection(msg) };
     const sig = signature(ref);
-    this.editors.set(ek, ref);
     // A file or selection change invalidates another Agent's pending snapshot.
     for (const [k, entry] of this.entries) {
       if (entry.ws === scope.ws && editorKey(entry, entry.source) === ek && k !== key) {
@@ -71,12 +69,6 @@ export class CodeContexts {
     return entry;
   }
   get(scope) { return this.entries.get(scopeKey(scope)) || null; }
-  // editorFor is the most recent editor message of one editor source (a
-  // passive file open is recorded even when it stages no live reference), so
-  // a recipe's {file}/{selection} can read the file the user is looking at.
-  editorFor(source) {
-    return source ? this.editors.get(editorKey(source, source)) || null : null;
-  }
   // AG-05 pins. An explicit reference (⌘L / Explorer) that gets displaced —
   // by a passive selection or another explicit one — is kept instead of
   // dropped: it moves to its Agent's pin list, in order. A pin starts
@@ -164,7 +156,6 @@ export class CodeContexts {
       const kept = list.filter((x) => x.quote);
       if (kept.length) this.pins.set(key, kept); else this.pins.delete(key);
     }
-    for (const [key] of this.editors) { const [w, c] = JSON.parse(key); if (!ws || w === ws && (!context || c === context)) this.editors.delete(key); }
     for (const [key] of this.dismissed) { const [w, c] = JSON.parse(key); if (!ws || w === ws && (!context || c === context)) this.dismissed.delete(key); }
   }
 }

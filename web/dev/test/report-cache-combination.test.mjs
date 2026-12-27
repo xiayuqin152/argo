@@ -45,13 +45,13 @@ test('42×45: pending A survives dual 304, F1 history B cancels A and manually r
       unreadable: 0, truncated: false, errors: [] }, rows: [{ id: 'history-b', family: first.task.taskID,
       name: history.name, round: 1, rounds: 2, latest: first.task.id, state: 'done', outcome: 'reported_done',
       check: 'failed', moreMatches: 0, matches: [{ field: 'summary', snippet: 'historical B' }] }] });
-  const pane = fixture.createPane({ memberId: first.id, teamLayout: 'board' });
+  const pane = fixture.createPane({ memberId: first.id });
   context.after(() => pane.dispose()); await flush();
   const entry = panel(pane).querySelector('button');
   entry.focus(); fixture.dispatch(entry, 'click'); await flush();
   assert.equal(reads(fixture).length, 1);
   const comparison = pane.memberReportComparison, content = byKey(pane, 'member-content');
-  const region = byKey(pane, 'team-selection'), disclosure = pane.body.querySelector('.team-round-history');
+  const region = pane.body, disclosure = pane.body.querySelector('.tc-execution');
   region.clientHeight = 300; region.scrollHeight = 1000; region.scrollTop = 81; disclosure.open = true;
   const beforeWrites = writes, beforeStored = stored;
   let elements = 0;

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -45,6 +46,8 @@ type attentionQuestion struct {
 	At time.Time `json:"at,omitzero"`
 	// OptionNotes follows Options: the description under each option.
 	OptionNotes []string `json:"optionNotes,omitempty"`
+	// OptionPreviews follows Options: the multi-line preview for each option.
+	OptionPreviews []string `json:"optionPreviews,omitempty"`
 	// TerminalOnly is /reply's refusal for this question, when it has one:
 	// the shell then offers no remote reply (BG1-21).
 	TerminalOnly string `json:"terminalOnly,omitempty"`
@@ -166,15 +169,15 @@ func (s *Server) attentionWSLookup(wsMap map[string]workspace.Workspace, wsID, o
 // The presentation key matches the web overview. Every action must resolve
 // this key back to its terminal; managed run APIs never receive it.
 func (s *Server) manualAttention(info ptyd.Info) (attentionAgent, []attentionQuestion, bool) {
-	return s.manualAttentionWithTitles(info, nil, nil)
+	return s.manualAttentionWithTitles(context.Background(), info, nil, nil)
 }
 
 func (s *Server) manualAttentionWith(info ptyd.Info, wsMap map[string]workspace.Workspace) (attentionAgent, []attentionQuestion, bool) {
-	return s.manualAttentionWithTitles(info, wsMap, nil)
+	return s.manualAttentionWithTitles(context.Background(), info, wsMap, nil)
 }
 
-func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
-	u, native := s.unmanagedReadWithCache(info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), unmanagedReadOpts{useBindingCache: true}, runTitles)
+func (s *Server) manualAttentionWithTitles(ctx context.Context, info ptyd.Info, wsMap map[string]workspace.Workspace, runTitles *manualRunTitles) (attentionAgent, []attentionQuestion, bool) {
+	u, native := s.unmanagedReadWithCache(ctx, info, s.terminalObservations.foreground(info, runTitles.foregroundReader()), unmanagedReadOpts{useBindingCache: true}, runTitles)
 	if u == nil {
 		return attentionAgent{}, nil, false
 	}
@@ -222,9 +225,9 @@ func (s *Server) manualAttentionWithTitles(info ptyd.Info, wsMap map[string]work
 		if i < len(u.waitingAsks) {
 			ask := u.waitingAsks[i]
 			item.Agent, item.Name = ask.Agent, ask.Name
-			item.Kind, item.Question, item.Options, item.OptionNotes, item.At = ask.Kind, ask.Text, ask.Options, ask.OptionNotes, ask.At
+			item.Kind, item.Question, item.Options, item.OptionNotes, item.OptionPreviews, item.At = ask.Kind, ask.Text, ask.Options, ask.OptionNotes, ask.OptionPreviews, ask.At
 		} else if u.Ask != nil {
-			item.Kind, item.Question, item.Options = u.Ask.Kind, u.Ask.Text, u.Ask.Options
+			item.Kind, item.Question, item.Options, item.OptionPreviews = u.Ask.Kind, u.Ask.Text, u.Ask.Options, u.Ask.OptionPreviews
 		}
 		questions = append(questions, item)
 	}
@@ -266,22 +269,27 @@ func stuckSince(s *stuckView) time.Time {
 	return s.Since
 }
 
-// Keep question consumers aligned with state.Of: ended members and questions
-// preceding a user reset are not waiting for an answer any more.
+// currentAskMember gives the member ID used by both the question list and
+// /reply. Like state.Of, only consider questions in the lead's CLI.
+func currentAskMember(a *model.Agent, reset time.Time) (string, bool) {
+	if a.Ask == nil || a.OwnsRunner() || a.Status.Ended() || !a.Ask.At.After(reset) {
+		return "", false
+	}
+	if a.ParentID == "" {
+		return "", true
+	}
+	return a.ID, true
+}
+
 func currentAsks(asks []askView, snap model.Snapshot, reset time.Time) []askView {
 	if len(asks) == 0 {
 		return []askView{}
 	}
 	current := map[string]bool{}
-	for _, a := range snap.Agents {
-		if a.Ask == nil || a.Status.Ended() || !a.Ask.At.After(reset) {
-			continue
+	for i := range snap.Agents {
+		if id, ok := currentAskMember(&snap.Agents[i], reset); ok {
+			current[id] = true
 		}
-		id := a.ID
-		if a.ParentID == "" {
-			id = ""
-		}
-		current[id] = true
 	}
 	out := make([]askView, 0, len(asks))
 	for _, ask := range asks {
@@ -374,10 +382,10 @@ func laterTime(a, b time.Time) time.Time {
 }
 
 // reconcileMember aligns a native non-runner member's status with state.Of:
-// non-askLive Active/Waiting members settle to model.Stopped when the lead
-// stopped, when they precede a user reset, or when an Active non-workflow
-// member exceeded state.ChildTTL. Ended timestamps are deterministic so cached
-// JSON responses stay stable.
+// Active/Waiting members settle to model.Stopped when the lead stopped, when
+// they precede a user reset, or when an Active non-workflow member exceeded
+// state.ChildTTL. Ended timestamps are deterministic so cached JSON responses
+// stay stable.
 func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bool, reset, now time.Time) (model.Agent, bool) {
 	if a.ParentID == "" || a.OwnsRunner() || a.Status.Ended() {
 		return a, false
@@ -387,8 +395,8 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 	last := memberLastActivity(a)
 	preReset := !reset.IsZero() && !last.After(reset)
 	inActiveWf := a.Workflow != "" && activeWfs[a.Workflow]
-	expired := !now.IsZero() && a.Status == model.Active && !inActiveWf && !askLive && !last.IsZero() && now.Sub(last) >= state.ChildTTL
-	if (a.Status == model.Active || a.Status == model.Waiting) && !askLive && (leadStopped || preReset || expired) {
+	expired := !now.IsZero() && a.Status == model.Active && !inActiveWf && !last.IsZero() && now.Sub(last) >= state.ChildTTL
+	if (a.Status == model.Active || a.Status == model.Waiting) && (leadStopped || preReset || expired) {
 		var endAt time.Time
 		switch {
 		case preReset:
@@ -408,16 +416,22 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 		a.Status = model.Stopped
 		a.StatusAt = endAt
 		a.Ask = nil
+		a.Permission = nil
 		a.Compacting = false
 		a.CompactingAt = time.Time{}
 		a.Open = nil
 		return a, true
 	}
+	changed := false
 	if a.Ask != nil && !askLive {
 		a.Ask = nil
-		return a, true
+		changed = true
 	}
-	return a, false
+	if a.Permission != nil && !a.Permission.At.After(reset) {
+		a.Permission = nil
+		changed = true
+	}
+	return a, changed
 }
 
 // currentMembers reconciles cached memberView Ask/Active/Waiting flags against
@@ -425,14 +439,26 @@ func reconcileMember(snap model.Snapshot, a model.Agent, activeWfs map[string]bo
 // mutating cached slices.
 func currentMembers(members []memberView, snap model.Snapshot, engine string, reset, now time.Time) []memberView {
 	hasLive := false
+	staleStuck := false
 	for i := range members {
 		if members[i].Ask || members[i].Status == model.Active || members[i].Status == model.Waiting {
 			hasLive = true
-			break
+		}
+		if stuckBeforeReset(members[i].Stuck, reset) {
+			staleStuck = true
 		}
 	}
 	if !hasLive {
-		return members
+		if !staleStuck {
+			return members
+		}
+		out := slices.Clone(members)
+		for i := range out {
+			if stuckBeforeReset(out[i].Stuck, reset) {
+				out[i].Stuck = nil
+			}
+		}
+		return out
 	}
 	idxByID := make(map[string]int, len(snap.Agents))
 	for i := range snap.Agents {
@@ -483,6 +509,21 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 		m.Said = saidLine(reconciled)
 	}
 	if out != nil {
+		members = out
+	}
+	if !reset.IsZero() {
+		for i := range members {
+			if !stuckBeforeReset(members[i].Stuck, reset) {
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(members)
+				members = out
+			}
+			members[i].Stuck = nil
+		}
+	}
+	if out != nil {
 		return out
 	}
 	return members
@@ -498,7 +539,11 @@ func currentMembers(members []memberView, snap model.Snapshot, engine string, re
 // stop the Mac notification channel. A whole-snapshot read failure still
 // errors rather than reporting a false zero.
 func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
-	list, pid, err := s.PTY.ListWithPID()
+	ctx := r.Context()
+	list, pid, err := s.PTY.ListWithPIDContext(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -508,7 +553,9 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 	for _, info := range list {
 		alive[info.ID] = info.Alive
 	}
+	s.remotes.keep(alive)
 	s.terminalObservations.keep(alive)
+	s.keepSubmitLocks(alive)
 	var upstream *usagestats.UpstreamBurst
 	if s.UpstreamAttention != nil {
 		upstream = s.UpstreamAttention()
@@ -573,7 +620,10 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out.ObservingTerminals = true
-		a, questions, ok := s.manualAttentionWithTitles(info, wsMap, &runTitles)
+		a, questions, ok := s.manualAttentionWithTitles(ctx, info, wsMap, &runTitles)
+		if ctx.Err() != nil {
+			return
+		}
 		if !ok {
 			continue
 		}
@@ -592,18 +642,24 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		if agentOf(info) == nil && endedAgentOf(info) != nil && (unmanagedTerms[info.ID] || s.releasedShellHasUnmanagedCLIWith(info, runTitles.foregroundReader())) {
 			continue
 		}
-		if endedAgentOf(info) != nil || !info.Alive {
-			s.agents.ptyExited(run)
+		if s.agents.ptyExitedContext(ctx, run, info) == errNoAgent {
+			continue
 		}
 		terms[run] = info
 	}
 	wait := time.Now().Add(listLoadWait)
 	for run, info := range terms {
-		if !s.agents.ensureLoadedBy(run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
+			if ctx.Err() != nil {
+				return
+			}
 			out.Loading++
 			continue
 		}
-		v, _, err := s.agents.teamWithInfo(run, info.ID, &info, pid, false)
+		v, _, err := s.agents.teamWithEvent(ctx, run, info.ID, &info, pid, false, nil)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errNoAgent) {
 				continue
@@ -673,7 +729,7 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 				QuestionID: ask.QuestionID,
 				Run:        run, Terminal: info.ID, WS: wsID, Workspace: name,
 				Title: v.Title, Agent: ask.Agent, Name: ask.Name, Kind: ask.Kind,
-				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, TerminalOnly: ask.TerminalOnly, At: ask.At, Tab: ask.Tab,
+				Question: ask.Text, Options: ask.Options, OptionNotes: ask.OptionNotes, OptionPreviews: ask.OptionPreviews, TerminalOnly: ask.TerminalOnly, At: ask.At, Tab: ask.Tab,
 			})
 		}
 	}
@@ -686,11 +742,17 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		if _, here := allTerms[run]; here {
 			continue
 		}
-		if !s.agents.ensureLoadedBy(run, wait) {
+		if !s.agents.ensureLoadedByContext(ctx, run, wait) {
+			if ctx.Err() != nil {
+				return
+			}
 			out.Loading++
 			continue
 		}
-		a, ok, err := s.lostAttentionWith(run, ws, wsMap)
+		a, ok, err := s.lostAttentionWith(ctx, run, ws, wsMap)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			// Not knowing is not deletion (BG105-03).
 			log.Printf("attention: lost run %s: %v", run, err)
@@ -759,7 +821,9 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.Run < b.Run
 	})
-	writeConditionalJSON(w, r, out)
+	if ctx.Err() == nil {
+		writeConditionalJSON(w, r, out)
+	}
 }
 
 // lostAttention is a lost run's entry while it is still lost (its wrapper
@@ -768,10 +832,10 @@ func (s *Server) attention(w http.ResponseWriter, r *http.Request) {
 // (BG105-03). It stays unseen until the user looks at it (POST …/seen,
 // which the session library sends for the lost Agents it lists, BG105-02).
 func (s *Server) lostAttention(run, wsID string) (attentionAgent, bool, error) {
-	return s.lostAttentionWith(run, wsID, nil)
+	return s.lostAttentionWith(context.Background(), run, wsID, nil)
 }
 
-func (s *Server) lostAttentionWith(run, wsID string, wsMap map[string]workspace.Workspace) (attentionAgent, bool, error) {
+func (s *Server) lostAttentionWith(ctx context.Context, run, wsID string, wsMap map[string]workspace.Workspace) (attentionAgent, bool, error) {
 	m, err := store.Manifest(run)
 	if err != nil {
 		return attentionAgent{}, false, err
@@ -787,7 +851,7 @@ func (s *Server) lostAttentionWith(run, wsID string, wsMap map[string]workspace.
 	if reason, _ := rt.End(note); reason != model.EndPTYDLost || note.Dismissed {
 		return attentionAgent{}, false, nil
 	}
-	v, err := s.agents.team(run, "")
+	v, _, err := s.agents.teamWithEvent(ctx, run, "", nil, 0, false, nil)
 	if err != nil {
 		return attentionAgent{}, false, err
 	}

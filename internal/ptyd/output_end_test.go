@@ -212,6 +212,56 @@ func TestOutputEndReaderEOFBeforeExit(t *testing.T) {
 	}
 }
 
+func TestOutputEndCloseDuringDrain(t *testing.T) {
+	for _, stage := range []string{"reader", "ack"} {
+		t.Run(stage, func(t *testing.T) {
+			term := newTestTerminal(nil, Info{Cols: 20, Rows: 8}, 1024)
+			server, page := net.Pipe()
+			defer page.Close()
+			defer server.Close()
+			term.readDone = make(chan struct{})
+			c := &client{conn: server, flow: true, notify: make(chan struct{}, 1)}
+			term.clients[c] = struct{}{}
+			if stage == "ack" {
+				c.blocked, c.unacked = true, flowHigh
+				term.replay.Write([]byte("tail"))
+				term.finishOutput(io.EOF)
+				close(term.readDone)
+			}
+			term.close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				term.writeClient(c)
+			}()
+			// close filled notify. The next send succeeds only when the
+			// writer has checked closedClients and elected to wait.
+			select {
+			case <-done:
+				t.Fatalf("writer left before final %s", stage)
+			case c.notify <- struct{}{}:
+			}
+			stream := outputEndClient{stream: &Stream{conn: page}}
+			if stage == "ack" {
+				term.ack(c, flowHigh)
+				if data, _ := stream.next(t); string(data) != "tail" {
+					t.Fatalf("tail = %q", data)
+				}
+				if ev := stream.event(t, "output-end"); ev.End == nil || *ev.End != 4 {
+					t.Fatalf("end = %+v", ev)
+				}
+			} else {
+				term.finishOutput(os.ErrClosed)
+				close(term.readDone)
+				if ev := stream.event(t, "output-error"); ev.Reason != "aborted" {
+					t.Fatalf("reader result = %+v", ev)
+				}
+			}
+			awaitHC(t, done, "client to finish")
+		})
+	}
+}
+
 func TestOutputEndAttachSnapshotResume(t *testing.T) {
 	for _, resume := range []bool{false, true} {
 		t.Run(map[bool]string{false: "snapshot", true: "resume"}[resume], func(t *testing.T) {

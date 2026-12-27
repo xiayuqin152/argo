@@ -39,12 +39,11 @@ func (f file) checkParent(id, parentID string) error {
 // SetParent changes only stacked-work metadata. It never rebases a branch,
 // creates an MR or changes the cross-repository Task grouping.
 func (s *Store) SetParent(id, parentID string) (Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginViewUpdate()
 	if err != nil {
 		return Workspace{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {
@@ -69,9 +68,7 @@ func (s *Store) SetParent(id, parentID string) (Workspace, error) {
 // Children lists direct children in creation order. Descendants one or more
 // levels below remain attached to their own parent when id is deleted.
 func (s *Store) Children(id string) ([]Workspace, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, _, err := s.snapshot(false)
 	if err != nil {
 		return nil, err
 	}
@@ -82,15 +79,11 @@ func (s *Store) Children(id string) ([]Workspace, error) {
 			found = true
 		}
 		if w.ParentID == id {
-			view, err := f.workspace(w)
-			if err != nil {
-				return nil, err
-			}
-			children = append(children, view)
+			children = append(children, w)
 		}
 	}
 	if !found {
 		return nil, ErrNotFound
 	}
-	return children, nil
+	return f.views(children, false)
 }

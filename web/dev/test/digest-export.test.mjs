@@ -32,6 +32,7 @@ async function fixture() {
   const stubs = {
     'api.js': { api, apiFor: host => { assert.equal(host, 'source-host'); return api; } },
     'host-client.js': { activeHostID: () => 'source-host' },
+    'host-storage.js': { storageSlot: (prefix, hostID) => `${prefix}.${hostID}` },
     'caps.js': { hasCap: () => false, CAP: {} },
     'commands.js': { register: noop },
     'ui.js': { modal(options) { dialog = options; dom.document.body.append(options.body); options.init?.({ box: options.body, close: noop }); },

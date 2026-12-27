@@ -61,7 +61,7 @@ func TestCLIWriteOwnWSRejectsMismatchedScopesEverywhere(t *testing.T) {
 			default:
 				r.SetPathValue("id", "resource")
 			}
-			got, err := e.s.cliTargetWorkspace(r, body)
+			got, err := e.s.cliTargetWorkspace(r, body, "")
 			if err == nil || got == a.ID {
 				t.Fatalf("query/body mismatch accepted: workspace=%q err=%v", got, err)
 			}
@@ -101,7 +101,7 @@ func TestApprovalDetailsCoverEverySensitiveRouteAndRedact(t *testing.T) {
 			method, routePath, _ := strings.Cut(route.Pattern, " ")
 			routePath = strings.NewReplacer("{id}", "x1", "{name}", "x1", "{linkId}", "x1", "{run}", "x1").Replace(routePath)
 			body, _ := json.Marshal(map[string]any{"value": marker, "url": marker, "prompt": marker, "command": marker, "roots": []string{marker}})
-			item, err := e.s.approvals.create(argocli.Request{Method: method, Path: routePath + "?q=" + marker, Body: body}, route, caller)
+			item, err := e.s.approvals.create(t.Context(), argocli.Request{Method: method, Path: routePath + "?q=" + marker, Body: body}, route, caller)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +115,7 @@ func TestApprovalDetailsCoverEverySensitiveRouteAndRedact(t *testing.T) {
 	const token = "SECRET-TOKEN"
 	body, _ := json.Marshal(map[string]any{"url": "https://user:" + password + "@example.test/hook?token=" + token, "password": password, "note": "APPROVAL-MARKER", "long": strings.Repeat("x", 3000)})
 	route, _ := argocli.LookupRoute("PUT /api/network/proxy")
-	item, err := e.s.approvals.create(argocli.Request{Method: "PUT", Path: "/api/network/proxy?token=" + token + "&q=APPROVAL-MARKER", Body: body}, route, caller)
+	item, err := e.s.approvals.create(t.Context(), argocli.Request{Method: "PUT", Path: "/api/network/proxy?token=" + token + "&q=APPROVAL-MARKER", Body: body}, route, caller)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +204,8 @@ func TestControlGateKeepsAgentIdentityAfterReparent(t *testing.T) {
 		t.Fatalf("ordinary user terminal became Agent: %+v, %v", userCall, err)
 	}
 	runnerCall := control.Request{Method: "cli.request"}
-	if err := e.s.ControlGate(orphan, &runnerCall); err != nil || !runnerCall.Agent {
-		t.Fatalf("runner scope was not kept as Agent: %+v, %v", runnerCall, err)
+	if err := e.s.ControlGate(orphan, &runnerCall); control.ExitCode(err) != control.CodeFailed || !runnerCall.Agent {
+		t.Fatalf("unresolved runner scope cli.request = (%+v, %v), want CodeFailed Agent=true", runnerCall, err)
 	}
 }
 
@@ -260,8 +260,8 @@ func TestAgentScopeFailClosedStillUsesApprovals(t *testing.T) {
 	scopeMembers = func(int) (string, []int, error) { return "argo-runner-detached.scope", []int{os.Getpid()}, nil }
 	t.Cleanup(func() { scopeMembers = realMembers })
 	req := control.Request{Method: "cli.request"}
-	if err := e.s.ControlGate(os.Getpid(), &req); err != nil || !req.Agent {
-		t.Fatalf("runner identity: %+v, %v", req, err)
+	if err := e.s.ControlGate(os.Getpid(), &req); control.ExitCode(err) != control.CodeFailed || !req.Agent {
+		t.Fatalf("unresolved runner scope cli.request = (%+v, %v), want CodeFailed Agent=true", req, err)
 	}
 	caller := cliCaller{Run: req.Run, Terminal: req.Terminal, Agent: req.Run != "" || req.Agent}
 	e.s.Handler()

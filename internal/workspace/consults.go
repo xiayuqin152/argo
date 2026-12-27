@@ -148,12 +148,11 @@ func (s *Store) CreateConsult(id, question, evidence string, targets []ConsultTa
 		c.Targets[i].Replies = []ConsultReply{{ID: newID(), Status: ConsultSending, Created: now, Updated: now}}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Consultation{}, err
 	}
+	defer unlock()
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
 		if w.ID != id {
@@ -179,12 +178,11 @@ func (s *Store) AddConsultReply(id, consultID, run, question string) (Consultati
 	}
 	now := time.Now().UTC()
 	r := ConsultReply{ID: newID(), Question: question, Status: ConsultSending, Created: now, Updated: now}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Consultation{}, ConsultReply{}, err
 	}
+	defer unlock()
 	foundWorkspace := false
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]
@@ -250,12 +248,11 @@ func (s *Store) UpdateConsultReply(id, consultID, run, replyID string, patch Con
 	if !validConsultStatus(patch.Status) {
 		return Consultation{}, fmt.Errorf("%w：会诊回答状态无效", ErrInvalid)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.read()
+	f, unlock, err := s.beginUpdate()
 	if err != nil {
 		return Consultation{}, err
 	}
+	defer unlock()
 	foundWorkspace := false
 	for i := range f.Workspaces {
 		w := &f.Workspaces[i]

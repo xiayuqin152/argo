@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"loom/internal/agent/providers"
+	"loom/internal/agent/state"
 	"loom/internal/agent/store"
 )
 
@@ -19,6 +20,7 @@ type nativeHandoff struct {
 	State          string `json:"state"`
 	Note           string `json:"note"`
 	home, terminal string // persisted by sessionQueueItem, never in the wire view
+	input          *queueInput
 }
 
 const (
@@ -124,21 +126,22 @@ func (q *runQueue) nativeUnknownHold() string {
 	return ""
 }
 
-// native wraps nativeDeliver for callers that do not track the changed flag
-// directly (such as agent_resume.go, which notifies after releasing q.mu).
-func (h *queueHub) native(run string, q *runQueue, t target, it queueItem) (bool, error) {
-	handled, _, err := h.nativeDeliver(run, q, t, it)
-	return handled, err
-}
-
 // nativeDeliver is shared by idle, working, explicit send and flush. q is locked.
 // handled means the item is retained as accepted/unknown, not delivered chat.
 // changed reports that callers must invoke h.changed after unlocking q.mu.
 func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem) (bool, bool, error) {
+	return h.nativeDeliverMode(context.Background(), run, q, t, it, false)
+}
+
+func (h *queueHub) nativeDeliverMode(ctx context.Context, run string, q *runQueue, t target, it queueItem, asyncChat bool) (bool, bool, error) {
 	if it.Native != nil {
 		return true, false, markNotSent(errHeld{nativeReadOnly})
 	}
-	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || nativeHold(t) != "" {
+	hold := nativeHold(t)
+	if asyncChat && isInteractiveChatSource(it.Source) && t.engine == "codex" && t.view.State == state.Waiting && t.asyncAskOnly && t.hold == "" {
+		hold = ""
+	}
+	if !it.Submit || len(it.Images) > 0 || h.s.Native == nil || t.engine != "codex" || hold != "" {
 		return false, false, nil
 	}
 	if why := q.nativeUnknownHold(); why != "" {
@@ -151,8 +154,12 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	if err := q.queueAttemptRoomFor(key); err != nil {
 		return false, false, err
 	}
-	defer h.s.lockSubmit(t.info.ID)()
-	if err := h.checkIdentity(t, it); err != nil {
+	unlock, err := h.s.lockSubmitContext(ctx, t.info.ID)
+	if err != nil {
+		return false, false, markNotSent(err)
+	}
+	defer unlock()
+	if err := h.checkIdentity(q, t, it); err != nil {
 		return false, false, markNotSent(err)
 	}
 	if why := h.debateHold(t, it); why != "" {
@@ -162,22 +169,22 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	if err != nil {
 		return false, false, markNotSent(err)
 	}
+	if queueLaunchChanged(t.info, m) {
+		return false, false, markNotSent(errQueueLaunchChanged)
+	}
 	if m.Profile.Engine != t.engine {
 		return false, false, markNotSent(errWakeOrigin)
 	}
-	origin := managedOrigin(m)
-	if q.codexClearedSession != "" {
-		relaunch := q.codexClearedLaunch != "" && m.LaunchID != "" && q.codexClearedLaunch != m.LaunchID
-		if relaunch || (origin.Session != "" && origin.Session != q.codexClearedSession) {
-			q.codexClearedSession = ""
-			q.codexClearedLaunch = ""
-		} else {
-			return false, false, nil
-		}
+	origin, binding := managedBinding(m)
+	if clearing, err := q.codexClearing(m, binding); err != nil || clearing {
+		return false, false, markNotSent(err)
 	}
 	if !origin.Valid() {
 		return false, false, nil
 	}
+	// A profile alias can be redirected after this receipt is persisted.
+	home := providers.SessionDir(providers.RunSessionHomeFor(m, binding))
+	rollout := providers.SessionDir(binding.Transcript)
 	if it.Source == debateSource {
 		origin, err = h.s.debate().queueIdentity(run, it.ID, true)
 		if err != nil {
@@ -186,7 +193,7 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 		if !origin.Valid() {
 			return false, false, nil
 		}
-	} else if it.Target != nil && !it.Target.Matches(origin) {
+	} else if it.Target != nil && !it.matchesTarget(origin, home) {
 		return false, false, markNotSent(errWakeOrigin)
 	}
 
@@ -195,8 +202,15 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	beforeHidden := slices.Clone(q.hidden)
 	prepared := it
 	prepared.Target = &origin
-	prepared.Native = &nativeHandoff{State: nativeUnknown, Note: nativePreparingNote, home: providers.NativeHome(m), terminal: t.info.ID}
+	prepared.Native = &nativeHandoff{
+		State: nativeUnknown, Note: nativePreparingNote, terminal: t.info.ID,
+		home:  home,
+		input: queueInputAt(m.LaunchID, rollout, it.Text),
+	}
 	prepared.DeliveryUnknown = nativePreparingNote
+	if in := prepared.Native.input; in != nil {
+		q.compactInputs(t, pastedMark{Engine: t.engine, Path: in.Path, File: in.File, Offset: in.Offset})
+	}
 	i := indexOf(q.doc.Items, it.ID)
 	if i < 0 {
 		q.makeRoomFromNativeAccepted(queueMaxItems - len(q.later) - 1)
@@ -216,8 +230,41 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 		return false, false, markNotSent(errors.Join(err, q.save(run)))
 	}
 
-	handled, callErr := h.s.Native.DeliverNative(context.Background(), NativeMessage{Run: run, Text: it.Text, Submit: true, Target: prepared.Target, Home: prepared.Native.home})
-	if !handled && callErr == nil || errors.Is(callErr, errWakeOrigin) {
+	// Keep manifest replacement ordered with the native request. The PTY
+	// submit lock only covers the terminal that was selected earlier.
+	var submittedAt time.Time
+	var input *queueInput
+	var handled bool
+	var callErr error
+	launchErr := func() error {
+		unlockLaunch, err := h.s.agents.lockRunContext(ctx, run)
+		if err != nil {
+			return err
+		}
+		defer unlockLaunch()
+		current, err := store.Manifest(run)
+		if err != nil {
+			return err
+		}
+		if current.LaunchID != m.LaunchID {
+			return errQueueLaunchChanged
+		}
+		if mark := t.interruptOrigin; mark != nil {
+			if err := h.checkPTYOrigin(q, t, it, mark, false); err != nil {
+				return err
+			}
+		}
+		input = queueInputAt(m.LaunchID, rollout, it.Text)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once started, the native call owns the outcome even after
+		// the HTTP request has gone away.
+		submittedAt = time.Now()
+		handled, callErr = h.s.Native.DeliverNative(context.Background(), NativeMessage{Run: run, Text: it.Text, Submit: true, Target: prepared.Target, Home: prepared.Native.home})
+		return nil
+	}()
+	if launchErr != nil || !handled && callErr == nil || errors.Is(callErr, errWakeOrigin) {
 		// Unsupported or definitely unstarted: persist removal of the marker
 		// before the old PTY path can receive any input.
 		unknown := q.doc
@@ -232,7 +279,7 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 		if errors.Is(callErr, errWakeOrigin) {
 			return false, false, markNotSent(callErr)
 		}
-		return false, false, nil
+		return false, false, markNotSent(launchErr)
 	}
 	i = indexOf(q.doc.Items, it.ID)
 	if callErr != nil {
@@ -247,12 +294,13 @@ func (h *queueHub) nativeDeliver(run string, q *runQueue, t target, it queueItem
 	beforeAccept.Items = slices.Clone(beforeAccept.Items)
 	beforeAcceptHidden := slices.Clone(q.hidden)
 	accepted := prepared
-	accepted.Native = &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote, home: prepared.Native.home, terminal: prepared.Native.terminal}
+	accepted.Native = &nativeHandoff{State: nativeAccepted, Note: nativeAcceptedNote, home: prepared.Native.home, terminal: prepared.Native.terminal, input: input}
 	accepted.DeliveryUnknown = ""
 	q.doc.Items[i] = accepted
 	q.pruneNativeAccepted(nativeAcceptedMax, it.ID)
 	q.doc.Native = nil
-	q.submitted(t)
+	q.submitted(submittedAt, q.submissionInput(it.ID, input))
+	q.releaseHold(t, false)
 	if err := q.save(run); err != nil {
 		// The pre-call unknown is durable. Keep the same conservative state
 		// in memory, so an unrelated later save cannot promote a failed ACK.
@@ -274,8 +322,9 @@ func nativeAttemptID(attempt string) string {
 }
 
 func (s *Server) hideNativeQueueItem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	s.editQueue(w, r, func(q *runQueue) error {
-		i := indexOf(q.doc.Items, r.PathValue("id"))
+		i := indexOf(q.doc.Items, id)
 		if i < 0 {
 			return errNoItem
 		}
@@ -285,6 +334,21 @@ func (s *Server) hideNativeQueueItem(w http.ResponseWriter, r *http.Request) {
 		item := q.doc.Items[i]
 		q.retainQueueAttempt(item, false, "")
 		q.doc.Items = slices.Delete(slices.Clone(q.doc.Items), i, i+1)
+		scrubbedPlain := false
+		if q.laterErr == "" && len(q.later) > 0 {
+			q.later = slices.DeleteFunc(slices.Clone(q.later), func(lit queueItem) bool {
+				if lit.ID != id {
+					return false
+				}
+				if !isSessionItem(lit) {
+					scrubbedPlain = true
+				}
+				return true
+			})
+		}
+		if scrubbedPlain || (!item.NotBefore.IsZero() && item.attempt == nil && len(item.Images) == 0) {
+			q.retireLaterID(item.ID)
+		}
 		return nil
 	})
 }
@@ -313,11 +377,6 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 		if len(ids) == 0 {
 			return nil
 		}
-		for _, it := range q.later {
-			if ids[it.ID] {
-				return errHeld{"定时待发消息不能按已接收记录清除，请使用撤回"}
-			}
-		}
 		found := map[string]bool{}
 		for _, it := range q.doc.Items {
 			if !ids[it.ID] {
@@ -331,6 +390,11 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 				return errHeld{"接收结果未知的交接记录不能批量清除，请核对原会话后单独移除"}
 			}
 		}
+		for _, it := range q.later {
+			if ids[it.ID] && !found[it.ID] {
+				return errHeld{"定时待发消息不能按已接收记录清除，请使用撤回"}
+			}
+		}
 		if q.laterErr != "" {
 			for id := range ids {
 				if !found[id] {
@@ -338,10 +402,25 @@ func (s *Server) hideAcceptedNativeQueueItems(w http.ResponseWriter, r *http.Req
 				}
 			}
 		}
+		scrubbedPlain := map[string]bool{}
+		if q.laterErr == "" && len(q.later) > 0 {
+			q.later = slices.DeleteFunc(slices.Clone(q.later), func(lit queueItem) bool {
+				if !found[lit.ID] {
+					return false
+				}
+				if !isSessionItem(lit) {
+					scrubbedPlain[lit.ID] = true
+				}
+				return true
+			})
+		}
 		out := make([]queueItem, 0, len(q.doc.Items))
 		for _, it := range q.doc.Items {
 			if ids[it.ID] {
 				q.retainQueueAttempt(it, false, "")
+				if scrubbedPlain[it.ID] || (!it.NotBefore.IsZero() && it.attempt == nil && len(it.Images) == 0) {
+					q.retireLaterID(it.ID)
+				}
 				continue
 			}
 			out = append(out, it)
@@ -396,12 +475,11 @@ func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, ma
 	}
 	h.mu.Unlock()
 	if active != nil {
-		defer h.release(run, active)
-		active.mu.Lock()
-		defer active.mu.Unlock()
-		if err := ctx.Err(); err != nil {
+		defer h.releaseContext(ctx, run, active)
+		if err := active.mu.LockContext(ctx); err != nil {
 			return 0, 0, 0, nil, err
 		}
+		defer active.mu.Unlock()
 		if !active.loaded {
 			if err := active.load(run); err != nil {
 				return 0, 0, 0, nil, err
@@ -458,14 +536,13 @@ func (h *queueHub) cardSummaryContextChecked(ctx context.Context, run string, ma
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	defer h.release(run, q)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	defer h.releaseContext(ctx, run, q)
+	if err := q.mu.LockContext(ctx); err != nil {
 		return 0, 0, 0, nil, err
 	}
+	defer q.mu.Unlock()
 	pending, history, unknown, sched, err = summarizeRunQueueLocked(q)
-	if err == nil && dirErr == nil && q.laterErr == "" && q.doc.SubmittedAt.IsZero() && !q.starting {
+	if err == nil && dirErr == nil && q.laterErr == "" && !q.laterDirty && q.doc.SubmittedAt.IsZero() && !q.starting {
 		postDir := statAnyStamp(dir)
 		postQ := statStamp(filepath.Join(dir, queueFileName))
 		postL := statStamp(filepath.Join(dir, laterFileName))

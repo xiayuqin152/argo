@@ -137,19 +137,13 @@ final class GatewayProtocolTests: XCTestCase {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         for flag in [false, true] {
-            var h = GatewayHeader(op: .upgrade, credential: credential)
+            var h = GatewayHeader(op: .http, credential: credential)
             h.v = 2
             h.secret = "sec/ret\"with\\slash"
             h.name = "Mac\t中文🚀\nLine\rEnd"
             h.host = "a/b/c.example.com"
             h.port = 8443
             h.stream = "s-1/2"
-            h.sha256 = String(repeating: "f", count: 64)
-            h.size = 123_456_789_012
-            h.force = flag
-            h.allowDowngrade = flag
-            h.replaceCommit = "deadbeef"
-            h.confirmTerminals = "t1,t2"
             h.warm = flag
             var expected = try encoder.encode(h)
             expected.append(0x0A)
@@ -266,15 +260,6 @@ final class GatewayProtocolTests: XCTestCase {
 
     func testControlMessages() {
         let hello = ControlMessage.parse(Data(#"{"type":"hello","version":"0.3.0","commit":"abc","ptyd":2,"arch":"amd64","capabilities":["mac"]}"#.utf8))
-        if case .hello(let h)? = hello { XCTAssertEqual(h.rolledBack, [], "an older argo sends no rolledBack") }
-        // IN-06: well-formed entries are kept (sha lowercased), malformed ones dropped.
-        let upper = String(repeating: "A", count: 64)
-        let line = #"{"type":"hello","rolledBack":[{"sha256":"\#(upper)","reason":"退出（代码 1）"},{"sha256":"zz","reason":"x"},{"reason":"no sha"}]}"#
-        if case .hello(let h)? = ControlMessage.parse(Data(line.utf8)) {
-            XCTAssertEqual(h.rolledBack, [RolledBackLoomd(sha256: String(repeating: "a", count: 64), reason: "退出（代码 1）")])
-        } else {
-            XCTFail("rolledBack hello did not parse")
-        }
         XCTAssertEqual(hello, .hello(GatewayHello(version: "0.3.0", commit: "abc", ptyd: 2, arch: "amd64", capabilities: ["mac"])))
         XCTAssertEqual(ControlMessage.parse(Data(#"{"type":"hello","version":"0.3.0","commit":"abc","build":1264}"#.utf8)),
                        .hello(GatewayHello(version: "0.3.0", commit: "abc", ptyd: nil, arch: nil, build: 1264)))
@@ -444,175 +429,6 @@ final class BackoffTests: XCTestCase {
     }
 }
 
-final class UpgradePlanTests: XCTestCase {
-    let sha = String(repeating: "a", count: 64)
-
-    func manifest(ptyd: Int? = 2, files: [String]? = nil, build: Int? = nil) -> Manifest {
-        Manifest(loomd: LoomdVersion(version: "0.3.0", commit: "new", ptyd: ptyd, build: build),
-                 files: Dictionary(uniqueKeysWithValues: (files ?? ["linux-amd64/argo", "linux-arm64/argo"]).map { ($0, Manifest.File(sha256: sha, size: 10)) }))
-    }
-
-    func hello(_ version: String?, _ commit: String?, arch: String? = "amd64", ptyd: Int? = 2,
-               build: Int? = nil) -> GatewayHello {
-        GatewayHello(version: version, commit: commit, ptyd: ptyd, arch: arch, build: build)
-    }
-
-    func testSameVersionPushesNothing() {
-        let plan = UpgradePlan(hello: hello("0.3.0", "new"), manifest: manifest(), autoInstall: true)
-        XCTAssertNil(plan.key)
-        XCTAssertTrue(plan.notes.isEmpty)
-    }
-
-    func testOtherVersionOrCommitPushesTheMatchingArch() {
-        XCTAssertEqual(UpgradePlan(hello: hello("0.2.0", "old"), manifest: manifest(), autoInstall: true).key, "linux-amd64/argo")
-        XCTAssertEqual(UpgradePlan(hello: hello("0.3.0", "dirty", arch: "arm64"), manifest: manifest(), autoInstall: true).key, "linux-arm64/argo")
-        XCTAssertEqual(UpgradePlan(hello: hello(nil, nil, arch: "x86_64"), manifest: manifest(), autoInstall: true).key, "linux-amd64/argo")
-    }
-
-    func testPtydProtocolChangeIsFlagged() {
-        XCTAssertFalse(UpgradePlan(hello: hello("0.2.0", "old"), manifest: manifest(), autoInstall: true).ptydConflict)
-        XCTAssertTrue(UpgradePlan(hello: hello("0.2.0", "old", ptyd: 1), manifest: manifest(), autoInstall: true).ptydConflict)
-        XCTAssertTrue(UpgradePlan(hello: hello("0.2.0", "old", ptyd: 1), manifest: manifest(ptyd: nil), autoInstall: true).ptydConflict)
-    }
-
-    func testNothingToPushOnlyNotes() {
-        XCTAssertNil(UpgradePlan(hello: hello("0.2.0", "old"), manifest: manifest(), autoInstall: false).key)
-        XCTAssertTrue(UpgradePlan(hello: hello("0.2.0", "old"), manifest: manifest(), autoInstall: false).notes.isEmpty)
-        let noBundle = UpgradePlan(hello: hello("0.2.0", "old"), manifest: nil, autoInstall: true)
-        XCTAssertNil(noBundle.key)
-        XCTAssertFalse(noBundle.notes.isEmpty)
-        let riscv = UpgradePlan(hello: hello("0.2.0", "old", arch: "riscv64"), manifest: manifest(), autoInstall: true)
-        XCTAssertNil(riscv.key)
-        XCTAssertTrue(riscv.notes.first?.contains("riscv64") ?? false)
-        let missing = UpgradePlan(hello: hello("0.2.0", "old", arch: "arm64"), manifest: manifest(files: ["linux-amd64/argo"]), autoInstall: true)
-        XCTAssertNil(missing.key)
-        XCTAssertFalse(missing.notes.isEmpty)
-    }
-
-    // MARK: D49 S-1: builds, not two equal version strings
-
-    func testSkewNamesBothBuildsAndShortCommits() {
-        let plan = UpgradePlan(hello: hello("0.1.0", "abc1234def", build: 1206),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        guard let skew = plan.skew else { return XCTFail("different builds are a skew") }
-        XCTAssertEqual(skew.runningBuild, 1206)
-        XCTAssertEqual(skew.bundledBuild, 1264)
-        XCTAssertFalse(skew.isDowngrade)
-        XCTAssertEqual(skew.upgradeText, "build 1206（abc1234）→ build 1264（new）")
-        // K-10: the dev machine is behind here, so the action is to push.
-        XCTAssertEqual(skew.notice.short, "远程上的 Argo 较旧")
-        XCTAssertTrue(skew.notice.title.contains("请重新连接，让 Argo 把自带的版本推送到远程"), skew.notice.title)
-        XCTAssertFalse(skew.notice.isDowngrade)
-        XCTAssertEqual(plan.key, "linux-amd64/argo")
-        XCTAssertFalse(plan.needsConfirmation)
-        XCTAssertTrue(plan.allowsPush(confirmed: false))
-    }
-
-    /// K-10: when the Mac is behind, the title says to upgrade the Mac, and the
-    /// status-bar text is a short direction, not the whole sentence.
-    func testDowngradeNoticePointsAtTheMac() {
-        let plan = UpgradePlan(hello: hello("0.1.0", "bbbbbbb", build: 1300),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        guard let skew = plan.skew else { return XCTFail("expected skew") }
-        XCTAssertEqual(skew.notice.short, "远程上的 Argo 较新")
-        XCTAssertTrue(skew.notice.title.contains("请把这台 Mac 上的 Argo 升级到新版本"), skew.notice.title)
-        XCTAssertTrue(skew.notice.isDowngrade)
-    }
-
-    func testANewerRunningBuildNeedsTheDowngradeConfirmation() {
-        let plan = UpgradePlan(hello: hello("0.1.0", "bbbbbbb", build: 1300),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        XCTAssertEqual(plan.skew?.isDowngrade, true)
-        XCTAssertTrue(plan.needsConfirmation)
-        XCTAssertEqual(plan.key, "linux-amd64/argo", "the caller decides; the plan only flags the risk")
-        // The guard the session calls: no push without the confirmation. If
-        // this check is removed (mutation), both assertions go red.
-        XCTAssertFalse(plan.allowsPush(confirmed: false))
-        XCTAssertTrue(plan.allowsPush(confirmed: true))
-        // Nothing to push is never allowed, confirmed or not.
-        XCTAssertFalse(UpgradePlan(hello: hello("0.2.0", "old", build: 1000),
-                                   manifest: manifest(build: 1264), autoInstall: false)
-                        .allowsPush(confirmed: true))
-    }
-
-    /// An old loomd has no build field; it reads as 0, so the bundled build is
-    /// newer and this is an ordinary upgrade.
-    func testMissingRunningBuildIsZero() {
-        let plan = UpgradePlan(hello: hello("0.1.0", "old", build: nil),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        XCTAssertEqual(plan.skew?.runningBuild, 0)
-        XCTAssertEqual(plan.skew?.isDowngrade, false)
-        XCTAssertTrue(plan.skew?.upgradeText.hasPrefix("build 0（old）") ?? false)
-    }
-
-    /// The build is part of the identity: a rebuild of the same commit still
-    /// moves the dev machine to this Mac's copy.
-    func testSameVersionAndCommitButDifferentBuildStillPushes() {
-        let plan = UpgradePlan(hello: hello("0.3.0", "new", build: 1200),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        XCTAssertEqual(plan.skew?.runningBuild, 1200)
-        XCTAssertEqual(plan.key, "linux-amd64/argo")
-        let same = UpgradePlan(hello: hello("0.3.0", "new", build: 1264),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        XCTAssertNil(same.skew)
-        XCTAssertNil(same.key)
-    }
-
-    /// K-4: the notice is recomputed from every hello, so a mid-session push by
-    /// another Mac appears and a rollback back to our build clears it.
-    func testMidSessionHelloChangesAndClearsTheNotice() {
-        let bundle = manifest(build: 1264)
-        let matching = hello("0.3.0", "new", build: 1264)
-        let newer = hello("0.3.0", "newer", build: 1300)
-        XCTAssertNil(LoomdSkew.notice(hello: matching, manifest: bundle))
-        guard let notice = LoomdSkew.notice(hello: newer, manifest: bundle) else {
-            return XCTFail("a changed hello must produce a notice")
-        }
-        XCTAssertTrue(notice.isDowngrade)
-        XCTAssertEqual(notice.short, "远程上的 Argo 较新")
-        XCTAssertNil(LoomdSkew.notice(hello: matching, manifest: bundle),
-                     "a rollback to our build clears the persistent warning")
-        XCTAssertNil(LoomdSkew.notice(hello: matching, manifest: nil))
-    }
-
-    /// S-3: autoInstall off must still produce the skew, even though nothing is
-    /// pushed and no dialog note is queued.
-    func testAutoInstallOffKeepsTheSkewForTheStatusBar() {
-        let plan = UpgradePlan(hello: hello("0.2.0", "old", build: 1000),
-                               manifest: manifest(build: 1264), autoInstall: false)
-        XCTAssertNil(plan.key)
-        XCTAssertTrue(plan.notes.isEmpty, "this is a status-bar warning, not a startup dialog")
-        XCTAssertEqual(plan.skew?.bundledBuild, 1264)
-        XCTAssertTrue(plan.skew?.isDowngrade == false)
-    }
-
-    /// S-1: a gateway refusal (including 「拒绝降级：…」) is shown as the server
-    /// wrote it; other failures keep the running-version context.
-    func testGatewayRefusalTextIsShownVerbatim() {
-        let refusal = "拒绝降级：开发机上运行的是较新的 Argo（build 1300），这台 Mac 上的 Argo 自带的是 build 1264。"
-        XCTAssertEqual(LoomdUpgradeFailure.note(GatewayError.rejected(refusal), running: "build 1300"),
-                       refusal)
-        let network = LoomdUpgradeFailure.note(GatewayError.network("连接断开"), running: "build 1300")
-        XCTAssertTrue(network.contains("build 1300") && network.contains("连接断开"), network)
-        XCTAssertEqual(LoomdUpgradeFailure.note(GatewayError.rejected(""), running: "x"),
-                       "Argo 升级失败，继续使用远程上现有的 x：\(GatewayError.rejected("").localizedDescription)")
-    }
-
-    func testBundleRefusesPathsOutsideItself() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("loomkit-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let root = dir.appendingPathComponent("remote", isDirectory: true)
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("linux-amd64"), withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: root.appendingPathComponent("linux-amd64/argo"))
-        try Data("secret".utf8).write(to: dir.appendingPathComponent("outside"))
-        let files = ["linux-amd64/argo": Manifest.File(sha256: sha, size: 1), "../outside": Manifest.File(sha256: sha, size: 1),
-                     "linux-arm64/argo": Manifest.File(sha256: "bad", size: 1)]
-        let bundle = RemoteBundle(root: root, manifest: Manifest(loomd: nil, files: files))
-        XCTAssertNotNil(bundle.url("linux-amd64/argo"))
-        XCTAssertNil(bundle.url("../outside"))
-        XCTAssertNil(bundle.url("linux-arm64/argo"))
-    }
-}
 
 final class HostTests: XCTestCase {
     func paired() -> LoomHost {
@@ -633,7 +449,6 @@ final class HostTests: XCTestCase {
 
     func testRoundTrip() throws {
         var host = paired()
-        host.autoInstall = false
         host.socksPort = 34400
         XCTAssertEqual(try JSONDecoder().decode(LoomHost.self, from: JSONEncoder().encode(host)), host)
     }
@@ -699,65 +514,4 @@ final class CrashLimiterTests: XCTestCase {
         XCTAssertTrue(limiter.shouldReload(now: t.addingTimeInterval(200)))
     }
 
-}
-
-extension UpgradePlanTests {
-    // MARK: IN-05: same build, another commit
-
-    /// Two Macs built from different branches at the same depth carry the
-    /// same build number. Pushing that automatically made them replace each
-    /// other's loomd on every connection; it now waits for the user.
-    func testSameBuildFromAnotherCommitNeedsConfirmation() {
-        let plan = UpgradePlan(hello: hello("0.1.0", "aaaaaaa1", build: 1264),
-                               manifest: manifest(build: 1264), autoInstall: true)
-        guard let skew = plan.skew else { return XCTFail("another commit is a skew") }
-        XCTAssertTrue(skew.isSameBuildConflict)
-        XCTAssertFalse(skew.isDowngrade)
-        XCTAssertTrue(plan.needsConfirmation)
-        XCTAssertFalse(plan.allowsPush(confirmed: false), "no automatic replacement (mutation guard)")
-        XCTAssertTrue(plan.allowsPush(confirmed: true))
-        XCTAssertEqual(skew.notice.short, "Argo 来自另一个提交")
-        XCTAssertTrue(skew.notice.isReplace)
-        XCTAssertFalse(skew.notice.isDowngrade)
-        XCTAssertTrue(skew.notice.title.contains("aaaaaaa → new") && skew.notice.title.contains("「替换…」"), skew.notice.title)
-        // IN-10 merge: with automatic upgrades off a reconnect pushes nothing,
-        // so the notice names the switch and offers no 「替换…」.
-        let off = skew.notice(autoInstall: false)
-        XCTAssertFalse(off.isReplace)
-        XCTAssertTrue(off.title.contains("关闭了自动升级") && !off.title.contains("「替换…」"), off.title)
-        // Build 0 has no number (make install, old packages): ordinary upgrade.
-        let unnumbered = UpgradePlan(hello: hello("0.1.0", "devbuild", build: 0),
-                                     manifest: manifest(build: 0), autoInstall: true)
-        XCTAssertEqual(unnumbered.skew?.isSameBuildConflict, false)
-        XCTAssertTrue(unnumbered.allowsPush(confirmed: false))
-    }
-
-    // MARK: IN-06: a rolled-back binary is not pushed again
-
-    func testRolledBackBinaryIsNotPushedAndTheBarSaysWhy() {
-        let rolled = RolledBackLoomd(sha256: sha, reason: "没有在时限内通过健康检查")
-        var h = hello("0.1.0", "old", build: 1206)
-        h.rolledBack = [rolled]
-        let plan = UpgradePlan(hello: h, manifest: manifest(build: 1264), autoInstall: true)
-        XCTAssertNil(plan.key, "the rolled-back sha must not be pushed again")
-        XCTAssertEqual(plan.rolledBack, rolled)
-        XCTAssertFalse(plan.allowsPush(confirmed: true))
-        XCTAssertTrue(plan.notes.isEmpty, "a status-bar notice, not a startup dialog")
-        guard let notice = LoomdSkew.notice(hello: h, manifest: manifest(build: 1264)) else {
-            return XCTFail("the status bar must keep explaining")
-        }
-        XCTAssertEqual(notice.short, "这个版本已回滚")
-        XCTAssertTrue(notice.title.contains("没有在时限内通过健康检查") && notice.title.contains(RemoteHint.command("rollbacks clear"))
-                      && notice.title.contains(RemoteHint.command("logs --component supervise"))
-                      && notice.title.contains("build 1206"), notice.title)
-        XCTAssertFalse(notice.isDowngrade || notice.isReplace, "no push entry for a rolled-back version")
-        // Another sha (a newer package) is pushed as usual.
-        h.rolledBack = [RolledBackLoomd(sha256: String(repeating: "b", count: 64), reason: "退出")]
-        XCTAssertEqual(UpgradePlan(hello: h, manifest: manifest(build: 1264), autoInstall: true).key, "linux-amd64/argo")
-        XCTAssertEqual(LoomdSkew.notice(hello: h, manifest: manifest(build: 1264))?.short, "远程上的 Argo 较旧")
-        // Once the dev machine runs our build, nothing is shown at all.
-        var same = hello("0.3.0", "new", build: 1264)
-        same.rolledBack = [rolled]
-        XCTAssertNil(LoomdSkew.notice(hello: same, manifest: manifest(build: 1264)))
-    }
 }

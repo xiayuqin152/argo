@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {
-  tidyQuote, turnOf, quoteSource, quoteBlock, quotePreview, terminalQuote, webQuote, QUOTE_MAX, QUOTE_FOLD, answerQuote, pathQuote, requirementsQuote, quoteTargetOrder, workspaceTerminals } from '../../js/quote-model.js';
+  tidyQuote, turnOf, quoteSource, quoteBlock, quotePreview, terminalQuote, messageQuote, messageComment, webQuote, QUOTE_MAX, QUOTE_FOLD, answerQuote, pathQuote, requirementsQuote, quoteTargetOrder, workspaceTerminals } from '../../js/quote-model.js';
 import { CodeContexts, MAX_CODE_CONTEXTS } from '../../js/code-context-model.js';
 import { pickTarget } from '../../js/linkage.js';
 
@@ -35,6 +35,25 @@ test('tidyQuote: no ANSI or control characters, CRLF folded, the TUI gutter remo
   assert.equal(tidyQuote('\n  \x1b[1m⏺ 第一行\x1b[0m  \r\n    缩进的第二行\r\n\n'), '⏺ 第一行\n  缩进的第二行');
   assert.equal(tidyQuote('a\x07b\x1b]0;title\x07c'), 'abc');
   assert.equal(tidyQuote('x y'), 'x y');
+});
+
+test('tidyQuote handles huge line counts and still applies the byte limit after cleaning', () => {
+  const oversized = 'A\n'.repeat(130000);
+  for (const result of [
+    terminalQuote(oversized, { agent: 'X' }),
+    messageQuote(oversized),
+    messageComment(oversized),
+  ]) assert.match(result.error, /64 KiB/, 'oversized cleaned text returns the existing error instead of RangeError');
+
+  const wrapped = '\n'.repeat(130000) + '  保留😀中文' + '\r\n'.repeat(130000);
+  for (const result of [
+    terminalQuote(wrapped, { agent: 'X' }),
+    messageQuote(wrapped),
+    messageComment(wrapped),
+  ]) {
+    assert.ok(result.quote, result.error);
+    assert.ok(result.quote.text.includes('保留😀中文'));
+  }
 });
 
 test('turnOf: the output belongs to the last prompt at or above it', () => {

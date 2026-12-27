@@ -42,10 +42,10 @@ export function cleanNote(text) {
 // The stored notes through util.js `store`, read fresh (another tab may have
 // written since). A newer or broken value is kept as is and read-only (D68)
 // until backed up; the page then runs with none.
-export function readNotes(store) {
-  const got = parseNotes(store.get(NOTES_KEY, null));
+export function readNotes(store, key = NOTES_KEY) {
+  const got = parseNotes(store.get(key, null));
   if (got.ok) return got.notes;
-  store.reject(NOTES_KEY, got.why);
+  store.reject(key, got.why);
   return emptyNotes();
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -25,7 +26,16 @@ type vt struct {
 	pos    int64 // stream offset after the last byte fed
 	lastCP int64
 	cps    []checkpoint
-	sizes  []Geometry // PTY dimensions at byte boundaries, retained with replay
+	// seqStart is where the currently open escape sequence or multi-byte
+	// character started, and lastSeqEnd is where the last completed one
+	// ended. While the stream is safe, every byte offset in
+	// [lastSeqEnd, pos] is a ground single-byte boundary.
+	seqStart   int64
+	lastSeqEnd int64
+	sizes      []Geometry // PTY dimensions at byte boundaries, retained with replay
+	// modeChanges records every tracked-mode change with its stream offset,
+	// so any replay offset has the exact modes in effect there.
+	modeChanges []modePoint
 	// modePoints records alternate-screen transitions with their stream
 	// offset, so a search result can tell whether it was produced there.
 	modePoints []modePoint
@@ -134,6 +144,9 @@ func newVT() *vt {
 		modes: defaultModes,
 		cps:   []checkpoint{{0, defaultModes}},
 		sizes: []Geometry{{Cols: 80, Rows: 24}},
+		modeChanges: []modePoint{
+			{0, defaultModes},
+		},
 		modePoints: []modePoint{
 			{0, defaultModes},
 		},
@@ -232,9 +245,17 @@ func (v *vt) Feed(p []byte) {
 				}
 			}
 		}
+		wasSafe := v.Safe()
 		v.step(p[i])
 		v.pos++
 		i++
+		if nowSafe := v.Safe(); nowSafe != wasSafe {
+			if nowSafe {
+				v.lastSeqEnd = v.pos
+			} else {
+				v.seqStart = v.pos - 1
+			}
+		}
 		if v.pos-v.lastCP >= checkpointEvery && v.Safe() {
 			v.cps = append(v.cps, checkpoint{v.pos, v.modes})
 			v.lastCP = v.pos
@@ -260,6 +281,14 @@ func (v *vt) Prune(start int64) {
 	}
 	// Keep the last mode change before start: it still describes the modes at
 	// the new replay boundary.
+	m := 0
+	for m+1 < len(v.modeChanges) && v.modeChanges[m+1].off <= start {
+		m++
+	}
+	if m > 0 {
+		v.modeChanges = append(v.modeChanges[:0], v.modeChanges[m:]...)
+	}
+	// Keep the last alternate-screen change before start for search results.
 	j := 0
 	for j+1 < len(v.modePoints) && v.modePoints[j+1].off <= start {
 		j++
@@ -269,18 +298,25 @@ func (v *vt) Prune(start int64) {
 	}
 }
 
-// setModes updates the tracked modes and records only alternate-screen
-// transitions at stream offset off.
+// setModes updates the tracked modes and records the change at stream offset
+// off in modeChanges; alternate-screen transitions are also recorded in
+// modePoints for search.
 func (v *vt) setModes(modes modeSet, off int64) {
 	if modes == v.modes {
 		return
 	}
 	wasAlt := v.modes&altModes != 0
 	v.modes = modes
+	last := len(v.modeChanges) - 1
+	if last >= 0 && v.modeChanges[last].off == off {
+		v.modeChanges[last].modes = modes
+	} else {
+		v.modeChanges = append(v.modeChanges, modePoint{off, modes})
+	}
 	if (modes&altModes != 0) == wasAlt {
 		return
 	}
-	last := len(v.modePoints) - 1
+	last = len(v.modePoints) - 1
 	if last >= 0 && v.modePoints[last].off == off {
 		v.modePoints[last].modes = modes
 		return
@@ -288,15 +324,39 @@ func (v *vt) setModes(modes modeSet, off int64) {
 	v.modePoints = append(v.modePoints, modePoint{off, modes})
 }
 
-// ReplayPoint is the oldest checkpoint at or after start, or the current
-// position with the current modes when the buffer holds none.
+// ReplayPoint is the oldest checkpoint at or after start. When none remains:
+//   - while the stream is safe, every offset in [lastSeqEnd, pos] is a ground
+//     single-byte boundary, so a replay starts at max(start, lastSeqEnd) with
+//     the exact modes there;
+//   - while an escape sequence or character is still open, a replay may only
+//     start at a safe offset before its start (safeOff < seqStart); otherwise
+//     the whole retained window is inside the open sequence and the current
+//     position is returned as a fallback that callers withhold.
 func (v *vt) ReplayPoint(start int64) checkpoint {
 	for _, cp := range v.cps {
 		if cp.off >= start {
 			return cp
 		}
 	}
+	if v.Safe() {
+		if off := max(start, v.lastSeqEnd); off < v.pos {
+			return checkpoint{off, v.modesAt(off)}
+		}
+		return checkpoint{v.pos, v.modes}
+	}
+	if safeOff := max(start, v.lastSeqEnd); safeOff < v.seqStart {
+		return checkpoint{safeOff, v.modesAt(safeOff)}
+	}
 	return checkpoint{v.pos, v.modes}
+}
+
+// modesAt returns the exact tracked modes in effect at stream offset off.
+func (v *vt) modesAt(off int64) modeSet {
+	i := sort.Search(len(v.modeChanges), func(i int) bool { return v.modeChanges[i].off > off }) - 1
+	if i < 0 {
+		return defaultModes
+	}
+	return v.modeChanges[i].modes
 }
 
 func (v *vt) step(c byte) {

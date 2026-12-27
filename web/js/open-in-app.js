@@ -120,7 +120,7 @@ function paint(box) {
   const rows = h('div.oi-rows', ...draftRows(box));
   const addBtn = h('button.btn.sm', { type: 'button', disabled: !ready || state.draft.length >= MAX_CUSTOM,
     onclick: () => { state.draft.push({ label: '', command: '' }); state.dirty = true; paint(box); } }, '添加 App');
-  const saveBtn = h('button.btn.sm.primary', { type: 'button', disabled: saving, onclick: () => save(box) }, '保存');
+  const saveBtn = h('button.btn.sm.primary', { type: 'button', disabled: !ready || saving, onclick: () => save(box) }, '保存');
   const refreshBtn = h('button.btn.sm', { type: 'button', disabled: saving, onclick: () => refresh() }, '重新检测');
   const custom = h('div.set-group', { role: 'group', 'aria-labelledby': 'open-in-app-custom' },
     h('h3#open-in-app-custom', '自定义 App'),
@@ -160,6 +160,7 @@ function draftRows(box) {
 }
 
 async function save(box) {
+  if (!ready || saving) return;
   const text = saveProblem(state.draft);
   state.error = text;
   if (text) { paint(box); return; }
@@ -179,6 +180,7 @@ async function save(box) {
 async function refresh() {
   state.error = '';
   ready = false;
+  if (mounted?.box?.isConnected) mounted.render();
   const answer = await askCatalog();
   if (!answer) { state.error = 'Mac 没有回应；稍后再试'; if (mounted?.box?.isConnected) mounted.render(); return; }
   if (mounted?.box?.isConnected) mounted.render();

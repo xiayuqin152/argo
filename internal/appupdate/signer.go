@@ -338,9 +338,7 @@ func encodeTLV(tag, body []byte) []byte {
 }
 
 // SignerLabel is the short form messages show.
-func SignerLabel(s string) string { return signerLabel(s) }
-
-func signerLabel(s string) string {
+func SignerLabel(s string) string {
 	if s == "" {
 		return "临时签名（ad-hoc）"
 	}

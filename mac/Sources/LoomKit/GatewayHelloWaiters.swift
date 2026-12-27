@@ -3,7 +3,7 @@ import Foundation
 
 /// Waits for the whole bounded connection cycle, rather than imposing a second
 /// deadline that can cut off its retries. Tunnel bounds each attempt and calls
-/// finish on exhaustion/halt/stop. Explicit callers (e.g. upgrade) may still
+/// finish on exhaustion/halt/stop. Callers may also
 /// set a deadline. State transitions run on the supplied serial queue.
 public final class GatewayHelloWaiters: @unchecked Sendable {
     private struct Pending {

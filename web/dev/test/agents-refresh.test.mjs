@@ -30,7 +30,7 @@ function harness() {
     stampHost: (rows, hostID) => rows.map((row) => ({ ...row, hostID })), keepUnread: (rows) => rows,
     noteAutoResume() {}, confirmAgents: (wsId) => confirms.push(wsId), autoLimitNotified: { bound: () => new Map() },
     updateBadge() {}, scheduleExpiry() {}, startClock() {}, feed: null,
-    allPanes: () => [{ kind: 'agent-session', onAgents: (runs) => notices.push(runs === undefined ? null : [...runs]) }],
+    inspector: { onAgents: (runs) => notices.push(runs === undefined ? null : [...runs]) },
     loadFollowDetail: (run) => followed.push(run),
     bus: { emit: (event, payload) => publications.push({ event, payload, rows: clone([...app.agentsByWs.bound(payload?.hostID || state.hostID).entries()]) }) },
     setTimeout(fn) { const id = timers.size + 1; timers.set(id, fn); return id; }, clearTimeout: (id) => timers.delete(id),
@@ -80,7 +80,7 @@ function harness() {
   Object.assign(context, { follow() {}, relatedRuns: () => new Set(), isLeader: () => false, cliLabel: String,
     savePaneLeaf: (key, fields) => leafWrites.push([key, { ...fields }]) });
   vm.runInContext(source.slice(source.indexOf('function clearAskReply'), source.indexOf('function askReply(p')), context);
-  vm.runInContext(source.slice(source.indexOf('function leadRecord'), source.indexOf("registerPaneType('agent-session'")) + '\nthis.Pane=AgentSessionPane;', context);
+  vm.runInContext(source.slice(source.indexOf('function leadRecord'), source.indexOf("setAgentRename((p, title)")) + '\nthis.Pane=SessionInfo;', context);
   function pane() {
     const draws = [];
     const p = Object.assign(Object.create(context.Pane.prototype), {
@@ -90,12 +90,11 @@ function harness() {
       memberReadings: new Map(), readingLeaf: {}, newOut: document.createElement('button'), offReadingSave() {},
       detailConditional: null, detailPatchSeq: 0,
       disposed: false, loading: false, needsRefresh: false, agent: { run: 'r' },
-      el: Object.assign(document.createElement('div'), { offsetParent: {} }), body: document.createElement('div'),
+      body: document.createElement('div'),
       updateHeader() {},
       render() { draws.push({ state: this.selected === null ? 'team' : this.member?.data ? 'content' : this.member?.error ? 'error' : 'spinner', data: this.member?.data, error: this.member?.error }); },
     });
-    p.el.append(p.body);
-    document.body.append(p.el);
+    document.body.append(p.body);
     return { p, draws };
   }
   return { app, state, catalogs, context, requests, publications, notices, followed, confirms, leafWrites, timers, service, pane, refresh: context.refresh, queue: context.queue, invalidate: context.invalidate, clearHost: context.clearHost, agent304, agentForce304, agentValidators };
@@ -401,7 +400,7 @@ test('20 hidden panes only update their headers and defer relevant detail work',
     const { p } = h.pane();
     p.run = `r${i}`;
     p.detail = {};
-    p.el.offsetParent = null;
+    p.body.remove();
     p.updateHeader = () => headers++;
     p.onAgents(new Set(['r0']));
     assert.equal(p.needsRefresh, i === 0);
@@ -430,8 +429,6 @@ test('a new parent generation rejects old member replies and keeps existing data
 });
 
 test('member 404 invalidates old content, including the lead; transient errors stay explicit', async () => {
-  // The saved selection is gone too: the pane returns to the team default
-  // and its layout leaf forgets the member (team selection restore).
   for (const id of ['m1', 'lead']) {
     const h = harness();
     const { p, draws } = await selectedPane(h, id);
@@ -440,7 +437,7 @@ test('member 404 invalidates old content, including the lead; transient errors s
     await read;
     assert.equal(p.selected, null);
     assert.equal(p.member, null);
-    assert.deepEqual(h.leafWrites.at(-1), ['agent-session:r@team', { memberId: undefined }]);
+    assert.deepEqual(h.leafWrites, [], 'selection stays local to the dialog');
     assert.deepEqual(draws.map((d) => d.state), ['team']);
   }
   const h = harness();
@@ -597,7 +594,7 @@ test('a followed agent re-reads its detail on a 304 even though the summary is u
 test('200 broadcasts workspace scope and 304 passes summaryChanged: false to session panes', async () => {
   const h = harness();
   const calls = [];
-  h.context.allPanes = () => [{ kind: 'agent-session', onAgents: (runs, opts) => calls.push({ runs: runs ? [...runs] : null, opts }) }];
+  h.context.inspector = { onAgents: (runs, opts) => calls.push({ runs: runs ? [...runs] : null, opts }) };
   const first = h.refresh('w1', new Set(['r']));
   h.requests.at(-1).resolve([{ run: 'r', state: 'working' }]);
   await first;
@@ -611,7 +608,7 @@ test('200 broadcasts workspace scope and 304 passes summaryChanged: false to ses
   assert.deepEqual({ runs: calls.at(-1).runs, opts: { ...calls.at(-1).opts } }, { runs: ['r'], opts: { summaryChanged: false } });
 });
 
-test('AgentSessionPane.onAgents skips DOM rebuilds on 304 while preserving detail reloads and stale-agent recovery', () => {
+test('SessionInfo.onAgents skips DOM rebuilds on 304 while preserving detail reloads and stale-agent recovery', () => {
   const h = harness();
   h.context.isLeader = () => true;
   const card = { run: 'r', state: 'working', leader: true };
@@ -635,14 +632,14 @@ test('AgentSessionPane.onAgents skips DOM rebuilds on 304 while preserving detai
   assert.equal(p.memberNeedsRefresh, true);
 
   // Hidden relevant 304 marks needsRefresh without rebuilding.
-  p.el.offsetParent = null;
+  p.body.remove();
   p.needsRefresh = false;
   p.onAgents(new Set(['r']), { summaryChanged: false });
   assert.equal(p.needsRefresh, true);
   assert.deepEqual({ headers, summaries, ledgers, reloads }, { headers: 0, summaries: 0, ledgers: 0, reloads: 1 });
 
   // Stale this.agent on 304 (e.g. after reconnect): detected as changed and updates header/ledger/summary + schedules reload.
-  p.el.offsetParent = {};
+  h.context.document.body.append(p.body);
   const newerCard = { run: 'r', state: 'waiting', leader: true };
   h.app.agents.set('r', newerCard);
   p.onAgents(new Set(['r']), { summaryChanged: false });
@@ -677,6 +674,7 @@ test('scheduleExpiry pauses while hidden and emits agents on visibility restore'
   const visSrc = source.slice(source.indexOf("document.addEventListener('visibilitychange'"), source.indexOf("for (const event of ['agents'"));
   const expSrc = source.slice(source.indexOf('let expiryTimer ='), source.indexOf('const followSeen ='));
   const schedSrc = source.slice(source.indexOf('function scheduleExpiry()'), source.indexOf('export const rescheduleAttention'));
+  ctx.inspector = null;
   vm.runInContext(`${expSrc}\n${schedSrc}\n${visSrc}\nthis.scheduleExpiry = scheduleExpiry;`, ctx);
 
   ctx.scheduleExpiry();
@@ -706,21 +704,6 @@ test('readWorkspaceAgents prunes only removed runs from autoLimitNotified', asyn
   h.requests.at(-1).resolve([{ run: 'keep', state: 'done' }]);
   await second;
   assert.deepEqual([...notified], ['keep']);
-});
-
-test('hasNewProcessText preserves greedy prefix and tombstone matching', () => {
-  const start = source.indexOf('function hasNewProcessText(');
-  const end = source.indexOf('function memberContentMark(', start);
-  const fn = vm.runInNewContext(source.slice(start, end) + '\nhasNewProcessText', {});
-  assert.equal(fn(['a', 'b'], ['a', 'b']), false);
-  assert.equal(fn(['a', 'b', 'c'], ['a', 'b']), false);
-  assert.equal(fn(['a', 'b'], ['a', 'b', 'c']), true);
-  assert.equal(fn(['', 'alpha-beta', ''], ['', 'alpha', '']), false);
-  assert.equal(fn(['foo bar', 'baz'], ['baz', 'foo']), false);
-  assert.equal(fn(['dup'], ['dup', 'dup']), true, 'a single retained entry can only be consumed once');
-  assert.equal(fn(['dup', 'dup'], ['dup', 'dup']), false);
-  assert.equal(fn(['prefix', 'ab', 'a'], ['prefix', 'a', 'ab']), true, 'tombstoning preserves greedy first-match consumption order');
-  assert.equal(fn(['prefix', 'a', 'ab'], ['prefix', 'ab', 'a']), false);
 });
 
 test('durationNode ticks with null siblings without re-sorting', async () => {

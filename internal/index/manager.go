@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"loom/internal/perfmode"
 )
@@ -94,7 +95,7 @@ type rootRunner struct {
 	headCheck bool // background git HEAD fingerprint check pending
 	paths     map[string]struct{}
 	running   bool
-	waiters   []chan struct{}
+	waiters   chan struct{} // all Wait calls for this busy period
 	saveTimer *time.Timer
 	saves     sync.WaitGroup
 	head      string // git HEAD fingerprint at the last full sync
@@ -174,16 +175,29 @@ func checkRoot(root string) error {
 // the cached index is loaded (queries can use it at once) and then compared
 // with the current file list. For a root already known it schedules a
 // background check of git HEAD (branch switch) at most every
-// HeadCheckInterval. It never blocks on indexing or disk I/O.
+// HeadCheckInterval. If a Release is in progress, Ensure waits for its save.
 func (m *Manager) Ensure(root string) error {
-	_, err := m.ensure(root)
+	return m.EnsureContext(context.Background(), root)
+}
+
+// EnsureContext lets callers stop waiting for retirement without canceling
+// work shared with other users of this root.
+func (m *Manager) EnsureContext(ctx context.Context, root string) error {
+	_, err := m.ensure(ctx, root)
 	return err
 }
 
-func (m *Manager) ensure(root string) (*rootRunner, error) {
-	r, err := m.runner(root, true)
+func (m *Manager) ensure(ctx context.Context, root string) (*snapshot, error) {
+	r, started, err := m.runnerContext(ctx, root, true)
 	if err != nil {
 		return nil, err
+	}
+	snap, refresh := r.idx.currentSnapshot()
+	if refresh {
+		r.enqueue(nil)
+	}
+	if started || refresh {
+		return snap, nil
 	}
 	r.mu.Lock()
 	check := r.loaded && !r.running && !r.refresh && !r.headCheck && time.Since(r.headAt) >= m.headEvery
@@ -195,31 +209,45 @@ func (m *Manager) ensure(root string) (*rootRunner, error) {
 	if check {
 		r.signal()
 	}
-	return r, nil
+	return snap, nil
 }
 
 func (m *Manager) runner(root string, create bool) (*rootRunner, error) {
+	r, _, err := m.runnerContext(context.Background(), root, create)
+	return r, err
+}
+
+// The bool reports a newly started runner. Its first full sync already
+// includes this request, even if it has taken the work before we return.
+func (m *Manager) runnerContext(ctx context.Context, root string, create bool) (*rootRunner, bool, error) {
 	if err := checkRoot(root); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	m.mu.Lock()
 	for r := m.roots[root]; r != nil && r.retired != nil && !m.closed; r = m.roots[root] {
 		done := r.retired
 		m.mu.Unlock()
-		<-done
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
 		m.mu.Lock()
 	}
 	defer m.mu.Unlock()
 	if m.closed {
-		return nil, errClosed
+		return nil, false, errClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	if r := m.roots[root]; r != nil || !create {
 		if r != nil && create {
 			r.lastUsed = time.Now()
 		}
-		return r, nil
+		return r, false, nil
 	}
-	ctx, cancel := context.WithCancel(m.ctx)
+	runnerCtx, cancel := context.WithCancel(m.ctx)
 	r := &rootRunner{
 		idx:      newRootIndex(root, m.cfg),
 		cancel:   cancel,
@@ -230,9 +258,9 @@ func (m *Manager) runner(root string, create bool) (*rootRunner, error) {
 	}
 	m.roots[root] = r
 	m.wg.Add(1)
-	go m.loop(ctx, r)
+	go m.loop(runnerCtx, r)
 	r.signal()
-	return r, nil
+	return r, true, nil
 }
 
 func (r *rootRunner) signal() {
@@ -247,42 +275,59 @@ func (r *rootRunner) signal() {
 // deleted ones dropped, new ones added when the listing rules accept them.
 // Calls are coalesced. It starts the root's index if needed.
 func (m *Manager) Update(root string, paths []string) error {
-	r, err := m.runner(root, true)
-	if err != nil {
+	r, started, err := m.runnerContext(context.Background(), root, true)
+	if err != nil || started || len(paths) == 0 {
 		return err
 	}
-	if len(paths) == 0 {
-		return nil
-	}
+	r.enqueue(paths)
+	return nil
+}
+
+// Small roots can absorb a typical burst. For large roots, keep the
+// incremental plan until the backlog exceeds the size of a full listing.
+const minPendingPaths = 4096
+
+func (r *rootRunner) enqueue(paths []string) {
 	r.mu.Lock()
-	if r.paths == nil {
-		r.paths = map[string]struct{}{}
+	if len(paths) == 0 {
+		r.refresh = true
+	} else if !r.refresh {
+		limit := max(minPendingPaths, len(r.idx.snap.Load().files))
+		if r.paths == nil {
+			r.paths = make(map[string]struct{}, min(len(paths), limit))
+		}
+		for _, p := range paths {
+			r.paths[p] = struct{}{}
+			if len(r.paths) > limit {
+				r.refresh = true
+				break
+			}
+		}
 	}
-	for _, p := range paths {
-		r.paths[p] = struct{}{}
+	if r.refresh {
+		r.paths = nil
 	}
 	r.mu.Unlock()
 	r.signal()
-	return nil
 }
 
 // Refresh re-lists all files of root in the background (after a branch
 // switch, or to pick up changes made while nothing was watching).
 func (m *Manager) Refresh(root string) error {
-	r, err := m.runner(root, true)
-	if err != nil {
+	r, started, err := m.runnerContext(context.Background(), root, true)
+	if err != nil || started {
 		return err
 	}
-	r.mu.Lock()
-	r.refresh = true
-	r.mu.Unlock()
-	r.signal()
+	r.enqueue(nil)
 	return nil
 }
 
 func (m *Manager) loop(ctx context.Context, r *rootRunner) {
 	defer m.wg.Done()
 	defer close(r.exited)
+	// Reconcile a failed batch on the next request. A stale wake alone
+	// must leave the runner idle and the previous snapshot in StateError.
+	failed := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -319,40 +364,44 @@ func (m *Manager) loop(ctx context.Context, r *rootRunner) {
 				}
 				refresh = true
 			}
-			var (
-				head     string
-				haveHead bool
-			)
-			if headCheck && !refresh {
+			refresh = refresh || failed
+			var head string
+			if refresh || headCheck {
 				head = gitHeadFingerprint(r.idx.root)
-				if head != prevHead {
-					refresh = true
-					haveHead = true
-				} else {
-					checkedHead = true
+				refresh = refresh || head != prevHead
+				checkedHead = !refresh
+			}
+			var list []string
+			if !refresh {
+				if len(paths) == 0 {
+					continue
+				}
+				list = make([]string, 0, len(paths))
+				for p := range paths {
+					list = append(list, p)
 				}
 			}
-			if refresh {
-				if !haveHead {
-					head = gitHeadFingerprint(r.idx.root)
-				}
-				if err := r.idx.sync(ctx, nil); err == nil {
+			if err := r.idx.sync(ctx, list); err != nil {
+				if !failed {
+					// Let the next Ensure retry immediately. Further checks
+					// respect HeadCheckInterval while the error persists.
 					r.mu.Lock()
-					r.head, r.headAt = head, time.Now()
+					r.headAt = time.Time{}
 					r.mu.Unlock()
+					checkedHead = false
 				}
-				_ = r.idx.save() // a failed save only costs a rebuild later
+				failed = true
 				continue
 			}
-			if len(paths) == 0 {
-				continue
+			failed = false
+			if refresh {
+				r.mu.Lock()
+				r.head, r.headAt = head, time.Now()
+				r.mu.Unlock()
+				_ = r.idx.save(false) // a failed save only costs a rebuild later
+			} else {
+				m.scheduleSave(r)
 			}
-			list := make([]string, 0, len(paths))
-			for p := range paths {
-				list = append(list, p)
-			}
-			_ = r.idx.sync(ctx, list)
-			m.scheduleSave(r)
 		}
 	}
 }
@@ -369,7 +418,7 @@ func (m *Manager) scheduleSave(r *rootRunner) {
 		r.mu.Lock()
 		r.saveTimer = nil
 		r.mu.Unlock()
-		_ = r.idx.save()
+		_ = r.idx.save(false)
 	})
 }
 
@@ -381,17 +430,17 @@ func (r *rootRunner) setIdle() {
 }
 
 func (r *rootRunner) notifyLocked() {
-	for _, w := range r.waiters {
-		close(w)
+	if r.waiters != nil {
+		close(r.waiters)
+		r.waiters = nil
 	}
-	r.waiters = nil
 }
 
 // Wait blocks until the given roots have no queued or running work, or ctx
 // ends. Unknown roots are ignored.
 func (m *Manager) Wait(ctx context.Context, roots ...string) error {
 	for _, root := range roots {
-		r, err := m.runner(root, false)
+		r, _, err := m.runnerContext(ctx, root, false)
 		if err != nil {
 			return err
 		}
@@ -404,8 +453,10 @@ func (m *Manager) Wait(ctx context.Context, roots ...string) error {
 				r.mu.Unlock()
 				break
 			}
-			w := make(chan struct{})
-			r.waiters = append(r.waiters, w)
+			if r.waiters == nil {
+				r.waiters = make(chan struct{})
+			}
+			w := r.waiters
 			r.mu.Unlock()
 			select {
 			case <-w:
@@ -440,7 +491,7 @@ func (m *Manager) stop(r *rootRunner) error {
 	}
 	r.mu.Unlock()
 	r.saves.Wait()
-	return r.idx.save()
+	return r.idx.save(true)
 }
 
 // Close cancels all indexing, saves unsaved indexes and releases all roots.
@@ -515,11 +566,10 @@ type Stats struct {
 	EstimatedBytes uint64 `json:"estimatedBytes"`
 }
 
-// The estimate covers the struct and slice/map slots the index owns, plus
-// the strings themselves, once per index entry. Shared symbol slices (the
-// f-watch blob-oid reuse) are counted per root, not deduplicated.
+// Count file records and symbol slots, plus path and symbol text.
+// Shared symbol slices are counted once per root.
 const (
-	fileEstimateBytes   = 80 // fileData + its slice/map slots
+	fileEstimateBytes   = uint64(unsafe.Sizeof(fileData{}))
 	symbolEstimateBytes = 64 // entry + its slice slot
 )
 
@@ -548,16 +598,14 @@ func (m *Manager) Stats() Stats {
 }
 
 // snapshots ensures every root and returns their current snapshots.
-func (m *Manager) snapshots(roots []string) ([]rootSnap, error) {
+func (m *Manager) snapshots(ctx context.Context, roots []string) ([]rootSnap, error) {
 	snaps := make([]rootSnap, 0, len(roots))
 	for _, root := range roots {
-		r, err := m.ensure(root)
+		snap, err := m.ensure(ctx, root)
 		if err != nil {
 			return nil, err
 		}
-		if r != nil {
-			snaps = append(snaps, rootSnap{root: root, snap: r.idx.snap.Load()})
-		}
+		snaps = append(snaps, rootSnap{root: root, snap: snap})
 	}
 	return snaps, nil
 }
@@ -566,30 +614,70 @@ func (m *Manager) snapshots(roots []string) ([]rootSnap, error) {
 // limit matches, best first. Roots not indexed yet start indexing and
 // contribute what they already have (possibly nothing).
 func (m *Manager) Symbols(ctx context.Context, query string, roots []string, limit int) ([]Match, error) {
-	snaps, err := m.snapshots(roots)
+	return m.SymbolsResolved(ctx, query, roots, limit, nil)
+}
+
+// ResolvePath returns the physical path of an eligible indexed file, or
+// "" to skip it. Symbol search may call it concurrently across files.
+type ResolvePath func(root, path string) string
+
+type resolveFile func(root string, f *fileData) string
+
+// A save can arrive before its watch event. Validate the version that
+// supplied these locations and queue just the changed file for reindexing.
+func (m *Manager) checkedFiles(resolve ResolvePath) resolveFile {
+	if resolve == nil {
+		return nil
+	}
+	return func(root string, f *fileData) string {
+		path := filepath.Join(root, filepath.FromSlash(f.path))
+		real := resolve(root, path)
+		if real == "" {
+			return ""
+		}
+		st, err := os.Lstat(path)
+		if err != nil || !st.Mode().IsRegular() {
+			return ""
+		}
+		if versionOf(st) != f.fileVersion {
+			m.Invalidate(root, f.path)
+			return ""
+		}
+		return real
+	}
+}
+
+// SymbolsResolved counts only distinct, eligible matches toward limit.
+func (m *Manager) SymbolsResolved(ctx context.Context, query string, roots []string, limit int, resolve ResolvePath) ([]Match, error) {
+	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
-	return searchSymbols(ctx, snaps, query, limit)
+	return searchSymbols(ctx, snaps, query, limit, m.checkedFiles(resolve))
 }
 
 // Definition returns definition candidates for the identifier at the
 // 1-based line and UTF-16 column of the file at path, whose current
-// (possibly unsaved) text is content. Candidates are ordered: matching C++
-// qualifier, then same file > same directory > same root > other roots,
-// then same language family, then definitions before declarations. Go
-// "pkg.Name" is resolved through the file's imports to the package
-// directory. The cursor's own declaration is dropped when other candidates
-// exist. The caller reads the preview line itself.
+// (possibly unsaved) text is content. A matching Go import, receiver type
+// or C++ qualifier takes precedence over proximity. Otherwise prefer the
+// same file, directory, then root, breaking ties by language family and
+// definitions before declarations. The cursor's own declaration is dropped
+// when other candidates exist. The caller reads the preview line itself.
 func (m *Manager) Definition(ctx context.Context, path string, content []byte, line, column int, roots []string) ([]Match, error) {
+	return m.DefinitionResolved(ctx, path, content, line, column, roots, MaxDefinitions, nil)
+}
+
+// DefinitionResolved considers only eligible alternatives before dropping
+// the cursor's declaration. The current buffer need not exist on disk.
+func (m *Manager) DefinitionResolved(ctx context.Context, path string, content []byte, line, column int, roots []string, limit int, resolve ResolvePath) ([]Match, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("path %q must be absolute", path)
 	}
-	snaps, err := m.snapshots(roots)
+	snaps, err := m.snapshots(ctx, roots)
 	if err != nil {
 		return nil, err
 	}
-	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column)
+	return findDefinitions(ctx, snaps, filepath.Clean(path), content, line, column, limit, m.checkedFiles(resolve))
 }
 
 // Outline returns the symbols of one file from its current content, in

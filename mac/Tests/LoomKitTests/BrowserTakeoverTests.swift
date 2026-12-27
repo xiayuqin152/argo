@@ -44,6 +44,26 @@ final class BrowserTakeoverTests: XCTestCase {
         XCTAssertFalse(takesOver("G", shift: true), "⇧⌘G 仍是查找上一个")
     }
 
+    func testPointerTargetsViewRequiresVisibleInteractiveHit() {
+        XCTAssertTrue(BrowserTakeover.pointerTargetsView(
+            parked: false, hidden: false, hasOverlayHoles: false, inPreview: false, hitInView: true))
+        XCTAssertFalse(BrowserTakeover.pointerTargetsView(
+            parked: true, hidden: false, hasOverlayHoles: false, inPreview: false, hitInView: true),
+            "parked views must not intercept clicks")
+        XCTAssertFalse(BrowserTakeover.pointerTargetsView(
+            parked: false, hidden: true, hasOverlayHoles: false, inPreview: false, hitInView: true),
+            "hidden views must not intercept clicks")
+        XCTAssertFalse(BrowserTakeover.pointerTargetsView(
+            parked: false, hidden: false, hasOverlayHoles: true, inPreview: false, hitInView: true),
+            "clicks while an Argo overlay masks the browser view belong to Argo")
+        XCTAssertFalse(BrowserTakeover.pointerTargetsView(
+            parked: false, hidden: false, hasOverlayHoles: false, inPreview: true, hitInView: true),
+            "clicks on a scaled preview card expand the card instead of taking over")
+        XCTAssertFalse(BrowserTakeover.pointerTargetsView(
+            parked: false, hidden: false, hasOverlayHoles: false, inPreview: false, hitInView: false),
+            "clicks hitting a covering native overlay must not target the browser view")
+    }
+
     // MARK: UD-04 automatic hand-back
 
     private let limit = BrowserTakeoverIdle.limit

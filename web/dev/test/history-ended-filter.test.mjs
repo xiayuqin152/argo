@@ -190,7 +190,10 @@ test('explicit resume keeps current workspace/newTab and exact source host/sessi
     const app = { wsId: 'current', workspaces: [{ id: 'current' }, { id: 'original' }] };
     const handlers = new Map(), pending = [], requests = [], picked = new Map();
     const selected = row('ended-native', { ws: 'original', context: 'root:/original', profile: saved, resumeProfiles: ['automatic'] });
-    if (choice !== undefined) picked.set(vaultKey(selected), choice);
+    if (choice !== undefined) {
+      picked.set(`a\0${vaultKey(selected)}`, choice);
+      picked.set(`b\0${vaultKey(selected)}`, choice);
+    }
     const context = {
       app, vaultResumeTarget, vaultKey, picked, sessionCliChoice, cliLabel: name => name,
       profiles: [{ name: 'automatic', engine: 'claude', available: true }],
@@ -209,6 +212,6 @@ test('explicit resume keeps current workspace/newTab and exact source host/sessi
       { host: 'a', id: selected.id, body: { ws: 'current', engine: 'claude', source: selected.source, ...expected, context: '', newTab: true } },
       { host: 'b', id: selected.id, body: { ws: 'original', engine: 'claude', source: selected.source, ...expected, context: '', newTab: true } },
     ], label);
-    assert.deepEqual([...picked], choice === undefined ? [] : [[vaultKey(selected), choice]], label + ' preserves selection intent');
+    assert.deepEqual([...picked], choice === undefined ? [] : [[`a\0${vaultKey(selected)}`, choice], [`b\0${vaultKey(selected)}`, choice]], label + ' preserves selection intent');
   }
 });

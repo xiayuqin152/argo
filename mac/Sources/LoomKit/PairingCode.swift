@@ -5,9 +5,7 @@ import Foundation
 /// It is valid for 10 minutes and once only; the dev machine checks that.
 public struct PairingCode: Equatable, Sendable {
     public static let prefix = "argo1:"
-    /// What a remote still running Argo 1.0.9 prints. A new Argo pairs with
-    /// such a remote before it can push the upgrade (pairing is what lets it
-    /// connect at all), so parsing reads both prefixes; this is the only place.
+    /// Argo 1.0.9 pairing codes still use the original prefix.
     public static let legacyPrefix = "loom1:"
 
     /// Host name or IP address of the gateway (IPv6 without brackets).
@@ -22,6 +20,18 @@ public struct PairingCode: Equatable, Sendable {
     /// scanning use it to tell a code from other text).
     public static func appearsIn(_ text: String) -> Bool {
         text.contains(prefix) || text.contains(legacyPrefix)
+    }
+
+    /// Extracts the underlying pairing code from either a direct `argo1:` /
+    /// `loom1:` string or an `argotc1:` Tailcat pairing envelope, matching
+    /// `GatewayPairing.pair(text:name:)`'s dispatch order.
+    public static func extract(from text: String) -> PairingCode? {
+        if text.contains(TailcatCode.prefix) {
+            guard let transport = try? TailcatCode(parsing: text),
+                  let raw = transport.pair else { return nil }
+            return try? PairingCode(parsing: raw)
+        }
+        return try? PairingCode(parsing: text)
     }
 
     /// Parses a code; surrounding text is allowed (a terminal line copied

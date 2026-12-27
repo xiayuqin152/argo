@@ -210,7 +210,7 @@ try {
   assert.equal(await theme(), 'light');
   await flashFree('light');
   assert.deepEqual(await ev('window.__violations'), [], '没有 CSP 违规');
-  assert.equal(await ev(`getComputedStyle(document.body).backgroundColor`), 'rgb(241, 241, 243)');
+  assert.equal(await ev(`getComputedStyle(document.body).backgroundColor`), 'rgb(249, 249, 251)');
   console.log('  ✓ 存的是亮色：模块加载前画出的每一帧都是 light，body 背景是亮色令牌，无 CSP 违规');
 
   await page.emulateMedia({ colorScheme: 'light' });

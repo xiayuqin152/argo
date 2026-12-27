@@ -1,14 +1,74 @@
 package usagestats
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"loom/internal/agent/providers"
 )
+
+// The command-only write targets the first file profile. Another profile of
+// the same file can have a different home and must keep its own model rules.
+func TestClaimSameCommandDifferentHomes(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_CACHE_HOME", base)
+	t.Setenv("XDG_STATE_HOME", base)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("PATH", base)
+	t.Setenv("LOOM_CLI_PATH", base)
+	t.Setenv("SHELL", "/bin/false")
+	cli := filepath.Join(base, "persona")
+	writeFile(t, cli, "#!/bin/sh\nexec claude \"$@\"\n")
+	if err := os.Chmod(cli, 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(base, "loom", "config.json")
+	own := `{"name":"Own","engine":"claude","command":"persona","native_home":"` + base + `/private","models":["old"]}`
+	shared := `{"name":"Shared","engine":"claude","command":"persona"}`
+	writeFile(t, config, `{"profiles":[`+own+`,`+shared+`]}`)
+	providers.DetectCLIsNow()
+	defer providers.WaitDetectedCLIs()
+	homes, _, warnings := discoverHomes()
+	if len(warnings) != 0 {
+		t.Fatal(warnings)
+	}
+	var found bool
+	for _, h := range homes {
+		for _, w := range h.Wrappers {
+			if w.Name == "Shared" {
+				found = true
+				if w.Command != "" {
+					t.Errorf("shared profile offers a write to the private profile: %+v", w)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("shared profile missing from %+v", homes)
+	}
+	if err := providers.SetModels("persona", []string{"new"}); !errors.Is(err, providers.ErrInvalidModels) {
+		t.Errorf("private profile accepted shared models: %v", err)
+	}
+	writeFile(t, config, `{"profiles":[`+shared+`,`+own+`]}`)
+	if err := providers.SetModels("persona", []string{"old", "new"}); err != nil {
+		t.Fatal("private profile blocked shared claim:", err)
+	}
+	profiles, err := providers.ConfiguredProfiles()
+	if err != nil || len(profiles) != 2 || profiles[0].Name != "Shared" || !slices.Equal(profiles[0].Models, []string{"old", "new"}) ||
+		profiles[1].Name != "Own" || !slices.Equal(profiles[1].Models, []string{"old"}) {
+		t.Fatalf("claim changed the wrong profile: %+v, %v", profiles, err)
+	}
+}
 
 // A wrapper with its own home is already a separate CLI bucket. It cannot
 // receive shared-home attribution, and a declaration left by an older version
@@ -113,4 +173,80 @@ func TestClaimRejectsOwnHomeAndRemovesSharedAttribution(t *testing.T) {
 	if err := providers.SetModels("homecc", nil); err != nil {
 		t.Fatalf("clear legacy own-home rule: %v", err)
 	}
+}
+
+func TestScanPreservesConcurrentModelClaim(t *testing.T) {
+	base := t.TempDir()
+	claude := filepath.Join(base, "claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", claude)
+	t.Setenv("CODEX_HOME", filepath.Join(base, "codex"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Cleanup(providers.WaitDetectedCLIs)
+	wrapper := filepath.Join(base, "sharedcc")
+	writeFile(t, wrapper, "#!/bin/sh\nexec claude \"$@\"\n")
+	if err := os.Chmod(wrapper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(base, "config", "loom", "config.json")
+	writeFile(t, config, `{"profiles":[{"name":"Shared CC","engine":"claude","command":"`+wrapper+`"}]}`)
+	path := filepath.Join(claude, "projects", "-w", "test.jsonl")
+	writeFile(t, path, claudeRecord("e1", "2026-11-02T11:00:00+08:00", "/work/other", "vendor/m1", 40, 4, 0, 0))
+	svc, err := New(Options{StateFile: filepath.Join(base, "usage.json"), ConfigFile: config, Location: fixedNow().Location(), Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan(t, svc)
+	assertCLI := func(stage, want string, declared bool) {
+		t.Helper()
+		rows := svc.Summary(1).ByCLI
+		if len(rows) != 1 || rows[0].Name != want || rows[0].Input != 40 || rows[0].Declared != declared {
+			t.Fatalf("%s: got %+v, want %q with input=40 declared=%t", stage, rows, want, declared)
+		}
+	}
+	assertCLI("before claim", "Claude 系（未区分）", false)
+	applyDuringScan := func(models []string, want string, declared bool) {
+		t.Helper()
+		snapshot, resume := make(chan struct{}), make(chan struct{})
+		unpause := sync.OnceFunc(func() { close(resume) })
+		svc.now = func() time.Time {
+			select {
+			case <-snapshot:
+			default:
+				// scanOnce first reads the clock after discovering its homes.
+				close(snapshot)
+				<-resume
+			}
+			return fixedNow()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			defer close(done)
+			done <- svc.Scan(ctx)
+		}()
+		defer func() {
+			unpause()
+			<-done
+		}()
+		select {
+		case <-snapshot:
+		case <-ctx.Done():
+			t.Fatal("scan did not reach the profile snapshot")
+		}
+		if err := providers.SetModels(wrapper, models); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.ProfilesChanged(); err != nil {
+			t.Fatal(err)
+		}
+		assertCLI("while old scan is paused", want, declared)
+		unpause()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		assertCLI("after old scan publishes", want, declared)
+	}
+	applyDuringScan([]string{"vendor/m1"}, "Shared CC", true)
+	applyDuringScan(nil, "Claude 系（未区分）", false)
 }

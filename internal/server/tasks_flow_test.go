@@ -63,10 +63,11 @@ func TestTaskBaseFetchesOriginAndCreateTakesPerRepoBases(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	c := e.container()
-	id := e.projectFixture(c, "acme").ID
 	a, b := filepath.Join(c, "repos/a/main"), filepath.Join(c, "repos/b/main")
+	svc := filepath.Join(c, "repos/flat/svc")
+	id := e.taskWorkspace(a, b, svc).ID
 	origin := filepath.Join(e.home, "origin-a.git")
 	git(t, e.home, "clone", "-q", "--bare", a, origin)
 	git(t, a, "remote", "add", "origin", origin)
@@ -90,10 +91,9 @@ func TestTaskBaseFetchesOriginAndCreateTakesPerRepoBases(t *testing.T) {
 	if !rb.NoRemote || rb.Fetched || rb.Base != "master" {
 		t.Fatalf("b without origin: %+v", rb)
 	}
-	svc := filepath.Join(c, "repos/flat/svc")
 	gone := filepath.Join(e.home, "gone.git")
 	git(t, svc, "remote", "add", "origin", gone)
-	w := e.do(http.MethodPost, "/api/workspaces/"+id+"/task-base", map[string]any{"repo": "flat/svc", "branch": "t2"}, bearer)
+	w := e.do(http.MethodPost, "/api/workspaces/"+id+"/task-base", map[string]any{"repo": svc, "branch": "t2"}, bearer)
 	var bad struct{ Error, Local string }
 	json.Unmarshal(w.Body.Bytes(), &bad)
 	if w.Code != http.StatusBadGateway || bad.Local != "master" || !strings.Contains(bad.Error, gone) || !strings.Contains(bad.Error, "失败") {
@@ -114,8 +114,8 @@ func TestTaskBaseFetchesOriginAndCreateTakesPerRepoBases(t *testing.T) {
 
 	// Adding a repo to the task: the task's branch decides; an existing one needs no fetch.
 	git(t, svc, "branch", "t2")
-	e.api(http.MethodPost, "/api/workspaces/"+id+"/task-base", map[string]any{"repo": "flat/svc", "task": "t2"}, &rb)
-	if !rb.Existing || rb.Base != "t2" || rb.Fetched {
+	e.api(http.MethodPost, "/api/workspaces/"+id+"/task-base", map[string]any{"repo": "svc", "task": "t2"}, &rb)
+	if rb.Root != svc || !rb.Existing || rb.Base != "t2" || rb.Fetched {
 		t.Fatalf("existing task branch: %+v", rb)
 	}
 	if w := e.do(http.MethodPost, "/api/workspaces/"+id+"/task-base", map[string]any{"repo": "a", "task": "nope"}, bearer); w.Code != http.StatusNotFound {
@@ -350,9 +350,10 @@ func TestRetiredTaskCanBeRestored(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	c := e.container()
-	id := e.projectFixture(c, "acme").ID
+	svc := filepath.Join(c, "repos/flat/svc")
+	id := e.taskWorkspace(filepath.Join(c, "repos/a/main"), filepath.Join(c, "repos/b/main"), svc).ID
 	var tv wsTaskView
 	e.api(http.MethodPost, "/api/workspaces/"+id+"/tasks", map[string]any{"name": "t-back", "repos": []string{"a", "b"}, "requirement": map[string]string{"text": "接着改"}}, &tv)
 	retired := func(ws wsView) (bool, bool) {
@@ -391,7 +392,8 @@ func TestRetiredTaskCanBeRestored(t *testing.T) {
 		t.Fatalf("missing: %v", res.Missing)
 	}
 	// Still the same task: its name stays taken for a new one.
-	if w := e.do(http.MethodPost, "/api/workspaces/"+id+"/tasks", map[string]any{"name": "t-back", "repos": []string{"flat/svc"}}, bearer); w.Code != http.StatusConflict {
-		t.Fatalf("name reuse after restore: %d", w.Code)
+	msg, suggestion := e.conflict("/api/workspaces/"+id+"/tasks", map[string]any{"name": "t-back", "repos": []string{svc}})
+	if !strings.Contains(msg, "已存在") || suggestion != "t-back-2" {
+		t.Fatalf("name reuse after restore: %q %q", msg, suggestion)
 	}
 }

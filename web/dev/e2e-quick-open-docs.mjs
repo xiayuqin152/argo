@@ -123,6 +123,13 @@ async function runEngine(pw, engine) {
   fs.writeFileSync(path.join(project, 'src/app.js'), Array.from({ length: 20 }, (_, i) => `// line ${i + 1}`).join('\n') + '\n');
   fs.writeFileSync(path.join(project, 'evil.html'), '<!doctype html><p id="x">evil</p><script>parent.__pwned = (parent.__pwned || 0) + 1; try { parent.fetch("/api/svg-probe") } catch {}</script>\n');
 
+  // A generated report may put its entire body, including images, on one line.
+  fs.writeFileSync(path.join(project, 'docs/report.css'), 'footer {color: #13579b}');
+  const logo = fs.readFileSync(path.join(project, 'docs/images/logo.png')).toString('base64');
+  fs.writeFileSync(path.join(project, 'report.html'),
+    '<!doctype html>\n<style>body { margin: 0 }</STYLE><link rel="stylesheet" href="docs/report.css">' +
+    '<main><h1>Run history</h1><!--' + 'x'.repeat(1 << 20) + '-->' +
+    `<img src="data:image/png;base64,${logo}"><img src="docs/images/logo.png"><footer>All done</footer></main>`);
   const port = await freePort();
   const bin = loomdBinary(argv, root);
   const log = fs.openSync(path.join(root, 'server.log'), 'w');
@@ -161,35 +168,32 @@ async function runEngine(pw, engine) {
     await page.screenshot({ path: path.join(SHOTS, `${engine}-00-workspace.png`) });
 
     // ---- Quick Open: fuzzy match, recent files, path:line ----
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press('Control+p');
+    await page.locator('#files .files-search').press('Control+p');
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog .qo-search input')`), 'quick open dialog');
     await page.keyboard.type('answer');
     await until(() => page.evaluate(`document.querySelector('.qo-row[aria-selected="true"] .qo-name')?.textContent === 'answer.js'`), 'fuzzy filename match');
     await page.screenshot({ path: path.join(SHOTS, `${engine}-01-quick-open.png`) });
     await page.keyboard.press('Enter');
-    await until(() => page.evaluate(`!!document.querySelector('.file-view-pane .file-line')`), 'Quick Open opens a file tab');
-    ok(await page.evaluate(`document.querySelectorAll('.file-view-pane').length === 1 && !document.querySelector('#code iframe')`), 'the file opened as an Argo tab, not in VS Code');
+    await until(() => page.evaluate(`!!document.querySelector('.file-view-pane .cm-content')`), 'Quick Open opens a file tab');
+    ok(await page.evaluate(`document.querySelectorAll('.file-view-pane').length === 1 && !document.querySelector('#code iframe')`), 'quick open reuses the native file reader');
 
     // Recent files first on the next open.
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press('Control+p');
+    await page.locator('#files .files-search').press('Control+p');
     await until(() => page.evaluate(`document.querySelector('.qo-row .qo-badge')?.textContent === '最近'`), 'recent file badge');
     ok(await page.evaluate(`document.querySelector('.qo-row .qo-name').textContent === 'answer.js'`), 'recently opened file ranks first with an empty query');
     await page.keyboard.press('Escape');
     await until(() => page.evaluate(`!document.querySelector('.quick-open-dialog')`), 'quick open closes on Escape');
 
     // path:line jumps to the line in the source view.
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press('Control+p');
+    await page.locator('#files .files-search').press('Control+p');
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open again');
     await page.keyboard.type('app.js:12');
     await until(() => page.evaluate(`document.querySelector('.qo-foot .qo-count')?.textContent.includes('第 12 行')`), 'path:line footer');
     await page.keyboard.press('Enter');
-    await until(() => page.evaluate(`!!document.querySelector('.file-view-pane .file-line.selected[data-line="12"]')`), 'path:line selects line 12');
+    await until(() => page.evaluate(`__loom.term.focusedPane()?.activeDocument?.code?.location().line === 12`), 'path:line selects line 12');
     ok(true, 'path:line opens the source at that line');
 
-    // ---- Terminal path click: Markdown opens in Argo, VS Code only in the menu ----
+    // ---- Terminal path click: Markdown opens in Argo ----
     const guidePath = path.join(project, 'docs/guide.md');
     await page.evaluate(`window.pane = __loom.term.paneOf(${JSON.stringify(term.id)}); pane.focus()`);
     await page.evaluate((p) => new Promise((r) => pane.term.write('\r\n' + p + '\r\n', r)), guidePath);
@@ -202,8 +206,7 @@ async function runEngine(pw, engine) {
     })()`), 'terminal path link');
     void link;
     const menu = await page.evaluate(`(() => { const l = window.__guideLink; l.activate(new MouseEvent('click', { clientX: 200, clientY: 200, bubbles: true })); return [...document.querySelectorAll('[role=menu] [role=menuitem]')].map((x) => x.textContent.trim()); })()`);
-    ok(menu[0] === '在 Argo 标签页打开', 'the file menu\'s first action is the Argo tab: ' + menu.join('|'));
-    ok(menu.findIndex((x) => x.includes('VS Code')) !== 0, 'VS Code, when available, is never the menu default');
+    ok(menu[0]?.startsWith('打开文件') && menu[1] === '打开并保留', 'the file menu offers preview and pin: ' + menu.join('|'));
     await page.keyboard.press('Escape');
     await until(() => page.evaluate(`!document.querySelector('[role=menu]')`), 'file menu closed');
     await page.evaluate(`window.__guideLink.activate(new MouseEvent('click', { clientX: 200, clientY: 200, ctrlKey: true, metaKey: true, bubbles: true }))`);
@@ -261,28 +264,45 @@ async function runEngine(pw, engine) {
     ok(true, 'relative link opens api.md in an Argo tab');
 
     // ---- HTML preview: sandboxed, no scripts ----
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press('Control+p');
+    await page.locator('#files .files-search').press('Control+p');
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open for html');
     await page.keyboard.type('evil.html');
     await page.keyboard.press('Enter');
-    const sandbox = await until(() => page.evaluate(`(() => {
-      const f = [...document.querySelectorAll('.file-view-pane iframe.file-html')].at(-1);
-      return f && { sandbox: f.getAttribute('sandbox'), blob: /^blob:/.test(f.getAttribute('src') || '') };
-    })()`), 'HTML preview frame');
-    ok(sandbox.sandbox === '', 'HTML preview keeps sandbox=""');
-    ok(sandbox.blob, 'HTML preview is an isolated blob frame, not a same-origin document');
+    const previewFrame = page.locator('.file-view-pane:visible iframe.file-html');
+    const htmlFrame = page.frameLocator('.file-view-pane:visible iframe.file-html');
+    await htmlFrame.locator('#x').waitFor({ state: 'visible' });
+    ok(await previewFrame.getAttribute('sandbox') === '', 'HTML preview keeps sandbox=""');
+    ok(await htmlFrame.locator('#x').evaluate(() => window.origin) === 'null', 'HTML preview runs in an opaque sandbox');
+    ok(await htmlFrame.locator('#x').innerText() === 'evil', 'sandboxed HTML actually paints in the file tab');
     await sleep(400);
     ok(await page.evaluate('window.__pwned === undefined'), 'HTML preview did not run its script');
     ok(!requests.some((u) => u.includes('/api/svg-probe')), 'HTML preview made no API request');
 
+    await page.locator('#files .files-search').press('Control+p');
+    await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open a long HTML report');
+    await page.keyboard.type('report.html');
+    await page.keyboard.press('Enter');
+    await htmlFrame.locator('footer').waitFor({ state: 'visible' });
+    ok(await htmlFrame.locator('footer').innerText() === 'All done', 'long final line renders to its end');
+    await until(() => htmlFrame.locator('img').evaluateAll(list =>
+      list.length === 2 && list.every(img => img.complete && img.naturalWidth === 160)), 'decoded embedded and relative report images');
+    ok(await htmlFrame.locator('footer').evaluate(el => getComputedStyle(el).color) === 'rgb(19, 87, 155)', 'relative stylesheet applies');
+    const report = page.locator('.file-view-pane:visible');
+    await report.getByText('查看源文', { exact: true }).click();
+    await report.locator('.file-code').waitFor({ state: 'visible' });
+    ok((await report.locator('.file-status').innerText()).includes('开头部分'), 'large source stays bounded');
+    await report.getByText('预览 HTML', { exact: true }).click();
+    await htmlFrame.locator('footer').waitFor({ state: 'visible' });
+    ok(!(await report.locator('.file-status').innerText()).includes('开头部分'), 'toggling back restores the complete report');
+
     // ---- A file changed on disk refreshes the open preview ----
-    await page.evaluate(() => document.activeElement?.blur());
-    await page.keyboard.press('Control+p');
+    await page.locator('#files .files-search').press('Control+p');
     await until(() => page.evaluate(`!!document.querySelector('.quick-open-dialog')`), 'quick open for refresh');
     await page.keyboard.type('guide.md');
     await page.keyboard.press('Enter');
-    await until(() => page.evaluate(`[...document.querySelectorAll('.file-view-pane')].some((p) => p.querySelector('.file-markdown') && p.querySelector('.file-location').textContent.endsWith('docs/guide.md'))`), 'guide.md tab active');
+    const guide = page.locator('.file-view-pane:visible[data-file$="/docs/guide.md"]');
+    await guide.getByRole('button', { name: '预览 Markdown' }).click();
+    await guide.locator('.file-markdown').waitFor();
     fs.appendFileSync(guidePath, '\n\n更新于 E2E 的段落。\n');
     const visibleMarkdown = `[...document.querySelectorAll('.file-view-pane')].filter((p) => p.offsetParent !== null && p.querySelector('.file-location').textContent.endsWith('docs/guide.md'))[0]`;
     await until(() => page.evaluate(`${visibleMarkdown}?.querySelector('.file-markdown')?.textContent.includes('更新于 E2E 的段落')`), 'preview refreshes after the file changed', 12000);

@@ -989,3 +989,64 @@ func TestAttentionReconcileMembersAndWorkflows(t *testing.T) {
 	}
 }
 
+func TestReconcileMemberOldAskDoesNotBlockSettlement(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	reset := t0.Add(2 * time.Minute)
+	now := t0.Add(10 * time.Minute)
+
+	// 1. Active subagent with an old Ask past state.ChildTTL must settle to Stopped
+	//    and clear Ask + Permission.
+	activeWithOldAsk := model.Agent{
+		ID:         "sub-expired",
+		ParentID:   "lead",
+		Status:     model.Active,
+		Started:    t0.Add(3 * time.Minute),
+		StatusAt:   t0.Add(3 * time.Minute),
+		Ask:        &model.Ask{Kind: "permission", Text: "要执行：rm -rf tmp", At: t0.Add(3 * time.Minute)},
+		Permission: &model.Ask{Kind: "permission", Text: "side perm", At: t0.Add(3 * time.Minute)},
+	}
+	liveLeadSnap := model.Snapshot{Agents: []model.Agent{
+		{ID: "lead", Status: model.Done, StatusAt: t0.Add(4 * time.Minute)},
+		activeWithOldAsk,
+	}}
+	rec, changed := reconcileMember(liveLeadSnap, activeWithOldAsk, nil, reset, now)
+	if !changed || rec.Status != model.Stopped || rec.Ask != nil || rec.Permission != nil || !rec.StatusAt.Equal(t0.Add(3*time.Minute).Add(state.ChildTTL)) {
+		t.Fatalf("expired Active subagent with old Ask = (%+v, %v), want Stopped with nil Ask/Permission", rec, changed)
+	}
+
+	// 2. Stopped lead settles both Active and Waiting subagents even with a post-reset Ask.
+	waitingWithAsk := model.Agent{
+		ID:       "sub-wait",
+		ParentID: "lead",
+		Status:   model.Waiting,
+		Started:  t0.Add(3 * time.Minute),
+		StatusAt: t0.Add(3 * time.Minute),
+		Ask:      &model.Ask{Kind: "question", Text: "Continue?", At: t0.Add(3 * time.Minute)},
+	}
+	stoppedLeadSnap := model.Snapshot{Agents: []model.Agent{
+		{ID: "lead", Status: model.Stopped, StatusAt: t0.Add(6 * time.Minute)},
+		waitingWithAsk,
+		activeWithOldAsk,
+	}}
+	for _, member := range []model.Agent{waitingWithAsk, activeWithOldAsk} {
+		rec, changed := reconcileMember(stoppedLeadSnap, member, nil, reset, now)
+		if !changed || rec.Status != model.Stopped || rec.Ask != nil || rec.Permission != nil || !rec.StatusAt.Equal(t0.Add(6*time.Minute)) {
+			t.Fatalf("leadStopped for %s = (%+v, %v), want Stopped at lead StatusAt with nil Ask/Permission", member.ID, rec, changed)
+		}
+	}
+
+	// 3. Pre-reset Waiting subagent with an old Ask settles to Stopped at reset.
+	preResetWaiting := model.Agent{
+		ID:       "sub-prereset",
+		ParentID: "lead",
+		Status:   model.Waiting,
+		Started:  t0,
+		StatusAt: t0.Add(time.Minute),
+		Ask:      &model.Ask{Kind: "permission", Text: "old perm", At: t0.Add(time.Minute)},
+	}
+	rec, changed = reconcileMember(liveLeadSnap, preResetWaiting, nil, reset, now)
+	if !changed || rec.Status != model.Stopped || rec.Ask != nil || !rec.StatusAt.Equal(reset) {
+		t.Fatalf("preReset Waiting subagent = (%+v, %v), want Stopped at reset with nil Ask", rec, changed)
+	}
+}

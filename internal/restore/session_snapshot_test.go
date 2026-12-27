@@ -20,7 +20,7 @@ import (
 // Chat's session-pinned restore shares the v2 manifest with LD snapshots and
 // report readers. A late snapshot update must survive commit and rollback.
 func TestReopenWithContextSessionPreservesLeadSnapshot(t *testing.T) {
-	for _, outcome := range []string{"success", "launch-failure", "session-changed"} {
+	for _, outcome := range []string{"success", "launch-failure", "session-changed", "home-changed"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			root, home := t.TempDir(), t.TempDir()
@@ -62,8 +62,20 @@ func TestReopenWithContextSessionPreservesLeadSnapshot(t *testing.T) {
 						if err := store.Write(run, "manifest.json", cur); err != nil {
 							return err
 						}
-						if outcome == "session-changed" {
+						switch outcome {
+						case "session-changed":
 							if err := store.Write(run, "binding.json", providers.Binding{SessionID: "native-other", Transcript: transcript}); err != nil {
+								return err
+							}
+						case "home-changed":
+							other := providers.ClaudeTranscriptPath(t.TempDir(), root, m.RootSessionID)
+							if err := os.MkdirAll(filepath.Dir(other), 0700); err != nil {
+								return err
+							}
+							if err := os.WriteFile(other, []byte("{\"type\":\"user\"}\n"), 0600); err != nil {
+								return err
+							}
+							if err := store.Write(run, "binding.json", providers.Binding{SessionID: m.RootSessionID, Transcript: other}); err != nil {
 								return err
 							}
 						}
@@ -90,7 +102,7 @@ func TestReopenWithContextSessionPreservesLeadSnapshot(t *testing.T) {
 			}
 			target := m.Profile
 			target.Name, target.Args = "Selected", []string{"--model", "selected-model"}
-			_, resumed, err := s.ReopenWithContextSession(ws.ID, m.ID, "root:"+root, "", 80, 24, &target, model.CodexContextUpdate{}, m.RootSessionID)
+			_, resumed, err := s.ReopenWithContextSession(ws.ID, m.ID, "root:"+root, "", 80, 24, &target, model.CodexContextUpdate{}, BoundSession(m, providers.BindExplicit(m)))
 			switch outcome {
 			case "success":
 				if err != nil || !resumed || launches != 1 {
@@ -100,7 +112,7 @@ func TestReopenWithContextSessionPreservesLeadSnapshot(t *testing.T) {
 				if !errors.Is(err, launchFailure) || launches != 1 {
 					t.Fatalf("launch failure: launches=%d err=%v", launches, err)
 				}
-			case "session-changed":
+			case "session-changed", "home-changed":
 				if !errors.Is(err, ErrSessionChanged) || launches != 0 {
 					t.Fatalf("changed session: launches=%d err=%v", launches, err)
 				}

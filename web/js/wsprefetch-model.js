@@ -48,6 +48,7 @@ export class WsPrefetch {
   leave() {
     if (this.pending) this.clearTimer(this.pending.timer);
     this.pending = null;
+    this.next = null;
     this.spent = null;
   }
   start(target) {
@@ -61,8 +62,8 @@ export class WsPrefetch {
     let read;
     try { read = Promise.resolve(this.fetchList(target.ws)); } catch (e) { read = Promise.reject(e); }
     read.then((list) => {
-      if (this.startNext()) return;
       if (this.current !== cur || cur.claimed) return;
+      if (this.startNext()) return;
       if (!Array.isArray(list)) { this.cancel(); this.spent = target.key; return; }
       cur.list = list;
       for (const id of this.targets(target, list).slice(0, MAX_SOCKETS)) {
@@ -71,9 +72,10 @@ export class WsPrefetch {
         if (s) cur.sockets.push(s);
       }
     }, () => {
+      if (this.current !== cur) return;
       if (this.startNext()) return;
       // A failed read opens nothing and is not retried while the pointer stays.
-      if (this.current === cur) { this.cancel(); this.spent = target.key; }
+      this.cancel(); this.spent = target.key;
     });
   }
   // A read answered while another target waited: that one goes now.
@@ -95,15 +97,21 @@ export class WsPrefetch {
     for (const s of cur.sockets) { try { s.close(); } catch { /* already gone */ } }
   }
   // A switch to `ws` began. → { list } when the prefetch for it has its list;
-  // null otherwise (another workspace's prefetch is closed; one still reading
-  // is closed too: the switch's own read joins it through api.js's in-flight
-  // dedupe).
+  // null otherwise. Another workspace's prefetch is closed; one still reading
+  // for this same workspace is detached so the switch's own read joins it
+  // through api.js's in-flight dedupe without starting another GET.
   claim(ws) {
     if (this.pending) { this.clearTimer(this.pending.timer); this.pending = null; }
     this.next = null;
     const cur = this.current;
     if (!cur) return null;
-    if (cur.target.ws !== ws || cur.list === undefined) { this.cancel(); return null; }
+    if (cur.target.ws !== ws) { this.cancel(); return null; }
+    if (cur.list === undefined) {
+      this.current = null;
+      this.clearTimer(cur.timer);
+      for (const s of cur.sockets) { try { s.close(); } catch { /* already gone */ } }
+      return null;
+    }
     this.clearTimer(cur.timer);
     cur.claimed = true;
     return { list: cur.list };

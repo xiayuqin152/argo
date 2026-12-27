@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"loom/internal/artifact"
@@ -35,7 +36,7 @@ var (
 const dirMaxEntries = 100000
 
 // dirZipBeforeFile is a test hook run before each file is copied.
-var dirZipBeforeFile func(real string)
+var dirZipBeforeFile atomic.Pointer[func(real string)]
 
 type dirFile struct {
 	real, name string
@@ -192,8 +193,8 @@ func (s *Server) downloadDir(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Loom-Skipped", strconv.Itoa(p.Skipped))
 	zw := zip.NewWriter(w)
 	for _, f := range p.files {
-		if dirZipBeforeFile != nil {
-			dirZipBeforeFile(f.real)
+		if hook := dirZipBeforeFile.Load(); hook != nil && *hook != nil {
+			(*hook)(f.real)
 		}
 		if err := zipFile(zw, f, p.owned); err != nil {
 			// The status line is out: only a broken stream tells the client.

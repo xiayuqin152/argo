@@ -69,7 +69,7 @@ for (const first of ['free', 'option']) test(`final feed and repeated member sel
   assert.equal(f.calls.length, 1);
   f.response.reject(Error('fixture retryable refusal')); await sending;
   assert.equal(current.button.disabled, false); assert.equal(current.input.value, '发送期间保留的草稿');
-  assert.equal(f.leafWrites.filter(w => w.memberId === 'member').length, 1);
+  assert.deepEqual(f.leafWrites, [], 'no layout changes from a member switch');
 });
 
 test('real press click microtask and util release keep the final feed notice and draft', async () => {
@@ -164,11 +164,11 @@ test('a 404 retry returns to the team empty state without automatic retries', as
   assert.equal(f.requests.filter(r => r.type === 'member').length, 2);
 });
 
-for (const entry of ['tab', 'pane-body']) test(`${entry} rename merges the current final-feed card while preserving its reply draft`, async () => {
+for (const entry of ['sidebar', 'pane-body']) test(`${entry} rename merges the current final-feed card while preserving its reply draft`, async () => {
   const f = installClock(fixture()), view = await loaded(f, { ask: question });
   f.edit(view, '重命名时保留的草稿'); view.input.setSelectionRange(2, 5, 'backward');
-  const pending = entry === 'tab' ? f.p.rename('new title') : f.renameFromPane();
-  if (entry === 'pane-body') { await tick(); f.prompt.resolve('new title'); await tick(); }
+  const pending = entry === 'sidebar' ? f.context.renameAgentDialog(f.p.agent) : f.renameFromPane();
+  await tick(); f.prompt.resolve('new title'); await tick();
   const rename = get(f, 'rename'), base = { ...f.p.agent };
   await finalFeed(f, base, { ...base, activity: '最终活动' });
   const current = f.context.app.agents.get('run');
@@ -277,12 +277,12 @@ for (const change of ['host', 'workspace', 'run']) test(`pane-body rename receip
   assert.equal(f.focused.length, 0); assert.equal(f.notices.length, 0);
 });
 
-for (const first of ['tab', 'pane-body']) test(`tab and pane-body rename share reply ordering when ${first} starts first`, async () => {
+for (const first of ['sidebar', 'pane-body']) test(`sidebar and pane-body rename share reply ordering when ${first} starts first`, async () => {
   const f = installClock(fixture()); f.render();
-  const one = first === 'tab' ? f.p.rename('first title') : f.renameFromPane();
-  if (first === 'pane-body') { await tick(); f.prompt.resolve('first title'); await tick(); }
-  const two = first === 'tab' ? f.renameFromPane() : f.p.rename('second title');
-  if (first === 'tab') { await tick(); f.prompt.resolve('second title'); await tick(); }
+  const one = first === 'sidebar' ? f.context.renameAgentDialog(f.p.agent) : f.renameFromPane();
+  await tick(); f.prompt.resolve('first title'); await tick();
+  const two = first === 'sidebar' ? f.renameFromPane() : f.context.renameAgentDialog(f.p.agent);
+  await tick(); f.prompt.resolve('second title'); await tick();
   get(f, 'rename', 1).resolve({ title: 'second title' }); await two;
   const current = f.p.agent, headers = f.headerUpdates.length;
   get(f, 'rename').resolve({ title: 'first title' }); await one;
@@ -304,11 +304,11 @@ test('sidebar rename merges the refreshed card and preserves a newer manual titl
   assert.equal(f.publications.length, 0); assert.equal(f.notices.length, 0);
 });
 
-for (const first of ['tab', 'pane-body', 'sidebar']) test(`a later sidebar clear wins over an older ${first} rename even when it restores the initial title`, async () => {
+for (const first of ['pane-body', 'sidebar']) test(`a later sidebar clear wins over an older ${first} rename even when it restores the initial title`, async () => {
   const f = installClock(fixture()); f.render();
   const card = f.p.agent;
-  const one = first === 'tab' ? f.p.rename('first title') : first === 'pane-body' ? f.renameFromPane() : f.context.renameAgentDialog(card);
-  if (first !== 'tab') { await tick(); f.prompt.resolve('first title'); await tick(); }
+  const one = first === 'pane-body' ? f.renameFromPane() : f.context.renameAgentDialog(card);
+  await tick(); f.prompt.resolve('first title'); await tick();
   const two = f.context.renameAgentDialog(card); await tick();
   f.prompt.resolve(''); await tick();
   get(f, 'rename', 1).resolve({ title: 'old title' }); await two;

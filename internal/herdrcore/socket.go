@@ -57,14 +57,6 @@ func IsArgoLocalRuntimePath(p string) bool {
 	return false
 }
 
-// ResolveSocket resolves the herdr-core Unix socket path and whether Argo owns
-// that isolated instance:
-//   - If ARGO_HC_SOCKET or HC_SOCKET is non-empty, shorten it via
-//     paths.EnsureSocketPathWithHeadroom (+16/+21 bytes for .holder.<8hex>.sock)
-//     and return owned = true.
-//   - Otherwise (owned = false, shared with Persona and Herdr App), resolve the
-//     exact user-default herdr-core socket while ignoring any XDG_* variable
-//     redirected into ~/Library/Application Support/Argo/runtime/.
 func shortenOwnedSocket(raw string) (string, error) {
 	headroom := HolderSocketHeadroom(raw)
 	short, err := paths.ResolveSocketPathWithHeadroom(raw, headroom)
@@ -77,55 +69,42 @@ func shortenOwnedSocket(raw string) (string, error) {
 	return short, nil
 }
 
+// ResolveSocket returns the herdr-core socket path and whether Argo owns it.
+// ARGO_HC_SOCKET selects an isolated instance and reserves holder headroom.
+// HC_SOCKET selects a shared socket. With neither override, the user's default
+// shared socket is resolved outside the Argo LocalRuntime XDG tree.
+func ResolveSocket() (sockPath string, owned bool, err error) {
+	return resolveSocket(shortenOwnedSocket)
+}
+
 // ResolveSocketReadOnly resolves the herdr-core Unix socket path without
 // creating any directories or short-socket symlinks on disk (for doctor/status).
 func ResolveSocketReadOnly() (sockPath string, owned bool, err error) {
-	if isHCDisabled() {
-		return "", false, ErrDisabled
-	}
-	for _, key := range []string{argoHCSocketEnv, hcSocketEnv} {
-		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
-			headroom := HolderSocketHeadroom(raw)
-			short, err := paths.ResolveSocketPathWithHeadroom(raw, headroom)
-			if err != nil {
-				return "", true, fmt.Errorf("resolve %s: %w", key, err)
-			}
-			return short, true, nil
-		}
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return "", false, fmt.Errorf("resolve user home for herdr-core socket: %w", err)
-	}
-	sock, err := userDefaultSocketPath(runtime.GOOS, os.Getuid(), home, os.Getenv, isDir)
-	if err != nil {
-		return "", false, err
-	}
-	return sock, false, nil
+	return resolveSocket(func(raw string) (string, error) {
+		return paths.ResolveSocketPathWithHeadroom(raw, HolderSocketHeadroom(raw))
+	})
 }
 
-func ResolveSocket() (sockPath string, owned bool, err error) {
+func resolveSocket(resolveOwned func(string) (string, error)) (string, bool, error) {
 	if isHCDisabled() {
 		return "", false, ErrDisabled
 	}
-	for _, key := range []string{argoHCSocketEnv, hcSocketEnv} {
-		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
-			short, err := shortenOwnedSocket(raw)
-			if err != nil {
-				return "", true, fmt.Errorf("resolve %s: %w", key, err)
-			}
-			return short, true, nil
+	if raw := strings.TrimSpace(os.Getenv(argoHCSocketEnv)); raw != "" {
+		short, err := resolveOwned(raw)
+		if err != nil {
+			return "", true, fmt.Errorf("resolve %s: %w", argoHCSocketEnv, err)
 		}
+		return short, true, nil
+	}
+	if sock := strings.TrimSpace(os.Getenv(hcSocketEnv)); sock != "" {
+		return sock, false, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return "", false, fmt.Errorf("resolve user home for herdr-core socket: %w", err)
 	}
 	sock, err := userDefaultSocketPath(runtime.GOOS, os.Getuid(), home, os.Getenv, isDir)
-	if err != nil {
-		return "", false, err
-	}
-	return sock, false, nil
+	return sock, false, err
 }
 
 func userDefaultSocketPath(

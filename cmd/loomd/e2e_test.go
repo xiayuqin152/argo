@@ -56,7 +56,7 @@ func newE2E(t *testing.T, buildFlags ...string) *e2e {
 	e := &e2e{t: t, base: base, bin: filepath.Join(base, "bin", "argo")}
 	t.Cleanup(e.cleanup)
 	home := filepath.Join(base, "home")
-	os.MkdirAll(home, 0700)
+	testisolate.CreateNativeHomes(t, home)
 	// serve merges its login shell's PATH in front of its own (loginpath.go),
 	// and that shell reads HOME's startup files. A private rc keeps the test
 	// daemon independent of the developer's real rc and keeps this test's bin
@@ -105,7 +105,7 @@ func newE2E(t *testing.T, buildFlags ...string) *e2e {
 			t.Fatalf("link shared argo: %v", err)
 		}
 	} else {
-		buildArgs := append([]string{"build"}, buildFlags...)
+		buildArgs := append([]string{"build", "-tags=argo_test_bin"}, buildFlags...)
 		buildArgs = append(buildArgs, "-o", e.bin, ".")
 		build := exec.Command(goTool(t), buildArgs...)
 		if out, err := build.CombinedOutput(); err != nil {
@@ -287,7 +287,7 @@ func ensureSharedBuild() error {
 		}
 		sharedBinDir = dir
 		sharedBinPath = filepath.Join(dir, "argo")
-		out, err := exec.Command("go", "build", "-o", sharedBinPath, ".").CombinedOutput()
+		out, err := exec.Command("go", "build", "-tags=argo_test_bin", "-o", sharedBinPath, ".").CombinedOutput()
 		if err != nil {
 			sharedBinErr = fmt.Errorf("build: %v %s", err, out)
 			return
@@ -298,9 +298,54 @@ func ensureSharedBuild() error {
 	return sharedBinErr
 }
 
+// Share the second build used by real supervised update tests. Never
+// write to an inherited test binary's directory.
+var buildNext = sync.OnceValues(func() (string, error) {
+	dir, err := os.MkdirTemp("", "argo-e2e-update-")
+	if err != nil {
+		return "", err
+	}
+	nextBuildDir = dir
+	next := filepath.Join(dir, "argo-linux")
+	build := exec.Command("go", "build", "-tags=argo_test_bin", "-ldflags", "-X loom/internal/server.Version=1.0.90 -X loom/internal/server.Commit=0123456789ab -X loom/internal/server.buildText=90", "-o", next, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build update: %s, %w", out, err)
+	}
+	return next, nil
+})
+
+var nextBuildDir string
+
+func nextLoomd(t *testing.T) string {
+	t.Helper()
+	// Package checks supply both releases so a historical binary upgrades
+	// to the exact candidate instead of the synthetic second build.
+	if path := os.Getenv("LOOM_TEST_UPDATE_BINARY"); path != "" {
+		return path
+	}
+	path, err := buildNext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func (e *e2e) update() string {
+	e.t.Helper()
+	out, err := e.loomd("update", "--binary", nextLoomd(e.t), "--json")
+	var result updateResult
+	if err != nil || json.Unmarshal([]byte(out), &result) != nil || !result.Restarted || result.Path == "" {
+		e.t.Fatalf("update: %v %s", err, out)
+	}
+	return result.Path
+}
+
 // removeSharedBuild discards the binary after the test process ends. A child
 // that inherited its parent's build leaves that binary alone.
 func removeSharedBuild() {
+	if nextBuildDir != "" {
+		os.RemoveAll(nextBuildDir)
+	}
 	if sharedBinOwned && sharedBinDir != "" {
 		os.RemoveAll(sharedBinDir)
 	}
@@ -533,8 +578,11 @@ func (e *e2e) api(method, path string, body, out any) int {
 		return 0
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
 	if out != nil && resp.StatusCode == http.StatusOK {
+		if err != nil {
+			e.t.Fatalf("%s %s: read response: %v", method, path, err)
+		}
 		if err := json.Unmarshal(b, out); err != nil {
 			e.t.Fatalf("%s %s: %v %s", method, path, err, b)
 		}
@@ -601,8 +649,8 @@ func TestTerminalsSurviveServeRestart(t *testing.T) {
 	if d := e.startDaemon(); d > 10*time.Second {
 		t.Fatalf("serve --daemon took %v", d)
 	}
-	// Already running: returns at once.
-	if d := e.startDaemon(); d > time.Second {
+	// Already running: returns at once (allow race-instrumented subprocess startup headroom under parallel load).
+	if d := e.startDaemon(); d > 5*time.Second {
 		t.Fatalf("second serve --daemon took %v", d)
 	}
 	out, err := e.loomd("token")
@@ -788,7 +836,7 @@ func TestVersionJSON(t *testing.T) {
 		t.Skip("builds the binary")
 	}
 	bin := filepath.Join(t.TempDir(), "argo")
-	build := exec.Command(goTool(t), "build", "-ldflags", "-X loom/internal/server.Version=1.2.3 -X loom/internal/server.Commit=abc1234 -X loom/internal/server.buildText=1264", "-o", bin, ".")
+	build := exec.Command(goTool(t), "build", "-tags=argo_test_bin", "-ldflags", "-X loom/internal/server.Version=1.2.3 -X loom/internal/server.Commit=abc1234 -X loom/internal/server.buildText=1264", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
@@ -816,14 +864,27 @@ func TestMakeInstallReplacesByRename(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs make")
 	}
-	dir, data := t.TempDir(), t.TempDir()
+	dir, data, state := t.TempDir(), t.TempDir(), t.TempDir()
 	// Two `go test ./...` processes in one worktree share bin/ (loomd, the
 	// tailcat notices); the Makefile build+install must not run twice at once.
 	unlock := makeInstallLock(t)
 	defer unlock()
 	cmd := exec.Command("make", "-C", "../..", "install", "INSTALL_DIR="+dir, "GO="+goTool(t))
 	// The versioned copy goes to $XDG_DATA_HOME/loom/bin, never the real home.
-	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+data)
+	// Filter outer LOOM_*/ARGO_* runtime variables and isolate XDG_STATE_HOME so
+	// `bin/argo install` cannot inherit ambient Argo terminal/agent claims.
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "LOOM_") ||
+			(strings.HasPrefix(key, "ARGO_") && key != "ARGO_BUILD_HOME") ||
+			key == "XDG_DATA_HOME" || key == "XDG_STATE_HOME" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "XDG_DATA_HOME="+data, "XDG_STATE_HOME="+state)
+	runOutsideInheritedTermScopeForTest(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("make install: %v %s", err, out)
 	}

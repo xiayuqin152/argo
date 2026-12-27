@@ -5,8 +5,8 @@
 // (two isolated daemons + ptyds, one private HOME/XDG tree).
 //
 // What it proves on a real page (plain browser, then a simulated Mac shell):
-//   A. startup lists both hosts' projects; remote workspaces carry the host mark;
-//      only a name that exists on both hosts is tagged in words; no 「暂无项目」;
+//   A. hosts are labeled once above their projects, with each row still naming
+//      its owner to screen readers; no duplicate paths or empty project prompt;
 //   B. a local project with no project of its own still opens into the dev machine;
 //   C. same project name and same absolute path on two hosts never cross: each row
 //      opens its own host, each terminal runs on its own host;
@@ -47,9 +47,10 @@ const DEV4 = '44444444-4444-4444-8444-444444444444'; // needs pairing
 const ROWS = `[...document.querySelectorAll('.sb-tree .t-row, .sb-tree .host-row')].map((r) => ({
   host: r.dataset.host || '', ws: r.dataset.ws || '', row: r.classList.contains('host-row'), down: r.classList.contains('down'),
   project: r.classList.contains('project-row'), selected: r.getAttribute('aria-selected') === 'true',
-  mark: r.closest('.ws-card')?.querySelector('.ws-host-pill')?.textContent === '远程', tag: r.querySelector('.host-tag')?.textContent || '',
+  label: r.getAttribute('aria-label'), meta: r.closest('.ws-card')?.querySelector('.ws-meta')?.textContent || '', tag: r.querySelector('.host-tag')?.textContent || '',
   name: r.querySelector('.nm')?.textContent || '', text: r.textContent.replace(/\\s+/g, ' ').trim() }))`;
 const rows = (page) => ev(page, ROWS);
+const headings = (page) => ev(page, `[...document.querySelectorAll('.sb-tree > .host-heading')].map(h => [h.dataset.hostHeading, h.innerText.trim()])`);
 const bufferText = (page, id) => ev(page, `(() => { const p = __loom.term.paneOf(${J(id)}); if (!p) return ''; const b = p.term.buffer.active; let s = ''; for (let i = 0; i < b.length; i++) s += b.getLine(i)?.translateToString(true) + '\\n'; return s; })()`);
 const clickWs = (page, host, ws) => ev(page, `(() => { const r = document.querySelector('.t-row[data-host=${J(host)}][data-ws=${J(ws)}]'); if (!r) return false; r.click(); return true; })()`);
 const shot = async (page, name) => { const s = await page.send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(`${out}/${name}.png`, Buffer.from(s.data, 'base64')); };
@@ -103,8 +104,19 @@ try {
   let list = await rows(page);
   const projectsOf = (host) => list.filter((r) => r.project && r.host === host).map((r) => r.name).sort();
   ok(JSON.stringify(projectsOf('self')) === JSON.stringify(['alpha', 'shared']) && JSON.stringify(projectsOf(REMOTE_ID)) === JSON.stringify(['beta', 'shared']), `the sidebar lists both hosts' projects under their own host (${J(list.filter((r) => r.project).map((r) => [r.host === 'self' ? '本机' : '远端', r.name]))})`);
-  ok(list.filter((r) => r.ws && r.host === REMOTE_ID).every((r) => r.mark) && list.filter((r) => r.ws && r.host === 'self').every((r) => !r.mark), 'every workspace of the remote carries the host mark; the local ones do not');
-  ok(list.filter((r) => r.project && r.name === 'shared').every((r) => r.tag) && list.filter((r) => r.project && r.name !== 'shared').every((r) => !r.tag), 'only the project name that exists on both hosts says whose it is in words');
+  const hostName = (r) => r.host === REMOTE_ID ? '远端开发机' : '本地';
+  ok(J(await headings(page)) === J([['self', '本地'], [REMOTE_ID, '远端开发机']]), 'each machine is named once above its projects');
+  ok(list.filter((r) => r.project).every((r) => !r.tag && r.label.includes(hostName(r))), 'projects identify their host to screen readers without repeating a visible badge');
+  ok(await ev(page, `(() => {
+    let host;
+    return [...document.querySelectorAll('.sb-tree > .project-row, .sb-tree > .host-heading')].every(r => {
+      if (r.dataset.hostHeading) { host = r.dataset.hostHeading; return true; }
+      return r.dataset.host === host;
+    });
+  })()`), 'both projects named shared are under the right heading');
+  const workspaces = list.filter((r) => r.ws);
+  ok(workspaces.length === 4 && workspaces.every((r) => r.label.includes(hostName(r)) && !r.meta), 'workspace rows keep their accessible host without repeating their project name or host on a second line');
+  ok(await ev(page, `document.querySelectorAll('#files .right-panel-tab').length === 3 && document.querySelectorAll('#files > header button[aria-label="收起右侧面板"]').length === 1 && !document.querySelector('.files-toolbar')`), 'files, history and delegates share one toolbar and collapse action');
   ok(!list.some((r) => r.text.includes('暂无项目')) && !list.some((r) => r.row), 'no 「暂无项目」 and no host status row while every host is up and has projects');
   ok(await ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '1 台远程'`), 'the status bar shows how many dev machines are up');
   await shot(page, 'A-both-hosts');
@@ -160,10 +172,12 @@ try {
   fs.mkdirSync(gammaDir, { recursive: true });
   await ev(page, `(() => { const s = document.querySelector('#np-host'); s.value = ${J(REMOTE_ID)}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
   const mark = rec.length;
-  await ev(page, `document.querySelector('.path-field button').click()`);
+  await ev(page, `document.querySelector('#np-path').value = ${J(gammaDir)}; document.querySelector('.path-field button').click()`);
   await wait(() => ev(page, `!!document.querySelector('.browse-list')`), 'browser dialog');
-  await wait(() => rec.slice(mark).some((r) => new URL(r.url).pathname === `/api/hosts/${REMOTE_ID}/browse`), 'the folder browser asked the remote');
-  ok(!rec.slice(mark).some((r) => new URL(r.url).pathname === '/api/browse'), 'browsing the remote\'s folders sent nothing to the local daemon');
+  // The local sidebar can concurrently discover repositories (repos=1).
+  const browseRequests = () => rec.slice(mark).map((r) => new URL(r.url)).filter((u) => u.pathname.endsWith('/browse'));
+  await wait(() => browseRequests().some((u) => u.pathname === `/api/hosts/${REMOTE_ID}/browse` && u.searchParams.get('path') === gammaDir), 'remote folder browser opened the requested directory');
+  ok(!browseRequests().some((u) => u.pathname === '/api/browse' && (u.searchParams.get('repos') !== '1' || u.searchParams.get('path') === gammaDir)), 'the folder picker sent no local browse request');
   ok(await ev(page, `[...document.querySelectorAll('.dialog h2, .dialog .title, .modal h2, [role="dialog"] h2')].map((e) => e.textContent).join('|').includes('远端开发机')`), 'the browser says whose folders they are');
   await ev(page, `[...document.querySelectorAll('.dialog button, .modal button')].filter((b) => b.textContent.trim() === '取消').pop().click()`);
   await wait(() => ev(page, `!document.querySelector('.browse-list')`), 'browser closed');
@@ -176,7 +190,7 @@ try {
   ok(remoteProjects.some((p) => p.name === 'gamma') && !localProjects.some((p) => p.name === 'gamma'), 'the project was created on the remote daemon and not on the local one');
   ok(!rec.slice(writeMark).some((r) => r.method === 'POST' && new URL(r.url).pathname === '/api/projects'), 'no write for it went to the local daemon');
   list = await rows(page);
-  ok(list.some((r) => r.project && r.name === 'gamma' && r.host === REMOTE_ID) && list.filter((r) => r.ws && r.host === REMOTE_ID).every((r) => r.mark), 'the new project is listed under the remote with its host mark');
+  ok(list.some((r) => r.project && r.name === 'gamma' && r.host === REMOTE_ID && r.label.includes('远端开发机')) && list.filter((r) => r.ws && r.host === REMOTE_ID).every((r) => r.label.includes('远端开发机')), 'the new project is listed under the remote and labeled with its origin');
 
   // ---- D. disconnect the remote ----
   ok(await clickWs(page, 'self', alpha.workspace.id), 'local alpha again');
@@ -188,7 +202,7 @@ try {
   list = await rows(page);
   ok(['beta', 'shared', 'gamma'].every((n) => list.some((r) => r.project && r.host === REMOTE_ID && r.name === n)), 'the remote\'s projects stay listed while it is down (cached)');
   ok(list.find((r) => r.row).text.includes('缓存'), 'the status row says the projects are a cache and how old');
-  ok(await ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '远程 0/1'`), 'the status bar host item counts it as down');
+  await wait(() => ev(page, `document.querySelector('.hosts-item')?.textContent.trim() === '远程 0/1'`), 'the status bar host item counts it as down');
   await ev(page, `__loom.term.paneOf(${J(alpha.terminal.id)}).term.input('echo STILL_$((6*7))\\r', true)`);
   await wait(async () => (await bufferText(page, alpha.terminal.id)).includes('STILL_42'), 'local echo while the remote is down');
   await sleep(600);
@@ -199,7 +213,11 @@ try {
   ok(await clickWs(page, REMOTE_ID, rshared.workspace.id), 'a cached remote workspace can be opened while the remote is down');
   await wait(() => ev(page, `__loom.activeHostID() === ${J(REMOTE_ID)} && __loom.app.wsId === ${J(rshared.workspace.id)}`), 'cached remote workspace focused');
   await sleep(800);
-  ok(!rec.slice(fallbackMark).some((r) => !r.url.includes(REMOTE_ID) && /\/api\/(terminals|workspaces\/|agents)/.test(new URL(r.url).pathname) && new URL(r.url).pathname !== '/api/workspaces'), 'while the remote is the focused host and down, no terminal or agent request went to the local daemon in its place');
+  const misplaced = rec.slice(fallbackMark).filter(r => !r.url.includes(REMOTE_ID) &&
+    /\/api\/(terminals|workspaces\/|agents)/.test(new URL(r.url).pathname))
+    .map(r => `${r.method} ${new URL(r.url).pathname}`);
+  ok(misplaced.length === 0, 'while the remote is the focused host and down, no terminal or agent request went to the local daemon in its place' +
+    (misplaced.length ? ' ' + misplaced.join(', ') : ''));
   // the dialog refuses a host that is down
   await openDialog();
   ok(await ev(page, `document.querySelector('#np-host').value === ${J(REMOTE_ID)} && document.querySelector('.path-field button').disabled === true`), 'a host that is down stays selected, with browsing disabled');
@@ -263,7 +281,8 @@ try {
   await wait(async () => (await rows(sp)).some((r) => r.project && r.host === REMOTE_ID), 'shell: remote projects listed');
   list = await rows(sp);
   ok(list.some((r) => r.row && r.host === DEV3 && r.text.includes('待连接') && r.text.includes('连接')) && list.some((r) => r.row && r.host === DEV4 && r.text.includes('需重新配对')), 'a host that waits for the user and one that needs pairing each get a status row with their state');
-  ok(!list.some((r) => r.host === LOCAL_ID && r.mark) && list.filter((r) => r.ws && r.host === REMOTE_ID).every((r) => r.mark), 'in the shell the page host is the local host: its rows carry no mark, the remote\'s do');
+  const byHost = new Map(await headings(sp));
+  ok(byHost.get(LOCAL_ID) === '本机' && byHost.get(REMOTE_ID) === '远端开发机', 'the shell labels groups with the actual local and remote host names');
   await ev(sp, `(() => { const row = document.querySelector('.host-row[data-host="${DEV3}"]'); row._keep = 1; row.querySelector('.host-action')._keep = 1; __loom.sidebar.render(); })()`);
   ok(await ev(sp, `document.querySelector('.host-row[data-host="${DEV3}"]')?._keep === 1 && document.querySelector('.host-row[data-host="${DEV3}"] .host-action')?._keep === 1`), 'a redraw that changes nothing keeps a host\'s status row and its button (hover and focus survive)');
   await ev(sp, `document.querySelector('.host-row[data-host="${DEV3}"] .host-action').click(); document.querySelector('.host-row[data-host="${DEV4}"] .host-action').click()`);
@@ -384,24 +403,25 @@ try {
   // the shell's authoritative host list no longer has the host. Another host's
   // keys and window-wide settings stay.
   const DEV5 = '55555555-5555-4555-8555-555555555555';
-  const hostKeys = [`loom.ws.${DEV5}.w1`, `loom.lastWs.${DEV5}`, `loom.layout.savedAt.${DEV5}.w1`, `loom.closed.${DEV5}.w1`, `loom.hostCatalog.${DEV5}`, `loom.layout.stash.${DEV5}`];
+  const hostKeys = [`loom.ws.${DEV5}.w1`, `loom.lastWs.${DEV5}`, `loom.layout.savedAt.${DEV5}.w1`, `loom.closed.${DEV5}.w1`, `loom.hostCatalog.${DEV5}`, `loom.layout.stash.${DEV5}`, `loom.sidebar.repoHint.off.${DEV5}`];
   await ev(sp, `window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J([...shellHosts(), { id: DEV5, name: '待删除开发机', kind: 'remote', state: 'online' }])} } }))`);
   await wait(() => ev(sp, `__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra saved host is listed');
-  await ev(sp, `(() => {
+  const storageAfterRemove = await ev(sp, `(() => {
     for (const key of ${J(hostKeys)}) localStorage.setItem(key, 'x');
     localStorage.setItem('loom.layout.owner', '${DEV5}');
     localStorage.setItem('loom.ws.${LOCAL_ID}.keep', 'keep');
     localStorage.setItem('loom.settings', '{"termFont":15}');
-    return true;
+    // The shell event applies the removal synchronously. Snapshot in this
+    // turn so an unrelated settings save cannot replace the fixture record.
+    window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J(shellHosts())} } }));
+    return {
+      gone: ${J(hostKeys)}.map((k) => localStorage.getItem(k)),
+      owner: localStorage.getItem('loom.layout.owner'),
+      keptKey: localStorage.getItem('loom.ws.${LOCAL_ID}.keep'),
+      settings: localStorage.getItem('loom.settings'),
+    };
   })()`);
-  await ev(sp, `window.dispatchEvent(new CustomEvent('loom:native', { detail: { type: 'hosts', hosts: ${J(shellHosts())} } }))`);
-  await wait(() => ev(sp, `!__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra host is gone from the shell list');
-  const storageAfterRemove = await ev(sp, `({
-    gone: ${J(hostKeys)}.map((k) => localStorage.getItem(k)),
-    owner: localStorage.getItem('loom.layout.owner'),
-    keptKey: localStorage.getItem('loom.ws.${LOCAL_ID}.keep'),
-    settings: localStorage.getItem('loom.settings'),
-  })`);
+  ok(await ev(sp, `!__loom.hosts.views().some((v) => v.id === '${DEV5}')`), 'the extra host is gone from the shell list');
   ok(storageAfterRemove.gone.every((v) => v === null), 'the removed host\'s layout, recents and cached catalog are gone');
   ok(storageAfterRemove.owner === null, 'the removed host no longer owns the origin\'s layout');
   ok(storageAfterRemove.keptKey === 'keep' && storageAfterRemove.settings === '{"termFont":15}', 'another host\'s key and window settings are untouched');
@@ -445,7 +465,8 @@ try {
   await setEgress(false);
   await ev(sp, `__loom.term.paneOf(${J(beta.terminal.id)}).focus(); __loom.term.refitAll(); true`);
   await ev(sp, `__loom.term.paneOf(${J(beta.terminal.id)}).term.input('echo ${LINK_URL}\\r', true)`);
-  await wait(async () => (await bufferText(sp, beta.terminal.id)).includes(LINK_URL), 'the dev machine terminal shows a loopback link with a path');
+  // The command echo can arrive a frame before the line we actually click.
+  await wait(() => linkPoint(LINK_URL, 1), 'the dev machine terminal displays the echoed link');
   const linkOpenBefore = await ev(sp, `window.__posts.filter((m) => m.type === 'browser' && m.op === 'open').length`);
   await clickPoint(await linkPoint(LINK_URL, 1), 2); // Ctrl+click: Argo on Linux
   await wait(() => ev(sp, `document.querySelector('.dialog h2')?.textContent === 'Argo 浏览器打不开这个端口'`), 'egress off: the terminal link explains the boundary');
@@ -486,9 +507,6 @@ try {
     linkOpened = await ev(sp, `window.__posts.slice(${linkOpenMark}).some((m) => m.type === 'browser' && m.op === 'open' && typeof m.url === 'string' && m.url.startsWith('http://localhost:3000/docs?x=1'))`);
   }
   ok(linkOpened, 'egress on: a dev-machine terminal loopback link opens Argo normally');
-  await ev(sp, `(() => { for (const p of [...__loom.browser._debug.panes.values()]) __loom.term.closePane(p.key); })()`);
-  await ev(sp, `__loom.term.refitAll(); true`);
-
   // R3: the port popover follows the same egress state.
   const devPort = await freePort();
   await ev(sp, `__loom.term.paneOf(${J(beta.terminal.id)}).term.input('python3 -m http.server ${devPort} --bind 127.0.0.1\\r', true)`);
@@ -511,12 +529,35 @@ try {
   await ev(sp, `document.querySelector('.sb-item.ports').click(); true`);
   await wait(() => ev(sp, `!!document.querySelector('.ports-pop .ports-row button[title="在 Argo 浏览器打开"]')`),
     'egress on: the dev port row allows Argo');
+  // Open another link while the old pane is still waiting for the Mac to
+  // close its group. Its native receipt must not swallow the second link.
+  await ev(sp, `(() => {
+    const pane = [...__loom.browser._debug.panes.values()][0];
+    window.__closing = pane.id;
+    window.__closeResult = __loom.term.closePane(pane.key);
+  })()`);
+  await wait(() => ev(sp, `!!__loom.browser._debug.panes.get(window.__closing)?.groupCloseRequest`), 'first browser group awaits the native close receipt');
   const portAllowMark = await ev(sp, `window.__posts.length`);
   await ev(sp, `document.querySelector('.ports-pop .ports-row button[title="在 Argo 浏览器打开"]').click(); true`);
   await wait(() => ev(sp, `window.__posts.slice(${portAllowMark}).some((m) => m.type === 'browser' && m.op === 'open' && m.url === 'http://localhost:${devPort}/')`),
     'egress on: the dev port row opens Argo');
   ok(true, 'egress on: the dev port row opens the port in the Argo browser');
-  await ev(sp, `(() => { for (const p of [...__loom.browser._debug.panes.values()]) __loom.term.closePane(p.key); })()`);
+  ok(await ev(sp, `(() => {
+    const first = __loom.browser._debug.panes.get(window.__closing);
+    const opened = window.__posts.slice(${portAllowMark}).find(m => m.type === 'browser' && m.op === 'open');
+    return !!first?.groupCloseRequest && !!opened.group && opened.group !== first.st.group;
+  })()`), 'the new port opens in a different group while the first is closing');
+  await ev(sp, `(() => {
+    const pending = window.__posts.findLast(m => m.op === 'groupClosePrepare');
+    __loom.browser.onNativeBrowser({ ...pending, type: 'groupCloseResult', ok: true });
+  })()`);
+  await wait(() => ev(sp, `window.__posts.some(m => m.op === 'groupClosed')`), 'the first browser group is closed on the correct host');
+  await ev(sp, `(async () => {
+    const pending = window.__posts.findLast(m => m.op === 'groupClosed');
+    __loom.browser.onNativeBrowser({ ...pending, type: 'groupCloseResult', ok: true });
+    await window.__closeResult;
+  })()`);
+  ok(await ev(sp, `!__loom.browser._debug.panes.has(window.__closing) && __loom.browser._debug.panes.size === 1`), 'confirming the first close preserves the newly opened pane');
 
   // ---- H. a page served by an ordinary serve never asks for the host directory ----
   const plain = await newPage(chrome, { fresh: true });

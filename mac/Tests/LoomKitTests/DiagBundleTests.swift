@@ -340,4 +340,102 @@ final class DiagBundleTests: XCTestCase {
         XCTAssertTrue(part.contains("DiagBundle.path(since: since)") && part.contains("DoctorGateway.fetch(host: host, token: token, path: path"))
         XCTAssertTrue(center.contains("DiagMasker(homes: [NSHomeDirectory()])"))
     }
+
+    private func firstEntryDosTimeAndDate(_ zip: Data) -> (localTime: UInt16, localDate: UInt16, centralTime: UInt16, centralDate: UInt16) {
+        let b = [UInt8](zip)
+        func u16(_ i: Int) -> UInt16 { UInt16(b[i]) | (UInt16(b[i + 1]) << 8) }
+        func u32(_ i: Int) -> Int { Int(u16(i)) | (Int(u16(i + 2)) << 16) }
+        XCTAssertEqual(u32(0), 0x0403_4b50)
+        let eocd = b.count - 22
+        XCTAssertEqual(u32(eocd), 0x0605_4b50)
+        let cd = u32(eocd + 16)
+        XCTAssertEqual(u32(cd), 0x0201_4b50)
+        return (u16(10), u16(12), u16(cd + 12), u16(cd + 14))
+    }
+
+    func testDiagZipNonGregorianCalendarsProduceGregorianDOSTimestampsWithoutCrashing() throws {
+        // 2026-12-18 00:15:30 UTC == 2026-12-18 07:15:30 UTC+7
+        let instant = Date(timeIntervalSince1970: 1_797_552_930)
+        let tz = try XCTUnwrap(TimeZone(secondsFromGMT: 7 * 3600))
+        let wantDate = UInt16(((2026 - 1980) << 9) | (12 << 5) | 18)
+        let wantTime = UInt16((7 << 11) | (15 << 5) | (30 / 2))
+
+        let identifiers: [Calendar.Identifier] = [
+            .gregorian, .buddhist, .hebrew, .japanese, .republicOfChina, .islamicCivil,
+        ]
+        for id in identifiers {
+            var cal = Calendar(identifier: id)
+            cal.timeZone = tz
+            var zip = DiagZip(now: instant, calendar: cal)
+            zip.add("README.txt", Data("ok\n".utf8))
+            let archive = zip.finish()
+            let got = firstEntryDosTimeAndDate(archive)
+            XCTAssertEqual(got.localDate, wantDate, "local date mismatch for \(id)")
+            XCTAssertEqual(got.centralDate, wantDate, "central date mismatch for \(id)")
+            XCTAssertEqual(got.localTime, wantTime, "local time mismatch for \(id)")
+            XCTAssertEqual(got.centralTime, wantTime, "central time mismatch for \(id)")
+
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try archive.write(to: url)
+            XCTAssertTrue(try unzip(["-t"], url).contains("No errors detected"), "unzip failed for \(id)")
+        }
+
+        XCTAssertEqual(DiagBundle.fileName(now: instant, timeZone: tz), "argo-diag-20261218-071530.zip")
+    }
+
+    func testDiagZipClampsOutOfRangeAndBoundaryDates() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+
+        func makeDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) throws -> Date {
+            try XCTUnwrap(utc.date(from: DateComponents(calendar: utc, timeZone: utc.timeZone,
+                                                        year: year, month: month, day: day,
+                                                        hour: hour, minute: minute, second: second)))
+        }
+
+        let cases: [(String, Date, UInt16, UInt16)] = [
+            ("before 1980", try makeDate(year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0),
+             UInt16((0 << 9) | (1 << 5) | 1), UInt16(0)),
+            ("exact 1980 lower bound", try makeDate(year: 1980, month: 1, day: 1, hour: 0, minute: 0, second: 0),
+             UInt16((0 << 9) | (1 << 5) | 1), UInt16(0)),
+            ("exact 2107 upper bound", try makeDate(year: 2107, month: 12, day: 31, hour: 23, minute: 59, second: 59),
+             UInt16((127 << 9) | (12 << 5) | 31), UInt16((23 << 11) | (59 << 5) | 29)),
+            ("post-2107 year 2108", try makeDate(year: 2108, month: 6, day: 15, hour: 12, minute: 34, second: 56),
+             UInt16((127 << 9) | (6 << 5) | 15), UInt16((12 << 11) | (34 << 5) | 28)),
+        ]
+        for (label, date, wantDate, wantTime) in cases {
+            var zip = DiagZip(now: date, calendar: utc)
+            zip.add("probe.txt", Data("ok".utf8))
+            let got = firstEntryDosTimeAndDate(zip.finish())
+            XCTAssertEqual(got.localDate, wantDate, "\(label) local date")
+            XCTAssertEqual(got.centralDate, wantDate, "\(label) central date")
+            XCTAssertEqual(got.localTime, wantTime, "\(label) local time")
+            XCTAssertEqual(got.centralTime, wantTime, "\(label) central time")
+        }
+
+        // Distant past, BCE (~2974 BC), and distant future must never trap and must clamp year into [1980, 2107].
+        let bce = Date(timeIntervalSince1970: -156_000_000_000)
+        for (label, date, wantDosYear) in [
+            ("distantPast", Date.distantPast, UInt16(0)),
+            ("bce", bce, UInt16(0)),
+            ("distantFuture", Date.distantFuture, UInt16(127)),
+        ] {
+            var zip = DiagZip(now: date, calendar: utc)
+            zip.add("probe.txt", Data("ok".utf8))
+            let got = firstEntryDosTimeAndDate(zip.finish())
+            XCTAssertEqual(got.localDate >> 9, wantDosYear, "\(label) clamped DOS year")
+            XCTAssertEqual(got.centralDate >> 9, wantDosYear, "\(label) clamped central DOS year")
+        }
+
+        // End-to-end DiagBundleWriter.save with a post-2107 date produces a valid archive.
+        let downloads = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: downloads) }
+        let futureNow = try makeDate(year: 2108, month: 6, day: 15, hour: 12, minute: 34, second: 56)
+        let saved = try DiagBundleWriter(masker: DiagMasker(homes: [])).save(
+            hosts: [], shellLog: [], files: [], shell: "Argo 1.0",
+            since: futureNow.addingTimeInterval(-60), now: futureNow, downloads: downloads
+        )
+        XCTAssertTrue(try unzip(["-t"], saved).contains("No errors detected"))
+    }
 }

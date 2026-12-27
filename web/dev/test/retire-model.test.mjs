@@ -52,3 +52,63 @@ test('retire re-checks each Agent at execution time and survives a failed close'
   assert.deepEqual(r.failed.map((x) => [x.run, x.error]), [['a', 'ptyd 无响应']]);
   assert.deepEqual(r.skipped.map((x) => x.run).sort(), ['a2', 'b', 'c', 'd']);
 });
+
+test('retireIdleAgents in sidebar.js pins originating hostApi and bound agentsByWs across host switches', async () => {
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const { HostScopedMap } = await import('../../js/host-client.js');
+
+  const src = fs.readFileSync(new URL('../../js/sidebar.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\bapi\.deleteTerminal\b/, 'sidebar.js must not call unpinned api.deleteTerminal');
+  const start = src.indexOf('const liveCard =');
+  const end = src.indexOf('export function revealWorkspace');
+  assert.ok(start > 0 && end > start);
+  const snippet = src.slice(start, end).replace('export async function retireIdleAgents', 'async function retireIdleAgents');
+
+  let currentHost = 'host-a';
+  const deletedByHost = { 'host-a': [], 'host-b': [] };
+  const events = [];
+  let refreshed = 0;
+  let resolveFirstDelete;
+  const firstDeleteGate = new Promise((r) => { resolveFirstDelete = r; });
+
+  const scopedAgents = new HostScopedMap(() => currentHost);
+  scopedAgents.bound('host-a').set('w1', [card('run-1'), card('run-2')]);
+  scopedAgents.bound('host-b').set('w1', []);
+
+  const ctx = vm.createContext({
+    activeHostID: () => currentHost,
+    hostFocused: (id) => id === currentHost,
+    apiFor: (id) => ({
+      deleteTerminal: async (termID) => {
+        deletedByHost[id].push(termID);
+        if (termID === 't-run-1') await firstDeleteGate;
+      },
+    }),
+    app: {
+      agentsByWs: scopedAgents,
+      workspaces: [{ id: 'w1', name: '主仓' }],
+    },
+    idleAgents,
+    retireConfirmed,
+    h: (tag, attrs, ...kids) => ({ tag, attrs, kids, checked: Boolean(attrs?.checked) }),
+    modal: async () => true,
+    toast: () => {},
+    refreshAgentTerminals: () => { refreshed++; },
+    bus: { emit: (ev) => events.push(ev) },
+  });
+
+  const retireIdleAgents = vm.runInContext(`${snippet}\nretireIdleAgents;`, ctx);
+  const running = retireIdleAgents();
+  await new Promise((r) => setImmediate(r));
+
+  // Switch active host to host-b while t-run-1 deletion is in flight!
+  currentHost = 'host-b';
+  resolveFirstDelete();
+  assert.equal(await running, true);
+
+  assert.deepEqual(deletedByHost['host-a'], ['t-run-1', 't-run-2'], 'both sequential deletes stay pinned to host-a');
+  assert.deepEqual(deletedByHost['host-b'], [], 'host-b is never touched');
+  assert.equal(refreshed, 0, 'does not refresh focused host-b terminals');
+  assert.deepEqual(events, []);
+});

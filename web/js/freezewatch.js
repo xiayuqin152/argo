@@ -2,7 +2,7 @@
 // window.loomPing(); a page that does not answer within 3 s is recorded by the shell, and after
 // 10 s the shell shows 「页面无响应 · 重新载入」. This module is what the shell talks to:
 //
-//  - window.loomPing() answers at once with a small JSON summary of the page (is the editor shown,
+//  - window.loomPing() answers at once with a small JSON summary of the page (
 //    how many browser panes and terminals): what the shell writes into the incident, so a hang
 //    report says what the window held. It must stay cheap and never read layout.
 //  - loom:native {type:"hangReports"}: the incidents the shell kept (the page recovered, or the
@@ -19,7 +19,6 @@ import { post, inNativeShell } from './bridge.js';
 import { toast } from './ui.js';
 import { snapshot } from './perf.js';
 import { allPanes } from './terminals.js';
-import { frameCount } from './vscode.js';
 import { paneCount } from './browser.js';
 import { BusyMeter, BUSY_TICK_MS, buildBusyReport, buildHangReport } from './freezewatch-model.js';
 
@@ -38,13 +37,11 @@ let reporting = false;
 const uploading = new Set();
 
 export function pageState() {
-  const frames = frameCount();
   return {
     ws: app.wsId || null,
     ctx: app.ui?.ctx || null,
     visible: document.visibilityState,
     uptimeMs: Math.round(performance.now()),
-    editor: { shown: !app.ui?.codeHidden && frames > 0, frames },
     browserPanes: paneCount(),
     terminals: allPanes().filter((p) => p.kind === 'terminal').length,
     busyPct: meter.lastRatio == null ? null : Math.round(meter.lastRatio * 100),

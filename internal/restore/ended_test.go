@@ -89,8 +89,12 @@ func runsOf(list []EndedRun) []string {
 // signal:9; FT47-04) are offered, only the newest run of a native session,
 // within the window, in this workspace, not live.
 func TestEndedRunsOffersOnlyRestartEndedNewestRuns(t *testing.T) {
+	// endedRuns reads records directly. No terminal daemon is involved.
 	t.Setenv("HOME", t.TempDir())
-	f := newEndedFixture(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	f := endedFixture{ws: workspace.Workspace{ID: "ended-workspace"}, root: t.TempDir(), now: time.Now().UTC()}
 	f.run(t, "a-restart", f.ws.ID, "claude", "sid-a", model.EndPTYDRestart, time.Hour, 10)
 	f.run(t, "b-older", f.ws.ID, "claude", "sid-b", model.EndPTYDRestart, 2*time.Hour, 1)
 	f.run(t, "c-newer", f.ws.ID, "claude", "sid-b", model.EndExit, time.Hour, 2) // b's session continued here
@@ -100,6 +104,21 @@ func TestEndedRunsOffersOnlyRestartEndedNewestRuns(t *testing.T) {
 	f.run(t, "f-other", "other-ws", "claude", "sid-f", model.EndPTYDRestart, time.Hour, 5)
 	f.run(t, "g-unrecorded", f.ws.ID, "claude", "sid-g", "", time.Hour, 6)
 	f.run(t, "h-codex", f.ws.ID, "codex", "sid-h", model.EndPTYDRestart, time.Hour, 7)
+	alias := filepath.Join(t.TempDir(), "codex home alias")
+	if err := os.Symlink(codexHome, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, home string }{{"h-alias", alias}, {"h-other-home", t.TempDir()}} {
+		f.run(t, tc.id, f.ws.ID, "codex", "sid-h", model.EndPTYDRestart, 2*time.Hour, 6)
+		m, err := store.Manifest(tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.NativeHome = tc.home
+		if err := store.Write(m.ID, "manifest.json", m); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.run(t, "i-live", f.ws.ID, "claude", "sid-i", model.EndPTYDRestart, time.Hour, 8)
 	f.run(t, "j-plain", f.ws.ID, "other", "", model.EndPTYDRestart, time.Hour, 9)
 	f.run(t, "l-oom", f.ws.ID, "codex", "sid-o", model.EndOOM, time.Hour, 14)
@@ -114,7 +133,7 @@ func TestEndedRunsOffersOnlyRestartEndedNewestRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"a-restart:ptyd_restart", "h-codex:ptyd_restart", "l-oom:oom", "m-kill:signal:9"}
+	want := []string{"a-restart:ptyd_restart", "h-codex:ptyd_restart", "h-other-home:ptyd_restart", "l-oom:oom", "m-kill:signal:9"}
 	if got := runsOf(list); !reflect.DeepEqual(got, want) {
 		t.Fatalf("offered %v, want %v", got, want)
 	}

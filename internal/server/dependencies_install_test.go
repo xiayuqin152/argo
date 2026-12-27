@@ -1,3 +1,5 @@
+//go:build linux
+
 package server
 
 import (
@@ -6,41 +8,38 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"loom/internal/fetch"
 	"loom/internal/rgdist"
-	"loom/internal/vscode"
 )
 
 type dependencyHealth struct {
-	VSCode        bool                              `json:"vscode"`
 	RG            bool                              `json:"rg"`
 	Installations map[string]DependencyInstallation `json:"installations"`
 }
 
-func waitDependency(t *testing.T, e *env, name, state string) dependencyHealth {
+func waitRG(t *testing.T, e *env, state string) dependencyHealth {
 	t.Helper()
 	var h dependencyHealth
 	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
 		e.api("GET", "/api/health", nil, &h)
-		if h.Installations[name].State == state {
+		if h.Installations["rg"].State == state {
 			return h
 		}
 	}
-	t.Fatalf("%s never became %s: %+v", name, state, h)
+	t.Fatalf("rg never became %s: %+v", state, h)
 	return h
 }
 
@@ -48,13 +47,13 @@ func isolateDependencies(t *testing.T, e *env) {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", filepath.Join(e.home, "data"))
 	t.Setenv("PATH", t.TempDir())
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"} {
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(key, "")
 	}
 	e.s.RG = FindRG
 }
 
-func rgArchive(t *testing.T) []byte {
+func rgArchive(t *testing.T) ([]byte, string) {
 	t.Helper()
 	release, err := rgdist.For(runtime.GOARCH)
 	if err != nil {
@@ -81,141 +80,99 @@ func rgArchive(t *testing.T) []byte {
 	old := rgdist.Releases
 	rgdist.Releases = map[string]rgdist.Release{runtime.GOARCH: release}
 	t.Cleanup(func() { rgdist.Releases = old })
-	return out.Bytes()
+	return out.Bytes(), rgdist.URLBase + rgdist.Tarball(release)
 }
 
-// Uses the actual pinned VS Code archive over local HTTP, without changing its
-// production SHA. The tiny rg archive uses the existing release test seam.
+type archiveTransport func(*http.Request) (*http.Response, error)
+
+func (f archiveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Intercept every download, including unexpected startup dependencies.
+func mockRGDownload(t *testing.T, target string, download archiveTransport) {
+	t.Helper()
+	old := fetch.Client
+	t.Cleanup(func() { fetch.Client = old })
+	fetch.Client = func(_ func(*http.Request) (*url.URL, error)) *http.Client {
+		return &http.Client{Transport: archiveTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet || r.URL.String() != target {
+				err := fmt.Errorf("unexpected download: %s %s", r.Method, r.URL)
+				t.Error(err)
+				return nil, err
+			}
+			return download(r)
+		})}
+	}
+}
+
 func TestBackgroundDependencies(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	tarball := os.Getenv("LOOM_VSCODE_TARBALL")
-	if tarball == "" {
-		t.Skip("set LOOM_VSCODE_TARBALL to the pinned release for the real extraction test")
+	var e *env
+	var root, ws string
+	if testing.Short() {
+		e = newHandlerEnv(t, New)
+	} else {
+		e = newEnv(t)
+		root, _ = e.repos()
+		ws = e.workspace(root)
 	}
-	stat, err := os.Stat(tarball)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := newEnv(t)
-	a, _ := e.repos()
-	ws := e.workspace(a)
 	isolateDependencies(t, e)
-	rg := rgArchive(t)
-	rgRelease, err := rgdist.For(runtime.GOARCH)
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := vscode.DefaultLayout()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rgPath := "/" + rgdist.Tarball(rgRelease)
-	vscodePath := "/openvscode-server-" + vscode.Version + "-linux-" + layout.Arch + ".tar.gz"
-	releaseDownload := make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(releaseDownload) })
-	var requests atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Path == rgPath {
-			w.Write(rg)
-			return
-		}
-		if r.URL.Path != vscodePath {
-			http.NotFound(w, r)
-			return
-		}
-		if requests.Add(1) == 1 {
-			http.Error(w, "upstream unavailable", 503)
-			return
-		}
-		file, err := os.Open(tarball)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer file.Close()
-		w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
-		io.CopyN(w, file, 65536)
-		w.(http.Flusher).Flush()
-		select {
-		case <-releaseDownload:
-		case <-r.Context().Done():
-			return
-		}
-		io.Copy(w, file)
-	}))
-	defer up.Close()
+	rg, target := rgArchive(t)
 	defer e.s.Close()
-	// Local port probes and unrelated requests are not release downloads.
-	for _, probe := range []struct{ method, path string }{
-		{http.MethodGet, "/"},
-		{http.MethodHead, vscodePath},
-		{http.MethodGet, "/ripgrep-unexpected.tar.gz"},
-	} {
-		req, err := http.NewRequest(probe.method, up.URL+probe.path, nil)
-		if err != nil {
-			t.Fatal(err)
+	size := int64(len(rg))
+	gate, release := io.Pipe()
+	defer gate.Close()
+	defer release.Close()
+	var requests atomic.Int32
+	mockRGDownload(t, target, func(*http.Request) (*http.Response, error) {
+		if requests.Add(1) == 1 {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
 		}
-		resp, err := up.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s %s: got %d, want 404", probe.method, probe.path, resp.StatusCode)
-		}
-	}
-	if requests.Load() != 0 {
-		t.Fatal("unrelated request counted as a download")
-	}
-	oldVS, oldRG := vscode.URLBase, rgdist.URLBase
-	vscode.URLBase, rgdist.URLBase = up.URL+"/", up.URL+"/"
-	defer func() { vscode.URLBase, rgdist.URLBase = oldVS, oldRG }()
+		// Hold back the final byte so health can observe a partial download.
+		body := io.MultiReader(bytes.NewReader(rg[:len(rg)-1]), gate, bytes.NewReader(rg[len(rg)-1:]))
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: size, Body: io.NopCloser(body)}, nil
+	})
 	e.s.StartDependencies()
-	failed := waitDependency(t, e, "vscode", "failed")
-	if !strings.Contains(failed.Installations["vscode"].Error, "HTTP 503") || !strings.Contains(failed.Installations["vscode"].Error, "设置 → 网络") || !strings.Contains(failed.Installations["vscode"].Error, "argo setup --proxy") {
+	failed := waitRG(t, e, "failed")
+	msg := failed.Installations["rg"].Error
+	if !strings.Contains(msg, "HTTP 503") || !strings.Contains(msg, "设置 → 网络") || !strings.Contains(msg, "argo setup --proxy") {
 		t.Fatalf("missing actionable error: %+v", failed)
 	}
-	waitDependency(t, e, "rg", "ready")
 	// Calling startup again does not silently retry failures.
 	e.s.StartDependencies()
 	if requests.Load() != 1 {
 		t.Fatal("startup retried a failed job")
 	}
-	retry := e.do("POST", "/api/dependencies/vscode/retry", nil, bearer)
-	if retry.Code != 202 {
+	retry := e.do("POST", "/api/dependencies/rg/retry", nil, bearer)
+	if retry.Code != http.StatusAccepted {
 		t.Fatalf("retry: %d %s", retry.Code, retry.Body)
 	}
-	downloading := waitDependency(t, e, "vscode", "downloading")
-	for end := time.Now().Add(5 * time.Second); downloading.Installations["vscode"].Done == 0 && time.Now().Before(end); {
+	downloading := waitRG(t, e, "downloading")
+	for end := time.Now().Add(5 * time.Second); downloading.Installations["rg"].Done == 0 && time.Now().Before(end); {
 		time.Sleep(10 * time.Millisecond)
 		e.api("GET", "/api/health", nil, &downloading)
 	}
-	progress := downloading.Installations["vscode"]
-	if progress.Done <= 0 || progress.Total != stat.Size() || downloading.VSCode {
+	progress := downloading.Installations["rg"]
+	if progress.Done != size-1 || progress.Total != size || downloading.RG {
 		t.Fatalf("no live progress: %+v", downloading)
 	}
-	// The download is deliberately paused. A real terminal can still be
-	// created and queried; neither request needs the release gate to open.
-	var term terminalView
-	e.api("POST", "/api/terminals", map[string]any{"ws": ws, "cwd": a, "context": "root:" + a, "command": []string{"/bin/sh", "-c", "printf background-ready; exec /bin/sleep 30"}}, &term)
-	defer e.api("DELETE", "/api/terminals/"+term.ID, nil, nil)
-	e.api("GET", "/api/terminals/"+term.ID, nil, &term)
-	if !term.Alive {
-		t.Fatal("terminal unavailable during download")
+	if !testing.Short() {
+		// A paused download must not block terminal creation or queries.
+		var term terminalView
+		e.api("POST", "/api/terminals", map[string]any{"ws": ws, "cwd": root, "context": "root:" + root, "command": []string{"/bin/sh", "-c", "printf background-ready; exec /bin/sleep 30"}}, &term)
+		defer e.api("DELETE", "/api/terminals/"+term.ID, nil, nil)
+		e.api("GET", "/api/terminals/"+term.ID, nil, &term)
+		if !term.Alive {
+			t.Fatal("terminal unavailable during download")
+		}
 	}
-	releaseOnce.Do(func() { close(releaseDownload) })
-	ready := waitDependency(t, e, "vscode", "ready")
-	if !ready.VSCode || !ready.RG || requests.Load() != 2 {
+	release.Close()
+	ready := waitRG(t, e, "ready")
+	if !ready.RG || requests.Load() != 2 {
 		t.Fatalf("not installed after retry: %+v; downloads=%d", ready, requests.Load())
 	}
-	if ready.Installations["vscode"].Done != stat.Size() {
+	if ready.Installations["rg"].Done != size {
 		t.Fatal("completed bytes lost")
 	}
 	if _, err := os.Stat(filepath.Join(e.home, ".local", "bin", "rg")); err != nil {
@@ -227,28 +184,25 @@ func TestDependencyRetrySingleFlight(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	isolateDependencies(t, e)
-	rg := rgArchive(t)
+	rg, target := rgArchive(t)
 	gate := make(chan struct{})
 	var once sync.Once
 	attempts := make(chan struct{}, 64)
 	var count atomic.Int32
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockRGDownload(t, target, func(r *http.Request) (*http.Response, error) {
 		count.Add(1)
 		attempts <- struct{}{}
 		select {
 		case <-gate:
-			w.Write(rg)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(rg))}, nil
 		case <-r.Context().Done():
+			return nil, r.Context().Err()
 		}
-	}))
-	defer up.Close()
+	})
 	defer e.s.Close()
 	defer once.Do(func() { close(gate) })
-	old := rgdist.URLBase
-	rgdist.URLBase = up.URL + "/"
-	defer func() { rgdist.URLBase = old }()
 	var wg sync.WaitGroup
 	for range 24 {
 		wg.Add(1)
@@ -272,7 +226,7 @@ func TestDependencyRetrySingleFlight(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	once.Do(func() { close(gate) })
-	waitDependency(t, e, "rg", "ready")
+	waitRG(t, e, "ready")
 	if count.Load() != 1 {
 		t.Fatalf("downloads=%d", count.Load())
 	}
@@ -285,6 +239,7 @@ func TestDependencyRetrySingleFlight(t *testing.T) {
 		status int
 	}{
 		{"/api/dependencies/rg/retry", nil, nil, 401},
+		{"/api/dependencies/vscode/retry", nil, []reqOpt{bearer}, 404},
 		{"/api/dependencies/shell/retry", nil, []reqOpt{bearer}, 404},
 		{"/api/dependencies/rg/retry?url=evil", nil, []reqOpt{bearer}, 400},
 		{"/api/dependencies/rg/retry", map[string]any{"url": "evil"}, []reqOpt{bearer}, 400},
@@ -305,18 +260,18 @@ func TestDependencyDownloadStopsWhenServerCloses(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := newHandlerEnv(t, New)
 	isolateDependencies(t, e)
 	started, stopped := make(chan struct{}), make(chan struct{})
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(started); <-r.Context().Done(); close(stopped) }))
-	defer up.Close()
+	_, target := rgArchive(t)
+	mockRGDownload(t, target, func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+		return nil, r.Context().Err()
+	})
 	defer e.s.Close()
-	old := vscode.URLBase
-	vscode.URLBase = up.URL + "/"
-	defer func() { vscode.URLBase = old }()
-	if err := e.s.startDependency("vscode"); err != nil {
-		t.Fatal(err)
-	}
+	e.s.StartDependencies()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -335,10 +290,8 @@ func TestDependencyDownloadStopsWhenServerCloses(t *testing.T) {
 		t.Fatal("upstream did not observe cancellation")
 	}
 	var h dependencyHealth
-	if err := json.Unmarshal(e.do("GET", "/api/health", nil, bearer).Body.Bytes(), &h); err != nil {
-		t.Fatal(err)
-	}
-	if h.Installations["vscode"].State != "failed" {
-		t.Fatal(fmt.Sprint(h))
+	e.api("GET", "/api/health", nil, &h)
+	if h.Installations["rg"].State != "failed" {
+		t.Fatalf("download after shutdown: %+v", h)
 	}
 }

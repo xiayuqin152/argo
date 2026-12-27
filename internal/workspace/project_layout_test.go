@@ -95,7 +95,7 @@ func TestProjectLayoutGroupsPinsAndDeleteAreDisplayOnly(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(reopened, layout) {
 		t.Fatalf("restart: %+v %+v %v", reopened, layout, err)
 	}
-	saved, err := s.read()
+	saved, _, err := s.snapshot(false)
 	if err != nil || !reflect.DeepEqual(saved.PinnedWorkspaces, layout.PinnedWorkspaces) {
 		t.Fatalf("canonical pin storage: %+v %+v %v", saved.PinnedWorkspaces, layout.PinnedWorkspaces, err)
 	}

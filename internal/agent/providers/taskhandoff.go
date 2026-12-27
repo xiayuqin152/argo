@@ -33,22 +33,27 @@ func clipRunes(s string, n int) string {
 // It names the original task file, the latest round's report, what is left
 // and the worktree's changes so far. The family's latest round must have
 // ended: two writers never share the checkout.
-func handoffPrompt(orig TaskMeta, promptFile string) (string, error) {
+func handoffPrompt(orig TaskMeta) (string, error) {
+	family := FamilyID(orig)
 	tasks, err := ListTasks()
 	if err != nil {
 		return "", err
 	}
-	rounds := TaskFamilies(tasks)[FamilyID(orig)]
+	rounds := TaskFamilies(tasks)[family]
 	last := rounds[len(rounds)-1]
 	if !last.Ended() {
-		return "", fmt.Errorf("任务 %s 的最新一轮 %s 还在 %s；结束（或 task stop）后再换 CLI 接手", FamilyID(orig), last.ID, last.Status)
+		return "", fmt.Errorf("任务 %s 的最新一轮 %s 还在 %s；结束（或 task stop）后再换 CLI 接手", family, last.ID, last.Status)
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "这是一次换 CLI 接手：%s 在这个目录上做了 %d 轮（最新一轮 %s，%s / %s），现在由你接着做完。\n", last.CLI, len(rounds), last.ID, last.Status, last.Outcome)
+	promptFile, err := TaskFile(family, "prompt.md")
+	if err != nil {
+		return "", fmt.Errorf("读取原任务书失败：%w", err)
+	}
 	original, err := os.ReadFile(promptFile)
 	if err != nil {
 		return "", fmt.Errorf("读取原任务书失败：%w", err)
 	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "这是一次换 CLI 接手：%s 在这个目录上做了 %d 轮（最新一轮 %s，%s / %s），现在由你接着做完。\n", last.CLI, len(rounds), last.ID, last.Status, last.Outcome)
 	fmt.Fprintf(&b, "\n原任务书（任务目标和验收以它为准）：\n<<<任务书\n%s\n任务书>>>\n", clipRunes(strings.TrimSpace(string(original)), promptLimit))
 	if r := last.Report; r != nil {
 		fmt.Fprintf(&b, "\n上一轮汇报（%s）：%s\n", r.Status, model.Clean(r.Summary))

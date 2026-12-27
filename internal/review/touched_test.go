@@ -1,8 +1,10 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -547,5 +549,102 @@ func TestBatchedChangedHunksIgnoresMnemonicAndNoPrefixGitConfig(t *testing.T) {
 				t.Fatalf("touched under %s = %v, want first=changed second=changed untouched=unchanged", tc.name, got)
 			}
 		})
+	}
+}
+
+func TestSentIndexDoesNotCorruptSplitIndex(t *testing.T) {
+	e := newTestEnv(t)
+	write(t, filepath.Join(e.repo, "new.txt"), numbered(5, nil))
+
+	run(t, e.repo, "config", "core.splitIndex", "true")
+	run(t, e.repo, "config", "splitIndex.maxPercentChange", "0")
+	run(t, e.repo, "config", "splitIndex.sharedIndexExpire", "now")
+	run(t, e.repo, "update-index", "--split-index")
+
+	gitDir := filepath.Join(e.repo, ".git")
+	readShared := func() map[string][]byte {
+		t.Helper()
+		entries, err := os.ReadDir(gitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]byte{}
+		for _, ent := range entries {
+			if strings.HasPrefix(ent.Name(), "sharedindex.") {
+				b, err := os.ReadFile(filepath.Join(gitDir, ent.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out[ent.Name()] = b
+			}
+		}
+		return out
+	}
+	sharedBefore := readShared()
+	if len(sharedBefore) != 1 {
+		t.Fatalf("expected 1 sharedindex.* before test, got %d", len(sharedBefore))
+	}
+	indexBefore, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ids []string
+	for _, p := range []string{"src/app.go", "new.txt"} {
+		var n Note
+		if code := e.do(t, "POST", "/api/review/notes", map[string]any{
+			"ws": e.ws.ID, "repo": e.repo, "path": p,
+			"startLine": 1, "endLine": 1, "body": "fix " + p,
+		}, &n); code != http.StatusCreated {
+			t.Fatalf("create note %s: %d", p, code)
+		}
+		ids = append(ids, n.ID)
+	}
+	if code := e.do(t, "POST", "/api/review/notes/send", map[string]any{
+		"ws": e.ws.ID, "ids": ids, "mode": "fix", "requestId": "split-send",
+		"to": map[string]any{"run": "run-split"},
+	}, nil); code != 200 {
+		t.Fatalf("send: %d", code)
+	}
+	if code := e.do(t, "POST", "/api/review/notes/send/confirm", map[string]any{
+		"ws": e.ws.ID, "requestId": "split-send",
+	}, nil); code != 200 {
+		t.Fatalf("confirm: %d", code)
+	}
+
+	write(t, filepath.Join(e.repo, "new.txt"), numbered(5, map[int]string{1: "fixed"}))
+
+	var list []Note
+	if code := e.do(t, "GET", "/api/review/notes?"+q("ws", e.ws.ID, "repo", e.repo), nil, &list); code != 200 {
+		t.Fatalf("list: %d", code)
+	}
+	got := map[string]string{}
+	for _, n := range list {
+		got[n.Path] = n.Touched
+	}
+	if got["src/app.go"] != TouchedNo || got["new.txt"] != TouchedYes {
+		t.Fatalf("touched = %v, want src/app.go=unchanged new.txt=changed", got)
+	}
+
+	var sum SentSummary
+	if code := e.do(t, "GET", "/api/review/sent?"+q("ws", e.ws.ID, "run", "run-split"), nil, &sum); code != 200 {
+		t.Fatalf("sent: %d", code)
+	}
+	if sum.Total != 2 || sum.Changed != 1 || sum.Unchanged != 1 {
+		t.Fatalf("summary = %+v, want total=2 changed=1 unchanged=1", sum)
+	}
+
+	if !maps.EqualFunc(sharedBefore, readShared(), bytes.Equal) {
+		t.Fatal("sentIndex/fixPoint mutated .git/sharedindex.*")
+	}
+	indexAfter, err := os.ReadFile(filepath.Join(gitDir, "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(indexBefore, indexAfter) {
+		t.Fatal("sentIndex/fixPoint mutated real .git/index")
+	}
+	if st := run(t, e.repo, "status", "--porcelain=v1"); !strings.Contains(st, "?? new.txt") {
+		t.Fatalf("real index broken after sentIndex: status=%q", st)
 	}
 }

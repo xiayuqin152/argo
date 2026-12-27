@@ -198,7 +198,7 @@ func TestSubprocessPathsComeFromTestisolate(t *testing.T) {
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", "node_modules", "mac", "web", "vscode-ext":
+			case ".git", "node_modules", "mac", "web":
 				return filepath.SkipDir
 			}
 			return nil

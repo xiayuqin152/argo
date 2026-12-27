@@ -541,3 +541,296 @@ func failStateWrites(t *testing.T, m *Manager) func() {
 	}
 	return func() { os.Remove(m.stateFile()) }
 }
+
+type gatedReverse struct {
+	mu      sync.Mutex
+	entered chan struct{}
+	release chan struct{}
+	retConn io.ReadWriteCloser
+	retErr  error
+}
+
+func (g *gatedReverse) OpenReverse(ctx context.Context, name string) (io.ReadWriteCloser, error) {
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	<-g.release
+	g.mu.Lock()
+	c, err := g.retConn, g.retErr
+	g.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+type epochFakeMac struct {
+	mu        sync.Mutex
+	epoch     uint64
+	connected bool
+	cbEpoch   uint64
+}
+
+func (f *epochFakeMac) Request(ctx context.Context, op string, args any) error { return nil }
+func (f *epochFakeMac) RequestResult(ctx context.Context, op string, args any) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+func (f *epochFakeMac) RequestEpoch(ctx context.Context, op string, args any) (json.RawMessage, uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return json.RawMessage(`{}`), f.epoch, nil
+}
+func (f *epochFakeMac) CurrentHostEpoch() (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.epoch, f.connected
+}
+func (f *epochFakeMac) ActiveCallbackEpoch() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cbEpoch
+}
+func (f *epochFakeMac) set(epoch uint64, connected bool) {
+	f.mu.Lock()
+	f.epoch, f.connected = epoch, connected
+	f.mu.Unlock()
+}
+
+type closeTrackStream struct {
+	io.ReadWriteCloser
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *closeTrackStream) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.ReadWriteCloser.Close()
+}
+
+func TestReverseStaleLiveDoesNotClobberReplacementOrHostEpoch(t *testing.T) {
+	t.Run("revoke-and-reopen-does-not-clobber-replacement-on-error-or-success", func(t *testing.T) {
+		for _, succeedStale := range []bool{false, true} {
+			name := "error"
+			if succeedStale {
+				name = "success"
+			}
+			t.Run(name, func(t *testing.T) {
+				rev := &gatedReverse{entered: make(chan struct{}, 1), release: make(chan struct{})}
+				mac := &fakeMac{}
+				m, err := New(Options{Dir: t.TempDir(), Mac: mac, Reverse: rev})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer m.Shutdown()
+
+				info1, err := m.Open(context.Background(), Spec{Name: "mac-8080", Kind: FromMac, Target: "127.0.0.1:8080"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn1, err := net.Dial("unix", info1.Socket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn1.Close()
+
+				select {
+				case <-rev.entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("OpenReverse was not entered")
+				}
+
+				var staleClosed chan struct{}
+				if succeedStale {
+					a, b := net.Pipe()
+					defer b.Close()
+					staleClosed = make(chan struct{})
+					rev.mu.Lock()
+					rev.retConn = &closeTrackStream{ReadWriteCloser: a, closed: staleClosed}
+					rev.mu.Unlock()
+				} else {
+					rev.mu.Lock()
+					rev.retErr = context.Canceled
+					rev.mu.Unlock()
+				}
+
+				// Revoke deletes m.open["mac-8080"] and closes l1.stop before waiting on l1.wg inside unbind.
+				revokeDone := make(chan struct{})
+				go func() {
+					m.Revoke(false)
+					close(revokeDone)
+				}()
+				// Wait until Revoke has removed l1 from m.open.
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+					if _, ok := m.Get("mac-8080"); !ok {
+						break
+					}
+				}
+
+				// Install replacement l2 under the same name (ToMac avoids socket path removal by l1's unbind).
+				l2 := &live{info: Info{Spec: Spec{Name: "mac-8080", Kind: ToMac, Port: 8080}, State: "ready"}, conns: map[net.Conn]struct{}{}, stop: make(chan struct{})}
+				m.mu.Lock()
+				m.open["mac-8080"] = l2
+				m.mu.Unlock()
+
+				// Release l1's stale OpenReverse and wait for Revoke to finish unbinding l1.
+				close(rev.release)
+				select {
+				case <-revokeDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("Revoke did not finish")
+				}
+
+				got, ok := m.Get("mac-8080")
+				if !ok || got.State != "ready" || got.LastError != "" || got.BytesIn != 0 || got.BytesOut != 0 {
+					t.Fatalf("stale reverse clobbered replacement live: ok=%v got=%+v", ok, got)
+				}
+				if succeedStale {
+					select {
+					case <-staleClosed:
+					case <-time.After(2 * time.Second):
+						t.Fatal("stale OpenReverse stream was not closed immediately")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("host-epoch-guards-disconnect-reconnect-and-same-epoch-ready", func(t *testing.T) {
+		em := &epochFakeMac{epoch: 1, connected: true}
+		rev := &gatedReverse{entered: make(chan struct{}, 2), release: make(chan struct{})}
+		m, err := New(Options{Dir: t.TempDir(), Mac: em, Reverse: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		if _, err := m.Open(context.Background(), Spec{Name: "web", Kind: FromMac, Target: "127.0.0.1:8080"}); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		orig := m.open["web"]
+		m.mu.Unlock()
+
+		// 1. Disconnect while epoch-1 OpenReverse is in flight: stale failure must not clobber "disconnected".
+		rev.retErr = fmt.Errorf("epoch1-dial-failed")
+		done := make(chan error, 1)
+		go func() {
+			_, err := m.reverseLive(context.Background(), orig, "web")
+			done <- err
+		}()
+		<-rev.entered
+		em.set(1, false)
+		m.HostChanged(false)
+		close(rev.release)
+		<-done
+		if info, _ := m.Get("web"); info.State != "disconnected" || info.LastError != "" {
+			t.Fatalf("stale epoch-1 error clobbered disconnected state: %+v", info)
+		}
+
+		// 2. Reconnect to epoch 2 while epoch-1 OpenReverse was in flight: stale failure must not clobber epoch-2 state.
+		em.set(1, true)
+		m.HostChanged(true)
+		rev.release = make(chan struct{})
+		rev.retErr = fmt.Errorf("epoch1-stale-error")
+		go func() {
+			_, err := m.reverseLive(context.Background(), orig, "web")
+			done <- err
+		}()
+		<-rev.entered
+		em.set(2, true)
+		m.HostChanged(true)
+		m.UpdateStats([]Stats{{Name: "web", State: "ready"}})
+		close(rev.release)
+		<-done
+		if info, _ := m.Get("web"); info.State != "ready" || info.LastError != "" {
+			t.Fatalf("stale epoch-1 error clobbered epoch-2 ready state: %+v", info)
+		}
+
+		// 3. Same-epoch OpenReverse success records stateEpoch so a queued HostChanged(true) for epoch 2 does not demote to "restoring".
+		a, b := net.Pipe()
+		defer b.Close()
+		rev.release = make(chan struct{})
+		rev.retConn, rev.retErr = a, nil
+		m.mu.Lock()
+		orig.info.State = "restoring"
+		orig.stateEpoch = 1
+		m.mu.Unlock()
+		close(rev.release)
+		up, err := m.reverseLive(context.Background(), orig, "web")
+		if err != nil {
+			t.Fatalf("same-epoch reverseLive failed: %v", err)
+		}
+		<-rev.entered
+		up.Close()
+		m.HostChanged(true)
+		if info, _ := m.Get("web"); info.State != "ready" {
+			t.Fatalf("queued HostChanged(true) demoted same-epoch ready state: %+v", info)
+		}
+
+		// 4. Cross-epoch OpenReverse success on still-open orig returns stream without clobbering state.
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		rev.release = make(chan struct{})
+		rev.retConn, rev.retErr = c1, nil
+		streamCh := make(chan io.ReadWriteCloser, 1)
+		go func() {
+			s, err := m.reverseLive(context.Background(), orig, "web")
+			if err != nil {
+				t.Errorf("cross-epoch reverseLive failed: %v", err)
+			}
+			streamCh <- s
+		}()
+		<-rev.entered
+		em.set(3, true)
+		m.HostChanged(true)
+		close(rev.release)
+		s := <-streamCh
+		if s == nil {
+			t.Fatal("cross-epoch reverseLive aborted valid stream")
+		}
+		s.Close()
+		if info, _ := m.Get("web"); info.State != "restoring" {
+			t.Fatalf("cross-epoch reverseLive mutated newer epoch state: %+v", info)
+		}
+	})
+
+	t.Run("local-caller-cancel-does-not-mark-channel-error", func(t *testing.T) {
+		rev := &gatedReverse{entered: make(chan struct{}, 1), release: make(chan struct{}), retErr: context.Canceled}
+		m, err := New(Options{Dir: t.TempDir(), Mac: &fakeMac{}, Reverse: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer m.Shutdown()
+
+		if _, err := m.Open(context.Background(), Spec{Name: "web", Kind: FromMac, Target: "127.0.0.1:8080"}); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		orig := m.open["web"]
+		m.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := m.reverseLive(ctx, orig, "web")
+			done <- err
+		}()
+		<-rev.entered
+		cancel()
+		close(rev.release)
+		<-done
+		if info, _ := m.Get("web"); info.State != "ready" || info.LastError != "" {
+			t.Fatalf("local caller cancel clobbered healthy channel: %+v", info)
+		}
+	})
+}

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"loom/internal/agent/providers"
@@ -48,6 +50,7 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
+	endFilter := q.Get("end")
 	cutoff, err := vaultCutoff(q, time.Now())
 	if err != nil {
 		fail(w, err)
@@ -82,12 +85,15 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
-	body := q.Get("body") == "1" && q.Get("q") != ""
+	query := strings.TrimSpace(q.Get("q"))
+	body := q.Get("body") == "1" && query != ""
 	filter := newVaultFilter(q, !body, cutoff)
 	capHint := len(rows)
-	if filter.selective() || taskScope != nil {
+	if filter.selective() || taskScope != nil || endFilter != "" {
 		capHint = min(len(rows), 64)
 	}
+	var homes canonicalHomes
+	var live *liveSessionSet
 	filtered := make([]vaultRow, 0, capHint)
 	for _, row := range rows {
 		if !vaultMatches(row, filter) || (taskScope != nil && taskScope.context(row.CWD) == "") {
@@ -100,13 +106,23 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 				continue
 			}
 		}
+		if endFilter != "" {
+			ok, err := s.vaultMatchesEnd(&row, endFilter, runs, &homes, &live)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if !ok {
+				continue
+			}
+		}
 		filtered = append(filtered, row)
 	}
 	if body {
 		if !filter.favorites {
 			decorateVaultFavorites(filtered, favorites)
 		}
-		filtered, err = s.cleanupBodyMatches(r.Context(), q.Get("q"), filtered)
+		filtered, err = s.cleanupBodyMatches(r.Context(), query, filtered)
 		if err != nil {
 			fail(w, err)
 			return
@@ -116,6 +132,9 @@ func (s *Server) createSessionCleanupPlan(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusConflict, errors.New("会话索引在正文搜索期间已变化，请重新生成清理计划"))
 			return
 		}
+	}
+	if endFilter != "" {
+		sort.Slice(filtered, func(i, j int) bool { return vaultEndedLess(filtered[i], filtered[j]) })
 	}
 	if len(filtered) > sessionCleanupPlanMax {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("匹配到 %d 个会话，超过单个计划 %d 条上限，请缩小范围", len(filtered), sessionCleanupPlanMax))

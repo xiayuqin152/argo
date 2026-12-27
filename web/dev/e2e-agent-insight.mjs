@@ -179,24 +179,24 @@ try {
   if (await ev(`__loom.app.wsId !== ${JSON.stringify(ws.id)}`)) await ev(`__loom.switchWorkspace(${JSON.stringify(ws.id)})`);
 
   console.log('FT68-01：侧栏行和会话信息');
-  const chip = `document.querySelector('.t-row[data-id="agent:${first.id}"] .agent-hook-fail')`;
-  await until(`${chip}?.textContent === '状态可能不准'`, '侧栏行显示「状态可能不准」');
-  ok(await ev(`document.querySelector('.t-row[data-id="agent:${first.id}"]').getAttribute('aria-label').includes('状态钩子失败，状态可能不准')`), '侧栏行的读屏标签写明状态钩子失败');
+  const firstRow = `document.querySelector('.t-row[data-id="agent:${first.id}"]')`;
+  await until(`${firstRow}?.title.includes('状态钩子失败，状态可能不准')`, '侧栏行提示「状态可能不准」');
+  ok(await ev(`${firstRow}.getAttribute('aria-label').includes('状态钩子失败，状态可能不准')`), '侧栏行的读屏标签写明状态钩子失败');
   // One restart entry in the row menu: the hook-failure one (FT13-02's is the same action).
-  await ev(`document.querySelector('.t-row[data-id="agent:${first.id}"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 60, clientY: 200 }))`);
+  await ev(`${firstRow}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 60, clientY: 200 }))`);
   const restarts = await until(`(() => { const m = document.querySelector('.menu[role="menu"]'); return m && [...m.querySelectorAll('[role^="menuitem"]')].map((b) => b.textContent.trim()).filter((l) => l.includes('重启')); })()`, '侧栏行右键菜单');
   ok(restarts.join('|') === '重启这个 Agent（保留会话）', `侧栏菜单只有一个重启项：${restarts.join('、')}`);
   await ev(`document.querySelector('.menu[role="menu"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
   await until(`!document.querySelector('.menu[role="menu"]')`, '关闭菜单');
   await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(RUN)})`);
-  await until(`document.querySelector('.agent-session-pane .dr-hookfail')?.textContent.includes('状态钩子失败，状态可能不准')`, '会话信息显示钩子失败');
-  ok(await ev(`[...document.querySelectorAll('.agent-session-pane .dr-hookfail button')].some((b) => b.textContent === '重启这个 Agent（保留会话）')`), '会话信息带「重启这个 Agent（保留会话）」');
-  await until(`document.querySelector('.agent-session-pane .dr-hookfail-user')?.textContent === '你的钩子失败 1 次'`, '用户自己的钩子只计数');
+  await until(`document.querySelector('.agent-session-body .dr-hookfail')?.textContent.includes('状态钩子失败，状态可能不准')`, '会话信息显示钩子失败');
+  ok(await ev(`[...document.querySelectorAll('.agent-session-body .dr-hookfail button')].some((b) => b.textContent === '重启这个 Agent（保留会话）')`), '会话信息带「重启这个 Agent（保留会话）」');
+  await until(`document.querySelector('.agent-session-body .dr-hookfail-user')?.textContent === '你的钩子失败 1 次'`, '用户自己的钩子只计数');
   ok(true, '用户自己的钩子只在会话信息里计数');
   await shot('01-hook-failure');
 
   console.log('FT70-01 + FT70-02：成员时长和任务说明');
-  const pane1 = `document.querySelector('.agent-session-pane')`;
+  const pane1 = `document.querySelector('.agent-session-body')`;
   const memberRow = `[...${pane1}.querySelectorAll('.agent-list .list-row')].find((r) => r.textContent.includes('调研缓存'))`;
   await until(`${memberRow}?.querySelector('.member-dur')?.textContent === '用时 不到 1 分钟'`, '结束的成员行显示用时');
   ok(true, '结束的成员行显示「用时 …」');
@@ -212,30 +212,31 @@ try {
   await ev(`${pane1}.querySelector('.asp-back-row button').click()`);
 
   console.log('FT70-03：交回的结果');
-  await ev(`document.querySelector('.agent-session-pane .agent-list .list-row[aria-label*="调研缓存"]').click()`);
-  const text = `document.querySelector('.agent-session-pane .dr-result .dr-result-text')`;
+  await ev(`document.querySelector('.agent-session-body .agent-list .list-row[aria-label*="调研缓存"]').click()`);
+  const text = `document.querySelector('.agent-session-body .dr-result .dr-result-text')`;
   await until(`${text}?.textContent.split('\\n').length === 20`, '默认折叠到 20 行');
   ok(await ev(`!/\\x1b/.test(${text}.textContent) && ${text}.textContent.startsWith('第 1 行 结论')`), '去掉了 ANSI');
-  ok(await ev(`document.querySelector('.agent-session-pane .dr-result-more').textContent === '展开其余 5 行'`), '提示还有 5 行');
-  await ev(`document.querySelector('.agent-session-pane .dr-result-more').click()`);
+  ok(await ev(`document.querySelector('.agent-session-body .dr-result-more').textContent === '展开其余 5 行'`), '提示还有 5 行');
+  await ev(`document.querySelector('.agent-session-body .dr-result-more').click()`);
   await until(`${text}.textContent.split('\\n').length === 25`, '展开后 25 行');
   await ev(`__loom.bus.emit('agents-changed')`);
   await sleep(1200); // the pane reloads 500 ms after the event
   ok(await ev(`${text}.textContent.split('\\n').length === 25`), '重新渲染后仍是展开的');
   await shot('02-result');
-  const copyPoint = await ev(`(() => { const b = [...document.querySelectorAll('.agent-session-pane .dr-result-acts button')].find((b) => b.textContent === '复制'); b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  const copyPoint = await ev(`(() => { const b = [...document.querySelectorAll('.agent-session-body .dr-result-acts button')].find((b) => b.textContent === '复制'); b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
   for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, ...copyPoint, button: 'left', clickCount: 1 });
   const copied = await until(`navigator.clipboard.readText().then((t) => t.includes('第 25 行') && !t.includes('\\x1b'))`, '复制得到全文');
   ok(copied, '「复制」得到去 ANSI 的全文');
-  await ev(`[...document.querySelectorAll('.agent-session-pane .dr-result-acts button')].find((b) => b.textContent === '引用到输入框').click()`);
+  await ev(`[...document.querySelectorAll('.agent-session-body .dr-result-acts button')].find((b) => b.textContent === '引用到输入框').click()`);
   const draft = `document.querySelector('.pane[data-pane="terminal:${first.id}"] .dq-input')`;
   await until(`${draft}?.value.startsWith('子 Agent「调研缓存」交回的结果：\\n> 第 1 行 结论') && ${draft}.value.includes('> 第 25 行 结论')`, '引用块放进主 Agent 的输入框');
-  ok(true, '「引用到输入框」默认放进主 Agent 的输入框');
+  await until(`!document.querySelector('.dialog.session-info') && document.activeElement === ${draft}`, '会话信息模态框自动关闭并把焦点交给主 Agent 输入框');
+  ok(true, '「引用到输入框」默认放进主 Agent 的输入框并关闭会话信息模态框');
   await shot('03-quoted');
 
   console.log('FT68-01：重启这个 Agent（保留会话）');
   const tabsBefore = await ev(`document.querySelectorAll('div.tab').length`);
-  await ev(`${chip}.click()`);
+  await ev(`__loom.bus.emit('agent-restart-keep', ${JSON.stringify(RUN)})`);
   await until(`[...document.querySelectorAll('.dialog .btn')].some((b) => b.textContent === '重启')`, '重启前先确认');
   await ev(`[...document.querySelectorAll('.dialog .btn')].find((b) => b.textContent === '重启').click()`);
   const next = await waitFor(async () => (await api('GET', `/api/terminals?ws=${ws.id}`)).find((t) => t.alive && t.agent && t.id !== first.id), '新终端起来');
@@ -249,7 +250,7 @@ try {
   ok(!(await api('GET', `/api/terminals?ws=${ws.id}`)).some((t) => t.id === first.id && t.alive), '旧终端已结束');
   await until(`!!document.querySelector('.pane[data-pane="terminal:${next.id}"]') && !document.querySelector('.pane[data-pane="terminal:${first.id}"]')`, '新终端顶替旧窗格');
   ok(await ev(`(document.querySelectorAll('div.tab').length) === ${tabsBefore}`), '标签数不变（原位顶替）');
-  await until(`!!document.querySelector('.t-row[data-id="agent:${next.id}"]') && !document.querySelector('.t-row[data-id="agent:${next.id}"] .agent-hook-fail')`, '新 run 没有钩子失败提示');
+  await until(`!!document.querySelector('.t-row[data-id="agent:${next.id}"]') && !document.querySelector('.t-row[data-id="agent:${next.id}"]').title.includes('状态钩子失败，状态可能不准')`, '新 run 没有钩子失败提示');
   ok(true, '重启后侧栏不再提示状态可能不准');
 
   console.log('BG99-01/02：会话同时被 Argo 之外的 CLI 占着');
@@ -262,7 +263,7 @@ try {
   await until(`[...document.querySelectorAll('.dialog .btn')].some((b) => b.textContent === '重启')`, '第二次重启前确认');
   const t1 = Date.now();
   await ev(`[...document.querySelectorAll('.dialog .btn')].find((b) => b.textContent === '重启').click()`);
-  const failToast = `[...document.querySelectorAll('.toast.has-action')].find((t) => t.textContent.includes('Agent 已结束，会话还在'))`;
+  const failToast = `[...document.querySelectorAll('.toast.has-action')].find((t) => t.textContent.includes('旧终端已结束') || t.textContent.includes('Agent 已结束，会话还在'))`;
   await until(`!!${failToast}`, '失败提示带下一步', 12000);
   const waited = Date.now() - t1;
   ok(waited < 5000, `外部占用不白等 10 s：${waited} ms 就报失败（旧进程退出约 600 ms）`);
@@ -282,12 +283,13 @@ try {
   const wd = await waitFor(async () => { const d = await api('GET', `/api/agents/${WRUN}`); return d.workflows?.[0]?.phase === 2 && d.said && d.members?.length === 3 ? d : null; }, 'Argo 读出工作流和「说」');
   ok(wd.said.text === '根因已确认，接下来补测试' && wd.status === 'active', '主 Agent 工作中，「说」取本轮最后一段文字的首行');
   ok(wd.workflows[0].name === 'empty-trace' && wd.workflows[0].done === 1 && wd.workflows[0].failed === 1 && wd.workflows[0].agents === 3, '工作流进度：3 个 Agent，1 完成 1 出错');
+  await ev(`__loom.app.settings.workspaceMode = 'terminal'; __loom.bus.emit('settings', __loom.app.settings); __loom.sidebar.render()`);
   const wrow = `document.querySelector('.t-row[data-id="agent:${wfAgent.id}"]')`;
-  await until(`${wrow}?.querySelector('.agent-workflow')?.textContent === '工作流 2/2'`, '侧栏行显示「工作流 2/2」');
-  ok(await ev(`${wrow}.title.includes('说：根因已确认，接下来补测试') && ${wrow}.title.includes('工作流 empty-trace · 阶段 2/2 Simulate')`), '侧栏悬停写出「说」和工作流阶段');
+  await until(`${wrow}?.title.includes('empty-trace · 运行中 · 阶段 2/2 Simulate')`, '侧栏行悬停显示工作流阶段 2/2');
+  ok(await ev(`${wrow}.title.includes('说：根因已确认，接下来补测试') && ${wrow}.title.includes('empty-trace · 运行中 · 阶段 2/2 Simulate')`), '侧栏悬停写出「说」和工作流阶段');
   ok(await ev(`${wrow}.title.split('\\n').includes('sim:python · 已 不到 1 分钟')`), '侧栏悬停逐个列出运行中的子 Agent 和各自时长（FT70-04）');
   await ev(`__loom.bus.emit('open-agent', ${JSON.stringify(WRUN)})`);
-  const wpane = `[...document.querySelectorAll('.agent-session-pane')].find((p) => p.dataset.run === ${JSON.stringify(WRUN)})`;
+  const wpane = `document.querySelector('.agent-session-body[data-run="${WRUN}"]')`;
   await until(`${wpane}?.querySelector('.dr-said-text')?.textContent === '说：根因已确认，接下来补测试'`, '会话信息显示「说：…」');
   ok(await ev(`${wpane}.querySelector('.dr-said-ago').textContent === '刚刚'`), '「说」带「刚刚」');
   await until(`${wpane}.querySelector('.dr-workflow-text')?.textContent === '工作流 · 阶段 2/2 Simulate'`, '会话信息显示工作流阶段');
@@ -312,7 +314,7 @@ try {
       { type: 'workflow_agent', agentId: 's1', label: 'sim:python', phaseTitle: 'Simulate', state: 'progress' }] }));
   await waitFor(async () => (await api('GET', `/api/agents/${WRUN}`)).members.find((m) => m.id === 's1')?.status === 'stopped', '被停掉的工作流成员为「已停止」');
   ok(true, '工作流 killed：运行中的成员记为已停止，不算出错');
-  await until(`!${wrow}?.querySelector('.agent-workflow')`, '侧栏的工作流标记消失');
+  await until(`!${wrow}?.title.includes('empty-trace · 运行中')`, '侧栏的工作流标记消失');
   ok(true, '工作流结束后侧栏不再显示工作流标记');
   ok(errors.length === 0, `页面没有异常${errors.length ? '：' + errors.join(' | ') : ''}`);
 } catch (e) {

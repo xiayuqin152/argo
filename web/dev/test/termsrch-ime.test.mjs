@@ -14,6 +14,22 @@ const jsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../
 async function loadWorkspaceSearchHarness() {
   const dom = createDOM();
   const overlays = dom.document.getElementById('overlays');
+  const dialogStack = [];
+  let currentHost = 'self';
+  let currentWs = 'w1';
+  let menuIsOpen = false;
+  const busListeners = new Map();
+  const bus = {
+    on(ev, fn) {
+      if (!busListeners.has(ev)) busListeners.set(ev, new Set());
+      busListeners.get(ev).add(fn);
+      return () => busListeners.get(ev)?.delete(fn);
+    },
+    emit(ev, payload) {
+      for (const fn of [...(busListeners.get(ev) || [])]) fn(payload);
+    },
+  };
+  const appState = { wsId: 'w1', ws: { id: 'w1', name: 'W1', roots: [] }, workspaces: [{ id: 'w1', name: 'W1' }, { id: 'w2', name: 'W2' }], agents: new Map(), terms: new Map(), ui: { ctx: 'root:/r' } };
   const searches = [];
   const timers = new Map();
   let nextTimer = 1;
@@ -39,7 +55,7 @@ async function loadWorkspaceSearchHarness() {
     console,
   });
   const modCache = new Map();
-  const realFiles = new Set(['termsrch.js', 'termsrch-model.js', 'ime.js', 'deferred-reflow.mjs']);
+  const realFiles = new Set(['termsrch.js', 'termsrch-model.js', 'dependency-error.js', 'ime.js', 'deferred-reflow.mjs']);
   const link = async (spec, referrer) => {
     const abs = path.resolve(path.dirname(referrer.identifier), spec);
     if (modCache.has(abs)) return modCache.get(abs);
@@ -83,17 +99,31 @@ async function loadWorkspaceSearchHarness() {
         },
         icon: () => dom.document.createElement('svg'),
         cliLabel: (s) => s || '',
-        bus: { on() {}, emit() {} },
+        bus,
         asset: (p) => p,
       },
       'api.js': { apiFor: () => hostApi },
       'state.js': {
-        app: { wsId: 'w1', ws: { id: 'w1', name: 'W1', roots: [] }, workspaces: [{ id: 'w1', name: 'W1' }], agents: new Map(), terms: new Map(), ui: { ctx: 'root:/r' } },
-        focusRef: () => ({ hostID: 'self', wsID: 'w1' }),
-        stillFocused: () => true,
+        app: appState,
+        focusRef: () => ({ hostID: currentHost, wsID: currentWs }),
+        stillFocused: (ref) => !!ref && ref.hostID === currentHost && ref.wsID === currentWs,
       },
       'navigation.js': { beginNavigation: () => () => true },
-      'ui.js': { toast() {}, contextMenu() {} },
+      'ui.js': {
+        toast() {},
+        contextMenu() {},
+        menuOpen: () => menuIsOpen,
+        registerDialog: (d) => {
+          dialogStack.push(d);
+          return {
+            isTop: () => dialogStack[dialogStack.length - 1] === d,
+            remove: () => { const idx = dialogStack.indexOf(d); if (idx >= 0) dialogStack.splice(idx, 1); },
+          };
+        },
+      },
+      'focus.js': {
+        focusableElements: (box) => [...box.querySelectorAll('input, button')].filter((el) => !el.disabled && !el.hidden),
+      },
       'clipboard.js': { copyText: async () => true },
       'multisend-model.js': { candidates: () => ({ sameTask: [], others: [] }) },
       'agentstate.js': { stateLabel: () => '' },
@@ -120,7 +150,12 @@ async function loadWorkspaceSearchHarness() {
   const flushTimers = async () => {
     for (const [id, t] of [...timers]) { timers.delete(id); await t.fn(); }
   };
-  return { dom, overlays, searches, timers, flushTimers, openWorkspaceSearch: entry.namespace.openWorkspaceSearch };
+  return {
+    dom, overlays, searches, timers, flushTimers, dialogStack, bus, busListeners,
+    setFocus: (host, ws) => { currentHost = host; currentWs = ws; appState.wsId = ws; },
+    setMenuOpen: (v) => { menuIsOpen = v; },
+    openWorkspaceSearch: entry.namespace.openWorkspaceSearch,
+  };
 }
 
 test('BUG-3: openWorkspaceSearch triggers search after WebKit CJK IME compositionend and toggles options pre-debounce', async () => {
@@ -173,4 +208,46 @@ test('BUG-3: openWorkspaceSearch triggers search after WebKit CJK IME compositio
   h.dom.dispatch(closeBtn, 'click');
   assert.ok(removedInput >= 1, 'input listener removed on close');
   assert.ok(removedCompEnd >= 1, 'compositionend listener removed on close');
+  assert.equal(h.dialogStack.length, 0, 'dialog registration removed on close');
+});
+
+test('openWorkspaceSearch registers on dialog stack, handles closeTab, yields Escape to top modal/menu, and cleans up on host/workspace switches', async () => {
+  const h = await loadWorkspaceSearchHarness();
+  assert.equal(h.openWorkspaceSearch(), true);
+  assert.equal(h.dialogStack.length, 1);
+
+  // Another dialog stacked on top: Escape must NOT close workspace search underneath.
+  const topModal = { close() {} };
+  h.dialogStack.push(topModal);
+  h.dom.dispatch(h.dom.document, 'keydown', { key: 'Escape' });
+  assert.ok(h.overlays.querySelector('.ts-global'), 'underlying workspace search stays open when another dialog is top');
+  h.dialogStack.pop();
+
+  // Context menu open: Escape must NOT close workspace search.
+  h.setMenuOpen(true);
+  h.dom.dispatch(h.dom.document, 'keydown', { key: 'Escape' });
+  assert.ok(h.overlays.querySelector('.ts-global'), 'workspace search stays open when menuOpen() is true');
+  h.setMenuOpen(false);
+
+  // closeTab shortcut closes the search overlay without killing the underlying terminal tab.
+  h.dialogStack[0].onShortcut('closeTab');
+  assert.equal(h.overlays.querySelector('.ts-global'), null);
+  assert.equal(h.dialogStack.length, 0);
+
+  // Host switch closes overlay and removes bus listeners.
+  assert.equal(h.openWorkspaceSearch(), true);
+  h.setFocus('remote-b', 'w1');
+  h.bus.emit('host');
+  assert.equal(h.overlays.querySelector('.ts-global'), null);
+  assert.equal(h.dialogStack.length, 0);
+  assert.equal(h.busListeners.get('host')?.size || 0, 0);
+  assert.equal(h.busListeners.get('workspace')?.size || 0, 0);
+
+  // Unrelated workspace switch closes overlay cleanly.
+  h.setFocus('self', 'w1');
+  assert.equal(h.openWorkspaceSearch(), true);
+  h.setFocus('self', 'w2');
+  h.bus.emit('workspace');
+  assert.equal(h.overlays.querySelector('.ts-global'), null);
+  assert.equal(h.dialogStack.length, 0);
 });

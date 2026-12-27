@@ -40,7 +40,7 @@ func TestProtocolRecoveryHintUsesActualErrorShapes(t *testing.T) {
 	}{
 		{"t-blocked-fields", `argo-task JSON: json: unknown field "changed"`, "blocked"},
 		{"t-blocked-type", `argo-task JSON: json: cannot unmarshal object into TaskFrame.report.changed.0 of type string`, "blocked"},
-		{"t-oversize", "argo-task frame exceeds 8 KiB", "done"},
+		{"t-oversize", "argo-task frame exceeds 64 KiB", "done"},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			report := &providers.TaskReport{Status: tc.status, Summary: "保留真实结果", Changed: []string{}, Commits: []string{}, Verified: []providers.VerifiedStep{}, Assumptions: []string{}, Blockers: []string{}}
@@ -52,7 +52,7 @@ func TestProtocolRecoveryHintUsesActualErrorShapes(t *testing.T) {
 			for _, want := range []string{
 				"protocol_error: " + tc.err, "protocol recovery:", "这不是权限/额度结论",
 				"先核对已发生动作、已有产物及真实 done/partial/blocked", "argo task send " + tc.id,
-				"最新已结束 execution", "有未答 question 用 answer", "帧 <8KiB", "--again", "blocked 仍须如实 blocked",
+				"最新已结束 execution", "有未答 question 用 answer", "帧 <64KiB", "--again", "blocked 仍须如实 blocked",
 				"worker report evidence (未采纳): " + tc.status,
 			} {
 				if !strings.Contains(text, want) {

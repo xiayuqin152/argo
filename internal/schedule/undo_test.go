@@ -34,11 +34,12 @@ func runsFor(runs []Run, itemID string) int {
 	return n
 }
 
-// breakSave makes the next state write fail (a non-empty directory where the
-// file should be renamed to; this fails for root too) and returns the repair.
+// breakSave blocks writes with a non-empty directory (even for root).
+// Repair brings back the last committed ledger, as after a failed rename.
 func (f *fixture) breakSave() func() {
 	f.t.Helper()
-	if err := os.Remove(f.path); err != nil {
+	backup := f.path + ".saved"
+	if err := os.Rename(f.path, backup); err != nil {
 		f.t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(f.path, "x"), 0o700); err != nil {
@@ -48,6 +49,112 @@ func (f *fixture) breakSave() func() {
 		if err := os.RemoveAll(f.path); err != nil {
 			f.t.Fatal(err)
 		}
+		if err := os.Rename(backup, f.path); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func TestPendingMissedStaysWithDeletedItem(t *testing.T) {
+	f := newFixture(t)
+	old := f.createWith("巡检", func(it *Item) { it.Cron = "*/5 * * * *" })
+	plan := f.clk.Now().Add(5 * time.Minute)
+	f.clk.Set(plan.Add(20 * time.Second))
+	repair := f.breakSave()
+	f.svc.markMissed(f.clk.Now())
+	repair()
+	if err := f.svc.Delete(old.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A same-name replacement gets its own live slot during the undo window.
+	replacement := f.createWith(old.Name, func(*Item) {})
+	live := plan.Add(time.Minute)
+	f.clk.Set(live)
+	f.svc.Tick(live)
+	st := f.fileState()
+	if len(st.Runs) != 1 || st.Runs[0].ItemID != replacement.ID || st.Runs[0].Status != RunRunning ||
+		!st.Runs[0].Plan.Equal(live) || len(st.Notices) != 0 || f.agent.count() != 1 {
+		t.Fatalf("deleted item affected replacement: %+v", st)
+	}
+
+	// Undo restores the original cursor, so its pending downtime slot must
+	// still be treated as missed, never as a new dispatch.
+	if _, err := f.svc.Restore(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.Tick(live)
+	f.svc.Tick(live)
+	if runs, _ := f.svc.Runs(old.ID, 10); len(runs) != 1 || runs[0].Status != RunMissed || !runs[0].Plan.Equal(plan) ||
+		len(f.svc.Notices()) != 1 || f.agent.count() != 1 {
+		t.Fatalf("undo lost pending downtime: runs=%+v starts=%d", runs, f.agent.count())
+	}
+}
+
+func TestDeleteBeforeDispatchDoesNotLaunchOldItem(t *testing.T) {
+	f := newFixture(t)
+	f.createWith("先派发", func(*Item) {})
+	old := f.createWith("巡检", func(*Item) {})
+	var replacement Item
+	f.svc.opts.Agent = hookedAgent{fakeAgent: f.agent, afterStart: func() {
+		if f.agent.count() == 1 {
+			// Both rounds are committed, but only the first has reached Start.
+			if err := f.svc.Delete(old.ID); err != nil {
+				t.Fatal(err)
+			}
+			replacement = f.createWith(old.Name, func(*Item) {})
+		}
+	}}
+	plan := f.clk.Now().Add(time.Minute)
+	f.clk.Set(plan)
+	f.svc.Tick(plan)
+	if f.agent.count() != 1 || f.inflightRun(old.ID) != "" {
+		t.Fatalf("deleted pending round launched: starts=%d runs=%+v", f.agent.count(), f.fileState().Runs)
+	}
+	if _, err := f.svc.Restore(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runs, _ := f.svc.Runs(old.ID, 10); len(runs) != 1 || runs[0].Status != RunSkipped || runs[0].TaskID != "" {
+		t.Fatalf("undo found a phantom running round: %+v", runs)
+	}
+	if err := f.svc.Delete(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.Tick(plan.Add(time.Minute))
+	if f.inflightRun(replacement.ID) == "" || f.agent.count() != 2 {
+		t.Fatalf("replacement failed to run: %+v", f.fileState().Runs)
+	}
+}
+
+type shellWithCleanupHook struct {
+	*fakeShell
+	beforeKill func()
+}
+
+func (sh shellWithCleanupHook) Kill(id string) error {
+	sh.beforeKill()
+	return sh.fakeShell.Kill(id)
+}
+
+func TestDeleteDuringShellCleanupSkipsPendingLaunch(t *testing.T) {
+	f := newFixture(t)
+	item := f.createWith("巡检", func(it *Item) {
+		it.Mode, it.CLI, it.Autonomy, it.Prompt, it.Command = ModeShell, "", "", "", "./check.sh"
+	})
+	f.svc.opts.Shell = shellWithCleanupHook{f.shell, func() {
+		if err := f.svc.Delete(item.ID); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	prev, err := f.svc.RunNow(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.shell.set(prev.TerminalID, ShellState{ExitCode: intp(0)})
+	f.svc.finish(prev.ID, RunDone, "退出码 0", nil, f.clk.Now())
+	f.svc.Tick(f.clk.Now().Add(time.Minute))
+	if f.shell.count() != 1 || f.svc.Running() != 0 || len(f.shell.killed()) != 1 {
+		t.Fatalf("deleted during cleanup: starts=%d runs=%+v", f.shell.count(), f.fileState().Runs)
 	}
 }
 

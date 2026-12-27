@@ -76,6 +76,29 @@ func TestWorktreeSharesVerifiedMainSymbolsByBlob(t *testing.T) {
 	}
 }
 
+func TestWorktreeRefreshReusesRestoredBlob(t *testing.T) {
+	main, wt := linkedCheckout(t)
+	writeFiles(t, wt, map[string]string{"dirty.go": "package p\nfunc WorktreeOnly() {}\n"})
+	m := newTestManager(t, "")
+	build(t, m, main)
+	build(t, m, wt)
+	a := indexedFile(t, m, main, "dirty.go")
+	if f := indexedFile(t, m, wt, "dirty.go"); f.blob != "" || f.staged != a.blob || !has(names(m, wt), "WorktreeOnly") {
+		t.Fatalf("unstaged edit: %+v", f)
+	}
+
+	// Checkout restores the bytes without changing the staged oid.
+	git(t, wt, "checkout", "--", "dirty.go")
+	if err := m.Refresh(wt); err != nil {
+		t.Fatal(err)
+	}
+	waitRoots(t, m, wt)
+	b := indexedFile(t, m, wt, "dirty.go")
+	if a.blob == "" || b.blob != a.blob || len(a.syms) != 1 || len(b.syms) != 1 || &a.syms[0] != &b.syms[0] {
+		t.Fatal("restored blob did not share main's symbols")
+	}
+}
+
 func TestReleasedMainCacheCanSupplyWorktreeSymbols(t *testing.T) {
 	main, wt := linkedCheckout(t)
 	m := newTestManager(t, "")
@@ -135,6 +158,37 @@ func TestWorktreeDoesNotReuseAnotherRepositoryOrLanguage(t *testing.T) {
 	}
 }
 
+func TestWorktreeDoesNotBorrowReplacedMain(t *testing.T) {
+	needGit(t)
+	base := t.TempDir()
+	main, wt := filepath.Join(base, "main"), filepath.Join(base, "wt")
+	initMain := func() {
+		writeFiles(t, main, map[string]string{"same.go": "package p\nfunc Same() {}\n"})
+		git(t, main, "init", "-q")
+		git(t, main, "add", "same.go")
+	}
+	initMain()
+	m := newTestManager(t, "")
+	build(t, m, main)
+	old := indexedFile(t, m, main, "same.go")
+
+	// The replacement has the same blob, but its main has never been indexed.
+	if err := os.Rename(main, filepath.Join(base, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	initMain()
+	git(t, main, "commit", "-qm", "initial")
+	git(t, main, "worktree", "add", "-q", "--detach", wt)
+	build(t, m, wt)
+	current := indexedFile(t, m, wt, "same.go")
+	if old.blob == "" || old.blob != current.blob || len(old.syms) != 1 || len(current.syms) != 1 {
+		t.Fatalf("expected identical indexed blobs: old=%+v current=%+v", old, current)
+	}
+	if &old.syms[0] == &current.syms[0] {
+		t.Fatal("worktree borrowed symbols from the previous repository at the same path")
+	}
+}
+
 func TestWorktreeIncrementalSyncSkipsReuseAndCachesBlobMap(t *testing.T) {
 	main, wt := linkedCheckout(t)
 	m := newTestManager(t, "")
@@ -187,6 +241,9 @@ func TestWorktreeIncrementalSyncSkipsReuseAndCachesBlobMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitRoots(t, m, wt)
+	if got := reuseCalls.Load(); got != 1 {
+		t.Fatalf("refresh loaded main for an unverified edit: calls = %d", got)
+	}
 	// Restore dirty.go to staged so every file already has matching blob, then refresh again.
 	git(t, wt, "checkout", "--", "dirty.go")
 	if err := m.Refresh(wt); err != nil {

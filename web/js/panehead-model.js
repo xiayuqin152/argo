@@ -50,12 +50,14 @@ export function paneCloseVisible({ paneCount = 1, floating = false } = {}) {
 // Full permission is the default and gets no mark, so a row of panes is not
 // covered in labels. The tooltip quotes the CLI arguments behind the level.
 const PERMISSION = {
+  full: { text: '完全自主', what: '启动时允许改文件和执行命令，不逐条确认' },
   edits: { text: '需确认', what: '部分改文件或运行命令要在终端里确认' },
   readonly: { text: '只读', what: '只能读，改动会被拒绝或要在终端里确认' },
   // BG56-01: dontAsk with allowed tools that may change things.
   limited: { text: '受限', what: '只自动放行列出的工具，其余一律拒绝' },
 };
-export function permissionMark(card) {
+export function permissionMark(card, includeFull = false) {
+  if (card?.permission === 'full' && !includeFull) return null;
   const p = PERMISSION[card?.permission];
   if (!p) return null;
   const args = Array.isArray(card.permissionArgs) ? card.permissionArgs.filter(Boolean).join(' ') : '';

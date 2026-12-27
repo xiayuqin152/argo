@@ -22,11 +22,7 @@ final class ShortcutOverrideStore {
         overrides = ShortcutSettings.parse(raw, validIds: Self.validIds)
     }
 
-    static var validIds: Set<String> {
-        // CommandMenu.all covers file/edit/go/view/agent/tabs/panes/closeTab/
-        // settings; aliases reuse ids already in there.
-        Set(CommandMenu.all.map(\.id)).union(CommandMenu.aliases.map(\.id))
-    }
+    static var validIds: Set<String> { CommandMenu.overridableIds }
 
     /// Applies one bridge message's whole map, persists it and rebuilds the
     /// main menu in place. Returns false when the body was not a dictionary.

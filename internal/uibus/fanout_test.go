@@ -1,6 +1,7 @@
 package uibus_test
 
 import (
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,38 @@ func got(pages ...*uibustest.Page) []bool {
 		}
 	}
 	return out
+}
+
+// Both calls follow the same workspace switch. The second is still waiting
+// when the window actually disconnects.
+func TestAckAfterWorkspaceSwitch(t *testing.T) {
+	e := uibustest.New(t)
+	p := e.Connect(elsewhere(t, e), func(uibus.Event) (*uibus.Ack, bool) { return nil, false })
+	open := func() (uibus.Event, <-chan error) {
+		done := make(chan error, 1)
+		go func() {
+			_, err := call("ui.open", uibus.OpenParams{Path: filepath.Join(e.Root, "a.go")})
+			done <- err
+		}()
+		return next(t, p), done
+	}
+	first, acked := open()
+	second, lost := open()
+	sub := p.Client().Subscribe("ui", first.WS, nil)
+	if hello := nextFrame(t, p); hello.Sub != sub || hello.WS != e.WS || hello.DataType() != "hello" {
+		t.Fatalf("switch: %+v", hello)
+	}
+	code := e.PostAck(uibus.Ack{ID: first.ID, OK: true})
+	if err := <-acked; code != http.StatusOK || err != nil {
+		t.Fatalf("ack after switch: HTTP %d, call: %v", code, err)
+	}
+	p.Client().Conn.CloseNow()
+	if err := <-lost; err == nil || !strings.Contains(err.Error(), "断开") {
+		t.Fatalf("disconnect after switch: %v", err)
+	}
+	if code := e.PostAck(uibus.Ack{ID: second.ID, OK: true}); code != http.StatusNotFound {
+		t.Fatalf("late ack: HTTP %d", code)
+	}
 }
 
 // BG3-02: one call runs on one page. Two pages (a Mac window and a browser

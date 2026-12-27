@@ -32,11 +32,11 @@ import (
 	"loom/internal/logrotate"
 	"loom/internal/paths"
 	"loom/internal/ptyd"
+	"loom/internal/rgdist"
 	"loom/internal/server"
 	"loom/internal/skills"
 	"loom/internal/statefile"
 	"loom/internal/supervise"
-	"loom/internal/vscode"
 	"loom/internal/workspace"
 )
 
@@ -229,31 +229,28 @@ func collectDoctor(ctx context.Context, f *features) diagnosticReport {
 			cert.Detail += "；运行中网关 SHA-256 (base64url) " + g.Fingerprint()
 		}
 	}
-	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
-	if rg.Detail == "" {
-		rg.Status, rg.Detail, rg.Remedy = "error", "未安装", "argo rg install 或 argo setup"
-	}
-	vs := doctorCheck{ID: "vscode", Label: "VS Code", Status: "ok"}
-	if runtime.GOOS == "darwin" {
-		vs.Detail = "本地模式不提供内置编辑器（D39）；远程模式会自动安装"
-	} else {
-		l, err := vscode.DefaultLayout()
-		if err != nil {
-			vs.Status, vs.Detail = "error", err.Error()
-		} else {
-			vs.Detail = vscode.Version + " · " + l.Install
-			if !l.Ready() {
-				vs.Status, vs.Detail, vs.Remedy = "error", "未安装或不完整："+vs.Detail, "argo vscode install 或 argo setup"
-			}
-		}
-	}
+	rg := doctorRG()
 
 	wg.Wait()
-	r.Checks = append(r.Checks, gw, cert, inotify, rg, vs)
+	r.Checks = append(r.Checks, gw, cert, inotify, rg)
 	r.Checks = append(r.Checks, procs...)
 	r.Checks = append(r.Checks, clis...)
 	r.Checks = append(r.Checks, envChecks...)
 	return r
+}
+
+func doctorRG() doctorCheck {
+	rg := doctorCheck{ID: "rg", Label: "ripgrep", Status: "ok", Detail: server.FindRG()}
+	if rg.Detail != "" {
+		return rg
+	}
+	rg.Status, rg.Detail = "error", "未安装"
+	if _, err := rgdist.For(runtime.GOARCH); err != nil {
+		rg.Remedy = err.Error()
+	} else {
+		rg.Remedy = "argo rg install 或 argo setup"
+	}
+	return rg
 }
 
 func doctorCertificate() doctorCheck {
@@ -530,11 +527,17 @@ func doctorHasFeature(help, feature string) bool {
 	return re.MatchString(help)
 }
 
-type doctorOutput struct{ bytes.Buffer }
+type doctorOutput struct {
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf bytes.Buffer
+}
+
+func (b *doctorOutput) Len() int       { return b.buf.Len() }
+func (b *doctorOutput) String() string { return b.buf.String() }
 
 func (b *doctorOutput) Write(p []byte) (int, error) {
-	if room := (64 << 10) - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(len(p), room)])
+	if room := (64 << 10) - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }
@@ -542,28 +545,124 @@ func (b *doctorOutput) Write(p []byte) (int, error) {
 // doctorProbeTimeout bounds each --version / --help run.
 const doctorProbeTimeout = 5 * time.Second
 
+// Test hooks for verifying that doctor CLI probe process-group signals are
+// never sent after cmd.Wait has reaped the session leader PID.
+var (
+	doctorProbeGrace       = time.Second
+	killDoctorProcessGroup = func(pid int, sig syscall.Signal) error {
+		return syscall.Kill(-pid, sig)
+	}
+	waitDoctorCmd = func(cmd *exec.Cmd) error {
+		return cmd.Wait()
+	}
+)
+
+type doctorProcessGroup struct {
+	mu     sync.Mutex
+	pid    int
+	reaped bool
+}
+
+func (g *doctorProcessGroup) signal(sig syscall.Signal) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped || g.pid <= 0 {
+		return
+	}
+	_ = killDoctorProcessGroup(g.pid, sig)
+}
+
+func (g *doctorProcessGroup) finishAndRelease(killRemaining bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaped {
+		return
+	}
+	if killRemaining && g.pid > 0 {
+		_ = killDoctorProcessGroup(g.pid, syscall.SIGKILL)
+	}
+	g.reaped = true
+}
+
+func waitDoctorProbe(ctx context.Context, cmd *exec.Cmd, group *doctorProcessGroup) (err error, canceled bool) {
+	if !hasWaitChildExitNoReap {
+		done := make(chan error, 1)
+		go func() {
+			werr := waitDoctorCmd(cmd)
+			group.finishAndRelease(false)
+			done <- werr
+		}()
+		select {
+		case err = <-done:
+			return err, false
+		case <-ctx.Done():
+			if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				group.signal(syscall.SIGTERM)
+			}
+			grace := time.NewTimer(doctorProbeGrace)
+			select {
+			case err = <-done:
+				grace.Stop()
+				return err, true
+			case <-grace.C:
+				if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+					group.signal(syscall.SIGKILL)
+				}
+				return <-done, true
+			}
+		}
+	}
+	exited := make(chan error, 1)
+	go func() {
+		_, werr := waitChildExitNoReap(group.pid)
+		exited <- werr
+	}()
+	var waitNoReapErr error
+	select {
+	case waitNoReapErr = <-exited:
+	case <-ctx.Done():
+		canceled = true
+		// SIGTERM first: wrapper scripts write per-run settings (with keys) and
+		// remove them in an EXIT trap, which SIGKILL would skip.
+		group.signal(syscall.SIGTERM)
+		grace := time.NewTimer(doctorProbeGrace)
+		select {
+		case waitNoReapErr = <-exited:
+			grace.Stop()
+		case <-grace.C:
+			group.signal(syscall.SIGKILL)
+			waitNoReapErr = <-exited
+		}
+	}
+	// While the session leader PID is still an unreaped zombie pinning PGID pid,
+	// terminate any remaining group members on cancellation and disable further
+	// group signals before cmd.Wait reaps pid.
+	group.finishAndRelease(canceled && waitNoReapErr == nil)
+	return waitDoctorCmd(cmd), canceled
+}
+
 func doctorCLIOutput(parent context.Context, path string, arg string) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, doctorProbeTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, arg)
-	cmd.Env = providers.ChildEnvironment(os.Environ())
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
+	cmd := providers.CLIProbeCommand(context.Background(), path, arg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	// SIGTERM first: wrapper scripts write per-run settings (with keys) and
-	// remove them in an EXIT trap, which SIGKILL would skip. What is left of
-	// the group after WaitDelay is killed once the leader is reaped.
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.Cancel = nil
 	cmd.WaitDelay = time.Second
 	var out doctorOutput
 	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	group := &doctorProcessGroup{pid: cmd.Process.Pid}
+	err, canceled := waitDoctorProbe(ctx, cmd, group)
+	if canceled || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err() // never expose arbitrary CLI error output in the report
 		}
-		return "", ctx.Err() // never expose arbitrary CLI error output in the report
+		return "", err
 	}
 	if err != nil {
 		return "", err
@@ -871,14 +970,43 @@ func doctorProcesses(serving bool, warnings []statefile.Warning, loadRoots func(
 	}()
 	stateCheck := doctorStateWarnings(serving, warnings)
 	wg.Wait()
-	return append([]doctorCheck{
+	checks := []doctorCheck{
 		ptydCheck,
 		herdrCheck,
 		superviseCheck,
 		diskCheck,
 		stateCheck,
 		logCheck,
-	}, freezeChecks...)
+	}
+	if check := legacyEditorCheck(state); check != nil {
+		checks = append(checks, *check)
+	}
+	return append(checks, freezeChecks...)
+}
+
+// The old editor supervisor survived a serve restart. Its PID file also
+// survived normal exits, so only the held lock is evidence of a live editor.
+// It may still own unsaved work. Never signal it or remove its data here.
+func legacyEditorCheck(state string) *doctorCheck {
+	f, err := os.OpenFile(filepath.Join(state, "vscode", "vscode.pid"), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		defer f.Close()
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+	}
+	c := &doctorCheck{ID: "legacy-editor", Label: "旧版编辑器"}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		c.Status, c.Detail = "warn", "旧版内嵌编辑器仍在运行"
+		c.Remedy = "保存旧窗口里的文件后，使用升级前的 Argo 程序执行 vscode stop。现有终端会保留。"
+	} else {
+		c.Status, c.Detail = "unknown", err.Error()
+	}
+	return c
 }
 
 // doctorHerdrCore reports the resolved herdr-core binary/seed version and live
@@ -1006,7 +1134,10 @@ func doctorPTYD(socket, proc, self string) doctorCheck {
 func doctorSupervise(dir string, now time.Time) doctorCheck {
 	c := doctorCheck{ID: "supervise", Label: "看护与重启", Status: "ok"}
 	running := "看护进程未运行（serve 不是以 --daemon 启动时没有看护）"
-	if pid := supervise.Running(dir); pid > 0 {
+	if pid, err := supervise.RunningPID(dir); err != nil {
+		c.Status, c.Detail = "unknown", "无法读取看护进程状态："+err.Error()
+		return c
+	} else if pid > 0 {
 		running = fmt.Sprintf("看护进程 pid %d", pid)
 	}
 	events, err := supervise.ReadEvents(dir, 1000)

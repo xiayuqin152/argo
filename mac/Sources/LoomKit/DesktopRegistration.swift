@@ -89,6 +89,8 @@ public final class DesktopRegistrationCoordinator {
     private var transport: DesktopRegistrationTransport?
     private var endpoint: (port: Int, token: String)?
     private var opened = false
+    private var localDeclared = false
+    private var pendingLocalRequestIDs: Set<String> = []
     private var generation = 0
     private var requestCounter = 0
 
@@ -96,10 +98,6 @@ public final class DesktopRegistrationCoordinator {
     public var onOpen: (() -> Void)?
     /// A reply from the server: hostID, ok, message.
     public var onReply: ((UUID?, Bool, String?) -> Void)?
-    /// An E_host credential instruction. The cookie travels only on this
-    /// Bearer-authenticated connection; the window installs it before the page
-    /// loads the iframe.
-    public var onEditor: ((EditorCredentials) -> Void)?
     /// The registration connection exhausted its automatic budget.
     public var onStopped: ((String) -> Void)?
 
@@ -205,33 +203,43 @@ public final class DesktopRegistrationCoordinator {
         guard let endpoint, transport == nil else { return }
         generation += 1
         let g = generation
+        localDeclared = false
+        pendingLocalRequestIDs.removeAll()
         let transport = factory(endpoint.port, endpoint.token)
         self.transport = transport
         transport.onOpen = { [weak self] in self?.transportOpened(generation: g) }
         transport.onClose = { [weak self] message in
             self?.transportClosed(generation: g, message: message)
         }
-        transport.onMessage = { [weak self] text in self?.received(text) }
+        transport.onMessage = { [weak self] text in
+            self?.received(generation: g, text: text)
+        }
         transport.start()
     }
 
     private func transportOpened(generation g: Int) {
         guard g == generation, let transport else { return }
         opened = true
-        recovery.connected()
         // The server has no routes on a fresh connection: replay local first,
         // then every online remote. Any command queued while connecting is
         // superseded by this snapshot.
         let commands = registrar.connectionOpened()
         guard !commands.isEmpty else { return }
-        for command in commands { sendOne(command, on: transport) }
+        for command in commands {
+            guard g == generation, self.transport === transport else { return }
+            sendOne(command, on: transport)
+        }
+        guard g == generation, self.transport === transport else { return }
         onOpen?()
     }
 
     private func transportClosed(generation g: Int, message: String?) {
-        guard g == generation, transport != nil else { return }
+        guard g == generation, let closing = transport else { return }
         opened = false
+        localDeclared = false
+        pendingLocalRequestIDs.removeAll()
         transport = nil
+        closing.stop()
         let failure = recovery.failed()
         if failure.exhausted {
             onStopped?("宿主登记连接已停止（\(failure.count)/\(failure.max)）。远程宿主暂时不可用，点重连继续。")
@@ -250,32 +258,57 @@ public final class DesktopRegistrationCoordinator {
     private func stopTransport() {
         generation += 1
         opened = false
-        transport?.stop()
+        localDeclared = false
+        pendingLocalRequestIDs.removeAll()
+        let closing = transport
         transport = nil
+        closing?.stop()
     }
 
     private func send(_ commands: [DesktopRegistrationCommand]) {
         guard opened, let transport else { return }
-        for command in commands { sendOne(command, on: transport) }
+        let g = generation
+        for command in commands {
+            guard opened, g == generation, self.transport === transport else { return }
+            sendOne(command, on: transport)
+        }
     }
 
     private func sendOne(_ command: DesktopRegistrationCommand, on transport: DesktopRegistrationTransport) {
         requestCounter += 1
-        let data = DesktopRegistrationWire.message(command, requestID: "r\(requestCounter)")
+        let requestID = "r\(requestCounter)"
+        if !localDeclared, case .register(let registration) = command, registration.kind == .local {
+            pendingLocalRequestIDs.insert(requestID)
+        }
+        let data = DesktopRegistrationWire.message(command, requestID: requestID)
         transport.send(String(decoding: data, as: UTF8.self))
     }
 
-    private func received(_ text: String) {
+    private func received(generation g: Int, text: String) {
+        guard g == generation, let transport else { return }
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        if let credentials = EditorCredentials(message: object) {
-            onEditor?(credentials)
-            // The server sends its ordinary result right after the editor
-            // event; this one reached a valid host, so no failure is reported.
-        }
         let ok = object["ok"] as? Bool ?? false
         let message = object["message"] as? String
         let hostID = (object["hostID"] as? String).flatMap(UUID.init(uuidString:))
+        let requestID = (object["requestID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let type = object["type"] as? String
+        let isResult = (type == nil || type == "result")
         onReply?(hostID, ok, message)
+        guard isResult, !localDeclared, g == generation, self.transport === transport else { return }
+        let matchesLocal: Bool
+        if let requestID {
+            matchesLocal = pendingLocalRequestIDs.remove(requestID) != nil
+        } else {
+            matchesLocal = hostID.map(isLocal) ?? false
+        }
+        guard matchesLocal else { return }
+        if ok {
+            localDeclared = true
+            pendingLocalRequestIDs.removeAll()
+            recovery.connected()
+        } else {
+            transportClosed(generation: g, message: message)
+        }
     }
 }

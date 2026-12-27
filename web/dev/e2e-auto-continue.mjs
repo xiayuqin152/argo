@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createProjectFixture } from './project-fixture.mjs';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { loomdBinary, recordOwned, stopOwned, trackTestEnv } from './e2e-args.mjs';
+import { hookRelayShell, loomdBinary, recordOwned, sendAgentHookSync, stopOwned, trackTestEnv } from './e2e-args.mjs';
 import { safePath } from './safe-path.mjs';
 
 const argv = process.argv.slice(2);
@@ -53,6 +53,7 @@ const run = (...args) => spawnSync(loomd, args, { env, encoding: 'utf8', timeout
 // per line the PTY writes. It never runs a real model.
 fs.writeFileSync(path.join(BIN, 'fakecc'), `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2.1.289 (Claude Code)"; exit 0; fi
+${hookRelayShell(loomd)}
 printf '❯ '
 while IFS= read -r line; do
   printf '%s\\n' "$line" >> "$HOME/auto-continue.log"
@@ -122,9 +123,8 @@ try {
     const term = await api('POST', '/api/agents', { ws: ws.id, cwd: proj, profile: 'Fake' });
     const runID = term.agent.run;
     const manifest = JSON.parse(fs.readFileSync(path.join(base, 'state', 'loom', 'sessions', runID, 'manifest.json'), 'utf8'));
-    const hookEnv = { ...env, LOOM_RUN_ID: runID, LOOM_LAUNCH_ID: manifest.launch_id };
     const hook = (body) => {
-      const h = spawnSync(loomd, ['hook'], { env: hookEnv, input: JSON.stringify(body), encoding: 'utf8' });
+      const h = sendAgentHookSync(env.XDG_STATE_HOME, runID, body, 15000);
       if (h.status !== 0) throw new Error('hook: ' + h.stdout + h.stderr);
     };
     return { run: runID, sid: manifest.root_session_id, hook };

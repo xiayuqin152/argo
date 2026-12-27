@@ -6,13 +6,8 @@ import (
 	"strings"
 )
 
-// FT29-03: which shell commands are a test, build or lint run, for the
-// Agent pane's 「最近一次测试 / 构建」 mark. The tool set is the one
-// vscode-ext/loom-bridge/diagnostic-parser.js checkCommand recognises (the
-// shared cases are testdata/check-commands.json); here it is matched per
-// simple command, after the wrappers that keep the exit status, so a check
-// mentioned in another command's arguments (echo, grep, git commit -m) is
-// not a run of it.
+// Match the command being executed after unwrapping shell wrappers.
+// Mentions inside echo, grep and commit messages do not count as checks.
 var checkTool = regexp.MustCompile(`^(?:go (?:build|test|vet|run)|gcc|g\+\+|clang(?:\+\+)?|cc|c\+\+|golangci-lint|pytest|python[\d.]* -m pytest|eslint|make|ninja|cmake --build|ctest|(?:npm|pnpm|yarn|bun) (?:run )?(?:build|test|lint|check))(?: |$)`)
 
 // CheckLabel is a short name for the first check a command line runs ("go

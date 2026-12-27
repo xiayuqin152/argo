@@ -46,20 +46,15 @@ test('a browserHistory clear answer is handled before the host/workspace filter'
   assert.ok(ack > 0 && filter > 0 && ack < filter, 'the answer must not depend on the host on screen');
 });
 
-// The loomd version warning (D49 S-3) belongs to the host it is about.
-test('an argo mismatch warning is kept per host', async () => {
+test('legacy version notices cannot offer to replace a remote runtime', async () => {
   const { win } = shell();
-  win.loomNative.links = { [B]: { mismatch: '远程上的 Argo 较新', mismatchTitle: 'B 较新', mismatchDowngrade: true } };
+  win.loomNative.links = { [B]: { mismatch: 'old', mismatchDowngrade: true, connection: 'live' } };
   const link = await import(`../../js/link.js?${Date.now()}`);
   link.initLink();
-  assert.equal(link.linkMismatch(B)?.short, '远程上的 Argo 较新', 'bootstrap value of B');
-  assert.equal(link.linkMismatch(A), null, 'not shown for A');
-  assert.equal(link.linkMismatchDowngrade(B), true);
-  win.dispatch({ type: 'loomdMismatch', hostID: A, short: 'Argo 较新', title: 'A 较旧', downgrade: false });
-  assert.equal(link.linkMismatch(A)?.title, 'A 较旧');
-  win.dispatch({ type: 'loomdMismatch', hostID: B, short: null });
-  assert.equal(link.linkMismatch(B), null, 'B matches again');
-  assert.equal(link.linkMismatch(A)?.short, 'Argo 较新', 'A keeps its own warning');
+  win.dispatch({ type: 'loomdMismatch', hostID: A, short: 'old', downgrade: true });
+  assert.equal(link.linkDetail(B).state, 'live');
+  assert.equal('mismatch' in link.linkDetail(B), false);
+  assert.equal('mismatch' in link.linkDetail(A), false);
 });
 
 // T3 / S3: the closed-terminal record is removed from the list of the host and
@@ -79,12 +74,16 @@ test('reopen takes the closed record out of the place it started on', () => {
 // follows whichever host is focused when the request is sent).
 test('mutating requests after a wait are pinned to their host', () => {
   const banned = {
-    'race.js': ['pickRace', 'startRace', 'race'],
-    'worktrees.js': ['removeWorktree', 'removeSafeWorktrees', 'pruneWorktrees', 'worktrees'],
+    'race.js': ['pickRace', 'startRace', 'race', 'shareRace', 'roles'],
+    'worktrees.js': ['removeWorktree', 'removeSafeWorktrees', 'pruneWorktrees', 'worktrees', 'gitObjects'],
     'sessions.js': ['resumeSession', 'forkSession', 'restoreEndedRun', 'restoreEnded', 'sessions', 'searchSessionBodies'],
     'agentrail.js': ['agent'],
-    'worktreesetup.js': ['worktreeSetupStatus'],
+    'worktreesetup.js': ['worktreeSetupStatus', 'worktreeSetup', 'runWorktreeSetup', 'saveWorktreeSetup'],
     'background.js': ['attachBackground'],
+    'board.js': ['taskBoard', 'taskPreflight', 'mergeTask'],
+    'config-transfer.js': ['configExport', 'configPreview', 'configImport', 'health'],
+    'commit-links.js': ['gitObjects'],
+    'review.js': ['reviewLooseDelete', 'reviewLoose', 'reviewSent', 'reviewFetch', 'reviewDefaultBase', 'sendReviewNotes', 'confirmReviewSend'],
     'terminals.js': ['createTerminal', 'createAgent', 'resumeSession', 'deleteTerminal'],
     'fork.js': ['forkAgent', 'terminal'],
     'uievents.js': ['createTerminal'],
@@ -92,13 +91,17 @@ test('mutating requests after a wait are pinned to their host', () => {
     // session library and resume-all, Tracker task creation.
     'tasks.js': ['taskBase', 'createTask', 'addTaskRepo', 'taskChanges', 'deleteTask'],
     'network-settings.js': ['networkProxy', 'testNetworkProxy', 'setNetworkProxy', 'gatewayRefusals', 'unbanGateway'],
-    'digest.js': ['digest', 'digestSettings', 'notifyTargets', 'updateDigestSettings'],
+    'digest.js': ['digest', 'digestSettings', 'notifyTargets', 'updateDigestSettings', 'setDigestBranch', 'timezone'],
     // L1 (review_bmerge): dialogs and sections send to the host they were opened for.
     'checkpoints.js': ['createCheckpoint', 'checkpoints', 'updateCheckpointNote', 'compareCheckpoint', 'checkpointPlan', 'restoreCheckpoint', 'removeCheckpointPath', 'gcRepo'],
     'quickcommands.js': ['reorderQuickCommands', 'deleteQuickCommand', 'updateQuickCommand', 'createQuickCommand'],
-    'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks'],
+    'scheduled.js': ['updateScheduledTask', 'runScheduledTask', 'deleteScheduledTask', 'createScheduledTask', 'scheduledTasks', 'listDemos', 'scheduledRuns', 'scheduledRun', 'continueTask'],
     'team.js': ['saveRoles', 'resetRoles', 'setLedgerItem', 'ledger', 'taskTranscript', 'editProfile'],
-    'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace'],
+    'sidebar.js': ['addProjectRoot', 'updateProject', 'updateWorkspace', 'createWorkspace', 'deleteTerminal'],
+    'notifyout.js': ['notifyTargets', 'notifyStatus', 'testNotifyTarget', 'notifyHistory', 'retryNotifyDelivery', 'restoreNotifyTarget', 'updateNotifyTargets', 'notifyPreview'],
+    'resume-paste.js': ['resumeCheck', 'sessionHandoff', 'resumeSession'],
+    'git-op-menu.js': ['enqueue', 'abortPlan', 'abortGit', 'restoreAbortBackup'],
+    'keepfull.js': ['enqueue', 'taskCapacity', 'setTaskCapacity', 'setTaskLimits', 'hostResources'],
   };
   const bad = [];
   for (const [file, names] of Object.entries(banned)) {
@@ -118,7 +121,7 @@ test('the cached Agent catalog is kept per host', () => {
   assert.match(src, /export function cachedProfiles\(hostID = activeHostID\(\)\)/);
   assert.match(src, /memory\.get\(hostID\)/);
   assert.match(src, /storageSlot\(KEY, hostID\)/);
-  assert.match(src, /apiFor\(hostID\)\.profiles\(\)/);
+  assert.match(src, /apiFor\(hostID\)\.profiles\(\{ rescan \}\)/);
   assert.doesNotMatch(src, /app\.profiles\.length\) return app\.profiles/, 'the focused host\'s list is not every host\'s cache');
   const menu = read('terminals.js');
   assert.match(menu, /cachedProfiles\(menuHost\)/);
@@ -130,7 +133,7 @@ test('the cached Agent catalog is kept per host', () => {
 // a terminal signal under the pane's own host.
 test('visible runs follow the host on screen and terminal signals name their host', () => {
   const agents = read('agents.js');
-  assert.match(agents, /bus\.on\('host', \(\) => \{ expireResultVisits\(\); publishVisible\(true\); \}\);/);
+  assert.match(agents, /bus\.on\('host', \(\) => \{ closeForeignInspector\(\); publishVisible\(true\); \}\);/);
   assert.match(agents, /agentNotice\('autoResumeStopped', a\.run, n\.key, a\.hostID \|\| activeHostID\(\)\)/);
   assert.match(read('terminals.js'), /terminalSignal\(\{ \.\.\.message, hostID: this\.hostID \}\)/);
 });
@@ -159,7 +162,7 @@ test('checkpoints removeFromAll uses dialog-bound hostApi and checkpointCounts i
   const rmEnd = src.indexOf('\n// D73/FT16-04:', rmStart);
   assert.ok(rmStart > 0 && rmEnd > rmStart);
   const rmBody = src.slice(rmStart, rmEnd);
-  assert.match(rmBody, /^async function removeFromAll\(hostApi, repo, rel\)/);
+  assert.match(rmBody, /^async function removeFromAll\(hostApi, repo, rel\b/);
   assert.doesNotMatch(rmBody, /activeHostID\(\)/, 'removeFromAll must never re-read activeHostID()');
   assert.match(rmBody, /hostApi\.removeCheckpointPath\(/);
   assert.match(rmBody, /hostApi\.gcRepo\(/);

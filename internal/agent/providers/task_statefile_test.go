@@ -60,9 +60,9 @@ func TestPreV123TaskStatesMapThroughTheStep(t *testing.T) {
 func TestTaskWriteDoesNotRecreateARemovedTask(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
-	path := filepath.Join(state, "loom", "tasks", "t-gone", "meta.json")
+	path := filepath.Join(state, "loom", "tasks", "t-a2done", "meta.json")
 	statefiletest.Install(t, "state/tasks/t-a2done/meta.json", path)
-	got, err := ReadTask("t-gone")
+	got, err := ReadTask("t-a2done")
 	if err != nil {
 		t.Fatal(err)
 	}

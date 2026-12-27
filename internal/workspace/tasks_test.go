@@ -31,7 +31,7 @@ func TestCreatedTaskFocusesOnlyItsCreatingWorkspace(t *testing.T) {
 		}
 		roots = append(roots, Root{Path: path, Name: repo + " · revamp", Kind: "worktree", Worktree: "revamp", Repo: repo})
 	}
-	got, err := s.FinishTask(first.ID, "revamp", roots, true, nil, "")
+	got, err := s.FinishTask(first.ID, "revamp", roots, true, nil, "create-revamp")
 	want := []string{base, roots[0].Path, roots[1].Path}
 	if err != nil || !reflect.DeepEqual(got.Focus, want) {
 		t.Fatalf("created task focus: %+v %v", got.Focus, err)
@@ -50,6 +50,19 @@ func TestCreatedTaskFocusesOnlyItsCreatingWorkspace(t *testing.T) {
 	got, _ = s.Get(first.ID)
 	if !reflect.DeepEqual(got.Focus, want) {
 		t.Fatalf("failed duplicate changed focus: %v", got.Focus)
+	}
+
+	// Moving one checkout from the sibling workspace must not let a
+	// reload claim both groups with the original creation request.
+	if _, err := s.SetTaskOf(sibling.ID, roots[0].Path, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = OpenAt(s.path).Get(first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tasks := got.Tasks(); len(tasks) != 2 || tasks[0].Name != "manual" || tasks[0].Nonce != "" || tasks[1].Nonce != "create-revamp" {
+		t.Fatalf("creation nonce after regrouping: %+v", tasks)
 	}
 }
 

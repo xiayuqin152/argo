@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -33,21 +34,6 @@ func argoWorkspaceDetails(args []string, stdin io.Reader, stdout, stderr io.Writ
 		fmt.Fprint(stdout, argoWorkspaceDetailsHelp)
 		return nil
 	}
-	// A --help anywhere is a help request, after flags and positionals too.
-	if detailsHelpWanted(rest) {
-		f := flag.NewFlagSet("argo-cli workspace "+section, flag.ContinueOnError)
-		f.SetOutput(stderr)
-		f.Bool("json", true, "JSON")
-		f.String("text", "", "备注正文")
-		f.String("file", "", "备注正文文件，- 为标准输入")
-		f.String("kind", "", "requirement、mr 或 doc")
-		f.String("title", "", "链接标题")
-		f.String("url", "", "http(s) 链接")
-		f.Bool("force", false, "明确覆盖最新备注或链接")
-		f.Usage = func() { fmt.Fprint(stdout, argoWorkspaceDetailsHelp) }
-		_, err := parseInterleaved(f, rest, func(s string, a ...any) error { return usageError(fmt.Errorf(s, a...)) })
-		return err
-	}
 	action := rest[0]
 	switch section {
 	case "status":
@@ -69,6 +55,23 @@ func argoWorkspaceDetails(args []string, stdin io.Reader, stdout, stderr io.Writ
 			return argoWorkspaceLinksAdd(rest[1:], stdout, stderr)
 		case "remove":
 			return argoWorkspaceLinksRemove(rest[1:], stdout, stderr)
+		}
+	}
+	// A --help anywhere after a section name without a known action verb is
+	// honored only when flag parsing actually hits flag.ErrHelp.
+	if detailsHelpWanted(rest) {
+		f := flag.NewFlagSet("argo-cli workspace "+section, flag.ContinueOnError)
+		f.SetOutput(stderr)
+		f.Bool("json", true, "JSON")
+		f.String("text", "", "备注正文")
+		f.String("file", "", "备注正文文件，- 为标准输入")
+		f.String("kind", "", "requirement、mr 或 doc")
+		f.String("title", "", "链接标题")
+		f.String("url", "", "http(s) 链接")
+		f.Bool("force", false, "明确覆盖最新备注或链接")
+		f.Usage = func() { fmt.Fprint(stdout, argoWorkspaceDetailsHelp) }
+		if _, err := parseInterleaved(f, rest, func(s string, a ...any) error { return usageError(fmt.Errorf(s, a...)) }); errors.Is(err, flag.ErrHelp) {
+			return err
 		}
 	}
 	return suggestSubcommandError("workspace "+section, action, workspaceDetailActions(section))

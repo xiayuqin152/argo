@@ -42,6 +42,7 @@ const mcpInstructions = "操作用户本地 Argo 客户端里的浏览器（页�
 	"省 token 的用法：整页快照只做一次，之后用 interactive=true 或 root 只看要操作的区域；写操作的返回已带导航结果、状态变化和校验错误，看它而不是再 snapshot；" +
 	"打开内部平台前先确认是官方入口地址，导航返回 loaded 才算到达，timeout/failed 带原因（无响应、停在 about:blank、HTTP 错误、被重定向到登录页）。" +
 	"iframe（含跨源）里的元素在快照里缩进在 iframe 行下，ref 带 frame 名（f2e15），用法相同。" +
+	"耗时较长的快照、查找、输入、滚动、截图、上传或脚本可传 timeout（毫秒，1..600000）调大等待预算；超时错误会写明操作、标签、预算和阶段，不要原样盲目重试。" +
 	"当前连接没有允许这个 workspace 时，调用会请求 Mac 上的用户授权并等待；用户拒绝或超时返回错误，不要反复请求。"
 
 func (m *MCP) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
@@ -69,8 +70,10 @@ var (
 	pTimeout           = prop("integer", "等元素可见、可用、稳定且没被遮挡的最长毫秒数，默认 5000；0 只检查一次")
 	pNavigationTimeout = map[string]any{"type": "integer", "minimum": 1, "maximum": MaxNavigationTimeout.Milliseconds(), "default": 15000,
 		"description": "等待页面加载的最长毫秒数，默认 15000，范围 1..585000；另留 15 秒处理结果，命令总上限 600000 毫秒"}
-	pSnapshot = prop("boolean", "附带操作后的交互快照")
-	pDiff     = prop("boolean", "附带相对上次快照的变化（省 token，优先用）")
+	pSnapshot  = prop("boolean", "附带操作后的交互快照")
+	pDiff      = prop("boolean", "附带相对上次快照的变化（省 token，优先用）")
+	pOpTimeout = map[string]any{"type": "integer", "minimum": 1, "maximum": MaxTimeout.Milliseconds(),
+		"description": "可选：本命令内部等待/脚本执行的最长毫秒数（1..600000）；命令总预算取默认值与 timeout+15 秒的较大者并封顶 600000 毫秒，页面加载或异步脚本较慢时可调大"}
 )
 
 const refFirst = "使用当前 Argo 的浏览器工具。先 browser_snapshot 或 browser_find 拿 ref，再按 ref 操作；diff=true 只返回页面变化，省 token。"
@@ -194,6 +197,7 @@ var mcpTools = []mcpTool{
 			"viewport":    prop("boolean", "只保留视口附近的元素"),
 			"max":         prop("integer", "最多返回的行数"),
 			"root":        prop("string", "只看这个 ref 的子树"),
+			"timeout":     pOpTimeout,
 		}, params: fixed("snapshot")},
 	{name: "browser_find", desc: "按 Playwright getByRole/getByText/getByLabel/getByPlaceholder/getByTestId 语义找元素并返回 ref；role、text、label、placeholder、testId 选一个，默认不区分大小写的子串匹配；默认搜所有 iframe。数值控件会附页面声明的 ARIA value/min/max/valuetext。scroll=true 沿滚动容器查找虚拟列表元素（默认最多 80 次，scrollSteps=1..200），输出范围；会滚动页面，用户接管时禁用，优先用 root/frame 缩小范围。",
 		props: map[string]any{
@@ -209,6 +213,7 @@ var mcpTools = []mcpTool{
 			"frame":       prop("string", "只在这个 iframe 里找（f2，来自快照的 [frame f2 …]）"),
 			"scroll":      prop("boolean", "滚动查找当前 DOM 外的目标，默认 false"),
 			"scrollSteps": prop("integer", "最多滚动次数（1..200，默认 80，需要 scroll=true）"),
+			"timeout":     pOpTimeout,
 		}, params: fixed("find")},
 	{name: "browser_click", desc: "点击元素（ref）或页面坐标（x,y）。" + refFirst + relocateFeedback + feedback,
 		props: withFeedback(map[string]any{"ref": pRef, "x": prop("number", "CSS 像素"), "y": prop("number", "CSS 像素"), "timeout": pTimeout}), params: fixed("click")},
@@ -219,11 +224,11 @@ var mcpTools = []mcpTool{
 	{name: "browser_press", desc: "按键，如 Enter、Tab、Control+A；给 ref 时先聚焦该元素。" + feedback,
 		props: withFeedback(map[string]any{"key": prop("string", "键名，组合键用 +"), "ref": pRef, "timeout": pTimeout}), required: []string{"key"}, params: fixed("press")},
 	{name: "browser_type", desc: "向当前焦点输入文本（不清空）。" + feedback,
-		props: withFeedback(map[string]any{"text": prop("string", "文本")}), required: []string{"text"}, params: fixed("type")},
+		props: withFeedback(map[string]any{"text": prop("string", "文本"), "timeout": pOpTimeout}), required: []string{"text"}, params: fixed("type")},
 	{name: "browser_hover", desc: "鼠标悬停到元素（ref）或坐标（x,y）。" + refFirst + relocateFeedback + feedback,
 		props: withFeedback(map[string]any{"ref": pRef, "x": prop("number", "CSS 像素"), "y": prop("number", "CSS 像素"), "timeout": pTimeout}), params: fixed("hover")},
 	{name: "browser_scroll", desc: "滚动 dx,dy（CSS 像素，正数向右/向下）：给 ref 时滚动该元素所在的滚动区域（任意 iframe），否则滚动页面。" + feedback,
-		props: withFeedback(map[string]any{"ref": pRef, "dx": prop("number", "水平"), "dy": prop("number", "垂直")}), required: []string{"dx", "dy"}, params: fixed("scroll")},
+		props: withFeedback(map[string]any{"ref": pRef, "dx": prop("number", "水平"), "dy": prop("number", "垂直"), "timeout": pOpTimeout}), required: []string{"dx", "dy"}, params: fixed("scroll")},
 	{name: "browser_drag", desc: "拖放：把 ref 拖到 to 元素中心、to 左上角偏移 offset 处，或从起点移动 by（页面像素）；to 和 by 选一个。" +
 		"指针/鼠标类拖拽库（dnd-kit、react-beautiful-dnd 等）和滑块用真实鼠标事件；draggable 元素的 HTML5 拖放用脚本合成事件，结果会说明。" + refFirst + feedback,
 		props: withFeedback(map[string]any{
@@ -255,6 +260,7 @@ var mcpTools = []mcpTool{
 			"hideSelectors":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 20, "description": "离屏截图时要隐藏的元素 CSS 选择器列表（1..20 条，如侧边栏、导航栏）；传入后自动在后台离屏视图运行，不改动用户可见窗格"},
 			"scrollSelector": prop("string", "配合 full=true 或 selector 指定内部滚动容器 CSS 选择器（不能与 ref、clip、annotate 联用）"),
 			"savePath":       prop("string", "把 PNG 保存到远程路径（相对路径按 Agent 当前目录解析，须在工作区、Agent 启动目录或浏览器下载目录内）；保存的同时仍返回图片供视觉核验"),
+			"timeout":        pOpTimeout,
 		},
 		params: func(args map[string]any, dir string) (Params, error) {
 			if v, ok := args["savePath"]; ok {
@@ -283,7 +289,7 @@ var mcpTools = []mcpTool{
 	{name: "browser_dialog", desc: "网页的 alert/confirm/prompt 在 Agent 控制的标签里等待 Agent 处理：不给 action 查看待处理的对话框，accept/dismiss 回答（text 回答 prompt）",
 		props: withFeedback(map[string]any{"action": enum("不给则只查看", "accept", "dismiss"), "text": prop("string", "prompt 的回答")}), params: fixed("dialog")},
 	{name: "browser_upload", desc: "把远程文件（workspace、Agent 启动目录或 Agent 下载目录内，单个 ≤50 MiB，合计 ≤100 MiB，最多 10 个）交给网页的文件选择框；ref 指向 <input type=file> 或会打开它的按钮，页面已打开文件选择框时可省略。" + feedback,
-		props:    withFeedback(map[string]any{"ref": pRef, "paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "文件路径；相对路径按 Agent 当前目录"}}),
+		props:    withFeedback(map[string]any{"ref": pRef, "paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "文件路径；相对路径按 Agent 当前目录"}, "timeout": pOpTimeout}),
 		required: []string{"paths"},
 		params: func(args map[string]any, dir string) (Params, error) {
 			list, _ := args["paths"].([]any)
@@ -304,8 +310,8 @@ var mcpTools = []mcpTool{
 	{name: "browser_downloads", desc: "Agent 控制的标签里网页下载的文件：名称、大小、状态、远程绝对路径、失败原因（单个 ≤200 MiB，每个 workspace 合计 ≤1 GiB，保留 7 天）。" +
 		"wait 秒内等新下载完成；since 只看该序号之后。文件可直接读取，也可再用 browser_upload 交给网页",
 		props: map[string]any{"wait": prop("integer", "最多等待的秒数（0..300）"), "since": prop("integer", "序号")}, params: fixed("downloads")},
-	{name: "browser_eval", desc: "在页面里执行 JavaScript 表达式并返回 JSON 结果（用于快照拿不到的信息）",
-		props: map[string]any{"script": prop("string", "JavaScript 表达式")}, required: []string{"script"}, params: fixed("eval")},
+	{name: "browser_eval", desc: "在页面里执行 JavaScript 表达式并返回 JSON 结果（用于快照拿不到的信息）；异步脚本耗时较长时可用 timeout 调大等待预算",
+		props: map[string]any{"script": prop("string", "JavaScript 表达式"), "timeout": pOpTimeout}, required: []string{"script"}, params: fixed("eval")},
 }
 
 // MCPTools is the tools/list answer.

@@ -1,22 +1,16 @@
-// Drag files and images to agents (docs/api.md v1.17) and save VS Code
-// before an agent terminal gets the focus.
-//
-// Drop targets: any terminal pane, a sidebar agent row, or an Agent session
-// tab (team/history). The last three mean that pane's own Agent terminal. A drag from the embedded
-// VS Code carries URIs (drop-format.js lists the measured types) and becomes
+// Drag a file to a terminal or its sidebar row. A drag from
+// an external editor carries URIs (drop-format.js lists the measured types) and becomes
 // `@<path relative to the terminal's cwdNow>`; a drag from the Mac carries
 // File objects, which go to POST /api/upload first and become the returned
 // dev-machine paths. Agent terminals get a bracketed paste, never Enter, through
 // delivery.js (queued while the Agent works, v1.22 #6).
 import { pageKey } from './page-key.js';
-import { h, bus, cliLabel, asset, ensureStylesheet } from './util.js';
-import { app } from './state.js';
-import { clientFor, pageHostID } from './host-client.js';
+import { h, cliLabel, asset, ensureStylesheet } from './util.js';
+import { activeHostID, clientFor, pageHostID, sameHostID } from './host-client.js';
 import { clearAuthFailed, reportUnauthorized } from './host-auth.js';
 import { toast } from './ui.js';
-import { paneOf, captureDropTarget, writeTo, focusTerminal, setUnsavedFiles, pasteWatchers } from './terminals.js';
+import { paneOf, captureDropTarget, writeTo, focusTerminal, pasteWatchers } from './terminals.js';
 import { deliver } from './delivery.js';
-import { sendBridge, onBridge } from './vsbridge.js';
 import { hasFiles, isVscodeDrag, vscodePaths, safeForTerminal, dropText, dropPaste, overlayText, targetName, checkFiles, fmtBytes } from './drop-format.js';
 import { isRemoteDrag, readRemoteDrag, macLocalPath } from './xfer-format.js';
 import { transferDrop, pastedPathInfo, uploadPastedPath } from './xfer.js';
@@ -26,18 +20,22 @@ import { inNativeShell, shellHas, SHELL_CAP } from './bridge.js';
 // The terminal a drop on element `el` goes to: {termId, host, pane} or null.
 function targetOf(el) {
   if (!(el instanceof Element)) return null;
-  let termId = null, host = null;
+  let termId = null, host = null, hostID;
   const paneEl = el.closest('.pane[data-term]');
   const row = !paneEl && el.closest('.t-row.agent-row');
-  const session = !paneEl && !row && el.closest('.agent-session-pane');
-  if (paneEl) { termId = paneEl.dataset.term; host = paneEl; }
-  else if (row) { termId = row.dataset.id.slice('agent:'.length); host = row; }
-  else if (session) { termId = app.agents.get(session.dataset.run)?.terminal; host = session; }
-  const pane = termId && paneOf(termId);
+  if (paneEl) { termId = paneEl.dataset.term; host = paneEl; hostID = paneEl.dataset.host || undefined; }
+  else if (row) {
+    termId = row.dataset.id.slice('agent:'.length);
+    host = row;
+    hostID = row.dataset.host || row.closest('[data-ws-card-host]')?.dataset.wsCardHost || undefined;
+  }
+  const pane = termId && paneOf(termId, hostID);
   return pane && pane.kind === 'terminal' ? { termId, host, pane } : null;
 }
 const nameOf = (p) => targetName({ agent: p.agent, unmanaged: p.info?.unmanaged, title: p.label() }, cliLabel);
-const wanted = (dt) => !!dt && (isRemoteDrag(dt.types) || hasFiles(dt.types) || isVscodeDrag(dt.types) || [...dt.types].includes('text/uri-list'));
+const hasUriList = (types) => [...(types || [])].some((t) => String(t).toLowerCase() === 'text/uri-list');
+const wanted = (dt) => !!dt && (isRemoteDrag(dt.types) || hasFiles(dt.types) || isVscodeDrag(dt.types) || hasUriList(dt.types));
+const mayBeRemote = (dt) => !!dt && (isRemoteDrag(dt.types) || (inNativeShell() && !hasFiles(dt.types) && !isVscodeDrag(dt.types) && hasUriList(dt.types)));
 const fileCount = (dt) => [...(dt.items || [])].filter((i) => i.kind === 'file').length;
 // The message composer stages file references in its own draft instead of
 // pasting them into the native CLI input. Remote transfers still use the pane.
@@ -70,28 +68,32 @@ function hideOverlay() {
 window.addEventListener('dragover', (e) => {
   if (!wanted(e.dataTransfer)) return;
   if (e.target instanceof Element && e.target.closest('.chat-composer')) return;
-  if (inComposer(e.target) && !isRemoteDrag(e.dataTransfer.types)) return;
+  if (inComposer(e.target) && !mayBeRemote(e.dataTransfer)) return;
   const t = targetOf(e.target);
   if (!t) { hideOverlay(); return; }
   e.preventDefault(); // accept the drop here
   e.dataTransfer.dropEffect = 'copy';
   showOverlay(t, hasFiles(e.dataTransfer.types) ? fileCount(e.dataTransfer) : 0);
 }, true);
-window.addEventListener('dragenter', (e) => { if (wanted(e.dataTransfer) && !inComposer(e.target) && targetOf(e.target)) e.preventDefault(); }, true);
+window.addEventListener('dragenter', (e) => { if (wanted(e.dataTransfer) && (!inComposer(e.target) || mayBeRemote(e.dataTransfer)) && targetOf(e.target)) e.preventDefault(); }, true);
 window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) hideOverlay(); }, true);
 window.addEventListener('dragend', hideOverlay, true);
 window.addEventListener('drop', (e) => {
   const dt = e.dataTransfer;
   if (!wanted(dt)) return;
   if (e.target instanceof Element && e.target.closest('.chat-composer')) return;
-  if (inComposer(e.target) && !isRemoteDrag(dt.types)) return; // delivery.js stages the reference
   const remote = isRemoteDrag(dt.types) || readRemoteDrag((k) => dt.getData(k));
-  if (!remote && !hasFiles(dt.types) && !isVscodeDrag(dt.types)) return;
+  if (inComposer(e.target) && !remote) { hideOverlay(); return; } // delivery.js stages the reference
+  if (!remote && !hasFiles(dt.types) && !isVscodeDrag(dt.types)) { hideOverlay(); return; }
   const t = targetOf(e.target);
   hideOverlay();
   if (!t) return;
   e.preventDefault();
   e.stopPropagation();
+  if (t.pane.hostID && !sameHostID(t.pane.hostID, activeHostID())) {
+    toast('请先切回这个终端所在的主机，再拖入文件', 'warn');
+    return;
+  }
   t.context = captureDropTarget(t.pane);
   if (!t.context) return;
   if (remote) transferDrop(dt, t, insert);
@@ -190,25 +192,5 @@ pasteWatchers.push(async (pane, text) => {
     else toast('上传 Mac 文件失败：' + (m?.error || 'Mac 没有回应'), 'err');
   } } });
 });
-
-// ---------- save VS Code before an agent terminal gets the focus ----------
-// `holder` is the agent pane known to hold the focus; focus moving anywhere
-// else (another pane, the VS Code iframe, the sidebar) clears it, so only a
-// real focus change into an agent terminal saves.
-let holder = null;
-document.addEventListener('focusin', (e) => { if (holder && !paneOfKey(holder)?.el.contains(e.target)) holder = null; }, true);
-function saveBeforeAgent(key) {
-  const p = paneOfKey(key);
-  if (!p?.agent || holder === key) return;
-  holder = key;
-  sendBridge({ type: 'saveAll', context: app.ui.ctx });
-}
-const paneOfKey = (key) => (typeof key === 'string' && key.startsWith('terminal:') ? paneOf(key.slice('terminal:'.length)) : null);
-bus.on('terminal-will-focus', saveBeforeAgent); // pointerdown on the pane, or focus() from code
-bus.on('terminal-focus', saveBeforeAgent);      // keyboard focus (Tab) has no "before"; already sent otherwise
-// UD-07: loomd counts the files that save could not write (on connect and on
-// every change); the Agent panes of this workspace say so in their header.
-// Only the current bridge socket delivers, so the count is app.wsId's.
-onBridge('unsaved', (m) => setUnsavedFiles(app.wsId, Number.isInteger(m.count) ? m.count : 0));
 
 export const _debug = { targetOf };

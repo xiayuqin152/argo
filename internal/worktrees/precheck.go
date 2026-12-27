@@ -120,9 +120,7 @@ func (s *Service) Precheck(ctx context.Context, projectID, baseRef string) (Prec
 		var warn string
 		if baseRef != "" {
 			baseName = baseRef
-			if sha, err := gitTrim(ctx, repo.Path, "rev-parse", "--verify", "--quiet", "--end-of-options", baseRef+"^{commit}"); err == nil && sha != "" {
-				baseSha = sha
-			}
+			baseSha = resolveBaseCommit(ctx, repo.Path, baseRef)
 		} else if name, sha, err := RepoBase(ctx, repo.Path); err == nil {
 			baseName, baseSha = name, sha
 		} else {

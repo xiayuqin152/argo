@@ -11,7 +11,7 @@ export const rowEnded = (row) => ENDED.includes(row?.state);
 export const boardSettled = (rows) => (rows || []).every(rowEnded);
 
 // A row's changes can be opened when its family has a worktree whose
-// numbers could be read: the comparison is base → branch in VS Code.
+// numbers could be read: the comparison is base → branch.
 export const reviewable = (row) => !!row?.worktree && !row.statsError;
 
 // The changes cell: committed and uncommitted together against base.
@@ -126,7 +126,8 @@ export function preflightCell(family, pf, names = new Map()) {
 
 // The last preflight per family, for the member cards (page memory only).
 const lastPreflight = new Map();
-export function rememberPreflight(pf, rows) {
+const preflightKey = (hostID, family) => `${hostID || ''}\0${family}`;
+export function rememberPreflight(pf, rows, hostID = '') {
   if (!pf?.supported) return;
   const names = new Map((rows || []).map((r) => [r.family, r.name]));
   const { pairsByFamily } = preflightIndex(pf);
@@ -138,13 +139,13 @@ export function rememberPreflight(pf, rows) {
       const otherId = p.a === r.family ? p.b : p.a;
       pairs.push({ other: names.get(otherId) || otherId, files: p.files });
     }
-    lastPreflight.set(r.family, { head: r.head, into: r.into, error: r.error, conflicts: r.conflicts, pairs });
+    lastPreflight.set(preflightKey(hostID, r.family), { head: r.head, into: r.into, error: r.error, conflicts: r.conflicts, pairs });
   }
 }
 
 // The member card's preflight lines: [{text, tone}], [] when none was run.
-export function preflightLines(family) {
-  const p = lastPreflight.get(family);
+export function preflightLines(family, hostID = '') {
+  const p = lastPreflight.get(preflightKey(hostID, family));
   if (!p) return [];
   if (p.error) return [{ text: `合并预检：无法预检（${p.error}）`, tone: 'warn' }];
   const out = [];

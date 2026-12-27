@@ -61,6 +61,11 @@ type Zone struct {
 	// hostLoc is time.Local unless the host zone name could be resolved.
 	hostLoc *time.Location
 
+	// Lock order: notifyMu -> mu (never acquire notifyMu while holding mu;
+	// OnChange callbacks may read Location()/Name()/Info(), which lock mu).
+	notifyMu     sync.Mutex
+	notifiedName string // last effective zone name delivered to callbacks; guarded by notifyMu
+
 	mu      sync.Mutex
 	saved   stored
 	name    string
@@ -97,6 +102,7 @@ func Open(path string) (*Zone, error) {
 		}
 	}
 	z.name, z.loc = z.effectiveLocked()
+	z.notifiedName = z.name
 	return z, nil
 }
 
@@ -222,17 +228,32 @@ func (z *Zone) applyLocked(next stored) error {
 		return err
 	}
 	z.saved = next
-	oldName := z.name
 	z.name, z.loc = z.effectiveLocked()
-	name, loc := z.name, z.loc
-	callbacks := append([]func(string, *time.Location){}, z.changed...)
 	z.mu.Unlock()
-	if name != oldName {
+	z.notify()
+	return nil
+}
+
+// notify synchronously delivers effective zone changes to OnChange callbacks in
+// state order, coalescing concurrent transitions to the latest effective zone.
+// Callbacks run under notifyMu with z.mu released.
+func (z *Zone) notify() {
+	z.notifyMu.Lock()
+	defer z.notifyMu.Unlock()
+	for {
+		z.mu.Lock()
+		name, loc := z.name, z.loc
+		if name == z.notifiedName {
+			z.mu.Unlock()
+			return
+		}
+		callbacks := append([]func(string, *time.Location){}, z.changed...)
+		z.mu.Unlock()
 		for _, f := range callbacks {
 			f(name, loc)
 		}
+		z.notifiedName = name
 	}
-	return nil
 }
 
 func (z *Zone) effectiveLocked() (string, *time.Location) {

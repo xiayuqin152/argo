@@ -28,10 +28,11 @@ test('unchanged Lead/member 304 refresh creates no elements and preserves disclo
   const members = sampleMembers(2, 0).slice(0, 2), latest = members[0];
   latest.task = { ...latest.task, taskID: 'first', round: 2, rounds: 2 };
   members.push({ ...latest, id: 'task:first', task: { ...latest.task, id: 'first', round: 1, state: 'done', outcome: 'reported_done' } });
-  const f = await teamFixture({ members }), saved = storage(f), p = f.createPane({ teamLayout: 'board' });
+  const f = await teamFixture({ members }), saved = storage(f), p = f.createPane({ memberId: f.card.members[0].id });
   t.after(() => p.dispose()); await flush();
-  const disclosure = p.body.querySelector('.team-round-history'), content = byKey(p, 'member-content');
-  const search = byKey(p, 'team-search'), record = p.member.data, selected = p.selected;
+  const disclosure = p.body.querySelector('.tc-execution'), content = byKey(p, 'member-content');
+  f.dispatch(byKey(p, 'team-report-mode'), 'click');
+  const search = byKey(p, 'team-report-query'), record = p.member.data, selected = p.selected;
   disclosure.open = true; search.focus();
   const reads = [];
   f.api.agent = async (_run, options) => { reads.push('lead'); return { notModified: true, etag: 'lead', data: options.conditional.data }; };
@@ -42,14 +43,14 @@ test('unchanged Lead/member 304 refresh creates no elements and preserves disclo
   assert.equal(nodes(), 0, 'a validated unchanged read must not construct a candidate workspace');
   assert.equal(p.member.data, record); assert.equal(p.selected, selected);
   assert.equal(byKey(p, 'member-content'), content);
-  assert.equal(p.body.querySelector('.team-round-history'), disclosure); assert.equal(disclosure.open, true);
+  assert.equal(p.body.querySelector('.tc-execution'), disclosure); assert.equal(disclosure.open, true);
   assert.equal(f.context.document.activeElement, search); assert.equal(saved.writes(), 0);
 
   f.api.member = async () => ({ notModified: false, etag: 'member-new', data: { ...record, assigned: 'new 200 assignment' } });
   await p.loadMember(selected);
   assert.match(p.body.textContent, /new 200 assignment/);
   assert.notEqual(byKey(p, 'member-content'), content);
-  assert.equal(p.body.querySelector('.team-round-history').open, true);
+  assert.equal(p.body.querySelector('.tc-execution').open, true);
   assert.equal(f.context.document.activeElement, search);
 });
 
@@ -57,7 +58,7 @@ test('unchanged Lead 304 refreshes the independently changing preview catalog', 
   const f = await teamFixture({ members: sampleMembers(20, 0) });
   let catalog = [{ path: 'initial-preview.md' }];
   f.state.artifacts = async () => catalog;
-  const p = f.createPane({ teamLayout: 'board' });
+  const p = f.createPane({ memberId: f.card.members[0].id });
   t.after(() => p.dispose());
   await flush();
   const reads = () => f.calls.filter(call => call[0] === 'artifacts').length;
@@ -80,7 +81,7 @@ test('same-scope Lead 304 and 200 share an in-flight artifact read that still co
   const f = await teamFixture({ members: sampleMembers(20, 0) });
   const pending = deferred(), reads = [];
   f.api.artifacts = async (ws, run, options) => { reads.push(options.signal); return pending.promise; };
-  const p = f.createPane({ teamLayout: 'board' });
+  const p = f.createPane({ memberId: f.card.members[0].id });
   t.after(() => p.dispose());
   await flush();
   assert.equal(reads.length, 1);
@@ -102,7 +103,7 @@ test('same-scope Lead 304 and 200 share an in-flight artifact read that still co
 test('304 cannot suppress error recovery or a member response whose commit was deferred', async t => {
   let defer = false;
   const f = await teamFixture({ members: sampleMembers(2, 0).slice(0, 2), deferPaneRender: () => defer });
-  storage(f); const p = f.createPane({ teamLayout: 'board' }); t.after(() => p.dispose()); await flush();
+  storage(f); const p = f.createPane({ memberId: f.card.members[0].id }); t.after(() => p.dispose()); await flush();
   const id = p.selected, previous = p.member.data;
   f.api.member = async () => { throw new Error('member-refresh-unavailable'); };
   await p.loadMember(id);
@@ -130,48 +131,14 @@ test('304 cannot suppress error recovery or a member response whose commit was d
   assert.equal(p.detail.artifactsError, ''); assert.ok(rendered > 0, 'clearing an artifact error is a visible change');
 });
 
-test('unopened index preserves all five identity fields, end versions and invalid-storage behavior', async t => {
-  const member = sampleMembers(0, 1)[0], f = await teamFixture({ members: [member] }), saved = storage(f);
-  const p = f.createPane({ teamLayout: 'board' }); t.after(() => p.dispose()); await flush();
-  p.teamStateFilter = 'unopened';
-  const tuple = ['fixture', 'fixture-ws', 'lead', member.task.id, member.ended];
-  for (let field = 0; field < tuple.length; field++) {
-    const other = [...tuple]; other[field] = field === 4 ? '2026-11-15T01:00:00Z' : tuple[field] + ':other';
-    saved.seed([other]); p.renderSummary();
-    assert.ok(byKey(p, 'member:' + member.id), `field ${field} identifies a different result`);
-  }
-  saved.seed([tuple]); p.renderSummary();
-  assert.equal(byKey(p, 'member:' + member.id), null);
-  assert.equal(saved.writes(), 0, 'filtering remains read-only');
-  saved.seed([['fixture', 'fixture-ws', 'lead', member.task.id, 'invalid-ended']]); p.renderSummary();
-  assert.ok(byKey(p, 'member:' + member.id), 'unreadable browsing records leave results visible');
-  assert.equal(saved.writes(), 0);
-  assert.equal(f.calls.filter(call => call[0] === 'toast').length, 1);
-});
-
-test('passive reads do not consume unopened results and explicit open still records one tuple', async t => {
-  const member = sampleMembers(0, 1)[0], f = await teamFixture({ members: [member] }), saved = storage(f);
-  f.card.unread = true;
-  f.state.member = async () => memberDetail(member);
-  const p = f.createPane({ teamLayout: 'board' }); t.after(() => p.dispose()); await flush();
-  p.teamStateFilter = 'unopened'; p.renderSummary();
-  await p.loadMember(member.id);
-  assert.equal(saved.writes(), 0); assert.ok(byKey(p, 'member:' + member.id));
-  p.openMember(member.id); await flush();
-  assert.equal(saved.writes(), 1);
-  assert.deepEqual(saved.records(), [['fixture', 'fixture-ws', 'lead', member.task.id, member.ended]]);
-  assert.equal(f.card.unread, true);
-  assert.match(byKey(p, 'team-match-count').textContent, /匹配 0 个任务/);
-});
-
-for (const layout of ['board', 'list']) test(`report search skips discarded ${layout} rows while retaining selection and reading`, async testContext => {
+test('report search avoids building the full roster and keeps selection and reading', async testContext => {
   const fixture = await teamFixture({ members: sampleMembers(20, 480) });
-  const pane = fixture.createPane({ teamLayout: layout });
+  const pane = fixture.createPane({ memberId: fixture.card.members[0].id });
   testContext.after(() => pane.dispose()); await flush();
   fixture.dispatch(byKey(pane, 'team-report-mode'), 'click');
   const input = byKey(pane, 'team-report-query'), content = byKey(pane, 'member-content');
-  const outline = byKey(pane, 'team-outline'), selection = byKey(pane, 'team-selection');
-  outline.scrollTop = 87; selection.scrollTop = 146; input.focus();
+  const selection = pane.body;
+  selection.scrollTop = 146; input.focus();
   const selected = pane.selected, search = pane.teamReportSearch, requests = fixture.calls.length;
   const nodes = elements(fixture);
   pane.renderSummary();
@@ -180,16 +147,9 @@ for (const layout of ['board', 'list']) test(`report search skips discarded ${la
   assert.equal(fixture.context.document.activeElement, input);
   assert.equal(pane.teamReportSearch, search); assert.equal(pane.selected, selected);
   assert.equal(byKey(pane, 'member-content'), content);
-  assert.equal(byKey(pane, 'team-outline'), outline); assert.equal(outline.scrollTop, 87);
-  assert.equal(byKey(pane, 'team-selection'), selection); assert.equal(selection.scrollTop, 146);
-  assert.equal(outline.getAttribute('role'), 'region');
-  assert.equal(outline.getAttribute('aria-label'), '汇报与文件搜索');
+  assert.equal(selection.scrollTop, 146);
   assert.equal(fixture.calls.length, requests);
   fixture.dispatch(byKey(pane, 'team-report-mode'), 'click');
-  assert.equal(pane.teamLayout, layout);
-  assert.ok(byKey(pane, 'member:' + selected));
-  assert.equal(outline.dataset.layout, layout);
-  assert.equal(outline.getAttribute('role'), layout === 'board' ? 'region' : 'tree');
 });
 
 test('304 summary event on visible leader pane builds no candidate DOM and clock shares one Date.now() per tick', async t => {
@@ -202,7 +162,7 @@ test('304 summary event on visible leader pane builds no candidate DOM and clock
   f.context.setInterval = (fn, ms) => { const id = nextInterval++; intervals.set(id, { fn, ms }); return id; };
   f.context.clearInterval = (id) => { intervals.delete(id); };
 
-  const p = f.createPane({ teamLayout: 'board' });
+  const p = f.createPane({ memberId: f.card.members[0].id });
   t.after(() => p.dispose());
   await flush();
   assert.equal(intervals.size, 1, 'visible agent-session pane starts clock');
@@ -239,54 +199,19 @@ test('304 summary event on visible leader pane builds no candidate DOM and clock
   assert.equal(intervals.size, 0, 'clock interval stops once last visible pane disposes');
 });
 
-test('r10-web-team-06: unchanged 200ms renderSummary ticks keep .team-selection sibling DOM nodes intact with zero removals and zero reflows', async t => {
-  const members = sampleMembers(2, 0).slice(0, 2), latest = members[0];
-  latest.task = { ...latest.task, taskID: 'first', round: 2, rounds: 2 };
-  members.push({ ...latest, id: 'task:first', task: { ...latest.task, id: 'first', round: 1, state: 'done', outcome: 'reported_done' } });
-  const f = await teamFixture({ members });
-  const saved = storage(f);
-  const p = f.createPane({ teamLayout: 'board' });
-  t.after(() => p.dispose());
-  await flush();
-
-  const selection = byKey(p, 'team-selection');
-  const heading = selection.querySelector('.team-detail-heading');
-  const askSection = selection.querySelector('.team-detail-section');
-  const roundHistory = selection.querySelector('.team-round-history');
+test('repeated summary refreshes do not mutate mounted member DOM or force layout', async t => {
+  const f = await teamFixture();
+  const p = f.createPane({ memberId: f.card.members[0].id });
+  t.after(() => p.dispose()); await flush();
   const content = byKey(p, 'member-content');
-  assert.ok(heading && askSection && roundHistory && content);
-  roundHistory.open = true;
-
-  // Instrument selection mutations and getBoundingClientRect calls.
-  let selectionMutations = 0, rectCalls = 0;
-  const origInsert = selection.insertBefore.bind(selection);
-  selection.insertBefore = (...args) => { selectionMutations++; return origInsert(...args); };
-  const origGetRect = selection.getBoundingClientRect.bind(selection);
-  selection.getBoundingClientRect = (...args) => { rectCalls++; return origGetRect(...args); };
-  const origRemove = heading.remove.bind(heading);
-  let headingRemovals = 0;
-  heading.remove = (...args) => { headingRemovals++; return origRemove(...args); };
-
-  // Repeated unchanged 200ms summary ticks must NOT remove/re-insert .team-selection siblings or force scroll reflows.
+  const details = content.querySelector('.tc-execution');
+  details.open = true;
+  let mutations = 0, reads = 0;
+  const insert = p.body.insertBefore.bind(p.body);
+  p.body.insertBefore = (...args) => { mutations++; return insert(...args); };
+  p.body.getBoundingClientRect = () => { reads++; return {}; };
   for (let i = 0; i < 5; i++) p.renderSummary();
-  assert.equal(selectionMutations, 0, 'no .team-selection child insertions on unchanged summary ticks');
-  assert.equal(headingRemovals, 0, 'no .team-detail-heading removals on unchanged summary ticks');
-  assert.equal(rectCalls, 0, 'skips teamReadingPosition/restoreTeamReading getBoundingClientRect when .team-selection did not mutate');
-  assert.equal(selection.querySelector('.team-detail-heading'), heading);
-  assert.equal(selection.querySelector('.team-detail-section'), askSection);
-  assert.equal(selection.querySelector('.team-round-history'), roundHistory);
-  assert.equal(roundHistory.open, true);
+  assert.equal(mutations, 0); assert.equal(reads, 0);
   assert.equal(byKey(p, 'member-content'), content);
-
-  // Under filter='unopened', cached openedResults avoids re-parsing localStorage across unchanged ticks.
-  p.teamStateFilter = 'unopened';
-  saved.seed([['fixture', 'fixture-ws', 'lead', 'other-task', '2026-11-15T01:00:00Z']]);
-  p.renderSummary();
-  let parseCount = 0;
-  const origParse = vm.runInContext('JSON.parse', f.context);
-  vm.runInContext('JSON', f.context).parse = (...args) => { parseCount++; return origParse(...args); };
-  t.after(() => { vm.runInContext('JSON', f.context).parse = origParse; });
-  p.renderSummary();
-  p.renderSummary();
-  assert.equal(parseCount, 0, 'openedResults cache avoids JSON.parse across unchanged unopened ticks');
+  assert.equal(details.open, true);
 });

@@ -2,16 +2,28 @@
 // grouping into Claude 系 / Codex 系 / 其他 with recently used CLIs first.
 // No DOM here, so node --test can load it.
 
-// cliIcon is the web/vendor/icons file (without .svg) for a CLI's display
-// name or command, or '' when no icon matches.
+// Match explicit brands before wrapper names. Unrecognized profiles use
+// their engine; a shell or unknown runtime has no brand.
+const brands = new Map([
+  ['claude', 'claudecode', 'anthropic'],
+  ['codex', 'codexcli', 'openai'],
+  ['agy', 'agycli', 'agyreal', 'antigravity', 'antigravitycli'],
+  ['gemini', 'geminicli', 'googlegemini'],
+  ['kiro', 'kirocli'],
+  ['trae', 'traex', 'traecli', 'traeide', 'traework'],
+  ['cursor', 'cursorcli', 'cursoragent'],
+  ['opencode', 'opencodecli'],
+  ['deepseek', 'deepseekcli', 'dsh'],
+  ['kimi', 'kimicli', 'moonshot'],
+  ['copilot', 'githubcopilot', 'githubcopilotcli'],
+].flatMap(names => names.map(name => [name, names[0]])));
+
 export function cliIcon(name = '') {
-  const k = String(name).toLowerCase().replace(/[\s_-]+/g, '');
-  if (!k) return '';
-  if (k.includes('kiro')) return 'kiro-color';
-  if (k.includes('gemini') || k === 'agy' || k.includes('antigravity')) return 'gemini-color';
-  if (k.includes('codex')) return 'codex-color';
-  if (k.includes('claude')) return 'claudecode-color';
-  return '';
+  const command = String(name).trim().toLowerCase().split('/').pop();
+  const brand = brands.get(command.replace(/[\s._-]+/g, ''));
+  if (brand) return brand;
+  if (/(^|[\s._-])agy($|[\s._-])|antigravity/.test(command)) return 'agy';
+  return command.match(/claude|codex|gemini|kiro/)?.[0] || '';
 }
 
 // Source labels for the ＋ menu and the settings CLI list (api.md v1.21).

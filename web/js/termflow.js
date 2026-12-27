@@ -176,9 +176,10 @@ export class TermFlow {
     this.screen = true;
     this.stats.writes++;
     const epoch = this.epoch;
+    const len = b.length;
     this.io.write(b, () => {
       if (epoch !== this.epoch) return;
-      if (ack) this.ackNow(b.length);
+      if (ack) this.ackNow(len);
       done?.();
     });
   }

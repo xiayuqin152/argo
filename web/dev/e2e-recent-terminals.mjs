@@ -49,7 +49,7 @@ async function mockFor(engine) {
     if (!res.ok) throw new Error(`${method} ${route}: ${res.status} ${text}`);
     return text ? JSON.parse(text) : null;
   };
-  return { roots, info, api, stop };
+  return { roots, info, base, api, stop };
 }
 
 async function run(engine) {
@@ -58,7 +58,7 @@ async function run(engine) {
   let mock, browser;
   try {
     mock = await mockFor(engine);
-    const { roots, api, info } = mock;
+    const { roots, api, info, base } = mock;
     const { project, workspace: first } = await api('POST', '/api/projects', { name: 'Recent picker', path: roots.container });
     for (const root of [roots.api, roots.web, roots.tools]) await api('POST', `/api/projects/${project.id}/roots`, { path: root });
     const ws1 = await api('PUT', `/api/workspaces/${first.id}`, { focus: [roots.api, roots.web, roots.tools] });
@@ -83,11 +83,18 @@ async function run(engine) {
     await context.addInitScript(() => { Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }); });
     const page = await context.newPage();
     page.on('pageerror', (e) => report.errors.push(e.message));
-    page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'assert') report.errors.push(m.text()); });
+    page.on('console', (m) => {
+      if (omitCross && m.location().url === base + '/api/terminals/' + cross.id && /\b404\b/.test(m.text())) return;
+      if (m.type() === 'error' || m.type() === 'assert') report.errors.push(m.text());
+    });
     let creates = 0, omitCross = false;
     page.on('request', (r) => { if (r.method() === 'POST' && ['/api/terminals', '/api/agents'].includes(new URL(r.url()).pathname)) creates++; });
-    // Only the stale-list case overrides a response. The cached sidebar row
-    // remains while the target workspace's confirmed list drops the terminal.
+    // A terminal created after the list can still be opened by ID. Model a
+    // real close by also retiring that ID on the target host.
+    await page.route('**/api/terminals/' + cross.id, route =>
+      omitCross && route.request().method() === 'GET'
+        ? route.fulfill({ status: 404, json: { error: '终端已关闭' } })
+        : route.continue());
     await page.route('**/api/terminals?*', async (route) => {
       const url = new URL(route.request().url());
       if (!omitCross || url.pathname !== '/api/terminals' || route.request().method() !== 'GET' || url.searchParams.get('ws') !== ws2.id) return route.continue();
@@ -277,12 +284,12 @@ async function run(engine) {
       await close();
     });
 
-    await check('stale cached destination is rejected after the target list omits it', async () => {
+    await check('stale cached destination is removed after the individual lookup confirms closure', async () => {
       await open();
       const row = (await recentRows()).find((r) => r.title === 'Cross workspace terminal');
       assert.ok(row);
       omitCross = true; await page.locator('#' + row.id).click();
-      await until(`[...document.querySelectorAll('.toast')].some((n) => n.textContent.includes('这个终端已经不在了'))`, 'stale destination notice');
+      await until(`[...document.querySelectorAll('.toast')].some((n) => n.textContent.includes('这个终端已经关闭'))`, 'stale destination notice');
       assert.notEqual(await ev(`document.activeElement?.closest('.pane')?.dataset.term`), cross.id);
       assert.equal(await ev(`__loom.term.recentTerminals().some((t) => t.id === ${J(cross.id)})`), false);
       omitCross = false; await go(ws1.id, apiCtx); await focus(current);

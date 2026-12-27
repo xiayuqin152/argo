@@ -79,7 +79,6 @@ cleanup_suite() {
 }
 trap cleanup_suite EXIT
 "$NODE" "$HERE/test-resources.mjs" --ready "$ARGO_E2E_SUITE_ROOT" "$SUITE_WATCHER" || exit 1
-scenario_jobs() { jobs -rp | awk -v watcher="$SUITE_WATCHER" '$0 != watcher'; }
 TIMEOUT="${E2E_TIMEOUT:-900}"
 # E2E_LOGDIR is a caller-owned parent; each suite retains unique artifacts.
 if [[ -n "${E2E_LOGDIR:-}" ]]; then
@@ -130,20 +129,31 @@ mkdir -p "$LOGDIR"
 ROWDIR="$ARGO_E2E_SUITE_ROOT/rows"
 mkdir -m 700 "$ROWDIR"
 
-# A suite-wide chunk of ports below the kernel's ephemeral range. Each script
-# gets an 8-port block from it (ARGO_E2E_PORT_BASE/COUNT), so two scripts in
-# this suite cannot be handed the same :0 port between the probe and the
-# daemon's bind. Each suite removes only the chunk it allocated.
-PORT_CHUNK_DIR="${TMPDIR:-/tmp}/loom-e2e-portchunks"
-mkdir -p "$PORT_CHUNK_DIR"
+# Share the default 400-port leases with internal/testisolate. A different
+# TMPDIR must not split a lease. The kernel also releases it on cancellation.
+# Allocate from the top, opposite Go, below hosts whose ephemeral ports start at 10000.
+PORT_CHUNK_DIR="/tmp/loom-test-ports-$UID"
+mkdir -m 700 -p "$PORT_CHUNK_DIR" || exit 1
+if [[ ! -d "$PORT_CHUNK_DIR" || -L "$PORT_CHUNK_DIR" || ! -O "$PORT_CHUNK_DIR" || $(stat -c %a "$PORT_CHUNK_DIR") != 700 ]]; then
+  echo "测试端口锁目录不属于当前用户或权限不正确" >&2
+  exit 1
+fi
 SUITE_PORT_BASE=0
-for _ in $(seq 1 24); do
-  candidate=$((2000 + (RANDOM % 19) * 400))
-  "$NODE" "$HERE/test-resources.mjs" --suite-port "$ARGO_E2E_SUITE_ROOT" "$PORT_CHUNK_DIR/$candidate"
-  claim_code=$?
-  if ((claim_code == 0)); then SUITE_PORT_BASE=$candidate; break; fi
-  ((claim_code == 3)) || exit "$claim_code"
+for ((candidate = 9200; candidate >= 2000; candidate -= 400)); do
+  exec {chunk_fd}>>"$PORT_CHUNK_DIR/chunk-$candidate" || exit 1
+  if flock -n -E 75 "$chunk_fd"; then
+    SUITE_PORT_BASE=$candidate
+    break
+  else
+    claim_code=$?
+    exec {chunk_fd}>&-
+    ((claim_code == 75)) || exit "$claim_code"
+  fi
 done
+if ((SUITE_PORT_BASE == 0)); then
+  echo "没有可用的测试端口段" >&2
+  exit 1
+fi
 # Scripts, standalone runs and this runner share one identity/exit checker.
 on_signal() {
   trap - INT TERM HUP
@@ -223,7 +233,7 @@ export LOOM_TEST_HERDR_CORE
 # user data. Children (loomd/mock/ptyd) inherit the private dirs.
 export GOMODCACHE="${GOMODCACHE:-$REAL_HOME/go/pkg/mod}"
 export GOCACHE="${GOCACHE:-$REAL_HOME/.cache/go-build}"
-export PATH="/usr/local/go/bin:$PATH"
+export PATH="$PATH:/usr/local/go/bin"
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # e2e-version-skew compiles A2's and this checkout's LoomKit with a native
 # swiftc; resolve it before HOME becomes private.
@@ -245,8 +255,6 @@ MOCK_SCRIPTS=(
   e2e.mjs
   e2e-fork.mjs
   e2e-misc.mjs
-  e2e-editor-capability.mjs
-  e2e-editor-panel.mjs
   e2e-orca-sidebar.mjs
   e2e-agent-title.mjs
   e2e-click-loss.mjs
@@ -262,6 +270,7 @@ MOCK_SCRIPTS=(
   e2e-browser-overlay-scroll.mjs
   e2e-freezewatch.mjs
   e2e-settings-nav.mjs
+  e2e-session-start.mjs
   e2e-shell-boot-event.mjs
   e2e-palette-ia.mjs
   e2e-recent-terminals.mjs
@@ -276,8 +285,6 @@ MOCK_SCRIPTS=(
   e2e-agent-click-loading.mjs
   e2e-browser-cookies.mjs
   e2e-workspace-focus.mjs
-  e2e-review.mjs
-  e2e-review-open.mjs
   e2e-agent-rail.mjs
   e2e-boot-parallel.mjs
   e2e-add-menu.mjs
@@ -285,11 +292,11 @@ MOCK_SCRIPTS=(
   e2e-browser-server.mjs
   e2e-maccap-ux.mjs
   e2e-device-tools.mjs
+  e2e-remote-server-update.mjs
   e2e-input.mjs
   e2e-images.mjs
   e2e-drop.mjs
   e2e-mac-clip.mjs
-  e2e-vscode-ux.mjs
   e2e-error-detail.mjs
   e2e-a11y-keys.mjs
   e2e-away-return.mjs
@@ -313,9 +320,12 @@ MOCK_SCRIPTS=(
 # Scripts that drive a real loomd + ptyd + Chromium with private state.
 REAL_SCRIPTS=(
   e2e-agent-chat.mjs
+  e2e-chat-source.mjs
+  e2e-review-handoff.mjs
   e2e-chat-message-quote.mjs
   e2e-chat-record-window.mjs
   e2e-chat-scroll-follow.mjs
+  e2e-chat-claude-dialog.mjs
   e2e-simulator.mjs
   e2e-dependencies.mjs
   e2e-term-qol.mjs
@@ -370,7 +380,6 @@ REAL_SCRIPTS=(
   e2e-cleanup-protection.mjs
   e2e-ws-add.mjs
   e2e-ws-manage.mjs
-  e2e-code-context.mjs
   e2e-file-links.mjs
   e2e-files.mjs
   e2e-file-search-404.mjs
@@ -408,8 +417,6 @@ REAL_SCRIPTS=(
   e2e-multihost-sidebar.mjs
   e2e-cli-env.mjs
   e2e-keep-awake.mjs
-  e2e-editor-remote.mjs
-  e2e-editor-stub.mjs
   e2e-end-reason.mjs
   e2e-agent-exit-shell.mjs
   e2e-agent-exit-shell-legacy.mjs
@@ -443,16 +450,16 @@ REAL_SCRIPTS=(
   e2e-overview-filters.mjs
   e2e-overview-hosts.mjs
   e2e-statusbar-agents.mjs
+  e2e-file-changes.mjs
+  e2e-code-reader.mjs
+  e2e-code-hosts.mjs
   e2e-workspace-notes.mjs
   e2e-workspace-status.mjs
   e2e-workspace-lineage.mjs
-  e2e-review-vscode.mjs
   e2e-terminal-rendering.mjs
   e2e-terminal-resume-order.mjs
   e2e-ld-orchestration.mjs
   e2e-model-tiers.mjs
-  e2e-editor-tabs.mjs
-  e2e-editor-restore.mjs
   e2e-hostmon-real.mjs
   e2e-resource-kill.mjs
   e2e-resource-lifecycle.mjs
@@ -504,7 +511,7 @@ if [[ -z "$ENGINE" ]] && ((WEBKIT)) && [[ " ${SCRIPTS[*]} " != *" e2e-browser-ad
   SCRIPTS+=("e2e-browser-address.mjs")
 fi
 
-# Typing into a new terminal at once (PS-1 order, PS-2 editor focus) on real
+# Typing into a new terminal at once (ordering, timeouts and Agent opens) on real
 # loomd behind a delay proxy, in Chromium and WebKit.
 if [[ -z "$ENGINE" ]] && ((WEBKIT)) && [[ " ${SCRIPTS[*]} " != *" e2e-early-input.mjs "* ]]; then
   SCRIPTS+=("e2e-early-input.mjs")
@@ -519,7 +526,7 @@ fi
 if [[ -z "$LOOMD" ]]; then
   LOOMD="$LOGDIR/argo"
   echo "building loomd -> $LOOMD" >&2
-  (cd "$REPO" && go build -o "$LOOMD" ./cmd/loomd) || { echo "go build ./cmd/loomd failed" >&2; exit 2; }
+  (cd "$REPO" && go build -tags=argo_test_bin -o "$LOOMD" ./cmd/loomd) || { echo "go build ./cmd/loomd failed" >&2; exit 2; }
 fi
 LOOMD="$(cd "$(dirname "$LOOMD")" && pwd)/$(basename "$LOOMD")"
 
@@ -543,24 +550,15 @@ run_script() {
       return
     fi
   fi
-  if grep -q 'openvscode-server-v1\.109\.5-linux-x64\.tar\.gz' "$script" 2>/dev/null; then
-    local tar="${LOOM_VSCODE_TARBALL:-/tmp/ovs/openvscode-server-v1.109.5-linux-x64.tar.gz}"
-    if [[ ! -f "$tar" ]]; then
-      printf '%s|SKIP|0.0|需要 openvscode-server tarball（%s）\n' "$name" "$tar" >"$ROWDIR/$index.row"
+  if [[ "$name" == "e2e-version-skew.mjs" ]]; then
+    if [[ ! -x "$LOOM_SWIFTC" ]]; then
+      printf '%s|SKIP|0.0|需要 swiftc（LOOM_SWIFTC=%s 不可执行）\n' "$name" "$LOOM_SWIFTC" >"$ROWDIR/$index.row"
       return
     fi
-  fi
-  # A real workbench also needs the pinned language pack, which is a private
-  # fixture (not downloaded by the suite).
-  if grep -q 'LOOM_VSCODE_LANGPACK' "$script" 2>/dev/null; then
-    if [[ -z "${LOOM_VSCODE_LANGPACK:-}" || ! -f "${LOOM_VSCODE_LANGPACK}/package.json" ]]; then
-      printf '%s|SKIP|0.0|需要 LOOM_VSCODE_LANGPACK（已解包的简体中文语言包）\n' "$name" >"$ROWDIR/$index.row"
+    if ! git -C "$REPO" cat-file -e 0cba2406^{commit} 2>/dev/null; then
+      printf '%s|SKIP|0.0|需要历史 A2 提交 0cba2406（公开仓起于 2a29038）\n' "$name" >"$ROWDIR/$index.row"
       return
     fi
-  fi
-  if [[ "$name" == "e2e-version-skew.mjs" && ! -x "$LOOM_SWIFTC" ]]; then
-    printf '%s|SKIP|0.0|需要 swiftc（LOOM_SWIFTC=%s 不可执行）\n' "$name" "$LOOM_SWIFTC" >"$ROWDIR/$index.row"
-    return
   fi
   if [[ "$name" == "e2e-session-search.mjs" || "$name" == "e2e-session-view.mjs" ]] && ! command -v rg >/dev/null; then
     printf '%s|SKIP|0.0|需要 rg（PATH 中未找到）\n' "$name" >"$ROWDIR/$index.row"
@@ -608,6 +606,7 @@ run_script() {
     if ((WEBKIT)); then extra=(--engine webkit); else extra=(--engine chromium); fi
   fi
   if [[ "$name" == "e2e-device-tools.mjs" ]] && ((WEBKIT)); then extra=(--both); fi
+  if [[ "$name" == "e2e-remote-server-update.mjs" ]] && ((WEBKIT)); then extra=(--both); fi
   # The cross-host overview drives the same mocked two-host wall on both
   # engines when a WebKit environment is requested.
   if [[ "$name" == "e2e-overview-hosts.mjs" ]]; then
@@ -736,6 +735,7 @@ run_script() {
   log="$LOGDIR/${name%.mjs}-${index}.log"
   start=$(date +%s%N)
   (
+    export LOOM_E2E_ENGINE="$ENGINE"
     [[ "$ENGINE" == webkit ]] && export LOOM_CHROME="$run_home/bin/webkit-e2e"
     export HOME="$run_home"
     export XDG_CONFIG_HOME="$run_home/.config"
@@ -749,7 +749,7 @@ run_script() {
     # The marker reaches loomd/serve/ptyd/terminals/Chromium; the post-script
     # scan and a harness signal find them by it, independent of Setsid.
     export ARGO_E2E_RUN="$run_home"
-    if ((SUITE_PORT_BASE > 0 && index * 8 + 8 <= 400)); then
+    if ((index * 8 + 8 <= 400)); then
       export ARGO_E2E_PORT_BASE=$((SUITE_PORT_BASE + index * 8))
       export ARGO_E2E_PORT_COUNT=8
     fi
@@ -794,9 +794,15 @@ scenario_pids=()
 for index in "${!SCRIPTS[@]}"; do
   script="${SCRIPTS[$index]}"
   [[ "$script" == /* ]] || script="$HERE/$script"
-  while (( $(scenario_jobs | wc -l) >= JOBS )); do
-    active_scenarios="$(scenario_jobs)"
-    [[ -z "$active_scenarios" ]] || wait -n $active_scenarios || true
+  # Read the parent shell's job table directly. A nested pipeline runs
+  # the function in a subshell with an empty job table.
+  while :; do
+    active_scenarios=()
+    for pid in $(jobs -rp); do
+      [[ "$pid" == "$SUITE_WATCHER" ]] || active_scenarios+=("$pid")
+    done
+    (( ${#active_scenarios[@]} < JOBS )) && break
+    wait -n "${active_scenarios[@]}" || true
   done
   # A script starts only while the worker's host has headroom. Existing tests
   # finish normally while the next admission waits.

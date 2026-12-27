@@ -14,21 +14,13 @@ const STORE = 'loom.pageKey';
 const HEADER = 'X-Loom-Session';
 const QUERY = 'pk';
 const FRAGMENT = /(?:^#|&)loom-key=([0-9a-f]{64})(?:&|$)/;
-const EDITOR_STORE = 'loom.editorKey';
-const EDITOR_FRAGMENT = /(?:^#|&)loom-editor=([0-9a-f]{64})(?:&|$)/;
-const EDITOR_KEY_PATH = '/api/auth/editor-key';
 const MEDIA_STORE = 'loom.mediaKey';
 const MEDIA_OWNER_STORE = 'loom.mediaKeyOwner';
 const MEDIA_KEY_PATH = '/api/auth/media-key';
 const MEDIA_QUERY = 'mk';
 const HEX64 = /^[0-9a-f]{64}$/;
 
-// EDITOR_KEY_MISSING is what the editor panel shows when no editor key can
-// be had: the session is gone, or the page never got a page key.
-export const EDITOR_KEY_MISSING = '页面缺少编辑器密钥，请重新打开 Argo 的访问链接（argo token 取得口令后打开 /?t=<口令>）';
-
 let key = '';
-let editor = '';
 let media = '';
 
 function clearStoredKey(storage, name) {
@@ -41,7 +33,6 @@ export function takePageKey(loc = globalThis.location, storage = globalThis.loca
   const m = FRAGMENT.exec(loc?.hash || '');
   if (m) {
     key = m[1];
-    editor = EDITOR_FRAGMENT.exec(loc.hash)?.[1] || '';
     media = '';
     try {
       const storedMedia = storage?.getItem?.(MEDIA_STORE) || '';
@@ -53,20 +44,17 @@ export function takePageKey(loc = globalThis.location, storage = globalThis.loca
         clearStoredKey(storage, MEDIA_OWNER_STORE);
       }
       storage?.setItem(STORE, key);
-      storage?.setItem(EDITOR_STORE, editor);
     } catch { /* storage off: the keys live in this page only */ }
     try { history?.replaceState(history.state, '', loc.pathname + loc.search); } catch { /* not a browser */ }
     return key;
   }
   try {
     key = storage?.getItem(STORE) || '';
-    editor = storage?.getItem(EDITOR_STORE) || '';
     const storedMedia = storage?.getItem(MEDIA_STORE) || '';
     const storedOwner = storage?.getItem(MEDIA_OWNER_STORE) || '';
     media = key && HEX64.test(storedMedia) && storedOwner === key ? storedMedia : '';
   } catch {
     key = '';
-    editor = '';
     media = '';
   }
   return key;
@@ -74,36 +62,6 @@ export function takePageKey(loc = globalThis.location, storage = globalThis.loca
 
 export const pageKey = () => key;
 export const mediaKey = () => media;
-
-// ensureEditorKey makes sure the editor key is there before an editor opens
-// (BG69-02). A page restored from storage may hold only its page key (saved
-// before editor keys); it asks loomd for its session's editor key with the
-// page key, like any change. It resolves false when there is none to have.
-let asking = null;
-export function ensureEditorKey(fetchImpl = (path, init) => clientFor(pageHostID()).fetch(path, init), storage = globalThis.localStorage) {
-  if (editor) return Promise.resolve(true);
-  if (!key) return Promise.resolve(false);
-  if (!asking) {
-    // One request at a time; a failure is not remembered, so the next editor
-    // asks again.
-    asking = askEditorKey(fetchImpl, storage);
-    asking.finally(() => { asking = null; });
-  }
-  return asking;
-}
-
-async function askEditorKey(fetchImpl, storage) {
-  try {
-    const res = await fetchImpl(EDITOR_KEY_PATH, { method: 'POST', credentials: 'same-origin', headers: { [HEADER]: key } });
-    const got = res.ok ? (await res.json())?.key : '';
-    if (typeof got !== 'string' || !HEX64.test(got)) return false;
-    editor = got;
-    try { storage?.setItem(EDITOR_STORE, editor); } catch { /* storage off: this page keeps it */ }
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 // ensureMediaKey obtains the session's narrow media key (used only as ?mk= on
 // browser subresources and EventSource streams that cannot attach X-Loom-Session).
@@ -143,16 +101,6 @@ export function keyHeaders(headers) {
   return key ? { ...(headers || {}), [HEADER]: key } : headers;
 }
 
-// keyPath puts the editor key into an editor URL (BG27-01): the workbench
-// sends no header Loom chooses, so every request under /vscode/ carries a
-// key as its first path segment, /vscode/~<editor key>/…, and the workbench
-// builds all its URLs under that prefix. It is the editor key, not the page
-// key: code in the workbench can read that URL (SEC-L5).
-export function keyPath(url) {
-  if (!editor || !url.startsWith('/vscode/')) return url;
-  return '/vscode/~' + editor + url.slice('/vscode'.length);
-}
-
 // keyURL adds the page key to a WebSocket URL.
 export function keyURL(url) {
   if (!key) return url;
@@ -175,31 +123,38 @@ export function mediaURL(url) {
 // retryImageWithMediaKey attaches an error handler to an <img> loaded from an
 // /api/ URL. If the image failed before the session's media key was ready, it
 // fetches the media key once and retries with ?mk= before invoking onFail().
-export function retryImageWithMediaKey(img, rawUrl, onFail) {
+export function retryImageWithMediaKey(img, rawUrl, onFail, onSettle = null) {
   if (!img || typeof img.addEventListener !== 'function') return;
   let retried = false;
   let failed = false;
-  const fail = () => {
+  const fail = (asyncFailure = false) => {
     if (failed) return;
     failed = true;
     img.removeEventListener?.('error', onError);
+    const parent = img.parentNode;
     onFail?.();
+    if (typeof onSettle === 'function') {
+      onSettle(img);
+    } else if (asyncFailure && typeof Event === 'function') {
+      const target = img.isConnected ? img : (parent?.isConnected ? parent : null);
+      target?.dispatchEvent?.(new Event('chat-image-settle', { bubbles: true }));
+    }
   };
   const onError = () => {
     const cur = String(img.getAttribute?.('src') || img.src || '');
     const hasMK = /(?:[?&])mk=/.test(cur);
     if (retried || hasMK || !key || typeof rawUrl !== 'string' || !rawUrl.startsWith('/api/')) {
-      fail();
+      fail(false);
       return;
     }
     retried = true;
     Promise.resolve(ensureMediaKey()).then((ok) => {
       if (failed) return;
-      if (!ok || !media) { fail(); return; }
+      if (!ok || !media) { fail(true); return; }
       const next = mediaURL(rawUrl);
-      if (!next || next === cur) { fail(); return; }
+      if (!next || next === cur) { fail(true); return; }
       img.src = next;
-    }, fail);
+    }, () => fail(true));
   };
   img.addEventListener('error', onError);
 }

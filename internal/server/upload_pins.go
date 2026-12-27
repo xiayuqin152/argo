@@ -1,8 +1,8 @@
 package server
 
 // BG104-03: a pasted screenshot goes out as its upload path in the message
-// text (FT22-01). A message that waits — in a run's queue or scheduled up to
-// laterMax ahead — would name a file the seven-day sweep or the size trim
+// text (FT22-01). A message waiting for launch, queued or scheduled up to
+// laterMax ahead could name a file the seven-day sweep or the size trim
 // already removed. Both skip the upload directories the queue files of the
 // runs still name; once the message went out or was withdrawn the directory
 // is cleaned as usual. A queue file loomd cannot read or parse may name any
@@ -49,9 +49,8 @@ func isUploadRandSegment(s string) bool {
 }
 
 // queuedUploadDirs are the <root>/<date>/<random> directories named by the
-// queued and scheduled messages of every run. An error means some queue
-// file could not be read (a missing one names nothing): the caller must not
-// remove any upload.
+// pending launches, queued and scheduled messages of every run. If a record
+// cannot be read the caller must keep all uploads. A missing record pins none.
 func queuedUploadDirs(root string) (map[string]bool, error) {
 	runs, err := store.Root()
 	if err != nil {
@@ -94,7 +93,9 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 		if !e.IsDir() {
 			continue
 		}
-		for _, name := range []string{queueFileName, laterFileName} {
+		// Read the pending record first. A launch saves its opening message
+		// in the queue before removing the record.
+		for _, name := range []string{pendingLaunchFile, queueFileName, laterFileName} {
 			path := filepath.Join(runs, e.Name(), name)
 			b, err := os.ReadFile(path)
 			if errors.Is(err, os.ErrNotExist) {
@@ -104,10 +105,14 @@ func queuedUploadDirs(root string) (map[string]bool, error) {
 				return nil, err
 			}
 			var doc struct {
-				Items []queueItem `json:"items"`
+				Request *agentRequest `json:"request"`
+				Items   []queueItem   `json:"items"`
 			}
 			if err := json.Unmarshal(b, &doc); err != nil {
 				return nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if doc.Request != nil {
+				scanItem(doc.Request.openingMessage())
 			}
 			for _, it := range doc.Items {
 				if it.nativeAccepted() && it.DeliveryUnknown == "" {

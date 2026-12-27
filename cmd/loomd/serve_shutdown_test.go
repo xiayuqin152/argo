@@ -37,7 +37,7 @@ func TestRunHTTPServerWaitsForInFlightHandlerOnSignalAndUpgrade(t *testing.T) {
 			}
 
 			signals := make(chan os.Signal, 1)
-			upgraded := make(chan restartServe, 1)
+			upgraded := make(chan struct{}, 1)
 			ready := make(chan struct{})
 			serveDone := make(chan error, 1)
 
@@ -73,7 +73,7 @@ func TestRunHTTPServerWaitsForInFlightHandlerOnSignalAndUpgrade(t *testing.T) {
 			if mode == "signal" {
 				signals <- syscall.SIGTERM
 			} else {
-				upgraded <- restartServe{exe: "/tmp/new-argo", confirm: "ok"}
+				upgraded <- struct{}{}
 			}
 
 			// Wait briefly to confirm runHTTPServer stays blocked while the handler
@@ -99,9 +99,8 @@ func TestRunHTTPServerWaitsForInFlightHandlerOnSignalAndUpgrade(t *testing.T) {
 					t.Fatalf("signal shutdown returned error: %v", err)
 				}
 			} else {
-				var r *restartServe
-				if !errors.As(err, &r) || r.exe != "/tmp/new-argo" || r.confirm != "ok" {
-					t.Fatalf("upgrade shutdown returned %v, want *restartServe", err)
+				if !errors.Is(err, errRestartServe) {
+					t.Fatalf("upgrade shutdown returned %v, want errRestartServe", err)
 				}
 			}
 		})
@@ -118,7 +117,7 @@ func TestRunHTTPServerServeErrorReturnsWithoutBlockingWatcher(t *testing.T) {
 
 	srv := &http.Server{Handler: http.NotFoundHandler()}
 	signals := make(chan os.Signal, 1)
-	upgraded := make(chan restartServe, 1)
+	upgraded := make(chan struct{}, 1)
 
 	done := make(chan error, 1)
 	go func() {

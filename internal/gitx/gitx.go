@@ -24,10 +24,33 @@ import (
 
 const timeout = 20 * time.Second
 
+// WithoutHooks disables both ordinary hooks (including post-index-change)
+// and the separate fsmonitor hook that Git can run even on index reads.
+func WithoutHooks(args ...string) []string {
+	return append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
+}
+
 // Run runs git in dir with optional locks off, so loomd's own reads never
 // rewrite the index (which loomd watches) or contend with the user's git.
 func Run(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
 	return RunEnv(ctx, dir, nil, stdin, args...)
+}
+
+// configureProcessGroup isolates git and its child helpers (ssh,
+// git-remote-https, credential helpers) into their own process group so context
+// cancellation or timeout kills the whole group instead of leaking orphans.
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 }
 
 // RunEnv is Run with extra environment variables (GIT_INDEX_FILE…).
@@ -37,6 +60,7 @@ func RunEnv(ctx context.Context, dir string, env []string, stdin []byte, args ..
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"), env...)
+	configureProcessGroup(cmd)
 	// A fetch's ssh/credential helper inherits the output pipes; once the
 	// deadline kills git, stop waiting for them.
 	cmd.WaitDelay = time.Second
@@ -77,7 +101,7 @@ func TopLevel(ctx context.Context, dir string) (string, error) {
 		}
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 // Error is a failed git command.
@@ -147,28 +171,15 @@ func WritePaths(dir string, env []string) []string {
 // linked worktree, the common one, read from .git without running git.
 func gitDirs(dir string) []string {
 	for d := dir; ; {
-		dotgit := filepath.Join(d, ".git")
-		if info, err := os.Stat(dotgit); err == nil {
-			if info.IsDir() {
-				return []string{dotgit}
-			}
-			b, err := os.ReadFile(dotgit)
-			gd, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
-			if err != nil || !ok {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			gd, common, ok := Dirs(d)
+			if !ok {
 				return nil
 			}
-			if !filepath.IsAbs(gd) {
-				gd = filepath.Join(d, gd)
+			if common == gd {
+				return []string{gd}
 			}
-			dirs := []string{gd}
-			if c, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
-				common := strings.TrimSpace(string(c))
-				if !filepath.IsAbs(common) {
-					common = filepath.Join(gd, common)
-				}
-				dirs = append(dirs, common)
-			}
-			return dirs
+			return []string{gd, common}
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -215,21 +226,53 @@ func ExitCode(err error) int {
 
 // Toplevel is the work tree root containing dir, "" when dir is not in one.
 func Toplevel(dir string) string {
-	out, err := Run(context.Background(), dir, nil, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	top, _ := TopLevel(context.Background(), dir)
+	return top
 }
 
 // GitDir is the absolute git directory of the work tree at dir (for a
 // linked worktree, its own directory under the main repository).
 func GitDir(dir string) (string, error) {
-	out, err := Run(context.Background(), dir, nil, "rev-parse", "--absolute-git-dir")
+	return GitDirContext(context.Background(), dir)
+}
+
+// GitDirContext resolves the work tree's absolute git directory using ctx.
+func GitDirContext(ctx context.Context, dir string) (string, error) {
+	out, err := Run(ctx, dir, nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+// RootGitDir validates real's own .git entry and asks git to confirm its
+// work-tree top level and absolute git directory without climbing into an
+// ancestor repository. Plain folders without .git return ("", false, nil).
+// Any invalid own .git or git validation error (dubious ownership, corrupt
+// config, core.bare=true, or a toplevel mismatch) returns ("", true, err).
+func RootGitDir(ctx context.Context, real string) (gitDir string, hasDotGit bool, err error) {
+	resolved := RealPath(real)
+	hasDotGit, _, _, err = InspectGitRoot(resolved)
+	if !hasDotGit || err != nil {
+		return "", hasDotGit, err
+	}
+	out, err := RunEnv(ctx, resolved, CeilingEnv(resolved), nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+	if err != nil {
+		return "", true, err
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	if len(lines) != 2 {
+		return "", true, fmt.Errorf("git rev-parse: unexpected output %q", strings.TrimSpace(string(out)))
+	}
+	top := strings.TrimSuffix(lines[0], "\r")
+	gd := strings.TrimSuffix(lines[1], "\r")
+	if strings.TrimSpace(top) == "" || strings.TrimSpace(gd) == "" {
+		return "", true, errors.New("git rev-parse: empty path in output")
+	}
+	if RealPath(top) != resolved {
+		return "", true, fmt.Errorf(".git resolves to a different work tree root (%s)", top)
+	}
+	return filepath.Clean(gd), true, nil
 }
 
 // FileStatus is one changed path in a work tree.
@@ -340,12 +383,29 @@ func entryStatus(xy string) (string, bool) {
 // Ignored returns which of names (entries of dir, "/" appended for
 // directories) git ignores. Outside a repository nothing is ignored.
 func Ignored(ctx context.Context, dir string, names []string) map[string]bool {
+	return ignoredWithEnv(ctx, dir, nil, names)
+}
+
+// RootIgnored is Ignored scoped to the work tree rooted at root, without
+// climbing into an ancestor repository if root's own .git is removed or
+// corrupted at runtime.
+func RootIgnored(ctx context.Context, root string, names []string) map[string]bool {
+	if len(names) == 0 {
+		return map[string]bool{}
+	}
+	if hasDotGit, _, _, err := InspectGitRoot(root); !hasDotGit || err != nil {
+		return map[string]bool{}
+	}
+	return ignoredWithEnv(ctx, root, CeilingEnv(root), names)
+}
+
+func ignoredWithEnv(ctx context.Context, dir string, env []string, names []string) map[string]bool {
 	result := map[string]bool{}
 	if len(names) == 0 {
 		return result
 	}
 	input := strings.Join(names, "\x00") + "\x00"
-	out, err := Run(ctx, dir, []byte(input), "check-ignore", "-z", "--stdin")
+	out, err := RunEnv(ctx, dir, env, []byte(input), "check-ignore", "-z", "--stdin")
 	if err != nil && ExitCode(err) != 1 {
 		return result // 128: not a repository
 	}
@@ -360,7 +420,10 @@ func Ignored(ctx context.Context, dir string, names []string) map[string]bool {
 // IgnoredDirs lists the ignored directories of the work tree at root,
 // absolute and without the trailing slash.
 func IgnoredDirs(ctx context.Context, root string) []string {
-	out, err := Run(ctx, root, nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+	if hasDotGit, _, _, err := InspectGitRoot(root); !hasDotGit || err != nil {
+		return nil
+	}
+	out, err := RunEnv(ctx, root, CeilingEnv(root), nil, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
 	if err != nil {
 		return nil
 	}
@@ -700,18 +763,52 @@ func BranchBase(ctx context.Context, dir, branch string) string {
 	return sha
 }
 
+// BranchTip reads the exact local branch and any symbolic target together.
+// A missing branch (including a match on a child of ref) has an empty tip.
+// When checkoutID is non-empty, dir's ref store must still match it.
+func BranchTip(ctx context.Context, dir, branch, checkoutID string) (tip, target string, err error) {
+	if checkoutID != "" {
+		_, common, ok := Dirs(dir)
+		if !ok {
+			common = dir // bare repository
+		}
+		if !SameRefStore(common, checkoutID) {
+			return "", "", fmt.Errorf("工作树原仓库已改变：%s", dir)
+		}
+	}
+	ref := "refs/heads/" + branch
+	out, err := Run(ctx, dir, nil, "for-each-ref", "--count=1", "--format=%(refname) %(objectname) %(symref)", "--", ref)
+	if err != nil {
+		return "", "", err
+	}
+	line, ok := strings.CutPrefix(string(out), ref+" ")
+	if !ok {
+		return "", "", nil
+	}
+	tip, target, _ = strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+	return tip, target, nil
+}
+
 // DeleteCreatedBranch removes a branch a failed creation made (WT-RB): only
 // while refs/heads/<branch> still points at commit (an atomic
-// `update-ref -d <ref> <old>`) and no worktree has it checked out, so a
-// branch the user created or moved in the meantime is never deleted. Its
+// `update-ref --no-deref -d <ref> <old>`) and no worktree has it checked out,
+// so a branch the user created or moved in the meantime is never deleted. Its
 // branch.<name>.argoBase record goes with it. kept is why it stayed ("" when
 // deleted or already gone); err is a git failure.
 func DeleteCreatedBranch(ctx context.Context, dir, branch, commit string) (kept string, err error) {
+	return DeleteCreatedBranchFor(ctx, dir, branch, commit, "")
+}
+
+// DeleteCreatedBranchFor is DeleteCreatedBranch verifying that dir still
+// resolves to checkoutID's original repository ref store.
+func DeleteCreatedBranchFor(ctx context.Context, dir, branch, commit, checkoutID string) (kept string, err error) {
 	ref := "refs/heads/" + branch
-	out, err := Run(ctx, dir, nil, "rev-parse", "--verify", "--quiet", ref)
-	tip := strings.TrimSpace(string(out))
+	tip, target, err := BranchTip(ctx, dir, branch, checkoutID)
 	if err != nil || tip == "" {
-		return "", nil // already gone
+		return "", err
+	}
+	if target != "" {
+		return fmt.Sprintf("分支 %s 已改为符号引用，保留", branch), nil
 	}
 	if tip != commit {
 		return fmt.Sprintf("分支 %s 已不在创建时的提交（现在是 %.8s），保留", branch, tip), nil
@@ -725,7 +822,7 @@ func DeleteCreatedBranch(ctx context.Context, dir, branch, commit string) (kept 
 			return fmt.Sprintf("分支 %s 正在别的工作树里检出，保留", branch), nil
 		}
 	}
-	if _, err := Run(ctx, dir, nil, "update-ref", "-d", ref, commit); err != nil {
+	if _, err := Run(ctx, dir, nil, "update-ref", "--no-deref", "-d", ref, commit); err != nil {
 		// Moved between the check and the delete: the compare kept it.
 		if now, _ := Run(ctx, dir, nil, "rev-parse", "--verify", "--quiet", ref); strings.TrimSpace(string(now)) != commit {
 			return fmt.Sprintf("分支 %s 刚刚被改动，保留", branch), nil

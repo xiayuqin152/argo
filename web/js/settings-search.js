@@ -182,7 +182,7 @@ export function createSettingsSearch(page, status) {
       if (!list) { list = []; byCat.set(it.cat, list); }
       list.push(it);
     }
-    let total = 0, first = null, named = null;
+    let total = 0, first = null, named = null, section = null;
     const counts = new Map();
     for (const c of cats) {
       if (c.tab.hidden) continue;
@@ -194,6 +194,7 @@ export function createSettingsSearch(page, status) {
       total += n;
       if (n && !first) first = c.id;
       if (whole && !named) named = c.id;
+      if (!section && hits.some((it) => it.kind === 'group' && matchesAll(words, it.title))) section = c.id;
       if (!whole) prune(c.box, hits);
       for (const it of whole ? mine : hits) mark(it, words);
       c.tab.classList.toggle('set-none', !n);
@@ -214,7 +215,12 @@ export function createSettingsSearch(page, status) {
     } else {
       status.className = 'set-search-status sr-only';
       status.textContent = `找到 ${total} 项设置`;
-      if (follow && !counts.get(page.active()) && first) page.show(named || first);
+      // Prefer the requested category or setting group over an incidental
+      // match in e.g. a keyboard shortcut's description.
+      if (follow) {
+        const target = named || section || (counts.get(page.active()) ? page.active() : first);
+        if (target && target !== page.active()) page.show(target);
+      }
     }
     observer.takeRecords();
     observer.observe(page.content, { childList: true, subtree: true, characterData: true });

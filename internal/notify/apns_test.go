@@ -212,10 +212,18 @@ func TestAPNSDeviceHandlersOutboxLifecycle(t *testing.T) {
 	}
 	stop := func() Target {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		tgt := s.cfg.Targets[len(s.cfg.Targets)-1]
-		s.stopWorkerLocked(tgt.ID)
+		done := s.stopWorkerLocked(tgt.ID)
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return tgt
+	}
+	targetCount := func() int {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return len(s.cfg.Targets)
 	}
 	tgt := stop()
 	if len(s.view().Targets) != 0 || len(s.ExportTargetOptions()) != 0 {
@@ -227,7 +235,7 @@ func TestAPNSDeviceHandlersOutboxLifecycle(t *testing.T) {
 	if _, err := s.SetTargets(nil, []TargetRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.cfg.Targets) != 1 {
+	if targetCount() != 1 {
 		t.Fatal("webhook edit removed device")
 	}
 	s.dispatch(Message{Event: EventAgentQuestion, WS: "w1", Run: `external:["codex","session"]`})
@@ -273,7 +281,7 @@ func TestAPNSDeviceHandlersOutboxLifecycle(t *testing.T) {
 	if err := s.deliverRecord(next.ID, record.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.cfg.Targets) != 0 || len(s.History(next.ID, "", 10, time.Time{}).Records) != 0 {
+	if targetCount() != 0 || len(s.History(next.ID, "", 10, time.Time{}).Records) != 0 {
 		t.Fatal("invalid token was retained")
 	}
 	request("PUT", body, token, true)
@@ -290,7 +298,7 @@ func TestAPNSDeviceHandlersOutboxLifecycle(t *testing.T) {
 	responseMu.Lock()
 	after := calls
 	responseMu.Unlock()
-	if after != before || len(s.cfg.Targets) != 0 {
+	if after != before || targetCount() != 0 {
 		t.Fatal("revoked pairing received a push")
 	}
 	device, token, err = devices.Add("new phone", time.Now())
@@ -306,7 +314,7 @@ func TestAPNSDeviceHandlersOutboxLifecycle(t *testing.T) {
 	if w := request("DELETE", "", token, true); w.Code != 200 {
 		t.Fatal("delete not idempotent")
 	}
-	if len(s.cfg.Targets) != 0 || len(s.History("", "", 100, time.Time{}).Records) != 0 {
+	if targetCount() != 0 || len(s.History("", "", 100, time.Time{}).Records) != 0 {
 		t.Fatal("unregistration left delivery state")
 	}
 }
@@ -413,9 +421,11 @@ func TestAPNSRotationStartsReplacementAfterOutboxWriteFailure(t *testing.T) {
 	}
 	s.mu.Lock()
 	old := s.cfg.Targets[0]
-	s.stopWorkerLocked(old.ID)
+	done := s.stopWorkerLocked(old.ID)
 	s.mu.Unlock()
-	s.workers.Wait()
+	if done != nil {
+		<-done
+	}
 	if err := s.dispatch(Message{Event: EventAgentQuestion, WS: "w1", Run: "old"}); err != nil {
 		t.Fatal(err)
 	}
@@ -465,8 +475,9 @@ func TestAPNSRotationStartsReplacementAfterOutboxWriteFailure(t *testing.T) {
 	s.mu.Lock()
 	current := s.cfg.Targets[0]
 	currentRuntime := s.runtime[next.ID]
+	hasWorker := currentRuntime != nil && currentRuntime.stop != nil
 	s.mu.Unlock()
-	if current.ID != next.ID || current.Push.RegistrationID != next.Push.RegistrationID || currentRuntime != rt || currentRuntime.stop == nil {
+	if current.ID != next.ID || current.Push.RegistrationID != next.Push.RegistrationID || currentRuntime != rt || !hasWorker {
 		t.Fatal("idempotent retry replaced the registration or stopped its worker")
 	}
 

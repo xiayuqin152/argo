@@ -23,13 +23,7 @@
 //     they carry a separate media key (Sessions.MediaKey, fetched via
 //     POST /api/auth/media-key with the page key) in the mk query. That key is
 //     accepted only on that explicit GET/HEAD allowlist and never opens JSON
-//     APIs, downloads, changes, WebSockets, or /vscode/;
-//   - an embedded application (/vscode/) sends no header Loom chooses, so
-//     every request under it, reads included, carries a key in its path:
-//     /vscode/~<editor key>/… (EmbeddedKeyMark). That is a separate key
-//     (Sessions.EditorKey, also in the fragment): code in the application
-//     reads its own URL and must not learn the page key (SEC-L5). The
-//     application's own server sees the path without it (internal/vscode).
+//     APIs, downloads, changes, or WebSockets.
 //
 // A ?t= query is only the token link that starts a session: no API request,
 // WebSocket or state-changing request takes it (SEC-L5). A browser Origin
@@ -52,6 +46,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -200,12 +195,30 @@ func parsePort(s string) (int, bool) {
 	return n, true
 }
 
+// loginPromptHost returns the validated loopback host[:port] to embed in the
+// browser login hint URL, falling back to the generic placeholder when host is
+// empty or not a safe loopback authority.
+func loginPromptHost(host string) string {
+	if !LocalHost(host) {
+		return "127.0.0.1:<端口>"
+	}
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if h == "[::1]" {
+			h = "::1"
+		}
+		return net.JoinHostPort(h, port)
+	}
+	if host == "::1" {
+		return "[::1]"
+	}
+	return host
+}
+
 // Guard enforces the token on every request it wraps.
 type Guard struct {
 	token      string
 	tokenBytes []byte
 	sessions   *Sessions
-	embedded   []string
 	mediaSSE   map[string]struct{}
 }
 
@@ -213,15 +226,6 @@ type Guard struct {
 // guard in front of the same handler shares one Sessions.
 func New(token string, sessions *Sessions) *Guard {
 	return &Guard{token: token, tokenBytes: []byte(token), sessions: sessions}
-}
-
-// Embed marks path prefixes (like "/vscode/") served by an embedded
-// application that this origin frames: their responses may be framed by the
-// same origin and keep the caching headers the application sets. The token
-// checks are the same as everywhere else.
-func (g *Guard) Embed(prefixes ...string) *Guard {
-	g.embedded = append(g.embedded, prefixes...)
-	return g
 }
 
 // AllowMediaSSE registers exact /api/... SSE paths (such as manifest-declared
@@ -248,20 +252,10 @@ func validMediaSSEPath(p string) bool {
 	if p == "/api/hosts" || strings.HasPrefix(p, "/api/hosts/") {
 		return false
 	}
-	if p == EditorKeyPath || p == MediaKeyPath {
+	if p == MediaKeyPath {
 		return false
 	}
 	return true
-}
-
-// embeddedPrefix is the embedded prefix path is under, or "".
-func (g *Guard) embeddedPrefix(path string) string {
-	for _, p := range g.embedded {
-		if strings.HasPrefix(path, p) {
-			return p
-		}
-	}
-	return ""
 }
 
 func (g *Guard) valid(candidate string) bool {
@@ -293,26 +287,8 @@ func BrowserSession(r *http.Request) bool {
 	return v
 }
 
-// EditorKeyPath answers a page its session's editor key (BG69-02).
 // MediaKeyPath answers a page its session's media subresource key.
-const (
-	EditorKeyPath = "/api/auth/editor-key"
-	MediaKeyPath  = "/api/auth/media-key"
-)
-
-// EmbeddedKeyMark starts the path segment that carries the page key under an
-// embedded prefix: <prefix>~<page key>[/…].
-const EmbeddedKeyMark = "~"
-
-// embeddedKey returns the page key in the first segment under prefix, or "".
-func embeddedKey(path, prefix string) string {
-	rest, ok := strings.CutPrefix(path, prefix+EmbeddedKeyMark)
-	if !ok {
-		return ""
-	}
-	key, _, _ := strings.Cut(rest, "/")
-	return key
-}
+const MediaKeyPath = "/api/auth/media-key"
 
 // browserFetch reports whether a cookie may be taken from r: the browser's
 // Sec-Fetch-Site says this origin or the user (address bar, the Mac shell's
@@ -347,6 +323,52 @@ func (w trackedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (w trackedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// alreadyTracked reports whether w or any wrapped ResponseWriter ancestor is
+// already a trackedWriter for the same sessions table and session id.
+func alreadyTracked(w http.ResponseWriter, sessions *Sessions, id string) bool {
+	for w != nil {
+		switch tw := w.(type) {
+		case trackedWriter:
+			if tw.sessions == sessions && tw.id == id {
+				return true
+			}
+		case *trackedWriter:
+			if tw == nil {
+				return false
+			}
+			if tw.sessions == sessions && tw.id == id {
+				return true
+			}
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
+}
+
+// cleanRequestPath normalizes a request path to a rooted, canonical,
+// backslash-free path so /api/ authorization checks and token-link redirects
+// cannot be bypassed with repeated slashes, dot segments, or backslashes.
+func cleanRequestPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if strings.IndexByte(p, '\\') >= 0 {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	cp := path.Clean(p)
+	if cp != "/" && strings.HasSuffix(p, "/") {
+		cp += "/"
+	}
+	return cp
+}
 
 func fail(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -519,13 +541,8 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		embedded := g.embeddedPrefix(r.URL.Path)
-		if embedded != "" {
-			h.Set("X-Frame-Options", "SAMEORIGIN")
-		} else {
-			h.Set("X-Frame-Options", "DENY")
-			h.Set("Cache-Control", "no-store")
-		}
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cache-Control", "no-store")
 		if !LocalHost(r.Host) {
 			fail(w, http.StatusForbidden, "拒绝访问：Host 必须是本地回环地址")
 			return
@@ -564,10 +581,6 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			// State-changing: header, or a keyed cookie with the browser's
 			// same-origin Origin.
 			if header {
-				if r.URL.Path == EditorKeyPath {
-					fail(w, http.StatusBadRequest, "编辑器密钥只给浏览器会话")
-					return
-				}
 				if r.URL.Path == MediaKeyPath {
 					fail(w, http.StatusBadRequest, "媒体密钥只给浏览器会话")
 					return
@@ -583,25 +596,12 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 				fail(w, http.StatusForbidden, "拒绝请求：缺少 Origin")
 				return
 			}
-			var keyed bool
-			if embedded != "" {
-				keyed = g.sessions.editorKeyOK(cookie, embeddedKey(r.URL.Path, embedded))
-			} else {
-				key := r.Header.Get(PageKeyHeader)
-				if upgrade {
-					key = r.URL.Query().Get(PageKeyQuery)
-				}
-				keyed = g.sessions.pageKeyOK(cookie, key)
+			key := r.Header.Get(PageKeyHeader)
+			if upgrade {
+				key = r.URL.Query().Get(PageKeyQuery)
 			}
-			if !keyed {
+			if !g.sessions.pageKeyOK(cookie, key) {
 				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
-				return
-			}
-			if r.URL.Path == EditorKeyPath {
-				// A page that kept only its page key (saved before editor
-				// keys) gets the editor key of its session (BG69-02).
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				json.NewEncoder(w).Encode(map[string]string{"key": g.sessions.EditorKey(cookie)})
 				return
 			}
 			if r.URL.Path == MediaKeyPath {
@@ -616,24 +616,20 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		cleanPath := cleanRequestPath(r.URL.Path)
+		isAPI := cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/")
 		if session {
-			if embedded != "" {
-				if !g.sessions.editorKeyOK(cookie, embeddedKey(r.URL.Path, embedded)) {
-					fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
-					return
-				}
-				if upgrade {
-					next.ServeHTTP(trackedWriter{ResponseWriter: w, sessions: g.sessions, id: cookie}, r)
-					return
-				}
-			} else if upgrade {
+			if upgrade {
 				if g.sessions.pageKeyOK(cookie, r.URL.Query().Get(PageKeyQuery)) {
-					next.ServeHTTP(trackedWriter{ResponseWriter: w, sessions: g.sessions, id: cookie}, r)
+					if !alreadyTracked(w, g.sessions, cookie) {
+						w = trackedWriter{ResponseWriter: w, sessions: g.sessions, id: cookie}
+					}
+					next.ServeHTTP(w, r)
 					return
 				}
 				fail(w, http.StatusUnauthorized, "缺少页面密钥：请重新打开页面（/?t=<口令>）")
 				return
-			} else if strings.HasPrefix(r.URL.Path, "/api/") {
+			} else if isAPI {
 				if g.sessions.pageKeyOK(cookie, r.Header.Get(PageKeyHeader)) {
 					next.ServeHTTP(w, r)
 					return
@@ -657,7 +653,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 		if raw := r.URL.RawQuery; raw != "" && (strings.Contains(raw, "t=") || strings.IndexByte(raw, '%') >= 0) {
 			query = r.URL.Query().Get("t")
 		}
-		link := !upgrade && !strings.HasPrefix(r.URL.Path, "/api/") && g.valid(query)
+		link := !upgrade && !isAPI && g.valid(query)
 		if session && !upgrade && !link {
 			next.ServeHTTP(w, r)
 			return
@@ -674,7 +670,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			fail(w, http.StatusUnauthorized, "接口和 WebSocket 请用 Authorization: Bearer 或会话 Cookie")
 			return
 		default:
-			fail(w, http.StatusUnauthorized, "需要访问口令：用 argo token 取得口令后打开 http://127.0.0.1:<端口>/?t=<口令>")
+			fail(w, http.StatusUnauthorized, "需要访问口令：用 argo token 取得口令后打开 http://"+loginPromptHost(r.Host)+"/?t=<口令>")
 			return
 		}
 		// The page key travels in the fragment, which the browser keeps
@@ -691,10 +687,13 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			}
 			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		}
-		clean := *r.URL
-		q := clean.Query()
+		q := r.URL.Query()
 		q.Del("t")
-		clean.RawQuery = q.Encode()
-		http.Redirect(w, r, clean.RequestURI()+"#loom-key="+g.sessions.PageKey(id)+"&loom-editor="+g.sessions.EditorKey(id), http.StatusSeeOther)
+		target := url.URL{
+			Path:     cleanPath,
+			RawQuery: q.Encode(),
+		}
+		linkURL := target.RequestURI() + "#loom-key=" + g.sessions.PageKey(id)
+		http.Redirect(w, r, linkURL, http.StatusSeeOther)
 	})
 }

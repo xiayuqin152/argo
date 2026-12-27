@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createDOM } from './support/overlay-dom.mjs';
+import { createImeGuard, bindImeGuard } from '../../js/ime.js';
 import * as model from '../../js/activity-timeline-model.js';
 
 const source = fs.readFileSync(new URL('../../js/activity-timeline.js', import.meta.url), 'utf8');
@@ -93,10 +94,22 @@ function createHarness() {
     .replace(/^import[\s\S]*?;\n/gm, '')
     .replace(/^export /gm, '');
 
+  const busHandlers = new Map();
+  const bus = {
+    on(ev, fn) { if (!busHandlers.has(ev)) busHandlers.set(ev, new Set()); busHandlers.get(ev).add(fn); return () => busHandlers.get(ev).delete(fn); },
+    emit(ev, d) { for (const fn of [...(busHandlers.get(ev) || [])]) fn(d); },
+  };
+  const dialogStack = [];
+  let isMenuOpen = false;
+  let restoredCalls = [];
+  let navSeq = 0;
+
   const context = {
-    document, window, Node, AbortController, Date, Set, Map,
+    document, window, Node, AbortController, Date, Set, Map, Promise,
+    getComputedStyle: dom.getComputedStyle,
     h,
     icon: (name) => h('span.i', name),
+    bus,
     timeTag: (at) => h('time', String(at)),
     debounce,
     asset: (p) => p,
@@ -105,11 +118,23 @@ function createHarness() {
     activeHostID: () => hostID,
     app,
     contextOf: () => null,
+    beginNavigation: () => { const n = ++navSeq; return () => n === navSeq; },
     modal: async (opts) => { modals.push(opts); return true; },
     toast: (...a) => toasts.push(a),
-    captureFocusTarget: () => null,
-    restoreFocus: () => {},
-    openFileView: () => ({}),
+    registerDialog: (spec) => {
+      const entry = { ...spec, isTop: () => dialogStack.at(-1) === entry, remove: () => { const i = dialogStack.indexOf(entry); if (i >= 0) dialogStack.splice(i, 1); } };
+      dialogStack.push(entry);
+      return entry;
+    },
+    menuOpen: () => isMenuOpen,
+    isImeOwned: (e) => !!(e && (e.isComposing || e.keyCode === 229)),
+    createImeGuard,
+    bindImeGuard,
+    focusableElements: (root) => [...(root?.querySelectorAll?.('a[href], button, input, select, textarea, [tabindex]') || [])]
+      .filter((el) => !el.disabled && !el.hidden && (el.offsetParent === undefined || el.offsetParent !== null) && (el.getAttribute('tabindex') === null || el.tabIndex >= 0)),
+    captureFocusTarget: (el) => (el ? { tag: el.tagName } : null),
+    restoreFocus: (el, target) => { restoredCalls.push([el, target]); el?.focus?.(); },
+    openFileView: (arg) => ({ arg }),
     EVENT_TYPES: model.EVENT_TYPES,
     TYPE_LABEL: model.TYPE_LABEL,
     timeWindow: model.timeWindow,
@@ -136,7 +161,9 @@ function createHarness() {
   };
 
   return {
-    api, document, dispatch, app, requests, modals, toasts, timers, tick,
+    api, document, dispatch, app, requests, modals, toasts, timers, tick, bus, dialogStack,
+    setMenuOpen: (v) => { isMenuOpen = v; },
+    restoredCalls,
     setHost: (id) => { hostID = id; },
     getFilterCalls: () => filterCalls,
     resetFilterCalls: () => { filterCalls = 0; },

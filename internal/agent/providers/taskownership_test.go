@@ -395,3 +395,249 @@ func TestTaskMetadataCtime(t *testing.T) {
 		t.Fatalf("unexpected taskMetaCtime: %v", ct)
 	}
 }
+
+func TestCheckInteractiveWritersRespectsAddDirsAndParentExemption(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	wsRoot := t.TempDir()
+	if real, err := filepath.EvalSymlinks(wsRoot); err == nil {
+		wsRoot = real
+	}
+	initRepo := func(dir string) string {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitFixture(t, dir, "init", "-q")
+		gitFixture(t, dir, "config", "user.email", "test@example.invalid")
+		gitFixture(t, dir, "config", "user.name", "Test")
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitFixture(t, dir, "add", "a.txt")
+		gitFixture(t, dir, "commit", "-qm", "init")
+		return dir
+	}
+	repoA := initRepo(filepath.Join(wsRoot, "repoA"))
+	repoB := initRepo(filepath.Join(wsRoot, "repoB"))
+	repoAPkg := filepath.Join(repoA, "pkg")
+	if err := os.MkdirAll(repoAPkg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedWT := filepath.Join(repoA, ".worktrees", "wt1")
+	gitFixture(t, repoA, "worktree", "add", "-q", "-b", "feat/nested", nestedWT)
+
+	selfPID := os.Getpid()
+	selfStart := ProcessStart(selfPID)
+	mkLiveAgent := func(id, title, cwd string) model.Manifest {
+		m := model.Manifest{
+			Version: 2, ID: id, Title: title, Created: time.Now().UTC(), CWD: cwd,
+			Profile: model.Profile{Name: "codex", Engine: "codex", Command: "codex"},
+		}
+		if err := store.Create(m); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(m.ID, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart, Started: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// 1. Live Agent in repoA blocks writer in repoB with --add-dir repoA,
+	// --add-dir repoA/pkg (same checkout), or --add-dir wsRoot (parent), and
+	// reports the matched checkout/add-dir rather than only WriteRoot.
+	agentA := mkLiveAgent("agent-a", "AgentA", repoA)
+	for _, tc := range []struct {
+		name       string
+		addDir     string
+		wantTarget string
+	}{
+		{"exact-add-dir", repoA, repoA},
+		{"subdir-add-dir", repoAPkg, repoA},
+		{"parent-add-dir", wsRoot, wsRoot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkInteractiveWriters(TaskMeta{WriteRoot: repoB, Autonomy: AutonomyShell, AddDirs: []string{tc.addDir}})
+			if !errors.Is(err, ErrInteractiveWriter) {
+				t.Fatalf("expected ErrInteractiveWriter, got %v", err)
+			}
+			if !strings.Contains(err.Error(), agentA.ID) || !strings.Contains(err.Error(), "--force-shared") || !strings.Contains(err.Error(), tc.wantTarget) {
+				t.Fatalf("unexpected error text: %v", err)
+			}
+			if strings.Contains(err.Error(), repoB) {
+				t.Fatalf("error misreported WriteRoot %s instead of matched add-dir %s: %v", repoB, tc.wantTarget, err)
+			}
+		})
+	}
+
+	// Readonly task (WriteRoot == "") with --add-dir repoA remains exempt.
+	if err := checkInteractiveWriters(TaskMeta{WriteRoot: "", Autonomy: AutonomyReadonly, AddDirs: []string{repoA}}); err != nil {
+		t.Fatalf("readonly --add-dir falsely blocked: %v", err)
+	}
+	// Exact-run exemption works across both WriteRoot and AddDirs without double-counting.
+	if err := checkInteractiveWriters(TaskMeta{WriteRoot: repoA, Run: agentA.ID, Autonomy: AutonomyFull, AddDirs: []string{repoA}}); err != nil {
+		t.Fatalf("exact-run exemption failed: %v", err)
+	}
+
+	// Remove agentA runtime so we can test non-blocking exemptions cleanly.
+	ended := time.Now().UTC()
+	if err := store.Write(agentA.ID, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart, Started: ended, Exited: &ended}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Parent-directory Agent in non-git wsRoot MUST remain exempt for --add-dir wsRoot/repoA.
+	parentAgent := mkLiveAgent("agent-parent", "ParentAgent", wsRoot)
+	if err := checkInteractiveWriters(TaskMeta{WriteRoot: repoB, Autonomy: AutonomyShell, AddDirs: []string{repoA}}); err != nil {
+		t.Fatalf("parent-directory Agent falsely blocked --add-dir %s: %v", repoA, err)
+	}
+	if err := store.Write(parentAgent.ID, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart, Started: ended, Exited: &ended}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Nested worktree Agent in repoA/.worktrees/wt1 MUST NOT be falsely blocked by --add-dir repoA/pkg.
+	nestedAgent := mkLiveAgent("agent-nested", "NestedAgent", nestedWT)
+	if err := checkInteractiveWriters(TaskMeta{WriteRoot: repoB, Autonomy: AutonomyShell, AddDirs: []string{repoAPkg}}); err != nil {
+		t.Fatalf("nested worktree Agent falsely blocked by sibling --add-dir %s: %v", repoAPkg, err)
+	}
+	if err := store.Write(nestedAgent.ID, "runtime.json", model.Runtime{PID: selfPID, ProcessStart: selfStart, Started: ended, Exited: &ended}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveWritersInRespectsAddDirsAndActiveChecks(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	wsRoot := t.TempDir()
+	if real, err := filepath.EvalSymlinks(wsRoot); err == nil {
+		wsRoot = real
+	}
+	initRepo := func(dir string) string {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitFixture(t, dir, "init", "-q")
+		gitFixture(t, dir, "config", "user.email", "test@example.invalid")
+		gitFixture(t, dir, "config", "user.name", "Test")
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitFixture(t, dir, "add", "a.txt")
+		gitFixture(t, dir, "commit", "-qm", "init")
+		return dir
+	}
+	mainRepo := initRepo(filepath.Join(wsRoot, "main-repo"))
+	otherRepo := initRepo(filepath.Join(wsRoot, "other-repo"))
+	mainSub := filepath.Join(mainRepo, "sub")
+	if err := os.MkdirAll(mainSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nestedWT := filepath.Join(mainRepo, ".worktrees", "nested")
+	gitFixture(t, mainRepo, "worktree", "add", "-q", "-b", "feat/nested", nestedWT)
+	mainLink := filepath.Join(wsRoot, "main-link")
+	if err := os.Symlink(mainRepo, mainLink); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	selfPID := os.Getpid()
+	selfStart := ProcessStart(selfPID)
+	deadPID := deadTestPID(t)
+	put := func(m TaskMeta) {
+		t.Helper()
+		writeTaskFixture(t, m, "p")
+	}
+
+	// 1. Live writer with --add-dir pointing to mainRepo (via symlink).
+	put(TaskMeta{
+		ID: "t-adddir-writer", Name: "AddDirWriter", Status: TaskRunning, Autonomy: AutonomyShell,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{mainLink},
+		PID: selfPID, ProcessStart: selfStart, Created: now,
+	})
+	// 2. Live writer with --add-dir pointing to mainRepo/sub (must hit mainRepo, must NOT hit nestedWT).
+	put(TaskMeta{
+		ID: "t-sub-adddir", Name: "SubAddDirWriter", Status: TaskRunning, Autonomy: AutonomyFull,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{mainSub},
+		PID: selfPID, ProcessStart: selfStart, Created: now,
+	})
+	// 3. Ancestor readonly task at wsRoot with AddDirs=[wsRoot] (must NOT block mainRepo).
+	put(TaskMeta{
+		ID: "t-ro-ancestor", Name: "AncestorReadonly", Status: TaskRunning, Autonomy: AutonomyReadonly,
+		Workdir: wsRoot, AddDirs: []string{wsRoot},
+		PID: selfPID, ProcessStart: selfStart, Created: now,
+	})
+	// 4. Ended task with active --check in mainRepo/sub (must hit mainRepo, must NOT hit nestedWT).
+	put(TaskMeta{
+		ID: "t-active-check", Name: "ActiveCheck", Status: TaskDone, Outcome: OutcomeReportedDone,
+		Workdir: mainSub, WriteRoot: mainRepo, Created: now, Finished: &now,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: now},
+	})
+	// 5. Ended task with active --check in otherRepo + AddDirs=[mainRepo] (must NOT hit mainRepo).
+	put(TaskMeta{
+		ID: "t-adddir-check", Name: "AddDirCheck", Status: TaskDone, Outcome: OutcomeReportedDone,
+		Workdir: otherRepo, WriteRoot: otherRepo, AddDirs: []string{mainRepo}, Created: now, Finished: &now,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: now},
+	})
+	// 6. Ended task with dead check runner, removed worktree, or awaiting confirmation (must NOT hit mainRepo).
+	put(TaskMeta{
+		ID: "t-dead-check", Name: "DeadCheck", Status: TaskDone, Outcome: OutcomeReportedDone,
+		Workdir: mainRepo, Created: now, Finished: &now,
+		RunnerPID: deadPID, RunnerStart: "dead",
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: now},
+	})
+	put(TaskMeta{
+		ID: "t-removed-wt-check", Name: "RemovedWTCheck", Status: TaskDone, Outcome: OutcomeReportedDone,
+		Workdir: mainRepo, Worktree: &TaskWorktree{Path: mainRepo, RemovedAt: &now}, Created: now, Finished: &now,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceTask},
+		Check:     &TaskCheck{Command: "make test", State: checkRunning, Started: now},
+	})
+	put(TaskMeta{
+		ID: "t-unconfirmed-check", Name: "UnconfirmedCheck", Engine: "claude", Autonomy: AutonomyWorkspace,
+		Status: TaskDone, Outcome: OutcomeReportedDone,
+		Workdir: mainRepo, Created: now, Finished: &now,
+		RunnerPID: selfPID, RunnerStart: selfStart,
+		CheckSpec: &TaskCheckSpec{Command: "make test", Source: CheckSourceRepo},
+	})
+
+	writers, err := LiveWritersIn(mainRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(list []string, want string) bool {
+		for _, s := range list {
+			if s == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"AddDirWriter", "SubAddDirWriter", "ActiveCheck"} {
+		if !has(writers, want) {
+			t.Errorf("LiveWritersIn(mainRepo) missing %q: %v", want, writers)
+		}
+	}
+	for _, unwanted := range []string{"AncestorReadonly", "AddDirCheck", "DeadCheck", "RemovedWTCheck", "UnconfirmedCheck"} {
+		if has(writers, unwanted) {
+			t.Errorf("LiveWritersIn(mainRepo) falsely included %q: %v", unwanted, writers)
+		}
+	}
+
+	nestedWriters, err := LiveWritersIn(nestedWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has(nestedWriters, "SubAddDirWriter") || has(nestedWriters, "ActiveCheck") {
+		t.Errorf("LiveWritersIn(nestedWT) falsely included main-repo/sub tasks: %v", nestedWriters)
+	}
+	if !has(nestedWriters, "AddDirWriter") {
+		t.Errorf("LiveWritersIn(nestedWT) should include AddDirWriter whose --add-dir covers mainRepo ancestor: %v", nestedWriters)
+	}
+}

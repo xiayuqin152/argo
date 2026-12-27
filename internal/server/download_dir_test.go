@@ -304,19 +304,20 @@ func TestDownloadDirAbortsWhenAFileChangesMidStream(t *testing.T) {
 		}
 		return io.ReadAll(resp.Body)
 	}
-	dirZipBeforeFile = func(name string) {
+	hook := func(name string) {
 		if filepath.Base(name) == "b.bin" {
 			os.Truncate(filepath.Join(dir, "b.bin"), 2)
 		}
 	}
-	defer func() { dirZipBeforeFile = nil }()
+	dirZipBeforeFile.Store(&hook)
+	defer dirZipBeforeFile.Store(nil)
 	if body, err := fetch(); err == nil {
 		if _, zerr := zip.NewReader(bytes.NewReader(body), int64(len(body))); zerr == nil {
 			t.Fatal("a shrunk file still produced a complete zip")
 		}
 		t.Fatal("the response ended cleanly")
 	}
-	dirZipBeforeFile = nil
+	dirZipBeforeFile.Store(nil)
 	body, err := fetch()
 	if err != nil {
 		t.Fatal(err)

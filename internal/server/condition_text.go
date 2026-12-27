@@ -207,11 +207,14 @@ func (c *conditionHub) syncText(items []terminalWake, streams map[string]*condit
 			delete(streams, id)
 		}
 	}
+	if c.pty == nil {
+		return
+	}
 	for id, offset := range want {
 		if streams[id] != nil {
 			continue
 		}
-		stream, _, err := c.s.PTY.AttachWith(id, ptyd.AttachOptions{Since: &offset})
+		stream, _, err := c.pty.AttachWith(id, ptyd.AttachOptions{Since: &offset})
 		if err != nil {
 			continue // the shared timer bounds reconnects and deadlines
 		}

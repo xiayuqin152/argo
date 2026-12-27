@@ -1,4 +1,4 @@
-.image-hover{position:fixed;z-index:2000;pointer-events:none;border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--popover);box-shadow:var(--shadow-floating);max-width:240px;max-height:190px}
+.image-hover{position:fixed;z-index:60;pointer-events:none;border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--popover);box-shadow:var(--shadow-floating);max-width:240px;max-height:190px}
 .image-hover img{display:block;max-width:228px;max-height:178px;object-fit:contain}
 .message-images{display:flex;gap:8px;flex-wrap:wrap;white-space:normal;margin-top:6px}
 .message-images:empty{display:none}

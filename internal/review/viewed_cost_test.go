@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -109,6 +110,78 @@ func keys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func TestReviewViewedLiteralAndReplacedPaths(t *testing.T) {
+	repo := newRepo(t, filepath.Join(isolate(t), "repo"))
+	ws := workspace.Workspace{Roots: []workspace.Root{{Path: repo}}}
+	s := Service{Notes: openNotesAt(t.TempDir())}
+	const path, quoted = "README.md", `"README.md"`
+	write(t, filepath.Join(repo, quoted), "quoted\n")
+	hashes := blobsOf(t.Context(), ws, repo, "", []string{path, quoted})
+	if hashes[quoted] != run(t, repo, "hash-object", "--", quoted) {
+		t.Error("quoted path used a different file's blob")
+	}
+	n, err := s.createNote(t.Context(), ws, repo, NewNote{
+		Path: path, StartLine: 1, EndLine: 1, Body: "?",
+	}, AuthorUser, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "mv", path, "moved")
+	write(t, filepath.Join(repo, path, "child"), "other\n")
+	run(t, repo, "add", "-A")
+	run(t, repo, "commit", "-qm", "replace file with directory")
+	got, err := s.listNotes(t.Context(), ws, repo, path, false)
+	if err != nil || len(got) != 1 || got[0].ID != n.ID || !got[0].Outdated {
+		t.Errorf("old path not outdated: %+v, %v", got, err)
+	}
+	if id, err := blobOf(t.Context(), ws, repo, "HEAD^", path); err != nil || id != hashes[path] {
+		t.Errorf("old blob = %q, %v", id, err)
+	}
+	if id, err := blobOf(t.Context(), ws, repo, "HEAD", path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("directory accepted as blob: %q, %v", id, err)
+	}
+}
+
+func TestViewedRepeatKeepsReviewPoint(t *testing.T) {
+	e := newRootEnv(t)
+	mark := func() os.FileInfo {
+		t.Helper()
+		if code := e.do(t, "POST", "/api/review/viewed", map[string]any{"ws": e.ws.ID, "repo": e.pack, "path": "README.md", "viewed": true}, nil); code != 200 {
+			t.Fatal(code)
+		}
+		info, err := os.Stat(filepath.Join(e.base, "state/loom/notes", RepoKey(e.pack)+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	before := mark()
+	write(t, filepath.Join(e.pack, "src/app.go"), "a change the user has not seen\n")
+	if !os.SameFile(before, mark()) {
+		t.Fatal("duplicate viewed request advanced the review point")
+	}
+	// Re-marking is also how the API tells the user to recover a pruned point.
+	run(t, e.pack, "prune", "--expire=now")
+	mark()
+	if code := e.do(t, "GET", "/api/review/files?"+q("ws", e.ws.ID, "repo", e.pack, "kind", KindSince), nil, nil); code != 200 {
+		t.Fatalf("re-marking did not recover the pruned point: %d", code)
+	}
+}
+
+func TestViewedSnapshotKeepsConcurrentMark(t *testing.T) {
+	s := Service{Notes: openNotesAt(t.TempDir())}
+	original := snapshotCommit
+	defer func() { snapshotCommit = original }()
+	snapshotCommit = func(_ context.Context, repo string, _ map[string]string) (string, error) {
+		return "older", s.Notes.SetViewed(repo, "a", "new")
+	}
+	err := s.markViewed(t.Context(), "/repo", "a", "old")
+	marks, readErr := s.Notes.Viewed("/repo")
+	if !errors.Is(err, errInvalid) || readErr != nil || marks["a"] != "new" {
+		t.Fatalf("older snapshot overwrote a concurrent mark: %v, %v, %v", marks, err, readErr)
+	}
 }
 
 // RV-06: listing threads rewrites the notes file only when a thread moved

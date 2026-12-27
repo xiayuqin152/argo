@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,7 +164,7 @@ func TestSessionSearchMarksArgoContinue(t *testing.T) {
 		{Engine: "codex", ID: "s1", Home: home, Matches: []sessions.SearchMatch{match(t0.Add(time.Second))}},
 		{Engine: "claude", ID: "s1", Home: t.TempDir(), Matches: []sessions.SearchMatch{match(t0.Add(time.Second))}},
 	}}
-	markAutoMatches(&result)
+	markAutoMatches(&result, new(canonicalHomes))
 	got := []string{result.Sessions[0].Matches[0].By, result.Sessions[0].Matches[1].By, result.Sessions[1].Matches[0].By, result.Sessions[2].Matches[0].By, result.Sessions[0].Matches[2].By}
 	if got[0] != "argo" || got[1] != "" || got[2] != "" || got[3] != "" || got[4] != "" || result.Sessions[3].Matches[0].By != "" {
 		t.Fatalf("by = %q", got)
@@ -184,7 +185,7 @@ func TestSessionSearchMarksArgoContinue(t *testing.T) {
 		}
 		other.Sessions = append(other.Sessions, sessions.SearchSession{Engine: "claude", ID: sid, Home: home, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: text}}})
 	}
-	markAutoMatches(&other)
+	markAutoMatches(&other, new(canonicalHomes))
 	if a, b := other.Sessions[0].Matches[0].By, other.Sessions[1].Matches[0].By; a != "argo" || b != "argo" {
 		t.Fatalf("records of other wordings: %q %q", a, b)
 	}
@@ -209,7 +210,7 @@ func TestSessionSearchCachesAutoInputsPerSession(t *testing.T) {
 	t0 := time.Date(2026, 11, 7, 2, 0, 0, 0, time.UTC)
 	search := func(text string, at time.Time) string {
 		r := sessions.SearchResult{Sessions: []sessions.SearchSession{{Engine: "claude", ID: "s1", Home: home, Matches: []sessions.SearchMatch{{Role: "user", At: at, Snippet: text}}}}}
-		markAutoMatches(&r)
+		markAutoMatches(&r, new(canonicalHomes))
 		return r.Sessions[0].Matches[0].By
 	}
 	if err := store.AppendAutoInput("r1", model.AutoInput{At: t0, Text: "一", Reason: model.AutoErrorResume}); err != nil {
@@ -384,9 +385,9 @@ func TestSessionSearchLiveRunIndexParityAndTieBreak(t *testing.T) {
 	if err := store.Create(boundManifest); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Write(boundManifest.ID, "binding.json", map[string]string{
-		"session_id": "cur-b",
-		"transcript": filepath.Join(realHome, "projects", "p", "cur-b.jsonl"),
+	if err := store.Write(boundManifest.ID, "binding.json", providers.Binding{
+		SessionID:  "cur-b",
+		Transcript: filepath.Join(realHome, "projects", "p", "cur-b.jsonl"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -444,6 +445,78 @@ func TestSessionSearchLiveRunIndexParityAndTieBreak(t *testing.T) {
 	}
 }
 
+// The binding may identify a different home from the one the launcher
+// recorded. The live filter, resume exclusion and queued inputs must agree.
+func TestLiveRunOwnsOnlyBoundHome(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	for _, engine := range []string{"claude", "codex"} {
+		t.Run(engine, func(t *testing.T) {
+			s, home := newVaultBodyCacheServer(t)
+			a, b := filepath.Join(home, "a"), filepath.Join(home, "b")
+			id := store.UUID()
+			session := func(home, id string) sessions.Session {
+				path := filepath.Join(home, "projects", "p", id+".jsonl")
+				if engine == "codex" {
+					path = filepath.Join(home, "sessions", "rollout-"+id+".jsonl")
+				}
+				write(t, path, "")
+				return sessions.Session{Engine: engine, ID: id, Home: home, Transcript: path}
+			}
+			copyA, copyB := session(a, id), session(b, id)
+			m := model.Manifest{ID: store.NewID(), NativeHome: a, RootSessionID: id, Profile: model.Profile{Engine: engine}}
+			if err := store.Create(m); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Write(m.ID, "binding.json", providers.Binding{SessionID: id, Transcript: copyB.Transcript}); err != nil {
+				t.Fatal(err)
+			}
+			live := liveRuns{{m: m, source: copyB.Transcript, terminal: "term"}}
+			index := live.index()
+			for _, record := range []sessions.Session{copyA, copyB} {
+				want := record.Home == b
+				if _, ok := index.owner(record); ok != want {
+					t.Errorf("search owner for %s = %v, want %v", record.Home, ok, want)
+				}
+				if _, ok := live.owner(record); ok != want {
+					t.Errorf("resume owner for %s = %v, want %v", record.Home, ok, want)
+				}
+				runs, err := runsOfSession(model.Manifest{Profile: m.Profile}, record.Home, id)
+				if err != nil || (len(runs) == 1) != want {
+					t.Errorf("queue owners for %s = %v, %v", record.Home, runs, err)
+				}
+			}
+			got := s.liveSearchCandidates(index, "", "", []sessions.Session{copyA, copyB}, map[string]liveOwner{})
+			if len(got) != 1 || got[0].Transcript != copyB.Transcript {
+				t.Errorf("running search mixed sources: %+v", got)
+			}
+
+			// A hook has already moved the binding, but the last loaded
+			// snapshot still shows A. Cold and indexed reads must agree.
+			alias := filepath.Join(home, "alias")
+			if err := os.Symlink(b, alias); err != nil {
+				t.Fatal(err)
+			}
+			bound := providers.Binding{SessionID: id, Transcript: alias + strings.TrimPrefix(copyB.Transcript, b)}
+			if err := store.Write(m.ID, "binding.json", bound); err != nil {
+				t.Fatal(err)
+			}
+			live[0].source = copyA.Transcript
+			index = live.index()
+			if _, ok := live.owner(copyA); ok {
+				t.Error("old snapshot still blocked resume of A")
+			}
+			for _, snap := range [][]sessions.Session{nil, {copyA, copyB}} {
+				got = s.liveSearchCandidates(index, "", "", snap, map[string]liveOwner{})
+				if len(got) != 1 || sessions.SessionSource(got[0]) != sessions.SessionSource(copyB) {
+					t.Errorf("stale snapshot mixed search sources (indexed=%d): %+v", len(snap), got)
+				}
+			}
+		})
+	}
+}
+
 func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
 	if isolate(t) {
 		return
@@ -458,7 +531,8 @@ func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
 	}
 	t0 := time.Date(2026, 11, 8, 3, 0, 0, 0, time.UTC)
 
-	// Run 1: binding moves session from s-root to s-cur, transcript lives under linkHome.
+	// Run 1 moved to s-cur in another home. Both IDs exist in both homes.
+	currentHome := t.TempDir()
 	if err := store.Create(model.Manifest{
 		ID:            "r-bound",
 		RootSessionID: "s-root",
@@ -467,9 +541,9 @@ func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Write("r-bound", "binding.json", map[string]string{
-		"session_id": "s-cur",
-		"transcript": filepath.Join(linkHome, "projects", "p", "s-cur.jsonl"),
+	if err := store.Write("r-bound", "binding.json", providers.Binding{
+		SessionID:  "s-cur",
+		Transcript: filepath.Join(currentHome, "projects", "p", "s-cur.jsonl"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -517,22 +591,29 @@ func TestSessionSearchMarkAutoMatchesSymlinkBindingAndEmptyHome(t *testing.T) {
 
 	res := sessions.SearchResult{Sessions: []sessions.SearchSession{
 		{Engine: "claude", ID: "s-root", Home: realHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
-		{Engine: "claude", ID: "s-cur", Home: realHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
+		{Engine: "claude", ID: "s-cur", Home: currentHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
 		{Engine: "claude", ID: "s-same", Home: linkHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "同会话续跑"}}},
 		{Engine: "other", ID: "s-empty", Home: "", Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "空目录"}}},
+		{Engine: "claude", ID: "s-root", Home: currentHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
+		{Engine: "claude", ID: "s-cur", Home: realHome, Matches: []sessions.SearchMatch{{Role: "user", At: t0.Add(time.Second), Snippet: "继续执行"}}},
 	}}
-	markAutoMatches(&res)
+	markAutoMatches(&res, new(canonicalHomes))
 	if res.Sessions[0].Matches[0].By != "argo" {
 		t.Fatalf("root session not marked via symlink home: %+v", res.Sessions[0].Matches[0])
 	}
 	if res.Sessions[1].Matches[0].By != "argo" {
-		t.Fatalf("bound current session not marked via symlink home: %+v", res.Sessions[1].Matches[0])
+		t.Fatalf("current session not marked in its bound home: %+v", res.Sessions[1].Matches[0])
 	}
 	if res.Sessions[2].Matches[0].By != "argo" {
 		t.Fatalf("same-id session not marked via symlink home: %+v", res.Sessions[2].Matches[0])
 	}
 	if res.Sessions[3].Matches[0].By != "" {
 		t.Fatalf("empty home must never match: %+v", res.Sessions[3].Matches[0])
+	}
+	for _, copy := range res.Sessions[4:] {
+		if copy.Matches[0].By != "" {
+			t.Errorf("marked an unrelated copy as automatic: %+v", copy)
+		}
 	}
 	if readsByRun["r-same"] != 1 {
 		t.Fatalf("r-same read %d times (duplicate run ID suspected)", readsByRun["r-same"])

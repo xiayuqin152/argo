@@ -33,7 +33,6 @@ type Options struct {
 	Capabilities func() []string
 	MediaSSE     []string
 	Timeout      time.Duration
-	EditorTTL    time.Duration
 }
 
 // Host is the public directory entry. It contains no upstream address or token.
@@ -43,11 +42,10 @@ type Host struct {
 	Kind         string   `json:"kind"`
 	State        string   `json:"state"`
 	Capabilities []string `json:"capabilities"`
-	EditorOrigin string   `json:"editorOrigin,omitempty"`
 }
 
 // Router is owned by one local serve. Close revokes native sessions and all
-// their streams, including hijacked WebSockets and editor listeners.
+// their streams, including hijacked WebSockets.
 type Router struct {
 	o        Options
 	mu       sync.Mutex
@@ -62,28 +60,27 @@ func New(o Options) *Router {
 	if o.Timeout <= 0 {
 		o.Timeout = 15 * time.Second
 	}
-	if o.EditorTTL <= 0 {
-		o.EditorTTL = 5 * time.Minute
-	}
 	o.MediaSSE = append([]string(nil), o.MediaSSE...)
 	return &Router{o: o, hosts: make(map[string]*route), sessions: make(map[*session]struct{})}
 }
-
-// Embedded is the path prefix of the embedded VS Code. The leaf guard marks it
-// so the workbench's requests carry the editor key in their path; the desktop
-// guard in front of the leaf must mark the same prefix, or every workbench
-// WebSocket upgrade is refused for a missing page key (F4, uxload1).
-const Embedded = "/vscode/"
 
 // IsPath identifies the reserved desktop API namespace, even on non-local
 // daemons where the entire namespace must be absent.
 func IsPath(path string) bool { return path == prefix || strings.HasPrefix(path, prefix+"/") }
 
+// IsRetiredPath keeps the old workbench and its API unavailable even when
+// an extra registrar or a remote daemon still serves them.
+func IsRetiredPath(p string) bool {
+	p = strings.TrimPrefix(p, "/api")
+	return p == "/vscode" || strings.HasPrefix(p, "/vscode/") ||
+		p == "/editor" || p == "/auth/editor-key" || p == "/dependencies/vscode/retry"
+}
+
 // Handler wraps the existing, guarded leaf API. Local hosts re-enter that
 // handler in-process, retaining its authentication and workspace checks.
 // sessions are the leaf guard's browser sessions.
 func (d *Router) Handler(sessions *auth.Sessions, leaf http.Handler) http.Handler {
-	return auth.New(d.o.Token, sessions).Embed(Embedded).AllowMediaSSE(d.o.MediaSSE...).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return auth.New(d.o.Token, sessions).AllowMediaSSE(d.o.MediaSSE...).Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == prefix && r.Method == http.MethodGet:
 			d.list(w, r)
@@ -135,17 +132,27 @@ func (d *Router) list(w http.ResponseWriter, _ *http.Request) {
 func (d *Router) Hosts() []Host {
 	d.mu.Lock()
 	list := make([]Host, 0, len(d.hosts)+1)
+	hasLocal := false
 	if d.localID == "" {
-		list = append(list, Host{ID: "self", Name: "本地", Kind: "local", State: "online", Capabilities: d.capabilities()})
+		list = append(list, Host{ID: "self", Name: "本地", Kind: "local", State: "online"})
+		hasLocal = true
 	}
 	for _, rt := range d.hosts {
 		h := rt.public()
 		if h.Kind == "local" {
-			h.Capabilities = d.capabilities()
+			hasLocal = true
 		}
 		list = append(list, h)
 	}
 	d.mu.Unlock()
+	if hasLocal {
+		caps := d.capabilities()
+		for i := range list {
+			if list[i].Kind == "local" {
+				list[i].Capabilities = append([]string{}, caps...)
+			}
+		}
+	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Kind != list[j].Kind {
 			return list[i].Kind == "local"
@@ -170,6 +177,10 @@ func (d *Router) dispatch(w http.ResponseWriter, r *http.Request, leaf http.Hand
 		failNotSent(w, 400, "", "host_missing", "缺少宿主标识")
 		return
 	}
+	if IsRetiredPath(rest) {
+		failNotSent(w, 404, id, "host_path_invalid", "没有这个接口")
+		return
+	}
 	// The suffix is a leaf /api/ path, never an arbitrary URL or a second
 	// desktop router. Reject before selecting either local or remote execution.
 	if rest == "/" || path.Clean(rest) != rest || strings.ContainsAny(rest, "\\\x00") || strings.HasPrefix(rest, "//") ||
@@ -188,23 +199,6 @@ func (d *Router) dispatch(w http.ResponseWriter, r *http.Request, leaf http.Hand
 		failNotSent(w, 503, id, "host_offline", "宿主已断线，请重新连接该宿主")
 		return
 	}
-	if rest == "/editor" {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		// A page renews a still-valid credential shortly before expiry so the
-		// cookie store never has a gap; the server keeps the replaced value
-		// valid until its own deadline.
-		force := r.URL.Query().Get("refresh") == "1"
-		info, err := d.editor(rt, force)
-		if err != nil {
-			fail(w, 503, id, "editor_unavailable", "无法创建编辑器来源，请通过原生连接重试")
-			return
-		}
-		writeJSON(w, 200, info)
-		return
-	}
 	request := r.Clone(r.Context())
 	request.URL.Path = "/api" + rest
 	request.URL.RawPath = ""
@@ -220,7 +214,7 @@ func (d *Router) dispatch(w http.ResponseWriter, r *http.Request, leaf http.Hand
 		leaf.ServeHTTP(&streamWriter{ResponseWriter: w, route: rt}, request.WithContext(ctx))
 		return
 	}
-	rt.proxy(w, request, false)
+	rt.proxy(w, request)
 }
 
 func endpoint(s string) (string, error) {

@@ -141,26 +141,29 @@ export function normalizeEphemeral(payload) {
 //   a restarted server is told again. A port whose terminal the user is
 //   looking at (`looking(terminal)`) counts as told.
 export function createPortNotices({ looking = () => false, now = Date.now } = {}) {
-  const states = new Map(); // ws -> { prev, seen } (keys of the last scan / told)
-  const lastAt = new Map(); // terminal -> time of its last notice
-  return function observe(ws, ports, eph = null) {
+  const states = new Map(); // host + ws -> { prev, seen } (keys of the last scan / told)
+  const lastAt = new Map(); // host + terminal -> time of its last notice
+  return function observe(ws, ports, eph = null, hostID = '') {
+    const scope = String(hostID || '').toLowerCase();
+    const wsKey = `${scope}\u0000${ws}`;
     const t = now();
     for (const [term, at] of lastAt) if (t - at >= NOTICE_GAP_MS) lastAt.delete(term);
-    let st = states.get(ws);
+    let st = states.get(wsKey);
     const first = !st;
-    if (first) states.set(ws, st = { prev: new Set(), seen: new Set() });
+    if (first) states.set(wsKey, st = { prev: new Set(), seen: new Set() });
     const present = new Set();
     const out = [];
     for (const p of ports) {
       const key = `${p.terminal}\u0000${p.port}`;
+      const termKey = `${scope}\u0000${p.terminal}`;
       present.add(key);
       if (first) { st.seen.add(key); continue; }
       if (st.seen.has(key) || !st.prev.has(key)) continue;
       if (eph && !p.worktree && p.port >= eph.low && p.port <= eph.high) continue;
       if (looking(p.terminal)) { st.seen.add(key); continue; }
-      if (lastAt.has(p.terminal)) continue;
+      if (lastAt.has(termKey)) continue;
       st.seen.add(key);
-      lastAt.set(p.terminal, t);
+      lastAt.set(termKey, t);
       out.push(p);
     }
     for (const key of st.seen) if (!present.has(key)) st.seen.delete(key);

@@ -19,7 +19,7 @@ const section = (source, start, end) => {
 const noop = () => {};
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const task = (id, extra = {}) => ({ id, name: id, cli: 'codex', state: 'running', created: new Date().toISOString(), ...extra });
-// The server caps a flat list before the sidebar filters Lead-owned rows.
+// The server caps a flat list before the sidebar groups by owner.
 const ledPage = () => ({ tasks: Array.from({ length: 200 }, (_, i) => task(`worker-${i}`, { run: 'lead', parentTaskId: 'parent', depth: 1 })), more: 7 });
 
 function sidebarFixture(data = ledPage(), open = true) {
@@ -41,9 +41,8 @@ function sidebarFixture(data = ledPage(), open = true) {
     + section(util, 'function listen(', '\nconst OPAQUE')
     + read('bgtasks.js').replace(/^import [^;]+;\n/gm, '').replace(/^export /gm, ''), context);
   const tree = dom.document.createElement('div'); dom.document.body.append(tree);
-  // Production sidebar no longer renders background tasks. The full renderer
-  // contract lives in check-team-tree-dom; this tree only checks browser events
-  // never recreate the removed section.
+  // Browser feed unit tests exercise catalog events. The real sidebar is
+  // mounted separately by check-team-tree-dom and e2e-session-start.
   const render = () => tree.replaceChildren();
   const refresh = vm.runInContext('refreshBgTasks', context);
   let initialized = false;
@@ -114,32 +113,16 @@ async function browserFixture(data) {
   };
 }
 
-test('count-only task data remains available without a sidebar group', async () => {
-  const f = sidebarFixture(); await f.refresh();
-  const g = B.taskGroups(ledPage().tasks, Date.now(), 7);
-  assert.equal(g.total, 7); assert.equal(g.hidden, 7); assert.deepEqual(g.groups, []);
-  f.render();
-  assertNoSidebarTasks(f);
-});
-
-test('empty, expired and collapsed task data never creates sidebar rows', async () => {
-  const f = sidebarFixture({ tasks: [], more: 0 }); await f.refresh(); f.render();
-  assertNoSidebarTasks(f);
-  await f.setData({ tasks: [task('old', { state: 'done', finished: '2020-01-01T00:00:00Z' })], more: 2 }); f.render();
-  assertNoSidebarTasks(f);
-  const collapsed = sidebarFixture(ledPage(), false); await collapsed.refresh(); collapsed.render();
-  assertNoSidebarTasks(collapsed);
-});
-
-test('named and nested Lead task data is preserved without rendering it in the sidebar', async () => {
-  const records = [task('named', { team: 'build' }), task('plain'), task('child', { run: 'lead', team: 'hidden', depth: 2 })];
-  const grouped = B.taskGroups(records, Date.now(), 0);
-  assert.deepEqual(grouped.groups.map(group => group.label), ['build', '未分组']);
-  const f = sidebarFixture({ tasks: records, more: 0 });
-  await f.refresh(); f.render();
-  assertNoSidebarTasks(f);
-  await f.setData({ tasks: [task('plain')], more: 0 }); f.render();
-  assertNoSidebarTasks(f);
+test('the poll retains session ownership and its omitted count across page changes', async () => {
+  const f = sidebarFixture();
+  await f.refresh();
+  const tasks = f.tasksFor('w1');
+  assert.equal(tasks.length, 200);
+  assert.equal(B.sidebarTasks(tasks, [{ run: 'lead' }]).get('lead').length, 200);
+  assert.equal(vm.runInContext("bgTasksMore('w1')", f.context), 7);
+  await f.setData({ tasks: [], more: 0 });
+  assert.equal(f.tasksFor('w1').length, 0);
+  assert.equal(vm.runInContext("bgTasksMore('w1')", f.context), 0);
 });
 
 test('task groups can disappear after worker completion or a new snapshot without stopping the browser feed', async t => {

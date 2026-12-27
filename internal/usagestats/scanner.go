@@ -2,11 +2,8 @@ package usagestats
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,29 +76,32 @@ type Service struct {
 	// scanObserve coordinates lifecycle boundaries in tests; nil in production.
 	scanObserve func(context.Context, scanPhase, *scanGeneration)
 
-	mu sync.RWMutex
+	profileMu sync.Mutex // serializes profile reloads before publishing under mu
+	mu        sync.RWMutex
 	// loc and tz are the current day-cutting zone; tzGen counts changes so a
 	// scan that ran in the previous zone is never published.
-	loc           *time.Location
-	tz            string
-	tzGen         int
-	files         map[string]*fileState
-	loaded        bool
-	scanning      bool
-	lastScan      time.Time
-	lastDuration  time.Duration
-	warnings      []string
-	coverage      Coverage
-	homeSet       map[string]Home // by path, from the last scan
-	dirty         bool
+	loc          *time.Location
+	tz           string
+	tzGen        int
+	files        map[string]*fileState
+	loaded       bool
+	scanning     bool
+	lastScan     time.Time
+	lastDuration time.Duration
+	warnings     []string
+	coverage     Coverage
+	homeSet      map[homeKey]Home // from the last scan
+	dirty        bool
+	// dataGen advances whenever a scan publishes a changed file snapshot,
+	// so Summary/UpstreamStatus can reuse their read-only aggregate.
+	dataGen       uint64
 	lastCacheSave time.Time
 
 	// Persistent deduplication tables reused across consecutive warm scans when
 	// cutoffDay and tzGen match and no previously owned transcript was reset/deleted.
-	cachedOwners      map[uint64]string
-	cachedErrorOwners map[uint64]string
-	ownersCutoff      uint32
-	ownersTZGen       int
+	cachedOwners map[uint64]string
+	ownersCutoff uint32
+	ownersTZGen  int
 
 	started    bool
 	closed     bool
@@ -143,6 +143,12 @@ type Service struct {
 	lastUpstreamGateKey string
 	upstreamGateMode    string
 	upstreamGateEvents  []UpstreamGateEvent
+
+	// Read-only derived aggregates keyed by the published snapshot generation
+	// and its external metadata fingerprints.
+	aggMu         sync.Mutex
+	summaryCache  map[string]cachedSummary
+	upstreamCache map[string]cachedUpstreamAggregate
 }
 
 // presentTTL keeps the scanner running across a missed poll: the usage page
@@ -209,6 +215,8 @@ type scanGeneration struct {
 	done  chan struct{}
 	err   error
 	tzGen int
+	// Model declarations saved while this scan was reading transcripts.
+	declared map[string][]string
 }
 
 type scanPhase string
@@ -555,7 +563,7 @@ func (s *Service) SetLocation(name string, loc *time.Location) {
 	s.loc, s.tz = loc, name
 	s.tzGen++
 	s.files, s.loaded, s.scanning, s.dirty = map[string]*fileState{}, false, true, false
-	s.cachedOwners, s.cachedErrorOwners = nil, nil
+	s.cachedOwners = nil
 	s.mu.Unlock()
 	s.Refresh()
 }
@@ -689,9 +697,9 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	s.scanning = true
 	prev, loaded := s.files, s.loaded
 	loc, tz, gen := s.loc, s.tz, s.tzGen
-	prevOwners, prevErrOwners := s.cachedOwners, s.cachedErrorOwners
+	prevOwners := s.cachedOwners
 	prevCutoff, prevTZGen := s.ownersCutoff, s.ownersTZGen
-	s.cachedOwners, s.cachedErrorOwners = nil, nil
+	s.cachedOwners = nil
 	s.mu.Unlock()
 	fromCache := loaded
 	if !loaded {
@@ -707,39 +715,25 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 
 	items := make([]scanItem, 0, len(prev))
 	var needClassify []int
-	counts := make(map[string]int)
-	var scanErr error
-	for _, home := range homes {
-		if err := ctx.Err(); err != nil {
-			scanErr = err
-			break
+	var incomplete []Home
+	trees := ListHomeTranscripts(ctx, homes)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	sources := make([]Source, 0, len(homes))
+	for _, tree := range trees {
+		home := tree.Home
+		sources = append(sources, Source{Home: home.Path, Engine: home.Engine, Label: home.Label, Files: len(tree.Files)})
+		if tree.Err != nil {
+			warnings = append(warnings, tree.Err.Error())
+			incomplete = append(incomplete, home)
 		}
-		entries, werr := listTranscriptEntries(ctx, home.Engine, home.Path)
-		if werr != nil {
-			scanErr = werr
-			break
-		}
-		for _, ent := range entries {
+		for _, ent := range tree.Files {
 			if err := ctx.Err(); err != nil {
-				scanErr = err
-				break
+				return false, err
 			}
-			path := ent.path
-			counts[homeKey(home)]++
-			info := ent.info
-			var err error
-			if info == nil {
-				info, err = os.Stat(path)
-				if err != nil {
-					warnings = append(warnings, filepath.Base(path)+"："+err.Error())
-					continue
-				}
-			}
-			if info.IsDir() {
-				continue
-			}
-			it := scanItem{home: home, path: path, info: info, prev: prev[path]}
-			if action, ok := classifyFast(it.prev, info, startLocal); ok {
+			it := scanItem{home: home, path: ent.Path, info: ent.Info, prev: prev[ent.Path]}
+			if action, ok := classifyFast(it.prev, ent.Info, startLocal); ok {
 				it.action = action
 			} else {
 				needClassify = append(needClassify, len(items))
@@ -747,8 +741,31 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 			items = append(items, it)
 		}
 	}
-	if scanErr != nil {
-		return false, scanErr
+
+	// A failed directory walk says nothing about deletion. Retain the
+	// last good contribution unless the file is gone or already covered
+	// by a readable alias. The next scan retries discovery normally.
+	var seen map[transcriptID]bool
+	if len(incomplete) > 0 {
+		seen = make(map[transcriptID]bool, len(items))
+		for _, it := range items {
+			seen[identifyTranscript(it.home.Engine, it.info)] = true
+		}
+	}
+	for _, home := range incomplete {
+		root := TranscriptRoot(home.Engine, home.Path)
+		for path, st := range prev {
+			id := transcriptID{st.Engine, st.Identity}
+			if st.Engine != home.Engine || seen[id] || !IsTranscript(root, path) {
+				continue
+			}
+			info, err := os.Stat(path)
+			if os.IsNotExist(err) || err == nil && (!info.Mode().IsRegular() || seen[identifyTranscript(home.Engine, info)]) {
+				continue
+			}
+			seen[id] = true
+			items = append(items, scanItem{home: home, path: path, prev: st, action: actionKeep})
+		}
 	}
 
 	workers := scanWorkerCount()
@@ -758,7 +775,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				items[idx].action = classifySlow(items[idx].path, items[idx].prev, items[idx].info)
+				items[idx].action = classifySlow(items[idx].path, items[idx].prev)
 			}
 		} else {
 			nWorkers := min(len(needClassify), workers)
@@ -777,7 +794,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 							return
 						}
 						idx := needClassify[pos]
-						items[idx].action = classifySlow(items[idx].path, items[idx].prev, items[idx].info)
+						items[idx].action = classifySlow(items[idx].path, items[idx].prev)
 					}
 				}()
 			}
@@ -788,64 +805,46 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// Dedupe ownership maps are materialized lazily only when a read item
-	// actually processes keyed/delta records, keyed errors, or a mid-read reset.
-	// Reuse the previous scan's maps in O(1) when cutoffDay and tzGen match and
-	// every previously owned transcript survived as keep/append.
-	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay, loc: loc}
-	if fromCache && prevCutoff == cutoffDay && prevTZGen == gen && (prevOwners != nil || prevErrOwners != nil) {
-		keptIDFiles, keptErrFiles := 0, 0
-		resetID, resetErr := false, false
-		for i := range items {
-			it := &items[i]
-			if it.prev == nil {
-				continue
-			}
-			kept := it.action == actionKeep || it.action == actionAppend
-			if len(it.prev.IDs) > 0 {
-				if kept {
-					keptIDFiles++
-				} else {
-					resetID = true
-				}
-			}
-			if len(it.prev.Errors) > 0 {
-				if kept {
-					keptErrFiles++
-				} else {
-					resetErr = true
-				}
-			}
-		}
-		prevIDFiles, prevErrFiles := 0, 0
-		for _, pst := range prev {
-			if pst == nil {
-				continue
-			}
-			if len(pst.IDs) > 0 {
-				prevIDFiles++
-			}
-			if len(pst.Errors) > 0 {
-				prevErrFiles++
-			}
-		}
-		if !resetID && keptIDFiles == prevIDFiles && prevOwners != nil {
-			dedupe.owners = prevOwners
-		}
-		if !resetErr && keptErrFiles == prevErrFiles && prevErrOwners != nil {
-			dedupe.errorOwners = prevErrOwners
-		}
-	}
-
+	// The published snapshot already excludes expired records. Within the
+	// same day there is no need to walk every message ID just to prune it.
+	sameDay := loaded && prevCutoff == cutoffDay && prevTZGen == gen
+	dedupe := scanDedupe{items: items, cutoffDay: cutoffDay, sameDay: sameDay}
+	kept := 0
 	var ioIndices []int
-	for i := range items {
-		if itemNeedsRead(items[i]) {
+	for i, it := range items {
+		if it.prev != nil && (it.action == actionKeep || it.action == actionAppend || len(it.prev.IDs) == 0) {
+			kept++
+		}
+		if itemNeedsRead(it) {
 			ioIndices = append(ioIndices, i)
 		}
 	}
+	if sameDay && kept == len(prev) {
+		dedupe.owners = prevOwners
+	}
 
 	next := make(map[string]*fileState, len(items))
-	changedAny := !fromCache
+	changedAny := !fromCache || len(items) != len(prev)
+	snapshotChanged := changedAny
+	// Reusing the ownership map means no owner was removed or reset by
+	// classification. A replacement discovered during a read can still change it.
+	checkForks := dedupe.owners == nil
+	merge := func(it scanItem, res scanReadResult) {
+		// A native ID can refer to a call older than the saved cursor.
+		if it.action == actionAppend && !res.reset && !res.interrupted && dedupe.replayed(it, res) {
+			it.action = actionReset
+			res = readItem(ctx, it)
+			res.reset = true
+		}
+		st, changed, err := mergeItem(it, res, &dedupe, cutoffDay, todayDay, loc)
+		if err != nil {
+			warnings = append(warnings, filepath.Base(it.path)+"："+err.Error())
+		}
+		next[it.path] = st
+		changedAny = changedAny || changed
+		snapshotChanged = snapshotChanged || changed || st != it.prev
+		checkForks = checkForks || res.reset
+	}
 	if len(ioIndices) <= 1 || workers <= 1 {
 		for i := range items {
 			if err := ctx.Err(); err != nil {
@@ -853,14 +852,9 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 			}
 			var res scanReadResult
 			if itemNeedsRead(items[i]) {
-				res = readItem(items[i])
+				res = readItem(ctx, items[i])
 			}
-			st, changed, err := mergeItem(items[i], res, &dedupe, cutoffDay, todayDay, loc)
-			if err != nil {
-				warnings = append(warnings, filepath.Base(items[i].path)+"："+err.Error())
-			}
-			next[items[i].path] = st
-			changedAny = changedAny || changed
+			merge(items[i], res)
 		}
 	} else {
 		nWorkers := min(len(ioIndices), workers)
@@ -899,7 +893,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 						done <- readDone{idx: idx, skipped: true}
 						continue
 					}
-					done <- readDone{idx: idx, res: readItem(items[idx])}
+					done <- readDone{idx: idx, res: readItem(ctx, items[idx])}
 				}
 			}()
 		}
@@ -923,12 +917,7 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 					delete(ready, nextPos)
 					<-sem
 				}
-				st, changed, err := mergeItem(it, res, &dedupe, cutoffDay, todayDay, loc)
-				if err != nil {
-					warnings = append(warnings, filepath.Base(it.path)+"："+err.Error())
-				}
-				next[it.path] = st
-				changedAny = changedAny || changed
+				merge(it, res)
 				nextPos++
 			}
 		}
@@ -948,14 +937,43 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 		}
 		mergeReady()
 	}
-	if len(next) != len(prev) {
-		changedAny = true
+	// An unchanged fork may now be the only copy of a message. Re-read
+	// just the affected transcripts, in normal merge order, so their split
+	// lines, buckets and warnings follow the same rules as a cold scan.
+	retryForks := false
+	if checkForks && len(prev) > 0 {
+		for _, it := range items {
+			st := next[it.path]
+			if !slices.ContainsFunc(st.Duplicates, func(id fileID) bool {
+				owner := dedupe.getOwners()[id.Hash]
+				// An append may have reclaimed the key with just a later line.
+				return owner == "" || owner == it.path
+			}) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if it.info == nil {
+				retryForks = true
+				continue
+			}
+			it.action = actionReset
+			res := readItem(ctx, it)
+			if res.interrupted {
+				// Preserve the fork's own calls until it can be replayed.
+				warnings = append(warnings, filepath.Base(it.path)+"："+res.readErr.Error())
+				retryForks = true
+				continue
+			}
+			it.prev = st
+			merge(it, res)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
-	sources := make([]Source, 0, len(homes))
-	for _, home := range homes {
-		sources = append(sources, Source{Home: home.Path, Engine: home.Engine, Label: home.Label, Files: counts[homeKey(home)]})
-	}
 	coverage := Coverage{Sources: sources, Uncovered: uncovered}
 	if len(uncovered) > 0 {
 		coverage.Note = "以下包装 CLI 未声明 native_home；它们写入其他目录的 transcript 不计入本统计。"
@@ -968,15 +986,23 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 	}
 	s.files, s.loaded, s.scanning = next, true, false
 	s.coverage, s.warnings = coverage, dedupeStrings(warnings)
-	s.homeSet = make(map[string]Home, len(homes))
+	s.homeSet = make(map[homeKey]Home, len(homes))
 	for _, h := range homes {
-		s.homeSet[h.Path] = h
+		if declared := s.scanRun.declared; declared != nil {
+			h = withDeclaredModels(h, declared)
+		}
+		s.homeSet[h.key()] = h
 	}
 	s.lastScan = s.now()
 	s.lastDuration = time.Since(begin)
 	s.dirty = s.dirty || changedAny
+	if snapshotChanged || !loaded {
+		s.dataGen++
+	}
 	s.cachedOwners = dedupe.owners
-	s.cachedErrorOwners = dedupe.errorOwners
+	if retryForks {
+		s.cachedOwners = nil
+	}
 	s.ownersCutoff = cutoffDay
 	s.ownersTZGen = gen
 	s.mu.Unlock()
@@ -986,22 +1012,50 @@ func (s *Service) scanOnce(ctx context.Context) (bool, error) {
 }
 
 func scanWorkerCount() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 1 {
-		return 1
-	}
-	if n > 8 {
-		return 8
-	}
-	return n
+	return min(runtime.GOMAXPROCS(0), 8)
 }
 
 type scanDedupe struct {
-	items       []scanItem
-	cutoffDay   uint32
-	loc         *time.Location
-	owners      map[uint64]string
-	errorOwners map[uint64]string
+	items     []scanItem
+	cutoffDay uint32
+	sameDay   bool
+	owners    map[uint64]string
+}
+
+func (d *scanDedupe) replayed(it scanItem, res scanReadResult) bool {
+	if len(it.prev.IDs)+len(it.prev.Duplicates) == 0 {
+		return false
+	}
+	var copies map[uint64]bool
+	seen := func(hash uint64) bool {
+		owner := d.getOwners()[hash]
+		if owner == it.path {
+			return true
+		}
+		if owner == "" || it.home.Engine != "codex" || len(it.prev.Duplicates) == 0 {
+			return false
+		}
+		// Build once for a batch of copied responses, not once per ID.
+		if copies == nil {
+			copies = make(map[uint64]bool, len(it.prev.Duplicates))
+			for _, id := range it.prev.Duplicates {
+				copies[id.Hash] = true
+			}
+		}
+		return copies[hash]
+	}
+	return slices.ContainsFunc(res.unpaired, seen) || slices.ContainsFunc(res.records, func(r providers.NativeUsage) bool {
+		return r.ClaimsKey() && seen(r.KeyHash())
+	})
+}
+
+// release drops a transcript's ownership before rebuilding it during a scan.
+func (d *scanDedupe) release(path string, st *fileState) {
+	for _, id := range st.IDs {
+		if owners := d.getOwners(); owners[id.Hash] == path {
+			delete(owners, id.Hash)
+		}
+	}
 }
 
 func (d *scanDedupe) getOwners() map[uint64]string {
@@ -1011,19 +1065,15 @@ func (d *scanDedupe) getOwners() map[uint64]string {
 	capHint := 0
 	for i := range d.items {
 		it := &d.items[i]
-		if it.prev == nil || (it.action != actionKeep && it.action != actionAppend) {
+		if it.prev == nil || it.action == actionExpired {
 			continue
 		}
-		for _, id := range it.prev.IDs {
-			if id.Day >= d.cutoffDay {
-				capHint++
-			}
-		}
+		capHint += len(it.prev.IDs)
 	}
 	owners := make(map[uint64]string, capHint)
 	for i := range d.items {
 		it := &d.items[i]
-		if it.prev == nil || (it.action != actionKeep && it.action != actionAppend) {
+		if it.prev == nil || it.action == actionExpired {
 			continue
 		}
 		for _, id := range it.prev.IDs {
@@ -1039,44 +1089,10 @@ func (d *scanDedupe) getOwners() map[uint64]string {
 	return owners
 }
 
-func (d *scanDedupe) getErrorOwners() map[uint64]string {
-	if d.errorOwners != nil {
-		return d.errorOwners
-	}
-	capHint := 0
-	for i := range d.items {
-		it := &d.items[i]
-		if it.prev == nil || (it.action != actionKeep && it.action != actionAppend) {
-			continue
-		}
-		for _, e := range it.prev.Errors {
-			if e.Key != "" && dayNumber(e.At, d.loc) >= d.cutoffDay {
-				capHint++
-			}
-		}
-	}
-	errorOwners := make(map[uint64]string, capHint)
-	for i := range d.items {
-		it := &d.items[i]
-		if it.prev == nil || (it.action != actionKeep && it.action != actionAppend) {
-			continue
-		}
-		for _, e := range it.prev.Errors {
-			if e.Key == "" || dayNumber(e.At, d.loc) < d.cutoffDay {
-				continue
-			}
-			h := messageHash(e.Key)
-			if _, ok := errorOwners[h]; !ok {
-				errorOwners[h] = it.path
-			}
-		}
-	}
-	d.errorOwners = errorOwners
-	return errorOwners
-}
-
 type scanReadResult struct {
+	info           os.FileInfo
 	records        []providers.NativeUsage
+	unpaired       []uint64
 	upstreamErrors []providers.NativeUpstreamError
 	offset         int64
 	model          string
@@ -1087,10 +1103,12 @@ type scanReadResult struct {
 	hasHead        bool
 	reset          bool
 	readErr        error
+	interrupted    bool
 }
 
 func expiredKeepsHead(prev *fileState, info os.FileInfo) bool {
 	return prev != nil &&
+		prev.Identity == identityOf(info) &&
 		prev.Size == info.Size() &&
 		prev.Offset == info.Size() &&
 		prev.MTime.Equal(info.ModTime()) &&
@@ -1104,13 +1122,14 @@ func canReuseExpired(it scanItem) bool {
 	}
 	return p.Path == it.path &&
 		p.Engine == it.home.Engine &&
-		p.Home == it.home.Path &&
+		(p.Home == "" || p.Home == it.home.Path) &&
 		p.Label == it.home.Label &&
 		(it.info.Size() > 0 || p.Head == "") &&
 		p.Model == "" &&
 		p.CWD == "" &&
 		len(p.Buckets) == 0 &&
 		len(p.IDs) == 0 &&
+		len(p.Duplicates) == 0 &&
 		len(p.Errors) == 0 &&
 		p.Codex == nil &&
 		p.Claude == nil
@@ -1127,10 +1146,10 @@ func itemNeedsRead(it scanItem) bool {
 	}
 }
 
-func readItem(it scanItem) scanReadResult {
+func readItem(ctx context.Context, it scanItem) scanReadResult {
 	if it.action == actionExpired {
-		head, _ := prefixHash(it.path, min64(it.info.Size(), headBytes))
-		return scanReadResult{head: head, hasHead: true}
+		head, err := prefixHash(it.path, checkpointOffset(it.home.Engine, it.info.Size()))
+		return scanReadResult{head: head, hasHead: true, readErr: err}
 	}
 	var offset int64
 	var model, cwd, prevHead string
@@ -1153,30 +1172,59 @@ func readItem(it scanItem) scanReadResult {
 	if claude != nil {
 		scanner.ResumeClaudeMessage(*claude)
 	}
-	records, readErr := scanner.Read()
-	if errors.Is(readErr, providers.ErrNativeUsageReset) {
+	records, readErr := scanner.ReadContext(ctx)
+	// A scanner restored from the index has no open-file identity yet.
+	// Do not use its old offset if the name changed after discovery.
+	opened := scanner.FileInfo()
+	if errors.Is(readErr, providers.ErrNativeUsageReset) || it.action == actionAppend && opened != nil && !os.SameFile(it.info, opened) {
 		reset = true
 		scanner = providers.NewUsageScanner(it.home.Engine, it.path, 0, "", "")
-		records, readErr = scanner.Read()
+		records, readErr = scanner.ReadContext(ctx)
 	}
 	var res scanReadResult
+	res.info = scanner.FileInfo()
 	res.records = records
+	res.unpaired = scanner.UnpairedCodexIDs()
 	res.upstreamErrors = scanner.UpstreamErrors()
 	res.offset = scanner.Offset()
 	res.model = scanner.Model()
 	res.cwd = scanner.CWD()
-	if total, ok := scanner.CodexTotal(); ok {
-		t := total
-		res.codex = &t
+	if it.home.Engine == "codex" {
+		// Preserve a scanned zero balance too. An append after just the
+		// header has a known prefix, unlike a tail read at an arbitrary offset.
+		total, ok := scanner.CodexTotal()
+		// Match mergeItem's fallback now. A later append changes the mtime
+		// and must not move a signed adjustment to a different day.
+		if ok && res.info != nil {
+			if total.At.IsZero() {
+				total.At = res.info.ModTime()
+			}
+			if c := total.Charged; c != nil && c.At.IsZero() {
+				charge := *c
+				charge.At = res.info.ModTime()
+				total.Charged = &charge
+			}
+		}
+		res.codex = &total
 	}
 	if m, ok := scanner.ClaudeMessage(); ok {
-		cm := m
-		res.claude = &cm
+		if m.At.IsZero() && res.info != nil {
+			m.At = res.info.ModTime()
+		}
+		res.claude = &m
 	}
 	res.reset = reset
 	res.readErr = readErr
-	if !(it.action == actionAppend && !reset && prevHead != "" && prevOffset >= headBytes) {
-		res.head, _ = prefixHash(it.path, min64(res.offset, headBytes))
+	res.interrupted = !scanner.Complete()
+	if res.interrupted {
+		return res
+	}
+	if hash := scanner.Checkpoint(); hash != "" {
+		res.head, res.hasHead = hash, true
+	} else if !(it.action == actionAppend && !reset && prevHead != "" && prevOffset >= headBytes) {
+		var err error
+		res.head, err = prefixHash(it.path, checkpointOffset(it.home.Engine, res.offset))
+		res.readErr = errors.Join(readErr, err)
 		res.hasHead = true
 	}
 	return res
@@ -1184,97 +1232,116 @@ func readItem(it scanItem) scanReadResult {
 
 func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, todayDay uint32, loc *time.Location) (*fileState, bool, error) {
 	info := it.info
+	if res.info != nil {
+		info = res.info
+	}
+	if res.interrupted && it.prev != nil {
+		// No finished replacement yet. Keep both the old cursor and its
+		// ownership so an earlier-sorting fork cannot double-count it.
+		it.action = actionKeep
+	} else if res.reset || it.action == actionReset {
+		it.action = actionReset
+		if it.prev != nil {
+			dedupe.release(it.path, it.prev)
+		}
+	}
 	if it.action == actionExpired {
 		if canReuseExpired(it) {
+			if it.prev.Home == "" {
+				it.prev.Home = it.home.Path
+			}
 			return it.prev, false, nil
 		}
 		st := &fileState{
 			Path: it.path, Engine: it.home.Engine, Home: it.home.Path, Label: it.home.Label,
-			Offset: info.Size(), Size: info.Size(), MTime: info.ModTime(),
+			Identity: identityOf(info), Offset: info.Size(), Size: info.Size(), MTime: info.ModTime(),
 		}
 		if res.hasHead {
 			st.Head = res.head
 		} else if expiredKeepsHead(it.prev, info) && info.Size() > 0 {
 			st.Head = it.prev.Head
 		}
-		changed := it.prev == nil || it.prev.Offset != info.Size() || len(it.prev.Buckets) > 0 || len(it.prev.IDs) > 0 || len(it.prev.Errors) > 0
-		return st, changed, nil
+		return st, true, res.readErr
 	}
-	if it.action == actionKeep {
-		p := it.prev
-		buckets, bChanged := pruneBuckets(p.Buckets, cutoffDay)
-		ids, iChanged := pruneIDs(p.IDs, cutoffDay)
-		errs, eChanged := pruneUpstreamErrors(p.Errors, cutoffDay, loc)
-		changed := bChanged || iChanged || eChanged || !p.MTime.Equal(info.ModTime()) || p.Size != info.Size()
-		if !changed && p.Path == it.path && p.Engine == it.home.Engine && p.Home == it.home.Path && p.Label == it.home.Label {
-			return p, false, nil
+	// Model changes and skipped records also advance the durable cursor.
+	changed := it.action != actionKeep
+	p := it.prev
+	sameHome := p != nil && (p.Home == "" || p.Home == it.home.Path)
+	sameFile := it.action == actionKeep && p != nil && p.Path == it.path && p.Engine == it.home.Engine && sameHome && p.Label == it.home.Label
+	if sameFile && dedupe.sameDay {
+		if p.Home == "" {
+			p.Home = it.home.Path
 		}
-		st := &fileState{}
-		*st = *p
-		st.Path, st.Engine, st.Home, st.Label = it.path, it.home.Engine, it.home.Path, it.home.Label
-		st.Buckets, st.IDs, st.Errors = buckets, ids, errs
-		st.Size, st.MTime = info.Size(), info.ModTime()
-		return st, changed, nil
+		return p, false, res.readErr
 	}
-
 	st := &fileState{Path: it.path, Engine: it.home.Engine, Home: it.home.Path, Label: it.home.Label}
-	changed := it.action == actionReset
-	idsPruned := false
-	errorsPruned := false
-	if it.action == actionAppend && it.prev != nil {
-		*st = *it.prev
+	if it.action == actionKeep || it.action == actionAppend {
+		*st = *p
+		if st.CTime == 0 && info != nil {
+			st.CTime = providers.StampTranscript(info).CTime
+		}
 		st.Path, st.Engine, st.Home, st.Label = it.path, it.home.Engine, it.home.Path, it.home.Label
-		var c bool
-		if st.Buckets, c = pruneBuckets(st.Buckets, cutoffDay); c {
-			changed = true
+		if !dedupe.sameDay {
+			var b, i, d, e bool
+			st.Buckets, b = pruneBuckets(st.Buckets, cutoffDay)
+			st.IDs, i = pruneIDs(st.IDs, cutoffDay)
+			st.Duplicates, d = pruneIDs(st.Duplicates, cutoffDay)
+			st.Errors, e = pruneUpstreamErrors(st.Errors, cutoffDay, loc)
+			changed = changed || b || i || d || e
 		}
-		if st.IDs, idsPruned = pruneIDs(st.IDs, cutoffDay); idsPruned {
-			changed = true
-		}
-		if st.Errors, errorsPruned = pruneUpstreamErrors(st.Errors, cutoffDay, loc); errorsPruned {
-			changed = true
-		}
-	}
-	if res.reset {
-		// A file replaced between stat and read: drop this file's old
-		// ownership and rebuild its contribution from the beginning.
-		if len(st.IDs) > 0 {
-			owners := dedupe.getOwners()
-			for _, id := range st.IDs {
-				if owners[id.Hash] == it.path {
-					delete(owners, id.Hash)
+		if it.action == actionKeep {
+			if !changed && sameFile {
+				if p.Home == "" {
+					p.Home = it.home.Path
 				}
+				return p, false, res.readErr
 			}
+			return st, changed || p.Label != st.Label, res.readErr
 		}
-		if len(st.Errors) > 0 {
-			errorOwners := dedupe.getErrorOwners()
-			for _, e := range st.Errors {
-				if e.Key == "" {
-					continue
-				}
-				h := messageHash(e.Key)
-				if errorOwners[h] == it.path {
-					delete(errorOwners, h)
-				}
-			}
-		}
-		st.Offset, st.Model, st.CWD, st.Head = 0, "", "", ""
-		st.Buckets, st.IDs, st.Errors, st.Codex, st.Claude = nil, nil, nil, nil, nil
-		changed = true
-	}
-	if len(res.records) > 0 || len(res.upstreamErrors) > 0 {
-		changed = true
+		// Appends must not write through the previous published snapshot.
+		st.IDs = slices.Clip(st.IDs)
+		st.Duplicates = slices.Clip(st.Duplicates)
+		st.Errors = slices.Clip(st.Errors)
 	}
 	st.Offset, st.Model, st.CWD = res.offset, res.model, res.cwd
 	st.Codex, st.Claude = res.codex, res.claude
-	st.Size, st.MTime = info.Size(), info.ModTime()
+	st.Identity, st.Size, st.MTime = identityOf(info), info.Size(), info.ModTime()
+	st.CTime = providers.StampTranscript(info).CTime
+	if res.interrupted {
+		// Only a completed read may skip an unchanged partial tail.
+		st.Size = res.offset
+	}
 	if res.hasHead {
 		st.Head = res.head
 	}
 
+	// Messages and keyed errors have the same lifetime and owner transfer
+	// rules. Only allocate a local copy set for files that share records.
+	var copies map[fileID]bool
+	claim := func(id fileID) bool {
+		owners := dedupe.getOwners()
+		owner := owners[id.Hash]
+		if owner == "" {
+			owners[id.Hash] = it.path
+			st.IDs = append(st.IDs, id)
+			return true
+		}
+		if owner != it.path {
+			if copies == nil {
+				copies = make(map[fileID]bool, len(st.Duplicates))
+				for _, prev := range st.Duplicates {
+					copies[prev] = true
+				}
+			}
+			if !copies[id] {
+				copies[id] = true
+				st.Duplicates = append(st.Duplicates, id)
+			}
+		}
+		return false
+	}
 	if len(res.records) > 0 {
 		buckets := bucketMap(st.Buckets)
-		idsCloned := it.action == actionReset || res.reset || idsPruned
 		for _, r := range res.records {
 			at := r.At
 			if at.IsZero() {
@@ -1284,64 +1351,34 @@ func mergeItem(it scanItem, res scanReadResult, dedupe *scanDedupe, cutoffDay, t
 			if day < cutoffDay || day > todayDay {
 				continue
 			}
-			if r.Delta {
-				// A later line of a message: only the transcript that counted
-				// the message adds the increase, to the message's bucket and
-				// without a new request.
-				owners := dedupe.getOwners()
-				if owners[messageHash(r.Key)] == it.path {
-					addIncrease(buckets, day, r.Model, r.CWD, r)
-				}
-				continue
-			}
-			if r.Key != "" {
-				owners := dedupe.getOwners()
-				h := messageHash(r.Key)
-				if _, ok := owners[h]; ok {
-					// One native message is counted once, even when a fork or
-					// resume copied it into another transcript.
+			if r.ClaimsKey() {
+				if !claim(fileID{Day: day, Hash: r.KeyHash()}) {
+					// A late response ID can reveal a previously anonymous copy.
+					if p := r.Previous; p != nil {
+						deductCall(buckets, aggregateKey{day: day, model: r.Model, cwd: r.CWD}, p.Input, p.Output, p.CacheRead, p.CacheWrite)
+					}
 					continue
 				}
-				owners[h] = it.path
-				if !idsCloned {
-					// st.IDs may share its backing array with the published previous
-					// state; copy once before appending so a reader never sees a write.
-					st.IDs = slices.Clone(st.IDs)
-					idsCloned = true
-				}
-				st.IDs = append(st.IDs, fileID{Day: day, Hash: h})
+			} else if hash := r.KeyHash(); hash != 0 && dedupe.getOwners()[hash] != it.path {
+				continue
 			}
-			addBucket(buckets, day, r.Model, r.CWD, r)
+			addBucket(buckets, day, r)
 		}
 		st.Buckets = bucketSlice(buckets)
 	}
-	if len(res.upstreamErrors) > 0 {
-		errorsCloned := it.action == actionReset || res.reset || errorsPruned
-		for _, e := range res.upstreamErrors {
-			at := e.At
-			if at.IsZero() {
-				at = info.ModTime()
-			}
-			day := dayNumber(at, loc)
-			if day < cutoffDay || day > todayDay {
-				continue
-			}
-			if e.Key != "" {
-				errorOwners := dedupe.getErrorOwners()
-				h := messageHash(e.Key)
-				if _, ok := errorOwners[h]; ok {
-					continue
-				}
-				errorOwners[h] = it.path
-			}
-			if !errorsCloned {
-				// Like IDs, the cached errors may share their backing array with the
-				// published state; copy once before appending.
-				st.Errors = slices.Clone(st.Errors)
-				errorsCloned = true
-			}
-			st.Errors = append(st.Errors, UpstreamError{At: at, Kind: e.Kind, Model: e.Model, Key: e.Key})
+	for _, e := range res.upstreamErrors {
+		at := e.At
+		if at.IsZero() {
+			at = info.ModTime()
 		}
+		day := dayNumber(at, loc)
+		if day < cutoffDay || day > todayDay {
+			continue
+		}
+		if e.Key != "" && !claim(fileID{Day: day, Hash: e.KeyHash()}) {
+			continue
+		}
+		st.Errors = append(st.Errors, UpstreamError{At: at, Kind: e.Kind, Model: e.Model})
 	}
 	return st, changed, res.readErr
 }
@@ -1353,40 +1390,32 @@ func classifyFast(prev *fileState, info os.FileInfo, startLocal time.Time) (file
 		// transcripts on every start.
 		return actionExpired, true
 	}
-	if prev == nil {
+	if prev == nil || prev.Identity != identityOf(info) || info.Size() < prev.Offset {
 		return actionReset, true
 	}
-	switch {
-	case info.Size() < prev.Offset:
-		return actionReset, true
-	case info.Size() == prev.Offset:
-		if info.ModTime().Equal(prev.MTime) {
-			return actionKeep, true
-		}
-		if prev.Head == "" {
-			return actionReset, true
-		}
-		return 0, false
-	case prev.Offset < headBytes:
-		// Small transcripts are cheap to reread; this also catches a
-		// replacement that kept its length.
-		return actionReset, true
-	default:
-		if prev.Head == "" {
-			return actionAppend, true
-		}
-		return 0, false
+	if info.Size() == prev.Size && info.ModTime().Equal(prev.MTime) &&
+		(prev.CTime == 0 || prev.CTime == providers.StampTranscript(info).CTime) {
+		return actionKeep, true
 	}
+	// A same-size rewrite can change the last record without changing
+	// the prefix. Only a growing file can safely resume at its cursor.
+	if info.Size() <= prev.Size || info.Size() == prev.Offset || prev.Head == "" {
+		return actionReset, true
+	}
+	return 0, false
 }
 
-func classifySlow(path string, prev *fileState, info os.FileInfo) fileAction {
-	if info.Size() == prev.Offset {
-		if prefixMatches(path, prev) {
-			return actionKeep
-		}
-		return actionReset
+func checkpointOffset(engine string, offset int64) int64 {
+	if engine == "codex" {
+		return offset
 	}
-	if head, err := prefixHash(path, headBytes); err == nil && prev.Head != "" && head != prev.Head {
+	return min(offset, headBytes)
+}
+
+func classifySlow(path string, prev *fileState) fileAction {
+	// For short transcripts the digest covers only the consumed bytes.
+	// Replaying a genuine append could change who owns a forked message.
+	if head, err := prefixHash(path, checkpointOffset(prev.Engine, prev.Offset)); err != nil || head != prev.Head {
 		return actionReset
 	}
 	return actionAppend
@@ -1396,7 +1425,7 @@ func classify(path string, prev *fileState, info os.FileInfo, startLocal time.Ti
 	if action, ok := classifyFast(prev, info, startLocal); ok {
 		return action
 	}
-	return classifySlow(path, prev, info)
+	return classifySlow(path, prev)
 }
 
 type aggregateKey struct {
@@ -1423,27 +1452,21 @@ func bucketMap(list []aggregate) map[aggregateKey]aggregateValue {
 	return m
 }
 
-func addBucket(m map[aggregateKey]aggregateValue, day uint32, model, cwd string, r providers.NativeUsage) {
-	key := aggregateKey{day: day, model: model, cwd: cwd}
+func addBucket(m map[aggregateKey]aggregateValue, day uint32, r providers.NativeUsage) {
+	key := aggregateKey{day: day, model: r.Model, cwd: r.CWD}
 	v := m[key]
-	v.input += r.Input
-	v.output += r.Output
-	v.cacheRead += r.CacheRead
-	v.cacheWrite += r.CacheWrite
-	v.requests++
+	v.addUsage(r)
 	m[key] = v
 }
 
-// addIncrease adds a split message's later counters to its bucket; the
-// message's request was counted with its first line.
-func addIncrease(m map[aggregateKey]aggregateValue, day uint32, model, cwd string, r providers.NativeUsage) {
-	key := aggregateKey{day: day, model: model, cwd: cwd}
-	v := m[key]
+func (v *aggregateValue) addUsage(r providers.NativeUsage) {
 	v.input += r.Input
 	v.output += r.Output
 	v.cacheRead += r.CacheRead
 	v.cacheWrite += r.CacheWrite
-	m[key] = v
+	if !r.Delta {
+		v.requests++
+	}
 }
 
 func bucketSlice(m map[aggregateKey]aggregateValue) []aggregate {
@@ -1534,11 +1557,8 @@ func (s *Service) homes() ([]Home, []UncoveredProfile, []string) {
 	return discoverHomes()
 }
 
-func homeKey(h Home) string { return h.Engine + "\x00" + h.Path }
-
-// loadCache reads the index cut in zone loc (named tz). An index cut in a
-// zone with other offsets, or written by another scanner version, is dropped
-// whole so the next scan rebuilds both accounting and upstream errors.
+// loadCache reads the index cut in zone loc (named tz). Incompatible day
+// boundaries or scanner versions require a rebuild.
 func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -1559,7 +1579,7 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 	if json.Unmarshal(b, &c) != nil || c.Files == nil {
 		return map[string]*fileState{}
 	}
-	if c.Version != cacheVersion {
+	if c.Version < 7 || c.Version > cacheVersion {
 		return map[string]*fileState{}
 	}
 	if c.TZ != tz {
@@ -1574,14 +1594,44 @@ func (s *Service) loadCache(loc *time.Location, tz string) map[string]*fileState
 			return map[string]*fileState{}
 		}
 	}
+	dirty := c.Version != cacheVersion
 	for path, st := range c.Files {
-		if st == nil {
+		// Older aggregates cannot identify which Codex calls were affected,
+		// and previously poisoned Claude "<synthetic>" entries must rescan.
+		if st == nil || c.Version != cacheVersion && st.Engine == "codex" || hasSyntheticClaudeModel(st) {
 			delete(c.Files, path)
+			dirty = true
 			continue
 		}
 		st.Path = path
 	}
+	if dirty {
+		// The header or evicted entries need rewriting even if remaining cursors are reusable.
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+	}
 	return c.Files
+}
+
+func hasSyntheticClaudeModel(st *fileState) bool {
+	if st == nil || st.Engine != "claude" {
+		return false
+	}
+	if st.Model == "<synthetic>" || st.Claude != nil && st.Claude.Model == "<synthetic>" {
+		return true
+	}
+	for _, b := range st.Buckets {
+		if b.Model == "<synthetic>" {
+			return true
+		}
+	}
+	for _, e := range st.Errors {
+		if e.Model == "<synthetic>" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) saveCache(files map[string]*fileState, tz string) error {
@@ -1639,44 +1689,7 @@ func prefixHash(path string, n int64) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	var buf [headBytes]byte
-	var b []byte
-	if n <= headBytes {
-		b = buf[:n]
-	} else {
-		b = make([]byte, n)
-	}
-	readN := 0
-	for readN < len(b) {
-		m, rerr := f.Read(b[readN:])
-		readN += m
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			return "", rerr
-		}
-		if m == 0 {
-			break
-		}
-	}
-	sum := sha256.Sum256(b[:readN])
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func prefixMatches(path string, st *fileState) bool {
-	if st.Head == "" {
-		return false
-	}
-	head, err := prefixHash(path, min64(st.Offset, headBytes))
-	return err == nil && head == st.Head
-}
-
-func min64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
+	return providers.TranscriptCheckpoint(f, n)
 }
 
 func dedupeStrings(list []string) []string {

@@ -21,6 +21,34 @@ type RequestUsage struct {
 	Attempt             int64     `json:"attempt,omitempty"`
 }
 
+// ModelTokens groups live counters by the model that incurred them. Input
+// excludes cache reads and writes. An empty model means unattributed tokens.
+type ModelTokens struct {
+	Model                                string
+	Input, Output, CacheRead, CacheWrite int64
+}
+
+// UsageByModel keeps one entry per model in first-use order. Attempts
+// with no tokens need no price.
+type UsageByModel []ModelTokens
+
+func (u *UsageByModel) Add(d ModelTokens) {
+	if d.Input == 0 && d.Output == 0 && d.CacheRead == 0 && d.CacheWrite == 0 {
+		return
+	}
+	for i := range *u {
+		t := &(*u)[i]
+		if t.Model == d.Model {
+			t.Input += d.Input
+			t.Output += d.Output
+			t.CacheRead += d.CacheRead
+			t.CacheWrite += d.CacheWrite
+			return
+		}
+	}
+	*u = append(*u, d)
+}
+
 // TelemetryUsage supplements native context accounting; it never replaces it.
 // CacheHitRate is cache reads / (uncached input + cache reads + cache writes).
 type TelemetryUsage struct {

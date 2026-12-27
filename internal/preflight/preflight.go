@@ -1,6 +1,6 @@
 // Package preflight decides whether another loomd build may take over this
-// machine (D68): every upgrade entry — `loomd install`/`setup`, the gateway's
-// remote upgrade and the supervisor's handover — asks it first. The build
+// machine (D68). Install, setup, update and supervisor handover all consult
+// the same rules. The build
 // about to run declares (`loomd version --json`) which state versions it
 // reads and which ptyd protocols it can attach; a build that cannot read the
 // state on disk is refused, and one that would strand live terminals in an
@@ -8,6 +8,7 @@
 package preflight
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,9 +23,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"loom/internal/paths"
+	"loom/internal/ptyd"
 	"loom/internal/statefile"
 )
 
@@ -54,9 +57,22 @@ func (t Target) Attachable(v int) bool {
 
 // Probe runs exe version --json.
 func Probe(exe string) (Target, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return ProbeContext(context.Background(), exe)
+}
+
+// ProbeContext bounds the version check by both the caller and the probe timeout.
+func ProbeContext(ctx context.Context, exe string) (Target, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, exe, "version", "--json").Output()
+	// A wrapper's children can keep the output pipes open after it exits.
+	cmd := exec.CommandContext(ctx, exe, "version", "--json")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err := ctx.Err(); err != nil {
+		return Target{}, err
+	}
 	if err != nil {
 		return Target{}, err
 	}
@@ -107,15 +123,15 @@ func Check(e Env, t Target) (Report, error) {
 	if r.State, err = statefile.CheckReadable(e.Dirs, t.State); err != nil {
 		return r, err
 	}
-	running, err := runningPTYDs(e.PTYDDir)
+	sockets, err := ptydSockets(e.PTYDDir)
 	if err != nil {
 		return r, err
 	}
-	for _, v := range running {
-		if t.Attachable(v) {
+	for _, s := range sockets {
+		if t.Attachable(s.version) {
 			continue
 		}
-		list, err := terminals(e.PTYDDir, v)
+		list, err := s.terminals()
 		if err != nil {
 			return r, err
 		}
@@ -214,9 +230,13 @@ func confirmationDigest(scope string) string {
 
 var socketName = regexp.MustCompile(`^ptyd-v([0-9]+)\.sock$`)
 
-// runningPTYDs lists the protocols of the ptyd daemons that answer on their
-// socket in dir. A socket nobody listens on is a leftover.
-func runningPTYDs(dir string) ([]int, error) {
+type ptydSocket struct {
+	version int
+	path    string
+}
+
+// Discover sockets without contacting daemons the target can still attach.
+func ptydSockets(dir string) ([]ptydSocket, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -224,7 +244,7 @@ func runningPTYDs(dir string) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []int
+	var out []ptydSocket
 	for _, e := range entries {
 		m := socketName.FindStringSubmatch(e.Name())
 		if m == nil {
@@ -235,26 +255,48 @@ func runningPTYDs(dir string) ([]int, error) {
 		if err != nil {
 			continue
 		}
-		c, err := net.DialTimeout("unix", sock, time.Second)
-		if err != nil {
-			continue
-		}
-		c.Close()
-		out = append(out, v)
+		out = append(out, ptydSocket{version: v, path: sock})
 	}
-	sort.Ints(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
 	return out, nil
 }
 
-// terminals reads the live list a ptyd of protocol v keeps next to its
-// socket (ptyd-v<v>-terminals.json). Only the fields every version has are
-// read; an unreadable list counts as one unnamed terminal, so the user is
-// still asked.
-func terminals(dir string, v int) ([]Terminal, error) {
-	path := filepath.Join(dir, fmt.Sprintf("ptyd-v%d-terminals.json", v))
+func (s ptydSocket) listening() bool {
+	c, err := net.DialTimeout("unix", s.path, time.Second)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+func (s ptydSocket) terminals() ([]Terminal, error) {
+	// The manifest is written asynchronously. Even a nonempty one can
+	// predate the most recent create or exit.
+	var liveErr error
+	if s.version == ptyd.Version {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		c := ptyd.Client{Socket: s.path}
+		list, err := c.ListContext(ctx)
+		if err == nil {
+			return liveTerminals(list), nil
+		}
+		if errors.Is(err, ptyd.ErrUnavailable) {
+			return nil, nil // leftover socket
+		}
+		liveErr = fmt.Errorf("无法读取 ptyd v%d 的实时终端列表：%w", s.version, err)
+	} else if !s.listening() {
+		return nil, nil
+	}
+
+	// Other protocols and older daemons may only offer a manifest. If a
+	// connected current daemon didn't answer, a missing file isn't evidence
+	// of an empty list.
+	path := ptyd.PathsFor(s.path).Manifest
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, liveErr
 	}
 	if err != nil {
 		return nil, err
@@ -268,17 +310,25 @@ func terminals(dir string, v int) ([]Terminal, error) {
 		} `json:"terminals"`
 	}
 	if err := json.Unmarshal(b, &f); err != nil {
-		return []Terminal{{ID: "ptyd-v" + strconv.Itoa(v), Title: "终端列表无法读取（" + path + "）", PTYD: v}}, nil
+		return []Terminal{{ID: "ptyd-v" + strconv.Itoa(s.version), Title: "终端列表无法读取（" + path + "）", PTYD: s.version}}, nil
 	}
 	out := make([]Terminal, 0, len(f.Terminals))
 	for _, t := range f.Terminals {
-		cwd := t.CwdNow
-		if cwd == "" {
-			cwd = t.CWD
-		}
-		out = append(out, Terminal{ID: t.ID, Title: t.Title, CWD: cwd, PTYD: v})
+		out = append(out, Terminal{ID: t.ID, Title: t.Title, CWD: cmp.Or(t.CwdNow, t.CWD), PTYD: s.version})
 	}
 	return out, nil
+}
+
+// Match the manifest's ownership and liveness rules, including for an
+// authoritative empty list.
+func liveTerminals(list []ptyd.Info) []Terminal {
+	out := make([]Terminal, 0, len(list))
+	for _, t := range list {
+		if t.Alive && !t.External {
+			out = append(out, Terminal{ID: t.ID, Title: t.Title, CWD: cmp.Or(t.CwdNow, t.CWD), PTYD: ptyd.Version})
+		}
+	}
+	return out
 }
 
 // LiveCommands is the command line of every terminal that a running ptyd
@@ -286,13 +336,16 @@ func terminals(dir string, v int) ([]Terminal, error) {
 // programs the live terminals were started with. An unreadable list is an
 // error: the caller must treat it as "possibly in use".
 func LiveCommands(dir string) ([][]string, error) {
-	running, err := runningPTYDs(dir)
+	sockets, err := ptydSockets(dir)
 	if err != nil {
 		return nil, err
 	}
 	var out [][]string
-	for _, v := range running {
-		path := filepath.Join(dir, fmt.Sprintf("ptyd-v%d-terminals.json", v))
+	for _, s := range sockets {
+		if !s.listening() {
+			continue
+		}
+		path := ptyd.PathsFor(s.path).Manifest
 		b, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue

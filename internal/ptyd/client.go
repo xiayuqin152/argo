@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"loom/internal/apierr"
@@ -28,7 +30,7 @@ type Client struct {
 	// this single lifecycle hook to reap per-terminal state for every caller.
 	OnRemoved func(id string)
 
-	spawnMu sync.Mutex
+	spawnMu writeLock
 	// gate: Create holds it shared, RestartIfIdle exclusively, so no
 	// terminal is created while an idle daemon is being replaced.
 	gate          sync.RWMutex
@@ -151,7 +153,9 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 	if c.Spawn == nil {
 		return nil, Response{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	c.spawnMu.Lock()
+	if err := c.spawnMu.LockContext(ctx, nil); err != nil {
+		return nil, Response{}, err
+	}
 	defer c.spawnMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, Response{}, err
@@ -211,7 +215,12 @@ func (c *Client) dialDaemonContext(ctx context.Context) (net.Conn, Response, err
 
 // Ping connects without spawning and returns the daemon's pid.
 func (c *Client) Ping() (int, error) {
-	return c.PingWithin(2*time.Second, 5*time.Second)
+	return c.PingContext(context.Background())
+}
+
+// PingContext lets a subscriber cancel the confirmation of a daemon generation.
+func (c *Client) PingContext(ctx context.Context) (int, error) {
+	return c.PingWithinContext(ctx, 2*time.Second, 5*time.Second)
 }
 
 // PingWithin is Ping with its own limits for the connect and for the hello. A
@@ -219,8 +228,16 @@ func (c *Client) Ping() (int, error) {
 // swamped) is reported after `hello`, not after the default five seconds:
 // callers that sit in a request path (GET /api/health) cannot wait that long.
 func (c *Client) PingWithin(dial, hello time.Duration) (int, error) {
-	conn, reply, err := c.dialWithin(dial, hello)
+	return c.PingWithinContext(context.Background(), dial, hello)
+}
+
+// PingWithinContext also stops the handshake when the request ends.
+func (c *Client) PingWithinContext(ctx context.Context, dial, hello time.Duration) (int, error) {
+	conn, reply, err := c.dialWithinContext(ctx, dial, hello)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
 	conn.Close()
@@ -240,8 +257,7 @@ func (c *Client) call(req Request) (Response, error) {
 	return c.callContext(context.Background(), req)
 }
 
-// callContext is call bound to ctx: when ctx ends the connection is closed
-// and the call returns ctx's error.
+// callContext is call bound to ctx. Creation keeps the reply once sent.
 func (c *Client) callContext(ctx context.Context, req Request) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
@@ -256,6 +272,14 @@ func (c *Client) callContext(ctx context.Context, req Request) (Response, error)
 
 // exchange is one complete request/response, never a replay of a mutation.
 func exchange(ctx context.Context, conn net.Conn, pid int, req Request) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	if req.Op == "create" || req.Op == "create-await-viewer" {
+		// Sending create is the point of no return. Keep the bounded reply
+		// wait so the caller gets the terminal ID, including for cleanup.
+		ctx = context.WithoutCancel(ctx)
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	deadline := time.Now().Add(15 * time.Second)
@@ -607,14 +631,24 @@ func NotFound(err error) bool {
 
 // List returns every terminal, oldest first.
 func (c *Client) List() ([]Info, error) {
-	terms, _, err := c.ListWithPID()
+	return c.ListContext(context.Background())
+}
+
+// ListContext bounds the whole listing, including the daemon handshake.
+func (c *Client) ListContext(ctx context.Context) ([]Info, error) {
+	terms, _, err := c.ListWithPIDContext(ctx)
 	return terms, err
 }
 
 // ListWithPID binds a terminal listing to the ptyd that answered it. A
 // separate Ping could race a restart and misattribute the old terminals.
 func (c *Client) ListWithPID() ([]Info, int, error) {
-	resp, err := c.observe(Request{Op: "list"})
+	return c.ListWithPIDContext(context.Background())
+}
+
+// ListWithPIDContext bounds both queued and in-flight observation IO by ctx.
+func (c *Client) ListWithPIDContext(ctx context.Context) ([]Info, int, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "list"})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -632,18 +666,23 @@ func (c *Client) Get(id string) (Info, error) {
 
 // GetContext reads metadata within the caller's lifetime, including queued IO.
 func (c *Client) GetContext(ctx context.Context, id string) (Info, error) {
-	resp, err := c.observeContext(ctx, Request{Op: "get", ID: id})
-	if err != nil {
-		return Info{}, err
-	}
-	return *resp.Terminal, nil
+	info, _, err := c.GetWithPIDContext(ctx, id)
+	return info, err
 }
 
 // GetWithPID binds a terminal observation to its daemon's handshake.
 func (c *Client) GetWithPID(id string) (Info, int, error) {
-	resp, err := c.observe(Request{Op: "get", ID: id})
+	return c.GetWithPIDContext(context.Background(), id)
+}
+
+// GetWithPIDContext binds the same observation to the caller's lifetime.
+func (c *Client) GetWithPIDContext(ctx context.Context, id string) (Info, int, error) {
+	resp, err := c.observeContext(ctx, Request{Op: "get", ID: id})
 	if err != nil {
 		return Info{}, 0, err
+	}
+	if resp.Terminal == nil {
+		return Info{}, 0, errors.New("ptyd 没有返回终端信息")
 	}
 	return *resp.Terminal, resp.PID, nil
 }
@@ -669,6 +708,21 @@ func (c *Client) ScreenContext(ctx context.Context, id string) (Screen, error) {
 // ErrHasTerminals: RestartIfIdle found live terminals.
 var ErrHasTerminals = errors.New("ptyd 里还有运行中的终端")
 
+// daemonLockFree reports whether the ptyd daemon lock file is not currently
+// held by a running or shutting-down daemon. It never creates the lock file.
+func daemonLockFree(socket string) bool {
+	if socket == "" {
+		return true
+	}
+	f, err := os.OpenFile(socket+".lock", os.O_RDWR, 0)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN)
+}
+
 // RestartIfIdle replaces a daemon that has no terminals (UD-03): it is
 // stopped and, when the client can spawn one, started again from the
 // caller's binary. With terminals it does nothing and returns
@@ -692,17 +746,27 @@ func (c *Client) RestartIfIdle(stop func(pid int) error) error {
 	}
 	c.invalidateObservation()
 	defer c.invalidateObservation()
-	if err := stop(pid); err != nil {
+	if err := func() error {
+		c.spawnMu.Lock()
+		defer c.spawnMu.Unlock()
+		if err := stop(pid); err != nil {
+			return err
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			now, err := c.PingWithin(time.Second, time.Second)
+			if err == nil {
+				if now != pid {
+					return nil
+				}
+			} else if daemonLockFree(c.Socket) {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("ptyd（pid %d）10 秒内没有退出", pid)
+			}
+		}
+	}(); err != nil {
 		return err
-	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		now, err := c.PingWithin(time.Second, time.Second)
-		if err != nil || now != pid {
-			break
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("ptyd（pid %d）10 秒内没有退出", pid)
-		}
 	}
 	if c.Spawn == nil {
 		return nil
@@ -712,8 +776,16 @@ func (c *Client) RestartIfIdle(stop func(pid int) error) error {
 
 // Create starts a terminal.
 func (c *Client) Create(spec CreateSpec) (Info, error) {
+	return c.CreateContext(context.Background(), spec)
+}
+
+// CreateContext honors cancellation up to dispatch of the create request.
+func (c *Client) CreateContext(ctx context.Context, spec CreateSpec) (Info, error) {
 	c.gate.RLock()
 	defer c.gate.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
 	// The daemon may predate hostenv and still hold the terminal it was
 	// started from (D56); the caller's own entries come later and win.
 	spec.Env = append(hostenv.Overrides(LoginShell(), hostenv.OwnBrowser()), spec.Env...)
@@ -727,12 +799,15 @@ func (c *Client) Create(spec CreateSpec) (Info, error) {
 		}
 		op = "create-await-viewer"
 	}
-	resp, err := c.call(Request{Op: op, Spec: &spec})
+	resp, err := c.callContext(ctx, Request{Op: op, Spec: &spec})
 	if err != nil {
 		if spec.AwaitViewer && strings.Contains(err.Error(), `unknown op "create-await-viewer"`) {
 			return Info{}, ErrViewerUnsupported
 		}
 		return Info{}, err
+	}
+	if resp.Terminal == nil {
+		return Info{}, errors.New("ptyd 没有返回终端信息")
 	}
 	return *resp.Terminal, nil
 }
@@ -746,21 +821,117 @@ func (c *Client) Input(id string, data []byte) error {
 // input. false is for terminal-generated replies (DA/DSR/color) that must not
 // cancel a startup trust confirmation.
 func (c *Client) InputOrigin(id string, data []byte, user bool) error {
-	_, err := c.call(Request{Op: "input", ID: id, Data: data, User: &user})
+	_, err := c.InputOriginContext(context.Background(), id, data, user, nil)
 	return err
+}
+
+// InputOriginContext reports whether the input exchange started. A failed
+// hello can return the same transport error as a lost input acknowledgement.
+func (c *Client) InputOriginContext(ctx context.Context, id string, data []byte, user bool, check func() error) (bool, error) {
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, User: &user}, check)
+}
+
+// InputSubmitContext keeps a user-initiated command distinct from raw
+// keystrokes while still counting it as user activity.
+func (c *Client) InputSubmitContext(ctx context.Context, id string, data []byte, check func() error) (bool, error) {
+	return c.inputContext(ctx, Request{Op: "input", ID: id, Data: data, Delivery: true}, check)
+}
+
+// InputDeliveryContext sends an automatic Argo delivery to an unmanaged CLI.
+// It may activate a shared viewer without marking the input as human.
+func (c *Client) InputDeliveryContext(ctx context.Context, id string, data []byte, check func() error) (bool, error) {
+	return c.inputContext(ctx, deliveryRequest(id, data), check)
+}
+
+func deliveryRequest(id string, data []byte) Request {
+	user := false
+	return Request{Op: "input", ID: id, Data: data, User: &user, Delivery: true}
 }
 
 // ErrAgentInputUnsupported is an older daemon's explicit refusal of guarded input.
 var ErrAgentInputUnsupported = errors.New("终端服务版本旧，自动投递暂停；可手动在终端输入，终端服务下次重启后生效")
 
+// ErrKeyboardChanged is a definite refusal before any Enter byte was written.
+var ErrKeyboardChanged = errors.New("terminal keyboard input changed")
+
+type keyboardKey struct{}
+
+type enterGuard struct {
+	keys  KeyboardState
+	since time.Time
+}
+
+// WithKeyboard binds a submit's final Enter to a particular PTY snapshot.
+// Older daemons expose only the time of the last user input, which includes
+// the paste itself. For them, compare against its acknowledgement.
+func WithKeyboard(ctx context.Context, keys KeyboardState, since time.Time) context.Context {
+	return context.WithValue(ctx, keyboardKey{}, enterGuard{keys, since})
+}
+
 // InputAgent never falls back to ordinary input: an older daemon can keep
 // terminals alive across upgrades without understanding launch guards.
 func (c *Client) InputAgent(id, run, launch string, data []byte, user bool) error {
-	_, err := c.call(Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user})
-	if err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
-		return ErrAgentInputUnsupported
-	}
+	_, err := c.InputAgentContext(context.Background(), id, run, launch, data, user, nil)
 	return err
+}
+
+// InputAgentContext is the launch-bound counterpart of InputOriginContext.
+func (c *Client) InputAgentContext(ctx context.Context, id, run, launch string, data []byte, user bool, check func() error) (bool, error) {
+	started, err := c.inputContext(ctx, Request{Op: "input-agent", ID: id, Run: run, Launch: launch, Data: data, User: &user}, check)
+	if started && err != nil && strings.Contains(err.Error(), `unknown op "input-agent"`) {
+		return true, ErrAgentInputUnsupported
+	}
+	return started, err
+}
+
+// check runs after the handshake, when the caller can still refuse to send
+// if the foreground session or the prompt changed while connecting.
+func (c *Client) inputContext(ctx context.Context, req Request, check func() error) (started bool, err error) {
+	conn, hello, err := c.dialDaemonContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	return c.inputAfterHello(ctx, conn, hello, req, check)
+}
+
+func (c *Client) inputAfterHello(ctx context.Context, conn net.Conn, hello Response, req Request, check func() error) (bool, error) {
+	if check != nil {
+		if err := check(); err != nil {
+			return false, err
+		}
+	}
+	if guard, bound := ctx.Value(keyboardKey{}).(enterGuard); bound {
+		// A replacement daemon can understand input-agent yet silently
+		// ignore its new fields. Never drop a previously acquired guard.
+		if guard.keys.ID != "" {
+			if !hello.KeyboardGuard {
+				return false, ErrKeyboardChanged
+			}
+			req.Keyboard = guard.keys
+		} else {
+			// The original terminal listing predates this handshake.
+			info, pid, err := c.GetWithPIDContext(ctx, req.ID)
+			if err != nil {
+				return false, err
+			}
+			if pid != hello.PID || info.InputAt.After(guard.since) || hello.KeyboardGuard != (info.Keyboard.ID != "") {
+				return false, ErrKeyboardChanged
+			}
+			req.Keyboard = info.Keyboard
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// After the first possible input byte, collect the actual receipt under
+	// the normal exchange deadline even if the HTTP client has gone away.
+	_, err := exchange(context.Background(), conn, hello.PID, req)
+	var remote *RemoteError
+	if req.Keyboard.ID != "" && errors.As(err, &remote) && remote.Msg == ErrKeyboardChanged.Error() {
+		return true, ErrKeyboardChanged
+	}
+	return true, err
 }
 
 // Resize changes a terminal's size.
@@ -772,7 +943,12 @@ func (c *Client) Resize(id string, cols, rows int) error {
 // Repaint asks ptyd to send a non-destructive same-size SIGWINCH to the
 // terminal's foreground process group so full-screen TUIs repaint.
 func (c *Client) Repaint(id string) error {
-	_, err := c.call(Request{Op: "repaint", ID: id})
+	return c.RepaintContext(context.Background(), id)
+}
+
+// RepaintContext stops waiting for the reply if the screen reader leaves.
+func (c *Client) RepaintContext(ctx context.Context, id string) error {
+	_, err := c.callContext(ctx, Request{Op: "repaint", ID: id})
 	return err
 }
 
@@ -924,12 +1100,19 @@ type Stream struct {
 	wmu    sync.Mutex
 	ackBuf [frameHeaderSize + 48]byte
 	stop   func() bool
+
+	pid              int
+	displaySupported bool
 }
+
+// PID returns the ptyd daemon PID that owns this stream's byte offsets.
+func (s *Stream) PID() int { return s.pid }
 
 // AttachOptions are the optional parts of an attach.
 type AttachOptions struct {
-	Flow  bool   // acknowledge output with Stream.Ack
-	Since *int64 // resume after this stream offset when still buffered
+	Flow       bool   // acknowledge output with Stream.Ack
+	Since      *int64 // resume after this stream offset when still buffered
+	FocusGroup string // windows sharing a focus counter
 }
 
 // Attach connects to a terminal's output: the replay first, then live.
@@ -944,7 +1127,7 @@ func (c *Client) AttachWith(id string, opts AttachOptions) (*Stream, Info, error
 
 // AttachWithContext binds both the handshake and returned stream to ctx.
 func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOptions) (*Stream, Info, error) {
-	conn, _, err := c.dialDaemonContext(ctx)
+	conn, hello, err := c.dialDaemonContext(ctx)
 	if err != nil {
 		return nil, Info{}, err
 	}
@@ -958,7 +1141,7 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 		return nil, Info{}, err
 	}
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since}); err != nil {
+	if err := WriteJSON(conn, Request{Op: "attach", ID: id, Flow: opts.Flow, Since: opts.Since, FocusGroup: opts.FocusGroup}); err != nil {
 		return fail(noAnswer(err))
 	}
 	var resp Response
@@ -969,10 +1152,13 @@ func (c *Client) AttachWithContext(ctx context.Context, id string, opts AttachOp
 	if !resp.OK {
 		return fail(&RemoteError{Msg: resp.Error})
 	}
+	if resp.Terminal == nil {
+		return fail(errors.New("ptyd 没有返回终端信息"))
+	}
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop}, *resp.Terminal, nil
+	return &Stream{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), stop: stop, pid: hello.PID, displaySupported: resp.DisplaySupported}, *resp.Terminal, nil
 }
 
 // Next returns the next message: raw output (data) or an event.
@@ -999,6 +1185,9 @@ func (s *Stream) NextInto(buf []byte) (data []byte, ev *Event, err error) {
 	if err := json.Unmarshal(payload, &e); err != nil {
 		return nil, nil, err
 	}
+	if e.Type == "snapshot" {
+		e.DisplaySupported = s.displaySupported
+	}
 	return nil, &e, nil
 }
 
@@ -1019,10 +1208,20 @@ func (s *Stream) SetInputOrigin(user bool) error {
 }
 
 // Resize asks for a new size.
-func (s *Stream) Resize(cols, rows int) error {
+func (s *Stream) Resize(cols, rows int, focusSeq uint64) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows})
+	return WriteJSON(s.conn, Event{Type: "resize", Cols: cols, Rows: rows, FocusSeq: focusSeq})
+}
+
+// SetDisplay only sends the control event on a stream that advertised it.
+func (s *Stream) SetDisplay(display *Display, focusSeq uint64) error {
+	if !s.displaySupported || display == nil {
+		return nil
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return WriteJSON(s.conn, Event{Type: "display", Display: display, FocusSeq: focusSeq})
 }
 
 // Ack acknowledges n bytes of output processed (flow control).

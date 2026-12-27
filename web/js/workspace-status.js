@@ -28,7 +28,8 @@ export async function setWorkspaceStatus(ws, status, hostID = ws?.hostID || acti
   const key = hostID + '/' + ws.id;
   const previous = writes.get(key) || Promise.resolve();
   const task = previous.catch(() => {}).then(async () => {
-    const current = app.workspaces.find((x) => x.id === ws.id && (!x.hostID || x.hostID === hostID));
+    const list = activeHostID() === hostID ? app.workspaces : (catalogOf(hostID)?.workspaces || []);
+    const current = list.find((x) => x.id === ws.id && (!x.hostID || x.hostID === hostID));
     if (normalizeWorkspaceStatus((current || ws).status) === status) return true;
     try {
       const saved = await apiFor(hostID).setWorkspaceStatus(ws.id, status);

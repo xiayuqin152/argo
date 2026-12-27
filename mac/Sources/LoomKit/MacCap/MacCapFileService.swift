@@ -114,6 +114,9 @@ public final class MacCapFileService: @unchecked Sendable {
     /// symlink here to reproduce the race (SEC-L4).
     var afterResolve: ((String) -> Void)?
 
+    /// Tests can overwrite the open file between its initial stat and read.
+    var testBeforeRead: (() throws -> Void)?
+
     public func list(_ raw: String, policy: MacCapFilePolicy) throws -> [String: Any] {
         let dir = try policy.resolve(raw)
         guard kind(dir) == "dir" else { throw MacCapError.usage("不是文件夹：\(raw)") }
@@ -158,18 +161,15 @@ public final class MacCapFileService: @unchecked Sendable {
         let fd = MacCapNoFollow.open(path, O_RDONLY | O_NONBLOCK)
         guard fd >= 0 else { throw posix("打开", raw) }
         defer { close(fd) }
-        let size = try regularSize(fd, raw)
+        let (size, version) = try regularFileInfo(fd, raw)
         let remaining = offset < size ? size - offset : 0
         let toRead = min(want, remaining)
-        if toRead == 0 {
-            return ["path": path, "data": "", "offset": offset, "size": size,
-                    "eof": offset >= size]
-        }
-        if offset > 0 {
+        if toRead > 0, offset > 0 {
             guard lseek(fd, off_t(offset), SEEK_SET) >= 0 else { throw posix("定位", raw) }
         }
         var data = Data(count: toRead)
         var done = 0
+        try testBeforeRead?()
         while done < toRead {
             let n = data.withUnsafeMutableBytes { buf in
                 Glue.read(fd, buf.baseAddress!.advanced(by: done), toRead - done)
@@ -178,9 +178,14 @@ public final class MacCapFileService: @unchecked Sendable {
             if n == 0 { break }
             done += n
         }
+        // A write after the initial fstat can otherwise label new bytes with
+        // the old version, even on the last (or only) chunk of the file.
+        if toRead > 0, try regularFileInfo(fd, raw) != (size, version) {
+            throw MacCapError(.failed, "文件在读取过程中变了，请重试")
+        }
         data.count = done
         return ["path": path, "data": data.base64EncodedString(), "offset": offset, "size": size,
-                "eof": offset + done >= size]
+                "version": version, "eof": offset + done >= size]
     }
 
     /// Collects one upload by id. Chunks are written to a private temp file in
@@ -641,7 +646,7 @@ public final class MacCapFileService: @unchecked Sendable {
         guard let st else { out["type"] = "unknown"; return out }
         out["type"] = Self.kind(st.st_mode)
         out["size"] = Int(st.st_size)
-        out["mtime"] = Int(Glue.mtime(st))
+        out["mtime"] = Int(Glue.fileTimes(st).mtime.tv_sec)
         out["mode"] = String(Int(st.st_mode & 0o7777), radix: 8)
         return out
     }
@@ -661,11 +666,15 @@ public final class MacCapFileService: @unchecked Sendable {
         }
     }
 
-    private func regularSize(_ fd: Int32, _ raw: String) throws -> Int {
+    private func regularFileInfo(_ fd: Int32, _ raw: String) throws -> (size: Int, version: String) {
         var st = Glue.statBuffer()
         guard fstat(fd, &st) == 0 else { throw posix("读取", raw) }
         guard (st.st_mode & S_IFMT) == S_IFREG else { throw MacCapError.usage("不是普通文件：\(raw)") }
-        return Int(st.st_size)
+        // Each chunk reopens the path. Identify the descriptor that supplies
+        // these bytes even if a rename replaces the path during the read.
+        let (mtime, ctime) = Glue.fileTimes(st)
+        let version = "\(st.st_dev):\(st.st_ino):\(mtime.tv_sec):\(mtime.tv_nsec):\(ctime.tv_sec):\(ctime.tv_nsec)"
+        return (Int(st.st_size), version)
     }
 
     private func posix(_ what: String, _ raw: String) -> MacCapError {
@@ -686,11 +695,11 @@ enum Glue {
 
     static func statBuffer() -> Stat { Stat() }
 
-    static func mtime(_ st: Stat) -> Int {
+    static func fileTimes(_ st: Stat) -> (mtime: timespec, ctime: timespec) {
         #if canImport(Darwin)
-        return Int(st.st_mtimespec.tv_sec)
+        return (st.st_mtimespec, st.st_ctimespec)
         #else
-        return Int(st.st_mtim.tv_sec)
+        return (st.st_mtim, st.st_ctim)
         #endif
     }
 

@@ -10,7 +10,7 @@ import { fullText } from './time-text.js';
 export async function openExternalDelivery(row) {
   const ws = app.wsId, hostID = row.hostID;
   const expected = row.expected && structuredClone(row.expected);
-  const client = apiFor(hostID), query = { ws, engine: row.engine };
+  const client = apiFor(hostID), query = { ws, engine: row.engine, ...(row.source ? { source: row.source } : {}) };
   const input = h('textarea.text', { rows: 5, 'aria-label': '发给会话', placeholder: '输入回答或下一步要做的事' });
   const error = h('p.error-text', { role: 'alert', hidden: true });
   const history = h('ol.external-delivery-history', { 'aria-label': '发送记录' });

@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { launchChrome, connectPage, freePort } from './cdp.mjs';
-import { loomdBinary, recordOwned, shotsDir, stopOwned, trackTestEnv, taskFixtureConfig } from './e2e-args.mjs';
+import { HOOK_RELAY_SCRIPT, loomdBinary, recordOwned, sendAgentHookSync, shotsDir, stopOwned, trackTestEnv, taskFixtureConfig } from './e2e-args.mjs';
 import { createProjectFixture } from './project-fixture.mjs';
 import { safePath } from './safe-path.mjs';
 
@@ -58,6 +58,7 @@ const log = (o) => fs.appendFileSync(path.join(process.env.HOME, 'kitcc.log'), J
 const resumed = !!val('--resume'); // 「重启并接原会话」 (FT52-02)
 const sid = val('--session-id') || val('--resume');
 if (sid) {
+  spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(HOOK_RELAY_SCRIPT)}, ${JSON.stringify(loomd)}], { stdio: 'ignore' }).unref();
   log({ args });
   const servers = JSON.parse(val('--mcp-config') || '{"mcpServers":{}}').mcpServers;
   const children = {};
@@ -353,7 +354,7 @@ try {
   // The list is shown; before the click the Agent starts a turn.
   const launchesBefore = logs().filter((l) => l.args).length;
   const m = JSON.parse(fs.readFileSync(path.join(base, 'state', 'loom', 'sessions', RUN, 'manifest.json'), 'utf8'));
-  const sendHook = (name) => spawnSync(loomd, ['hook'], { env: { ...env, LOOM_RUN_ID: RUN, LOOM_LAUNCH_ID: m.launch_id }, input: JSON.stringify({ hook_event_name: name, session_id: m.root_session_id }), encoding: 'utf8' });
+  const sendHook = (name) => sendAgentHookSync(env.XDG_STATE_HOME, RUN, { hook_event_name: name, session_id: m.root_session_id }, 15000);
   ok(sendHook('UserPromptSubmit').status === 0, '这一轮开始（UserPromptSubmit）');
   await until(`!${dItem}.querySelector('.drift-restart') && ${dItem}.querySelector('.drift-why')?.textContent.startsWith('正在运行这一轮')`, '列表显示后 Agent 变 Working：按钮换成原因');
   ok(logs().filter((l) => l.args).length === launchesBefore, 'Working 中没有重启');

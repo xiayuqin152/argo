@@ -15,7 +15,7 @@ import {
 
 const BUSY_NOTE_MS = 5000;
 
-export function createBroadcastController({ activeTab, tabPanes, panes, tabOf, dedupeHeads, renderTabs }) {
+export function createBroadcastController({ activeTab, tabPanes, panes, tabOf, dedupeHeads, renderTabs, isFloating = () => false }) {
   const broadcasts = new HostScopedSet();        // tab.id
   const broadcastMeta = new HostScopedMap();     // tab.id -> {enterConfirmed, enterPending}
   const broadcastWs = new HostScopedMap();       // tab.id -> workspace id that owned it at start
@@ -26,6 +26,7 @@ export function createBroadcastController({ activeTab, tabPanes, panes, tabOf, d
   const paneBroadcastInfo = (p, tab = null) => ({
     key: p.key, kind: p.kind, alive: p.info?.alive !== false,
     agent: !!p.agent, agentCli: !!p.info?.unmanaged?.engine,
+    floating: !!isFloating(p),
     bracketedMode: p.bracketedMode,
     excluded: !!tab && !!broadcastOut.get(tab.id)?.has(p.key),
   });

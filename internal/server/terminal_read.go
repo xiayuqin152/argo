@@ -158,20 +158,26 @@ func (s *Server) terminalReadList(ctx context.Context, req control.Request) (Ter
 	if err != nil {
 		return TerminalReadList{}, err
 	}
-	list, err := s.PTY.List()
+	list, pid, err := s.PTY.ListWithPIDContext(ctx)
 	if err != nil {
 		return TerminalReadList{}, err
 	}
 	out := TerminalReadList{WS: ws, Terminals: []TerminalReadRow{}}
 	cache := newSetupSummaryCache()
-	matcher := s.newExternalWorkspaceMatcher()
+	matcher := s.terminalListMatcher(list)
 	wait := time.Now().Add(listLoadWait)
 	for _, info := range list {
+		if err := ctx.Err(); err != nil {
+			return TerminalReadList{}, err
+		}
 		info = matcher.resolve(info, ws)
 		if info.WS != ws {
 			continue
 		}
-		v := s.terminalViewCached(info, cache, wait)
+		v := s.terminalViewBase(ctx, info, pid, cache, wait)
+		if err := ctx.Err(); err != nil {
+			return TerminalReadList{}, err
+		}
 		state, _, _ := terminalIdle(v)
 		row := TerminalReadRow{ID: v.ID, Title: redact.Text(v.Title), Status: state, CWD: v.CwdNow, Alive: v.Alive, ExitCode: v.ExitCode, Creator: v.Creator, Self: v.ID == req.Terminal}
 		switch {
@@ -476,7 +482,11 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 		return TerminalWaitResult{}, err
 	}
 	if p.For == "idle" {
-		if _, _, agent := terminalIdle(s.terminalView(info)); !agent {
+		_, _, agent := terminalIdle(s.terminalViewContext(ctx, info))
+		if err := ctx.Err(); err != nil {
+			return TerminalWaitResult{}, err
+		}
+		if !agent {
 			return TerminalWaitResult{}, readUsage("终端 %s 里没有识别到 Agent；--for idle 只适用于 Agent，普通终端用 --for exit 或 --for text:<正则>", info.ID)
 		}
 	}
@@ -510,8 +520,11 @@ func (s *Server) terminalWait(ctx context.Context, req control.Request, p Termin
 				if !lastInfo.Alive {
 					res.State = "exited"
 				} else {
-					res.State, _, _ = terminalIdle(s.terminalView(lastInfo))
+					res.State, _, _ = terminalIdle(s.terminalViewContext(ctx, lastInfo))
 				}
+			}
+			if err := ctx.Err(); err != nil {
+				return res, err
 			}
 			res.Reason = "timeout"
 			return res, nil
@@ -563,7 +576,7 @@ func (s *Server) waitCheckInfo(ctx context.Context, id, what string, w *textWatc
 	if !info.Alive {
 		res.State = "exited"
 	} else if what == "idle" {
-		res.State, idle, _ = terminalIdle(s.terminalView(info))
+		res.State, idle, _ = terminalIdle(s.terminalViewContext(ctx, info))
 	}
 	done := true
 	switch {
@@ -578,7 +591,10 @@ func (s *Server) waitCheckInfo(ctx context.Context, id, what string, w *textWatc
 		done = false
 	}
 	if done && info.Alive && res.State == "" {
-		res.State, _, _ = terminalIdle(s.terminalView(info))
+		res.State, _, _ = terminalIdle(s.terminalViewContext(ctx, info))
+	}
+	if err := ctx.Err(); err != nil {
+		return TerminalWaitResult{}, ptyd.Info{}, false, err
 	}
 	return res, info, done, nil
 }

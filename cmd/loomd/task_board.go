@@ -360,18 +360,22 @@ func taskMerge(args []string) error {
 	return nil
 }
 
-// collectIDs parses flags mixed with zero or more ids.
+// collectIDs parses flags mixed with zero or more ids; "--" ends the flags.
 func collectIDs(f *flag.FlagSet, args []string) ([]string, error) {
-	var rest []string
+	var pos []string
 	for len(args) > 0 {
 		if err := parseCommand(f, args); err != nil {
 			return nil, err
 		}
-		if f.NArg() == 0 {
+		rest := f.Args()
+		if len(rest) == 0 {
 			break
 		}
-		rest = append(rest, f.Arg(0))
-		args = f.Args()[1:]
+		if endedWithDoubleDash(f, args[:len(args)-len(rest)]) {
+			return append(pos, rest...), nil
+		}
+		pos = append(pos, rest[0])
+		args = rest[1:]
 	}
-	return rest, nil
+	return pos, nil
 }

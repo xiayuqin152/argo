@@ -146,14 +146,15 @@ func newExternalWatch(s *Server) *externalWatch {
 			hcMu.Unlock()
 		}()
 		now := time.Now()
+		var prior sessions.ExternalReport
 		rep, err := live.External(ctx, owned, now, func(rep sessions.ExternalReport) {
 			if ctx.Err() == nil {
-				b.publishLive(project(rep))
+				prior = b.publishLive(project(rep))
 			}
 		})
 		if err == nil {
 			for i := range rep.Sessions {
-				b.observeReply(ctx, &rep.Sessions[i])
+				b.readReply(ctx, &rep.Sessions[i], prior)
 			}
 		}
 		return project(rep), err
@@ -202,18 +203,20 @@ func (b *externalWatch) snapshot() (sessions.ExternalReport, bool, string) {
 }
 
 // publishLive publishes a lock-free Live observation only while a viewer is
-// subscribed. Direct API/notify observations keep their previous semantics.
-func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
+// subscribed. Keep the previous observation for failed native reads, since
+// the fast publication omits replies when the cache is cold.
+func (b *externalWatch) publishLive(rep sessions.ExternalReport) sessions.ExternalReport {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	prior := b.report
 	if len(b.subs) == 0 {
-		return
+		return prior
 	}
 	rep = rep.EnrichFrom(b.report)
 	for i := range rep.Sessions {
 		row := &rep.Sessions[i]
 		for _, known := range b.report.Sessions {
-			if row.Engine != known.Engine || row.ID != known.ID || row.PID != known.PID || row.ProcessStart != known.ProcessStart || row.Home != known.Home || row.Transcript == "" || row.Transcript != known.Transcript {
+			if row.Transcript == "" || row.Transcript != known.Transcript || !row.SameProcessSource(known) {
 				continue
 			}
 			if lead, ready := b.turns.Cached(providers.ManualSession{Engine: row.Engine, ID: row.ID, Transcript: row.Transcript}); ready {
@@ -223,16 +226,24 @@ func (b *externalWatch) publishLive(rep sessions.ExternalReport) {
 		}
 	}
 	b.publishLocked(rep, "")
+	return prior
+}
+
+// A cold observer can finish after a newer round. Keep the newest
+// process evidence and take only matching metadata from the other one.
+func (b *externalWatch) mergeLocked(rep sessions.ExternalReport) sessions.ExternalReport {
+	if rep.Observation < b.report.Observation {
+		return b.report.EnrichFrom(rep)
+	}
+	return rep.EnrichFrom(b.report)
 }
 
 // publishLocked publishes one immutable observation. The caller holds b.mu.
 func (b *externalWatch) publishLocked(rep sessions.ExternalReport, message string) {
 	if rep.Observation < b.report.Observation {
-		rep = b.report.EnrichFrom(rep)
 		message = b.err
-	} else {
-		rep = rep.EnrichFrom(b.report)
 	}
+	rep = b.mergeLocked(rep)
 	// Missing status timestamps keep the waiting episode's first observed
 	// time, even if the transcript's mtime moves while it waits.
 	for i := range rep.Sessions {
@@ -242,7 +253,7 @@ func (b *externalWatch) publishLocked(rep sessions.ExternalReport, message strin
 		}
 		r.StatusAt = time.Now()
 		for _, old := range b.report.Sessions {
-			if old.Engine == r.Engine && old.ID == r.ID && old.Status == "waiting" && old.WaitingFor == r.WaitingFor {
+			if r.SameProcessSource(old) && old.Status == "waiting" && old.WaitingFor == r.WaitingFor && !old.StatusAt.IsZero() {
 				r.StatusAt = old.StatusAt
 				break
 			}
@@ -328,6 +339,7 @@ func (b *externalWatch) loop(ctx context.Context) {
 
 type externalSessionView struct {
 	sessions.External
+	Source         string                `json:"source,omitempty"`
 	Context        string                `json:"context"`
 	Delivery       string                `json:"delivery,omitempty"`
 	DeliveryReason string                `json:"deliveryReason,omitempty"`
@@ -354,13 +366,36 @@ func (s *Server) externalView(rep sessions.ExternalReport, ws workspace.Workspac
 			row.CWD = filepath.Join(filepath.Base(filepath.Dir(row.CWD)), filepath.Base(row.CWD))
 		}
 		v := externalSessionView{External: row, Context: context, Expected: hostedRowExpectation(row)}
+		if record, bound := row.RecordCandidate(); bound {
+			v.Source = sessions.SessionSource(record)
+		}
 		key := externalRun(row.Engine, row.ID)
-		v.Scheduled = s.wakes.summary(key)
-		for _, it := range s.wakes.list(key) {
-			if it.Source == terminalContinueSource && !it.Retry.Settled && it.Origin.PID == row.PID {
-				v.Continue = retryView(it)
+		dest := deliveryDestination{Kind: "tmux", WS: ws.ID, SessionSource: v.Source}
+		if v.Expected != nil {
+			dest.Native = v.Expected.Native
+		}
+		var latest *terminalWake
+		items := s.wakes.list(key)
+		for i := range items {
+			it := &items[i]
+			if it.Destination.SessionSource == "" && dest.Native == "" {
+				dest.Native = nativeSource(row.Transcript)
+			}
+			if !it.Destination.sameReceiptScope(dest) {
+				continue
+			}
+			current := v.Expected != nil && v.Expected.matches(it.Origin, it.Destination)
+			if it.Source == "wake" && conditionPending(*it) && (!row.Live || current) {
+				if v.Scheduled == nil {
+					v.Scheduled = &wakeSummary{}
+				}
+				v.Scheduled.add(it.NotBefore)
+			}
+			if it.Source == terminalContinueSource && current {
+				latest = it
 			}
 		}
+		v.Continue = retryView(latest)
 		if row.Live && strings.HasPrefix(row.Host, "tmux:") {
 			if context != "" {
 				v.Delivery = "tmux"
@@ -392,6 +427,17 @@ func (s *Server) externalSessions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	// A one-shot list also gives transcript requests a published source. It
+	// does not start a feed or expose rows to attention without a subscriber.
+	b := s.external
+	b.mu.Lock()
+	if len(b.subs) != 0 {
+		b.publishLocked(rep, "")
+	} else {
+		b.report = b.mergeLocked(rep)
+	}
+	rep = b.report
+	b.mu.Unlock()
 	writeJSON(w, http.StatusOK, s.externalView(rep, ws, ""))
 }
 
@@ -431,7 +477,7 @@ func (s *Server) ObserveExternalSessions(ctx context.Context) ([]notify.External
 			continue
 		}
 		out = append(out, notify.ExternalSession{
-			Engine: r.Engine, ID: r.ID, CLI: r.CLI, Title: r.Title, CWD: r.CWD,
+			Engine: r.Engine, ID: r.ID, Source: externalNoticeSource(r), CLI: r.CLI, Title: r.Title, CWD: r.CWD,
 			Status: r.Status, WaitingFor: r.WaitingFor, StatusAt: r.StatusAt, Live: r.Live,
 			WS: ws.ID, WSName: ws.Name, Level: ws.Notify,
 		})
@@ -491,6 +537,12 @@ func (f externalFeed) Open(req events.Request, sink events.Sink) (events.Subscri
 func externalRun(engine, id string) string {
 	b, _ := json.Marshal([]string{engine, id})
 	return "external:" + string(b)
+}
+
+// RecordCandidate already carries the expected path during cold loading.
+func externalNoticeSource(r sessions.External) string {
+	record, _ := r.RecordCandidate()
+	return sessions.SessionSource(record)
 }
 
 // The notifier suppresses a run's first sight, so live rows must be present
@@ -600,7 +652,7 @@ func (s *Server) externalAttentionWith(workspaces []workspace.Workspace, haveWS 
 			kind, where = "ended-error", "进程已退出，请查看会话并续接"
 		}
 		questions = append(questions, attentionQuestion{Unread: true, Run: run, Terminal: run, WS: ws.ID, Workspace: ws.Name, Title: r.Title,
-			QuestionID: fmt.Sprintf("%s:%d", run, questionAt.UnixNano()), At: questionAt, Kind: kind, Question: text,
+			QuestionID: fmt.Sprintf("%s:%s:%d", externalNoticeSource(r), kind, questionAt.UnixNano()), At: questionAt, Kind: kind, Question: text,
 			Options: []string{}, TerminalOnly: where})
 	}
 	b.attention = externalAttentionCache{since: notifySince, report: rep, workspaces: workspaces, viewerWS: viewerWS, agents: agents, questions: questions}

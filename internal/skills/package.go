@@ -197,13 +197,26 @@ func (p Package) Write(dir string) error {
 	return nil
 }
 
-type boundedBuffer struct{ bytes.Buffer }
+const maxGitOutputBytes = MaxBytes + (4 << 20)
+
+var errGitOutputLimit = errors.New("git 输出超过技能大小上限")
+
+type boundedBuffer struct {
+	// Embedding bytes.Buffer would let os/exec's io.Copy bypass Write via ReadFrom.
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *boundedBuffer) Len() int       { return b.buf.Len() }
+func (b *boundedBuffer) String() string { return b.buf.String() }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > MaxBytes+(4<<20) {
-		return 0, errors.New("git 输出超过技能大小上限")
+	if b.overflow || len(p) > maxGitOutputBytes-b.buf.Len() {
+		b.overflow = true
+		return 0, errGitOutputLimit
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
 func git(ctx context.Context, args ...string) ([]byte, error) {
@@ -218,6 +231,9 @@ func git(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stderr = &stderr
 	cmd.Stdout = &stdout
 	err := cmd.Run()
+	if stdout.overflow || stderr.overflow {
+		return nil, fmt.Errorf("git %s: %w", args[0], errGitOutputLimit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
@@ -229,6 +245,9 @@ func git(ctx context.Context, args ...string) ([]byte, error) {
 func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if !(filepath.IsAbs(url) || strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "ssh://") || strings.HasPrefix(url, "git@")) || strings.ContainsAny(url, "\x00\r\n") {
 		return Package{}, errors.New("git 地址须为绝对路径、HTTPS 或 SSH")
+	}
+	if subdir == "." {
+		subdir = ""
 	}
 	if subdir != "" && (!fs.ValidPath(subdir) || strings.ContainsAny(subdir, "\\:")) {
 		return Package{}, errors.New("非法 git 子目录")
@@ -245,9 +264,11 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if err != nil {
 		return Package{}, err
 	}
-	ref := "HEAD"
+	// Use a tree-ish for repository-root archives so git archive omits the
+	// commit-level pax_global_header entry.
+	ref := "HEAD^{tree}"
 	if subdir != "" {
-		ref += ":" + subdir
+		ref = "HEAD:" + subdir
 	}
 	entries, err := git(ctx, "-C", dir, "ls-tree", "-r", "-z", ref)
 	if err != nil {
@@ -262,8 +283,12 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 	if err != nil {
 		return Package{}, err
 	}
-	p := Package{Source: url, Commit: strings.TrimSpace(string(commit)), Files: []File{}, Profiles: []string{}}
-	tr := tar.NewReader(bytes.NewReader(b))
+	return unpackGitArchive(url, strings.TrimSpace(string(commit)), b)
+}
+
+func unpackGitArchive(url, commit string, archive []byte) (Package, error) {
+	p := Package{Source: url, Commit: commit, Files: []File{}, Profiles: []string{}}
+	tr := tar.NewReader(bytes.NewReader(archive))
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -272,7 +297,7 @@ func FromGit(ctx context.Context, url, subdir string) (Package, error) {
 		if err != nil {
 			return Package{}, err
 		}
-		if h.Typeflag == tar.TypeDir {
+		if h.Typeflag == tar.TypeDir || h.Typeflag == tar.TypeXGlobalHeader {
 			continue
 		}
 		if h.Typeflag != tar.TypeReg || h.Size > MaxBytes {

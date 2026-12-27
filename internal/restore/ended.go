@@ -17,8 +17,8 @@ package restore
 //	                               gone: listed runs no longer offered)
 //	POST /api/restore/ended {ws, runs, dismiss: true} → {dismissed, gone}
 //
-// A killed Agent's exited terminal is still in ptyd: it is closed before its
-// run is reopened, so the run has one terminal.
+// A killed Agent's exited terminal is still in ptyd. It is closed once its
+// run has reopened successfully, keeping the replay available on failure.
 //
 // Only the newest run of a native session is offered (a later resume or fork
 // of it already continued the conversation), only within EndedWindow, and
@@ -90,20 +90,10 @@ func offered(reason string) bool {
 	return false
 }
 
-// sessionKey identifies a native conversation across runs; "" for a run
-// without one.
-func sessionKey(m model.Manifest) string {
-	sid := providers.BindExplicit(m).SessionID
-	if sid == "" {
-		return ""
-	}
-	return m.Profile.Engine + "\x00" + sid
-}
-
 type offeredEnded struct {
 	ws         string
 	run        EndedRun
-	sessionKey string
+	sessionKey SessionKey
 	created    time.Time
 }
 
@@ -155,26 +145,35 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 		}
 	}
 	readableByPath := make(map[string]string, len(runs))
-	newestSessionCreated := map[string]time.Time{}
-	seen := map[string]bool{}
+	newestSessionCreated := map[SessionKey]time.Time{}
+	homes := map[string]string{} // resolve aliases once per home in this listing
+	type candidate struct {
+		key     SessionKey
+		binding providers.Binding
+	}
 	var mine []model.Manifest
-	var mineKey []string
+	var candidates []candidate
 	for _, m := range runs {
 		readableByPath[filepath.Join(cleanRoot, m.ID, "manifest.json")] = m.WorkspaceID
 		if m.Profile.Engine != "claude" && m.Profile.Engine != "codex" {
 			continue
 		}
-		key := sessionKey(m)
-		newest := key == "" || !seen[key]
-		if key != "" {
-			seen[key] = true
-			if _, ok := newestSessionCreated[key]; !ok {
-				newestSessionCreated[key] = m.Created
+		b := providers.BindExplicit(m)
+		var key SessionKey
+		if b.SessionID != "" {
+			home := providers.RunSessionHomeFor(m, b)
+			if _, ok := homes[home]; !ok {
+				homes[home] = providers.SessionDir(home)
 			}
+			key = SessionKey{m.Profile.Engine, homes[home], b.SessionID}
+			if _, seen := newestSessionCreated[key]; seen {
+				continue
+			}
+			newestSessionCreated[key] = m.Created
 		}
-		if newest && m.WorkspaceID == ws && !live[m.ID] && m.LaunchID != "" {
+		if m.WorkspaceID == ws && !live[m.ID] && m.LaunchID != "" {
 			mine = append(mine, m)
-			mineKey = append(mineKey, key)
+			candidates = append(candidates, candidate{key, b})
 		}
 	}
 	type endedItem struct {
@@ -194,7 +193,8 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			}
 			note, err := store.ReadEndNote(m)
 			if err != nil {
-				return nil, nil, err
+				log.Printf("restore: read end note of %s: %v", m.ID, err)
+				note = model.EndNote{}
 			}
 			reason, ended := rt.End(note)
 			if note.Dismissed || !offered(reason) {
@@ -214,11 +214,11 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			if title == "" {
 				title = m.Profile.Name
 			}
-			sid, _ := session(m)
+			sid := resumableBinding(m, candidates[i].binding).SessionID
 			er := EndedRun{Run: m.ID, launch: rt.LaunchID, Title: title, Profile: m.Profile.Name, Engine: m.Profile.Engine, Session: sid, Reason: reason, Ended: ended}
 			items = append(items, endedItem{run: er, created: m.Created})
 			path := filepath.Join(cleanRoot, m.ID, "manifest.json")
-			offeredReadable[path] = offeredEnded{ws: ws, run: er, sessionKey: mineKey[i], created: m.Created}
+			offeredReadable[path] = offeredEnded{ws: ws, run: er, sessionKey: candidates[i].key, created: m.Created}
 		}
 	}
 
@@ -255,7 +255,7 @@ func endedRunsChecked(ws string, live map[string]bool, now time.Time) ([]EndedRu
 			delete(recentEnded.byPath, path)
 			continue
 		}
-		if prev.sessionKey != "" {
+		if prev.sessionKey.ID != "" {
 			if newest, ok := newestSessionCreated[prev.sessionKey]; ok && !newest.Before(prev.created) {
 				delete(recentEnded.byPath, path)
 				continue
@@ -554,7 +554,6 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("这些 Agent 不在可续接列表里"))
 		return
 	}
-	s.closeExited(chosen)
 	res := s.reopen(r.Context(), wsp, chosen, body.Cols, body.Rows, body.AwaitViewer)
 	res.Failed = append(failed, res.Failed...)
 	if len(want) > 0 {
@@ -566,6 +565,7 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 		done[run] = true
 		res.Restored[i].TerminalFrom = terminalFrom[run]
 	}
+	closeExited(body.WS, current, done, s.o.PTY().Kill)
 	for _, x := range res.Skipped {
 		done[x.From[len("run:"):]] = true
 	}
@@ -594,34 +594,21 @@ func (s *Service) reopenEnded(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// closeExited closes the exited terminals of the runs about to be reopened:
-// an Agent the system killed left its terminal in ptyd, and a run listed with
-// two terminals (one dead) would be shown, and marked ended, by the dead one.
-// A launch that then fails keeps the run offered here.
-func (s *Service) closeExited(chosen []ptyd.ManifestEntry) {
-	runs := map[string]bool{}
-	for _, e := range chosen {
-		if a := agentOf(e); a != nil {
-			runs[e.WS+"\x00"+a.Run] = true
-		}
-	}
-	if len(runs) == 0 {
+// closeExited closes terminals that were already exited before the successful
+// reopen. A replacement that exits immediately is absent from that snapshot.
+func closeExited(ws string, before []ptyd.Info, restored map[string]bool, kill func(string) error) {
+	if len(restored) == 0 {
 		return
 	}
-	list, err := s.o.PTY().List()
-	if err != nil {
-		log.Printf("restore: list terminals to close the exited ones: %v", err)
-		return
-	}
-	for _, info := range list {
-		if info.Alive {
+	for _, info := range before {
+		if info.Alive || info.WS != ws {
 			continue
 		}
 		a := agentOf(ptyd.ManifestEntry{Agent: info.Agent})
-		if a == nil || !runs[info.WS+"\x00"+a.Run] {
+		if a == nil || !restored[a.Run] {
 			continue
 		}
-		if err := s.o.PTY().Kill(info.ID); err != nil {
+		if err := kill(info.ID); err != nil {
 			log.Printf("restore: close the exited terminal %s of %s: %v", info.ID, a.Run, err)
 		}
 	}

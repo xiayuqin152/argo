@@ -23,7 +23,7 @@ func TestListTasksByWorkspace(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root, outside := filepath.Join(e.home, "proj"), filepath.Join(e.home, "outside")
 	for _, d := range []string{filepath.Join(root, "sub"), outside} {
 		if err := os.MkdirAll(d, 0755); err != nil {
@@ -37,11 +37,12 @@ func TestListTasksByWorkspace(t *testing.T) {
 		m.ProtocolVersion, m.Engine, m.CLI, m.Autonomy = providers.TaskProtocolVersion, "claude", "claude", providers.AutonomyReadonly
 		protocolTaskFixture(t, m, "")
 	}
-	fixture(providers.TaskMeta{ID: "in-old", Name: "老任务", Workdir: filepath.Join(root, "sub"), Status: providers.TaskDone, Created: now.Add(-time.Hour), Team: "夜间",
+	progress := &providers.TaskCoordination{Progress: &providers.TaskMessage{TaskFrame: providers.TaskFrame{Kind: "progress", Summary: "构建\n" + strings.Repeat("索引", 100)}}}
+	fixture(providers.TaskMeta{ID: "in-old", Coordination: progress, Name: "老任务", Workdir: filepath.Join(root, "sub"), Status: providers.TaskDone, Created: now.Add(-time.Hour), Team: "夜间",
 		Report: &providers.TaskReport{Status: "done", Summary: "<b>完成</b>"}})
 	parent, depth := "", 1
 	fixture(providers.TaskMeta{ID: "in-new", Name: "新任务", Workdir: root, Status: providers.TaskQueued, Created: now, QueueReason: providers.QueueLoad, QueueMessage: "负载 30.0/48 超过阈值 0.50", AutoRound: 1, AutoLimit: 2, ParentTaskID: &parent, Level: &depth})
-	fixture(providers.TaskMeta{ID: "in-worktree", Name: "工作树", Workdir: filepath.Join(e.home, "elsewhere"), Worktree: &providers.TaskWorktree{Repo: root, Branch: "b", Path: filepath.Join(e.home, "elsewhere")}, Status: providers.TaskRunning, Created: now.Add(-time.Minute)})
+	fixture(providers.TaskMeta{ID: "in-worktree", Coordination: progress, Name: "工作树", Workdir: filepath.Join(e.home, "elsewhere"), Worktree: &providers.TaskWorktree{Repo: root, Branch: "b", Path: filepath.Join(e.home, "elsewhere")}, Status: providers.TaskRunning, Created: now.Add(-time.Minute)})
 	fixture(providers.TaskMeta{ID: "out", Name: "外面", Workdir: outside, Status: providers.TaskRunning, Created: now})
 	before, _ := os.ReadFile(filepath.Join(mustTasksDir(t), "in-new", "meta.json"))
 
@@ -62,6 +63,9 @@ func TestListTasksByWorkspace(t *testing.T) {
 	}
 	if r := got.Tasks[0]; r.ParentTaskID == nil || *r.ParentTaskID != "" || r.Depth == nil || *r.Depth != 1 {
 		t.Fatalf("task row lost recorded hierarchy: %+v", r)
+	}
+	if r := got.Tasks[1]; r.Progress != model.Clip("构建 "+strings.Repeat("索引", 100), maxMemberSummaryActivity) || got.Tasks[2].Progress != "" {
+		t.Fatalf("progress must be one short line only on live rows: active=%q done=%q", r.Progress, got.Tasks[2].Progress)
 	}
 	if r := got.Tasks[2]; r.ParentTaskID != nil || r.Depth != nil {
 		t.Fatalf("historical task row invented hierarchy: %+v", r)
@@ -96,7 +100,7 @@ func TestListTasksCarriesCheck(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := filepath.Join(e.home, "proj")
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Fatal(err)
@@ -147,7 +151,7 @@ func TestTaskCardAutoContinue(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	newEnv(t)
+	taskMetadataEnv(t)
 	protocolTaskFixture(t, providers.TaskMeta{ID: "auto", ProtocolVersion: providers.TaskProtocolVersion, Engine: "claude", CLI: "claude", Status: providers.TaskQueued, Created: time.Now(),
 		QueueReason: providers.QueueBackoff, QueueMessage: "上游中断，12:00:00 后自动续跑（第 1/2 次）", AutoRound: 1, AutoLimit: 2}, "")
 	c := taskCards(model.Snapshot{Agents: []model.Agent{{ID: "task:auto"}}})["auto"]
@@ -167,12 +171,12 @@ func mustTasksDir(t *testing.T) string {
 
 // BG1-19: the list is bounded: ended tasks older than a day are left out
 // before any path is resolved, at most maxTaskRows rows come back (the rest is
-// a count), and a second request resolves no unchanged directory again.
+// a count), and a second request checks at most one entry per recent task.
 func TestListTasksIsBounded(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := filepath.Join(e.home, "proj")
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Fatal(err)
@@ -183,7 +187,7 @@ func TestListTasksIsBounded(t *testing.T) {
 	old, oldStat := taskLocation, statTaskMeta
 	t.Cleanup(func() { taskLocation, statTaskMeta = old, oldStat })
 	statTaskMeta = func(p string) (os.FileInfo, error) { stats++; return oldStat(p) }
-	taskLocation = func(w workspace.Workspace, dir string) (string, string, int) { resolved++; return old(w, dir) }
+	taskLocation = func(dir string) (os.FileInfo, error) { resolved++; return old(dir) }
 	now := time.Now().UTC()
 	longAgo := now.Add(-48 * time.Hour)
 	// Each task has its own directory, so the count is per task.
@@ -219,9 +223,56 @@ func TestListTasksIsBounded(t *testing.T) {
 	}
 	resolved, stats = 0, 0
 	e.api(http.MethodGet, "/api/tasks?ws="+ws.ID, nil, &got)
-	if resolved != 0 || stats != maxTaskRows+5 {
-		t.Fatalf("an unchanged list resolved %d directories and read %d records again, want 0 and only the %d recent ones", resolved, stats, maxTaskRows+5)
+	if resolved > maxTaskRows+5 || stats != maxTaskRows+5 {
+		t.Fatalf("an unchanged list checked %d locations and read %d records, want at most %d location checks and exactly %d records", resolved, stats, maxTaskRows+5, maxTaskRows+5)
 	}
+}
+
+func TestTaskLocationsObserveLinkChanges(t *testing.T) {
+	dir := t.TempDir()
+	root, outside := filepath.Join(dir, "root"), filepath.Join(dir, "outside")
+	leaf := filepath.Join(root, "leaf")
+	foreign := filepath.Join(outside, "leaf")
+	for _, path := range []string{leaf, foreign} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(path, target string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootAlias, ancestor := filepath.Join(dir, "workspace"), filepath.Join(dir, "ancestor")
+	link(rootAlias, root)
+	link(ancestor, root)
+	ws := workspace.Workspace{Roots: []workspace.Root{{Path: rootAlias}}}
+	var index taskIndex
+	expect := func(workdir string, want bool) {
+		t.Helper()
+		locations := index.locations(ws)
+		if got := locations.includes(&providers.TaskMeta{Workdir: workdir}); got != want {
+			t.Fatalf("includes(%q) = %v, want %v", workdir, got, want)
+		}
+	}
+	expect(leaf, true)
+	expect(filepath.Join(ancestor, "leaf"), true)
+	link(ancestor, outside)
+	expect(filepath.Join(ancestor, "leaf"), false)
+	link(leaf, foreign)
+	expect(leaf, false)
+	link(leaf, filepath.Join(dir, "missing"))
+	expect(leaf, false)
+	link(rootAlias, outside)
+	expect(foreign, true)
+	link(rootAlias, root)
+	expect(foreign, false)
+	link(leaf, ".")
+	expect(leaf, true)
 }
 
 // BG1-18: an ended execution whose runner died before continuing it is not
@@ -230,7 +281,7 @@ func TestStaleAutoPendingIsAnError(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := filepath.Join(e.home, "proj")
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Fatal(err)
@@ -346,7 +397,7 @@ func TestTaskCapacityEndpoints(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := filepath.Join(e.home, "proj")
 	os.MkdirAll(root, 0755)
 	var ws wsView
@@ -438,7 +489,7 @@ func TestListTasksKeepsTasksWaitingOnTheUser(t *testing.T) {
 	if isolate(t) {
 		return
 	}
-	e := newEnv(t)
+	e := taskMetadataEnv(t)
 	root := filepath.Join(e.home, "proj")
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Fatal(err)
@@ -454,6 +505,12 @@ func TestListTasksKeepsTasksWaitingOnTheUser(t *testing.T) {
 	}
 	add(providers.TaskMeta{ID: "asked", Status: providers.TaskDone, Outcome: providers.OutcomeBlocked, Coordination: ask, Created: longAgo, Finished: &longAgo})
 	add(providers.TaskMeta{ID: "asked-led", Run: "lead", Status: providers.TaskDone, Outcome: providers.OutcomeBlocked, Coordination: ask, Created: longAgo, Finished: &longAgo})
+	// An answered question must not return when its successor ages out.
+	add(providers.TaskMeta{ID: "answered", Status: providers.TaskDone, Coordination: ask, Created: longAgo, Finished: &longAgo})
+	later := longAgo.Add(time.Minute)
+	add(providers.TaskMeta{ID: "reply", TaskID: "answered", Prev: "answered", Status: providers.TaskDone, Created: later, Finished: &later})
+	add(providers.TaskMeta{ID: "recent", Status: providers.TaskDone, Coordination: ask, Created: now, Finished: &now})
+	add(providers.TaskMeta{ID: "recent-reply", TaskID: "recent", Prev: "recent", Status: providers.TaskQueued, Created: now.Add(time.Second)})
 	add(providers.TaskMeta{ID: "running-old", Status: providers.TaskRunning, Created: longAgo})
 	for i := 0; i < maxTaskRows+3; i++ {
 		f := now.Add(-time.Duration(i) * time.Second)
@@ -463,13 +520,18 @@ func TestListTasksKeepsTasksWaitingOnTheUser(t *testing.T) {
 		Tasks []taskRow `json:"tasks"`
 		More  int       `json:"more"`
 	}
-	e.api(http.MethodGet, "/api/tasks?ws="+ws.ID, nil, &got)
-	ids := map[string]bool{}
-	for _, r := range got.Tasks {
-		ids[r.ID] = true
-	}
-	if !ids["asked"] || ids["asked-led"] || !ids["running-old"] || len(got.Tasks) != maxTaskRows || got.More != 5 {
-		t.Fatalf("asked %v, asked-led %v, running-old %v, %d rows, more %d", ids["asked"], ids["asked-led"], ids["running-old"], len(got.Tasks), got.More)
+	for range 2 { // cold read, then the cached window
+		e.api(http.MethodGet, "/api/tasks?ws="+ws.ID, nil, &got)
+		rows := map[string]taskRow{}
+		for _, r := range got.Tasks {
+			rows[r.ID] = r
+		}
+		if rows["asked"].Ask == "" || rows["asked-led"].ID != "" || rows["answered"].ID != "" || rows["running-old"].ID == "" {
+			t.Fatalf("wrong pinned rows: asked=%q led=%q answered=%q running=%q", rows["asked"].Ask, rows["asked-led"].ID, rows["answered"].ID, rows["running-old"].ID)
+		}
+		if rows["recent"].ID == "" || rows["recent"].Ask != "" || rows["recent-reply"].State != providers.TaskQueued || len(got.Tasks) != maxTaskRows || got.More != 7 {
+			t.Fatalf("recent reply: ask=%q reply=%q rows=%d more=%d", rows["recent"].Ask, rows["recent-reply"].State, len(got.Tasks), got.More)
+		}
 	}
 }
 
@@ -619,6 +681,32 @@ func TestTaskIndexEvictsOldMetaAndSkipsUnchangedReadDir(t *testing.T) {
 		t.Fatalf("aged task was not evicted from known into oldIDs: known=%v old=%v", stillKnown, nowOld)
 	}
 
+	// An edit under an existing task directory leaves TasksDir unchanged.
+	protocolTaskFixture(t, providers.TaskMeta{
+		ID: "old-01", ProtocolVersion: providers.TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Autonomy: providers.AutonomyReadonly,
+		Workdir: root, Status: providers.TaskRunning, Created: longAgo,
+	}, "")
+	readDirCalls, statCalls = 0, 0
+	if out, broken, err = idx.list(); err != nil || len(out) != 2 || len(broken) != 0 || readDirCalls != 0 || statCalls != 2 {
+		t.Fatalf("before history refresh: out=%d broken=%v readDirCalls=%d statCalls=%d err=%v", len(out), broken, readDirCalls, statCalls, err)
+	}
+	idx.oldRefreshAt = time.Time{}
+	out, broken, err = idx.list()
+	foundRunning := false
+	for _, meta := range out {
+		if meta.ID == "old-01" && meta.Status == providers.TaskRunning {
+			foundRunning = true
+		}
+	}
+	if err != nil || len(out) != 3 || len(broken) != 0 || !foundRunning || readDirCalls != 0 {
+		t.Fatalf("history refresh: out=%d foundRunning=%v broken=%v readDirCalls=%d err=%v", len(out), foundRunning, broken, readDirCalls, err)
+	}
+	readDirCalls, statCalls = 0, 0
+	if out, broken, err = idx.list(); err != nil || len(out) != 3 || len(broken) != 0 || readDirCalls != 0 || statCalls != 3 {
+		t.Fatalf("after history refresh: out=%d broken=%v readDirCalls=%d statCalls=%d err=%v", len(out), broken, readDirCalls, statCalls, err)
+	}
+
 	// Removing an old task directory triggers ReadDir and prunes it from oldIDs.
 	if err := os.RemoveAll(filepath.Join(tasksDir, "old-00")); err != nil {
 		t.Fatal(err)
@@ -632,5 +720,67 @@ func TestTaskIndexEvictsOldMetaAndSkipsUnchangedReadDir(t *testing.T) {
 	idx.mu.Unlock()
 	if readDirCalls != 1 || deletedOldStillPresent {
 		t.Fatalf("deleted old task: readDirCalls=%d stillInOldIDs=%v, want 1/false", readDirCalls, deletedOldStillPresent)
+	}
+}
+
+func TestTaskIndexRediscoversConfirmedCheckAfterEviction(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	finished := time.Now().Add(-48 * time.Hour)
+	meta := providers.TaskMeta{
+		ID: "interrupted", ProtocolVersion: providers.TaskProtocolVersion,
+		Engine: "claude", CLI: "claude", Autonomy: providers.AutonomyReadonly,
+		Workdir: root, Status: providers.TaskDone, Created: finished, Finished: &finished,
+		Coordination: &providers.TaskCoordination{NativeComplete: true},
+		Report:       &providers.TaskReport{Status: "done", Verified: []providers.VerifiedStep{{Cmd: "fixture", OK: true}}},
+		CheckSpec:    &providers.TaskCheckSpec{Source: providers.CheckSourceRepo, Command: "true", ConfirmedAt: &finished},
+		Check:        &providers.TaskCheck{State: providers.CheckStateRunning, Started: finished},
+	}
+	protocolTaskFixture(t, meta, "")
+	unlockWt, err := providers.LockWorktreeMutation(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockWt()
+	_ = providers.DrainQueue()
+	tasksDir := mustTasksDir(t)
+	past := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(tasksDir, past, past); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(tasksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idx taskIndex
+	if out, broken, err := idx.list(); len(out) != 0 || len(broken) != 0 || err != nil {
+		t.Fatalf("aged task: out=%d broken=%v err=%v", len(out), broken, err)
+	}
+	if _, ok := idx.oldIDs[meta.ID]; !ok {
+		t.Fatal("aged task was not evicted")
+	}
+
+	runner := filepath.Join(root, "check-runner")
+	writeExec(t, runner, "#!/bin/sh\nwhile [ -d \"$PWD\" ]; do sleep 0.05; done\n")
+	confirmed, err := providers.ConfirmTaskCheck(meta.ID, meta.CheckSpec.Command, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(tasksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskDirStampOf(before) != taskDirStampOf(after) {
+		t.Fatal("confirming check changed the tasks directory stamp")
+	}
+	if !providers.CheckInProgress(confirmed) {
+		t.Fatal("confirmed check runner is not active")
+	}
+	out, broken, err := idx.list()
+	if len(out) != 1 || len(broken) != 0 || err != nil || out[0].ID != meta.ID || out[0].RunnerPID != confirmed.RunnerPID {
+		t.Fatalf("restarted check missing from warm index: out=%v broken=%v err=%v", out, broken, err)
 	}
 }

@@ -184,6 +184,159 @@ func TestReadStreamTypedParityAndEdgeCases(t *testing.T) {
 	}
 }
 
+func writeRepeatedByte(t *testing.T, w *bufio.Writer, b byte, n int) {
+	t.Helper()
+	chunk := bytes.Repeat([]byte{b}, 64<<10)
+	for n > 0 {
+		step := min(n, len(chunk))
+		if _, err := w.Write(chunk[:step]); err != nil {
+			t.Fatal(err)
+		}
+		n -= step
+	}
+}
+
+func TestReadStreamSkipsOversizedLinesAndBoundsRaw(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	// 1. Valid record before oversized lines.
+	if _, err := bw.WriteString(`{"type":"assistant","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"before-oversized"}]}}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Oversized valid JSON (>32 MiB) that must be skipped without decoding.
+	if _, err := bw.WriteString(`{"type":"assistant","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"must-not-decode"}]},"pad":"`); err != nil {
+		t.Fatal(err)
+	}
+	writeRepeatedByte(t, bw, 'x', maxTaskStreamRecord+1024)
+	if _, err := bw.WriteString("\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Oversized non-JSON line (>32 MiB) that must not be written into r.Raw.
+	if _, err := bw.WriteString("oversized-raw-"); err != nil {
+		t.Fatal(err)
+	}
+	writeRepeatedByte(t, bw, 'y', maxTaskStreamRecord+1024)
+	if _, err := bw.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Large non-JSON line (2 MiB, <=32 MiB) whose copy into r.Raw must be bounded to maxTaskStreamRaw (1 MiB).
+	if _, err := bw.WriteString("RAWHEAD:"); err != nil {
+		t.Fatal(err)
+	}
+	writeRepeatedByte(t, bw, 'r', 2<<20)
+	if _, err := bw.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	// 5. Subsequent valid records after oversized lines.
+	if _, err := bw.WriteString(`{"type":"assistant","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"after-oversized"}]}}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bw.WriteString(`{"type":"result","session_id":"s1","is_error":false,"result":"done"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readStream(path, "claude", "s1")
+	if err != nil {
+		t.Fatalf("readStream failed: %v", err)
+	}
+	if got.Oversized != 2 {
+		t.Fatalf("Oversized = %d, want 2", got.Oversized)
+	}
+	wantAssistant := []string{"before-oversized", "after-oversized"}
+	if !reflect.DeepEqual(got.Assistant, wantAssistant) {
+		t.Fatalf("Assistant = %#v, want %#v", got.Assistant, wantAssistant)
+	}
+	if !got.Found || got.IsError || got.Result != "done" {
+		t.Fatalf("terminal result lost after oversized lines: %+v", got)
+	}
+	if len(got.Raw) != maxTaskStreamRaw || !strings.HasPrefix(got.Raw, "RAWHEAD:") {
+		t.Fatalf("Raw len=%d (want %d), prefix=%q", len(got.Raw), maxTaskStreamRaw, got.Raw[:min(16, len(got.Raw))])
+	}
+
+	// Oversized line at EOF without trailing newline.
+	eofPath := filepath.Join(dir, "eof.jsonl")
+	ef, err := os.OpenFile(eofPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ebw := bufio.NewWriterSize(ef, 64<<10)
+	writeRepeatedByte(t, ebw, 'z', maxTaskStreamRecord+512)
+	if err := ebw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ef.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eofGot, err := readStream(eofPath, "claude", "")
+	if err != nil {
+		t.Fatalf("readStream eof oversized failed: %v", err)
+	}
+	if eofGot.Oversized != 1 || eofGot.Raw != "" {
+		t.Fatalf("eof oversized = %+v, want Oversized=1 Raw=\"\"", eofGot)
+	}
+}
+
+func TestFinishTaskRecordsOversizedStreamError(t *testing.T) {
+	if isolate(t) {
+		return
+	}
+	taskTestEnvironment(t)
+	meta := TaskMeta{ID: "oversized-finish", Engine: "claude", Status: TaskRunning, ProtocolVersion: TaskProtocolVersion}
+	dir := writeTaskFixture(t, meta, "prompt")
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	f, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	if _, err := bw.WriteString(`{"type":"assistant","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"oversized-text"}]},"pad":"`); err != nil {
+		t.Fatal(err)
+	}
+	writeRepeatedByte(t, bw, 'x', maxTaskStreamRecord+1024)
+	if _, err := bw.WriteString("\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bw.WriteString(`{"type":"result","session_id":"s1","is_error":false,"result":"ok"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	finishTask(&meta, nil)
+	if meta.Status != TaskDone {
+		t.Fatalf("Status = %q, want %q", meta.Status, TaskDone)
+	}
+	if meta.Coordination == nil || meta.Coordination.Error != taskStreamOversizedError {
+		t.Fatalf("Coordination = %+v, want Error=%q", meta.Coordination, taskStreamOversizedError)
+	}
+	if !strings.Contains(meta.ReportError, taskStreamOversizedError) {
+		t.Fatalf("ReportError = %q, want to contain %q", meta.ReportError, taskStreamOversizedError)
+	}
+	outBytes, err := os.ReadFile(filepath.Join(dir, "output.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(outBytes) != "ok" {
+		t.Fatalf("output.md = %q, want \"ok\" (oversized assistant line must not leak)", string(outBytes))
+	}
+}
+
 func BenchmarkReadStreamClaude(b *testing.B) {
 	dir := b.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
